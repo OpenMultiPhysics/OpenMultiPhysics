@@ -1,0 +1,1389 @@
+//! Real-time interactive physics simulation workspace: live 3D viewport with game-style vehicle
+//! HUD, keyboard & slider vehicle / joint / motor / actuator controls, complexity & slowdown
+//! banners, and a rolling dynamic live-plot drawer.
+
+use super::icons::{self, ui as ic};
+use super::theme;
+use super::view3d::{DrawOpts, Field, View3D};
+use super::viewkit::{self, fmt2, fmt_unit};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+use egui_plot::{Legend, Line, Plot, PlotPoints};
+use omp::model::Project;
+use omp::realtime::{RtAssessment, RtCmd, RtEvent, RtFrame, RtInit, RtRisk, VehicleTelemetry};
+use omp::run::{CaseResult, Snapshot};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+/// Action bubbled up from [`RealtimeView::show`] to the parent app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RtUiAction {
+    None,
+    LaunchRequested,
+    StopRequested { save: bool },
+    SaveResults,
+}
+
+/// Interactive drive state for one vehicle.
+struct VehicleInputState {
+    manual: bool,
+    /// 0 = D, 1 = N, 2 = R
+    drive_mode: i32,
+    throttle: f64,
+    steering: f64,
+    braking: f64,
+    /// Tracks whether keyboard keys recently drove each axis so mouse-set slider values
+    /// are not immediately decayed back to zero when no keys are held.
+    kb_throttle: bool,
+    kb_brake: bool,
+    kb_steer: bool,
+    last_sent: (bool, f64, f64, f64),
+}
+
+impl Default for VehicleInputState {
+    fn default() -> Self {
+        Self {
+            manual: true,
+            drive_mode: 0,
+            throttle: 0.0,
+            steering: 0.0,
+            braking: 0.0,
+            kb_throttle: false,
+            kb_brake: false,
+            kb_steer: false,
+            last_sent: (false, -1.0, -2.0, -1.0),
+        }
+    }
+}
+
+/// Interactive state for one joint / motor / actuator control.
+struct ControlInputState {
+    manual: bool,
+    value: f64,
+    min: f64,
+    max: f64,
+    show_range: bool,
+}
+
+pub struct RealtimeView {
+    cmd: Option<Sender<RtCmd>>,
+    rx: Option<Receiver<RtEvent>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    pub assessment: Option<RtAssessment>,
+    pub init: Option<RtInit>,
+    /// Initial `t = 0` snapshot kept as the reference pose for rotating glyphs (gears, pulleys,
+    /// belts, motors, revolute ticks) and FEA displacement fields.
+    reference_snap: Option<Snapshot>,
+    pub frame: Option<RtFrame>,
+    pub error: Option<String>,
+    pub paused: bool,
+    pub speed: f64,
+    show_warnings_detail: bool,
+    veh_inputs: Vec<VehicleInputState>,
+    active_vehicle: usize,
+    ctrl_inputs: Vec<ControlInputState>,
+    active_control: usize,
+    pub view3d: View3D,
+    selected_channels: Vec<usize>,
+    channel_filter: String,
+    history: VecDeque<(f64, Vec<f64>)>,
+    window_s: f64,
+    show_plots: bool,
+    show_hud: bool,
+    /// When true, the `CaseResult` returned on stop is forwarded straight into `View::Results`.
+    /// When false, it is kept in `last_result` so the user can still click "Save Results" after stopping.
+    save_on_stop: bool,
+    last_result: Option<Box<CaseResult>>,
+}
+
+impl Default for RealtimeView {
+    fn default() -> Self {
+        Self {
+            cmd: None,
+            rx: None,
+            stop_flag: None,
+            assessment: None,
+            init: None,
+            reference_snap: None,
+            frame: None,
+            error: None,
+            paused: false,
+            speed: 1.0,
+            show_warnings_detail: false,
+            veh_inputs: Vec::new(),
+            active_vehicle: 0,
+            ctrl_inputs: Vec::new(),
+            active_control: 0,
+            view3d: View3D { field: Field::None, ..Default::default() },
+            selected_channels: Vec::new(),
+            channel_filter: String::new(),
+            history: VecDeque::new(),
+            window_s: 10.0,
+            show_plots: true,
+            show_hud: true,
+            save_on_stop: false,
+            last_result: None,
+        }
+    }
+}
+
+impl RealtimeView {
+    pub fn is_running(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.rx.is_some() || self.init.is_some()
+    }
+
+    /// Starts a new real-time simulation session on a background worker thread.
+    pub fn start(&mut self, project: Project, case: usize, assessment: RtAssessment, ctx: &egui::Context) {
+        self.abort_worker();
+        self.assessment = Some(assessment);
+        self.init = None;
+        self.reference_snap = None;
+        self.frame = None;
+        self.error = None;
+        self.paused = false;
+        self.speed = 1.0;
+        self.show_warnings_detail = false;
+        self.save_on_stop = false;
+        self.last_result = None;
+        self.veh_inputs.clear();
+        self.active_vehicle = 0;
+        self.ctrl_inputs.clear();
+        self.active_control = 0;
+        self.selected_channels.clear();
+        self.history.clear();
+        self.view3d.fitted = false;
+        self.view3d.follow = false;
+        self.view3d.track = None;
+
+        let wake_ctx = ctx.clone();
+        let wake: Box<dyn Fn() + Send> = Box::new(move || wake_ctx.request_repaint());
+        let (cmd, rx, stop_flag) = omp::realtime::spawn_realtime(project, case, wake);
+        self.cmd = Some(cmd);
+        self.rx = Some(rx);
+        self.stop_flag = Some(stop_flag);
+    }
+
+    /// Immediately aborts the worker without packaging results (used on app quit / relaunch).
+    fn abort_worker(&mut self) {
+        self.save_on_stop = false;
+        if let Some(cmd) = &self.cmd {
+            let _ = cmd.send(RtCmd::Stop { save_to_results: false });
+        }
+        if let Some(flag) = &self.stop_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Signals the worker to stop and package its recorded `CaseResult`.
+    /// When `save_to_results` is true, `poll()` immediately forwards the result into `View::Results`;
+    /// otherwise it is cached in `last_result` so the user can still save results after stopping.
+    pub fn stop(&mut self, save_to_results: bool) {
+        self.save_on_stop = save_to_results;
+        if let Some(cmd) = &self.cmd {
+            let _ = cmd.send(RtCmd::Stop { save_to_results: true });
+        }
+    }
+
+    /// Takes the cached `CaseResult` from the most recently stopped live run, if any.
+    pub fn take_last_result(&mut self) -> Option<Box<CaseResult>> {
+        self.last_result.take()
+    }
+
+    /// Stops and waits briefly for the worker thread to exit (used on app quit).
+    pub fn shutdown(&mut self) -> bool {
+        self.abort_worker();
+        let mut idle = true;
+        if let Some(rx) = self.rx.take() {
+            idle &= super::wait_worker(&rx, |e| matches!(e, RtEvent::Stopped(_) | RtEvent::Error(_)), Duration::from_secs(3));
+        }
+        self.cmd = None;
+        self.stop_flag = None;
+        idle
+    }
+
+    /// Drains pending events from the real-time worker. Returns a saved `CaseResult` if the
+    /// session stopped with `save_to_results = true`.
+    pub fn poll(&mut self, messages: &mut Vec<(bool, String)>) -> Option<Box<CaseResult>> {
+        let mut saved = None;
+        let mut ended = false;
+        loop {
+            let ev = match self.rx.as_ref() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        ended = true;
+                        break;
+                    }
+                },
+                None => break,
+            };
+            match ev {
+                RtEvent::Ready(init) => {
+                    self.on_ready(*init);
+                }
+                RtEvent::Frame(frame) => {
+                    self.paused = frame.paused;
+                    if self.reference_snap.is_none() {
+                        self.reference_snap = Some(frame.snap.clone());
+                    }
+                    if self.history.back().is_some_and(|(t, _)| frame.sim_time + 1e-9 < *t) {
+                        self.history.clear();
+                    }
+                    let duplicate = self.history.back().is_some_and(|(t, _)| (frame.sim_time - *t).abs() < 1e-12);
+                    if !frame.paused && !duplicate {
+                        let keep_span = self.window_s.max(30.0) + 2.0;
+                        self.history.push_back((frame.sim_time, frame.sample.clone()));
+                        while self.history.len() > 4000 || self.history.front().is_some_and(|(t, _)| frame.sim_time - *t > keep_span) {
+                            self.history.pop_front();
+                        }
+                    }
+                    self.frame = Some(*frame);
+                }
+                RtEvent::Log(line) => {
+                    messages.push((super::results::log_kind(&line) == 2, format!("[live] {line}")));
+                }
+                RtEvent::Error(e) => {
+                    messages.push((true, format!("real-time error: {e}")));
+                    self.error = Some(e);
+                    ended = true;
+                    break;
+                }
+                RtEvent::Stopped(res) => {
+                    if self.save_on_stop {
+                        saved = res;
+                        self.last_result = None;
+                    } else {
+                        self.last_result = res;
+                    }
+                    self.save_on_stop = false;
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if ended {
+            self.cmd = None;
+            self.rx = None;
+            self.stop_flag = None;
+        }
+        saved
+    }
+
+    fn on_ready(&mut self, init: RtInit) {
+        self.veh_inputs = init.vehicles.iter().map(|_| VehicleInputState::default()).collect();
+        self.active_vehicle = 0;
+        // Put vehicles into manual drive immediately on launch
+        for (idx, v) in init.vehicles.iter().enumerate() {
+            if let Some(st) = self.veh_inputs.get_mut(idx) {
+                send_vehicle_cmd(self.cmd.as_ref(), v.index, st);
+            }
+        }
+        self.ctrl_inputs = init
+            .controls
+            .iter()
+            .map(|c| ControlInputState {
+                manual: false,
+                value: c.initial,
+                min: c.min,
+                max: c.max.max(c.min + 1e-6),
+                show_range: false,
+            })
+            .collect();
+        self.active_control = 0;
+        if self.init.is_some() {
+            let n = init.channels.len();
+            self.selected_channels.retain(|&i| i < n);
+        } else {
+            self.selected_channels = auto_select_channels(&init);
+        }
+        if let Some(v) = init.vehicles.first() {
+            self.view3d.follow = true;
+            self.view3d.track = Some(v.comp_id);
+        } else {
+            self.view3d.follow = false;
+            self.view3d.track = None;
+        }
+        self.view3d.fitted = false;
+        self.reference_snap = None;
+        self.init = Some(init);
+    }
+
+    fn send_cmd(&self, cmd: RtCmd) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Renders the real-time interactive workspace.
+    pub fn show(&mut self, ui: &mut egui::Ui, modal_open: bool) -> RtUiAction {
+        let mut action = RtUiAction::None;
+
+        if !self.is_running() && self.init.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.25);
+                    ui.heading("Real-Time Interactive Simulation");
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Drive vehicles, joints, motors and actuators interactively in real time with live 3D graphics and rolling telemetry plots.").weak());
+                    if let Some(err) = &self.error {
+                        ui.add_space(10.0);
+                        ui.colored_label(theme::error(ui.visuals().dark_mode), format!("Last session error: {err}"));
+                    }
+                    ui.add_space(14.0);
+                    let btn = egui::Button::new((icons::atom_colored(ic::PLAY, 16.0, Color32::WHITE), RichText::new("Launch Real-Time").color(Color32::WHITE).strong()))
+                        .fill(Color32::from_rgb(45, 115, 185))
+                        .min_size(Vec2::new(170.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        action = RtUiAction::LaunchRequested;
+                    }
+                });
+            });
+            return action;
+        }
+
+        // Keyboard driving & shortcuts when no text box or modal has focus.
+        // If focus moves to a text box or modal while keyboard keys were held, release
+        // those keyboard-driven pedals so brake/throttle/steering never stay stuck.
+        if self.is_running() {
+            if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+                self.handle_keyboard(ui.ctx());
+            } else {
+                self.release_kb_held_inputs();
+            }
+        }
+
+        // 1. Top Control & Telemetry Bar + Complexity / Slowdown Banner
+        egui::Panel::top("rt_toolbar").show(ui, |ui| {
+            action = self.top_bar(ui);
+            self.warning_banner(ui);
+        });
+
+        // 2. Left Interactive Drive Panel
+        egui::Panel::left("rt_controls")
+            .default_size(280.0)
+            .min_size(220.0)
+            .max_size(420.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                self.left_panel(ui);
+            });
+
+        // 3. Bottom Dynamic Live Outputs Drawer (resizable / collapsible)
+        if self.show_plots {
+            egui::Panel::bottom("rt_plots")
+                .default_size(220.0)
+                .min_size(120.0)
+                .resizable(true)
+                .show(ui, |ui| {
+                    self.bottom_plots_drawer(ui);
+                });
+        }
+
+        // 4. Center 3D Viewport + Game-Style HUD Overlay
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.center_viewport(ui);
+        });
+
+        action
+    }
+
+    fn release_kb_held_inputs(&mut self) {
+        let Some(init) = &self.init else { return };
+        for (vi, v) in init.vehicles.iter().enumerate() {
+            if let Some(st) = self.veh_inputs.get_mut(vi) {
+                let mut changed = false;
+                if st.kb_throttle {
+                    st.throttle = 0.0;
+                    st.kb_throttle = false;
+                    changed = true;
+                }
+                if st.kb_brake {
+                    st.braking = 0.0;
+                    st.kb_brake = false;
+                    changed = true;
+                }
+                if st.kb_steer {
+                    st.steering = 0.0;
+                    st.kb_steer = false;
+                    changed = true;
+                }
+                if changed {
+                    send_vehicle_cmd(self.cmd.as_ref(), v.index, st);
+                }
+            }
+        }
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+        let (no_mod, reset_pressed, pause_pressed, release_pressed, up, down, left, right, space) = ctx.input(|i| {
+            let nm = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+            (
+                nm,
+                nm && i.key_pressed(Key::R),
+                nm && i.key_pressed(Key::P),
+                nm && i.key_pressed(Key::X),
+                i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+                i.key_down(Key::S) || i.key_down(Key::ArrowDown),
+                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+                i.key_down(Key::Space),
+            )
+        });
+
+        if reset_pressed {
+            self.send_cmd(RtCmd::Reset);
+            self.history.clear();
+            for st in &mut self.veh_inputs {
+                st.throttle = 0.0;
+                st.steering = 0.0;
+                st.braking = 0.0;
+                st.kb_throttle = false;
+                st.kb_brake = false;
+                st.kb_steer = false;
+            }
+        }
+        if pause_pressed {
+            self.paused = !self.paused;
+            self.send_cmd(RtCmd::SetPaused(self.paused));
+        }
+
+        if !no_mod {
+            return;
+        }
+
+        if let Some(init) = &self.init {
+            if !init.vehicles.is_empty() {
+                let vi = self.active_vehicle.min(init.vehicles.len() - 1);
+                let vehicle_index = init.vehicles[vi].index;
+                if let Some(mut st) = self.veh_inputs.get_mut(vi).map(|s| {
+                    // Work on a local copy to avoid borrowing `self` twice across `send_vehicle`
+                    (s.manual, s.throttle, s.steering, s.braking, s.kb_throttle, s.kb_brake, s.kb_steer)
+                }) {
+                    if st.0 {
+                        if release_pressed {
+                            // X: immediately release both pedals (including slider-set brake/throttle)
+                            st.1 = 0.0;
+                            st.3 = 0.0;
+                            st.4 = false;
+                            st.5 = false;
+                        } else if space {
+                            st.1 = 0.0;
+                            st.3 = 1.0;
+                            st.4 = false;
+                            st.5 = true;
+                        } else {
+                            if up && !down {
+                                // Applying throttle releases any active brake (keyboard or slider)
+                                st.3 = 0.0;
+                                st.5 = false;
+                                st.1 = (st.1 + dt * 2.5).min(1.0);
+                                st.4 = true;
+                            } else if st.4 {
+                                st.1 = (st.1 - dt * 4.5).max(0.0);
+                                if st.1 <= 0.0 {
+                                    st.4 = false;
+                                }
+                            }
+                            if down {
+                                // Applying brake releases any active throttle (keyboard or slider)
+                                st.1 = 0.0;
+                                st.4 = false;
+                                st.3 = (st.3 + dt * 3.0).min(1.0);
+                                st.5 = true;
+                            } else if st.5 {
+                                st.3 = (st.3 - dt * 8.0).max(0.0);
+                                if st.3 <= 0.0 {
+                                    st.5 = false;
+                                }
+                            }
+                        }
+
+                        // Chrono vehicle steering convention: +1.0 = left, -1.0 = right
+                        if left && !right {
+                            st.2 = (st.2 + dt * 2.4).min(1.0);
+                            st.6 = true;
+                        } else if right && !left {
+                            st.2 = (st.2 - dt * 2.4).max(-1.0);
+                            st.6 = true;
+                        } else if st.6 {
+                            let step = dt * 3.8;
+                            if st.2.abs() <= step {
+                                st.2 = 0.0;
+                                st.6 = false;
+                            } else {
+                                st.2 -= st.2.signum() * step;
+                            }
+                        }
+
+                        let veh_st = &mut self.veh_inputs[vi];
+                        veh_st.throttle = st.1;
+                        veh_st.steering = st.2;
+                        veh_st.braking = st.3;
+                        veh_st.kb_throttle = st.4;
+                        veh_st.kb_brake = st.5;
+                        veh_st.kb_steer = st.6;
+                        let cur = (veh_st.manual, veh_st.throttle, veh_st.steering, veh_st.braking);
+                        let changed = cur.0 != veh_st.last_sent.0
+                            || (cur.1 - veh_st.last_sent.1).abs() > 1e-4
+                            || (cur.2 - veh_st.last_sent.2).abs() > 1e-4
+                            || (cur.3 - veh_st.last_sent.3).abs() > 1e-4;
+                        if changed {
+                            veh_st.last_sent = cur;
+                            if let Some(tx) = &self.cmd {
+                                let _ = tx.send(RtCmd::SetVehicle {
+                                    index: vehicle_index,
+                                    manual: cur.0,
+                                    throttle: cur.1,
+                                    steering: cur.2,
+                                    braking: cur.3,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if !init.controls.is_empty() && (left || right) {
+                let ci = self.active_control.min(init.controls.len() - 1);
+                let ctrl_id = init.controls[ci].id;
+                let dir = if right { 1.0 } else { -1.0 };
+                if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
+                    let span = (cst.max - cst.min).max(1e-6);
+                    cst.value = (cst.value + dir * span * 0.35 * dt).clamp(cst.min, cst.max);
+                    cst.manual = true;
+                    let val = cst.value;
+                    if let Some(tx) = &self.cmd {
+                        let _ = tx.send(RtCmd::SetControl { id: ctrl_id, manual: true, value: val });
+                    }
+                }
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) -> RtUiAction {
+        let mut action = RtUiAction::None;
+        let running = self.is_running();
+        let dark = ui.visuals().dark_mode;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            if running {
+                let (icon, label) = if self.paused { (ic::PLAY, "Resume") } else { (ic::PAUSE, "Pause") };
+                if ui.add(icons::button(icon, label)).on_hover_text("Pause / Resume simulation (P)").clicked() {
+                    self.paused = !self.paused;
+                    self.send_cmd(RtCmd::SetPaused(self.paused));
+                }
+                if ui.add(icons::button(ic::RELOAD, "Reset")).on_hover_text("Reset simulation to t = 0 (R)").clicked() {
+                    self.send_cmd(RtCmd::Reset);
+                    self.history.clear();
+                    for st in &mut self.veh_inputs {
+                        st.throttle = 0.0;
+                        st.steering = 0.0;
+                        st.braking = 0.0;
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Speed").small().weak());
+                for &sp in &[0.25, 0.5, 1.0, 2.0] {
+                    let sel = (self.speed - sp).abs() < 1e-3;
+                    let txt = if sp == 1.0 { "1×".to_string() } else if sp == 2.0 { "2×".to_string() } else { format!("{sp}×") };
+                    if ui.selectable_label(sel, txt).clicked() {
+                        self.speed = sp;
+                        self.send_cmd(RtCmd::SetSpeed(sp));
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop").color(Color32::WHITE))).fill(Color32::from_rgb(175, 58, 52)))
+                    .on_hover_text("Stop real-time simulation (you can still save results afterward)")
+                    .clicked()
+                {
+                    action = RtUiAction::StopRequested { save: false };
+                }
+                if ui
+                    .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Stop & Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
+                    .on_hover_text("Stop and transfer recorded time-series and 3D animation frames into the Results view")
+                    .clicked()
+                {
+                    action = RtUiAction::StopRequested { save: true };
+                }
+            } else {
+                if ui
+                    .add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, Color32::WHITE), RichText::new("Relaunch Live").color(Color32::WHITE).strong())).fill(Color32::from_rgb(45, 115, 185)))
+                    .clicked()
+                {
+                    action = RtUiAction::LaunchRequested;
+                }
+                if self.last_result.is_some()
+                    && ui
+                        .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
+                        .on_hover_text("Transfer the stopped real-time recording (time-series and 3D animation frames) into the Results view")
+                        .clicked()
+                {
+                    action = RtUiAction::SaveResults;
+                }
+            }
+
+            ui.separator();
+            ui.toggle_value(&mut self.show_plots, (icons::atom(ic::CHART), "Live Plots")).on_hover_text("Toggle the rolling live-plots drawer");
+            if self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty()) {
+                ui.toggle_value(&mut self.show_hud, (icons::atom(ic::VEHICLE), "HUD")).on_hover_text("Toggle the vehicle telemetry HUD overlay");
+            }
+
+            // Live status chips on the right
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(init) = &self.init {
+                    status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
+                }
+                if let Some(fr) = &self.frame {
+                    status_chip(ui, &format!("{:.0} FPS", fr.fps), ui.visuals().text_color(), dark);
+                    status_chip(ui, &format!("step: {:.2} ms", fr.step_ms), ui.visuals().text_color(), dark);
+                    let rtf_col = if fr.rtf >= 0.9 {
+                        if dark { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) }
+                    } else if fr.rtf >= 0.6 {
+                        theme::warn(dark)
+                    } else {
+                        theme::error(dark)
+                    };
+                    status_chip(ui, &format!("RTF: {:.2}×", fr.rtf), rtf_col, dark);
+                    status_chip(ui, &format!("t = {:.2} s", fr.sim_time), ui.visuals().strong_text_color(), dark);
+                }
+            });
+        });
+
+        action
+    }
+
+    fn warning_banner(&mut self, ui: &mut egui::Ui) {
+        let slow = self.frame.as_ref().is_some_and(|f| f.slow_warning);
+        let risk = self.assessment.as_ref().map(|a| &a.risk);
+        let has_risk = matches!(risk, Some(RtRisk::Moderate | RtRisk::High | RtRisk::Unsupported));
+        if !slow && !has_risk {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let is_high = slow || matches!(risk, Some(RtRisk::High | RtRisk::Unsupported));
+        let accent = if is_high { theme::error(dark) } else { theme::warn(dark) };
+        let bg = if dark {
+            if is_high { Color32::from_rgba_unmultiplied(120, 35, 30, 75) } else { Color32::from_rgba_unmultiplied(120, 85, 25, 75) }
+        } else if is_high {
+            Color32::from_rgba_unmultiplied(240, 195, 190, 140)
+        } else {
+            Color32::from_rgba_unmultiplied(245, 225, 175, 150)
+        };
+
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, ic::WARNING, 15.0, accent);
+                    if slow {
+                        let rtf = self.frame.as_ref().map(|f| f.rtf).unwrap_or(0.0);
+                        ui.label(RichText::new(format!("Running slower than real time ({rtf:.2}×) — try lowering target speed or simplifying the model.")).color(accent).strong());
+                    } else if let Some(a) = &self.assessment {
+                        ui.label(RichText::new(&a.summary).color(accent).strong());
+                    }
+                    if let Some(a) = &self.assessment
+                        && !a.warnings.is_empty()
+                    {
+                        let lbl = if self.show_warnings_detail { "Hide details" } else { "Details" };
+                        if ui.small_button(lbl).clicked() {
+                            self.show_warnings_detail = !self.show_warnings_detail;
+                        }
+                    }
+                });
+                if self.show_warnings_detail
+                    && let Some(a) = &self.assessment
+                {
+                    ui.add_space(3.0);
+                    for w in &a.warnings {
+                        let wc = match w.level {
+                            RtRisk::High | RtRisk::Unsupported => theme::error(dark),
+                            RtRisk::Moderate => theme::warn(dark),
+                            RtRisk::Low => ui.visuals().text_color(),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("• {}:", w.title)).color(wc).small().strong());
+                            ui.label(RichText::new(&w.detail).small());
+                        });
+                    }
+                }
+            });
+    }
+
+    fn left_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(init) = self.init.as_ref() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                ui.spinner();
+                ui.label(RichText::new("Assembling real-time model…").weak());
+            });
+            return;
+        };
+
+        // Snapshot metadata so we can mutate `self.veh_inputs`, `self.ctrl_inputs`, `self.view3d` freely
+        let vehicles: Vec<(usize, u32, String, bool)> = init.vehicles.iter().map(|v| (v.index, v.comp_id, v.comp_name.clone(), v.is_tracked)).collect();
+        let controls: Vec<(usize, String, String, String, f64)> = init.controls.iter().map(|c| (c.id, c.comp_name.clone(), c.label.clone(), c.unit.clone(), c.initial)).collect();
+        let channels: Vec<(String, String, String)> = init.channels.clone();
+
+        egui::ScrollArea::vertical().id_salt("rt_left_scroll").show(ui, |ui| {
+            // ---- Vehicle Drive Section ----
+            if !vehicles.is_empty() {
+                ui.horizontal(|ui| {
+                    icons::show(ui, ic::VEHICLE, 16.0, theme::accent(ui.visuals().dark_mode));
+                    ui.label(RichText::new("Vehicle Drive").strong());
+                });
+                ui.add_space(4.0);
+
+                if vehicles.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Keyboard:").small().weak());
+                        for (vi, (_, _, name, _)) in vehicles.iter().enumerate() {
+                            if ui.selectable_label(self.active_vehicle == vi, name).clicked() {
+                                self.active_vehicle = vi;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                for (vi, (veh_idx, comp_id, comp_name, is_tracked)) in vehicles.iter().enumerate() {
+                    let mut cmds: Vec<RtCmd> = Vec::new();
+                    if let Some(st) = self.veh_inputs.get_mut(vi) {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(comp_name).strong());
+                                if *is_tracked {
+                                    ui.label(RichText::new("(tracked)").small().weak());
+                                }
+                            });
+
+                            // [Manual Drive | Model Driver]
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(st.manual, "Manual Drive").clicked() && !st.manual {
+                                    st.manual = true;
+                                    cmds.push(RtCmd::SetVehicle {
+                                        index: *veh_idx,
+                                        manual: true,
+                                        throttle: st.throttle,
+                                        steering: st.steering,
+                                        braking: st.braking,
+                                    });
+                                }
+                                if ui.selectable_label(!st.manual, "Model Driver").clicked() && st.manual {
+                                    st.manual = false;
+                                    cmds.push(RtCmd::SetVehicle {
+                                        index: *veh_idx,
+                                        manual: false,
+                                        throttle: st.throttle,
+                                        steering: st.steering,
+                                        braking: st.braking,
+                                    });
+                                }
+                            });
+
+                            // Drive mode [D] [N] [R]
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Gear:").small().weak());
+                                for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
+                                    if ui.selectable_label(st.drive_mode == mode, RichText::new(lbl).strong()).clicked() {
+                                        st.drive_mode = mode;
+                                        cmds.push(RtCmd::SetVehicleDriveMode { index: *veh_idx, mode });
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let following = self.view3d.follow && self.view3d.track == Some(*comp_id);
+                                    if ui.selectable_label(following, if following { "Follow" } else { "Free Orbit" }).on_hover_text("Toggle camera tracking on this vehicle").clicked() {
+                                        if following {
+                                            self.view3d.follow = false;
+                                        } else {
+                                            self.view3d.follow = true;
+                                            self.view3d.track = Some(*comp_id);
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(st.manual, |ui| {
+                                let mut slider_changed = false;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Throttle").small());
+                                    if ui.add(egui::Slider::new(&mut st.throttle, 0.0..=1.0).max_decimals(2)).changed() {
+                                        st.kb_throttle = false;
+                                        slider_changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Steering").small());
+                                    if ui.add(egui::Slider::new(&mut st.steering, -1.0..=1.0).max_decimals(2)).on_hover_text("+1 = Left, -1 = Right").changed() {
+                                        st.kb_steer = false;
+                                        slider_changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Brake   ").small());
+                                    if ui.add(egui::Slider::new(&mut st.braking, 0.0..=1.0).max_decimals(2)).changed() {
+                                        st.kb_brake = false;
+                                        slider_changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Center Steer").clicked() {
+                                        st.steering = 0.0;
+                                        st.kb_steer = false;
+                                        slider_changed = true;
+                                    }
+                                    if ui.small_button("Release Pedals").on_hover_text("Release throttle and brake (X)").clicked() {
+                                        st.throttle = 0.0;
+                                        st.braking = 0.0;
+                                        st.kb_throttle = false;
+                                        st.kb_brake = false;
+                                        slider_changed = true;
+                                    }
+                                });
+                                if slider_changed {
+                                    st.last_sent = (st.manual, st.throttle, st.steering, st.braking);
+                                    cmds.push(RtCmd::SetVehicle {
+                                        index: *veh_idx,
+                                        manual: st.manual,
+                                        throttle: st.throttle,
+                                        steering: st.steering,
+                                        braking: st.braking,
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    for c in cmds {
+                        self.send_cmd(c);
+                    }
+                    ui.add_space(4.0);
+                }
+
+                ui.label(RichText::new("WASD / Arrows: Drive · Space: Brake · P: Pause · R: Reset").small().weak());
+                ui.add_space(8.0);
+                ui.separator();
+            }
+
+            // ---- Live Controls Section ----
+            if !controls.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    icons::show(ui, ic::SETTINGS, 15.0, theme::accent(ui.visuals().dark_mode));
+                    ui.label(RichText::new("Live Controls").strong());
+                });
+                if vehicles.is_empty() {
+                    ui.label(RichText::new("Use A/D or Left/Right to nudge the selected control.").small().weak());
+                }
+                ui.add_space(4.0);
+
+                for (ci, (ctrl_id, comp_name, label, unit, initial)) in controls.iter().enumerate() {
+                    let mut cmd_to_send: Option<RtCmd> = None;
+                    if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if vehicles.is_empty() {
+                                    let active = self.active_control == ci;
+                                    if ui.selectable_label(active, RichText::new(format!("{comp_name}: {label}")).strong()).clicked() {
+                                        self.active_control = ci;
+                                    }
+                                } else {
+                                    ui.label(RichText::new(format!("{comp_name}: {label}")).strong());
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
+                                    cst.manual = true;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                }
+                                if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
+                                    cst.manual = false;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                }
+                                if ui.small_button("0").on_hover_text("Set to zero").clicked() {
+                                    cst.value = 0.0_f64.clamp(cst.min, cst.max);
+                                    cst.manual = true;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                }
+                                if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
+                                    cst.value = 1.0;
+                                    cst.manual = true;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                }
+                                if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
+                                    cst.value = *initial;
+                                    cst.manual = true;
+                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                }
+                                ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
+                            });
+                            if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
+                                cst.manual = true;
+                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                            }
+                            if cst.show_range {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("min").small().weak());
+                                    ui.add(egui::DragValue::new(&mut cst.min).speed(0.1));
+                                    ui.label(RichText::new("max").small().weak());
+                                    ui.add(egui::DragValue::new(&mut cst.max).speed(0.1));
+                                    if cst.max <= cst.min {
+                                        cst.max = cst.min + 1e-3;
+                                    }
+                                    cst.value = cst.value.clamp(cst.min, cst.max);
+                                });
+                            }
+                        });
+                    }
+                    if let Some(c) = cmd_to_send {
+                        self.send_cmd(c);
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.add_space(6.0);
+                ui.separator();
+            }
+
+            // ---- Output Channels Selector ----
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, ic::CHART, 15.0, theme::accent(ui.visuals().dark_mode));
+                ui.label(RichText::new(format!("Output Channels ({})", self.selected_channels.len())).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.selected_channels.is_empty() && ui.small_button("Clear").clicked() {
+                        self.selected_channels.clear();
+                    }
+                });
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.channel_filter).hint_text("filter channels…").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+
+            let flt = self.channel_filter.to_lowercase();
+            let mut by_comp: BTreeMap<&str, Vec<(usize, &str, &str)>> = BTreeMap::new();
+            for (idx, (comp, name, unit)) in channels.iter().enumerate() {
+                if !flt.is_empty() && !comp.to_lowercase().contains(&flt) && !name.to_lowercase().contains(&flt) {
+                    continue;
+                }
+                by_comp.entry(comp.as_str()).or_default().push((idx, name.as_str(), unit.as_str()));
+            }
+            for list in by_comp.values_mut() {
+                list.sort_by(|a, b| a.1.cmp(b.1));
+            }
+            for (comp, list) in by_comp {
+                let any_sel = list.iter().any(|(idx, _, _)| self.selected_channels.contains(idx));
+                egui::CollapsingHeader::new(RichText::new(comp).strong())
+                    .id_salt(("rt_ch_grp", comp))
+                    .default_open(any_sel || !flt.is_empty())
+                    .show(ui, |ui| {
+                        for (idx, name, unit) in list {
+                            let mut checked = self.selected_channels.contains(&idx);
+                            let lbl = if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
+                            if ui.checkbox(&mut checked, lbl).changed() {
+                                if checked {
+                                    self.selected_channels.push(idx);
+                                } else {
+                                    self.selected_channels.retain(|x| *x != idx);
+                                }
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
+    fn bottom_plots_drawer(&mut self, ui: &mut egui::Ui) {
+        let Some(init) = &self.init else {
+            ui.label(RichText::new("Waiting for simulation data…").weak());
+            return;
+        };
+
+        // Header bar
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Live Outputs").strong());
+            ui.separator();
+            ui.label(RichText::new("Window:").small().weak());
+            for &w in &[5.0, 10.0, 20.0, 30.0] {
+                if ui.selectable_label((self.window_s - w).abs() < 0.1, format!("{w:.0}s")).clicked() {
+                    self.window_s = w;
+                }
+            }
+            if ui.small_button("Clear history").clicked() {
+                self.history.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
+                    self.show_plots = false;
+                }
+            });
+        });
+
+        // Live Numeric Readouts strip
+        if !self.selected_channels.is_empty() {
+            let latest = self.frame.as_ref().map(|f| f.sample.as_slice());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
+                for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+                    let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                    let col = viewkit::pal(trace_i);
+                    let val_txt = latest
+                        .and_then(|s| s.get(ch_idx).copied())
+                        .map(|v| fmt_unit(v, unit))
+                        .unwrap_or_else(|| "–".into());
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.5, col);
+                                ui.label(RichText::new(format!("{comp}: {name}")).small().weak());
+                                ui.label(RichText::new(val_txt).monospace().small().strong());
+                            });
+                        });
+                }
+            });
+            ui.add_space(2.0);
+        }
+
+        if self.selected_channels.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Select output channels on the left to plot them live.").weak());
+            });
+            return;
+        }
+
+        let t_now = self.frame.as_ref().map(|f| f.sim_time).unwrap_or(0.0);
+        let t_lo = (t_now - self.window_s).max(0.0);
+        let t_hi = t_lo + self.window_s;
+
+        Plot::new("rt_live_plot")
+            .legend(Legend::default())
+            .allow_scroll(false)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .x_axis_label("t [s]")
+            .show(ui, |pu| {
+                pu.set_plot_bounds_x(t_lo..=t_hi);
+                for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+                    let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                    let label = if unit.is_empty() {
+                        format!("{comp}: {name}")
+                    } else {
+                        format!("{comp}: {name} [{unit}]")
+                    };
+                    let pts: Vec<[f64; 2]> = self
+                        .history
+                        .iter()
+                        .filter(|(t, _)| *t >= t_lo - 0.1)
+                        .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t, v]))
+                        .collect();
+                    pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
+                }
+            });
+    }
+
+    fn center_viewport(&mut self, ui: &mut egui::Ui) {
+        let (Some(init), Some(frame)) = (&self.init, &self.frame) else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Initializing real-time physics engine…").weak());
+                });
+            });
+            return;
+        };
+
+        // Compact 3D viewport toolbar
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.view3d.show_ground, "ground");
+            ui.checkbox(&mut self.view3d.show_names, "labels");
+            ui.checkbox(&mut self.view3d.show_axes, "axes");
+            ui.checkbox(&mut self.view3d.show_glyphs, "glyphs");
+            self.view3d.follow_menu(ui, "rt_follow", &init.visuals);
+            if ui.small_button("Fit").clicked() {
+                self.view3d.fitted = false;
+            }
+        });
+
+        let vp_rect = ui.available_rect_before_wrap();
+        let opts = DrawOpts {
+            reference: self.reference_snap.as_ref(),
+            animating: !self.paused,
+            overlay: String::new(),
+            hint: if init.vehicles.is_empty() {
+                Some("drag: orbit · scroll: zoom · double-click: fit".into())
+            } else {
+                Some(String::new())
+            },
+            ..Default::default()
+        };
+        self.view3d.show(ui, &init.visuals, &frame.snap, &opts);
+        // Clicking the 3D viewport clears keyboard focus from side-panel widgets so driving keys
+        // (WASD / Arrows / Space / X) always go straight to the vehicle.
+        if ui.input(|i| i.pointer.primary_pressed()) && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| vp_rect.contains(p))) {
+            if let Some(id) = ui.ctx().memory(|m| m.focused()) {
+                ui.ctx().memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+
+        // Game-style vehicle HUD overlay painted over the 3D viewport
+        if self.show_hud && !frame.vehicles.is_empty() {
+            let vi = self.active_vehicle.min(frame.vehicles.len() - 1);
+            let telem = &frame.vehicles[vi];
+            let drive_mode = self.veh_inputs.get(vi).map(|s| s.drive_mode).unwrap_or(0);
+            paint_vehicle_hud(ui, vp_rect, telem, drive_mode);
+        }
+    }
+}
+
+fn send_vehicle_cmd(cmd: Option<&Sender<RtCmd>>, vehicle_index: usize, st: &mut VehicleInputState) {
+    let cur = (st.manual, st.throttle, st.steering, st.braking);
+    let changed = cur.0 != st.last_sent.0
+        || (cur.1 - st.last_sent.1).abs() > 1e-4
+        || (cur.2 - st.last_sent.2).abs() > 1e-4
+        || (cur.3 - st.last_sent.3).abs() > 1e-4;
+    if changed {
+        st.last_sent = cur;
+        if let Some(tx) = cmd {
+            let _ = tx.send(RtCmd::SetVehicle {
+                index: vehicle_index,
+                manual: cur.0,
+                throttle: cur.1,
+                steering: cur.2,
+                braking: cur.3,
+            });
+        }
+    }
+}
+
+fn status_chip(ui: &mut egui::Ui, text: &str, color: Color32, dark: bool) {
+    let fill = if dark { Color32::from_gray(32) } else { Color32::from_gray(236) };
+    let stroke = if dark { Color32::from_gray(55) } else { Color32::from_gray(205) };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).monospace().small().color(color));
+        });
+}
+
+/// Auto-selects up to 4 informative output channels when a real-time session becomes ready.
+fn auto_select_channels(init: &RtInit) -> Vec<usize> {
+    let mut picked = Vec::new();
+    let mut pick_matching = |needle: &str| {
+        if picked.len() >= 4 {
+            return;
+        }
+        if let Some(i) = init
+            .channels
+            .iter()
+            .enumerate()
+            .position(|(idx, (_, name, _))| !picked.contains(&idx) && name.to_lowercase() == needle)
+        {
+            picked.push(i);
+        }
+    };
+
+    if !init.vehicles.is_empty() {
+        for n in ["speed", "steering input", "engine speed", "lateral acceleration", "longitudinal acceleration", "throttle input"] {
+            pick_matching(n);
+        }
+    } else {
+        let mut seen_comps: HashSet<&str> = HashSet::new();
+        // 1. Prefer primary feedback channels of live-controllable components (e.g. Motor: speed)
+        for ctrl in &init.controls {
+            if picked.len() >= 2 {
+                break;
+            }
+            for kw in ["speed", "speed reference", "angle", "position", "torque", "force", "output", "temperature", "pressure", "voltage"] {
+                if let Some(idx) = init.channels.iter().enumerate().position(|(i, (comp, name, _))| {
+                    !picked.contains(&i)
+                        && comp == &ctrl.comp_name
+                        && name.to_lowercase() == kw
+                }) {
+                    picked.push(idx);
+                    seen_comps.insert(init.channels[idx].0.as_str());
+                    break;
+                }
+            }
+        }
+        // 2. Prefer magnitude / rotational speed channels across distinct components (avoids
+        //    picking 3 zero linear velocities of a spinning gear/wheel before its angular speed)
+        for kw in ["angular speed", "speed |v|", "speed", "omega", "angle", "torque", "force", "position"] {
+            for (idx, (comp, name, _)) in init.channels.iter().enumerate() {
+                if picked.len() >= 4 {
+                    break;
+                }
+                if !picked.contains(&idx)
+                    && !seen_comps.contains(comp.as_str())
+                    && name.to_lowercase().contains(kw)
+                {
+                    picked.push(idx);
+                    seen_comps.insert(comp.as_str());
+                }
+            }
+        }
+        // 3. Fallback across all components for any remaining velocity/motion channels
+        for kw in ["angular speed", "speed", "omega", "velocity", "angle", "position", "torque", "force"] {
+            for (idx, (_, name, _)) in init.channels.iter().enumerate() {
+                if picked.len() >= 4 {
+                    break;
+                }
+                if !picked.contains(&idx) && name.to_lowercase().contains(kw) {
+                    picked.push(idx);
+                }
+            }
+        }
+    }
+
+    for idx in 0..init.channels.len() {
+        if picked.len() >= 4 {
+            break;
+        }
+        if !picked.contains(&idx) {
+            picked.push(idx);
+        }
+    }
+    picked
+}
+
+/// Paints a translucent game-style vehicle telemetry HUD onto the 3D viewport.
+fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode: i32) {
+    if rect.width() < 260.0 || rect.height() < 150.0 {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let painter = ui.painter_at(rect);
+    let bg = if dark { Color32::from_rgba_unmultiplied(16, 19, 24, 210) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 225) };
+    let border = if dark { Color32::from_rgba_unmultiplied(90, 105, 125, 130) } else { Color32::from_rgba_unmultiplied(150, 160, 175, 160) };
+    let tc = if dark { Color32::from_gray(240) } else { Color32::from_gray(25) };
+    let weak = if dark { Color32::from_gray(165) } else { Color32::from_gray(95) };
+    let bar_bg = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 28) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 25) };
+
+    let pad = 12.0;
+
+    // ---- Bottom-left: Speed, Gear, RPM bar, G-forces ----
+    let card_w = 210.0;
+    let card_h = 104.0;
+    let bl = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.bottom() - card_h - pad), Vec2::new(card_w, card_h));
+    painter.rect_filled(bl, CornerRadius::same(8), bg);
+    painter.rect_stroke(bl, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let kmh = t.speed_mps.abs() * 3.6;
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 8.0), Align2::LEFT_TOP, format!("{kmh:5.1}"), FontId::monospace(26.0), tc);
+    painter.text(Pos2::new(bl.left() + 94.0, bl.top() + 19.0), Align2::LEFT_TOP, "km/h", FontId::proportional(12.0), weak);
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 38.0), Align2::LEFT_TOP, format!("{} m/s", fmt2(t.speed_mps)), FontId::monospace(11.0), weak);
+
+    // Gear badge
+    let gear_str = match drive_mode {
+        1 => "N".to_string(),
+        2 => "R".to_string(),
+        _ if t.gear < 0 => "R".to_string(),
+        _ if t.gear == 0 => "D".to_string(),
+        _ => format!("D{}", t.gear),
+    };
+    let gear_rect = Rect::from_min_size(Pos2::new(bl.right() - 46.0, bl.top() + 10.0), Vec2::new(34.0, 30.0));
+    let gear_col = if drive_mode == 2 || t.gear < 0 {
+        Color32::from_rgb(230, 120, 60)
+    } else if drive_mode == 1 {
+        weak
+    } else {
+        theme::accent(dark)
+    };
+    painter.rect_filled(gear_rect, CornerRadius::same(5), gear_col.gamma_multiply(0.22));
+    painter.rect_stroke(gear_rect, CornerRadius::same(5), Stroke::new(1.2, gear_col), StrokeKind::Inside);
+    painter.text(gear_rect.center(), Align2::CENTER_CENTER, gear_str, FontId::monospace(15.0), gear_col);
+
+    // RPM bar
+    let rpm_frac = (t.engine_rpm.max(0.0) / 7000.0).clamp(0.0, 1.0) as f32;
+    let rpm_bar = Rect::from_min_size(Pos2::new(bl.left() + 12.0, bl.top() + 58.0), Vec2::new(card_w - 24.0, 10.0));
+    painter.rect_filled(rpm_bar, CornerRadius::same(3), bar_bg);
+    let rpm_col = if rpm_frac > 0.8 {
+        Color32::from_rgb(235, 75, 65)
+    } else if rpm_frac > 0.6 {
+        Color32::from_rgb(235, 175, 60)
+    } else {
+        Color32::from_rgb(80, 175, 240)
+    };
+    painter.rect_filled(Rect::from_min_size(rpm_bar.min, Vec2::new(rpm_bar.width() * rpm_frac, rpm_bar.height())), CornerRadius::same(3), rpm_col);
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 72.0), Align2::LEFT_TOP, format!("{:.0} rpm", t.engine_rpm.max(0.0)), FontId::monospace(11.0), tc);
+    painter.text(
+        Pos2::new(bl.right() - 12.0, bl.top() + 72.0),
+        Align2::RIGHT_TOP,
+        format!("{:.2}g / {:.2}g", t.a_long / 9.81, t.a_lat / 9.81),
+        FontId::monospace(10.5),
+        weak,
+    );
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 87.0), Align2::LEFT_TOP, format!("{} N·m", fmt2(t.engine_torque)), FontId::monospace(10.5), weak);
+
+    // ---- Bottom-right: Pedals (Throttle / Brake) & Steering bar ----
+    let br_w = 176.0;
+    let br_h = 84.0;
+    let br = Rect::from_min_size(Pos2::new(rect.right() - br_w - pad, rect.bottom() - br_h - pad), Vec2::new(br_w, br_h));
+    painter.rect_filled(br, CornerRadius::same(8), bg);
+    painter.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let bar_h = 46.0;
+    let bar_y = br.top() + 10.0;
+    // Throttle vertical bar (green)
+    let thr_r = Rect::from_min_size(Pos2::new(br.left() + 16.0, bar_y), Vec2::new(16.0, bar_h));
+    let thr_f = t.throttle.clamp(0.0, 1.0) as f32;
+    painter.rect_filled(thr_r, CornerRadius::same(3), bar_bg);
+    painter.rect_filled(Rect::from_min_max(Pos2::new(thr_r.left(), thr_r.bottom() - bar_h * thr_f), thr_r.max), CornerRadius::same(3), Color32::from_rgb(75, 200, 110));
+    painter.text(Pos2::new(thr_r.center().x, thr_r.bottom() + 4.0), Align2::CENTER_TOP, "THR", FontId::monospace(9.5), weak);
+
+    // Brake vertical bar (red)
+    let brk_r = Rect::from_min_size(Pos2::new(br.left() + 44.0, bar_y), Vec2::new(16.0, bar_h));
+    let brk_f = t.braking.clamp(0.0, 1.0) as f32;
+    painter.rect_filled(brk_r, CornerRadius::same(3), bar_bg);
+    painter.rect_filled(Rect::from_min_max(Pos2::new(brk_r.left(), brk_r.bottom() - bar_h * brk_f), brk_r.max), CornerRadius::same(3), Color32::from_rgb(235, 80, 70));
+    painter.text(Pos2::new(brk_r.center().x, brk_r.bottom() + 4.0), Align2::CENTER_TOP, "BRK", FontId::monospace(9.5), weak);
+
+    // Steering horizontal bar (+1 = left, -1 = right)
+    let st_r = Rect::from_min_size(Pos2::new(br.left() + 74.0, bar_y + 18.0), Vec2::new(88.0, 10.0));
+    painter.rect_filled(st_r, CornerRadius::same(3), bar_bg);
+    let mid_x = st_r.center().x;
+    let st_val = t.steering.clamp(-1.0, 1.0) as f32;
+    // +1 left -> moves left of center; -1 right -> moves right of center
+    let ind_x = mid_x - st_val * (st_r.width() * 0.5);
+    let fill_r = Rect::from_min_max(Pos2::new(mid_x.min(ind_x), st_r.top()), Pos2::new(mid_x.max(ind_x), st_r.bottom()));
+    painter.rect_filled(fill_r, CornerRadius::same(2), theme::accent(dark));
+    painter.line_segment([Pos2::new(mid_x, st_r.top() - 2.0), Pos2::new(mid_x, st_r.bottom() + 2.0)], Stroke::new(1.2, weak));
+    painter.text(Pos2::new(st_r.left(), st_r.top() - 4.0), Align2::LEFT_BOTTOM, "L", FontId::monospace(9.5), weak);
+    painter.text(Pos2::new(st_r.right(), st_r.top() - 4.0), Align2::RIGHT_BOTTOM, "R", FontId::monospace(9.5), weak);
+    painter.text(Pos2::new(mid_x, st_r.bottom() + 6.0), Align2::CENTER_TOP, format!("STEER {:+.2}", t.steering), FontId::monospace(9.5), weak);
+
+    // ---- Bottom-center: compact keybind legend pill ----
+    if rect.width() >= 660.0 {
+        let legend = "WASD / Arrows: Drive  •  Space: Brake  •  X: Release  •  P: Pause  •  R: Reset";
+        let g = painter.layout_no_wrap(legend.to_string(), FontId::proportional(11.0), weak);
+        let pill = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - pad - 12.0), g.size() + Vec2::new(18.0, 8.0));
+        if pill.left() > bl.right() + 8.0 && pill.right() < br.left() - 8.0 {
+            painter.rect_filled(pill, CornerRadius::same(10), bg);
+            painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
+            painter.galley(pill.center() - g.size() * 0.5, g, weak);
+        }
+    }
+}

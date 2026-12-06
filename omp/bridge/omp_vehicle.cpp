@@ -112,6 +112,8 @@ struct VehicleBase {
     std::shared_ptr<ChDriver> driver;
     std::shared_ptr<ChFunction> f_throttle, f_steer, f_brake;
     DriverInputs inputs;
+    bool live_override = false;
+    DriverInputs live_inputs;
     int chassis = -1;
     std::vector<VisPart> parts;
     std::vector<std::shared_ptr<ChTire>> tires;
@@ -121,7 +123,12 @@ struct VehicleBase {
     double aero_cd = 0, aero_area = 0, aero_rho = 1.225;
 
     void Sync(double t) {
-        if (driver) {
+        if (live_override) {
+            inputs.m_throttle = ChClamp(live_inputs.m_throttle, 0.0, 1.0);
+            inputs.m_steering = ChClamp(live_inputs.m_steering, -1.0, 1.0);
+            inputs.m_braking = ChClamp(live_inputs.m_braking, 0.0, 1.0);
+            inputs.m_clutch = ChClamp(live_inputs.m_clutch, 0.0, 1.0);
+        } else if (driver) {
             driver->Synchronize(t);
             inputs = driver->GetInputs();
         } else {
@@ -796,6 +803,36 @@ int omp_vehicle_set_aero(OmpSys* s, int vehicle, double cd, double area, double 
     vb.aero_cd = cd;
     vb.aero_area = area;
     vb.aero_rho = rho;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_vehicle_set_inputs(OmpSys* s, int vehicle, int enable, double throttle, double steering, double braking) {
+    OMP_TRY
+    auto& vb = GetVeh(s, vehicle);
+    vb.live_override = (enable != 0);
+    vb.live_inputs.m_throttle = ChClamp(throttle, 0.0, 1.0);
+    vb.live_inputs.m_steering = ChClamp(steering, -1.0, 1.0);
+    vb.live_inputs.m_braking = ChClamp(braking, 0.0, 1.0);
+    vb.live_inputs.m_clutch = 0.0;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_vehicle_set_drive_mode(OmpSys* s, int vehicle, int mode) {
+    OMP_TRY
+    auto& vb = GetVeh(s, vehicle);
+    auto pt = vb.Veh().GetPowertrainAssembly();
+    auto tr = pt ? pt->GetTransmission() : nullptr;
+    auto at = std::dynamic_pointer_cast<ChAutomaticTransmission>(tr);
+    if (!at)
+        return 1;
+    ChAutomaticTransmission::DriveMode dm = ChAutomaticTransmission::DriveMode::FORWARD;
+    if (mode == 1)
+        dm = ChAutomaticTransmission::DriveMode::NEUTRAL;
+    else if (mode == 2)
+        dm = ChAutomaticTransmission::DriveMode::REVERSE;
+    at->SetDriveMode(dm);
     return 0;
     OMP_CATCH(-1)
 }

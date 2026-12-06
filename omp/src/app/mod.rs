@@ -1552,8 +1552,7 @@ impl eframe::App for OmpApp {
                                 .on_hover_text("Show or hide the Component Library panel");
                             ui.separator();
                             let r = ui.toggle_value(&mut d.canvas.edit_conn, (icons::atom(ic::LINK), "Edit connections")).on_hover_text(
-                                "Click a component, then another one, to connect them (the interfaces are chosen automatically, or in a popup when several fit). \
-                                 The line attaches to the facing sides of the two boxes. Click a line to edit its interfaces.",
+                                "Connect components, add/move/delete wire control points, and right-click segments to allow free-angle (non-orthogonal) alignment or snap back to horizontal/vertical.",
                             );
                             if r.changed() {
                                 d.canvas.pick = None;
@@ -1759,11 +1758,17 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
             }
         }
     }
-    ui.label(RichText::new(format!("{} bend point(s) — drag the line to add one; double-click one, or click it and press Del, to remove it", cn.pts.len())).small().weak());
+    let free_note = if cn.free_segs.is_empty() {
+        String::new()
+    } else {
+        format!(", {} free-angle segment(s)", cn.free_segs.len())
+    };
+    ui.label(RichText::new(format!("{} bend point(s){free_note} — drag H/V segments in default mode, or use Edit connections to add/move points and toggle free angles", cn.pts.len())).small().weak());
     let mut delete = false;
     ui.horizontal(|ui| {
-        if !cn.pts.is_empty() && ui.button("Straighten").clicked() {
+        if (!cn.pts.is_empty() || !cn.free_segs.is_empty()) && ui.button("Reset to right-angle").clicked() {
             cn.pts.clear();
+            cn.free_segs.clear();
             changed = true;
         }
         delete = ui.add(icons::button(ic::TRASH, "Delete connection")).clicked();

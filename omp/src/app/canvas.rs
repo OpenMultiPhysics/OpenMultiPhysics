@@ -1,10 +1,11 @@
 //! Model map: a 2D canvas on which components are placed and their interfaces wired together.
-//! Connections are straight line segments through optional control points: drag anywhere
-//! on a line to insert a control point and move it, double-click a control point to remove it.
+//! Connections use right-angle horizontal/vertical routing by default: drag any segment up/down
+//! or left/right to adjust its route. Enter "Edit connections" mode to insert/move/delete control
+//! points and unlock individual segments as non-orthogonal (free angle).
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use omp::library::{self, Domain, Side};
-use omp::model::{InterfacePlace, InterfaceRef, Project};
+use omp::model::{Connection, InterfacePlace, InterfaceRef, Project};
 use std::collections::HashMap;
 use omp::validate::Issue;
 
@@ -29,8 +30,29 @@ enum Drag {
     Move(u32),
     MoveNote(usize),
     Wire(InterfaceRef, Pos2),
-    /// control point `1` of connection `0`
-    Ctrl(usize, usize),
+    /// control point `k` of connection `ci` (edit-connections mode only)
+    Ctrl {
+        ci: usize,
+        k: usize,
+        prev_horiz: bool,
+        next_horiz: bool,
+        moved: bool,
+    },
+    /// dragging a segment in edit-connections mode to insert and pull a new control point
+    InsertCtrl {
+        ci: usize,
+        seg: usize,
+        start_screen: Pos2,
+        inserted: Option<usize>,
+    },
+    /// sliding an orthogonal segment up/down or left/right in default right-angle mode
+    Seg {
+        ci: usize,
+        seg: usize,
+        pts_pair: Option<(usize, usize)>,
+        horizontal: bool,
+        moved: bool,
+    },
     /// resizing a component box from its bottom-right corner
     Resize(u32),
     /// drawing a connection from a component (its interface is chosen on release)
@@ -315,8 +337,10 @@ pub struct Canvas {
     pub selected: Option<Selection>,
     /// the "Model info" side panel is wanted (shown while nothing is selected)
     pub show_info: bool,
-    /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected
+    /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected (edit-connections mode)
     bend: Option<(usize, usize)>,
+    /// segment right-clicked for the context menu: (connection, segment, projected canvas pos)
+    ctx_seg: Option<(usize, usize, Pos2)>,
     pub placing: Option<&'static str>,
     drag: Drag,
     pub message: Option<String>,
@@ -359,6 +383,7 @@ impl Default for Canvas {
             selected: None,
             show_info: true,
             bend: None,
+            ctx_seg: None,
             placing: None,
             drag: Drag::None,
             message: None,
@@ -432,6 +457,7 @@ impl Canvas {
     pub fn reset_transient(&mut self) {
         self.drag = Drag::None;
         self.bend = None;
+        self.ctx_seg = None;
         self.pick = None;
         self.pending = None;
         self.multi.clear();
@@ -667,39 +693,98 @@ pub fn facing_sides(a: Rect, b: Rect) -> (Side, Side) {
     }
 }
 
-/// Canvas points where each connection leaves its two boxes: at the interfaces, at the stored side
-/// anchors, or (auto sides) on the facing sides, spread evenly when several lines share a side.
-pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
+/// True if `side` exits horizontally (left or right).
+fn side_is_h(side: Side) -> bool {
+    matches!(side, Side::Left | Side::Right)
+}
+
+/// Outward unit normal for a box side (canvas/screen coordinates).
+fn side_outward(side: Side) -> Vec2 {
+    match side {
+        Side::Left => Vec2::new(-1.0, 0.0),
+        Side::Right => Vec2::new(1.0, 0.0),
+        Side::Top => Vec2::new(0.0, -1.0),
+        Side::Bottom => Vec2::new(0.0, 1.0),
+    }
+}
+
+/// Converts an interface outward direction vector into its box side, falling back to the nearest side.
+fn dir_to_side(dir: Vec2, r: Rect, p: Pos2) -> Side {
+    if dir.x < -0.5 {
+        Side::Left
+    } else if dir.x > 0.5 {
+        Side::Right
+    } else if dir.y < -0.5 {
+        Side::Top
+    } else if dir.y > 0.5 {
+        Side::Bottom
+    } else {
+        nearest_side(r, p).side
+    }
+}
+
+/// Preferred box side facing a waypoint `q`, favoring straight alignment when `q` projects onto the box.
+fn side_toward_pt(r: Rect, q: Pos2) -> Side {
+    let in_x = q.x >= r.left() - 2.0 && q.x <= r.right() + 2.0;
+    let in_y = q.y >= r.top() - 2.0 && q.y <= r.bottom() + 2.0;
+    if in_x && !in_y {
+        return if q.y < r.center().y { Side::Top } else { Side::Bottom };
+    }
+    if in_y && !in_x {
+        return if q.x < r.center().x { Side::Left } else { Side::Right };
+    }
+    facing_sides(r, Rect::from_center_size(q, Vec2::ZERO)).0
+}
+
+/// Resolved canvas endpoints and exit sides `(pa, side_a, pb, side_b)` for each connection.
+fn conn_ends_and_sides(project: &Project) -> Vec<Option<(Pos2, Side, Pos2, Side)>> {
     let rects: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
-    let mut interface_pos: HashMap<(u32, &str), Pos2> = HashMap::new();
+    let mut interface_info: HashMap<(u32, &str), (Pos2, Vec2)> = HashMap::new();
     let interfaces: Vec<(u32, Vec<(String, Pos2, Domain, bool, Vec2)>)> = project.components.iter().map(|c| (c.id, interface_positions(c))).collect();
     for (id, ps) in &interfaces {
-        for (n, p, ..) in ps {
-            interface_pos.insert((*id, n.as_str()), *p);
+        for (n, p, _, _, dir) in ps {
+            interface_info.insert((*id, n.as_str()), (*p, *dir));
         }
     }
-    let mut out: Vec<Option<(Pos2, Pos2)>> = vec![None; project.connections.len()];
+    let mut out: Vec<Option<(Pos2, Side, Pos2, Side)>> = vec![None; project.connections.len()];
     // auto-side ends: (comp, side) → [(connection, end, sort key)]
     let mut groups: HashMap<(u32, u8), Vec<(usize, usize, f32)>> = HashMap::new();
     let mut sides: Vec<Option<(Side, Side)>> = vec![None; project.connections.len()];
     for (i, c) in project.connections.iter().enumerate() {
         let (Some(ra), Some(rb)) = (rects.get(&c.a.comp), rects.get(&c.b.comp)) else { continue };
-        let (Some(pa), Some(pb)) = (interface_pos.get(&(c.a.comp, c.a.interface.as_str())), interface_pos.get(&(c.b.comp, c.b.interface.as_str()))) else { continue };
+        let (Some((pa, dira)), Some((pb, dirb))) = (
+            interface_info.get(&(c.a.comp, c.a.interface.as_str())),
+            interface_info.get(&(c.b.comp, c.b.interface.as_str())),
+        ) else {
+            continue;
+        };
         if c.auto_sides {
             // with bend points, each end faces its nearest bend point
-            let ta = c.pts.first().map(|p| Rect::from_center_size(Pos2::new(p[0], p[1]), Vec2::ZERO)).unwrap_or(*rb);
-            let tb = c.pts.last().map(|p| Rect::from_center_size(Pos2::new(p[0], p[1]), Vec2::ZERO)).unwrap_or(*ra);
-            let sa = facing_sides(*ra, ta).0;
-            let sb = facing_sides(*rb, tb).0;
+            let (sa, ta_center) = match c.pts.first() {
+                Some(p) => {
+                    let q = Pos2::new(p[0], p[1]);
+                    (side_toward_pt(*ra, q), q)
+                }
+                None => (facing_sides(*ra, *rb).0, rb.center()),
+            };
+            let (sb, tb_center) = match c.pts.last() {
+                Some(p) => {
+                    let q = Pos2::new(p[0], p[1]);
+                    (side_toward_pt(*rb, q), q)
+                }
+                None => (facing_sides(*rb, *ra).0, ra.center()),
+            };
             sides[i] = Some((sa, sb));
             let key = |side: Side, other: Pos2| if matches!(side, Side::Left | Side::Right) { other.y } else { other.x };
-            groups.entry((c.a.comp, sa as u8)).or_default().push((i, 0, key(sa, ta.center())));
-            groups.entry((c.b.comp, sb as u8)).or_default().push((i, 1, key(sb, tb.center())));
-            out[i] = Some((ra.center(), rb.center()));
+            groups.entry((c.a.comp, sa as u8)).or_default().push((i, 0, key(sa, ta_center)));
+            groups.entry((c.b.comp, sb as u8)).or_default().push((i, 1, key(sb, tb_center)));
+            out[i] = Some((ra.center(), sa, rb.center(), sb));
         } else if let Some([ea, eb]) = c.ends {
-            out[i] = Some((side_point(*ra, ea.side, ea.order), side_point(*rb, eb.side, eb.order)));
+            out[i] = Some((side_point(*ra, ea.side, ea.order), ea.side, side_point(*rb, eb.side, eb.order), eb.side));
         } else {
-            out[i] = Some((*pa, *pb));
+            let sa = dir_to_side(*dira, *ra, *pa);
+            let sb = dir_to_side(*dirb, *rb, *pb);
+            out[i] = Some((*pa, sa, *pb, sb));
         }
     }
     for ((comp, _), mut v) in groups {
@@ -713,8 +798,10 @@ pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
             if let Some(o) = out[i].as_mut() {
                 if end == 0 {
                     o.0 = pt;
+                    o.1 = side;
                 } else {
-                    o.1 = pt;
+                    o.2 = pt;
+                    o.3 = side;
                 }
             }
         }
@@ -722,13 +809,622 @@ pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
     out
 }
 
-/// Outward unit normal for a box side (canvas/screen coordinates).
-fn side_outward(side: Side) -> Vec2 {
-    match side {
-        Side::Left => Vec2::new(-1.0, 0.0),
-        Side::Right => Vec2::new(1.0, 0.0),
-        Side::Top => Vec2::new(0.0, -1.0),
-        Side::Bottom => Vec2::new(0.0, 1.0),
+/// Canvas points where each connection leaves its two boxes: at the interfaces, at the stored side
+/// anchors, or (auto sides) on the facing sides, spread evenly when several lines share a side.
+pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
+    conn_ends_and_sides(project)
+        .into_iter()
+        .map(|e| e.map(|(pa, _, pb, _)| (pa, pb)))
+        .collect()
+}
+
+/// Resolved connection polyline in both canvas and screen coordinates.
+struct ConnPath {
+    /// Full polyline in canvas coordinates `[pa, ..., pb]`.
+    canvas: Vec<Pos2>,
+    /// Full polyline in screen coordinates `[pa, ..., pb]`.
+    screen: Vec<Pos2>,
+    /// True when interior vertices were auto-routed because `c.pts` was empty (not yet materialized).
+    is_virtual: bool,
+    domain: Domain,
+    sa: Side,
+    sb: Side,
+}
+
+/// Removes duplicate and collinear H/V interior points from a freshly routed orthogonal polyline.
+fn clean_ortho_raw(pa: Pos2, pts: Vec<[f32; 2]>, pb: Pos2) -> Vec<[f32; 2]> {
+    let mut full: Vec<[f32; 2]> = Vec::with_capacity(pts.len() + 2);
+    full.push([pa.x, pa.y]);
+    for q in pts {
+        let prev = *full.last().unwrap();
+        if (q[0] - prev[0]).abs() + (q[1] - prev[1]).abs() >= 0.5 {
+            full.push(q);
+        }
+    }
+    let prev = *full.last().unwrap();
+    if (pb.x - prev[0]).abs() + (pb.y - prev[1]).abs() >= 0.5 || full.len() == 1 {
+        full.push([pb.x, pb.y]);
+    } else {
+        *full.last_mut().unwrap() = [pb.x, pb.y];
+    }
+    let mut changed = true;
+    while changed && full.len() > 2 {
+        changed = false;
+        let mut next: Vec<[f32; 2]> = Vec::with_capacity(full.len());
+        next.push(full[0]);
+        for i in 1..full.len() - 1 {
+            let p0 = *next.last().unwrap();
+            let p1 = full[i];
+            let p2 = full[i + 1];
+            let same_x = (p0[0] - p1[0]).abs() < 0.5 && (p1[0] - p2[0]).abs() < 0.5;
+            let same_y = (p0[1] - p1[1]).abs() < 0.5 && (p1[1] - p2[1]).abs() < 0.5;
+            if same_x || same_y {
+                changed = true;
+            } else {
+                next.push(p1);
+            }
+        }
+        next.push(*full.last().unwrap());
+        full = next;
+    }
+    if full.len() <= 2 { vec![] } else { full[1..full.len() - 1].to_vec() }
+}
+
+/// Computes clean 90° right-angle interior waypoints from `(pa, sa)` to `(pb, sb)` without diagonals.
+fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Vec<[f32; 2]> {
+    const STUB: f32 = 20.0;
+    const EPS: f32 = 0.5;
+    if pa.distance(pb) < EPS {
+        return vec![];
+    }
+    let da = side_outward(sa);
+    let db = side_outward(sb);
+    let ah = side_is_h(sa);
+    let bh = side_is_h(sb);
+
+    let raw = if ah && bh {
+        if sa != sb && (pb.x - pa.x) * da.x > EPS {
+            if (pa.y - pb.y).abs() <= EPS {
+                vec![]
+            } else {
+                let mx = 0.5 * (pa.x + pb.x);
+                vec![[mx, pa.y], [mx, pb.y]]
+            }
+        } else if sa == sb {
+            let ext_x = if sa == Side::Right { pa.x.max(pb.x) + STUB } else { pa.x.min(pb.x) - STUB };
+            vec![[ext_x, pa.y], [ext_x, pb.y]]
+        } else {
+            // Opposite horizontal sides facing backward: detour cleanly around boxes
+            let x1 = pa.x + da.x * STUB;
+            let x2 = pb.x + db.x * STUB;
+            let mid_y = if ra.bottom() + 4.0 < rb.top() {
+                0.5 * (ra.bottom() + rb.top())
+            } else if rb.bottom() + 4.0 < ra.top() {
+                0.5 * (rb.bottom() + ra.top())
+            } else {
+                let top_y = ra.top().min(rb.top()) - STUB;
+                let bot_y = ra.bottom().max(rb.bottom()) + STUB;
+                let my = 0.5 * (pa.y + pb.y);
+                if (my - top_y).abs() <= (my - bot_y).abs() { top_y } else { bot_y }
+            };
+            vec![[x1, pa.y], [x1, mid_y], [x2, mid_y], [x2, pb.y]]
+        }
+    } else if !ah && !bh {
+        if sa != sb && (pb.y - pa.y) * da.y > EPS {
+            if (pa.x - pb.x).abs() <= EPS {
+                vec![]
+            } else {
+                let my = 0.5 * (pa.y + pb.y);
+                vec![[pa.x, my], [pb.x, my]]
+            }
+        } else if sa == sb {
+            let ext_y = if sa == Side::Bottom { pa.y.max(pb.y) + STUB } else { pa.y.min(pb.y) - STUB };
+            vec![[pa.x, ext_y], [pb.x, ext_y]]
+        } else {
+            // Opposite vertical sides facing backward: detour cleanly around boxes
+            let y1 = pa.y + da.y * STUB;
+            let y2 = pb.y + db.y * STUB;
+            let mid_x = if ra.right() + 4.0 < rb.left() {
+                0.5 * (ra.right() + rb.left())
+            } else if rb.right() + 4.0 < ra.left() {
+                0.5 * (rb.right() + ra.left())
+            } else {
+                let left_x = ra.left().min(rb.left()) - STUB;
+                let right_x = ra.right().max(rb.right()) + STUB;
+                let mx = 0.5 * (pa.x + pb.x);
+                if (mx - left_x).abs() <= (mx - right_x).abs() { left_x } else { right_x }
+            };
+            vec![[pa.x, y1], [mid_x, y1], [mid_x, y2], [pb.x, y2]]
+        }
+    } else if ah {
+        // A exits horizontally, B exits vertically
+        let a_fwd = (pb.x - pa.x) * da.x > EPS;
+        let b_fwd = (pa.y - pb.y) * db.y > EPS;
+        if a_fwd && b_fwd {
+            vec![[pb.x, pa.y]]
+        } else if a_fwd {
+            let y2 = pb.y + db.y * STUB;
+            let x_turn = if da.x > 0.0 && pa.x + 4.0 < rb.left() {
+                0.5 * (pa.x + rb.left())
+            } else if da.x < 0.0 && pa.x - 4.0 > rb.right() {
+                0.5 * (pa.x + rb.right())
+            } else if da.x > 0.0 {
+                pa.x.max(rb.right()) + STUB
+            } else {
+                pa.x.min(rb.left()) - STUB
+            };
+            vec![[x_turn, pa.y], [x_turn, y2], [pb.x, y2]]
+        } else if b_fwd {
+            let x1 = pa.x + da.x * STUB;
+            let y_turn = if db.y > 0.0 && pb.y + 4.0 < ra.top() {
+                0.5 * (pb.y + ra.top())
+            } else if db.y < 0.0 && pb.y - 4.0 > ra.bottom() {
+                0.5 * (pb.y + ra.bottom())
+            } else if db.y > 0.0 {
+                pb.y.max(ra.bottom()) + STUB
+            } else {
+                pb.y.min(ra.top()) - STUB
+            };
+            vec![[x1, pa.y], [x1, y_turn], [pb.x, y_turn]]
+        } else {
+            let x1 = pa.x + da.x * STUB;
+            let y2 = pb.y + db.y * STUB;
+            vec![[x1, pa.y], [x1, y2], [pb.x, y2]]
+        }
+    } else {
+        // A exits vertically, B exits horizontally: compute reversed and flip
+        let mut rev = ortho_route(pb, sb, pa, sa, rb, ra);
+        rev.reverse();
+        return rev;
+    };
+
+    clean_ortho_raw(pa, raw, pb)
+}
+
+/// Determines whether the segment `p0 -> p1` is closer to horizontal than vertical.
+fn is_seg_horiz_pts(p0: Pos2, p1: Pos2, fallback_side: Side) -> bool {
+    let dx = (p1.x - p0.x).abs();
+    let dy = (p1.y - p0.y).abs();
+    if dx + dy < 1.0 { side_is_h(fallback_side) } else { dy < dx }
+}
+
+/// Materializes an auto-routed virtual orthogonal path into `c.pts` before editing.
+fn materialize_virtual(c: &mut Connection, path: &ConnPath) {
+    if path.is_virtual && c.pts.is_empty() && path.canvas.len() > 2 {
+        c.pts = path.canvas[1..path.canvas.len() - 1].iter().map(|p| [p.x, p.y]).collect();
+    }
+}
+
+/// Materializes a connection (and inserts clean orthogonal exit/entry stubs if dragging a terminal segment)
+/// returning the pair `(pt_a, pt_b)` of interior `c.pts` indices to slide along the orthogonal axis.
+fn prepare_ortho_seg_drag(c: &mut Connection, path: &ConnPath, seg: usize, horizontal: bool) -> Option<(usize, usize)> {
+    materialize_virtual(c, path);
+    let pa = *path.canvas.first()?;
+    let pb = *path.canvas.last()?;
+    let n = c.pts.len();
+    if seg > n {
+        return None;
+    }
+    if seg > 0 && seg < n {
+        // Interior segment: move both bend endpoints directly
+        Some((seg - 1, seg))
+    } else if n == 0 {
+        // Single straight segment from pa to pb: create symmetric orthogonal dog-leg bridge
+        if horizontal {
+            let len = pb.x - pa.x;
+            let (sx_a, sx_b) = if len.abs() > 44.0 {
+                (pa.x + len.signum() * 16.0, pb.x - len.signum() * 16.0)
+            } else {
+                (pa.x + len * 0.25, pb.x - len * 0.25)
+            };
+            let y = 0.5 * (pa.y + pb.y);
+            c.pts = vec![[sx_a, pa.y], [sx_a, y], [sx_b, y], [sx_b, pb.y]];
+        } else {
+            let len = pb.y - pa.y;
+            let (sy_a, sy_b) = if len.abs() > 44.0 {
+                (pa.y + len.signum() * 16.0, pb.y - len.signum() * 16.0)
+            } else {
+                (pa.y + len * 0.25, pb.y - len * 0.25)
+            };
+            let x = 0.5 * (pa.x + pb.x);
+            c.pts = vec![[pa.x, sy_a], [x, sy_a], [x, sy_b], [pb.x, sy_b]];
+        }
+        Some((1, 2))
+    } else if seg == 0 {
+        // First segment (attached to pa): insert a 2-point dog-leg stub exiting pa
+        for s in &mut c.free_segs {
+            *s += 2;
+        }
+        if horizontal {
+            let len = c.pts[0][0] - pa.x;
+            let sx = if len.abs() > 28.0 {
+                pa.x + len.signum() * 16.0
+            } else if len.abs() >= 2.0 {
+                pa.x + len * 0.4
+            } else {
+                pa.x + side_outward(path.sa).x * 16.0
+            };
+            c.pts.insert(0, [sx, pa.y]);
+            c.pts.insert(1, [sx, pa.y]);
+        } else {
+            let len = c.pts[0][1] - pa.y;
+            let sy = if len.abs() > 28.0 {
+                pa.y + len.signum() * 16.0
+            } else if len.abs() >= 2.0 {
+                pa.y + len * 0.4
+            } else {
+                pa.y + side_outward(path.sa).y * 16.0
+            };
+            c.pts.insert(0, [pa.x, sy]);
+            c.pts.insert(1, [pa.x, sy]);
+        }
+        Some((1, 2))
+    } else {
+        // Last segment (attached to pb): insert a 2-point dog-leg stub entering pb
+        if horizontal {
+            let len = c.pts[n - 1][0] - pb.x;
+            let sx = if len.abs() > 28.0 {
+                pb.x + len.signum() * 16.0
+            } else if len.abs() >= 2.0 {
+                pb.x + len * 0.4
+            } else {
+                pb.x + side_outward(path.sb).x * 16.0
+            };
+            c.pts.push([sx, pb.y]);
+            c.pts.push([sx, pb.y]);
+        } else {
+            let len = c.pts[n - 1][1] - pb.y;
+            let sy = if len.abs() > 28.0 {
+                pb.y + len.signum() * 16.0
+            } else if len.abs() >= 2.0 {
+                pb.y + len * 0.4
+            } else {
+                pb.y + side_outward(path.sb).y * 16.0
+            };
+            c.pts.push([pb.x, sy]);
+            c.pts.push([pb.x, sy]);
+        }
+        Some((n - 1, n))
+    }
+}
+
+/// Removes zero-length and collinear interior bends whose incident segments are both orthogonal,
+/// keeping `c.free_segs` indices consistent.
+fn clean_ortho_connection(c: &mut Connection, pa: Pos2, pb: Pos2) {
+    loop {
+        let n = c.pts.len();
+        if n == 0 {
+            break;
+        }
+        let mut remove_idx = None;
+        for k in 0..n {
+            if c.is_seg_free(k) || c.is_seg_free(k + 1) {
+                continue;
+            }
+            let prev = if k == 0 { pa } else { Pos2::new(c.pts[k - 1][0], c.pts[k - 1][1]) };
+            let cur = Pos2::new(c.pts[k][0], c.pts[k][1]);
+            let next = if k + 1 == n { pb } else { Pos2::new(c.pts[k + 1][0], c.pts[k + 1][1]) };
+            let dup_prev = (cur.x - prev.x).abs() + (cur.y - prev.y).abs() < 1.0;
+            let dup_next = (next.x - cur.x).abs() + (next.y - cur.y).abs() < 1.0;
+            let same_x = (prev.x - cur.x).abs() < 0.5 && (cur.x - next.x).abs() < 0.5;
+            let same_y = (prev.y - cur.y).abs() < 0.5 && (cur.y - next.y).abs() < 0.5;
+            if dup_prev || dup_next || same_x || same_y {
+                remove_idx = Some(k);
+                break;
+            }
+        }
+        if let Some(k) = remove_idx {
+            c.remove_pt(k);
+        } else {
+            break;
+        }
+    }
+    c.prune_free_segs();
+}
+
+/// Keeps materialized orthogonal connections orthogonal when one or more components move or resize.
+fn sync_ortho_after_box_change(
+    project: &mut Project,
+    old_ends: &[Option<(Pos2, Side, Pos2, Side)>],
+    new_ends: &[Option<(Pos2, Side, Pos2, Side)>],
+    moved_ids: &[u32],
+    group_delta: Option<Vec2>,
+    clean: bool,
+) {
+    for (ci, c) in project.connections.iter_mut().enumerate() {
+        if c.pts.is_empty() {
+            continue;
+        }
+        let a_moved = moved_ids.contains(&c.a.comp);
+        let b_moved = moved_ids.contains(&c.b.comp);
+        if !a_moved && !b_moved {
+            continue;
+        }
+        if a_moved && b_moved
+            && let Some(d) = group_delta
+        {
+            for p in &mut c.pts {
+                p[0] += d.x;
+                p[1] += d.y;
+            }
+            continue;
+        }
+        let (Some((old_pa, old_sa, old_pb, old_sb)), Some((new_pa, _, new_pb, _))) =
+            (old_ends.get(ci).copied().flatten(), new_ends.get(ci).copied().flatten())
+        else {
+            continue;
+        };
+        if a_moved && !c.is_seg_free(0) {
+            let p0 = Pos2::new(c.pts[0][0], c.pts[0][1]);
+            let dx0 = (p0.x - old_pa.x).abs();
+            let dy0 = (p0.y - old_pa.y).abs();
+            let seg0_h = if dx0 + dy0 >= 1.5 {
+                dy0 < dx0
+            } else if c.pts.len() >= 2 {
+                let p1 = Pos2::new(c.pts[1][0], c.pts[1][1]);
+                let dx1 = (p1.x - p0.x).abs();
+                let dy1 = (p1.y - p0.y).abs();
+                if dx1 + dy1 >= 1.5 { dx1 < dy1 } else { side_is_h(old_sa) }
+            } else {
+                side_is_h(old_sa)
+            };
+            if seg0_h {
+                c.pts[0][1] = new_pa.y;
+            } else {
+                c.pts[0][0] = new_pa.x;
+            }
+        }
+        let last = c.pts.len() - 1;
+        if b_moved && !c.is_seg_free(c.pts.len()) {
+            let pl = Pos2::new(c.pts[last][0], c.pts[last][1]);
+            let dxl = (pl.x - old_pb.x).abs();
+            let dyl = (pl.y - old_pb.y).abs();
+            let segl_h = if dxl + dyl >= 1.5 {
+                dyl < dxl
+            } else if c.pts.len() >= 2 {
+                let pp = Pos2::new(c.pts[last - 1][0], c.pts[last - 1][1]);
+                let dxp = (pl.x - pp.x).abs();
+                let dyp = (pl.y - pp.y).abs();
+                if dxp + dyp >= 1.5 { dxp < dyp } else { side_is_h(old_sb) }
+            } else {
+                side_is_h(old_sb)
+            };
+            if segl_h {
+                c.pts[last][1] = new_pb.y;
+            } else {
+                c.pts[last][0] = new_pb.x;
+            }
+        }
+        if clean {
+            clean_ortho_connection(c, new_pa, new_pb);
+        }
+    }
+}
+
+/// Moves control point `k` in Edit Connections mode while preserving every adjacent non-free
+/// segment's horizontal/vertical orientation (moving freely along axes incident to free segments).
+fn move_ctrl_point(c: &mut Connection, k: usize, dx: f32, dy: f32, prev_horiz: bool, next_horiz: bool, pa: Pos2, pb: Pos2) {
+    let n = c.pts.len();
+    if k >= n {
+        return;
+    }
+    let full_pt = |c: &Connection, idx: usize| -> Pos2 {
+        if idx == 0 {
+            pa
+        } else if idx > c.pts.len() {
+            pb
+        } else {
+            Pos2::new(c.pts[idx - 1][0], c.pts[idx - 1][1])
+        }
+    };
+    let seg_is_h = |c: &Connection, seg: usize| -> bool {
+        if seg == k {
+            prev_horiz
+        } else if seg == k + 1 {
+            next_horiz
+        } else {
+            let p0 = full_pt(c, seg);
+            let p1 = full_pt(c, seg + 1);
+            (p1.y - p0.y).abs() < (p1.x - p0.x).abs()
+        }
+    };
+
+    // Axis 0 (x) is constrained by vertical orthogonal segments (`want_horiz = false`).
+    // Axis 1 (y) is constrained by horizontal orthogonal segments (`want_horiz = true`).
+    for (coord, delta, want_horiz) in [(0usize, dx, false), (1usize, dy, true)] {
+        if delta == 0.0 {
+            continue;
+        }
+        let prev_constr = !c.is_seg_free(k) && prev_horiz == want_horiz;
+        let next_constr = !c.is_seg_free(k + 1) && next_horiz == want_horiz;
+        if !prev_constr && !next_constr {
+            c.pts[k][coord] += delta;
+            continue;
+        }
+        let mut lo = k;
+        let mut hi = k;
+        let mut anchored = false;
+        if prev_constr {
+            let mut j = k;
+            loop {
+                if j == 0 {
+                    anchored = true;
+                    break;
+                }
+                lo = j - 1;
+                if !c.is_seg_free(j - 1) && seg_is_h(c, j - 1) == want_horiz {
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if next_constr {
+            let mut j = k;
+            loop {
+                if j + 1 >= n {
+                    anchored = true;
+                    break;
+                }
+                hi = j + 1;
+                if !c.is_seg_free(j + 2) && seg_is_h(c, j + 2) == want_horiz {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if !anchored {
+            for idx in lo..=hi {
+                c.pts[idx][coord] += delta;
+            }
+        }
+    }
+}
+
+/// Locks segment `seg` back to horizontal or vertical (whichever is closer) without breaking
+/// any adjacent orthogonal segments.
+fn snap_segment_orthogonal(c: &mut Connection, seg: usize, pa: Pos2, pb: Pos2) {
+    c.set_seg_free(seg, false);
+    let n = c.pts.len();
+    if n == 0 || seg > n {
+        // Single segment with empty `pts`: auto-orthogonal routing takes over automatically.
+        c.prune_free_segs();
+        return;
+    }
+    let full_pt = |pts: &[[f32; 2]], idx: usize| -> Pos2 {
+        if idx == 0 {
+            pa
+        } else if idx > pts.len() {
+            pb
+        } else {
+            Pos2::new(pts[idx - 1][0], pts[idx - 1][1])
+        }
+    };
+    let p0 = full_pt(&c.pts, seg);
+    let p1 = full_pt(&c.pts, seg + 1);
+    let snap_horiz = (p1.x - p0.x).abs() >= (p1.y - p0.y).abs();
+
+    if seg == 0 {
+        // First segment: pa is fixed, move c.pts[0]
+        let next_pt = full_pt(&c.pts, 2);
+        let old_p1 = p1;
+        if snap_horiz {
+            c.pts[0][1] = pa.y;
+            if !c.is_seg_free(1) && (c.pts[0][0] - next_pt.x).abs() > 0.5 && (c.pts[0][1] - next_pt.y).abs() > 0.5 {
+                c.insert_pt(1, [old_p1.x, next_pt.y]);
+            }
+        } else {
+            c.pts[0][0] = pa.x;
+            if !c.is_seg_free(1) && (c.pts[0][0] - next_pt.x).abs() > 0.5 && (c.pts[0][1] - next_pt.y).abs() > 0.5 {
+                c.insert_pt(1, [next_pt.x, old_p1.y]);
+            }
+        }
+    } else if seg == n {
+        // Last segment: pb is fixed, move c.pts[n - 1]
+        let prev_pt = full_pt(&c.pts, n - 1);
+        let old_p0 = p0;
+        if snap_horiz {
+            c.pts[n - 1][1] = pb.y;
+            if !c.is_seg_free(n - 1) && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5 {
+                c.insert_pt(n - 1, [old_p0.x, prev_pt.y]);
+            }
+        } else {
+            c.pts[n - 1][0] = pb.x;
+            if !c.is_seg_free(n - 1) && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5 {
+                c.insert_pt(n - 1, [prev_pt.x, old_p0.y]);
+            }
+        }
+    } else {
+        // Interior segment: move both c.pts[seg - 1] and c.pts[seg]
+        let prev_pt = full_pt(&c.pts, seg - 1);
+        let next_pt = full_pt(&c.pts, seg + 2);
+        let prev_ortho = !c.is_seg_free(seg - 1);
+        let next_ortho = !c.is_seg_free(seg + 1);
+        if snap_horiz {
+            let mut ty = ((0.5 * (p0.y + p1.y)) / 5.0).round() * 5.0;
+            if prev_ortho && (p0.y - prev_pt.y).abs() < 0.5 {
+                ty = prev_pt.y;
+            } else if next_ortho && (p1.y - next_pt.y).abs() < 0.5 {
+                ty = next_pt.y;
+            }
+            c.pts[seg - 1][1] = ty;
+            c.pts[seg][1] = ty;
+            // Insert elbows if an adjacent orthogonal segment was collinear on the snapped axis
+            let mut shifted = 0usize;
+            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5 {
+                c.insert_pt(seg - 1, [p0.x, prev_pt.y]);
+                shifted = 1;
+            }
+            let s_after = seg + shifted;
+            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5 {
+                c.insert_pt(s_after + 1, [p1.x, next_pt.y]);
+            }
+        } else {
+            let mut tx = ((0.5 * (p0.x + p1.x)) / 5.0).round() * 5.0;
+            if prev_ortho && (p0.x - prev_pt.x).abs() < 0.5 {
+                tx = prev_pt.x;
+            } else if next_ortho && (p1.x - next_pt.x).abs() < 0.5 {
+                tx = next_pt.x;
+            }
+            c.pts[seg - 1][0] = tx;
+            c.pts[seg][0] = tx;
+            let mut shifted = 0usize;
+            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5 {
+                c.insert_pt(seg - 1, [prev_pt.x, p0.y]);
+                shifted = 1;
+            }
+            let s_after = seg + shifted;
+            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5 {
+                c.insert_pt(s_after + 1, [next_pt.x, p1.y]);
+            }
+        }
+    }
+    clean_ortho_connection(c, pa, pb);
+}
+
+/// Removes control point `k` and keeps the `free_segs` invariant honest (if the merged segment
+/// becomes diagonal between remaining vertices, mark it free; if `pts` becomes empty, return to auto-ortho).
+fn delete_control_point(c: &mut Connection, k: usize, pa: Pos2, pb: Pos2) {
+    if k >= c.pts.len() {
+        return;
+    }
+    c.remove_pt(k);
+    if c.pts.is_empty() {
+        c.free_segs.clear();
+        return;
+    }
+    let p0 = if k == 0 { pa } else { Pos2::new(c.pts[k - 1][0], c.pts[k - 1][1]) };
+    let p1 = if k >= c.pts.len() { pb } else { Pos2::new(c.pts[k][0], c.pts[k][1]) };
+    if !c.is_seg_free(k) && (p1.x - p0.x).abs() > 1.0 && (p1.y - p0.y).abs() > 1.0 {
+        c.set_seg_free(k, true);
+    }
+}
+
+/// Paints a small diamond marker centered at `center` with half-diagonal `radius`.
+fn paint_diamond(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color32, stroke: Stroke) {
+    let pts = vec![
+        center + Vec2::new(0.0, -radius),
+        center + Vec2::new(radius, 0.0),
+        center + Vec2::new(0.0, radius),
+        center + Vec2::new(-radius, 0.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+}
+
+/// Paints a dashed overlay along segment `a -> b`.
+fn paint_dashed_seg(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let v = b - a;
+    let len = v.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = v / len;
+    let mut s = 0.0;
+    while s < len {
+        let e = (s + dash).min(len);
+        painter.line_segment([a + dir * s, a + dir * e], stroke);
+        s += dash + gap;
     }
 }
 
@@ -740,12 +1436,18 @@ impl Canvas {
         self.tidy_lines = on;
         let mut changed = false;
         if on {
+            let old_ends = conn_ends_and_sides(project);
             for c in &mut project.connections {
                 if !c.auto_sides || c.ends.is_some() {
                     c.auto_sides = true;
                     c.ends = None;
                     changed = true;
                 }
+            }
+            if changed {
+                let new_ends = conn_ends_and_sides(project);
+                let all_ids: Vec<u32> = project.components.iter().map(|c| c.id).collect();
+                sync_ortho_after_box_change(project, &old_ends, &new_ends, &all_ids, None, true);
             }
         } else {
             let ends = conn_points(project);
@@ -953,17 +1655,21 @@ impl Canvas {
         };
         let shift = ui.input(|i| i.modifiers.shift);
         let mut action: Option<Action> = None;
+        if !self.edit_conn {
+            self.bend = None;
+        }
 
-        // connection attachment points (canvas), computed first so rearranged interfaces
+        // connection attachment points + exit sides (canvas), computed first so rearranged interfaces
         // live at their actual attachment location(s) instead of leaving orphaned default-side dots
-        let ends = conn_points(project);
+        let ends_and_sides = conn_ends_and_sides(project);
+        let canvas_rects: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
         // interface screen positions
         let mut interfaces: Vec<(InterfaceRef, Pos2, Domain, bool, Vec2)> = vec![];
         {
             let mut has_default_conn: std::collections::HashSet<(u32, &str)> = Default::default();
             let mut rearranged_pts: HashMap<(u32, &str), Vec<Pos2>> = HashMap::new();
-            for (c, e) in project.connections.iter().zip(&ends) {
-                let Some((pa, pb)) = *e else { continue };
+            for (c, e) in project.connections.iter().zip(&ends_and_sides) {
+                let Some((pa, _, pb, _)) = *e else { continue };
                 if c.auto_sides || c.ends.is_some() {
                     for (r, pt) in [(&c.a, pa), (&c.b, pb)] {
                         let pts = rearranged_pts.entry((r.comp, r.interface.as_str())).or_default();
@@ -1019,33 +1725,52 @@ impl Canvas {
         // bottom-right corner handle of a box
         let hit_corner = |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.right_bottom().distance(p) < 9.0).map(|(id, _)| *id) };
         let find_interface = |r: &InterfaceRef| interfaces.iter().find(|x| &x.0 == r);
-        // connection polylines (screen)
-        let paths: Vec<Option<(Vec<Pos2>, Domain)>> = project
+        // connection polylines (canvas + screen): strictly orthogonal by default when `pts` is empty
+        let paths: Vec<Option<ConnPath>> = project
             .connections
             .iter()
-            .zip(&ends)
+            .zip(&ends_and_sides)
             .map(|(c, e)| {
                 let a = find_interface(&c.a)?;
                 find_interface(&c.b)?;
-                let (pa, pb) = (*e)?;
-                let mut v = vec![self.to_screen(origin, pa)];
-                v.extend(c.pts.iter().map(|p| self.to_screen(origin, Pos2::new(p[0], p[1]))));
-                v.push(self.to_screen(origin, pb));
-                Some((v, a.2))
+                let (pa, sa, pb, sb) = (*e)?;
+                let (ra, rb) = (*canvas_rects.get(&c.a.comp)?, *canvas_rects.get(&c.b.comp)?);
+                let is_virtual = c.pts.is_empty() && !c.is_seg_free(0);
+                let mut canvas = Vec::with_capacity(c.pts.len() + 6);
+                canvas.push(pa);
+                if is_virtual {
+                    for p in ortho_route(pa, sa, pb, sb, ra, rb) {
+                        canvas.push(Pos2::new(p[0], p[1]));
+                    }
+                } else {
+                    for p in &c.pts {
+                        canvas.push(Pos2::new(p[0], p[1]));
+                    }
+                }
+                canvas.push(pb);
+                let screen: Vec<Pos2> = canvas.iter().map(|&q| self.to_screen(origin, q)).collect();
+                Some(ConnPath { canvas, screen, is_virtual, domain: a.2, sa, sb })
             })
             .collect();
+        let edit_conn_now = self.edit_conn;
         let hit_ctrl = |p: Pos2| -> Option<(usize, usize)> {
+            if !edit_conn_now {
+                return None;
+            }
             paths.iter().enumerate().find_map(|(i, c)| {
-                let (pts, _) = c.as_ref()?;
-                (1..pts.len() - 1).find(|k| pts[*k].distance(p) < 7.0).map(|k| (i, k - 1))
+                let cp = c.as_ref()?;
+                if cp.screen.len() <= 2 {
+                    return None;
+                }
+                (1..cp.screen.len() - 1).find(|&k| cp.screen[k].distance(p) < 7.5).map(|k| (i, k - 1))
             })
         };
         let hit_conn = |p: Pos2| -> Option<(usize, usize, f32)> {
             paths.iter().enumerate().find_map(|(i, c)| {
-                let (pts, _) = c.as_ref()?;
-                pts.windows(2).enumerate().find_map(|(s, w)| {
+                let cp = c.as_ref()?;
+                cp.screen.windows(2).enumerate().find_map(|(s, w)| {
                     let (d, t) = seg_dist(p, w[0], w[1]);
-                    (d < 6.0).then_some((i, s, t))
+                    (d < 6.5).then_some((i, s, t))
                 })
             })
         };
@@ -1075,9 +1800,16 @@ impl Canvas {
                     // edit-connections mode: drag from anywhere on a box; otherwise from its border
                     self.drag = Drag::WireComp(id, p);
                 } else if let Some((ci, k)) = hit_ctrl(p) {
+                    // edit-connections mode only: grab an existing control point handle
                     self.selected = Some(Selection::Conn(ci));
                     self.bend = Some((ci, k));
-                    self.drag = Drag::Ctrl(ci, k);
+                    if let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                        && k + 2 < cp.canvas.len()
+                    {
+                        let prev_horiz = is_seg_horiz_pts(cp.canvas[k], cp.canvas[k + 1], cp.sa);
+                        let next_horiz = is_seg_horiz_pts(cp.canvas[k + 1], cp.canvas[k + 2], cp.sb);
+                        self.drag = Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: false };
+                    }
                 } else if let Some(id) = hit_comp(p) {
                     self.selected = Some(Selection::Comp(id));
                     if !self.multi.contains(&id) {
@@ -1085,13 +1817,19 @@ impl Canvas {
                     }
                     self.drag = Drag::Move(id);
                 } else if let Some((ci, seg, _)) = hit_conn(p) {
-                    // grabbing a line inserts a control point there
-                    let cp = self.to_canvas(origin, p);
-                    project.connections[ci].pts.insert(seg, [cp.x, cp.y]);
                     self.selected = Some(Selection::Conn(ci));
-                    self.bend = Some((ci, seg));
-                    self.drag = Drag::Ctrl(ci, seg);
-                    changed = true;
+                    if self.edit_conn {
+                        // edit-connections mode: dragging a segment inserts and pulls a new control point
+                        self.drag = Drag::InsertCtrl { ci, seg, start_screen: p, inserted: None };
+                    } else if !project.connections[ci].is_seg_free(seg)
+                        && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                        && seg + 1 < cp.canvas.len()
+                    {
+                        // default right-angle mode: slide orthogonal segment up/down or left/right
+                        let fallback = if seg == 0 { cp.sa } else { cp.sb };
+                        let horizontal = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
+                        self.drag = Drag::Seg { ci, seg, pts_pair: None, horizontal, moved: false };
+                    }
                 } else if let Some(i) = hit_note(p) {
                     self.selected = Some(Selection::Note(i));
                     self.drag = Drag::MoveNote(i);
@@ -1106,47 +1844,115 @@ impl Canvas {
         }
         if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
-            match &self.drag {
+            let zoom = self.zoom;
+            let pan = self.pan;
+            let mut cur_drag = std::mem::replace(&mut self.drag, Drag::None);
+            match &mut cur_drag {
                 Drag::Pan => self.pan += d,
                 Drag::Move(id) => {
-                    // a component of the multiple selection takes the others along
-                    let ids: Vec<u32> = if self.multi.contains(id) { self.multi.clone() } else { vec![*id] };
-                    for i in ids {
-                        if let Some(c) = project.comp_mut(i) {
-                            c.pos[0] += d.x / self.zoom;
-                            c.pos[1] += d.y / self.zoom;
-                            changed = true;
+                    if d != Vec2::ZERO {
+                        // a component of the multiple selection takes the others along
+                        let ids: Vec<u32> = if self.multi.contains(id) { self.multi.clone() } else { vec![*id] };
+                        let delta = Vec2::new(d.x / zoom, d.y / zoom);
+                        for &i in &ids {
+                            if let Some(c) = project.comp_mut(i) {
+                                c.pos[0] += delta.x;
+                                c.pos[1] += delta.y;
+                                changed = true;
+                            }
                         }
+                        let new_ends = conn_ends_and_sides(project);
+                        sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, &ids, Some(delta), false);
                     }
                 }
                 Drag::Resize(id) => {
                     // the box keeps its top-left corner; width and height change independently
-                    if let Some(c) = project.comp_mut(*id) {
+                    if d != Vec2::ZERO
+                        && let Some(c) = project.comp_mut(*id)
+                    {
                         let z = comp_size(c);
-                        let nw = (z.x + d.x / self.zoom).max(36.0);
-                        let nh = (z.y + d.y / self.zoom).max(30.0);
+                        let nw = (z.x + d.x / zoom).max(36.0);
+                        let nh = (z.y + d.y / zoom).max(30.0);
                         c.pos[0] += (nw - z.x) / 2.0;
                         c.pos[1] += (nh - z.y) / 2.0;
                         c.size = Some([nw, nh]);
                         changed = true;
+                        let new_ends = conn_ends_and_sides(project);
+                        sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, &[*id], None, false);
                     }
                 }
                 Drag::MoveNote(i) => {
                     if let Some(n) = project.notes.get_mut(*i) {
-                        n.pos[0] += d.x / self.zoom;
-                        n.pos[1] += d.y / self.zoom;
+                        n.pos[0] += d.x / zoom;
+                        n.pos[1] += d.y / zoom;
                         changed = true;
                     }
                 }
-                Drag::Ctrl(ci, k) => {
-                    if let Some(p) = project.connections.get_mut(*ci).and_then(|c| c.pts.get_mut(*k)) {
-                        p[0] += d.x / self.zoom;
-                        p[1] += d.y / self.zoom;
-                        changed = true;
+                Drag::Seg { ci, seg, pts_pair, horizontal, moved } => {
+                    if d != Vec2::ZERO {
+                        if pts_pair.is_none()
+                            && let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
+                        {
+                            *pts_pair = prepare_ortho_seg_drag(c, cp, *seg, *horizontal);
+                        }
+                        if let Some((pa_i, pb_i)) = *pts_pair
+                            && let Some(c) = project.connections.get_mut(*ci)
+                            && pa_i < c.pts.len()
+                            && pb_i < c.pts.len()
+                        {
+                            if *horizontal {
+                                let ny = c.pts[pa_i][1] + d.y / zoom;
+                                c.pts[pa_i][1] = ny;
+                                c.pts[pb_i][1] = ny;
+                            } else {
+                                let nx = c.pts[pa_i][0] + d.x / zoom;
+                                c.pts[pa_i][0] = nx;
+                                c.pts[pb_i][0] = nx;
+                            }
+                            *moved = true;
+                            changed = true;
+                        }
+                    }
+                }
+                Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved } => {
+                    if d != Vec2::ZERO
+                        && let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
+                    {
+                        materialize_virtual(c, cp);
+                        if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
+                            move_ctrl_point(c, *k, d.x / zoom, d.y / zoom, *prev_horiz, *next_horiz, pa, pb);
+                            *moved = true;
+                            changed = true;
+                        }
+                    }
+                }
+                Drag::InsertCtrl { ci, seg, start_screen, inserted } => {
+                    if let Some(p) = pointer {
+                        if inserted.is_none() && p.distance(*start_screen) > 3.0 {
+                            if let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref())) {
+                                materialize_virtual(c, cp);
+                                let cur_cp = ((p - origin - pan) / zoom).to_pos2();
+                                let idx = (*seg).min(c.pts.len());
+                                c.insert_pt(idx, [cur_cp.x, cur_cp.y]);
+                                c.set_seg_free(idx, true);
+                                c.set_seg_free(idx + 1, true);
+                                *inserted = Some(idx);
+                                self.bend = Some((*ci, idx));
+                                changed = true;
+                            }
+                        } else if let Some(k) = *inserted
+                            && d != Vec2::ZERO
+                            && let Some(pt) = project.connections.get_mut(*ci).and_then(|c| c.pts.get_mut(k))
+                        {
+                            pt[0] += d.x / zoom;
+                            pt[1] += d.y / zoom;
+                            changed = true;
+                        }
                     }
                 }
                 _ => {}
             }
+            self.drag = cur_drag;
         }
         if resp.drag_stopped() {
             let start_drag = std::mem::replace(&mut self.drag, Drag::None);
@@ -1164,6 +1970,7 @@ impl Canvas {
                     let target = hit_comp(p).filter(|id| *id != from_comp);
                     if let (Some(interface), None, None, Some(r)) = (&from_interface, on_interface, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p))) {
                         // released on (or next to) its own box: move the interface to the nearest side
+                        let wire_old_ends = conn_ends_and_sides(project);
                         let pl = nearest_side(r, p);
                         if let Some(c) = project.comp_mut(from_comp) {
                             c.interface_places.insert(interface.clone(), InterfacePlace { side: pl.side, order: pl.order });
@@ -1178,7 +1985,7 @@ impl Canvas {
                                 continue;
                             }
                             if conn.auto_sides {
-                                if let (Some((pa, pb)), Some(&ra), Some(&rb)) = (ends.get(ci).copied().flatten(), comp_box.get(&conn.a.comp), comp_box.get(&conn.b.comp)) {
+                                if let (Some((pa, _, pb, _)), Some(&ra), Some(&rb)) = (ends_and_sides.get(ci).copied().flatten(), comp_box.get(&conn.a.comp), comp_box.get(&conn.b.comp)) {
                                     let ea = if a_match { pl } else { nearest_side(ra, pa) };
                                     let eb = if b_match { pl } else { nearest_side(rb, pb) };
                                     conn.auto_sides = false;
@@ -1195,6 +2002,8 @@ impl Canvas {
                                 changed = true;
                             }
                         }
+                        let wire_new_ends = conn_ends_and_sides(project);
+                        sync_ortho_after_box_change(project, &wire_old_ends, &wire_new_ends, &[from_comp], None, true);
                         self.message = None;
                     } else if let Some(i) = on_interface {
                         // dropped on an interface: that interface is the other end
@@ -1256,31 +2065,69 @@ impl Canvas {
                 }
                 _ => {}
             }
-            self.drag = start_drag;
-            match self.drag {
+            match start_drag {
                 Drag::Move(id) => {
                     let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
-                    for i in ids {
+                    let snap_old_ends = conn_ends_and_sides(project);
+                    for &i in &ids {
                         if let Some(c) = project.comp_mut(i) {
                             c.pos[0] = (c.pos[0] / 10.0).round() * 10.0;
                             c.pos[1] = (c.pos[1] / 10.0).round() * 10.0;
                         }
                     }
+                    let snap_new_ends = conn_ends_and_sides(project);
+                    sync_ortho_after_box_change(project, &snap_old_ends, &snap_new_ends, &ids, None, true);
                 }
                 Drag::Resize(id) => {
+                    let snap_old_ends = conn_ends_and_sides(project);
                     if let Some(c) = project.comp_mut(id)
                         && let Some(z) = c.size.as_mut() {
                             z[0] = (z[0] / 4.0).round() * 4.0;
                             z[1] = (z[1] / 4.0).round() * 4.0;
                         }
+                    let snap_new_ends = conn_ends_and_sides(project);
+                    sync_ortho_after_box_change(project, &snap_old_ends, &snap_new_ends, &[id], None, true);
                 }
-                Drag::Ctrl(ci, k) => {
-                    // snap, and drop control points that ended up on the straight line
-                    if let Some(c) = project.connections.get_mut(ci)
-                        && let Some(p) = c.pts.get_mut(k) {
-                            p[0] = (p[0] / 5.0).round() * 5.0;
-                            p[1] = (p[1] / 5.0).round() * 5.0;
+                Drag::Seg { ci, pts_pair: Some((pa_i, pb_i)), horizontal, moved: true, .. } => {
+                    let cur_ends = conn_ends_and_sides(project);
+                    if let (Some(c), Some((pa, _, pb, _))) = (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
+                        && pa_i < c.pts.len()
+                        && pb_i < c.pts.len()
+                    {
+                        let axis = if horizontal { 1 } else { 0 };
+                        let cur = c.pts[pa_i][axis];
+                        let mut target = (cur / 5.0).round() * 5.0;
+                        let port_a = if horizontal { pa.y } else { pa.x };
+                        let port_b = if horizontal { pb.y } else { pb.x };
+                        if (cur - port_a).abs() < 4.0 {
+                            target = port_a;
+                        } else if (cur - port_b).abs() < 4.0 {
+                            target = port_b;
                         }
+                        c.pts[pa_i][axis] = target;
+                        c.pts[pb_i][axis] = target;
+                        clean_ortho_connection(c, pa, pb);
+                        changed = true;
+                    }
+                }
+                Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: true } => {
+                    let cur_ends = conn_ends_and_sides(project);
+                    if let (Some(c), Some((pa, _, pb, _))) = (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
+                        && k < c.pts.len()
+                    {
+                        let sx = (c.pts[k][0] / 5.0).round() * 5.0;
+                        let sy = (c.pts[k][1] / 5.0).round() * 5.0;
+                        move_ctrl_point(c, k, sx - c.pts[k][0], sy - c.pts[k][1], prev_horiz, next_horiz, pa, pb);
+                        clean_ortho_connection(c, pa, pb);
+                        changed = true;
+                    }
+                }
+                Drag::InsertCtrl { ci, inserted: Some(k), .. } => {
+                    if let Some(p) = project.connections.get_mut(ci).and_then(|c| c.pts.get_mut(k)) {
+                        p[0] = (p[0] / 5.0).round() * 5.0;
+                        p[1] = (p[1] / 5.0).round() * 5.0;
+                        changed = true;
+                    }
                 }
                 _ => {}
             }
@@ -1289,8 +2136,40 @@ impl Canvas {
         if resp.double_clicked()
             && let Some(p) = resp.interact_pointer_pos() {
                 if let Some((ci, k)) = hit_ctrl(p) {
-                    project.connections[ci].pts.remove(k);
-                    changed = true;
+                    // edit-connections mode only: double-click handle deletes control point
+                    if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref())) {
+                        materialize_virtual(c, cp);
+                        if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
+                            delete_control_point(c, k, pa, pb);
+                            self.bend = None;
+                            changed = true;
+                        }
+                    }
+                } else if self.edit_conn
+                    && hit_comp(p).is_none()
+                    && let Some((ci, seg, t)) = hit_conn(p)
+                {
+                    // edit-connections mode: double-click a segment inserts a control point right on it
+                    if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref()))
+                        && seg + 1 < cp.canvas.len()
+                    {
+                        materialize_virtual(c, cp);
+                        let w0 = cp.canvas[seg];
+                        let w1 = cp.canvas[seg + 1];
+                        let proj = w0 + (w1 - w0) * t;
+                        let pt = if c.is_seg_free(seg) {
+                            [(proj.x / 5.0).round() * 5.0, (proj.y / 5.0).round() * 5.0]
+                        } else if is_seg_horiz_pts(w0, w1, cp.sa) {
+                            [(proj.x / 5.0).round() * 5.0, w0.y]
+                        } else {
+                            [w0.x, (proj.y / 5.0).round() * 5.0]
+                        };
+                        let idx = seg.min(c.pts.len());
+                        c.insert_pt(idx, pt);
+                        self.selected = Some(Selection::Conn(ci));
+                        self.bend = Some((ci, idx));
+                        changed = true;
+                    }
                 } else if let Some(id) = hit_comp(p).filter(|id| project.comp(*id).is_some_and(|c| c.sub.is_some())) {
                     // double-click on a subassembly block: open its inside
                     action = Some(Action::Enter(id));
@@ -1309,6 +2188,9 @@ impl Canvas {
         if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
+                if resp.secondary_clicked() {
+                    self.ctx_seg = None;
+                }
                 if resp.clicked() {
                     self.info = None;
                 }
@@ -1379,8 +2261,15 @@ impl Canvas {
                     self.selected = Some(Selection::Conn(ci));
                     // a double-click has just removed the point under the pointer
                     self.bend = Some((ci, k)).filter(|_| !resp.double_clicked());
-                } else if let Some((i, _, _)) = hit_conn(p) {
+                } else if let Some((i, seg, t)) = hit_conn(p) {
                     self.selected = Some(Selection::Conn(i));
+                    if resp.secondary_clicked()
+                        && let Some(cp) = paths.get(i).and_then(|x| x.as_ref())
+                        && seg + 1 < cp.canvas.len()
+                    {
+                        let proj = cp.canvas[seg] + (cp.canvas[seg + 1] - cp.canvas[seg]) * t;
+                        self.ctx_seg = Some((i, seg, proj));
+                    }
                 } else if resp.clicked() {
                     self.selected = None;
                     self.multi.clear();
@@ -1406,6 +2295,8 @@ impl Canvas {
                     self.pick = None;
                 } else if self.edit_conn {
                     self.edit_conn = false;
+                    self.bend = None;
+                    self.ctx_seg = None;
                 } else {
                     self.placing = None;
                     self.placing_sub = None;
@@ -1420,7 +2311,7 @@ impl Canvas {
         let mut delete = false;
         let mut disconnect = None;
         if del && resp.hovered() {
-            delete_bend = self.selected_bend(project);
+            delete_bend = self.selected_bend_in(project, &paths);
             delete = delete_bend.is_none();
         }
         resp.context_menu(|ui| match self.selected.clone() {
@@ -1537,21 +2428,91 @@ impl Canvas {
                 }
             }
             Some(Selection::Conn(i)) => {
-                if let Some(b) = self.selected_bend(project)
-                    && ui.button("Delete bend point").clicked() {
+                if self.edit_conn {
+                    if let Some(b) = self.selected_bend_in(project, &paths)
+                        && b.0 == i
+                        && ui.button("Delete control point").clicked()
+                    {
                         delete_bend = Some(b);
                         ui.close();
                     }
-                if ui.button("Straighten (remove control points)").clicked() {
-                    if let Some(c) = project.connections.get_mut(i) {
-                        c.pts.clear();
-                        changed = true;
+                    if let Some((ci, seg, proj)) = self.ctx_seg
+                        && ci == i
+                    {
+                        let is_free = project.connections.get(i).is_some_and(|c| c.is_seg_free(seg));
+                        let toggle_lbl = if is_free {
+                            "Snap segment to horizontal/vertical"
+                        } else {
+                            "Allow non-orthogonal (free angle)"
+                        };
+                        if ui.button(toggle_lbl).clicked() {
+                            if let (Some(c), Some(cp)) = (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref())) {
+                                materialize_virtual(c, cp);
+                                if is_free {
+                                    if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
+                                        snap_segment_orthogonal(c, seg, pa, pb);
+                                    }
+                                } else {
+                                    c.set_seg_free(seg, true);
+                                }
+                                self.ctx_seg = None;
+                                changed = true;
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Add control point here").clicked() {
+                            if let (Some(c), Some(cp)) = (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref()))
+                                && seg + 1 < cp.canvas.len()
+                            {
+                                materialize_virtual(c, cp);
+                                let w0 = cp.canvas[seg];
+                                let w1 = cp.canvas[seg + 1];
+                                let pt = if c.is_seg_free(seg) {
+                                    [(proj.x / 5.0).round() * 5.0, (proj.y / 5.0).round() * 5.0]
+                                } else if is_seg_horiz_pts(w0, w1, cp.sa) {
+                                    [(proj.x / 5.0).round() * 5.0, w0.y]
+                                } else {
+                                    [w0.x, (proj.y / 5.0).round() * 5.0]
+                                };
+                                let idx = seg.min(c.pts.len());
+                                c.insert_pt(idx, pt);
+                                self.bend = Some((i, idx));
+                                self.ctx_seg = None;
+                                changed = true;
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
                     }
-                    ui.close();
-                }
-                if ui.button("Delete connection").clicked() {
-                    delete = true;
-                    ui.close();
+                    if ui.button("Reset connection to right-angle").clicked() {
+                        if let Some(c) = project.connections.get_mut(i) {
+                            c.pts.clear();
+                            c.free_segs.clear();
+                            self.bend = None;
+                            self.ctx_seg = None;
+                            changed = true;
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Delete connection").clicked() {
+                        delete = true;
+                        ui.close();
+                    }
+                } else {
+                    if project.connections.get(i).is_some_and(|c| !c.pts.is_empty() || !c.free_segs.is_empty())
+                        && ui.button("Reset connection to right-angle").clicked()
+                    {
+                        if let Some(c) = project.connections.get_mut(i) {
+                            c.pts.clear();
+                            c.free_segs.clear();
+                            changed = true;
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Delete connection").clicked() {
+                        delete = true;
+                        ui.close();
+                    }
                 }
             }
             Some(Selection::Note(_)) => {
@@ -1598,9 +2559,53 @@ impl Canvas {
         // interface labels for side-attached lines on multi-interface boxes, painted over boxes
         // (point, direction into the line, box center, interface label, dimmed)
         let mut end_labels: Vec<(Pos2, Vec2, Pos2, String, bool)> = vec![];
-        let hover_conn = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_conn(p).map(|x| x.0) } else { None });
+        let hover_ctrl = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_ctrl(p) } else { None });
+        let hover_seg = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() && hover_ctrl.is_none() { hit_conn(p) } else { None });
+        let hover_conn = hover_ctrl.map(|x| x.0).or_else(|| hover_seg.map(|x| x.0));
+        // cursor hints for active drags or segment/handle hover
+        match &self.drag {
+            Drag::Seg { horizontal, .. } => {
+                ui.ctx().set_cursor_icon(if *horizontal {
+                    egui::CursorIcon::ResizeVertical
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
+                });
+            }
+            Drag::Ctrl { .. } | Drag::InsertCtrl { .. } => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            Drag::None => {
+                if self.edit_conn {
+                    if hover_ctrl.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    } else if hover_seg.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                } else if let Some((ci, seg, _)) = hover_seg
+                    && project.connections.get(ci).is_some_and(|c| !c.is_seg_free(seg))
+                    && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                    && seg + 1 < cp.canvas.len()
+                {
+                    let fallback = if seg == 0 { cp.sa } else { cp.sb };
+                    let horiz = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
+                    ui.ctx().set_cursor_icon(if horiz {
+                        egui::CursorIcon::ResizeVertical
+                    } else {
+                        egui::CursorIcon::ResizeHorizontal
+                    });
+                }
+            }
+            _ => {}
+        }
+        let free_accent = if dark { Color32::from_rgb(245, 175, 65) } else { Color32::from_rgb(215, 125, 20) };
+        let active_drag_seg = match &self.drag {
+            Drag::Seg { ci, seg, pts_pair, .. } => Some((*ci, pts_pair.map(|(a, _)| a + 1).unwrap_or(*seg))),
+            _ => None,
+        };
         for (i, c) in paths.iter().enumerate() {
-            let Some((pts, dom)) = c else { continue };
+            let Some(cp) = c else { continue };
+            let pts = &cp.screen;
+            let dom = cp.domain;
             let sel = self.selected == Some(Selection::Conn(i));
             let conn = &project.connections[i];
             let a_match = !search_active || matched_ids.contains(&conn.a.comp);
@@ -1622,8 +2627,20 @@ impl Canvas {
             };
             let col = if conn_dim_t > 0.0 { dim_color(base_col, bg, conn_dim_t) } else { base_col };
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
+            // subtle hover highlight on draggable orthogonal segment in default mode
+            if !self.edit_conn {
+                let hl_seg = active_drag_seg
+                    .filter(|(ci, _)| *ci == i)
+                    .map(|(_, s)| s)
+                    .or_else(|| hover_seg.filter(|(ci, s, _)| *ci == i && !conn.is_seg_free(*s)).map(|(_, s, _)| s));
+                if let Some(s) = hl_seg
+                    && s + 1 < pts.len()
+                {
+                    painter.line_segment([pts[s], pts[s + 1]], Stroke::new(w + 1.4, col));
+                }
+            }
             // lines attached to a box side: label the interface on multi-interface boxes (dot is drawn via `interfaces`)
-            if (conn.auto_sides || conn.ends.is_some()) && self.zoom > 0.55 {
+            if (conn.auto_sides || conn.ends.is_some()) && self.zoom > 0.55 && pts.len() >= 2 {
                 for (end, r, q) in [(0usize, &conn.a, pts[1]), (1, &conn.b, pts[pts.len() - 2])] {
                     let multi = project.comp(r.comp).map(|c| library::interfaces_of(c).len() > 1).unwrap_or(false);
                     if !multi {
@@ -1635,13 +2652,60 @@ impl Canvas {
                     end_labels.push((at, (q - at).normalized(), center, r.interface.clone(), end_dim));
                 }
             }
-            if sel || hover_conn == Some(i) {
-                let bend = self.selected_bend(project);
-                for (k, p) in pts[1..pts.len() - 1].iter().enumerate() {
-                    let picked = bend == Some((i, k));
-                    let r = Rect::from_center_size(*p, Vec2::splat(if picked { 10.0 } else { 7.0 }));
-                    painter.rect_filled(r, 1.0, if picked { Color32::WHITE } else { col });
-                    painter.rect_stroke(r, 1.0, Stroke::new(if picked { 2.0 } else { 1.0 }, if picked { text_col } else { bg }), StrokeKind::Inside);
+            // Edit Connections mode visual cues: free-angle segment badges + control-point handles
+            if self.edit_conn {
+                // Free-angle segment indicators (subtle dashed overlay on hover/select + diamond midpoint badge)
+                for &s in &conn.free_segs {
+                    if s + 1 < pts.len() {
+                        let seg_hov = hover_seg.is_some_and(|(ci, hs, _)| ci == i && hs == s);
+                        if sel || seg_hov {
+                            paint_dashed_seg(&painter, pts[s], pts[s + 1], Stroke::new((w * 0.75).max(1.5), free_accent), 6.0, 4.0);
+                        }
+                        let mid = pts[s] + (pts[s + 1] - pts[s]) * 0.5;
+                        let rad = if seg_hov || sel { 4.8 } else { 3.6 };
+                        paint_diamond(&painter, mid, rad, free_accent, Stroke::new(1.0, bg));
+                    }
+                }
+                if sel || hover_conn == Some(i) {
+                    // Hover preview dot on a segment indicating drag/double-click to insert a control point
+                    if let Some((ci, hs, t)) = hover_seg
+                        && ci == i
+                        && hs + 1 < pts.len()
+                    {
+                        let p_ins = pts[hs] + (pts[hs + 1] - pts[hs]) * t;
+                        painter.circle_filled(p_ins, 4.0, bg);
+                        painter.circle_stroke(p_ins, 4.0, Stroke::new(1.5, col));
+                    }
+                    let bend = self.selected_bend_in(project, &paths);
+                    for (k, p) in pts[1..pts.len() - 1].iter().enumerate() {
+                        let picked = bend == Some((i, k));
+                        let adj_free = !cp.is_virtual && (conn.is_seg_free(k) || conn.is_seg_free(k + 1));
+                        if adj_free {
+                            let rad = if picked { 6.5 } else { 4.8 };
+                            let fill = if picked { Color32::WHITE } else { free_accent };
+                            let edge = if picked { text_col } else { bg };
+                            paint_diamond(&painter, *p, rad, fill, Stroke::new(if picked { 2.0 } else { 1.2 }, edge));
+                        } else {
+                            let sz = if picked { 10.0 } else { 7.5 };
+                            let r = Rect::from_center_size(*p, Vec2::splat(sz));
+                            let fill = if picked {
+                                Color32::WHITE
+                            } else if cp.is_virtual {
+                                bg
+                            } else {
+                                col
+                            };
+                            let edge = if picked {
+                                text_col
+                            } else if cp.is_virtual {
+                                col
+                            } else {
+                                bg
+                            };
+                            painter.rect_filled(r, 1.0, fill);
+                            painter.rect_stroke(r, 1.0, Stroke::new(if picked || cp.is_virtual { 1.8 } else { 1.0 }, edge), StrokeKind::Inside);
+                        }
+                    }
                 }
             }
         }
@@ -1928,7 +2992,7 @@ impl Canvas {
             if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
                 format!("Edit connections: click the component to connect {} to (Esc: cancel)", a.name)
             } else {
-                "Edit connections: click a component, then another to connect them (or drag from one to the other) · click a line to edit its interfaces · Esc: leave the mode".into()
+                "Edit connections: click or drag between boxes to connect · drag or double-click a line to add a control point · drag handles to move · right-click a segment for free-angle / H·V snap · double-click handle or Del: remove · Esc: leave".into()
             }
         } else if let Some(k) = self.placing {
             format!("Click on the map to place a {} (Esc to cancel)", library::def(k).map(|d| d.name).unwrap_or(k))
@@ -1943,7 +3007,7 @@ impl Canvas {
         } else if project.components.is_empty() {
             "Open Component Library (top-left) and drag a component onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
-            "drag: move / pan · shift+click or shift+drag: select several (right-click: create a subassembly) · double-click a subassembly block: edit its inside · drag from an interface or a box border onto another box: connect · drag an interface onto a side of its box: move it · drag a box corner: resize · drag a line: add a bend point · click a bend point + Del (or double-click it): remove it · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
+            "drag: move / pan · drag a connection line up/down or left/right: adjust orthogonal route · shift+click/drag: multi-select · drag interface/border to box: connect · drag box corner: resize · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
@@ -2005,9 +3069,15 @@ impl Canvas {
             // a drag in progress holds indices into the lists that change here
             self.drag = Drag::None;
             self.bend = None;
-            if let Some((ci, k)) = delete_bend {
-                project.connections[ci].pts.remove(k);
-                changed = true;
+            self.ctx_seg = None;
+            if let Some((ci, k)) = delete_bend
+                && let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref()))
+            {
+                materialize_virtual(c, cp);
+                if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
+                    delete_control_point(c, k, pa, pb);
+                    changed = true;
+                }
             }
             if let Some(id) = disconnect {
                 project.connections.retain(|c| c.a.comp != id && c.b.comp != id);
@@ -2017,13 +3087,20 @@ impl Canvas {
                 changed |= self.delete_selected(project);
             }
             ui.ctx().request_repaint();
+        } else if changed {
+            ui.ctx().request_repaint();
         }
         changed
     }
 
-    /// The clicked bend point, if its connection is still selected and the point still exists.
-    fn selected_bend(&self, project: &Project) -> Option<(usize, usize)> {
-        self.bend.filter(|&(ci, k)| self.selected == Some(Selection::Conn(ci)) && project.connections.get(ci).is_some_and(|c| k < c.pts.len()))
+    /// The clicked bend point, if Edit Connections mode is active, its connection is selected, and the vertex exists.
+    fn selected_bend_in(&self, project: &Project, paths: &[Option<ConnPath>]) -> Option<(usize, usize)> {
+        self.bend.filter(|&(ci, k)| {
+            self.edit_conn
+                && self.selected == Some(Selection::Conn(ci))
+                && project.connections.get(ci).is_some()
+                && paths.get(ci).and_then(|p| p.as_ref()).is_some_and(|p| k + 2 < p.canvas.len())
+        })
     }
 
     /// Texture of a component's user image (decoded once, refreshed when the image changes).

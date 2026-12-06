@@ -506,7 +506,7 @@ pub struct InterfaceRef {
 pub struct Connection {
     pub a: InterfaceRef,
     pub b: InterfaceRef,
-    /// Control points of the (straight-segment) connection line on the model map.
+    /// Control points of the connection polyline on the model map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pts: Vec<[f32; 2]>,
     /// Where the line attaches to the boxes of `a` and `b` (side and position along it). None:
@@ -517,6 +517,77 @@ pub struct Connection {
     /// recomputed when the boxes move.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_sides: bool,
+    /// Sorted indices of polyline segments (`0..=pts.len()`) explicitly unlocked as non-orthogonal
+    /// (free angle) in Edit Connections mode. Empty means strictly right-angle horizontal/vertical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_segs: Vec<usize>,
+}
+
+impl Connection {
+    /// True if segment `seg` (`0..=self.pts.len()`) is explicitly allowed to be non-orthogonal.
+    pub fn is_seg_free(&self, seg: usize) -> bool {
+        self.free_segs.contains(&seg)
+    }
+
+    /// Marks or unmarks segment `seg` as non-orthogonal (free angle), keeping `free_segs` sorted and unique.
+    pub fn set_seg_free(&mut self, seg: usize, free: bool) {
+        if free {
+            if seg <= self.pts.len() && !self.free_segs.contains(&seg) {
+                self.free_segs.push(seg);
+                self.free_segs.sort_unstable();
+            }
+        } else {
+            self.free_segs.retain(|&s| s != seg);
+        }
+    }
+
+    /// Inserts a control point at `seg` (splitting segment `seg` into `seg` and `seg + 1`),
+    /// shifting `free_segs` indices cleanly (if `seg` was free, both halves stay free).
+    pub fn insert_pt(&mut self, seg: usize, pt: [f32; 2]) {
+        let seg = seg.min(self.pts.len());
+        self.pts.insert(seg, pt);
+        let was_free = self.free_segs.contains(&seg);
+        for s in &mut self.free_segs {
+            if *s > seg {
+                *s += 1;
+            }
+        }
+        if was_free {
+            self.free_segs.push(seg + 1);
+            self.free_segs.sort_unstable();
+            self.free_segs.dedup();
+        }
+    }
+
+    /// Removes control point `k` (merging segments `k` and `k + 1` into segment `k`),
+    /// updating `free_segs` indices cleanly.
+    pub fn remove_pt(&mut self, k: usize) {
+        if k >= self.pts.len() {
+            return;
+        }
+        self.pts.remove(k);
+        let merged_free = self.free_segs.contains(&k) || self.free_segs.contains(&(k + 1));
+        self.free_segs.retain(|&s| s != k && s != k + 1);
+        for s in &mut self.free_segs {
+            if *s > k + 1 {
+                *s -= 1;
+            }
+        }
+        if merged_free {
+            self.free_segs.push(k);
+            self.free_segs.sort_unstable();
+            self.free_segs.dedup();
+        }
+        self.prune_free_segs();
+    }
+
+    /// Removes out-of-range indices from `free_segs` and ensures sorted unique order.
+    pub fn prune_free_segs(&mut self) {
+        let max_seg = self.pts.len();
+        self.free_segs.retain(|&s| s <= max_seg);
+        self.free_segs.sort_unstable();
+        self.free_segs.dedup();
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1641,7 +1712,7 @@ impl Project {
         if ca == cb || self.connections.iter().any(|c| (c.a == ca && c.b == cb) || (c.a == cb && c.b == ca)) {
             return false;
         }
-        self.connections.push(Connection { a: ca, b: cb, pts: vec![], ends: None, auto_sides: false });
+        self.connections.push(Connection { a: ca, b: cb, pts: vec![], ends: None, auto_sides: false, free_segs: vec![] });
         true
     }
 

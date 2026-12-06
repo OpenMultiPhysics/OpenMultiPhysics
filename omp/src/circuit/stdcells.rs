@@ -133,6 +133,7 @@ fn con(ca: u32, ia: &str, cb: u32, ib: &str) -> Connection {
         pts: Vec::new(),
         ends: None,
         auto_sides: false,
+        free_segs: Vec::new(),
     }
 }
 

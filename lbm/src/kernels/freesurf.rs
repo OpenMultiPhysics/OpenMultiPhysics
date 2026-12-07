@@ -177,17 +177,36 @@ fn fs_eff_phi(
             let mut sum = 0.0_f32;
             let mut cnt = 0u32;
 
-            let (s0, c0) = fs_mirror_axis_probe(mx, my, mz, 1_i32, 0_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-            let (s1, c1) = fs_mirror_axis_probe(mx, my, mz, -1_i32, 0_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-            let (s2, c2) = fs_mirror_axis_probe(mx, my, mz, 0_i32, 1_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-            let (s3, c3) = fs_mirror_axis_probe(mx, my, mz, 0_i32, -1_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-            sum += s0 + s1 + s2 + s3;
-            cnt += c0 + c1 + c2 + c3;
-            if comptime!(!dim2) {
-                let (s4, c4) = fs_mirror_axis_probe(mx, my, mz, 0_i32, 0_i32, 1_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-                let (s5, c5) = fs_mirror_axis_probe(mx, my, mz, 0_i32, 0_i32, -1_i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-                sum += s4 + s5;
-                cnt += c4 + c5;
+            let n_dirs = if comptime!(dim2) { 4u32 } else { 6u32 };
+            let mut d = 0u32;
+            while d < n_dirs {
+                let ox = if d == 0u32 {
+                    1_i32
+                } else if d == 1u32 {
+                    -1_i32
+                } else {
+                    0_i32
+                };
+                let oy = if d == 2u32 {
+                    1_i32
+                } else if d == 3u32 {
+                    -1_i32
+                } else {
+                    0_i32
+                };
+                let oz = if d == 4u32 {
+                    1_i32
+                } else if d == 5u32 {
+                    -1_i32
+                } else {
+                    0_i32
+                };
+                let (sd, cd) = fs_mirror_axis_probe(
+                    mx, my, mz, ox, oy, oz, flags, phi, nx, ny, nz, sx, sy, sz, dim2,
+                );
+                sum += sd;
+                cnt += cd;
+                d += 1u32;
             }
 
             if cnt > 0u32 {
@@ -266,46 +285,61 @@ fn fs_parker_youngs_normal(
     let mut gz = 0.0_f32;
 
     if comptime!(dim2) {
-        #[unroll]
-        for k in 0usize..3usize {
-            let d = (k as i32) - 1_i32;
-            let w = if k == 1usize { 2.0_f32 } else { 1.0_f32 };
-            let px1 = fs_eff_phi(x + 1_i32, y + d, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
-            let px0 = fs_eff_phi(x - 1_i32, y + d, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
-            gx += w * (px1 - px0);
-
-            let py1 = fs_eff_phi(x + d, y + 1_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
-            let py0 = fs_eff_phi(x + d, y - 1_i32, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
-            gy += w * (py1 - py0);
+        let mut koy = 0u32;
+        while koy < 3u32 {
+            let oy = (koy as i32) - 1_i32;
+            let wy = if koy == 1u32 { 2.0_f32 } else { 1.0_f32 };
+            let mut kox = 0u32;
+            while kox < 3u32 {
+                let ox = (kox as i32) - 1_i32;
+                if ox != 0_i32 || oy != 0_i32 {
+                    let wx = if kox == 1u32 { 2.0_f32 } else { 1.0_f32 };
+                    let p = fs_eff_phi(x + ox, y + oy, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
+                    if ox != 0_i32 {
+                        gx += (ox as f32) * wy * p;
+                    }
+                    if oy != 0_i32 {
+                        gy += (oy as f32) * wx * p;
+                    }
+                }
+                kox += 1u32;
+            }
+            koy += 1u32;
         }
         gx *= 0.125_f32;
         gy *= 0.125_f32;
     } else {
-        #[unroll]
-        for kb in 0usize..3usize {
-            let db = (kb as i32) - 1_i32;
-            #[unroll]
-            for ka in 0usize..3usize {
-                let da = (ka as i32) - 1_i32;
-                let w = if ka == 1usize && kb == 1usize {
-                    4.0_f32
-                } else if ka == 1usize || kb == 1usize {
-                    2.0_f32
-                } else {
-                    1.0_f32
-                };
-                let px1 = fs_eff_phi(x + 1_i32, y + da, z + db, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                let px0 = fs_eff_phi(x - 1_i32, y + da, z + db, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                gx += w * (px1 - px0);
-
-                let py1 = fs_eff_phi(x + da, y + 1_i32, z + db, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                let py0 = fs_eff_phi(x + da, y - 1_i32, z + db, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                gy += w * (py1 - py0);
-
-                let pz1 = fs_eff_phi(x + da, y + db, z + 1_i32, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                let pz0 = fs_eff_phi(x + da, y + db, z - 1_i32, flags, phi, nx, ny, nz, sx, sy, sz, false);
-                gz += w * (pz1 - pz0);
+        let mut koz = 0u32;
+        while koz < 3u32 {
+            let oz = (koz as i32) - 1_i32;
+            let wz = if koz == 1u32 { 2.0_f32 } else { 1.0_f32 };
+            let mut koy = 0u32;
+            while koy < 3u32 {
+                let oy = (koy as i32) - 1_i32;
+                let wy = if koy == 1u32 { 2.0_f32 } else { 1.0_f32 };
+                let mut kox = 0u32;
+                while kox < 3u32 {
+                    let ox = (kox as i32) - 1_i32;
+                    if ox != 0_i32 || oy != 0_i32 || oz != 0_i32 {
+                        let wx = if kox == 1u32 { 2.0_f32 } else { 1.0_f32 };
+                        let p = fs_eff_phi(
+                            x + ox, y + oy, z + oz, flags, phi, nx, ny, nz, sx, sy, sz, false,
+                        );
+                        if ox != 0_i32 {
+                            gx += (ox as f32) * (wy * wz) * p;
+                        }
+                        if oy != 0_i32 {
+                            gy += (oy as f32) * (wx * wz) * p;
+                        }
+                        if oz != 0_i32 {
+                            gz += (oz as f32) * (wx * wy) * p;
+                        }
+                    }
+                    kox += 1u32;
+                }
+                koy += 1u32;
             }
+            koz += 1u32;
         }
         gx *= 0.03125_f32;
         gy *= 0.03125_f32;
@@ -349,66 +383,56 @@ fn fs_hf_column(
     #[comptime] dim2: bool,
 ) -> (f32, bool, bool) {
     let v2 = fs_eff_phi(bx, by, bz, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
+    let mut v0 = v2;
+    let mut v1 = v2;
+    let mut v3 = v2;
+    let mut v4 = v2;
 
-    // +1 and +2 along outward normal (toward gas)
-    let (okp1, vp1x, vp1y, vp1z) =
-        fs_cell_coords(bx + dx_d, by + dy_d, bz + dz_d, nx, ny, nz, sx, sy, sz, dim2);
-    let mut v3 = fs_eff_phi(bx + dx_d, by + dy_d, bz + dz_d, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-    let p1_wall = if okp1 {
-        let idxp1 = fs_lin_idx(vp1x, vp1y, vp1z, nx, ny);
-        (flags[idxp1] & comptime!(TYPE_BO)) == comptime!(TYPE_S)
-    } else {
-        v3 = v2;
-        true
-    };
-    let v4 = if p1_wall {
-        v3
-    } else {
-        fs_eff_phi(
-            bx + 2_i32 * dx_d,
-            by + 2_i32 * dy_d,
-            bz + 2_i32 * dz_d,
-            flags,
-            phi,
-            nx,
-            ny,
-            nz,
-            sx,
-            sy,
-            sz,
-            dim2,
-        )
-    };
-
-    // -1 and -2 opposite outward normal (toward liquid)
-    let (okm1, vm1x, vm1y, vm1z) =
-        fs_cell_coords(bx - dx_d, by - dy_d, bz - dz_d, nx, ny, nz, sx, sy, sz, dim2);
-    let mut v1 = fs_eff_phi(bx - dx_d, by - dy_d, bz - dz_d, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
-    let m1_wall = if okm1 {
-        let idxm1 = fs_lin_idx(vm1x, vm1y, vm1z, nx, ny);
-        (flags[idxm1] & comptime!(TYPE_BO)) == comptime!(TYPE_S)
-    } else {
-        v1 = v2;
-        true
-    };
-    let v0 = if m1_wall {
-        v1
-    } else {
-        fs_eff_phi(
-            bx - 2_i32 * dx_d,
-            by - 2_i32 * dy_d,
-            bz - 2_i32 * dz_d,
-            flags,
-            phi,
-            nx,
-            ny,
-            nz,
-            sx,
-            sy,
-            sz,
-            dim2,
-        )
-    };
+    // March +1/+2 (toward gas) and -1/-2 (toward liquid) with Neumann wall clamping.
+    let mut side = 0u32;
+    while side < 2u32 {
+        let sgn = if side == 0u32 { 1_i32 } else { -1_i32 };
+        let mut prev = v2;
+        let mut blocked = false;
+        let mut dist = 1_i32;
+        while dist <= 2_i32 {
+            let sx_i = bx + sgn * dist * dx_d;
+            let sy_i = by + sgn * dist * dy_d;
+            let sz_i = bz + sgn * dist * dz_d;
+            let mut val = prev;
+            if !blocked {
+                if dist == 1_i32 {
+                    let (ok1, vx1, vy1, vz1) =
+                        fs_cell_coords(sx_i, sy_i, sz_i, nx, ny, nz, sx, sy, sz, dim2);
+                    if !ok1 {
+                        blocked = true;
+                    } else {
+                        val = fs_eff_phi(sx_i, sy_i, sz_i, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
+                        let idx1 = fs_lin_idx(vx1, vy1, vz1, nx, ny);
+                        if (flags[idx1] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                            blocked = true;
+                        }
+                    }
+                } else {
+                    val = fs_eff_phi(sx_i, sy_i, sz_i, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
+                }
+            }
+            if side == 0u32 {
+                if dist == 1_i32 {
+                    v3 = val;
+                } else {
+                    v4 = val;
+                }
+            } else if dist == 1_i32 {
+                v1 = val;
+            } else {
+                v0 = val;
+            }
+            prev = val;
+            dist += 1_i32;
+        }
+        side += 1u32;
+    }
 
     let eps = 1.0e-4_f32;
     let mono = (v1 <= v0 + eps)
@@ -592,75 +616,69 @@ fn fs_plic_center_3d(nx_f: f32, ny_f: f32, nz_f: f32, phi_val: f32) -> (f32, f32
                 c1 = (3.0_f32 * alpha - 2.0_f32 * m1) / denom;
                 c2 = num_o / (m2 * denom);
                 c3 = num_o / (m3 * denom);
-            } else if m12 <= m3 {
-                let v12 = m12 / (2.0_f32 * m3);
-                if v <= v12 {
-                    let g = 6.0_f32 * m1 * m2 * m3 * v;
-                    let m1_3 = m1 * m1 * m1;
-                    let m2_3 = m2 * m2 * m2;
-                    let alpha = fs_solve_cubic_monotone(
-                        -1.0_f32,
-                        3.0_f32 * m12,
-                        -3.0_f32 * (m1 * m1 + m2 * m2),
-                        (m1_3 + m2_3) - g,
-                        m2,
-                        m12,
-                    );
-                    let am1 = alpha - m1;
-                    let am2 = alpha - m2;
-                    let denom = (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-12_f32);
-                    c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
-                    c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
-                    c3 = g / (m3 * denom);
-                } else {
-                    c1 = 0.5_f32;
-                    c2 = 0.5_f32;
-                    c3 = v;
-                }
             } else {
                 let m1_3 = m1 * m1 * m1;
                 let m2_3 = m2 * m2 * m2;
-                let m3_3 = m3 * m3 * m3;
                 let s2_12 = m1 * m1 + m2 * m2;
-                let rhs3 =
-                    -(m3_3) + 3.0_f32 * m12 * m3 * m3 - 3.0_f32 * s2_12 * m3 + (m1_3 + m2_3);
-                let v3 = rhs3 / (6.0_f32 * m1 * m2 * m3);
                 let g = 6.0_f32 * m1 * m2 * m3 * v;
-                if v <= v3 {
-                    let alpha = fs_solve_cubic_monotone(
-                        -1.0_f32,
-                        3.0_f32 * m12,
-                        -3.0_f32 * s2_12,
-                        (m1_3 + m2_3) - g,
-                        m2,
-                        m3,
-                    );
-                    let am1 = alpha - m1;
-                    let am2 = alpha - m2;
-                    let denom = (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-12_f32);
-                    c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
-                    c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
-                    c3 = g / (m3 * denom);
+                let mut need_cubic = false;
+                let mut is_tri = false;
+                let mut ca2 = 3.0_f32 * m12;
+                let mut ca1 = -3.0_f32 * s2_12;
+                let mut ca0 = (m1_3 + m2_3) - g;
+                let mut clo = m2;
+                let mut chi = m12;
+
+                if m12 <= m3 {
+                    let v12 = m12 / (2.0_f32 * m3);
+                    if v <= v12 {
+                        need_cubic = true;
+                    } else {
+                        c1 = 0.5_f32;
+                        c2 = 0.5_f32;
+                        c3 = v;
+                    }
                 } else {
-                    let s1 = m1 + m2 + m3;
-                    let s2 = s2_12 + m3 * m3;
-                    let s3 = m1_3 + m2_3 + m3_3;
-                    let alpha = fs_solve_cubic_monotone(
-                        -2.0_f32,
-                        3.0_f32 * s1,
-                        -3.0_f32 * s2,
-                        s3 - g,
-                        m3,
-                        0.5_f32 * s1,
-                    );
+                    let m3_3 = m3 * m3 * m3;
+                    let rhs3 =
+                        -(m3_3) + 3.0_f32 * m12 * m3 * m3 - 3.0_f32 * s2_12 * m3 + (m1_3 + m2_3);
+                    let v3 = rhs3 / (6.0_f32 * m1 * m2 * m3);
+                    need_cubic = true;
+                    if v <= v3 {
+                        chi = m3;
+                    } else {
+                        is_tri = true;
+                        let s1 = m1 + m2 + m3;
+                        let s2 = s2_12 + m3 * m3;
+                        let s3 = m1_3 + m2_3 + m3_3;
+                        ca2 = 3.0_f32 * s1;
+                        ca1 = -3.0_f32 * s2;
+                        ca0 = s3 - g;
+                        clo = m3;
+                        chi = 0.5_f32 * s1;
+                    }
+                }
+
+                if need_cubic {
+                    let ca3 = if is_tri { -2.0_f32 } else { -1.0_f32 };
+                    let alpha = fs_solve_cubic_monotone(ca3, ca2, ca1, ca0, clo, chi);
                     let am1 = alpha - m1;
                     let am2 = alpha - m2;
-                    let am3 = alpha - m3;
-                    let denom = (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3))
-                        .max(1.0e-12_f32);
-                    c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
-                    c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
-                    c3 = (g - 3.0_f32 * m3 * am3 * am3) / (m3 * denom);
+                    if !is_tri {
+                        let denom =
+                            (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-12_f32);
+                        c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
+                        c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
+                        c3 = g / (m3 * denom);
+                    } else {
+                        let am3 = alpha - m3;
+                        let denom = (3.0_f32
+                            * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3))
+                            .max(1.0e-12_f32);
+                        c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
+                        c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
+                        c3 = (g - 3.0_f32 * m3 * am3 * am3) / (m3 * denom);
+                    }
                 }
             }
         }
@@ -1049,17 +1067,42 @@ fn fs_curvature_2d_cell(
         let dx_t = if dom_x { 0_i32 } else { 1_i32 };
         let dy_t = if dom_x { 1_i32 } else { 0_i32 };
 
-        let (hm, mm, bm) = fs_hf_column(
-            x - dx_t, y - dy_t, 0_i32, dx_d, dy_d, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true,
-        );
-        let (h0, m0, b0) = fs_hf_column(
-            x, y, 0_i32, dx_d, dy_d, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true,
-        );
-        let (hp, mp, bp) = fs_hf_column(
-            x + dx_t, y + dy_t, 0_i32, dx_d, dy_d, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true,
-        );
+        let mut hm = 0.0_f32;
+        let mut h0 = 0.0_f32;
+        let mut hp = 0.0_f32;
+        let mut all_ok = true;
+        let mut iu = 0u32;
+        while iu < 3u32 {
+            let ou = (iu as i32) - 1_i32;
+            let (hc, mc, bc) = fs_hf_column(
+                x + ou * dx_t,
+                y + ou * dy_t,
+                0_i32,
+                dx_d,
+                dy_d,
+                0_i32,
+                flags,
+                phi,
+                nx,
+                ny,
+                nz,
+                sx,
+                sy,
+                sz,
+                true,
+            );
+            if iu == 0u32 {
+                hm = hc;
+            } else if iu == 1u32 {
+                h0 = hc;
+            } else {
+                hp = hc;
+            }
+            all_ok = all_ok && mc && bc;
+            iu += 1u32;
+        }
 
-        if bm && b0 && bp && mm && m0 && mp {
+        if all_ok {
             let hx_d = 0.5_f32 * (hp - hm);
             let hxx_d = hp - 2.0_f32 * h0 + hm;
             let den2 = 1.0_f32 + hx_d * hx_d;
@@ -1121,48 +1164,47 @@ fn fs_curvature_3d_cell(
             v_y = 1_i32;
         }
 
-        let (hmm, m_mm, b_mm) = fs_hf_column(
-            x - u_x - v_x, y - u_y - v_y, z - u_z - v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (h0m, m_0m, b_0m) = fs_hf_column(
-            x - v_x, y - v_y, z - v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (hpm, m_pm, b_pm) = fs_hf_column(
-            x + u_x - v_x, y + u_y - v_y, z + u_z - v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (hm0, m_m0, b_m0) = fs_hf_column(
-            x - u_x, y - u_y, z - u_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (h00, m_00, b_00) = fs_hf_column(
-            x, y, z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (hp0, m_p0, b_p0) = fs_hf_column(
-            x + u_x, y + u_y, z + u_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (hmp, m_mp, b_mp) = fs_hf_column(
-            x - u_x + v_x, y - u_y + v_y, z - u_z + v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (h0p, m_0p, b_0p) = fs_hf_column(
-            x + v_x, y + v_y, z + v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
-        let (hpp, m_pp, b_pp) = fs_hf_column(
-            x + u_x + v_x, y + u_y + v_y, z + u_z + v_z,
-            dx_d, dy_d, dz_d, flags, phi, nx, ny, nz, sx, sy, sz, false,
-        );
+        let mut all_ok = true;
+        let mut iv = 0usize;
+        while iv < 3usize {
+            let ov = (iv as i32) - 1_i32;
+            let mut iu = 0usize;
+            while iu < 3usize {
+                let ou = (iu as i32) - 1_i32;
+                let (hc, mc, bc) = fs_hf_column(
+                    x + ou * u_x + ov * v_x,
+                    y + ou * u_y + ov * v_y,
+                    z + ou * u_z + ov * v_z,
+                    dx_d,
+                    dy_d,
+                    dz_d,
+                    flags,
+                    phi,
+                    nx,
+                    ny,
+                    nz,
+                    sx,
+                    sy,
+                    sz,
+                    false,
+                );
+                ata[iv * 3usize + iu] = hc;
+                all_ok = all_ok && mc && bc;
+                iu += 1usize;
+            }
+            iv += 1usize;
+        }
 
-        let all_mono =
-            m_mm && m_0m && m_pm && m_m0 && m_00 && m_p0 && m_mp && m_0p && m_pp;
-        let all_bracketed =
-            b_mm && b_0m && b_pm && b_m0 && b_00 && b_p0 && b_mp && b_0p && b_pp;
-        if all_bracketed && all_mono {
+        if all_ok {
+            let hmm = ata[0usize];
+            let h0m = ata[1usize];
+            let hpm = ata[2usize];
+            let hm0 = ata[3usize];
+            let h00 = ata[4usize];
+            let hp0 = ata[5usize];
+            let hmp = ata[6usize];
+            let h0p = ata[7usize];
+            let hpp = ata[8usize];
             let hu = 0.5_f32 * (hp0 - hm0);
             let hv = 0.5_f32 * (h0p - h0m);
             let huu = hp0 - 2.0_f32 * h00 + hm0;

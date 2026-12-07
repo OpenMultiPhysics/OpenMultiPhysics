@@ -287,8 +287,16 @@ jobs:
           fi
 
       # ---- omp-lbm CFD helper ------------------------------------------------------------------------
+      # Windows: cubecl-cuda -> cubecl-llvm links prebuilt /MD LLVM static libraries, which conflict with
+      # the workspace's +crt-static (.cargo/config.toml). Build omp-lbm with the dynamic CRT (/MD); the
+      # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
       - name: Build omp-lbm (release)
-        run: cargo build --release -p lbm --bin omp-lbm --locked
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release -p lbm --bin omp-lbm --locked
+          else
+            cargo build --release -p lbm --bin omp-lbm --locked
+          fi
 
       - name: Verify omp-lbm --selftest
         run: |

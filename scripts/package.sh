@@ -33,7 +33,9 @@
 #            C runtime (.cargo/config.toml), so the package root holds no DLL at all (the MSVC runtime DLLs the bridge
 #            libraries need are in lib/runtime). The folder list is the same in omp/build.rs and omp/src/platform.rs.
 #   omp-lbm helper (lib/lbm): Linux RUNPATH $ORIGIN/../<each folder>, macOS @executable_path/../<each folder>,
-#            Windows static C runtime and only system DLLs. GPU drivers (Vulkan, Metal, DirectX 12, CUDA) are never bundled.
+#            Windows dynamic C runtime (/MD, required by cubecl-cuda -> cubecl-llvm prebuilt LLVM libs; resolves
+#            vcruntime/msvcp DLLs from lib/runtime via omp::platform::init() PATH) and Windows system DLLs.
+#            GPU drivers (Vulkan, Metal, DirectX 12, CUDA) are never bundled.
 #
 # Run after `scripts/fetch_chrono.sh` (or build_chrono.sh), `cargo build --release -p omp --bins` and
 # `cargo build --release -p lbm --bin omp-lbm` (same environment variables as the build, because the build output
@@ -530,12 +532,13 @@ verify_windows() {
       dll_imports "$f" delay | grep -q '^mkl_rt' || { echo "   $(basename "$f") does not delay-load mkl_rt*.dll (omp/build.rs /DELAYLOAD)" >&2; bad=1; }
     done
   fi
-  # 1c. the omp-lbm helper: static C runtime, only system DLLs at load time (CUDA / Vulkan drivers are loaded dynamically)
+  # 1c. the omp-lbm helper: dynamic C runtime (/MD, required by cubecl-llvm) + Windows system DLLs only
+  #     (CUDA / Vulkan drivers are loaded dynamically; MSVC runtime DLLs come from lib/runtime via PATH)
   for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do
     while read -r dep; do
       [ -n "$dep" ] || continue
-      if is_redist_dll "$dep" || ! is_system_dll "$dep"; then
-        echo "   $(basename "$f") imports $dep: omp-lbm may only import Windows system DLLs" >&2; bad=1
+      if ! is_system_dll "$dep" && ! { is_redist_dll "$dep" && have_lib "$dep"; }; then
+        echo "   $(basename "$f") imports $dep: omp-lbm may only import Windows system DLLs or bundled MSVC runtime DLLs" >&2; bad=1
       fi
     done < <(dll_imports "$f" regular)
     while read -r dep; do
@@ -750,9 +753,14 @@ if [ "$REQUIRE_CT" = 1 ]; then
 fi
 # the omp-lbm helper starts with only the bundled libraries and answers HELLO proto=3 / DEVICES (DEVICES 0 without
 # a GPU / software adapter is valid here; CI runs --selftest separately)
+if [ "$OS" = windows ]; then
+  LBM_SMOKE_ENV=(env -i "SYSTEMROOT=${SYSTEMROOT:-C:\\Windows}" "PATH=$LIBDIR/runtime:$SYS32:$WINDIR_U" "TEMP=${TEMP:-C:\\Windows\\Temp}" "TMP=${TEMP:-C:\\Windows\\Temp}")
+else
+  LBM_SMOKE_ENV=("${SMOKE_ENV[@]}")
+fi
 for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do
   SMOKE_RC=0
-  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
+  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${LBM_SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
   printf '%s\n' "$SMOKE_OUT" | grep -E '^@@OMP (HELLO|DEVICE)' || true
   [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") exited with $SMOKE_RC"; }
   printf '%s\n' "$SMOKE_OUT" | grep -qE '^@@OMP HELLO proto=3( |$)' || die "$(basename "$f") does not answer HELLO proto=3"

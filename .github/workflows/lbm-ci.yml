@@ -69,7 +69,11 @@ jobs:
       - name: Build omp-lbm
         run: |
           start=$(date +%s)
-          cargo build --release -p lbm
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release -p lbm
+          else
+            cargo build --release -p lbm
+          fi
           echo "Build finished in $(( $(date +%s) - start ))s"
 
       - name: Smoke test HELLO / DEVICES / QUIT

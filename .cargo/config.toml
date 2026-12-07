@@ -4,6 +4,9 @@
 # caller-allocated buffers, scalars, opaque handles and `const char*` into static or bridge-owned storage; Rust
 # never free()s bridge memory and the bridge never frees Rust memory, and no FILE* / fd / locale / errno is shared.
 # The bridge DLLs (Chrono, Cantera, OpenCASCADE, MKL) keep the dynamic CRT (/MD) and bring their own runtime DLLs
-# (package: lib/runtime). `scripts/package.sh` fails the Windows package if an executable still imports a runtime DLL.
+# (package: lib/runtime). `scripts/package.sh` fails the Windows package if an executable in the root imports a runtime DLL.
+# Note: `omp-lbm` (`lbm` crate) links prebuilt /MD LLVM libraries via `cubecl-cuda` -> `cubecl-llvm`, so on Windows it is
+# built with `RUSTFLAGS="-C target-feature=-crt-static"` and resolves MSVC runtime DLLs from `lib/runtime` (set on PATH
+# by `omp::platform::init()`).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

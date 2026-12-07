@@ -310,8 +310,11 @@ macos_set_rpaths() { # <file> <executable|library>
       [ "$sub" = "$own" ] || install_name_tool -add_rpath "@loader_path/../$sub" "$f" 2>/dev/null || true
     done
   elif [ "$2" = helper ]; then
-    # helper binary in lib/<tool>
-    for sub in $(lib_folders); do install_name_tool -add_rpath "@executable_path/../$sub" "$f"; done
+    # helper binary in lib/<tool>: only add @rpath search entries when it actually links @rpath/ libraries
+    # (omp-lbm on macOS links only system frameworks / /usr/lib and has no -headerpad_max_install_names)
+    if otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -q '^@rpath/'; then
+      for sub in $(lib_folders); do install_name_tool -add_rpath "@executable_path/../$sub" "$f"; done
+    fi
   else
     # the app's executable sits in <package>/OpenMultiPhysics.app/Contents/MacOS
     local base="@executable_path/lib"

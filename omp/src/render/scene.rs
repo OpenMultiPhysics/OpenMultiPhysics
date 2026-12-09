@@ -1,0 +1,2890 @@
+//! World-space render scene of the 3D viewer, and its extraction from the visuals of a model.
+//!
+//! [`RenderScene::extract`] turns `Visual` + `Snapshot` + [`SceneOpts`] into world-space geometry (triangles with
+//! vertex normals, base colors and, where a field is colormapped, the scalar value itself; analytic spheres; line
+//! segments) plus the annotations the egui layer draws on top (labels, value-tag anchors, overlay markers, all as world
+//! points). Nothing is projected or shaded here: [`super::project::project`] turns the scene into the screen-space
+//! triangles of the raster paths, and the GPU renderers read the world data directly.
+//!
+//! With `lod` on, the extraction decides view-dependent things for one camera (facet counts from the size on screen,
+//! culling of bodies outside the view, spheres that reach the near plane drawn as triangles); with it off, the scene is
+//! complete and independent of the camera except for the light that follows it.
+
+use super::project::{Cam, NEAR};
+use crate::assemble::{Anchor, LinkStyle, NodeSrc, TriSurf, Visual, qrot};
+use crate::run::Snapshot;
+use ecolor::Color32;
+use eframe::egui::Stroke;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    None,
+    Displacement,
+    Temperature,
+    Stress,
+    Scalar,
+    /// |E| of electrostatics parts, per element
+    EField,
+    /// equivalent plastic strain of J2 solids, per element (`Snapshot::plastic`)
+    Plastic,
+    /// |B| of 3D magnetics domains (`CaseResult::mag_3d`)
+    MagB,
+}
+
+/// Field component displayed for 3D magnetic domains (`CaseResult::mag_3d`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Mag3dField {
+    #[default]
+    BMag,
+    Bx,
+    By,
+    Bz,
+    HMag,
+    Hx,
+    Hy,
+    Hz,
+    JMag,
+    LossDensity,
+    EnergyDensity,
+    Phi,
+}
+
+impl Mag3dField {
+    pub const ALL: [Mag3dField; 12] = [
+        Mag3dField::BMag,
+        Mag3dField::Bx,
+        Mag3dField::By,
+        Mag3dField::Bz,
+        Mag3dField::HMag,
+        Mag3dField::Hx,
+        Mag3dField::Hy,
+        Mag3dField::Hz,
+        Mag3dField::JMag,
+        Mag3dField::LossDensity,
+        Mag3dField::EnergyDensity,
+        Mag3dField::Phi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mag3dField::BMag => "|B| [T]",
+            Mag3dField::Bx => "Bx [T]",
+            Mag3dField::By => "By [T]",
+            Mag3dField::Bz => "Bz [T]",
+            Mag3dField::HMag => "|H| [A/m]",
+            Mag3dField::Hx => "Hx [A/m]",
+            Mag3dField::Hy => "Hy [A/m]",
+            Mag3dField::Hz => "Hz [A/m]",
+            Mag3dField::JMag => "|J| [A/m²]",
+            Mag3dField::LossDensity => "loss density [W/m³]",
+            Mag3dField::EnergyDensity => "energy density [J/m³]",
+            Mag3dField::Phi => "φ [A]",
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(
+            self,
+            Mag3dField::Bx
+                | Mag3dField::By
+                | Mag3dField::Bz
+                | Mag3dField::Hx
+                | Mag3dField::Hy
+                | Mag3dField::Hz
+                | Mag3dField::Phi
+        )
+    }
+
+    pub fn available(self, fr: &crate::mag::viz::Mag3dFrame) -> bool {
+        match self {
+            Mag3dField::BMag => !fr.b_mag.is_empty(),
+            Mag3dField::Bx => !fr.bx.is_empty(),
+            Mag3dField::By => !fr.by.is_empty(),
+            Mag3dField::Bz => !fr.bz.is_empty(),
+            Mag3dField::HMag => !fr.h_mag.is_empty(),
+            Mag3dField::Hx => !fr.hx.is_empty(),
+            Mag3dField::Hy => !fr.hy.is_empty(),
+            Mag3dField::Hz => !fr.hz.is_empty(),
+            Mag3dField::JMag => !fr.j_mag.is_empty(),
+            Mag3dField::LossDensity => !fr.loss_density.is_empty(),
+            Mag3dField::EnergyDensity => !fr.energy_density.is_empty(),
+            Mag3dField::Phi => !fr.phi.is_empty(),
+        }
+    }
+}
+
+/// Display options for 3D magnetic fields (`CaseResult::mag_3d`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mag3dOpts {
+    pub field: Mag3dField,
+    /// Optional index into `Mag3dViz::domains` when selecting a specific 3D domain's field range.
+    pub active_domain: Option<usize>,
+    pub global_range: bool,
+    pub show_surface: bool,
+    pub skip_air_surface: bool,
+    pub show_slice: bool,
+    pub slice_axis: usize,
+    pub slice_pos: f32,
+    pub slice_alpha: f32,
+    pub show_vectors: bool,
+    /// Show H vector glyphs instead of B vector glyphs when H data is present.
+    pub vector_h: bool,
+    pub max_vectors: usize,
+    /// Trace 3D bidirectional RK4 B-field streamlines seeded around magnets/coils/cores.
+    pub show_streamlines: bool,
+    /// Target number of streamline seed points (4..=120).
+    pub n_streamlines: usize,
+    /// Render a marching-tetrahedra |B| isosurface at `iso_frac * peak |B|`.
+    pub show_isosurface: bool,
+    /// Isosurface threshold fraction of peak |B| in (0.05..=0.95).
+    pub iso_frac: f32,
+    /// Isosurface opacity in (0.1..=1.0).
+    pub iso_alpha: f32,
+    /// Animate AC harmonic phase Re(B e^{jωt}) for harmonic 3D MQS frames.
+    pub animate_harmonic: bool,
+}
+
+impl Default for Mag3dOpts {
+    fn default() -> Self {
+        Self {
+            field: Mag3dField::BMag,
+            active_domain: None,
+            global_range: true,
+            show_surface: true,
+            skip_air_surface: true,
+            show_slice: true,
+            slice_axis: 2,
+            slice_pos: 0.5,
+            slice_alpha: 0.92,
+            show_vectors: true,
+            vector_h: false,
+            max_vectors: 300,
+            show_streamlines: false,
+            n_streamlines: 24,
+            show_isosurface: false,
+            iso_frac: 0.35,
+            iso_alpha: 0.55,
+            animate_harmonic: false,
+        }
+    }
+}
+
+/// Sub-entity kind encoded in the top 4 bits of picking IDs (`0` keeps component IDs unchanged).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u32)]
+pub enum PickEntityKind {
+    Component = 0,
+    Face = 1,
+    Edge = 2,
+    Vertex = 3,
+    Node = 4,
+}
+
+/// Decoded sub-entity pick result (`(kind << 28) | index`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct PickSubId {
+    pub kind: PickEntityKind,
+    pub index: u32,
+}
+
+impl PickSubId {
+    pub const fn new(kind: PickEntityKind, index: u32) -> Self {
+        Self { kind, index }
+    }
+
+    pub const fn pack(self) -> u32 {
+        ((self.kind as u32) << 28) | (self.index & 0x0FFF_FFFF)
+    }
+
+    pub fn unpack(raw: u32) -> Option<Self> {
+        if raw == BG_ID || raw == u32::MAX {
+            return None;
+        }
+        let kind = match raw >> 28 {
+            0 => PickEntityKind::Component,
+            1 => PickEntityKind::Face,
+            2 => PickEntityKind::Edge,
+            3 => PickEntityKind::Vertex,
+            4 => PickEntityKind::Node,
+            _ => return None,
+        };
+        Some(Self { kind, index: raw & 0x0FFF_FFFF })
+    }
+}
+
+/// CAD/1D geometry preview rendered with shaded faces, crisp crease/B-rep edges, and vertices.
+pub struct CadPreview<'a> {
+    pub mesh: &'a crate::geom::PreviewMesh,
+    pub base_color: Color32,
+    pub face_colors: &'a [(u32, Color32)],
+    pub highlight_faces: &'a [u32],
+    pub highlight_edges: &'a [u32],
+    pub highlight_vertices: &'a [u32],
+    pub pick_mode: Option<PickEntityKind>,
+    pub show_edges: bool,
+    pub show_vertices: bool,
+}
+
+/// Component id of pixels without any surface (picking).
+pub const BG_ID: u32 = u32::MAX - 1;
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+pub fn norm(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a).sqrt().max(1e-300);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+pub fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+/// Blue → cyan → green → yellow → red colormap, t in [0, 1].
+pub fn colormap(t: f32) -> Color32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let stops: [(f32, [f32; 3]); 5] = [(0.0, [0.19, 0.25, 0.75]), (0.25, [0.15, 0.65, 0.85]), (0.5, [0.35, 0.80, 0.35]), (0.75, [0.95, 0.80, 0.20]), (1.0, [0.85, 0.20, 0.15])];
+    for w in stops.windows(2) {
+        if t <= w[1].0 {
+            let s = (t - w[0].0) / (w[1].0 - w[0].0);
+            let c = [0, 1, 2].map(|i| ((w[0].1[i] + s * (w[1].1[i] - w[0].1[i])) * 255.0) as u8);
+            return Color32::from_rgb(c[0], c[1], c[2]);
+        }
+    }
+    Color32::from_rgb(217, 51, 38)
+}
+
+/// Colormap `cmap` (None: the default blue-red map) at `t` in [0, 1].
+pub fn apply_cmap(cmap: Option<wbm::render::Colormap>, t: f32) -> Color32 {
+    match cmap {
+        Some(c) => {
+            let x = c.eval(t as f64);
+            Color32::from_rgb(x[0], x[1], x[2])
+        }
+        None => colormap(t),
+    }
+}
+
+/// Node → triangle adjacency of a triangle mesh (compressed rows).
+pub struct Adjacency {
+    start: Vec<u32>,
+    list: Vec<u32>,
+}
+
+pub fn adjacency(n: usize, tris: &[[u32; 3]]) -> Adjacency {
+    let mut start = vec![0u32; n + 1];
+    for t in tris {
+        for &k in t {
+            if (k as usize) < n {
+                start[k as usize + 1] += 1;
+            }
+        }
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut fill = start.clone();
+    let mut list = vec![0u32; start[n] as usize];
+    for (i, t) in tris.iter().enumerate() {
+        for &k in t {
+            if (k as usize) < n {
+                list[fill[k as usize] as usize] = i as u32;
+                fill[k as usize] += 1;
+            }
+        }
+    }
+    Adjacency { start, list }
+}
+
+/// Smoothed corner normals and bounding radius of a rigid surface (local frame).
+pub struct SurfInfo {
+    normals: Vec<[[f64; 3]; 3]>,
+    radius: f64,
+}
+
+/// Per-corner normals of a triangle mesh, smoothed across edges whose dihedral angle is
+/// below ~40° (sharp feature edges stay crisp).
+pub fn corner_normals(pos: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[[f64; 3]; 3]> {
+    corner_normals_with(pos, tris, &adjacency(pos.len(), tris))
+}
+
+pub fn corner_normals_with(pos: &[[f64; 3]], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<[[f64; 3]; 3]> {
+    let face = |t: &[u32; 3]| cross(sub(pos[t[1] as usize], pos[t[0] as usize]), sub(pos[t[2] as usize], pos[t[0] as usize]));
+    let corners = |(i, t): (usize, &[u32; 3]), fnorm: &[[f64; 3]], unit: &[[f64; 3]]| {
+        let ni = unit[i];
+        t.map(|k| {
+            let mut acc = [0.0; 3];
+            if let (Some(a), Some(b)) = (adj.start.get(k as usize), adj.start.get(k as usize + 1)) {
+                for &j in &adj.list[*a as usize..*b as usize] {
+                    if dot(ni, unit[j as usize]) > 0.76 {
+                        acc = add(acc, fnorm[j as usize]);
+                    }
+                }
+            }
+            if dot(acc, acc) > 0.0 { norm(acc) } else { ni }
+        })
+    };
+    if tris.len() > 20_000 {
+        let fnorm: Vec<[f64; 3]> = tris.par_iter().map(face).collect();
+        let unit: Vec<[f64; 3]> = fnorm.par_iter().map(|n| norm(*n)).collect();
+        tris.par_iter().enumerate().map(|x| corners(x, &fnorm, &unit)).collect()
+    } else {
+        let fnorm: Vec<[f64; 3]> = tris.iter().map(face).collect();
+        let unit: Vec<[f64; 3]> = fnorm.iter().map(|n| norm(*n)).collect();
+        tris.iter().enumerate().map(|x| corners(x, &fnorm, &unit)).collect()
+    }
+}
+
+/// A world-space triangle. `n` holds the vertex normals (also for flat triangles: the face normal three times); the
+/// projection shades `col` with them. Where the color comes from a colormapped field, `val` is the field value
+/// normalized to the color range (NaN: not colormapped) and `col` the color it maps to.
+#[derive(Clone, Debug)]
+pub struct WorldTri {
+    pub v: [[f64; 3]; 3],
+    pub n: [[f64; 3]; 3],
+    pub col: [Color32; 3],
+    pub val: [f32; 3],
+    /// metallic and roughness of the surface (None: the plain diffuse look)
+    pub mat: Option<(f32, f32)>,
+    /// component (pick id)
+    pub comp: u32,
+    /// shade `col` with `n` (otherwise `col` is final)
+    pub shade: bool,
+    /// project the corners as they are, without clipping against the near plane (colored surfaces)
+    pub raw: bool,
+    /// drawn alpha-blended after the opaque surfaces when the colors carry alpha
+    pub blend: bool,
+    /// material appearance of the part (index into `RenderScene::looks`, `u32::MAX`: none); the path tracer's material, the
+    /// raster keeps using `mat` and `col`
+    pub look: u32,
+    /// texture coordinates of the corners (index into `RenderScene::tex_corners`, `u32::MAX`: none; only for textured looks)
+    pub tex: u32,
+}
+
+/// An analytic sphere (ray-traced per pixel instead of tessellated): center, radius, orientation (octant bands show the
+/// rotation) and the two alternating octant colors.
+#[derive(Clone, Debug)]
+pub struct WorldSphere {
+    pub center: [f64; 3],
+    pub radius: f64,
+    pub q: [f64; 4],
+    pub colors: [Color32; 2],
+    pub comp: u32,
+    /// material appearance (index into `RenderScene::looks`, `u32::MAX`: none)
+    pub look: u32,
+}
+
+/// A line segment with round ends (a dot when both ends coincide); `half` is the half width in points, `id` the pick id
+/// (`u32::MAX`: unpickable).
+#[derive(Clone, Debug)]
+pub struct WorldSeg {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub half: f32,
+    pub rgba: [u8; 4],
+    pub id: u32,
+}
+
+/// A marker drawn over the image at a world point (no depth test): a dot of `size` points.
+#[derive(Clone, Debug)]
+pub struct OverlayDot {
+    pub p: [f64; 3],
+    pub size: f32,
+    pub color: Color32,
+}
+
+/// The scene of one frame in world space.
+pub struct RenderScene {
+    /// the camera the scene was extracted for (view-dependent tessellation, the light)
+    pub camera: Cam,
+    /// view-dependent decisions were made for `camera`
+    pub lod: bool,
+    /// direction towards the light (the one light of the scene)
+    pub light: [f64; 3],
+    pub tris: Vec<WorldTri>,
+    pub spheres: Vec<WorldSphere>,
+    pub segs: Vec<WorldSeg>,
+    /// markers drawn over the image (joints)
+    pub overlay: Vec<OverlayDot>,
+    /// part labels: anchor, text, color (laid out by the egui layer, never part of the geometry)
+    pub labels: Vec<([f64; 3], String, Color32)>,
+    /// world anchor of each component (for value tags), first one wins
+    pub anchors: Vec<(u32, [f64; 3])>,
+    /// colormap of `WorldTri::val` (None: the default blue-red map)
+    pub cmap: Option<wbm::render::Colormap>,
+    /// legend of the field coloring: label, lower and upper end of the color range
+    pub legend: Option<(&'static str, f32, f32)>,
+    /// volumes and liquid surfaces for the path tracer (the raster ignores them); never set by [`RenderScene::extract`]
+    pub media: Option<std::sync::Arc<super::volume::SceneMedia>>,
+    /// material appearances of the parts (`WorldTri::look`, `WorldSphere::look`), for the path tracer
+    pub looks: Vec<std::sync::Arc<crate::materials::MaterialAppearance>>,
+    /// object-frame corners and UVs of the triangles of textured looks (`WorldTri::tex`)
+    pub tex_corners: Vec<super::pt_scene::TexCorners>,
+    /// folder that relative texture paths of the looks are read from (the model's folder; set by the caller, None: only absolute
+    /// paths are found)
+    pub base_dir: Option<std::path::PathBuf>,
+    // state of the builder: what the primitives added next get
+    comp: u32,
+    blend: bool,
+    mat: Option<(f32, f32)>,
+    look: u32,
+    /// the look of the primitives added next has textures: their corners in `frame` are recorded
+    look_textured: bool,
+    /// object frame of the primitives added next (position, rotation w x y z): world = x + q l
+    frame: Option<([f64; 3], [f64; 4])>,
+}
+
+/// Runs `f(scene, i)` for i in 0..n, in parallel chunks of at least `grain` items each drawing into its own scene; the
+/// parts are appended in order (the result is the same as a serial run).
+fn par_build<F>(sc: &mut RenderScene, n: usize, grain: usize, f: F)
+where
+    F: Fn(&mut RenderScene, usize) + Sync,
+{
+    if n <= grain {
+        for i in 0..n {
+            f(sc, i);
+        }
+        return;
+    }
+    let chunk = (n / (rayon::current_num_threads() * 4)).max(grain);
+    let base = &*sc;
+    let parts: Vec<RenderScene> = (0..n.div_ceil(chunk))
+        .into_par_iter()
+        .map(|c| {
+            let mut s = base.sub();
+            for i in c * chunk..((c + 1) * chunk).min(n) {
+                f(&mut s, i);
+            }
+            s
+        })
+        .collect();
+    for p in parts {
+        sc.append(p);
+    }
+}
+
+impl RenderScene {
+    /// An empty scene for `cam`.
+    pub fn new(cam: &Cam, lod: bool, cmap: Option<wbm::render::Colormap>) -> Self {
+        RenderScene {
+            camera: *cam,
+            lod,
+            light: cam.light(),
+            tris: vec![],
+            spheres: vec![],
+            segs: vec![],
+            overlay: vec![],
+            labels: vec![],
+            anchors: vec![],
+            cmap,
+            legend: None,
+            media: None,
+            looks: vec![],
+            tex_corners: vec![],
+            base_dir: None,
+            comp: u32::MAX,
+            blend: false,
+            mat: None,
+            look: u32::MAX,
+            look_textured: false,
+            frame: None,
+        }
+    }
+    /// An empty scene with the same camera, light and builder state.
+    /// (The looks are copied, so that the current look index stays valid in the part; `append` maps them back.)
+    fn sub(&self) -> RenderScene {
+        RenderScene { comp: self.comp, blend: self.blend, mat: self.mat, look: self.look, look_textured: self.look_textured, frame: self.frame, looks: self.looks.clone(), ..RenderScene::new(&self.camera, self.lod, self.cmap) }
+    }
+    fn append(&mut self, o: RenderScene) {
+        // the looks of the part as indices into this scene's looks (added where new)
+        let remap: Vec<u32> = o
+            .looks
+            .iter()
+            .map(|a| match self.looks.iter().position(|l| std::sync::Arc::ptr_eq(l, a) || **l == **a) {
+                Some(i) => i as u32,
+                None => {
+                    self.looks.push(a.clone());
+                    (self.looks.len() - 1) as u32
+                }
+            })
+            .collect();
+        let look_of = |k: u32| if k == u32::MAX { k } else { remap.get(k as usize).copied().unwrap_or(u32::MAX) };
+        let base = self.tex_corners.len() as u32;
+        self.tris.extend(o.tris.into_iter().map(|t| WorldTri { tex: if t.tex == u32::MAX { t.tex } else { t.tex + base }, look: look_of(t.look), ..t }));
+        self.tex_corners.extend(o.tex_corners);
+        self.spheres.extend(o.spheres.into_iter().map(|s| WorldSphere { look: look_of(s.look), ..s }));
+        self.segs.extend(o.segs);
+        self.overlay.extend(o.overlay);
+        self.labels.extend(o.labels);
+        self.anchors.extend(o.anchors);
+    }
+    /// Whether the world point `p` is in front of the camera (always, when the scene is not extracted for a view).
+    fn front(&self, p: [f64; 3]) -> bool {
+        !self.lod || self.camera.p(p).is_some()
+    }
+    fn push(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], col: [Color32; 3], val: [f32; 3], shade: bool, raw: bool) {
+        let obj = match self.frame {
+            Some((x, q)) if self.look_textured => {
+                let qi = [q[0], -q[1], -q[2], -q[3]];
+                Some(v.map(|p| qrot(qi, sub(p, x)).map(|c| c as f32)))
+            }
+            _ => None,
+        };
+        self.push_obj(v, n, col, val, shade, raw, obj);
+    }
+    /// As `push`, with the corners in the object frame given (`None`: no texture coordinates).
+    #[allow(clippy::too_many_arguments)]
+    fn push_obj(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], col: [Color32; 3], val: [f32; 3], shade: bool, raw: bool, obj: Option<[[f32; 3]; 3]>) {
+        let tex = match obj {
+            Some(obj) if self.look_textured => {
+                self.tex_corners.push(super::pt_scene::TexCorners { obj, uv: None });
+                (self.tex_corners.len() - 1) as u32
+            }
+            _ => u32::MAX,
+        };
+        self.tris.push(WorldTri { v, n, col, val, mat: self.mat, comp: self.comp, shade, raw, blend: self.blend, look: self.look, tex });
+    }
+    fn clear_look(&mut self) {
+        self.set_look(None, None);
+    }
+    /// smooth-shaded triangle of a colormapped field (`vals`: the normalized field values `cols` came from) with its corners in
+    /// the object frame (textured looks of deforming meshes; `None`: none)
+    fn tri_smooth_val_obj(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], cols: [Color32; 3], vals: [f32; 3], obj: Option<[[f32; 3]; 3]>) {
+        self.push_obj(v, n, cols, vals, true, false, obj);
+    }
+    /// Sets the look of the primitives added next (`None`: none), and their object frame (`None`: world space, or corners given
+    /// per triangle).
+    fn set_look(&mut self, a: Option<&crate::materials::MaterialAppearance>, frame: Option<([f64; 3], [f64; 4])>) {
+        match a {
+            Some(a) => {
+                let i = match self.looks.iter().position(|l| **l == *a) {
+                    Some(i) => i,
+                    None => {
+                        self.looks.push(std::sync::Arc::new(a.clone()));
+                        self.looks.len() - 1
+                    }
+                };
+                self.look = i as u32;
+                self.look_textured = !a.maps.is_empty();
+            }
+            None => {
+                self.look = u32::MAX;
+                self.look_textured = false;
+            }
+        }
+        self.frame = frame;
+    }
+    fn tri(&mut self, a: [f64; 3], b: [f64; 3], c: [f64; 3], col: Color32, shaded: bool) {
+        let n = if shaded { cross(sub(b, a), sub(c, a)) } else { [0.0; 3] };
+        self.push([a, b, c], [n; 3], [col; 3], [f32::NAN; 3], shaded, false);
+    }
+    /// Adds an analytic sphere with orientation `q`. False if it reaches the near plane (the caller then draws it as
+    /// triangles, which are clipped). Only for a scene extracted for a view.
+    fn sphere(&mut self, center: [f64; 3], radius: f64, q: [f64; 4], colors: [Color32; 2]) -> bool {
+        if self.lod {
+            let cam = &self.camera;
+            let z = dot(sub(center, cam.eye), cam.f);
+            if z + radius < NEAR {
+                return true;
+            }
+            if z - radius < NEAR {
+                return false;
+            }
+        }
+        self.spheres.push(WorldSphere { center, radius, q, colors, comp: self.comp, look: self.look });
+        true
+    }
+    /// smooth-shaded triangle: per-vertex normals and colors
+    fn tri_smooth(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], cols: [Color32; 3]) {
+        self.push(v, n, cols, [f32::NAN; 3], true, false);
+    }
+    /// triangle with final colors, projected without near-plane clipping
+    fn tri_raw(&mut self, v: [[f64; 3]; 3], cols: [Color32; 3]) {
+        self.push(v, [[0.0; 3]; 3], cols, [f32::NAN; 3], false, true);
+    }
+    fn quad_smooth(&mut self, v: [[f64; 3]; 4], n: [[f64; 3]; 4], col: Color32) {
+        self.tri_smooth([v[0], v[1], v[2]], [n[0], n[1], n[2]], [col; 3]);
+        self.tri_smooth([v[0], v[2], v[3]], [n[0], n[2], n[3]], [col; 3]);
+    }
+    fn quad(&mut self, a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], col: Color32) {
+        self.tri(a, b, c, col, true);
+        self.tri(a, c, d, col, true);
+    }
+    /// Depth-tested polyline (one point, or two equal ones: a dot of the stroke's width).
+    fn line(&mut self, pts: &[[f64; 3]], stroke: Stroke) {
+        self.line_id(pts, stroke, u32::MAX);
+    }
+    fn line_id(&mut self, pts: &[[f64; 3]], stroke: Stroke, id: u32) {
+        let rgba = stroke.color.to_srgba_unmultiplied();
+        let half = stroke.width * 0.5;
+        if pts.len() == 1 {
+            self.seg(pts[0], pts[0], half, rgba, id);
+        }
+        for w in pts.windows(2) {
+            self.seg(w[0], w[1], half, rgba, id);
+        }
+    }
+    fn seg(&mut self, a: [f64; 3], b: [f64; 3], half: f32, rgba: [u8; 4], id: u32) {
+        self.segs.push(WorldSeg { a, b, half, rgba, id });
+    }
+}
+
+/// A smooth-shaded tube of radius `r` between `a` and `b` (open ends: neighbouring segments overlap).
+fn tube(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col: Color32, ns: usize) {
+    let d = sub(b, a);
+    let l = dot(d, d).sqrt();
+    if l < 1e-12 {
+        return;
+    }
+    let e = [d[0] / l, d[1] / l, d[2] / l];
+    let h = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u = norm(cross(e, h));
+    let v = cross(e, u);
+    let ring = |i: usize| {
+        let th = std::f64::consts::TAU * i as f64 / ns as f64;
+        add(scale(u, th.cos()), scale(v, th.sin()))
+    };
+    let at = |c: [f64; 3], n: [f64; 3]| add(c, scale(n, r));
+    for i in 0..ns {
+        let (n0, n1) = (ring(i), ring(i + 1));
+        sc.quad_smooth([at(a, n0), at(a, n1), at(b, n1), at(b, n0)], [n0, n1, n1, n0], col);
+    }
+}
+
+pub fn anchor_world(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
+    if a.body < 0 {
+        return a.local;
+    }
+    match snap.bodies.get(a.body as usize) {
+        Some(b) => add([b[0], b[1], b[2]], qrot([b[3], b[4], b[5], b[6]], a.local)),
+        None => a.local,
+    }
+}
+
+/// Node position of a mesh visual (local index k).
+pub fn mesh_node(snap: &Snapshot, src: NodeSrc, nodes: &[i32], k: u32) -> [f64; 3] {
+    let id = nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize;
+    match src {
+        NodeSrc::Global => snap.nodes.get(id).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+        NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+    }
+}
+
+/// Bounding box of everything drawable.
+pub fn bbox(visuals: &[Visual], snap: &Snapshot) -> ([f64; 3], [f64; 3]) {
+    bbox_iter(visuals.iter(), snap)
+}
+
+pub fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut addp = |p: [f64; 3], r: f64| {
+        if !p.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] - r);
+            hi[k] = hi[k].max(p[k] + r);
+        }
+    };
+    for v in visuals {
+        match v {
+            Visual::Body { id, dims, shape, surf, .. } => {
+                if let Some(b) = snap.bodies.get(*id as usize) {
+                    let pos = [b[0], b[1], b[2]];
+                    if let Some(s) = surf
+                        && !s.verts.is_empty()
+                    {
+                        let q = [b[3], b[4], b[5], b[6]];
+                        for p in &s.verts {
+                            addp(add(pos, qrot(q, [p[0] as f64, p[1] as f64, p[2] as f64])), 0.0);
+                        }
+                    } else {
+                        let r = if *shape == 0 || *shape == 3 { dims[0].max(dims[1]).max(dims[2]) * 0.6 } else { dims[0].max(dims[1]) * 0.6 };
+                        addp(pos, r);
+                    }
+                }
+            }
+            Visual::Mesh { src, nodes, .. } => {
+                for k in 0..nodes.len() as u32 {
+                    addp(mesh_node(snap, *src, nodes, k), 0.0);
+                }
+            }
+            Visual::Link { a, b, .. } => {
+                addp(anchor_world(a, snap), 0.0);
+                addp(anchor_world(b, snap), 0.0);
+            }
+            Visual::Joint { at, .. } | Visual::Marker { at, .. } => addp(anchor_world(at, snap), 0.0),
+            Visual::Glyph { at, first, glyph, .. } => {
+                addp(anchor_world(at, snap), 0.0);
+                addp(anchor_world(first, snap), glyph.r[0].max(glyph.r[1]));
+            }
+            Visual::Particles { cloud, radius, .. } => {
+                for q in snap.particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    addp([q[0] as f64, q[1] as f64, q[2] as f64], *radius);
+                }
+            }
+            Visual::Valvetrain { viz, .. } => {
+                addp(viz.lo, 0.0);
+                addp(viz.hi, 0.0);
+            }
+            _ => {}
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+pub fn bbox_iter<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snapshot) -> ([f64; 3], [f64; 3]) {
+    bbox_iter_opt(visuals, snap).unwrap_or(([-1.0; 3], [1.0; 3]))
+}
+
+/// Options of the extraction: what to draw and how it is colored (the geometry part of the viewer's draw options; no
+/// widget state).
+pub struct SceneOpts<'a> {
+    /// undeformed state for displacement coloring
+    pub reference: &'a Snapshot,
+    /// quantity that colors the FE meshes
+    pub field: Field,
+    /// part names as labels
+    pub show_names: bool,
+    /// draw floors and vehicle terrains
+    pub show_ground: bool,
+    /// draw an axis arrow at each joint
+    pub show_axes: bool,
+    /// draw joints, motors, gears and belts as parts
+    pub show_glyphs: bool,
+    /// dark theme (colors of the ground, grid and edges)
+    pub dark: bool,
+    /// color map of field coloring (None: the default blue-red map)
+    pub cmap: Option<wbm::render::Colormap>,
+    /// center of the ground grid
+    pub target: [f64; 3],
+    /// per-component visual material appearances (by `Component::id`)
+    pub appearances: Option<&'a HashMap<u32, crate::materials::MaterialAppearance>>,
+    /// display settings for 3D magnetic domains
+    pub mag3d: Mag3dOpts,
+    /// temperature range for coloring
+    pub t_range: (f32, f32),
+    /// highlighted components
+    pub highlight: &'a [u32],
+    /// components drawn in a fixed color
+    pub comp_colors: &'a [(u32, Color32)],
+    /// mesh coloring by caller-supplied values (replaces the `field` coloring of meshes)
+    pub values: Option<&'a NodeValues>,
+    /// extra extent of the scene (e.g. CFD domain boxes) for the ground grid
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    /// colored surfaces: vertices, triangles, per-vertex colors (fully transparent: not drawn) and whether to shade them
+    pub surfaces: &'a [SurfaceSet],
+    /// smooth-shaded surfaces: vertices, triangles, per-vertex colors and normals
+    pub meshes: &'a [MeshSet],
+    /// 3D line segments (outlines)
+    pub lines3d: &'a [([f64; 3], [f64; 3], Color32)],
+    /// 3D polylines with a width: points, color, width px
+    pub polylines: &'a [(Vec<[f64; 3]>, Color32, f32)],
+    /// depth-tested, blended dots: position, color, diameter px
+    pub dots: &'a [([f64; 3], Color32, f32)],
+    /// spheres of a physical size: center, radius [world units], color
+    pub spheres: &'a [([f64; 3], f32, Color32)],
+    /// CAD / 1D geometry preview
+    pub cad_preview: Option<&'a CadPreview<'a>>,
+    /// rigid bodies colored by a field around them
+    pub paint: Option<&'a BodyPaint>,
+    /// 3D magnetic domain fields and active frame index
+    pub mag_3d: Option<&'a crate::mag::viz::Mag3dViz>,
+    pub mag_3d_frame: usize,
+    /// harmonic phase angle [rad] for animating 3D harmonic MQS fields
+    pub mag_3d_phase: Option<f32>,
+}
+
+/// Colored surface of [`SceneOpts::surfaces`].
+pub type SurfaceSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool);
+/// Smooth-shaded surface of [`SceneOpts::meshes`].
+pub type MeshSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, Vec<[f64; 3]>);
+
+impl<'a> SceneOpts<'a> {
+    /// Default options for the model state `reference` (the undeformed state): no field coloring, ground and glyphs on,
+    /// light theme, nothing extra.
+    pub fn new(reference: &'a Snapshot) -> Self {
+        SceneOpts {
+            reference,
+            field: Field::None,
+            show_names: false,
+            show_ground: true,
+            show_axes: false,
+            show_glyphs: true,
+            dark: false,
+            cmap: None,
+            target: [0.0; 3],
+            appearances: None,
+            mag3d: Mag3dOpts::default(),
+            t_range: (0.0, 0.0),
+            highlight: &[],
+            comp_colors: &[],
+            values: None,
+            bounds: None,
+            surfaces: &[],
+            meshes: &[],
+            lines3d: &[],
+            polylines: &[],
+            dots: &[],
+            spheres: &[],
+            cad_preview: None,
+            paint: None,
+            mag_3d: None,
+            mag_3d_frame: 0,
+            mag_3d_phase: None,
+        }
+    }
+}
+
+/// Rigid-body surfaces colored by a field around them, point by point (e.g. the pressure of the fluid on the bodies
+/// immersed in a CFD domain). Large faces are subdivided so the colors follow the field.
+pub struct BodyPaint {
+    /// bodies (snapshot index) to color
+    pub bodies: HashSet<i32>,
+    /// longest edge of the colored triangles [m] (the resolution of the field)
+    pub step: f64,
+    /// color at a world point of a surface with its unit normal (either side; None: the body's own color there)
+    pub color: Box<dyn Fn([f64; 3], [f64; 3]) -> Option<Color32> + Send + Sync>,
+    /// changes with everything the colors depend on (image cache)
+    pub key: u64,
+}
+
+/// Triangles (world corners and normals) of a body visual for [`BodyPaint`]: the primitives tessellated, faces cut
+/// into pieces no longer than `step` where that matters (flat box faces, cylinder sides).
+#[allow(clippy::too_many_arguments)]
+fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&SurfInfo>, q: [f64; 4], w: &dyn Fn([f64; 3]) -> [f64; 3], px: f64, step: f64) -> Vec<([[f64; 3]; 3], [[f64; 3]; 3])> {
+    let mut out = vec![];
+    let cuts = |len: f64| ((len / step.max(1e-12)).ceil() as usize).clamp(1, 24);
+    let mut quad = |v: [[f64; 3]; 4], n: [[f64; 3]; 4]| {
+        out.push(([v[0], v[1], v[2]], [n[0], n[1], n[2]]));
+        out.push(([v[0], v[2], v[3]], [n[0], n[2], n[3]]));
+    };
+    match shape {
+        0 => {
+            let h = dims.map(|d| 0.5 * d);
+            // each face: axis a fixed at ±h, cut along the two others
+            for a in 0..3 {
+                let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+                let (nb, nc) = (cuts(dims[b]), cuts(dims[c]));
+                for sg in [-1.0, 1.0] {
+                    let mut nl = [0.0; 3];
+                    nl[a] = sg;
+                    let n = qrot(q, nl);
+                    let at = |i: usize, j: usize| {
+                        let mut l = [0.0; 3];
+                        l[a] = sg * h[a];
+                        l[b] = -h[b] + dims[b] * i as f64 / nb as f64;
+                        l[c] = -h[c] + dims[c] * j as f64 / nc as f64;
+                        w(l)
+                    };
+                    for i in 0..nb {
+                        for j in 0..nc {
+                            quad([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)], [n; 4]);
+                        }
+                    }
+                }
+            }
+        }
+        1 | 3 | 5 => {
+            let s = if shape == 3 { dims } else { [dims[0].max(1e-9); 3] };
+            let nu = facets(px, 4, 12, 40).max(cuts(std::f64::consts::TAU * s[0].max(s[1])).next_multiple_of(4)).min(64);
+            let nv = nu / 2;
+            let loc = |i: usize, j: usize| {
+                let th = std::f64::consts::TAU * i as f64 / nu as f64;
+                let ph = std::f64::consts::PI * j as f64 / nv as f64;
+                [ph.sin() * th.cos(), ph.sin() * th.sin(), ph.cos()]
+            };
+            let pt = |i: usize, j: usize| {
+                let u = loc(i, j);
+                w([s[0] * u[0], s[1] * u[1], s[2] * u[2]])
+            };
+            let nrm = |i: usize, j: usize| {
+                let u = loc(i, j);
+                norm(qrot(q, [u[0] / s[0], u[1] / s[1], u[2] / s[2]]))
+            };
+            for i in 0..nu {
+                for j in 0..nv {
+                    quad([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)]);
+                }
+            }
+        }
+        2 => {
+            let (rr, len, ax) = (dims[0], dims[1], dims[2] as usize);
+            let map = |v: [f64; 3]| -> [f64; 3] {
+                match ax {
+                    0 => [v[2], v[0], v[1]],
+                    1 => [v[1], v[2], v[0]],
+                    _ => v,
+                }
+            };
+            let ns = facets(px, 8, 16, 48).max(cuts(std::f64::consts::TAU * rr).next_multiple_of(8)).min(64);
+            let (nh, nr) = (cuts(len), cuts(rr));
+            let th = |i: usize| std::f64::consts::TAU * i as f64 / ns as f64;
+            let pt = |i: usize, r: f64, z: f64| w(map([r * th(i).cos(), r * th(i).sin(), z]));
+            let nrm = |i: usize| qrot(q, map([th(i).cos(), th(i).sin(), 0.0]));
+            for i in 0..ns {
+                for k in 0..nh {
+                    let (z0, z1) = (-0.5 * len + len * k as f64 / nh as f64, -0.5 * len + len * (k + 1) as f64 / nh as f64);
+                    quad([pt(i, rr, z0), pt(i + 1, rr, z0), pt(i + 1, rr, z1), pt(i, rr, z1)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)]);
+                }
+                // end caps in rings
+                for sg in [-1.0, 1.0] {
+                    let n = qrot(q, map([0.0, 0.0, sg]));
+                    let z = sg * 0.5 * len;
+                    for k in 0..nr {
+                        let (r0, r1) = (rr * k as f64 / nr as f64, rr * (k + 1) as f64 / nr as f64);
+                        quad([pt(i, r0, z), pt(i, r1, z), pt(i + 1, r1, z), pt(i + 1, r0, z)], [n; 4]);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let (Some(s), Some(info)) = (surf, info) {
+                let pos: Vec<[f64; 3]> = s.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+                for (t, n) in s.tris.iter().zip(&info.normals) {
+                    out.push((t.map(|k| pos[k as usize]), n.map(|n| norm(qrot(q, n)))));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Draws triangles colored by a [`BodyPaint`] (`col` where it gives no color), cut into pieces no longer than its step.
+fn paint_tris(sc: &mut RenderScene, tris: &[([[f64; 3]; 3], [[f64; 3]; 3])], paint: &BodyPaint, col: Color32) {
+    par_build(sc, tris.len(), 512, |sc, ti| {
+        let (v, n) = tris[ti];
+        let edge = (0..3).map(|k| dot(sub(v[(k + 1) % 3], v[k]), sub(v[(k + 1) % 3], v[k])).sqrt()).fold(0.0, f64::max);
+        let m = ((edge / paint.step.max(1e-12)).ceil() as usize).clamp(1, 16);
+        // corners of the sub-triangles: (i, j) with i + j <= m, barycentric (1 - a - b, a, b)
+        let idx = |i: usize, j: usize| i * (m + 1) - i * i.saturating_sub(1) / 2 + j;
+        let mut pts: Vec<([f64; 3], [f64; 3], Color32)> = Vec::with_capacity((m + 1) * (m + 2) / 2);
+        for i in 0..=m {
+            for j in 0..=m - i {
+                let (a, b) = (i as f64 / m as f64, j as f64 / m as f64);
+                let c = 1.0 - a - b;
+                let p = [0, 1, 2].map(|k| c * v[0][k] + a * v[1][k] + b * v[2][k]);
+                let nn = norm([0, 1, 2].map(|k| c * n[0][k] + a * n[1][k] + b * n[2][k]));
+                pts.push((p, nn, (paint.color)(p, nn).unwrap_or(col)));
+            }
+        }
+        debug_assert_eq!(idx(m, 0), pts.len() - 1);
+        let tri = |sc: &mut RenderScene, a: usize, b: usize, c: usize| {
+            let (pa, pb, pc) = (pts[a], pts[b], pts[c]);
+            sc.tri_smooth([pa.0, pb.0, pc.0], [pa.1, pb.1, pc.1], [pa.2, pb.2, pc.2]);
+        };
+        for i in 0..m {
+            for j in 0..m - i {
+                tri(sc, idx(i, j), idx(i + 1, j), idx(i, j + 1));
+                if j + 1 < m - i {
+                    tri(sc, idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1));
+                }
+            }
+        }
+    });
+}
+
+/// Bounding box of everything drawable: the visuals and the extra extents (`bounds`, CAD preview, magnetics domains).
+pub fn bbox_with(visuals: &[Visual], snap: &Snapshot, bounds: Option<([f64; 3], [f64; 3])>, cad_preview: Option<&CadPreview>, mag_3d: Option<&crate::mag::viz::Mag3dViz>) -> Option<([f64; 3], [f64; 3])> {
+    let mut b = bounds;
+    if let Some(cad) = cad_preview {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in cad.mesh.verts.iter().chain(&cad.mesh.edge_pts).chain(&cad.mesh.vertices) {
+            if !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if lo[0].is_finite() {
+            b = Some(match b {
+                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                None => (lo, hi),
+            });
+        }
+    }
+    if let Some(m3d) = mag_3d {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for d in &m3d.domains {
+            for p in &d.verts {
+                for k in 0..3 {
+                    let v = p[k] as f64;
+                    if v.is_finite() {
+                        lo[k] = lo[k].min(v);
+                        hi[k] = hi[k].max(v);
+                    }
+                }
+            }
+        }
+        if lo[0].is_finite() {
+            b = Some(match b {
+                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                None => (lo, hi),
+            });
+        }
+    }
+    let vis_b = bbox_iter_opt(visuals.iter(), snap);
+    match (vis_b, b) {
+        (Some((va, vb)), Some((ea, eb))) => Some((
+            [va[0].min(ea[0]), va[1].min(ea[1]), va[2].min(ea[2])],
+            [vb[0].max(eb[0]), vb[1].max(eb[1]), vb[2].max(eb[2])],
+        )),
+        (Some(v), None) => Some(v),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+/// [`bbox_with`] with the extents of `o`.
+pub fn bbox_opts_valid(visuals: &[Visual], snap: &Snapshot, o: &SceneOpts) -> Option<([f64; 3], [f64; 3])> {
+    bbox_with(visuals, snap, o.bounds, o.cad_preview, o.mag_3d)
+}
+
+/// [`bbox_opts_valid`], or the unit box when nothing is drawn.
+pub fn bbox_opts(visuals: &[Visual], snap: &Snapshot, o: &SceneOpts) -> ([f64; 3], [f64; 3]) {
+    bbox_opts_valid(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
+}
+
+/// Caller-supplied values for mesh coloring (e.g. harmonic amplitudes / phases); NaN or
+/// missing entries keep the mesh color.
+#[derive(Default, Clone)]
+pub struct NodeValues {
+    /// per global FE node
+    pub global: Vec<f32>,
+    /// per multiphysics part and node
+    pub mp: Vec<Vec<f32>>,
+    /// per stress part and element (averaged to the nodes); used instead of the node values
+    /// on meshes with stress output when non-empty
+    pub elem: Vec<Vec<f32>>,
+    pub range: (f32, f32),
+}
+
+/// World position of an anchor at `snap`.
+pub fn anchor_point(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
+    anchor_world(a, snap)
+}
+
+/// Caches of the extraction, keyed by the shared buffers of the visuals (kept between frames by the viewer).
+#[derive(Default)]
+pub struct SceneCache {
+    /// smoothed corner normals (local frame) and bounding radius of rigid surface meshes
+    surf: Mutex<HashMap<usize, (Weak<TriSurf>, Arc<SurfInfo>)>>,
+    /// node -> triangle adjacency of FE meshes, by triangle list (and node count)
+    adj: Mutex<HashMap<usize, (Weak<Vec<[u32; 3]>>, usize, Arc<Adjacency>)>>,
+}
+
+impl SceneCache {
+    /// Normals and radius of a rigid surface, computed once (local frame).
+    fn surf_info(&self, s: &Arc<TriSurf>) -> Arc<SurfInfo> {
+        let key = Arc::as_ptr(s) as usize;
+        // the cache holds a weak reference: the address cannot be reused while the entry exists
+        if let Some((_, info)) = self.surf.lock().unwrap().get(&key).filter(|(w, _)| w.strong_count() > 0) {
+            return info.clone();
+        }
+        let p: Vec<[f64; 3]> = s.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect();
+        let radius = p.iter().map(|v| dot(*v, *v)).fold(0.0, f64::max).sqrt();
+        let info = Arc::new(SurfInfo { normals: corner_normals(&p, &s.tris), radius });
+        let mut m = self.surf.lock().unwrap();
+        if m.len() > 256 {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        m.insert(key, (Arc::downgrade(s), info.clone()));
+        info
+    }
+
+    /// Node -> triangle adjacency of a mesh, computed once per triangle list.
+    fn adjacency(&self, tris: &Arc<Vec<[u32; 3]>>, n: usize) -> Arc<Adjacency> {
+        let key = Arc::as_ptr(tris) as usize;
+        if let Some((_, _, a)) = self.adj.lock().unwrap().get(&key).filter(|(w, nn, _)| *nn == n && w.strong_count() > 0) {
+            return a.clone();
+        }
+        let a = Arc::new(adjacency(n, tris));
+        let mut m = self.adj.lock().unwrap();
+        if m.len() > 256 {
+            m.retain(|_, (w, _, _)| w.strong_count() > 0);
+        }
+        m.insert(key, (Arc::downgrade(tris), n, a.clone()));
+        a
+    }
+}
+
+const HL_COL: Color32 = Color32::from_rgb(255, 210, 60);
+
+/// Geometric mean of the positive extents of a 3D box (handles thin/2D/1D shapes gracefully).
+fn box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
+    let mut prod = 1.0;
+    let mut n = 0;
+    for d in [dx.abs(), dy.abs(), dz.abs()] {
+        if d > 1e-9 && d.is_finite() {
+            prod *= d;
+            n += 1;
+        }
+    }
+    match n {
+        0 => 0.0,
+        1 => prod,
+        2 => prod.sqrt(),
+        _ => prod.cbrt(),
+    }
+}
+
+/// Computes a frame-invariant characteristic size [m] for each rigid body visual (and a
+/// frame-invariant fallback size from the median body size or the reference-pose extent).
+fn compute_body_sizes(visuals: &[Visual], reference: &Snapshot) -> (HashMap<i32, f64>, f64) {
+    let mut sizes: HashMap<i32, f64> = HashMap::new();
+    for v in visuals {
+        let Visual::Body { id, shape, dims, surf, .. } = v else { continue };
+        if *id < 0 {
+            continue;
+        }
+        let s = match *shape {
+            0 => box_char_size(dims[0], dims[1], dims[2]),
+            1 => 2.0 * dims[0].abs(),
+            2 => {
+                let d = 2.0 * dims[0].abs();
+                let l = dims[1].abs();
+                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
+            }
+            3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
+            4 => {
+                if let Some(surf) = surf
+                    && !surf.verts.is_empty()
+                {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for p in &surf.verts {
+                        for k in 0..3 {
+                            let val = p[k] as f64;
+                            lo[k] = lo[k].min(val);
+                            hi[k] = hi[k].max(val);
+                        }
+                    }
+                    box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+                } else {
+                    box_char_size(dims[0], dims[1], dims[2])
+                }
+            }
+            _ => 0.0,
+        };
+        if s > 1e-9 && s.is_finite() {
+            sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+        }
+    }
+    let fallback = if !sizes.is_empty() {
+        let mut vals: Vec<f64> = sizes.values().copied().collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2]
+    } else {
+        let (lo, hi) = bbox_iter(visuals.iter(), reference);
+        let ref_ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
+        ref_ext * 0.20
+    };
+    (sizes, fallback.max(1e-4))
+}
+
+/// Shared inputs of the scene build (read by the parallel workers).
+struct Ctx<'a> {
+    cache: &'a SceneCache,
+    cam: &'a Cam,
+    visuals: &'a [Visual],
+    snap: &'a Snapshot,
+    reference: &'a Snapshot,
+    o: &'a SceneOpts<'a>,
+    dark: bool,
+    tc: Color32,
+    /// frame-invariant characteristic size [m] of each rigid body (for joint glyph & axis scaling)
+    body_sizes: HashMap<i32, f64>,
+    /// frame-invariant fallback body size [m] when a joint is not attached to any sized body
+    fallback_body_size: f64,
+    dmax: f32,
+    smax: f32,
+    /// largest |E| of the electrostatics parts
+    emax: f32,
+    /// largest equivalent plastic strain of the J2 solids
+    pmax: f32,
+    flo: f32,
+    fhi: f32,
+    /// some multiphysics node has a temperature
+    has_t: bool,
+    highlight: HashSet<u32>,
+    fixed: HashMap<u32, Color32>,
+    /// visuals that may draw their name (bodies sharing a component and name are labelled once)
+    label_ok: Vec<bool>,
+    /// tiles of deformable soil in this frame: (tile size, tile indices)
+    soil: Option<(f64, HashSet<(i32, i32)>)>,
+}
+
+/// Number of facets around a shape whose silhouette is `px` points across (a multiple of `mult`).
+fn facets(px: f64, mult: usize, lo: usize, hi: usize) -> usize {
+    if !px.is_finite() {
+        return hi;
+    }
+    ((px * 0.5).ceil().max(1.0) as usize).next_multiple_of(mult).clamp(lo, hi)
+}
+
+impl<'a> Ctx<'a> {
+    fn cm(&self, t: f32) -> Color32 {
+        apply_cmap(self.o.cmap, t)
+    }
+    fn hl(&self, c: u32) -> bool {
+        self.highlight.contains(&c)
+    }
+
+    /// Characteristic size [m] of the body/bodies attached to a joint (frame-invariant).
+    fn attached_body_size(&self, a: &Anchor, b: Option<&Anchor>) -> f64 {
+        let lookup = |an: &Anchor| (an.body >= 0).then(|| self.body_sizes.get(&an.body).copied()).flatten().filter(|s| *s > 1e-9);
+        let sa = lookup(a);
+        let sb = b.and_then(lookup);
+        match (sa, sb) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => self.fallback_body_size,
+        }
+    }
+
+    /// Joint dot with optional axis arrow and name.
+    fn joint_dot(&self, sc: &mut RenderScene, at: &Anchor, first: Option<&Anchor>, axis: &[f64; 3], comp: u32, name: &str) {
+        let (snap, reference, o) = (self.snap, self.reference, self.o);
+        let tc = self.tc;
+        let (comp, axis) = (&comp, axis);
+        let p = anchor_world(at, snap);
+        let hc = self.hl(*comp);
+        if sc.front(p) {
+            sc.anchors.push((*comp, p));
+            let sz: f32 = if hc { 13.0 } else { 9.0 };
+            sc.overlay.push(OverlayDot { p, size: sz, color: Color32::from_rgb(230, 230, 230) });
+            sc.overlay.push(OverlayDot { p, size: sz - 4.0, color: if hc { HL_COL } else { Color32::from_rgb(220, 60, 60) } });
+            if o.show_axes || hc {
+                // axis arrow (body rotation applied for body anchors)
+                let ax = if at.body >= 0 {
+                    snap.bodies
+                        .get(at.body as usize)
+                        .zip(reference.bodies.get(at.body as usize))
+                        .map(|(b, b0)| {
+                            let q0 = [b0[3], -b0[4], -b0[5], -b0[6]];
+                            qrot([b[3], b[4], b[5], b[6]], qrot(q0, *axis))
+                        })
+                        .unwrap_or(*axis)
+                } else {
+                    *axis
+                };
+                let len = (self.attached_body_size(at, first) * 0.35).max(1e-6);
+                sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }));
+            }
+            if o.show_names || hc {
+                sc.labels.push((p, name.to_string(), if hc { HL_COL } else { tc }));
+            }
+        }
+    }
+
+    /// Draws visual `i` into `sc`.
+    fn visual(&self, sc: &mut RenderScene, i: usize) {
+        let (cam, snap, reference, o) = (self.cam, self.snap, self.reference, self.o);
+        let tc = self.tc;
+        match &self.visuals[i] {
+            Visual::Body { id, comp, shape, dims, offset, color, name, surf } => {
+                let Some(b) = snap.bodies.get(*id as usize) else { return };
+                sc.comp = *comp;
+                let q = [b[3], b[4], b[5], b[6]];
+                let x = [b[0], b[1], b[2]];
+                let w = |l: [f64; 3]| add(x, qrot(q, add(l, *offset)));
+                let app = if self.fixed.contains_key(comp) || self.hl(*comp) {
+                    None
+                } else {
+                    o.appearances.and_then(|m| m.get(comp))
+                };
+                let mut col = if let Some(a) = app {
+                    let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                    Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                } else {
+                    self.fixed.get(comp).copied().unwrap_or(Color32::from_rgb(color[0], color[1], color[2]))
+                };
+                if self.hl(*comp) {
+                    col = HL_COL;
+                }
+                let prev_mat = sc.mat;
+                let prev_blend = sc.blend;
+                if let Some(a) = app {
+                    sc.mat = Some((a.metallic, a.roughness));
+                    if col.a() < 255 {
+                        sc.blend = true;
+                    }
+                }
+                sc.set_look(app, Some((x, q)));
+                let center = w([0.0; 3]);
+                if sc.front(center) {
+                    sc.anchors.push((*comp, center));
+                }
+                if o.show_names && !name.is_empty() && self.label_ok[i] && sc.front(x) {
+                    sc.labels.push((x, name.clone(), tc));
+                }
+                let info = match (*shape, surf) {
+                    (0..=3 | 5, _) => None,
+                    (_, Some(s)) => Some(self.cache.surf_info(s)),
+                    _ => None,
+                };
+                // bounding sphere: skip bodies outside the view, facet the rest by their size on screen
+                let rad = match shape {
+                    0 => 0.5 * dot(*dims, *dims).sqrt(),
+                    1 | 5 => dims[0],
+                    3 => dims[0].max(dims[1]).max(dims[2]),
+                    2 => (dims[0] * dims[0] + 0.25 * dims[1] * dims[1]).sqrt(),
+                    _ => info.as_ref().map(|i| i.radius).unwrap_or(0.0),
+                };
+                if sc.lod && !cam.visible(center, rad) {
+                    sc.mat = prev_mat;
+                    sc.clear_look();
+                    sc.blend = prev_blend;
+                    return;
+                }
+                let zc = cam.depth(center);
+                let px = if sc.lod && zc > rad { rad / zc * cam.focal } else { f64::INFINITY };
+                if let Some(pt) = o.paint.filter(|pt| pt.bodies.contains(id) && !self.hl(*comp)) {
+                    // colored by a field: the field's colors, not the look's textures
+                    sc.clear_look();
+                    let tris = body_tris(*shape, *dims, surf.as_deref(), info.as_deref(), q, &w, px, pt.step);
+                    paint_tris(sc, &tris, pt, col);
+                    sc.mat = prev_mat;
+                    sc.clear_look();
+                    sc.blend = prev_blend;
+                    return;
+                }
+                match shape {
+                    0 => {
+                        let h = [dims[0] * 0.5, dims[1] * 0.5, dims[2] * 0.5];
+                        let c = |sx: f64, sy: f64, sz: f64| w([sx * h[0], sy * h[1], sz * h[2]]);
+                        let faces = [
+                            [c(-1., -1., -1.), c(1., -1., -1.), c(1., 1., -1.), c(-1., 1., -1.)],
+                            [c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)],
+                            [c(-1., -1., -1.), c(1., -1., -1.), c(1., -1., 1.), c(-1., -1., 1.)],
+                            [c(-1., 1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(-1., 1., 1.)],
+                            [c(-1., -1., -1.), c(-1., 1., -1.), c(-1., 1., 1.), c(-1., -1., 1.)],
+                            [c(1., -1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(1., -1., 1.)],
+                        ];
+                        for fa in faces {
+                            sc.quad(fa[0], fa[1], fa[2], fa[3], col);
+                        }
+                    }
+                    1 | 5 if col.a() == 255 && sc.sphere(center, dims[0].max(1e-9), q, [col, col.gamma_multiply(0.82)]) => {}
+                    1 | 3 | 5 => {
+                        let s = if *shape == 3 { *dims } else { [dims[0].max(1e-9); 3] };
+                        let nu = facets(px, 4, 12, 40);
+                        let nv = nu / 2;
+                        let loc = |i: usize, j: usize| {
+                            let th = std::f64::consts::TAU * i as f64 / nu as f64;
+                            let ph = std::f64::consts::PI * j as f64 / nv as f64;
+                            [ph.sin() * th.cos(), ph.sin() * th.sin(), ph.cos()]
+                        };
+                        let pt = |i: usize, j: usize| {
+                            let u = loc(i, j);
+                            w([s[0] * u[0], s[1] * u[1], s[2] * u[2]])
+                        };
+                        // ellipsoid normal ∝ (x/a², y/b², z/c²), rotated with the body
+                        let nrm = |i: usize, j: usize| {
+                            let u = loc(i, j);
+                            qrot(q, [u[0] / s[0], u[1] / s[1], u[2] / s[2]])
+                        };
+                        for i in 0..nu {
+                            for j in 0..nv {
+                                // soft octant bands show the rotation without faceting
+                                let c2 = if (i * 4 / nu + j * 2 / nv) % 2 == 0 { col } else { col.gamma_multiply(0.82) };
+                                sc.quad_smooth([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)], c2);
+                            }
+                        }
+                    }
+                    2 => {
+                        let (rr, h, ax) = (dims[0], dims[1] * 0.5, dims[2] as usize);
+                        let map = |v: [f64; 3]| -> [f64; 3] {
+                            match ax {
+                                0 => [v[2], v[0], v[1]],
+                                1 => [v[1], v[2], v[0]],
+                                _ => v,
+                            }
+                        };
+                        let ns = facets(px, 8, 16, 48);
+                        let pt = |i: usize, z: f64| {
+                            let th = std::f64::consts::TAU * i as f64 / ns as f64;
+                            w(map([rr * th.cos(), rr * th.sin(), z]))
+                        };
+                        let nrm = |i: usize| {
+                            let th = std::f64::consts::TAU * i as f64 / ns as f64;
+                            qrot(q, map([th.cos(), th.sin(), 0.0]))
+                        };
+                        for i in 0..ns {
+                            let c2 = if (i * 8 / ns) % 2 == 0 { col } else { col.gamma_multiply(0.85) };
+                            sc.quad_smooth([pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)], c2);
+                            sc.tri(w(map([0.0, 0.0, h])), pt(i, h), pt(i + 1, h), c2, true);
+                            sc.tri(w(map([0.0, 0.0, -h])), pt(i + 1, -h), pt(i, -h), c2, true);
+                        }
+                    }
+                    _ => {
+                        if let (Some(s), Some(info)) = (surf, info) {
+                            let pos: Vec<[f64; 3]> = s.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+                            // normals of the local frame, turned with the body
+                            par_build(sc, s.tris.len().min(info.normals.len()), 4096, |sc, k| {
+                                let t = s.tris[k];
+                                sc.tri_smooth(t.map(|k| pos[k as usize]), info.normals[k].map(|n| qrot(q, n)), [col; 3]);
+                            });
+                        }
+                    }
+                }
+                sc.mat = prev_mat;
+                sc.clear_look();
+                sc.blend = prev_blend;
+            }
+            Visual::Floor { .. } | Visual::Terrain { .. } if !o.show_ground => {}
+            Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx, nx, ny, base, .. } => {
+                // deformable soil: the stored tiles, cells inside the patch; runs of undisturbed cells
+                // of a row are drawn as one quad
+                sc.comp = *comp;
+                let Some(tiles) = snap.soil.get(*k) else { return };
+                let n = crate::run::TERRAIN_TILE;
+                let ts = dx * n as f64;
+                let (xe, ye) = (x0 + dx * (*nx as f64 - 1.0), y0 + dx * (*ny as f64 - 1.0));
+                let col = |h: f64| -> Color32 {
+                    // sand, darker where the soil sank
+                    let s = ((*base - h) / 0.12).clamp(0.0, 1.0) as f32;
+                    Color32::from_rgb((196.0 - 90.0 * s) as u8, (172.0 - 90.0 * s) as u8, (124.0 - 70.0 * s) as u8)
+                };
+                let flat_col = col(*base);
+                par_build(sc, tiles.len(), 4, |sc, ti| {
+                    let t = &tiles[ti];
+                    if t.h.len() < (n + 1) * (n + 1) {
+                        return;
+                    }
+                    let (ox, oy) = (t.i as f64 * ts, t.j as f64 * ts);
+                    let z = |i: usize, j: usize| t.h[j * (n + 1) + i] as f64;
+                    let p = |i: usize, j: usize| [ox + i as f64 * dx, oy + j as f64 * dx, z(i, j)];
+                    let inside = |i: usize, j: usize| {
+                        let (cx, cy) = (ox + (i as f64 + 0.5) * dx, oy + (j as f64 + 0.5) * dx);
+                        cx > *x0 && cx < xe && cy > *y0 && cy < ye
+                    };
+                    let flat = |i: usize, j: usize| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4);
+                    for j in 0..n {
+                        let mut i = 0;
+                        while i < n {
+                            if !inside(i, j) {
+                                i += 1;
+                                continue;
+                            }
+                            if flat(i, j) {
+                                let s0 = i;
+                                while i < n && inside(i, j) && flat(i, j) {
+                                    i += 1;
+                                }
+                                let (xa, xb, ya, yb) = (ox + s0 as f64 * dx, ox + i as f64 * dx, oy + j as f64 * dx, oy + (j + 1) as f64 * dx);
+                                sc.quad([xa, ya, *base], [xb, ya, *base], [xb, yb, *base], [xa, yb, *base], flat_col);
+                                continue;
+                            }
+                            let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+                            let cc = col((a[2] + b[2] + c[2] + d[2]) * 0.25);
+                            sc.tri(a, b, c, cc, true);
+                            sc.tri(a, c, d, cc, true);
+                            i += 1;
+                        }
+                    }
+                });
+            }
+            Visual::Terrain { comp, x0, y0, dx, dy, nx, ny, heights, .. } => {
+                sc.comp = *comp;
+                let hs = heights.as_slice();
+                if hs.len() < nx * ny || *nx < 2 || *ny < 2 {
+                    return;
+                }
+                let rigid = if self.dark { Color32::from_rgb(70, 76, 70) } else { Color32::from_rgb(178, 184, 172) };
+                // tiles of deformable soil of this frame: a flat patch leaves them out (the soil there
+                // may sink below the patch); the rows of tiles are covered with runs of quads between them
+                if let Some((ts, holes)) = self.soil.as_ref().filter(|s| !s.1.is_empty() && *nx == 2 && *ny == 2) {
+                    let ts = *ts;
+                    let h = hs[0] as f64 - 0.002;
+                    let (xa, xb, ya, yb) = (*x0, x0 + dx, *y0, y0 + dy);
+                    let (ia, ib) = ((xa / ts).floor() as i32, (xb / ts).ceil() as i32 - 1);
+                    for j in (ya / ts).floor() as i32..=(yb / ts).ceil() as i32 - 1 {
+                        let (y_lo, y_hi) = ((j as f64 * ts).max(ya), ((j + 1) as f64 * ts).min(yb));
+                        let mut i = ia;
+                        while i <= ib {
+                            if holes.contains(&(i, j)) {
+                                i += 1;
+                                continue;
+                            }
+                            let s0 = i;
+                            while i <= ib && !holes.contains(&(i, j)) {
+                                i += 1;
+                            }
+                            let (x_lo, x_hi) = ((s0 as f64 * ts).max(xa), (i as f64 * ts).min(xb));
+                            sc.quad([x_lo, y_lo, h], [x_hi, y_lo, h], [x_hi, y_hi, h], [x_lo, y_hi, h], rigid);
+                        }
+                    }
+                    return;
+                }
+                let (nx, ny) = (*nx, *ny);
+                let pt = |i: usize, j: usize| [x0 + i as f64 * dx, y0 + j as f64 * dy, hs[j * nx + i] as f64];
+                par_build(sc, ny - 1, 16, |sc, j| {
+                    for i in 0..nx - 1 {
+                        let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+                        sc.tri(a, b, c, rigid, true);
+                        sc.tri(a, c, d, rigid, true);
+                    }
+                });
+            }
+            Visual::Floor { height, size } => {
+                let s = *size;
+                sc.comp = u32::MAX;
+                let c = if self.dark { Color32::from_rgb(60, 64, 72) } else { Color32::from_rgb(190, 194, 200) };
+                sc.quad([-s, -s, *height], [s, -s, *height], [s, s, *height], [-s, s, *height], c);
+            }
+            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield, line_radius } => {
+                sc.comp = *comp;
+                let field = o.field;
+                let (dmax, smax, emax, pmax, flo, fhi) = (self.dmax, self.smax, self.emax, self.pmax, self.flo, self.fhi);
+                let fc = self.fixed.get(comp).copied();
+                let mesh_app = if fc.is_some() || self.hl(*comp) {
+                    None
+                } else {
+                    o.appearances.and_then(|m| m.get(comp))
+                };
+                let base = if self.hl(*comp) {
+                    HL_COL
+                } else if let Some(c) = fc {
+                    c
+                } else if let Some(a) = mesh_app {
+                    let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                    Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                } else {
+                    Color32::from_rgb(color[0], color[1], color[2])
+                };
+                let prev_mat = sc.mat;
+                let prev_blend = sc.blend;
+                if let Some(a) = mesh_app {
+                    sc.mat = Some((a.metallic, a.roughness));
+                    if field == Field::None && o.values.is_none() && base.a() < 255 {
+                        sc.blend = true;
+                    }
+                }
+                // the corners of a textured look are the undeformed node positions (the texture follows the material)
+                sc.set_look(mesh_app, None);
+                if !nodes.is_empty() {
+                    let p = mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32);
+                    if sc.front(p) {
+                        sc.anchors.push((*comp, p));
+                    }
+                }
+                let id_of = |k: u32| nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize;
+                let disp = |k: u32| -> f32 {
+                    let a = mesh_node(snap, *src, nodes, k);
+                    let b0 = mesh_node(reference, *src, nodes, k);
+                    (((a[0] - b0[0]).powi(2) + (a[1] - b0[1]).powi(2) + (a[2] - b0[2]).powi(2)).sqrt()) as f32
+                };
+                let temp = |k: u32| -> Option<f32> {
+                    match src {
+                        NodeSrc::Mp(m) => snap.mp.get(*m).and_then(|v| v.get(id_of(k))).map(|p| p[3]),
+                        NodeSrc::Global if *scalar => snap.field.get(id_of(k)).copied(),
+                        _ => None,
+                    }
+                };
+                let has_t = matches!(src, NodeSrc::Mp(_)) && self.has_t;
+                let ext_val = |k: u32| -> Option<f32> {
+                    let nv = o.values?;
+                    let v = match src {
+                        NodeSrc::Global => nv.global.get(id_of(k)).copied(),
+                        NodeSrc::Mp(m) => nv.mp.get(*m).and_then(|x| x.get(id_of(k))).copied(),
+                    }?;
+                    v.is_finite().then_some(v)
+                };
+                let ext_t = |v: f32| -> f32 {
+                    let (lo, hi) = o.values.map(|n| n.range).unwrap_or((0.0, 1.0));
+                    (v - lo) / (hi - lo).max(1e-30)
+                };
+                // color of a node and, where it comes from a colormapped field, the normalized value it maps from (NaN: none)
+                let vcolt = |k: u32| -> (Color32, f32) {
+                    let ct = |t: f32| (self.cm(t), t);
+                    if fc.is_some() {
+                        return (base, f32::NAN);
+                    }
+                    if o.values.is_some() {
+                        return ext_val(k).map(|v| ct(ext_t(v))).unwrap_or((base, f32::NAN));
+                    }
+                    match field {
+                        Field::Displacement => ct(disp(k) / dmax),
+                        Field::Temperature if has_t => ct((temp(k).unwrap_or(o.t_range.0) - o.t_range.0) / (o.t_range.1 - o.t_range.0).max(1e-9)),
+                        Field::Scalar if *scalar && fhi > flo => ct((temp(k).unwrap_or(flo) - flo) / (fhi - flo)),
+                        _ => (base, f32::NAN),
+                    }
+                };
+                let vcol = |k: u32| vcolt(k).0;
+                let node = |k: usize| mesh_node(snap, *src, nodes, k as u32);
+                let pos: Vec<[f64; 3]> = if nodes.len() > 20_000 { (0..nodes.len()).into_par_iter().map(node).collect() } else { (0..nodes.len()).map(node).collect() };
+                let cn = corner_normals_with(&pos, tris, &self.cache.adjacency(tris, pos.len()));
+                // element stresses averaged to the nodes for smooth contours
+                let ext_elem = o.values.and_then(|nv| stress.and_then(|si| nv.elem.get(si)));
+                let avg = |es: &[f32]| -> Vec<f32> {
+                    let mut acc = vec![(0.0f32, 0u32); nodes.len()];
+                    for (ti, t) in tris.iter().enumerate() {
+                        let e = tri_elem.get(ti).copied().unwrap_or(0) as usize;
+                        let v = es.get(e).copied().unwrap_or(0.0);
+                        for k in t {
+                            if let Some(a) = acc.get_mut(*k as usize) {
+                                a.0 += v;
+                                a.1 += 1;
+                            }
+                        }
+                    }
+                    acc.iter().map(|(s, n)| if *n > 0 { s / *n as f32 } else { 0.0 }).collect()
+                };
+                // |E| of an electrostatics part (per element), scaled by the largest |E| of the model
+                let efield_vals = if field == Field::EField && fc.is_none() && o.values.is_none() { efield.and_then(|ei| snap.efield.get(ei)) } else { None };
+                let plastic_vals = if field == Field::Plastic && fc.is_none() && o.values.is_none() { stress.and_then(|si| snap.plastic.get(si)).filter(|v| !v.is_empty()) } else { None };
+                let node_scale = if plastic_vals.is_some() { pmax } else if efield_vals.is_some() { emax } else { smax };
+                let node_stress: Option<Vec<f32>> = match (field, stress) {
+                    _ if o.values.is_some() && ext_elem.is_none() => None,
+                    _ if plastic_vals.is_some() => plastic_vals.map(|es| avg(es)),
+                    _ if efield_vals.is_some() => efield_vals.map(|es| avg(es)),
+                    (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => ext_elem.or(snap.stress.get(*si)).map(|es| avg(es)),
+                    _ => None,
+                };
+                let ref_pos: Option<Vec<[f32; 3]>> = sc.look_textured.then(|| (0..nodes.len()).map(|k| mesh_node(reference, *src, nodes, k as u32).map(|c| c as f32)).collect());
+                par_build(sc, tris.len(), 4096, |sc, ti| {
+                    let t = tris[ti];
+                    let vw = t.map(|k| pos[k as usize]);
+                    let obj = ref_pos.as_ref().map(|r| t.map(|k| r.get(k as usize).copied().unwrap_or([0.0; 3])));
+                    let cv: [(Color32, f32); 3] = match &node_stress {
+                        Some(ns) if ext_elem.is_some() => t.map(|k| ns.get(k as usize).copied().filter(|v| v.is_finite()).map(|v| ext_t(v)).map(|x| (self.cm(x), x)).unwrap_or((base, f32::NAN))),
+                        Some(ns) => t.map(|k| {
+                            let x = ns.get(k as usize).copied().unwrap_or(0.0) / node_scale;
+                            (self.cm(x), x)
+                        }),
+                        None => t.map(vcolt),
+                    };
+                    sc.tri_smooth_val_obj(vw, cn[ti], cv.map(|c| c.0), cv.map(|c| c.1), obj);
+                });
+                let lw = if tris.is_empty() { 4.0 } else { 1.0 };
+                // A 1D mesh whose section radius exceeds a quarter of its own span is not a slender
+                // rod (e.g. a 2D plane-strain or 2D-CFD-coupled beam with unit out-of-plane depth
+                // wz = 1 m and a short span); drawing a circular tube of that radius turns it into
+                // a giant hollow ring wider than the part itself. Fall back to the polyline.
+                let draw_tube = tris.is_empty() && *line_radius > 0.0 && {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for p in &pos {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                    let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+                    let span = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    span.is_finite() && (*line_radius as f64) <= 0.25 * span
+                };
+                par_build(sc, lines.len(), 8192, |sc, li| {
+                    let l = lines[li];
+                    let (a, bb) = (pos.get(l[0] as usize).copied().unwrap_or([0.0; 3]), pos.get(l[1] as usize).copied().unwrap_or([0.0; 3]));
+                    let c = if !tris.is_empty() {
+                        Color32::from_black_alpha(90)
+                    } else if o.values.is_some() {
+                        vcol(l[0])
+                    } else if field == Field::Displacement {
+                        self.cm(disp(l[0]).max(disp(l[1])) / dmax)
+                    } else {
+                        base
+                    };
+                    // 1D parts (beams, cables, trusses): a tube of the section radius once it is wide enough on screen
+                    if draw_tube {
+                        let mid = [(a[0] + bb[0]) * 0.5, (a[1] + bb[1]) * 0.5, (a[2] + bb[2]) * 0.5];
+                        let zc = cam.depth(mid);
+                        let rw = *line_radius as f64;
+                        // switch where the tube is as wide as the thin line (so a beam does not thicken zooming out)
+                        let px = if !sc.lod { f64::INFINITY } else if cam.ortho { rw * cam.ortho_scale } else if zc > rw { rw / zc * cam.focal } else { f64::INFINITY };
+                        if px > lw as f64 * 0.5 {
+                            tube(sc, a, bb, rw, c, 10);
+                            return;
+                        }
+                    }
+                    sc.line(&[a, bb], Stroke::new(lw, c));
+                });
+                if o.show_names && !nodes.is_empty() {
+                    let p = mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32);
+                    if sc.front(p) {
+                        sc.labels.push((p, name.clone(), tc));
+                    }
+                }
+                sc.mat = prev_mat;
+                sc.clear_look();
+                sc.blend = prev_blend;
+            }
+            Visual::Link { a, b, style, comp, l0, r } => {
+                let pa = anchor_world(a, snap);
+                let pb = anchor_world(b, snap);
+                let mid = add(pa, scale(sub(pb, pa), 0.5));
+                if sc.front(mid) {
+                    sc.anchors.push((*comp, mid));
+                }
+                let hc = self.hl(*comp);
+                match style {
+                    LinkStyle::Rod => sc.line(&[pa, pb], Stroke::new(3.0, if hc { HL_COL } else { Color32::from_rgb(200, 200, 200) })),
+                    LinkStyle::Actuator => {
+                        // the housing keeps its length (a share of the length in the reference frame); the rod
+                        // slides out of it as the actuator extends
+                        let l = dot(sub(pb, pa), sub(pb, pa)).sqrt();
+                        let l_ref = {
+                            let d0 = sub(anchor_world(b, reference), anchor_world(a, reference));
+                            dot(d0, d0).sqrt()
+                        };
+                        let hl = if *l0 > 0.0 { l0.min(0.9 * l) } else if l_ref > 1e-9 { (0.55 * l_ref).min(0.9 * l) } else { 0.55 * l };
+                        let m = if l > 1e-12 { add(pa, scale(sub(pb, pa), hl / l)) } else { pa };
+                        sc.line(&[pa, m], Stroke::new(8.0, if hc { HL_COL } else { Color32::from_rgb(90, 110, 160) }));
+                        sc.line(&[m, pb], Stroke::new(3.0, Color32::from_rgb(210, 210, 215)));
+                        sc.line(&[pa, m], Stroke::new(3.0, Color32::from_rgb(210, 210, 215)));
+                    }
+                    LinkStyle::Spring => {
+                        // a helix with a fixed number of turns whose radius follows the length in the reference frame,
+                        // so stretching changes the pitch only
+                        let d = sub(pb, pa);
+                        let l = dot(d, d).sqrt().max(1e-9);
+                        let e = norm(d);
+                        let l_ref = {
+                            let d0 = sub(anchor_world(b, reference), anchor_world(a, reference));
+                            dot(d0, d0).sqrt()
+                        };
+                        let h = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                        let p1 = norm(cross(e, h));
+                        let p2 = cross(e, p1);
+                        let l_base = if *l0 > 0.0 { *l0 } else if l_ref > 1e-9 { l_ref } else { l };
+                        let amp = if *r > 0.0 { *r } else { (l_base * 0.06).clamp(0.005, 0.05) };
+                        let (turns, per_turn) = (8usize, 8usize);
+                        let (lead, nz) = (0.1, turns * per_turn);
+                        let mut pts = vec![pa];
+                        for i in 0..=nz {
+                            let u = i as f64 / nz as f64;
+                            let ang = u * turns as f64 * std::f64::consts::TAU;
+                            let s = lead + (1.0 - 2.0 * lead) * u;
+                            let off = add(scale(p1, amp * ang.cos()), scale(p2, amp * ang.sin()));
+                            pts.push(add(add(pa, scale(d, s)), off));
+                        }
+                        pts.push(pb);
+                        sc.line(&pts, Stroke::new(2.0, if hc { HL_COL } else { Color32::from_rgb(240, 190, 80) }));
+                    }
+                }
+            }
+            Visual::Joint { at, axis, comp, name } => self.joint_dot(sc, at, None, axis, *comp, name),
+            Visual::Glyph { at, first, glyph, comp, name } if !o.show_glyphs => self.joint_dot(sc, at, Some(first), &glyph.axis, *comp, name),
+            Visual::Glyph { at, first, glyph, comp, name } => {
+                use crate::mechviz::glyph::{bushing_strain, polys, twist_about, GlyphKind, Side, Tone};
+                let hc = self.hl(*comp);
+                let (pa, pb) = (anchor_world(first, snap), anchor_world(at, snap));
+                if sc.front(pb) {
+                    sc.anchors.push((*comp, pb));
+                    if o.show_names || hc {
+                        sc.labels.push((pb, name.clone(), if hc { HL_COL } else { tc }));
+                    }
+                }
+                // rotation of a body since the reference pose
+                let rel = |a: &Anchor| -> [f64; 4] {
+                    match (snap.bodies.get(a.body.max(0) as usize), reference.bodies.get(a.body.max(0) as usize)) {
+                        (Some(b), Some(b0)) if a.body >= 0 => crate::assemble::qmul([b[3], b[4], b[5], b[6]], [b0[3], -b0[4], -b0[5], -b0[6]]),
+                        _ => [1.0, 0.0, 0.0, 0.0],
+                    }
+                };
+                // joints: axis given at the reference pose, follows the guide body; gears: axis in the frame of the first body
+                let axis = if glyph.body_frame {
+                    match snap.bodies.get(first.body.max(0) as usize) {
+                        Some(b) if first.body >= 0 => qrot([b[3], b[4], b[5], b[6]], glyph.axis),
+                        _ => glyph.axis,
+                    }
+                } else {
+                    qrot(rel(at), glyph.axis)
+                };
+                let side = |p: [f64; 3], a: &Anchor| Side { pos: p, phase: twist_about(rel(a), axis) };
+                let glyph_size = (self.attached_body_size(first, Some(at)) * 0.20).max(1e-6);
+                // rubber of a bushing: tinted by its deflection (brown relaxed, red at the largest deflection shown)
+                let rubber = (glyph.kind == GlyphKind::Bushing).then(|| {
+                    let k = bushing_strain(axis, glyph_size, side(pa, first), side(pb, at)).clamp(0.0, 1.0);
+                    let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * k).round() as u8;
+                    Color32::from_rgb(mix(120, 235), mix(90, 60), mix(60, 45))
+                });
+                for poly in polys(glyph, axis, glyph_size, side(pa, first), side(pb, at)) {
+                    let (w, col) = match poly.tone {
+                        Tone::Housing => (1.5, Color32::from_rgb(150, 160, 180)),
+                        Tone::Moving => (2.0, Color32::from_rgb(95, 160, 215)),
+                        Tone::Pin => (1.2, Color32::from_rgb(200, 200, 205)),
+                        Tone::Belt => (3.0, Color32::from_rgb(200, 150, 70)),
+                        Tone::Tick => match rubber {
+                            Some(c) => (2.2, c),
+                            None => (1.5, Color32::from_rgb(230, 190, 110)),
+                        },
+                    };
+                    sc.line(&poly.pts, Stroke::new(w, if hc { HL_COL } else { col }));
+                }
+            }
+            Visual::Valvetrain { comp, name, viz } => {
+                use crate::valvetrain::viz::Tone;
+                sc.comp = *comp;
+                let hc = self.hl(*comp);
+                // the values of this frame: a snapshot without them (older results) shows the valvetrain at rest
+                let vals = snap.scalars.get(viz.slot..viz.slot + viz.n_values).unwrap_or(&[]);
+                let d = viz.draw(vals);
+                let color = |t: Tone| -> (Color32, f32) {
+                    let (c, w) = match t {
+                        Tone::Cam => (Color32::from_rgb(120, 135, 165), 1.5),
+                        Tone::Edge => (Color32::from_rgb(55, 62, 80), 1.2),
+                        Tone::Mark => (Color32::from_rgb(235, 140, 50), 2.0),
+                        Tone::Shaft => (Color32::from_rgb(150, 150, 158), 1.5),
+                        Tone::Follower => (Color32::from_rgb(190, 150, 90), 1.5),
+                        Tone::Rod => (Color32::from_rgb(170, 175, 185), 1.5),
+                        Tone::Arm => (Color32::from_rgb(120, 170, 130), 1.5),
+                        Tone::Valve => (Color32::from_rgb(205, 205, 212), 1.5),
+                        Tone::Spring => (Color32::from_rgb(240, 190, 80), 2.6),
+                        Tone::Fixed => (Color32::from_rgb(115, 120, 135), 1.4),
+                    };
+                    (if hc { HL_COL } else { c }, w)
+                };
+                for (t, a, b, r) in &d.tubes {
+                    tube(sc, *a, *b, *r, color(*t).0, 16);
+                }
+                for (t, v) in &d.tris {
+                    sc.tri(v[0], v[1], v[2], color(*t).0, true);
+                }
+                for (t, pts) in &d.lines {
+                    let (c, w) = color(*t);
+                    sc.line(pts, Stroke::new(w, c));
+                }
+                // anchor and label at the valve tip
+                // stem tip in world coordinates: the valve's placement rotation applies to the label anchor too
+                let t = crate::assemble::qrot(viz.quat, [0.0, 0.0, viz.stem_len()]);
+                let tip = [viz.origin[0] + t[0], viz.origin[1] + t[1], viz.origin[2] + t[2]];
+                if sc.front(tip) {
+                    sc.anchors.push((*comp, tip));
+                    if o.show_names || hc {
+                        sc.labels.push((tip, name.clone(), if hc { HL_COL } else { tc }));
+                    }
+                }
+            }
+            Visual::Particles { comp, cloud, radius, color, name } => {
+                sc.comp = *comp;
+                let col = if self.hl(*comp) { HL_COL } else { Color32::from_rgb(color[0], color[1], color[2]) };
+                let pts = snap.particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]);
+                let r = radius.max(1e-9);
+                // each particle as an analytic sphere; near the camera as a small octahedron (clipped)
+                par_build(sc, pts.len(), 2048, |sc, k| {
+                    let q = pts[k];
+                    let c = [q[0] as f64, q[1] as f64, q[2] as f64];
+                    if sc.sphere(c, r, [1.0, 0.0, 0.0, 0.0], [col; 2]) {
+                        return;
+                    }
+                    let px = [c[0] + r, c[1], c[2]];
+                    let nx = [c[0] - r, c[1], c[2]];
+                    let py = [c[0], c[1] + r, c[2]];
+                    let ny = [c[0], c[1] - r, c[2]];
+                    let pz = [c[0], c[1], c[2] + r];
+                    let nz = [c[0], c[1], c[2] - r];
+                    for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
+                        sc.tri(a, b, pz, col, true);
+                        sc.tri(b, a, nz, col, true);
+                    }
+                });
+                if o.show_names
+                    && let Some(q) = pts.first()
+                {
+                    let p = [q[0] as f64, q[1] as f64, q[2] as f64];
+                    if sc.front(p) {
+                        sc.labels.push((p, name.clone(), tc));
+                    }
+                }
+            }
+            Visual::Marker { at, comp, name, kind } => {
+                let p = anchor_world(at, snap);
+                let hc = self.hl(*comp);
+                if sc.front(p) {
+                    sc.anchors.push((*comp, p));
+                    sc.labels.push((p, kind.to_string(), if hc { HL_COL } else { Color32::from_rgb(120, 200, 255) }));
+                    if hc || o.show_names {
+                        sc.labels.push((p, name.clone(), if hc { HL_COL } else { tc }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RenderScene {
+    /// Extracts the scene of `visuals` at `snap`. `cam` is the camera of the frame: the light follows it and, with
+    /// `lod`, tessellation and culling are decided for it (see the module documentation). The geometry that a field
+    /// colors keeps the field value (`WorldTri::val`) next to the color.
+    pub fn extract(visuals: &[Visual], snap: &Snapshot, o: &SceneOpts, cam: &Cam, lod: bool, cache: &SceneCache) -> RenderScene {
+        let (reference, dark) = (o.reference, o.dark);
+        let mut sc = RenderScene::new(cam, lod, o.cmap);
+        let tc = if dark { Color32::WHITE } else { Color32::BLACK };
+
+        // ground grid
+        let (lo, hi) = bbox_opts(visuals, reference, o);
+        let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
+        let step = 10f64.powf((ext / 4.0).log10().floor());
+        let zg = lo[2].min(0.0);
+        let n = ((ext * 1.5) / step).ceil().min(60.0) as i32;
+        let gc = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 16) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 22) };
+        let cx = (o.target[0] / step).round() * step;
+        let cy = (o.target[1] / step).round() * step;
+        for i in -n..=n {
+            let x = cx + i as f64 * step;
+            let y = cy + i as f64 * step;
+            sc.line(&[[x, cy - n as f64 * step, zg], [x, cy + n as f64 * step, zg]], Stroke::new(1.0, gc));
+            sc.line(&[[cx - n as f64 * step, y, zg], [cx + n as f64 * step, y, zg]], Stroke::new(1.0, gc));
+        }
+        let al = step;
+        sc.line(&[[0.0; 3], [al, 0.0, 0.0]], Stroke::new(2.0, Color32::from_rgb(220, 70, 70)));
+        sc.line(&[[0.0; 3], [0.0, al, 0.0]], Stroke::new(2.0, Color32::from_rgb(70, 190, 70)));
+        sc.line(&[[0.0; 3], [0.0, 0.0, al]], Stroke::new(2.0, Color32::from_rgb(80, 120, 230)));
+
+        // field ranges
+        let mut dmax: f32 = 1e-12;
+        for (a, b) in snap.nodes.iter().zip(reference.nodes.iter()) {
+            dmax = dmax.max(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+        }
+        for (ma, mb) in snap.mp.iter().zip(reference.mp.iter()) {
+            for (a, b) in ma.iter().zip(mb.iter()) {
+                dmax = dmax.max(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+            }
+        }
+        let smax = snap.stress.iter().flatten().cloned().fold(1e-12f32, f32::max);
+        let emax = snap.efield.iter().flatten().cloned().filter(|v| v.is_finite()).fold(1e-30f32, f32::max);
+        let pmax = snap.plastic.iter().flatten().cloned().filter(|v| v.is_finite()).fold(1e-12f32, f32::max);
+        let (flo, fhi) = snap.field.iter().cloned().fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
+        let has_t = snap.mp.iter().flatten().any(|p| p[3] != 0.0);
+        let field = o.field;
+
+        // the legend of the field coloring (the last mesh that sets one wins, displacement only if none)
+        let mut legend: Option<(&'static str, f32, f32)> = None;
+        if o.values.is_none() {
+            for v in visuals {
+                if let Visual::Mesh { src, stress, scalar, efield, .. } = v {
+                    let has_t = matches!(src, NodeSrc::Mp(_)) && has_t;
+                    match field {
+                        Field::Displacement => {
+                            legend.get_or_insert(("|u| [m]", 0.0, dmax));
+                        }
+                        Field::Stress if stress.is_some() => legend = Some(("σ_vM [Pa]", 0.0, smax)),
+                        Field::Temperature if has_t => legend = Some(("T [K]", o.t_range.0, o.t_range.1)),
+                        Field::EField if efield.is_some() => legend = Some(("|E| [V/m]", 0.0, emax)),
+                        Field::Plastic if stress.is_some() => legend = Some(("ε_p,eq [-]", 0.0, pmax)),
+                        Field::Scalar if *scalar && fhi > flo => legend = Some(("\u{1}field", flo, fhi)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // bodies sharing a component and a name (granular beds) are labelled once
+        let label_ok: Vec<bool> = if o.show_names {
+            let mut named: HashSet<(u32, &str)> = HashSet::new();
+            visuals
+                .iter()
+                .map(|v| match v {
+                    Visual::Body { comp, name, .. } => named.insert((*comp, name.as_str())),
+                    _ => true,
+                })
+                .collect()
+        } else {
+            vec![false; visuals.len()]
+        };
+        let soil = visuals.iter().find_map(|v| match v {
+            Visual::Terrain { dynamic: Some(k), dx, .. } => snap.soil.get(*k).map(|t| (dx * crate::run::TERRAIN_TILE as f64, t.iter().map(|t| (t.i, t.j)).collect())),
+            _ => None,
+        });
+        let (body_sizes, fallback_body_size) = compute_body_sizes(visuals, reference);
+        let ctx = Ctx {
+            cache,
+            cam,
+            visuals,
+            snap,
+            reference,
+            o,
+            dark,
+            tc,
+            body_sizes,
+            fallback_body_size,
+            dmax,
+            smax,
+            emax,
+            pmax,
+            flo,
+            fhi,
+            has_t,
+            highlight: o.highlight.iter().copied().collect(),
+            fixed: o.comp_colors.iter().copied().collect(),
+            label_ok,
+            soil,
+        };
+        par_build(&mut sc, visuals.len(), 8, |sc, i| ctx.visual(sc, i));
+
+        sc.comp = u32::MAX;
+        sc.blend = true;
+        for (verts, tris, cols, shade) in o.surfaces.iter() {
+            par_build(&mut sc, tris.len(), 8192, |sc, ti| {
+                let t = tris[ti];
+                let c = t.map(|k| cols.get(k as usize).copied().unwrap_or(Color32::TRANSPARENT));
+                if c.iter().any(|x| x.a() == 0) {
+                    return;
+                }
+                let v = t.map(|k| verts[k as usize]);
+                if *shade {
+                    let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+                    sc.tri_smooth(v, [n; 3], c);
+                } else {
+                    sc.tri_raw(v, c);
+                }
+            });
+        }
+        sc.blend = false;
+        for (verts, tris, cols, nrm) in o.meshes.iter() {
+            par_build(&mut sc, tris.len(), 8192, |sc, ti| {
+                let t = tris[ti];
+                let c = t.map(|k| cols.get(k as usize).copied().unwrap_or(Color32::TRANSPARENT));
+                if c.iter().any(|x| x.a() == 0) {
+                    return;
+                }
+                let v = t.map(|k| verts[k as usize]);
+                let n = if nrm.len() == verts.len() { t.map(|k| nrm[k as usize]) } else { [cross(sub(v[1], v[0]), sub(v[2], v[0])); 3] };
+                sc.tri_smooth(v, n, c);
+            });
+        }
+        // streamlines and arrows arrive as thousands of segments: projected in parallel chunks
+        par_build(&mut sc, o.lines3d.len(), 4096, |sc, k| {
+            let (a, b, c) = &o.lines3d[k];
+            sc.line(&[*a, *b], Stroke::new(1.5, *c));
+        });
+        for (pts, c, w) in o.polylines.iter() {
+            sc.line(pts, Stroke::new(*w, *c));
+        }
+        par_build(&mut sc, o.dots.len(), 8192, |sc, k| {
+            let (p, c, d) = &o.dots[k];
+            sc.line(&[*p, *p], Stroke::new(*d, *c));
+        });
+        // spheres of a physical size: analytic sphere, a small octahedron where it reaches the near plane
+        par_build(&mut sc, o.spheres.len(), 2048, |sc, k| {
+            let (p, rad, col) = &o.spheres[k];
+            let (c, r) = (*p, (*rad as f64).max(1e-9));
+            if sc.sphere(c, r, [1.0, 0.0, 0.0, 0.0], [*col; 2]) {
+                return;
+            }
+            let px = [c[0] + r, c[1], c[2]];
+            let nx = [c[0] - r, c[1], c[2]];
+            let py = [c[0], c[1] + r, c[2]];
+            let ny = [c[0], c[1] - r, c[2]];
+            let pz = [c[0], c[1], c[2] + r];
+            let nz = [c[0], c[1], c[2] - r];
+            for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
+                sc.tri(a, b, pz, *col, true);
+                sc.tri(b, a, nz, *col, true);
+            }
+        });
+        if let Some(cad) = o.cad_preview {
+            let m = cad.mesh;
+            let pick_faces = matches!(cad.pick_mode, None | Some(PickEntityKind::Face));
+            let pick_edges = matches!(cad.pick_mode, Some(PickEntityKind::Edge));
+            let hl_faces: HashSet<u32> = cad.highlight_faces.iter().copied().collect();
+            let hl_edges: HashSet<u32> = cad.highlight_edges.iter().copied().collect();
+            let hl_verts: HashSet<u32> = cad.highlight_vertices.iter().copied().collect();
+            let face_cols: HashMap<u32, Color32> = cad.face_colors.iter().copied().collect();
+            if !m.tris.is_empty() && !m.verts.is_empty() {
+                let adj = adjacency(m.verts.len(), &m.tris);
+                let fnorm: Vec<[f64; 3]> = m.tris.iter().map(|t| cross(sub(m.verts[t[1] as usize], m.verts[t[0] as usize]), sub(m.verts[t[2] as usize], m.verts[t[0] as usize]))).collect();
+                let funit: Vec<[f64; 3]> = fnorm.iter().map(|n| norm(*n)).collect();
+                for (ti, t) in m.tris.iter().enumerate() {
+                    let fid = m.face_ids.get(ti).copied().unwrap_or(0);
+                    sc.comp = if pick_faces { PickSubId::new(PickEntityKind::Face, fid).pack() } else { u32::MAX };
+                    let col = if hl_faces.contains(&fid) {
+                        HL_COL
+                    } else {
+                        face_cols.get(&fid).copied().unwrap_or(cad.base_color)
+                    };
+                    let ni = funit[ti];
+                    let cn = t.map(|k| {
+                        let mut acc = [0.0; 3];
+                        if let (Some(a), Some(b)) = (adj.start.get(k as usize), adj.start.get(k as usize + 1)) {
+                            for &j in &adj.list[*a as usize..*b as usize] {
+                                let jfid = m.face_ids.get(j as usize).copied().unwrap_or(0);
+                                if jfid == fid && dot(ni, funit[j as usize]) > 0.76 {
+                                    acc = add(acc, fnorm[j as usize]);
+                                }
+                            }
+                        }
+                        if dot(acc, acc) > 0.0 { norm(acc) } else { ni }
+                    });
+                    sc.tri_smooth(t.map(|k| m.verts[k as usize]), cn, [col; 3]);
+                }
+            }
+            sc.comp = u32::MAX;
+            if cad.show_edges && !m.edge_segs.is_empty() {
+                let edge_col = if dark { Color32::from_rgb(220, 226, 236) } else { Color32::from_rgb(35, 40, 50) };
+                let base_w = if m.tris.is_empty() { 2.6 } else { 1.6 };
+                for (si, seg) in m.edge_segs.iter().enumerate() {
+                    let (Some(&a), Some(&b)) = (m.edge_pts.get(seg[0] as usize), m.edge_pts.get(seg[1] as usize)) else { continue };
+                    let eid = m.edge_ids.get(si).copied().unwrap_or(0);
+                    let hl = hl_edges.contains(&eid);
+                    let c = if hl { HL_COL } else if m.tris.is_empty() { cad.base_color } else { edge_col };
+                    let w = if hl { base_w + 1.4 } else { base_w };
+                    let pid = if pick_edges { PickSubId::new(PickEntityKind::Edge, eid).pack() } else { u32::MAX };
+                    sc.line_id(&[a, b], Stroke::new(w, c), pid);
+                }
+            }
+            if cad.show_vertices {
+                let vcol = if dark { Color32::from_rgb(160, 200, 255) } else { Color32::from_rgb(45, 95, 190) };
+                for (vi, &p) in m.vertices.iter().enumerate() {
+                    let hl = hl_verts.contains(&(vi as u32));
+                    let c = if hl { HL_COL } else { vcol };
+                    let w = if hl { 8.0 } else { 5.0 };
+                    sc.line(&[p, p], Stroke::new(w, c));
+                }
+            }
+        }
+        if let Some(m3d) = o.mag_3d && !m3d.domains.is_empty() {
+            let show_mag_surf = o.mag3d.show_surface && (o.field == Field::MagB || visuals.is_empty());
+            if show_mag_surf
+                || o.mag3d.show_slice
+                || o.mag3d.show_vectors
+                || o.mag3d.show_streamlines
+                || o.mag3d.show_isosurface
+            {
+                if let Some(ml) = append_mag3d(&mut sc, o, m3d, o.mag_3d_frame, o.mag_3d_phase, show_mag_surf)
+                    && legend.is_none()
+                {
+                    legend = Some(ml);
+                }
+            }
+        }
+        sc.legend = legend;
+        sc
+    }
+}
+
+fn append_mag3d(
+    sc: &mut RenderScene,
+    opts: &SceneOpts,
+    m3d: &crate::mag::viz::Mag3dViz,
+    frame_idx: usize,
+    phase_rad: Option<f32>,
+    show_surf: bool,
+) -> Option<(&'static str, f32, f32)> {
+    let mag = &opts.mag3d;
+    let field = mag.field;
+    fn qfield_of(fr: &crate::mag::viz::Mag3dFrame, field: Mag3dField) -> &crate::cfd::viz::QField {
+        match field {
+            Mag3dField::BMag => &fr.b_mag,
+            Mag3dField::Bx => &fr.bx,
+            Mag3dField::By => &fr.by,
+            Mag3dField::Bz => &fr.bz,
+            Mag3dField::HMag => &fr.h_mag,
+            Mag3dField::Hx => &fr.hx,
+            Mag3dField::Hy => &fr.hy,
+            Mag3dField::Hz => &fr.hz,
+            Mag3dField::JMag => &fr.j_mag,
+            Mag3dField::LossDensity => &fr.loss_density,
+            Mag3dField::EnergyDensity => &fr.energy_density,
+            Mag3dField::Phi => &fr.phi,
+        }
+    }
+    let harm_sc = if mag.animate_harmonic {
+        phase_rad.map(|th| th.sin_cos())
+    } else {
+        None
+    };
+    let decode_harm_comp = |re_q: &crate::cfd::viz::QField, im_q: &crate::cfd::viz::QField| -> Vec<f32> {
+        let re = re_q.decode();
+        if let Some((sin_t, cos_t)) = harm_sc
+            && !im_q.is_empty()
+        {
+            let im = im_q.decode();
+            re.iter()
+                .enumerate()
+                .map(|(i, &r)| r * cos_t - im.get(i).copied().unwrap_or(0.0) * sin_t)
+                .collect()
+        } else {
+            re
+        }
+    };
+
+    let mut f_lo = f32::INFINITY;
+    let mut f_hi = f32::NEG_INFINITY;
+    let mut bmax = 0.0f32;
+    for (di, d) in m3d.domains.iter().enumerate() {
+        if let Some(ad) = mag.active_domain
+            && ad < m3d.domains.len()
+            && di != ad
+        {
+            continue;
+        }
+        if mag.global_range {
+            for fr in &d.frames {
+                let qf = qfield_of(fr, field);
+                if !qf.is_empty() {
+                    f_lo = f_lo.min(qf.lo);
+                    f_hi = f_hi.max(qf.hi);
+                }
+                bmax = bmax.max(fr.b_mag.hi);
+            }
+        } else if let Some(fr) = d.frames.get(frame_idx).or_else(|| d.frames.last()) {
+            let qf = qfield_of(fr, field);
+            if !qf.is_empty() {
+                f_lo = f_lo.min(qf.lo);
+                f_hi = f_hi.max(qf.hi);
+            }
+            bmax = bmax.max(fr.b_mag.hi);
+        }
+    }
+    if !bmax.is_finite() || bmax <= 0.0 {
+        bmax = 1e-6;
+    }
+    let (lo, hi) = if !f_lo.is_finite() || !f_hi.is_finite() {
+        (0.0, 1e-6)
+    } else if field.signed() {
+        let m = f_lo.abs().max(f_hi.abs()).max(1e-12);
+        (-m, m)
+    } else {
+        let lo = f_lo.min(0.0);
+        let hi = f_hi.max(lo + 1e-12);
+        (lo, hi)
+    };
+    let inv_span = 1.0 / (hi - lo).max(1e-12);
+    let cm_a = |v: f32, a: u8| -> Color32 {
+        let t = ((v - lo) * inv_span).clamp(0.0, 1.0);
+        let c = match opts.cmap {
+            Some(cmap) => {
+                let x = cmap.eval(t as f64);
+                Color32::from_rgb(x[0], x[1], x[2])
+            }
+            None if field.signed() => {
+                let x = wbm::render::Colormap::Diverging.eval(0.08 + 0.84 * t as f64);
+                Color32::from_rgb(x[0], x[1], x[2])
+            }
+            None => colormap(t),
+        };
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+
+    sc.comp = u32::MAX;
+    let is_nodal = field == Mag3dField::Phi;
+    for dom in &m3d.domains {
+        let Some(fr) = dom.frames.get(frame_idx).or_else(|| dom.frames.last()) else { continue };
+        if dom.verts.is_empty() || dom.tets.is_empty() {
+            continue;
+        }
+        let qf = qfield_of(fr, field);
+        let has_im_b = harm_sc.is_some()
+            && fr.freq.is_some()
+            && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty());
+        let vals = if has_im_b && field == Mag3dField::Bx {
+            decode_harm_comp(&fr.bx, &fr.bx_im)
+        } else if has_im_b && field == Mag3dField::By {
+            decode_harm_comp(&fr.by, &fr.by_im)
+        } else if has_im_b && field == Mag3dField::Bz {
+            decode_harm_comp(&fr.bz, &fr.bz_im)
+        } else if qf.is_empty() {
+            if is_nodal { vec![0.0f32; dom.verts.len()] } else { vec![0.0f32; dom.tets.len()] }
+        } else {
+            qf.decode()
+        };
+        let b_tet = if !fr.b_mag.is_empty() { fr.b_mag.decode() } else { vec![] };
+
+        let mut dlo = [f64::INFINITY; 3];
+        let mut dhi = [f64::NEG_INFINITY; 3];
+        for p in &dom.verts {
+            for ax in 0..3 {
+                dlo[ax] = dlo[ax].min(p[ax] as f64);
+                dhi[ax] = dhi[ax].max(p[ax] as f64);
+            }
+        }
+        let ext = (dhi[0] - dlo[0]).max(dhi[1] - dlo[1]).max(dhi[2] - dlo[2]).max(1e-4);
+
+        // 1. Surface heatmap
+        if show_surf && !dom.surf_tris.is_empty() {
+            let mut v_non_air = vec![false; dom.verts.len()];
+            let has_non_air = dom.region_names.iter().any(|n| {
+                let ln = n.to_ascii_lowercase();
+                !ln.contains("air") && !ln.contains("vacuum")
+            });
+            let v_val: Vec<f32> = if is_nodal {
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                    let is_air = dom.region_names.get(rid).is_some_and(|n| {
+                        let ln = n.to_ascii_lowercase();
+                        ln.contains("air") || ln.contains("vacuum")
+                    });
+                    if !is_air {
+                        for &vi in t {
+                            if let Some(slot) = v_non_air.get_mut(vi as usize) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                vals.clone()
+            } else {
+                let mut v_sum = vec![0.0f32; dom.verts.len()];
+                let mut v_cnt = vec![0u32; dom.verts.len()];
+                for (ti, t) in dom.tets.iter().enumerate() {
+                    let val = vals.get(ti).copied().unwrap_or(0.0);
+                    let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                    let is_air = dom.region_names.get(rid).is_some_and(|n| {
+                        let ln = n.to_ascii_lowercase();
+                        ln.contains("air") || ln.contains("vacuum")
+                    });
+                    for &vi in t {
+                        let idx = vi as usize;
+                        if idx < v_sum.len() {
+                            v_sum[idx] += val;
+                            v_cnt[idx] += 1;
+                            if !is_air {
+                                v_non_air[idx] = true;
+                            }
+                        }
+                    }
+                }
+                v_sum.iter().zip(&v_cnt).map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 }).collect()
+            };
+            let alpha = if mag.show_slice { 150 } else { 255 };
+            sc.blend = alpha < 255;
+            for st in &dom.surf_tris {
+                let idx = [st[0] as usize, st[1] as usize, st[2] as usize];
+                if idx.iter().any(|&i| i >= dom.verts.len() || i >= v_val.len()) {
+                    continue;
+                }
+                if mag.skip_air_surface && has_non_air && !idx.iter().any(|&i| v_non_air[i]) {
+                    continue;
+                }
+                let v = idx.map(|i| [dom.verts[i][0] as f64, dom.verts[i][1] as f64, dom.verts[i][2] as f64]);
+                let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+                let cols = idx.map(|i| cm_a(v_val[i], alpha));
+                sc.tri_smooth(v, [n; 3], cols);
+            }
+        }
+
+        // 2. Axis-aligned cut slice plane across tets
+        if mag.show_slice {
+            let ax = mag.slice_axis.min(2);
+            let cut = dlo[ax] + (mag.slice_pos.clamp(0.01, 0.99) as f64) * (dhi[ax] - dlo[ax]);
+            let alpha = (mag.slice_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+            sc.blend = alpha < 255;
+            let mut normal = [0.0f64; 3];
+            normal[ax] = 1.0;
+
+            for (ti, t) in dom.tets.iter().enumerate() {
+                let pts = [0, 1, 2, 3].map(|k| {
+                    let p = dom.verts[t[k] as usize];
+                    [p[0] as f64, p[1] as f64, p[2] as f64]
+                });
+                let ds = pts.map(|p| p[ax] - cut);
+                let mut neg = [0usize; 4];
+                let mut pos = [0usize; 4];
+                let (mut nn, mut np) = (0usize, 0usize);
+                for (k, &d) in ds.iter().enumerate() {
+                    if d < 0.0 {
+                        neg[nn] = k;
+                        nn += 1;
+                    } else {
+                        pos[np] = k;
+                        np += 1;
+                    }
+                }
+                if nn == 0 || np == 0 {
+                    continue;
+                }
+                let lerp_edge = |i: usize, j: usize| -> ([f64; 3], Color32) {
+                    let den = ds[j] - ds[i];
+                    let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
+                    let pt = add(pts[i], scale(sub(pts[j], pts[i]), s));
+                    let val = if is_nodal {
+                        let vi = vals.get(t[i] as usize).copied().unwrap_or(0.0);
+                        let vj = vals.get(t[j] as usize).copied().unwrap_or(0.0);
+                        vi + (s as f32) * (vj - vi)
+                    } else {
+                        vals.get(ti).copied().unwrap_or(0.0)
+                    };
+                    (pt, cm_a(val, alpha))
+                };
+                if nn == 1 && np == 3 {
+                    let a = neg[0];
+                    let e0 = lerp_edge(a, pos[0]);
+                    let e1 = lerp_edge(a, pos[1]);
+                    let e2 = lerp_edge(a, pos[2]);
+                    sc.tri_smooth([e0.0, e1.0, e2.0], [normal; 3], [e0.1, e1.1, e2.1]);
+                } else if nn == 3 && np == 1 {
+                    let a = pos[0];
+                    let e0 = lerp_edge(a, neg[0]);
+                    let e1 = lerp_edge(a, neg[1]);
+                    let e2 = lerp_edge(a, neg[2]);
+                    sc.tri_smooth([e0.0, e1.0, e2.0], [normal; 3], [e0.1, e1.1, e2.1]);
+                } else if nn == 2 && np == 2 {
+                    let q0 = lerp_edge(neg[0], pos[0]);
+                    let q1 = lerp_edge(neg[0], pos[1]);
+                    let q2 = lerp_edge(neg[1], pos[1]);
+                    let q3 = lerp_edge(neg[1], pos[0]);
+                    sc.tri_smooth([q0.0, q1.0, q2.0], [normal; 3], [q0.1, q1.1, q2.1]);
+                    sc.tri_smooth([q0.0, q2.0, q3.0], [normal; 3], [q0.1, q2.1, q3.1]);
+                }
+            }
+        }
+
+        // 3. 3D |B| marching-tetrahedra isosurface
+        if mag.show_isosurface && b_tet.len() >= dom.tets.len() {
+            let mut b_sum = vec![0.0f32; dom.verts.len()];
+            let mut b_cnt = vec![0u32; dom.verts.len()];
+            for (ti, t) in dom.tets.iter().enumerate() {
+                let bv = b_tet[ti];
+                for &vi in t {
+                    let idx = vi as usize;
+                    if idx < b_sum.len() {
+                        b_sum[idx] += bv;
+                        b_cnt[idx] += 1;
+                    }
+                }
+            }
+            let b_node: Vec<f32> = b_sum
+                .iter()
+                .zip(&b_cnt)
+                .map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 })
+                .collect();
+            let iso_frac = mag.iso_frac.clamp(0.02, 0.98);
+            let iso_val = iso_frac * bmax;
+            let alpha = (mag.iso_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
+            let iso_col = if field == Mag3dField::BMag {
+                cm_a(iso_val, alpha)
+            } else {
+                let c = colormap(iso_frac);
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                Color32::from_rgba_unmultiplied(r, g, b, alpha)
+            };
+            sc.blend = alpha < 255;
+
+            for t in &dom.tets {
+                let idxs = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
+                if idxs.iter().any(|&i| i >= dom.verts.len() || i >= b_node.len()) {
+                    continue;
+                }
+                let ds = idxs.map(|i| (b_node[i] - iso_val) as f64);
+                let mut neg = [0usize; 4];
+                let mut pos = [0usize; 4];
+                let (mut nn, mut np) = (0usize, 0usize);
+                for (k, &d) in ds.iter().enumerate() {
+                    if d < 0.0 {
+                        neg[nn] = k;
+                        nn += 1;
+                    } else {
+                        pos[np] = k;
+                        np += 1;
+                    }
+                }
+                if nn == 0 || np == 0 {
+                    continue;
+                }
+                let pts = idxs.map(|i| {
+                    let p = dom.verts[i];
+                    [p[0] as f64, p[1] as f64, p[2] as f64]
+                });
+                // Outward orientation points from higher |B| (pos) toward lower |B| (neg)
+                let mut c_neg = [0.0; 3];
+                for &k in &neg[..nn] {
+                    c_neg = add(c_neg, scale(pts[k], 1.0 / nn as f64));
+                }
+                let mut c_pos = [0.0; 3];
+                for &k in &pos[..np] {
+                    c_pos = add(c_pos, scale(pts[k], 1.0 / np as f64));
+                }
+                let out_dir = sub(c_neg, c_pos);
+                let lerp_pt = |i: usize, j: usize| -> [f64; 3] {
+                    let den = ds[j] - ds[i];
+                    let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
+                    add(pts[i], scale(sub(pts[j], pts[i]), s))
+                };
+                let mut emit_iso_tri = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| {
+                    let mut n = cross(sub(p1, p0), sub(p2, p0));
+                    if dot(n, out_dir) < 0.0 {
+                        n = scale(n, -1.0);
+                    }
+                    sc.tri_smooth([p0, p1, p2], [n; 3], [iso_col; 3]);
+                };
+                if nn == 1 && np == 3 {
+                    let a = neg[0];
+                    emit_iso_tri(lerp_pt(a, pos[0]), lerp_pt(a, pos[1]), lerp_pt(a, pos[2]));
+                } else if nn == 3 && np == 1 {
+                    let a = pos[0];
+                    emit_iso_tri(lerp_pt(a, neg[0]), lerp_pt(a, neg[1]), lerp_pt(a, neg[2]));
+                } else if nn == 2 && np == 2 {
+                    let q0 = lerp_pt(neg[0], pos[0]);
+                    let q1 = lerp_pt(neg[0], pos[1]);
+                    let q2 = lerp_pt(neg[1], pos[1]);
+                    let q3 = lerp_pt(neg[1], pos[0]);
+                    emit_iso_tri(q0, q1, q2);
+                    emit_iso_tri(q0, q2, q3);
+                }
+            }
+        }
+
+        let need_b_vec = ((mag.show_vectors && !mag.vector_h) || mag.show_streamlines)
+            && !fr.bx.is_empty()
+            && !fr.by.is_empty()
+            && !fr.bz.is_empty()
+            && b_tet.len() >= dom.tets.len();
+        let b_vecs = if need_b_vec {
+            if has_im_b {
+                Some((
+                    decode_harm_comp(&fr.bx, &fr.bx_im),
+                    decode_harm_comp(&fr.by, &fr.by_im),
+                    decode_harm_comp(&fr.bz, &fr.bz_im),
+                ))
+            } else {
+                Some((fr.bx.decode(), fr.by.decode(), fr.bz.decode()))
+            }
+        } else {
+            None
+        };
+        let h_vecs = if mag.show_vectors
+            && mag.vector_h
+            && !fr.hx.is_empty()
+            && !fr.hy.is_empty()
+            && !fr.hz.is_empty()
+        {
+            let hx = fr.hx.decode();
+            let hy = fr.hy.decode();
+            let hz = fr.hz.decode();
+            let hmax = fr.h_mag.hi.max(1e-6);
+            Some((hx, hy, hz, hmax))
+        } else {
+            None
+        };
+        let b_color = |bm: f32, alpha: u8| -> Color32 {
+            if field == Mag3dField::BMag {
+                cm_a(bm, alpha)
+            } else {
+                let t = (bm / bmax).clamp(0.0, 1.0);
+                let c = colormap(t);
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                Color32::from_rgba_unmultiplied(r, g, b, alpha)
+            }
+        };
+
+        // 4. 3D B or H vector glyphs
+        if mag.show_vectors {
+            let step = (dom.tets.len() / mag.max_vectors.max(1)).max(1);
+            let arrow_len = ext * 0.065;
+            if let Some((ref hx, ref hy, ref hz, hmax)) = h_vecs {
+                for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
+                    let hm = (hx[ti] * hx[ti] + hy[ti] * hy[ti] + hz[ti] * hz[ti]).sqrt();
+                    if hm < 0.02 * hmax {
+                        continue;
+                    }
+                    let mut c = [0.0f64; 3];
+                    for &vi in t {
+                        let p = dom.verts[vi as usize];
+                        c[0] += p[0] as f64 * 0.25;
+                        c[1] += p[1] as f64 * 0.25;
+                        c[2] += p[2] as f64 * 0.25;
+                    }
+                    let dir = [hx[ti] as f64 / hm as f64, hy[ti] as f64 / hm as f64, hz[ti] as f64 / hm as f64];
+                    let l = arrow_len * (0.35 + 0.65 * (hm / hmax).sqrt() as f64);
+                    let tip = add(c, scale(dir, l));
+                    let col = if field == Mag3dField::HMag {
+                        cm_a(hm, 235)
+                    } else {
+                        let tc = colormap((hm / hmax).clamp(0.0, 1.0));
+                        let [r, g, b, _] = tc.to_srgba_unmultiplied();
+                        Color32::from_rgba_unmultiplied(r, g, b, 235)
+                    };
+                    sc.line(&[c, tip], Stroke::new(1.5, col));
+                    let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let ortho = norm(cross(dir, up));
+                    let head_b = sub(tip, scale(dir, l * 0.28));
+                    let w = l * 0.14;
+                    sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                    sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                }
+            } else if let Some((ref bx, ref by, ref bz)) = b_vecs {
+                for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
+                    let bm = if has_im_b {
+                        (bx[ti] * bx[ti] + by[ti] * by[ti] + bz[ti] * bz[ti]).sqrt()
+                    } else {
+                        b_tet[ti]
+                    };
+                    if bm < 0.02 * bmax {
+                        continue;
+                    }
+                    let mut c = [0.0f64; 3];
+                    for &vi in t {
+                        let p = dom.verts[vi as usize];
+                        c[0] += p[0] as f64 * 0.25;
+                        c[1] += p[1] as f64 * 0.25;
+                        c[2] += p[2] as f64 * 0.25;
+                    }
+                    let dir = [bx[ti] as f64 / bm as f64, by[ti] as f64 / bm as f64, bz[ti] as f64 / bm as f64];
+                    let l = arrow_len * (0.35 + 0.65 * (bm / bmax).sqrt() as f64);
+                    let tip = add(c, scale(dir, l));
+                    let col = b_color(bm, 235);
+                    sc.line(&[c, tip], Stroke::new(1.5, col));
+                    let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let ortho = norm(cross(dir, up));
+                    let head_b = sub(tip, scale(dir, l * 0.28));
+                    let w = l * 0.14;
+                    sc.line(&[tip, add(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                    sc.line(&[tip, sub(head_b, scale(ortho, w))], Stroke::new(1.3, col));
+                }
+            }
+        }
+
+        // 5. 3D RK4 B-field streamlines (seeded around magnets/coils/cores or domain box)
+        if mag.show_streamlines
+            && let Some((ref bx, ref by, ref bz)) = b_vecs
+        {
+            // Smooth vertex-averaged B field for C0 barycentric interpolation inside tets
+            let nv = dom.verts.len();
+            let mut bn = vec![[0.0f64; 3]; nv];
+            let mut bc = vec![0u32; nv];
+            for (ti, t) in dom.tets.iter().enumerate() {
+                let b = [bx[ti] as f64, by[ti] as f64, bz[ti] as f64];
+                for &vi in t {
+                    let idx = vi as usize;
+                    if idx < nv {
+                        bn[idx][0] += b[0];
+                        bn[idx][1] += b[1];
+                        bn[idx][2] += b[2];
+                        bc[idx] += 1;
+                    }
+                }
+            }
+            for i in 0..nv {
+                if bc[i] > 0 {
+                    let inv = 1.0 / bc[i] as f64;
+                    bn[i][0] *= inv;
+                    bn[i][1] *= inv;
+                    bn[i][2] *= inv;
+                }
+            }
+
+            // Uniform 12×12×12 spatial hash over domain AABB for fast point-in-tet lookup
+            const GN: usize = 12;
+            let span = [
+                (dhi[0] - dlo[0]).max(1e-9),
+                (dhi[1] - dlo[1]).max(1e-9),
+                (dhi[2] - dlo[2]).max(1e-9),
+            ];
+            let cell_idx = |x: f64, lo: f64, sp: f64| -> usize {
+                (((x - lo) / sp) * (GN as f64)).floor().clamp(0.0, (GN - 1) as f64) as usize
+            };
+            let mut grid: Vec<Vec<usize>> = vec![Vec::new(); GN * GN * GN];
+            for (ti, t) in dom.tets.iter().enumerate() {
+                let mut tlo = [f64::INFINITY; 3];
+                let mut thi = [f64::NEG_INFINITY; 3];
+                for &vi in t {
+                    let p = dom.verts[vi as usize];
+                    for ax in 0..3 {
+                        tlo[ax] = tlo[ax].min(p[ax] as f64);
+                        thi[ax] = thi[ax].max(p[ax] as f64);
+                    }
+                }
+                let ix0 = cell_idx(tlo[0], dlo[0], span[0]);
+                let ix1 = cell_idx(thi[0], dlo[0], span[0]);
+                let iy0 = cell_idx(tlo[1], dlo[1], span[1]);
+                let iy1 = cell_idx(thi[1], dlo[1], span[1]);
+                let iz0 = cell_idx(tlo[2], dlo[2], span[2]);
+                let iz1 = cell_idx(thi[2], dlo[2], span[2]);
+                for iz in iz0..=iz1 {
+                    for iy in iy0..=iy1 {
+                        for ix in ix0..=ix1 {
+                            grid[(iz * GN + iy) * GN + ix].push(ti);
+                        }
+                    }
+                }
+            }
+
+            let eval_in_tet = |ti: usize, p: [f64; 3]| -> Option<[f64; 3]> {
+                let t = dom.tets[ti];
+                let v0 = dom.verts[t[0] as usize];
+                let v1 = dom.verts[t[1] as usize];
+                let v2 = dom.verts[t[2] as usize];
+                let v3 = dom.verts[t[3] as usize];
+                let p0 = [v0[0] as f64, v0[1] as f64, v0[2] as f64];
+                let e1 = [v1[0] as f64 - p0[0], v1[1] as f64 - p0[1], v1[2] as f64 - p0[2]];
+                let e2 = [v2[0] as f64 - p0[0], v2[1] as f64 - p0[1], v2[2] as f64 - p0[2]];
+                let e3 = [v3[0] as f64 - p0[0], v3[1] as f64 - p0[1], v3[2] as f64 - p0[2]];
+                let det = dot(e1, cross(e2, e3));
+                if det.abs() < 1e-24 {
+                    return None;
+                }
+                let inv = 1.0 / det;
+                let dp = sub(p, p0);
+                let w1 = dot(dp, cross(e2, e3)) * inv;
+                let w2 = dot(e1, cross(dp, e3)) * inv;
+                let w3 = dot(e1, cross(e2, dp)) * inv;
+                let w0 = 1.0 - w1 - w2 - w3;
+                if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 || w3 < -1e-3 {
+                    return None;
+                }
+                let b0 = bn[t[0] as usize];
+                let b1 = bn[t[1] as usize];
+                let b2 = bn[t[2] as usize];
+                let b3 = bn[t[3] as usize];
+                Some([
+                    w0 * b0[0] + w1 * b1[0] + w2 * b2[0] + w3 * b3[0],
+                    w0 * b0[1] + w1 * b1[1] + w2 * b2[1] + w3 * b3[1],
+                    w0 * b0[2] + w1 * b1[2] + w2 * b2[2] + w3 * b3[2],
+                ])
+            };
+
+            let sample_b = |p: [f64; 3], hint: &mut Option<usize>| -> Option<[f64; 3]> {
+                for ax in 0..3 {
+                    if p[ax] < dlo[ax] || p[ax] > dhi[ax] {
+                        return None;
+                    }
+                }
+                if let Some(ti) = *hint
+                    && let Some(b) = eval_in_tet(ti, p)
+                {
+                    return Some(b);
+                }
+                let ix = cell_idx(p[0], dlo[0], span[0]);
+                let iy = cell_idx(p[1], dlo[1], span[1]);
+                let iz = cell_idx(p[2], dlo[2], span[2]);
+                for &ti in &grid[(iz * GN + iy) * GN + ix] {
+                    if let Some(b) = eval_in_tet(ti, p) {
+                        *hint = Some(ti);
+                        return Some(b);
+                    }
+                }
+                None
+            };
+
+            // Seed selection: prioritize magnets/coils/cores/non-air regions, then high-|B| tets
+            let is_source_reg = |rid: usize| -> bool {
+                dom.region_names.get(rid).is_some_and(|n| {
+                    let ln = n.to_ascii_lowercase();
+                    !ln.contains("air") && !ln.contains("vacuum")
+                })
+            };
+            let mut cand_primary: Vec<usize> = Vec::new();
+            let mut cand_fallback: Vec<usize> = Vec::new();
+            for (ti, &bm) in b_tet.iter().enumerate() {
+                if bm < 0.04 * bmax {
+                    continue;
+                }
+                let rid = dom.elem_region.get(ti).copied().unwrap_or(0) as usize;
+                if is_source_reg(rid) {
+                    cand_primary.push(ti);
+                } else if bm >= 0.10 * bmax {
+                    cand_fallback.push(ti);
+                }
+            }
+            let pool = if cand_primary.len() >= 4 {
+                &cand_primary
+            } else if !cand_fallback.is_empty() {
+                &cand_fallback
+            } else {
+                &cand_primary
+            };
+            let n_seeds = mag.n_streamlines.clamp(4, 120);
+            let mut seeds: Vec<(usize, [f64; 3])> = Vec::with_capacity(n_seeds);
+            if !pool.is_empty() {
+                let stride = (pool.len() / n_seeds).max(1);
+                for &ti in pool.iter().step_by(stride).take(n_seeds) {
+                    let t = dom.tets[ti];
+                    let mut c = [0.0f64; 3];
+                    for &vi in &t {
+                        let p = dom.verts[vi as usize];
+                        c[0] += p[0] as f64 * 0.25;
+                        c[1] += p[1] as f64 * 0.25;
+                        c[2] += p[2] as f64 * 0.25;
+                    }
+                    seeds.push((ti, c));
+                }
+            }
+
+            let ds = ext * 0.016;
+            let max_steps = 85usize;
+            let b_min = (0.005 * bmax as f64).max(1e-12);
+            let rk4_dir = |p: [f64; 3], sgn: f64, hint: &mut Option<usize>| -> Option<([f64; 3], f64)> {
+                let b = sample_b(p, hint)?;
+                let bm = dot(b, b).sqrt();
+                if bm < b_min {
+                    return None;
+                }
+                Some((scale(b, sgn / bm), bm))
+            };
+            let trace_branch = |seed_ti: usize, seed: [f64; 3], sgn: f64| -> Vec<([f64; 3], f32)> {
+                let mut pts = Vec::with_capacity(max_steps);
+                let mut p = seed;
+                let mut hint = Some(seed_ti);
+                for step in 0..max_steps {
+                    let Some((k1, bm1)) = rk4_dir(p, sgn, &mut hint) else { break };
+                    if step == 0 {
+                        pts.push((p, bm1 as f32));
+                    }
+                    let Some((k2, _)) = rk4_dir(add(p, scale(k1, 0.5 * ds)), sgn, &mut hint) else { break };
+                    let Some((k3, _)) = rk4_dir(add(p, scale(k2, 0.5 * ds)), sgn, &mut hint) else { break };
+                    let Some((k4, bm4)) = rk4_dir(add(p, scale(k3, ds)), sgn, &mut hint) else { break };
+                    let dp = scale(
+                        add(add(k1, scale(add(k2, k3), 2.0)), k4),
+                        ds / 6.0,
+                    );
+                    let pn = add(p, dp);
+                    pts.push((pn, bm4 as f32));
+                    p = pn;
+                    if step >= 8 {
+                        let d_seed = sub(p, seed);
+                        if dot(d_seed, d_seed) < (1.25 * ds) * (1.25 * ds) {
+                            break;
+                        }
+                    }
+                }
+                pts
+            };
+
+            for (seed_ti, seed) in seeds {
+                let mut bwd = trace_branch(seed_ti, seed, -1.0);
+                let fwd = trace_branch(seed_ti, seed, 1.0);
+                bwd.reverse();
+                let mut full = bwd;
+                if !full.is_empty() && !fwd.is_empty() {
+                    full.extend_from_slice(&fwd[1..]);
+                } else {
+                    full.extend_from_slice(&fwd);
+                }
+                if full.len() < 2 {
+                    continue;
+                }
+                for w in full.windows(2) {
+                    let bm = 0.5 * (w[0].1 + w[1].1);
+                    sc.line(&[w[0].0, w[1].0], Stroke::new(1.7, b_color(bm, 230)));
+                }
+                // Mid-streamline directional arrowhead along +B
+                let mid = full.len() / 2;
+                let p0 = full[mid - 1].0;
+                let p1 = full[mid].0;
+                let seg = sub(p1, p0);
+                let sl = dot(seg, seg).sqrt();
+                if sl > 1e-12 {
+                    let dir = scale(seg, 1.0 / sl);
+                    let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let ortho = norm(cross(dir, up));
+                    let hl = ext * 0.024;
+                    let base = sub(p1, scale(dir, hl));
+                    let col = b_color(full[mid].1, 245);
+                    sc.line(&[p1, add(base, scale(ortho, hl * 0.45))], Stroke::new(1.5, col));
+                    sc.line(&[p1, sub(base, scale(ortho, hl * 0.45))], Stroke::new(1.5, col));
+                }
+            }
+        }
+    }
+    sc.blend = false;
+    Some((field.label(), lo, hi))
+    }
+

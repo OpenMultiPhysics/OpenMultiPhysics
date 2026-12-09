@@ -5,6 +5,10 @@
 
 use super::cycle::{Arr, Compressor, Elem, EtaV, HiClosure, Hx, Ihx, Loop, Sec, VMode, Valve};
 use super::dynamic::{DynSpec, Dynamic, ElemSpec};
+use super::eev::{Charact, Eev};
+use super::frost::CoilRt;
+use super::hxgeom::Geom;
+use super::ahri;
 use super::{fluid, topology, Role};
 use crate::assemble::{Ctx, Probe, P};
 use crate::model::{FnSpec, Project, StudyKind};
@@ -46,6 +50,10 @@ pub struct LoopRt {
     dynamic: Option<Box<Dynamic>>,
     /// per heat exchanger, the heat balance with the thermal network
     settle: Vec<Settle>,
+    /// moist-air coils on the evaporators of the loop
+    coils: Vec<CoilRt>,
+    /// superheat setpoint of an electronic expansion valve over time
+    sh_fn: Option<FnSpec>,
 }
 
 /// Energy bookkeeping of one heat exchanger against its thermal node. The node takes its heat in an
@@ -98,6 +106,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         None => m,
     })?;
     let gs = cx.ground_shaft_id();
+    let nets = project.components.iter().any(|c| c.kind == "th_moist_coil").then(|| crate::thermal_net::HeatNets::new(project));
     let mut loops = vec![];
     let mut dyn_specs: Vec<Option<(DynSpec, Vec<ElemSpec>)>> = vec![];
     for t in &topo {
@@ -106,11 +115,28 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let ce = ctxe(&cc.name);
         let fl = fluid::fluid(&p.choice("fluid")).map_err(&ce)?;
         let eta_v = if p.choice("eta_v_mode") == "Constant" { EtaV::Const(p.num("eta_v").map_err(&ce)?) } else { EtaV::Clearance(p.num("clearance").map_err(&ce)?, p.num("n_poly").map_err(&ce)?, p.num("eta_v_k").map_err(&ce)?) };
+        let map = if p.choice("perf") == super::PERF[1] {
+            let coeffs = |key: &str, what: &str| ahri::parse_coeffs(&p.text(key)).map_err(|m| ce(format!("{what} coefficients: {m}")));
+            Some(ahri::Map {
+                mdot: coeffs("ahri_m", "mass flow")?,
+                power: coeffs("ahri_p", "power")?,
+                imperial: p.choice("ahri_units") == super::AHRI_UNITS[1],
+                n_rated: p.num("ahri_rpm").map_err(&ce)?.max(1.0),
+                superheat: p.num("ahri_sh").map_err(&ce)?.max(0.0),
+                correct: p.boolean("ahri_corr"),
+                f_corr: 0.75,
+                scale: p.num("ahri_scale").map_err(&ce)?.max(1e-6),
+            })
+        } else {
+            None
+        };
         let comp = Compressor {
             comp: cc.name.clone(),
             disp: p.num("disp").map_err(&ce)? * 1e-6,
             eta_v,
             eta_is: p.num("eta_is").map_err(&ce)?.clamp(0.05, 1.0),
+            map,
+            eta_is_now: 0.0,
             f_loss: p.num("f_loss").map_err(&ce)?.clamp(0.0, 0.9),
             eta_motor: p.num("eta_motor").map_err(&ce)?.clamp(0.05, 1.0),
             n: 0.0,
@@ -130,6 +156,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let mut ihx_idx: HashMap<u32, usize> = HashMap::new();
         let mut valve: Option<Valve> = None;
         let mut p_set = None;
+        let mut sh_fn: Option<FnSpec> = None;
+        let mut coils: Vec<CoilRt> = vec![];
         let (mut bulb, mut last_cond) = (None, None);
         let mut elems: Vec<ElemSpec> = vec![];
         let (mut tau_s, mut kp, mut ti, mut bleed) = (0.0, 0.0, 60.0, 0.0);
@@ -171,13 +199,29 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         None => None,
                     };
                     let t_in_fn = q.func("T_in");
+                    let geo = if q.choice("geometry") == super::GEOMETRY[1] {
+                        Some(Geom {
+                            circuits: f64::from(q.int("circuits").map_err(&e)?.max(1)),
+                            len: q.num("tube_len").map_err(&e)?.max(1e-3),
+                            d: q.num("tube_id").map_err(&e)?.max(0.1) * 1e-3,
+                            bend_k: q.num("bend_k").map_err(&e)?.max(0.0),
+                            bends: q.num("bends").map_err(&e)?.max(0.0),
+                            rough: q.num("rough").map_err(&e)?.max(0.0) * 1e-6,
+                            header_vol: q.num("header_vol").map_err(&e)?.max(0.0) * 1e-3,
+                        })
+                    } else {
+                        None
+                    };
                     hxs.push(Hx {
                         comp: c.name.clone(),
                         evap,
                         ua: q.num("ua").map_err(&e)?.max(0.0),
                         ua1: q.num("ua1").map_err(&e)?.clamp(0.0, 10.0),
                         nseg: (q.int("nseg").map_err(&e)?.clamp(2, 400)) as usize,
-                        vol: q.num("vol").map_err(&e)?.max(0.0) * 1e-3,
+                        vol: match &geo {
+                            Some(g) => g.volume(),
+                            None => q.num("vol").map_err(&e)?.max(0.0) * 1e-3,
+                        },
                         sec,
                         fan: q.func("fan"),
                         t_sec: t_in_fn.eval(0.0),
@@ -192,8 +236,18 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         mass: 0.0,
                         g: 0.0,
                         path: vec![],
+                        moist: None,
+                        q_lat: 0.0,
+                        geo,
                     });
                     let i = hxs.len() - 1;
+                    // a Moist-Air Coil on the heat node of this evaporator adds the humidity, frost and defrost
+                    if evap && let (Some(nt), Some(net)) = (&nets, nets.as_ref().and_then(|n| n.net(c.id, "heat"))) {
+                        for m in project.components.iter().filter(|m| m.kind == "th_moist_coil" && nt.net(m.id, "air") == Some(net)) {
+                            let cp = q.num("cp").map_err(&e)?.max(1.0);
+                            coils.push(CoilRt::new(&P { comp: m, project, case }, i, hxs[i].ua, cp)?);
+                        }
+                    }
                     if evap && valve.is_some() {
                         bulb = Some(i);
                     }
@@ -210,7 +264,25 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                             p_set = Some(f.clone());
                             VMode::HighP(f)
                         }
+                        m if m == super::VALVES[3] => {
+                            let f = q.func("sh_set");
+                            let v0 = f.eval(0.0);
+                            sh_fn = Some(f);
+                            VMode::Txv(v0)
+                        }
                         _ => VMode::Txv(q.num("superheat").map_err(&e)?),
+                    };
+                    let eev = if q.choice("mode") == super::VALVES[3] {
+                        Some(Eev {
+                            cda_max: q.num("cda_max").map_err(&e)?.max(1e-6) * 1e-6,
+                            steps: q.num("steps").map_err(&e)?.max(1.0),
+                            rate: q.num("step_rate").map_err(&e)?.max(1e-3),
+                            charact: if q.choice("charact") == super::EEV_CHARACT[1] { Charact::EqualPct(q.num("rangeability").map_err(&e)?.max(1.5)) } else { Charact::Linear },
+                            pos_min: q.num("pos_min").map_err(&e)?.clamp(0.0, 0.5),
+                            sh_set: q.func("sh_set"),
+                        })
+                    } else {
+                        None
                     };
                     match &mode {
                         VMode::Txv(_) => (tau_s, kp) = (q.num("tau_s").map_err(&e)?.max(0.0), q.num("kp").map_err(&e)?.max(0.0)),
@@ -221,7 +293,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         (ti, bleed) = (q.num("ti").map_err(&e)?.max(1e-3), q.num("bleed").map_err(&e)?.max(0.0) * 1e-6);
                     }
                     let p0 = p_set.as_ref().map(|f| f.eval(0.0)).unwrap_or(0.0);
-                    valve = Some(Valve { comp: c.name.clone(), mode, p_set: p0, inlet: None, outlet: None, cda: 0.0 });
+                    valve = Some(Valve { comp: c.name.clone(), mode, p_set: p0, inlet: None, outlet: None, cda: 0.0, eev });
                     seq.push(Elem::Valve);
                 }
                 Role::Receiver => {
@@ -331,6 +403,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             diagram: vec![],
             dynamic: None,
             settle: vec![Settle::default(); nhx],
+            coils,
+            sh_fn,
         });
     }
     let pure = project.components.iter().all(|c| super::is_refrig(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::control::is_control(&c.kind));
@@ -345,7 +419,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         l.n_eff = if l.tau > 0.0 && transient { 0.0 } else { l.command(cx_speed(&mut cx.sim, l.shaft), 0.0, !transient) };
     }
     for (l, spec) in rt.loops.iter_mut().zip(dyn_specs) {
-        let Some((spec, elems)) = spec else { continue };
+        let Some((spec, mut elems)) = spec else { continue };
         l.inputs(thermal.as_ref(), 0.0);
         // a loop that starts running starts at speed
         if spec.start_running {
@@ -355,8 +429,19 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         l.lp.comp.n = l.design_speed(spec.start_running, project.study.t_end);
         let r = l.lp.solve();
         if r > 5e-3 {
-            rt.warnings.push(format!("{}: the design cycle that sizes the dynamic model did not converge (residual {r:.2e}); check the charge, pressure drops and flow areas against the results", l.lp.comp.comp));
+            rt.warnings.push(format!("{}: the design cycle that sizes the dynamic model did not converge (residual {r:.2e}{}); check the charge, pressure drops and flow areas against the results", l.lp.comp.comp, l.lp.hint()));
             rt.n_warn += 1;
+        }
+        // tube and fin geometry: the pressure drop of the pass at the design flow and states
+        for (e, s) in l.lp.seq.iter().zip(elems.iter_mut()) {
+            if let Elem::Hx(i) = *e
+                && let Some(g) = &l.lp.hxs[i].geo
+                && l.lp.comp.mdot > 0.0
+            {
+                s.dp = g.pressure_drop(&l.lp.fluid, &l.lp.hxs[i].path, l.lp.comp.mdot);
+                s.dp_mdot = l.lp.comp.mdot;
+                s.dp_rho = 0.0;
+            }
         }
         for (e, s) in l.lp.seq.iter().zip(&elems) {
             if !matches!(e, Elem::Valve) && s.dp > 0.25 * l.lp.p_low {
@@ -424,6 +509,14 @@ impl LoopRt {
         }
         if let (Some(f), VMode::HighP(_)) = (&self.p_set, &self.lp.valve.mode) {
             self.lp.valve.p_set = f.eval(t).max(1.0);
+        }
+        if let Some(f) = &self.sh_fn
+            && matches!(self.lp.valve.mode, VMode::Txv(_))
+        {
+            self.lp.valve.mode = VMode::Txv(f.eval(t).max(0.0));
+        }
+        for c in self.coils.iter_mut() {
+            c.pre(&mut self.lp.hxs[c.hx], t);
         }
     }
 
@@ -622,7 +715,8 @@ impl RefRt {
                 }
             }
             let shaft_rpm = cx_speed(sim, l.shaft);
-            let cmd = l.command(shaft_rpm, t, steady);
+            let held = l.coils.iter().any(|c| c.holds_compressor());
+            let cmd = if held { 0.0 } else { l.command(shaft_rpm, t, steady) };
             l.n_eff = match dt {
                 // start-up lag on acceleration only: a stop is immediate
                 Some(h) if l.tau > 0.0 && l.drive != Drive::Shaft && cmd > l.n_eff && cmd > 0.0 => l.n_eff + (cmd - l.n_eff) * (1.0 - (-h / l.tau).exp()),
@@ -649,7 +743,7 @@ impl RefRt {
                 if r > 5e-3 {
                     self.n_warn += 1;
                     if self.warnings.len() < 5 {
-                        self.warnings.push(format!("{}: the cycle did not converge at t = {t:.3} s (residual {r:.2e}, {} iterations)", l.lp.comp.comp, l.lp.iterations));
+                        self.warnings.push(format!("{}: the cycle did not converge at t = {t:.3} s (residual {r:.2e}, {} iterations{})", l.lp.comp.comp, l.lp.iterations, l.lp.hint()));
                     }
                 }
                 if ramp < 1.0 {
@@ -658,6 +752,7 @@ impl RefRt {
                     for hx in l.lp.hxs.iter_mut() {
                         // the conductance dQ/dT_sec scales with the duty: the linearization q + g·(T − T_sec) stays consistent
                         hx.q *= ramp;
+                        hx.q_lat *= ramp;
                         hx.g *= ramp;
                     }
                     for ix in l.lp.ihx.iter_mut() {
@@ -671,12 +766,25 @@ impl RefRt {
             } else {
                 l.lp.idle();
             }
+            if let Some(ev) = &l.lp.valve.eev
+                && run
+                && !live
+                && l.lp.valve.cda > ev.cda_max * 1.001
+                && self.warnings.len() < 5
+            {
+                self.warnings.push(format!("{}: the cycle needs C_d·A = {:.3} mm² at t = {t:.3} s, more than the electronic valve passes fully open ({:.3} mm²): its superheat control saturates", l.lp.valve.comp, l.lp.valve.cda * 1e6, ev.cda_max * 1e6));
+            }
+            for c in l.coils.iter_mut() {
+                c.post(&l.lp.hxs[c.hx], dt.unwrap_or(0.0), run || live);
+            }
             // heat flows to the thermal nodes: heat leaving a node = g·(T − t_f) + q, exact at the current T
             if let Some(th) = thermal.as_deref_mut() {
                 for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
                     if let Some(i) = hx.ext {
                         let exchanging = run || live;
-                        let qr = if exchanging { hx.q } else { 0.0 };
+                        // the node is the air: it gives up the sensible part, the latent part comes with its moisture
+                        let qs = hx.q - hx.q_lat;
+                        let qr = if exchanging { qs } else { 0.0 };
                         // the energy the node still owes the refrigerant is settled in this step; the debt is a
                         // running total: the payment is part of the node's exchange of this step, so the next
                         // update books it against the debt
@@ -685,7 +793,7 @@ impl RefRt {
                             _ => 0.0,
                         };
                         if exchanging && hx.g > 1e-12 {
-                            th.ext_set(i, hx.g, hx.t_sec - hx.q / hx.g, extra);
+                            th.ext_set(i, hx.g, hx.t_sec - qs / hx.g, extra);
                         } else {
                             th.ext_set(i, 0.0, hx.t_sec, qr + extra);
                         }
@@ -748,7 +856,7 @@ impl RefRt {
         self.outputs();
         for l in &self.loops {
             if l.lp.running() && l.lp.residual > 1e-3 {
-                return Err(format!("{}: the refrigerant cycle did not converge (residual {:.2e}); check the heat exchanger sizes, the secondary temperatures and the closures", l.lp.comp.comp, l.lp.residual));
+                return Err(format!("{}: the refrigerant cycle did not converge (residual {:.2e}{}); check the heat exchanger sizes, the secondary temperatures and the closures", l.lp.comp.comp, l.lp.residual, l.lp.hint()));
             }
         }
         Ok(())
@@ -809,6 +917,17 @@ impl RefRt {
                 }
                 lab(&mut v, c, n, u);
             }
+            if l.lp.valve.eev.is_some() {
+                lab(&mut v, c, "superheat setpoint", "K");
+                lab(&mut v, c, "stroke fraction", "-");
+            }
+            if l.lp.fluid.glide {
+                // blends with temperature glide: the bubble points next to the dew points of the pressures,
+                // and the evaporator inlet temperature (below the evaporating dew point by up to the glide)
+                lab(&mut v, &l.lp.comp.comp, "evaporating bubble temperature", "K");
+                lab(&mut v, &l.lp.comp.comp, "condensing bubble temperature", "K");
+                lab(&mut v, c, "outlet temperature", "K");
+            }
             for (c, _) in l.lp.receivers.iter().chain(l.lp.accums.iter()) {
                 lab(&mut v, c, "pressure", "Pa");
                 lab(&mut v, c, "temperature", "K");
@@ -828,6 +947,11 @@ impl RefRt {
                 for (c, _) in l.lp.receivers.iter().chain(l.lp.accums.iter()) {
                     lab(&mut v, c, "liquid level", "-");
                     lab(&mut v, c, "refrigerant mass", "kg");
+                }
+            }
+            for coil in &l.coils {
+                for (n, u) in CoilRt::labels() {
+                    lab(&mut v, &coil.comp, n, u);
                 }
             }
         }
@@ -886,7 +1010,8 @@ impl RefRt {
                         if hx.evap {
                             (s.t - s.tsat).max(0.0) * f64::from(u8::from(s.x >= 1.0))
                         } else {
-                            (s.tsat - s.t).max(0.0) * f64::from(u8::from(s.x <= 0.0 && s.sub))
+                            // subcooling below the bubble point (the dew point for blends with glide)
+                            (s.tsat_l - s.t).max(0.0) * f64::from(u8::from(s.x <= 0.0 && s.sub))
                         }
                     }
                     _ => 0.0,
@@ -907,12 +1032,26 @@ impl RefRt {
             o.extend([
                 l.dynamic.as_ref().map(|d| d.valve_mdot).unwrap_or(c.mdot),
                 vin.map(|s| s.t).unwrap_or(t_cond),
-                vin.map(|s| if s.sub && s.x <= 0.0 { s.tsat - s.t } else { 0.0 }).unwrap_or(0.0),
+                vin.map(|s| if s.sub && s.x <= 0.0 { s.tsat_l - s.t } else { 0.0 }).unwrap_or(0.0),
                 v.outlet.filter(|_| show).map(|s| s.quality()).unwrap_or(0.0),
                 if show { v.cda * 1e6 } else { 0.0 },
             ]);
             if matches!(v.mode, VMode::HighP(_)) {
                 o.push(v.p_set);
+            }
+            if let Some(ev) = &v.eev {
+                o.push(if let VMode::Txv(sh) = v.mode { sh } else { 0.0 });
+                o.push(match &l.dynamic {
+                    Some(d) => d.opening,
+                    None if show => ev.position_for(v.cda).unwrap_or(1.0),
+                    None => 0.0,
+                });
+            }
+            if f.glide {
+                let t_evap_l = f.sat(lp.p_low).tl;
+                o.push(t_evap_l);
+                o.push(if lp.p_high < f.pc { f.sat(lp.p_high).tl } else { t_cond });
+                o.push(v.outlet.filter(|_| show).map(|s| s.t).unwrap_or(t_evap_l));
             }
             for (_, st) in lp.receivers.iter() {
                 o.push(st.filter(|_| live).map(|s| s.p).unwrap_or(lp.p_high));
@@ -940,6 +1079,9 @@ impl RefRt {
                     let (level, m) = d.vessel(lp, true, k);
                     o.extend([level, m]);
                 }
+            }
+            for coil in &l.coils {
+                o.extend(coil.outputs());
             }
         }
         for v in o.iter_mut() {
@@ -989,7 +1131,8 @@ impl RefRt {
             dh.extend(dome.iter().rev().skip(1).map(|d| d.1 / 1e3));
             dp.extend(dome.iter().rev().skip(1).map(|d| d.5));
             let mut ds: Vec<f64> = dome.iter().map(|d| d.2 / 1e3).collect();
-            let mut dt: Vec<f64> = dome.iter().map(|d| d.4).collect();
+            // liquid side at the bubble point, vapor side at the dew point (equal for pure fluids)
+            let mut dt: Vec<f64> = dome.iter().map(|d| d.6).collect();
             ds.extend(dome.iter().rev().skip(1).map(|d| d.3 / 1e3));
             dt.extend(dome.iter().rev().skip(1).map(|d| d.4));
             let states: Vec<_> = l.diagram.iter().map(|(p, h)| f.state(*p, *h)).collect();

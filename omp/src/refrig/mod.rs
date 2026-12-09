@@ -1,21 +1,32 @@
 //! Refrigeration and heat pump cycles (`ref_*` components): vapor-compression loops of real refrigerants
-//! with phase change (R-134a, R-744 / CO2 including transcritical operation, R-718 / water, R-50 / methane;
-//! properties from Cantera's pure-fluid equations of state), coupled to the lumped thermal network (cold
+//! with phase change (R-134a, R-744 / CO2 including transcritical operation, R-718 / water, R-50 / methane
+//! from Cantera's pure-fluid equations of state; R-290, R-600a, R-32, R-1234yf, R-1234ze(E), R-717, R-410A,
+//! R-1233zd(E), R-1336mzz(Z) and the blends R-454B, R-454C, R-513A, R-515B from the Helmholtz library
+//! [`crate::fluids`]), coupled to the lumped thermal network (cold
 //! rooms, cabinets, water tanks, cascade heat exchanger walls) through the heat interfaces of the heat
 //! exchangers and to Chrono shafts (motor- or engine-driven compressors).
 //!
-//! * [`fluid`]: tabulated refrigerant properties from Cantera.
+//! * [`fluid`]: tabulated refrigerant properties from Cantera or [`crate::fluids`] (blends with temperature
+//!   glide: saturation temperature = dew point, subcooling below the bubble point).
 //! * [`cycle`]: the quasi-steady cycle of one loop (Newton solve of the ring of components): the Static
 //!   study, the quasi-steady Transient model and the design cycle that sizes the dynamic model.
 //! * [`dynamic`]: the dynamic loop (mass and energy storage, pressure drops, equalization).
 //! * [`link`]: building the loops from the model, co-simulation with the thermal network and Chrono, channels.
+//! * [`eev`]: electronic expansion valve (stepper, characteristic, superheat setpoint).
+//! * [`ahri`]: AHRI 540 ten-coefficient compressor maps.
+//! * [`frost`]: moist-air coil side of an evaporator (condensation, frost growth, blockage, defrost).
+//! * [`hxgeom`]: tube and fin geometry of a heat exchanger: refrigerant inventory and two-phase pressure drop.
 
+pub mod ahri;
 pub mod cycle;
 pub mod dynamic;
+pub mod eev;
 pub mod fluid;
+pub mod frost;
+pub mod hxgeom;
 pub mod link;
 
-use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
+use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind};
 use crate::validate::Issue;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +41,32 @@ pub const ETA_V: &[&str] = &["Clearance (re-expansion)", "Constant"];
 pub const DRIVES: &[&str] = &["Speed over time", "Thermostat on / off (sensor interface)", "Shaft (shaft interface)"];
 pub const SECONDARY: &[&str] = &["Air / liquid stream", "Wall at the heat interface temperature"];
 pub const ARRANGEMENTS: &[&str] = &["Cross flow (coil)", "Counter flow", "Parallel flow"];
-pub const VALVES: &[&str] = &["Thermostatic (superheat setpoint)", "Fixed orifice / capillary tube", "High-pressure control (setpoint)"];
+pub const VALVES: &[&str] = &["Thermostatic (superheat setpoint)", "Fixed orifice / capillary tube", "High-pressure control (setpoint)", "Electronic (stepper motor, superheat controller)"];
+pub const EEV_CHARACT: &[&str] = &["Linear", "Equal percentage"];
+pub const PERF: &[&str] = &["Displacement and efficiencies", "AHRI 540 map (10-coefficient polynomials)"];
+pub const AHRI_UNITS: &[&str] = &["SI (°C, kg/s, W)", "AHRI imperial (°F, lb/h, W)"];
+pub const GEOMETRY: &[&str] = &["Lumped (volume and pressure drop given)", "Tube and fin geometry"];
+
+/// Coefficients as the text of an attribute.
+fn coeff_text(c: &[f64; ahri::NC]) -> String {
+    c.iter().map(|v| format!("{v:.6e}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Attributes of the tube and fin geometry of a heat exchanger (inventory and two-phase pressure drop).
+fn geometry_params() -> Vec<ParamDef> {
+    let g: &'static [&'static str] = &["Tube and fin geometry"];
+    vec![
+        choice("geometry", "Geometry", "Geometry", GEOMETRY, GEOMETRY[0]).help("Lumped: the internal volume and the rated pressure drop are given. Tube and fin: the refrigerant volume follows from the tubes (circuits × length × bore) and, in the dynamic model, the pressure drop of every pass from the two-phase frictional correlation of Müller-Steinhagen and Heck (single-phase parts: Blasius / laminar friction) at the mass flow, states and fluid properties of the design cycle, so charge and pressure drop follow the geometry."),
+        int("circuits", "Parallel circuits", "Geometry", 4).when("geometry", g).help("Parallel refrigerant paths; the mass flow divides among them."),
+        num("tube_len", "Tube length per circuit", "Geometry", "m", 8.0).when("geometry", g),
+        num("tube_id", "Tube inner diameter", "Geometry", "mm", 7.0).when("geometry", g).help("≈ 7–8 mm round-tube coils, 3–5 mm microchannel / small-bore."),
+        num("bend_k", "Return-bend loss factor", "Geometry", "-", 0.0).when("geometry", g).help("Loss coefficient of each 180° return bend in dynamic heads (0.5–1.5); 0 neglects them."),
+        num("bends", "Return bends per circuit", "Geometry", "-", 6.0).when("geometry", g),
+        num("rough", "Tube roughness", "Geometry", "µm", 1.5).when("geometry", g),
+        num("header_vol", "Header and manifold volume", "Geometry", "L", 0.0).when("geometry", g).help("Refrigerant volume of the headers and distributor added to the tubes."),
+    ]
+}
+
 pub const MODELS: &[&str] = &["Dynamic (storage and pressure drops)", "Quasi-steady cycle"];
 pub const STARTS: &[&str] = &["At rest (equalized pressures)", "Running (steady cycle at t = 0)"];
 
@@ -85,6 +121,7 @@ fn hx_params(evap: bool) -> Vec<ParamDef> {
         func("T_in", "Secondary temperature (heat interface open)", "Secondary", "t [s]", "K", FnSpec::Const { v: if evap { 300.0 } else { 308.15 } }).help("Inlet temperature of the stream, or the wall temperature, when the heat interface is not wired to a thermal node."),
     ];
     v.extend(dp_params(if evap { 15e3 } else { 20e3 }, 200.0));
+    v.extend(geometry_params());
     v
 }
 
@@ -97,7 +134,7 @@ pub fn defs() -> Vec<CompDef> {
             "Positive-displacement compressor that owns a refrigerant loop: the ring of components from its discharge 'out' back to its suction 'in'. Mass flow ṁ = η_v·ρ_suction·V_d·n, shaft power ṁ·(h_2s − h_1)/η_is (h_2s at the discharge pressure and the suction entropy). Drive: a speed over time, a thermostat on a heat node (cut-in / cut-out temperatures on the 'sensor' interface) or the Chrono shaft wired to 'shaft' (motor, engine belt), which it loads with its torque (the quasi-steady model does not pump below 150 rpm and ramps up smoothly to the full cycle flow, heat and power at 300 rpm). The loop's refrigerant and the high-side closure are set here.",
             vec![rp("in", Side::Left), rp("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), interface("sensor", Domain::Heat, false, Side::Top), housing_interface(Side::Bottom)],
             vec![
-                choice("fluid", "Refrigerant", "Refrigerant loop", fluid::FLUIDS, fluid::FLUIDS[0]).help("Real-fluid equation of state of Cantera's pure fluids (liquidvapor.yaml): R-134a (Tillner-Roth & Baehr), R-744 CO2 (transcritical above 31 °C / 73.8 bar), R-718 water (vacuum), R-50 methane (cryogenic, LNG cascades), R-728 nitrogen, R-732 oxygen and R-702 hydrogen (cryogenic cycles)."),
+                choice("fluid", "Refrigerant", "Refrigerant loop", fluid::FLUIDS, fluid::FLUIDS[0]).help("Real-fluid equation of state. Cantera's pure fluids (liquidvapor.yaml, need a build with Cantera): R-134a (Tillner-Roth & Baehr), R-744 CO2 (transcritical above 31 °C / 73.8 bar), R-718 water (vacuum), R-50 methane (cryogenic, LNG cascades), R-728 nitrogen, R-732 oxygen and R-702 hydrogen (cryogenic cycles). Built-in Helmholtz library (reference equations of state with CoolProp's coefficients, every build): R-290 propane, R-600a isobutane, R-32, R-1234yf, R-1234ze(E), R-717 ammonia, R-410A (pseudo-pure: one saturation pressure between bubble and dew, glide < 0.2 K), R-1233zd(E) and R-1336mzz(Z) (high-temperature heat pumps up to about 150 °C condensing), and R-134a, R-744 and R-718 from their reference equations (Tillner-Roth & Baehr, Span & Wagner, IAPWS-95). Blends (multi-fluid mixture model of Kunz & Wagner with CoolProp's binary parameters, fixed composition): R-454B (R-32/R-1234yf 68.9/31.1 %, glide about 1.5 K), R-454C (21.5/78.5 %, glide 5–8 K), R-513A (R-1234yf/R-134a, near-azeotropic) and R-515B (R-1234ze(E)/R-227ea, azeotropic). For blends the saturation (evaporating, condensing) temperature is the dew point, the subcooling is measured from the bubble point, and two-phase temperatures vary with quality at constant pressure."),
                 choice("model", "Transient model", "Refrigerant loop", MODELS, MODELS[0]).help("Dynamic: refrigerant mass and energy stored in every exchanger cell and vessel, pressure drops, and equalization and migration while the compressor stands. Quasi-steady: the steady cycle at every step (no pressure drops; faster). The Static study is always quasi-steady."),
                 choice("start", "Initial state", "Refrigerant loop", STARTS, STARTS[0]).when("model", &["Dynamic (storage and pressure drops)"]).help("At rest: uniform pressure and the mean secondary temperature. Running: the steady cycle at the inputs of t = 0."),
                 num("leak", "Leak area when stopped C_d·A", "Dynamics", "mm²", 0.0).when("model", &["Dynamic (storage and pressure drops)"]).help("Flow through the standing compressor (both directions); 0: its check valve is tight and the pressures equalize through the expansion device."),
@@ -107,6 +144,14 @@ pub fn defs() -> Vec<CompDef> {
                 num("charge", "Refrigerant charge (heat exchangers)", "Refrigerant loop", "kg", 0.1).when("closure", &["Refrigerant charge"]).help("Mass of refrigerant in the internal volumes of the condensers and evaporators (two-phase density with the Zivi void fraction). The dynamic model adds the content of accumulators and internal heat exchangers; with a receiver it uses the design-cycle charge instead."),
                 num("disp", "Displacement", "Compressor", "cm³", 10.0).help("Swept volume per revolution: ≈ 5–10 household, 100–200 automotive, 20–60 split AC (rotary / scroll)."),
                 num("eta_is", "Isentropic efficiency", "Compressor", "-", 0.65).help("Overall: shaft power = ṁ·(h_2s − h_1)/η_is."),
+                choice("perf", "Performance model", "Compressor", PERF, PERF[0]).help("Displacement and efficiencies: ṁ = η_v·ρ·V_d·n and the isentropic efficiency. AHRI 540 map: the mass flow and the shaft power of the compressor from the manufacturer's ten-coefficient polynomials of the saturated suction and discharge temperatures (below); the displacement above then only gives the reference volumetric efficiency, and the discharge state follows from the power."),
+                choice("ahri_units", "Map units", "Compressor", AHRI_UNITS, AHRI_UNITS[0]).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("The unit set of the coefficients: SI (T in °C, mass flow in kg/s, power in W) or the imperial set of the standard (T in °F, mass flow in lb/h, power in W)."),
+                text("ahri_m", "Mass flow coefficients C1…C10", "Compressor", &coeff_text(&ahri::DEFAULT_MDOT)).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("X = C1 + C2·Ts + C3·Td + C4·Ts² + C5·Ts·Td + C6·Td² + C7·Ts³ + C8·Td·Ts² + C9·Ts·Td² + C10·Td³ with Ts, Td the saturated suction and discharge (dew-point) temperatures. Default: a synthetic R-134a map of a 10 cm³ compressor at 3000 rpm and 11.1 K superheat."),
+                text("ahri_p", "Power coefficients C1…C10", "Compressor", &coeff_text(&ahri::DEFAULT_POWER)).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("The same polynomial for the shaft (or electrical) power in W."),
+                num("ahri_rpm", "Speed of the map", "Compressor", "rpm", 3000.0).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("The flow and the power scale with n / n_map (variable speed, n from the drive)."),
+                num("ahri_sh", "Suction superheat of the map", "Compressor", "K", 11.1).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("Rated return-gas superheat of the map (AHRI 540: 20 °F = 11.1 K)."),
+                boolean("ahri_corr", "Correct for the suction density", "Compressor", true).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("ṁ = ṁ_map·[1 + 0.75·(ρ_suc/ρ_map − 1)] with ρ_map the density at the map's superheat; the power scales with the same ratio. Off: the map is used as given."),
+                num("ahri_scale", "Capacity scale", "Compressor", "-", 1.0).when("perf", &["AHRI 540 map (10-coefficient polynomials)"]).help("Multiplies both polynomials (a larger or smaller compressor of the same family)."),
                 choice("eta_v_mode", "Volumetric efficiency", "Compressor", ETA_V, ETA_V[0]),
                 num("clearance", "Clearance ratio", "Compressor", "-", 0.04).when("eta_v_mode", &["Clearance (re-expansion)"]).help("η_v = k·(1 − c·((p_d/p_s)^(1/n) − 1))."),
                 num("n_poly", "Re-expansion exponent n", "Compressor", "-", 1.1).when("eta_v_mode", &["Clearance (re-expansion)"]),
@@ -146,18 +191,25 @@ pub fn defs() -> Vec<CompDef> {
             "ref_valve",
             "Expansion Valve",
             "⋈",
-            "Isenthalpic expansion from the high to the low pressure. Thermostatic / electronic: holds the superheat at the outlet of the evaporator ahead of the compressor. Fixed orifice / capillary tube: ṁ = C_d·A·√(2ρ_in·Δp). High-pressure control: holds the high pressure at a setpoint (transcritical CO2; needs a suction accumulator).",
+            "Isenthalpic expansion from the high to the low pressure. Thermostatic: holds the superheat at the outlet of the evaporator ahead of the compressor. Electronic (EEV): the same superheat control by a PI controller that drives a stepper motor (stroke in steps, rate limit, linear or equal-percentage characteristic) whose position gives the flow area ṁ = C_d·A(x)·√(2ρΔp); the superheat setpoint is a function of time and a control block may command the stroke fraction through 'opening' (dynamic model; the quasi-steady cycle holds the setpoint exactly). Fixed orifice / capillary tube: ṁ = C_d·A·√(2ρ_in·Δp). High-pressure control: holds the high pressure at a setpoint (transcritical CO2; needs a suction accumulator).",
             vec![rp("in", Side::Left), rp("out", Side::Right)],
             vec![
                 choice("mode", "Valve type", "Main", VALVES, VALVES[0]),
                 num("superheat", "Superheat setpoint", "Main", "K", 5.0).when("mode", &["Thermostatic (superheat setpoint)"]),
+                func("sh_set", "Superheat setpoint over time", "Main", "t [s]", "K", FnSpec::Const { v: 5.0 }).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Electronic expansion valve: the evaporator outlet superheat its controller holds (a PI controller on the measured superheat drives the stepper motor). A function of time, so setpoint steps and schedules are possible."),
+                num("cda_max", "Flow coefficient C_d·A fully open", "Electronic valve", "mm²", 0.6).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Equivalent orifice area at the full stroke: ṁ = C_d·A·√(2·ρ·Δp) with C_d·A = this value × the characteristic at the position. It must exceed the area the design cycle needs."),
+                num("steps", "Stroke (steps)", "Electronic valve", "-", 500.0).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Steps of the stepper motor from closed to fully open (typically 480–6386)."),
+                num("step_rate", "Stepper speed", "Electronic valve", "steps/s", 50.0).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Largest rate of the stepper motor (typically 30–200 steps/s)."),
+                choice("charact", "Flow characteristic", "Electronic valve", EEV_CHARACT, EEV_CHARACT[0]).when("mode", &["Electronic (stepper motor, superheat controller)"]),
+                num("rangeability", "Rangeability R", "Electronic valve", "-", 30.0).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Equal percentage (modified): area fraction (R^x − 1)/(R − 1) of the stroke fraction x."),
+                num("pos_min", "Smallest controlled position", "Electronic valve", "-", 0.02).when("mode", &["Electronic (stepper motor, superheat controller)"]).help("Fraction of the stroke the controller keeps open while the compressor runs; a commanded 'opening' from a control block (stroke fraction 0 to 1 for this valve) replaces the controller."),
                 num("cda", "Flow coefficient C_d·A", "Main", "mm²", 0.05).when("mode", &["Fixed orifice / capillary tube"]).help("Equivalent orifice area: ≈ 0.02–0.06 mm² for a household capillary tube (0.6–0.8 mm × 2–3 m), 1–3 mm² for an automotive orifice tube."),
                 func("p_set", "High-pressure setpoint", "Main", "t [s]", "Pa", FnSpec::Const { v: 9e6 }).when("mode", &["High-pressure control (setpoint)"]),
-                num("tau_s", "Sensor time constant", "Dynamics", "s", 10.0).when("mode", &["Thermostatic (superheat setpoint)"]).help("Lag of the superheat bulb (dynamic model)."),
-                num("kp", "Controller gain (superheat)", "Dynamics", "-", 0.03).when("mode", &["Thermostatic (superheat setpoint)"]).help("Opening (fraction of the design flow area) per kelvin of superheat error."),
+                num("tau_s", "Sensor time constant", "Dynamics", "s", 10.0).when("mode", &["Thermostatic (superheat setpoint)", "Electronic (stepper motor, superheat controller)"]).help("Lag of the superheat measurement (dynamic model)."),
+                num("kp", "Controller gain (superheat)", "Dynamics", "-", 0.03).when("mode", &["Thermostatic (superheat setpoint)", "Electronic (stepper motor, superheat controller)"]).help("Opening (fraction of the design flow area) per kelvin of superheat error."),
                 num("kp_p", "Controller gain (pressure)", "Dynamics", "-", 2.0).when("mode", &["High-pressure control (setpoint)"]).help("Opening (fraction of the design flow area) per relative pressure error."),
-                num("ti", "Controller integral time", "Dynamics", "s", 60.0).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)"]),
-                num("bleed", "Bleed area C_d·A when closed", "Dynamics", "mm²", 0.02).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)"]).help("Smallest flow area; the controlled valve closes when the compressor stops and the pressures equalize through this area."),
+                num("ti", "Controller integral time", "Dynamics", "s", 60.0).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)", "Electronic (stepper motor, superheat controller)"]),
+                num("bleed", "Bleed area C_d·A when closed", "Dynamics", "mm²", 0.02).when("mode", &["Thermostatic (superheat setpoint)", "High-pressure control (setpoint)", "Electronic (stepper motor, superheat controller)"]).help("Smallest flow area; the controlled valve closes when the compressor stops and the pressures equalize through this area."),
                 elevation(),
             ],
         ),
@@ -374,8 +426,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         if recs > 1 || (recs == 1 && vmode.starts_with("High-pressure")) {
             err(out, Some(l.seq[valve].0), "the high pressure is fixed twice (receivers / high-pressure control valve): keep one".into());
         }
-        if vmode.starts_with("Thermostatic") && !l.seq[valve..].iter().any(|(id, r)| *r == Role::Hx && p.comp(*id).is_some_and(|c| c.kind == "ref_evaporator")) {
-            err(out, Some(l.seq[valve].0), "a thermostatic valve needs an evaporator downstream (its superheat bulb sits at the evaporator outlet)".into());
+        if (vmode.starts_with("Thermostatic") || vmode.starts_with("Electronic")) && !l.seq[valve..].iter().any(|(id, r)| *r == Role::Hx && p.comp(*id).is_some_and(|c| c.kind == "ref_evaporator")) {
+            err(out, Some(l.seq[valve].0), "a thermostatic / electronic valve needs an evaporator downstream (its superheat bulb sits at the evaporator outlet)".into());
         }
         if recs == 0 && !vmode.starts_with("High-pressure") && choice(l.comp, "closure") == CLOSURES[0] && !l.seq[..valve].iter().any(|(id, r)| *r == Role::Hx && p.comp(*id).is_some_and(|c| c.kind == "ref_condenser")) {
             err(out, Some(l.comp), "the subcooling closure needs a condenser between the compressor and the valve".into());

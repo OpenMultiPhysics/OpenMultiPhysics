@@ -134,6 +134,8 @@ struct Props {
     /// heat into the refrigerant [W] and its conductance [W/K]
     q: f64,
     k: f64,
+    /// latent part of that heat [W] (condensation / frost of moist air)
+    ql: f64,
 }
 
 /// Flow of a link, positive from its volume to the next one.
@@ -165,6 +167,7 @@ struct CompNow {
     h_d: f64,
     eta_v: f64,
     power: f64,
+    eta_is: f64,
 }
 
 pub struct Dynamic {
@@ -194,6 +197,8 @@ pub struct Dynamic {
     /// mass flow of the expansion device [kg/s] and its opening
     pub valve_mdot: f64,
     pub opening: f64,
+    /// stepper position of an electronic expansion valve [stroke fraction, continuous]
+    eev_pos: f64,
     /// opening command of an external controller (fraction of the design flow area); None: the valve controls itself
     pub ext: Option<f64>,
     /// internal time steps taken
@@ -312,6 +317,22 @@ fn rest_state(f: &Fluid, t0: f64, m: f64, v_hx: f64, v_other: f64) -> (f64, f64)
         let p = f.psat(t0);
         let sat = f.sat(p);
         if m >= vol / sat.vv {
+            if f.glide {
+                // blend: the two-phase temperature at rest lies between the bubble and dew points of the
+                // pressure, so the pressure lies between the dew and bubble pressures of t0; it is the one
+                // where the enthalpy that holds the charge has the temperature t0
+                let pb = f.psat_bubble(t0).max(p);
+                let hm = |p: f64| {
+                    let s = f.sat(p);
+                    if m >= vol / s.vl {
+                        return s.hl;
+                    }
+                    root(&|h: f64| m - mass(p, h), s.hl, s.hv, 1e-3).clamp(s.hl, s.hv)
+                };
+                let lp = root(&|lp: f64| f.state(lp.exp(), hm(lp.exp())).t - t0, p.ln(), pb.ln(), 1e-9);
+                let pr = lp.exp().clamp(p, pb);
+                return (pr, hm(pr));
+            }
             if m >= vol / sat.vl {
                 return (p, sat.hl);
             }
@@ -476,7 +497,16 @@ impl Dynamic {
             _ => 0.0,
         };
         let u = if spec.start_running { 1.0 } else { 0.0 };
-        let mut d = Dynamic { spec, nodes, valve_link, z_valve, y, ihx_g, mdot_ref, area_ref, u, u_i: 1.0, sensed, h_cur: spec.h_max, was_running: spec.start_running, floored: false, charge, valve_mdot: 0.0, opening: u, ext: None, substeps: 0 };
+        let eev_pos = match (&lp.valve.eev, spec.start_running) {
+            (Some(ev), true) => ev.position_for(area_ref).ok_or_else(|| {
+                format!("{}: the design cycle needs C_d·A = {:.3} mm², more than the valve passes fully open ({:.3} mm²)", lp.valve.comp, area_ref * 1e6, ev.cda_max * 1e6)
+            })?,
+            _ => 0.0,
+        };
+        let mut d = Dynamic { spec, nodes, valve_link, z_valve, y, ihx_g, mdot_ref, area_ref, u, u_i: 1.0, sensed, h_cur: spec.h_max, was_running: spec.start_running, floored: false, charge, valve_mdot: 0.0, opening: u, eev_pos, ext: None, substeps: 0 };
+        if lp.valve.eev.is_some() {
+            d.opening = d.eev_pos;
+        }
         // the charge held by the initial state
         d.charge = (0..d.nodes.len()).map(|i| d.props(lp, i, &d.y[i]).m).sum();
         Ok(d)
@@ -518,12 +548,12 @@ impl Dynamic {
             };
         }
         let rho_out = if h_out == h { st.rho() } else { f.state(p, h_out).rho() };
-        let (mut q, mut k) = (0.0, 0.0);
+        let (mut q, mut k, mut ql) = (0.0, 0.0, 0.0);
         if let Kind::Hx(j, _) = n.kind {
             let hx = &lp.hxs[j];
-            (q, k) = hx_heat(hx, &st, ts);
+            (q, k, ql) = hx_heat(hx, &st, ts);
         }
-        Props { st, m: n.vol * rho, e: n.vol * u + n.cw * st.t, h_out, rho_out, ts, q, k }
+        Props { st, m: n.vol * rho, e: n.vol * u + n.cw * st.t, h_out, rho_out, ts, q, k, ql }
     }
 
     /// Heat into the refrigerant of volume `i` [W].
@@ -569,20 +599,23 @@ impl Dynamic {
         // pressures at the elevation of the compressor
         let (ha, hb) = self.heads(last, pr);
         let (pa, pb, h) = ((a.st.p + ha).max(f.p_min * 1.01), (b.st.p + hb).max(f.p_min * 1.01), a.h_out);
-        let mut now = CompNow { mdot: 0.0, p_s: pa, h_s: h, h_d: h, eta_v: 0.0, power: 0.0 };
+        let mut now = CompNow { mdot: 0.0, p_s: pa, h_s: h, h_d: h, eta_v: 0.0, power: 0.0, eta_is: c.eta_is };
         if c.n > 1.0 && c.disp > 0.0 {
             let swept = c.disp * c.n / 60.0;
             // suction pressure after the drop of the last volume
-            let m0 = c.eta_v_at(pb / pa) * a.rho_out * swept;
+            let m0 = match &c.map {
+                Some(_) => c.flow_work(f, &f.state(pa, h), pb).0,
+                None => c.eta_v_at(pb / pa) * a.rho_out * swept,
+            };
             let p_s = (pa - self.nodes[last].r * m0 * m0 / a.rho_out.max(1e-9)).max(0.5 * pa).max(f.p_min * 1.01);
             let suc = f.state(p_s, h);
-            let eta_v = c.eta_v_at(pb / p_s);
+            let (mdot_free, w_free, eta_v, eta_is) = c.flow_work(f, &suc, pb);
             // the flow fades out just above the lowest pressure of the property table
             let floor = smoothstep((pa / f.p_min - 1.03) / 0.12);
-            let mdot = eta_v * suc.rho() * swept * floor;
-            let w = (f.h_ps(pb, suc.s) - h).max(0.0) / c.eta_is.max(0.05);
+            let mdot = mdot_free * floor;
+            let w = w_free.max(0.0);
             let h_d = h + (1.0 - c.f_loss) * w;
-            now = CompNow { mdot, p_s, h_s: h, h_d, eta_v, power: mdot * w };
+            now = CompNow { mdot, p_s, h_s: h, h_d, eta_v, power: mdot * w, eta_is };
             (Flow { mdot, h_from: h, h_to: h_d }, now)
         } else {
             let dp = pa - pb;
@@ -784,8 +817,32 @@ impl Dynamic {
         (nr < 1e-5).then_some((y, 18))
     }
 
-    /// Valve controller over a step of length `h`.
+    /// Valve controller over a step of length `h`. An electronic expansion valve follows the commanded
+    /// flow area (controller output, or the stroke fraction of an external command) with its stepper:
+    /// limited speed and whole steps.
     fn control(&mut self, lp: &Loop, h: f64) {
+        let Some(ev) = lp.valve.eev.as_ref() else {
+            return self.control_law(lp, h);
+        };
+        let running = lp.comp.n > 1.0;
+        let target = if let Some(cmd) = self.ext {
+            cmd.clamp(0.0, 1.0)
+        } else {
+            self.control_law(lp, h);
+            if running {
+                ev.stroke(self.u * self.area_ref / ev.cda_max).clamp(ev.pos_min, 1.0)
+            } else {
+                0.0
+            }
+        };
+        self.eev_pos = ev.advance(self.eev_pos, target, h);
+        let x = ev.quantize(self.eev_pos);
+        self.u = ev.area(x) / self.area_ref;
+        self.opening = x;
+    }
+
+    /// Control law of the controlled valves over a step of length `h` (sets the opening `u`).
+    fn control_law(&mut self, lp: &Loop, h: f64) {
         let running = lp.comp.n > 1.0;
         let starting = running && !self.was_running;
         self.was_running = running;
@@ -840,6 +897,7 @@ impl Dynamic {
     pub fn advance(&mut self, lp: &mut Loop, dt: f64) -> Result<(), String> {
         let nhx = lp.hxs.len();
         let mut q = vec![0.0; nhx];
+        let mut ql = vec![0.0; nhx];
         let mut qi = vec![0.0; lp.ihx.len()];
         let (mut power, mut done) = (0.0, 0.0);
         while done < dt * (1.0 - 1e-9) {
@@ -856,7 +914,10 @@ impl Dynamic {
             let pr: Vec<Props> = (0..self.nodes.len()).map(|i| self.props(lp, i, &self.y[i])).collect();
             for (i, n) in self.nodes.iter().enumerate() {
                 match n.kind {
-                    Kind::Hx(j, _) => q[j] += pr[i].q * h,
+                    Kind::Hx(j, _) => {
+                        q[j] += pr[i].q * h;
+                        ql[j] += pr[i].ql * h;
+                    }
                     Kind::IhxCold(k, _) => qi[k] += self.heat(i, &pr) * h,
                     _ => {}
                 }
@@ -875,8 +936,9 @@ impl Dynamic {
         }
         let dt = dt.max(1e-300);
         self.publish(lp);
-        for (hx, q) in lp.hxs.iter_mut().zip(&q) {
+        for ((hx, q), ql) in lp.hxs.iter_mut().zip(&q).zip(&ql) {
             hx.q = q / dt;
+            hx.q_lat = ql / dt;
         }
         for (ix, q) in lp.ihx.iter_mut().zip(&qi) {
             ix.q = q / dt;
@@ -902,6 +964,7 @@ impl Dynamic {
         lp.p_low = now.p_s;
         lp.comp.mdot = now.mdot;
         lp.comp.eta_v_now = now.eta_v;
+        lp.comp.eta_is_now = now.eta_is;
         lp.comp.p_shaft = now.power;
         lp.comp.torque = if running { now.power / (lp.comp.n * std::f64::consts::TAU / 60.0) } else { 0.0 };
         lp.comp.suc = running.then(|| f.state(now.p_s, now.h_s));
@@ -911,7 +974,7 @@ impl Dynamic {
             (0..=8)
                 .map(|i| {
                     let p = (now.p_s.ln() + (p_dis.ln() - now.p_s.ln()) * i as f64 / 8.0).exp();
-                    (p, now.h_s + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / lp.comp.eta_is.max(0.05))
+                    (p, now.h_s + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / now.eta_is.max(0.05))
                 })
                 .collect()
         } else {
@@ -921,6 +984,7 @@ impl Dynamic {
         for hx in lp.hxs.iter_mut() {
             hx.mass = 0.0;
             hx.q = 0.0;
+            hx.q_lat = 0.0;
             hx.g = 0.0;
             hx.path.clear();
         }
@@ -948,6 +1012,7 @@ impl Dynamic {
                     hx.path.push((p.st.p, p.st.h));
                     hx.mass += p.m;
                     hx.q += p.q;
+                    hx.q_lat += p.ql;
                     hx.g += p.k;
                     hx_total += p.m;
                     if k + 1 == hx.nseg {
@@ -976,7 +1041,7 @@ impl Dynamic {
                     } else {
                         c * (1.0 - pass)
                     };
-                    hx.t_sec_out = if c > 1e-9 { hx.t_sec - hx.q / c } else { hx.t_sec };
+                    hx.t_sec_out = if c > 1e-9 { hx.t_sec - (hx.q - hx.q_lat) / c } else { hx.t_sec };
                 }
                 Sec::Wall => hx.t_sec_out = hx.t_sec,
             }
@@ -1047,7 +1112,7 @@ impl Dynamic {
 
 /// Heat into the refrigerant of one heat exchanger cell and its conductance, with the secondary
 /// entering the cell at `ts`.
-fn hx_heat(hx: &Hx, st: &State, ts: f64) -> (f64, f64) {
+fn hx_heat(hx: &Hx, st: &State, ts: f64) -> (f64, f64, f64) {
     let n = hx.nseg as f64;
     // share of the two-phase conductance, blended across the saturation lines
     let w = 0.02;
@@ -1064,5 +1129,10 @@ fn hx_heat(hx: &Hx, st: &State, ts: f64) -> (f64, f64) {
             }
         }
     };
-    (k * (ts - st.t), k)
+    // moist air: the latent potential adds to the driving temperature difference
+    let dlat = match (&hx.moist, hx.sec) {
+        (Some(m), Sec::Stream { .. }) => m.wet(ts, st.t, k, n).0,
+        _ => 0.0,
+    };
+    (k * (ts + dlat - st.t), k, k * dlat)
 }

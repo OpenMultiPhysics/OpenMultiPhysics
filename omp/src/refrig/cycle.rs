@@ -73,6 +73,12 @@ pub struct Hx {
     /// dQ/dT_sec [W/K] for the implicit coupling to the thermal network
     pub g: f64,
     pub path: Vec<(f64, f64)>,
+    /// moist-air coil: humidity of the entering air and the frost resistance (None: dry air stream)
+    pub moist: Option<super::frost::Moist>,
+    /// latent part of the heat into the refrigerant [W] (the condensation heat of the air's moisture)
+    pub q_lat: f64,
+    /// tube and fin geometry (volume and pressure drop of the design cycle)
+    pub geo: Option<super::hxgeom::Geom>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +101,8 @@ pub struct Valve {
     pub outlet: Option<State>,
     /// equivalent flow area C_d·A [m²]
     pub cda: f64,
+    /// electronic expansion valve (stepper and characteristic); its mode is `Txv` with the setpoint of the moment
+    pub eev: Option<super::eev::Eev>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +145,10 @@ pub struct Compressor {
     pub disp: f64,
     pub eta_v: EtaV,
     pub eta_is: f64,
+    /// performance map (AHRI 540 polynomials) instead of the displacement and efficiency model
+    pub map: Option<super::ahri::Map>,
+    /// isentropic efficiency of the last solve (that of the map's operating point for a mapped compressor)
+    pub eta_is_now: f64,
     pub f_loss: f64,
     pub eta_motor: f64,
     /// speed of the solve [rpm]
@@ -231,28 +243,123 @@ impl Hx {
     /// ε-NTU of the segment with the refrigerant capacity rate ṁ·c_p,eff over the segment's predicted
     /// enthalpy interval (infinite while boiling / condensing), so single-phase parts approach but never
     /// cross the secondary temperature; everything is continuous as a segment crosses the dome edge.
-    fn segment(&self, f: &Fluid, p: f64, h: f64, mdot: f64, ts: f64, c_sec: f64) -> (f64, f64, f64, f64) {
+    ///
+    /// A heat flow that would carry the refrigerant across a saturation line (superheated vapor that starts
+    /// to condense, two-phase refrigerant that dries out or becomes subcooled, ...) splits the segment at the
+    /// line: the part up to it uses the fraction φ of the segment's area that brings it there, the rest the
+    /// remaining area with the refrigerant temperature at the line (and, for counter / parallel flow, the
+    /// secondary temperature after the first part; in cross flow each part gets its area's share of the
+    /// segment's stream, see `seg_q`). Without the split the inlet difference of one zone
+    /// drives the next one too (the hot superheated vapor drives condensation), and the duty of the segment
+    /// jumps by that excess when the secondary temperature crosses the saturation temperature: the
+    /// counter-flow shooting then has no root and the cycle Newton iteration stalls at a pinch.
+    fn segment(&self, f: &Fluid, p: f64, h: f64, mdot: f64, ts: f64, c_sec: f64) -> (f64, f64, f64, f64, f64) {
         let n = self.nseg as f64;
-        let c_s = match self.sec {
-            Sec::Wall => f64::INFINITY,
-            Sec::Stream { arr, .. } => {
-                if arr == Arr::Cross {
-                    c_sec / n
-                } else {
-                    c_sec
-                }
-            }
+        let (c_s, arr) = match self.sec {
+            Sec::Wall => (f64::INFINITY, None),
+            Sec::Stream { arr, .. } => (if arr == Arr::Cross { c_sec / n } else { c_sec }, Some(arr)),
         };
         let s0 = f.state(p, h);
-        let dt = ts - s0.t;
         // predictor with the two-phase conductance and an infinite refrigerant capacity
         let ua_full = self.ua / n;
         let k_pred = if c_s.is_finite() { if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 } } else { ua_full };
-        let h1 = h + k_pred * dt / mdot;
+        // moist air: the latent potential (condensation / frost) adds to the temperature difference
+        let dlat = match (&self.moist, self.sec) {
+            (Some(m), Sec::Stream { .. }) => m.wet(ts, s0.t, k_pred, n).0,
+            _ => 0.0,
+        };
+        let ts = ts + dlat;
+        let dt = ts - s0.t;
+        let (mut q, mut k) = self.seg_q(f, p, h, s0.t, mdot, ts, c_s, 1.0);
+        // a heat flow that carries the refrigerant across a saturation line: split the segment there
+        if p < f.pc && mdot > 1e-12 && dt.abs() > 1e-12 {
+            let sat = f.sat(p);
+            let (mut hc, mut tc, mut tsc, mut rest, mut acc, mut split) = (h, s0.t, ts, 1.0, 0.0, false);
+            for _ in 0..3 {
+                let (qc, _) = self.seg_q(f, p, hc, tc, mdot, tsc, c_s, rest);
+                // the next saturation line in the direction of the heat flow (vapor line, then liquid line
+                // when cooling; liquid line, then vapor line when heating)
+                let tol = 1e-9 * hc.abs().max(1e3);
+                let edge = if dt < 0.0 {
+                    [(sat.hv, sat.t), (sat.hl, sat.tl)].into_iter().find(|e| e.0 < hc - tol)
+                } else {
+                    [(sat.hl, sat.tl), (sat.hv, sat.t)].into_iter().find(|e| e.0 > hc + tol)
+                };
+                let Some((he, te)) = edge.filter(|e| (qc - mdot * (e.0 - hc)) * dt > 0.0 && (e.1 - tsc) * dt < 0.0) else {
+                    acc += qc;
+                    break;
+                };
+                // area fraction of the part up to the line (the duty grows with the area)
+                let q1 = mdot * (he - hc);
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..30 {
+                    let m = 0.5 * (lo + hi);
+                    if (self.seg_q(f, p, hc, tc, mdot, tsc, c_s, m * rest).0 - q1) * dt > 0.0 {
+                        hi = m;
+                    } else {
+                        lo = m;
+                    }
+                }
+                acc += q1;
+                rest *= 1.0 - 0.5 * (lo + hi);
+                tsc = match arr {
+                    Some(Arr::Counter) => tsc + q1 / c_s,
+                    Some(Arr::Parallel) => tsc - q1 / c_s,
+                    _ => tsc,
+                };
+                (hc, tc, split) = (he, te, true);
+                if (tsc - tc) * dt <= 0.0 || rest <= 1e-12 {
+                    break;
+                }
+            }
+            if split {
+                q = acc;
+                k = (q / dt).max(0.0);
+            }
+        }
+        // safety: never beyond the secondary temperature
+        let se = f.state(p, h + q / mdot);
+        if (q > 0.0 && se.t > ts) || (q < 0.0 && se.t < ts) {
+            let hc = f.h_pt(p, ts);
+            q = if q > 0.0 { q.min(mdot * (hc - h).max(0.0)) } else { q.max(mdot * (hc - h).min(0.0)) };
+        }
+        let mass = self.vol / n * f.rho_charge(&f.state(p, h + 0.5 * q / mdot));
+        let ql = if q > 0.0 && dt > 1e-12 { (q * dlat / dt).clamp(0.0, q) } else { 0.0 };
+        (q, h + q / mdot, mass, k, ql)
+    }
+
+    /// ε-NTU heat flow into the refrigerant (and ε·C_min) of the fraction `frac` of a segment's area,
+    /// entered at enthalpy `h` (temperature `t0`) with the secondary at `ts` (capacity rate `c_s` of the
+    /// whole segment, infinite for a wall), with the refrigerant capacity rate and conductance of the
+    /// inlet's zone (subcooled, two-phase or superheated), without the limit at the secondary temperature.
+    ///
+    /// In cross flow the secondary passes the segment's area once, in parallel: the fraction `frac` of the
+    /// area sees the same fraction of the segment's stream, so its capacity rate is `frac`·`c_s` (and the
+    /// parts of a split segment never heat or cool the stream past the refrigerant temperature). In counter
+    /// and parallel flow the whole stream passes the parts in series (`c_s` for each, with the secondary
+    /// temperature carried from one part to the next by `segment`).
+    #[allow(clippy::too_many_arguments)]
+    fn seg_q(&self, f: &Fluid, p: f64, h: f64, t0: f64, mdot: f64, ts: f64, c_s: f64, frac: f64) -> (f64, f64) {
+        let ua_full = self.ua / self.nseg as f64 * frac;
+        let c_s = if matches!(self.sec, Sec::Stream { arr: Arr::Cross, .. }) { c_s * frac } else { c_s };
+        let k_pred = if c_s.is_finite() { if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 } } else { ua_full };
+        let dt = ts - t0;
+        let mut h1 = h + k_pred * dt / mdot;
+        // the capacity rate and the conductance are those of the zone of the inlet: the predicted interval
+        // ends at the next saturation line (the segment is split there, see `segment`)
+        if p < f.pc {
+            let sat = f.sat(p);
+            let tol = 1e-9 * h.abs().max(1e3);
+            h1 = if dt < 0.0 {
+                [sat.hv, sat.hl].into_iter().find(|e| *e < h - tol).map_or(h1, |e| h1.max(e))
+            } else {
+                [sat.hl, sat.hv].into_iter().find(|e| *e > h + tol).map_or(h1, |e| h1.min(e))
+            };
+        }
         let s1 = f.state(p, h1);
-        let dtr = (s1.t - s0.t).abs();
+        let dtr = (s1.t - t0).abs();
         let c_r = if dtr > 1e-9 { mdot * (h1 - h).abs() / dtr } else { f64::INFINITY };
-        let ua = self.ua_seg(f, p, h, h1);
+        let ua = self.ua_seg(f, p, h, h1) * frac;
         let (c_min, c_max) = if c_r < c_s { (c_r, c_s) } else { (c_s, c_r) };
         let k = if !c_min.is_finite() {
             ua
@@ -269,15 +376,7 @@ impl Hx {
             };
             eps * c_min
         };
-        let mut q = k * dt;
-        // safety: never beyond the secondary temperature
-        let se = f.state(p, h + q / mdot);
-        if (q > 0.0 && se.t > ts) || (q < 0.0 && se.t < ts) {
-            let hc = f.h_pt(p, ts);
-            q = if q > 0.0 { q.min(mdot * (hc - h).max(0.0)) } else { q.max(mdot * (hc - h).min(0.0)) };
-        }
-        let mass = self.vol / n * f.rho_charge(&f.state(p, h + 0.5 * q / mdot));
-        (q, h + q / mdot, mass, k)
+        (k * dt, k)
     }
 
     /// One pass along the segments with the secondary at `ts0` at the refrigerant inlet:
@@ -288,27 +387,28 @@ impl Hx {
     /// segments in series (counter / parallel flow): a change of its inlet temperature reaches the outlet
     /// decayed by Π(1 − k/C_sec), so dQ/dT_sec = C_sec·(1 − Π(1 − k/C_sec)).
     #[allow(clippy::too_many_arguments)]
-    fn pass(&self, f: &Fluid, p: f64, h_in: f64, mdot: f64, ts0: f64, c_sec: f64, mut path: Option<&mut Vec<(f64, f64)>>) -> (f64, f64, f64, f64, f64) {
+    fn pass(&self, f: &Fluid, p: f64, h_in: f64, mdot: f64, ts0: f64, c_sec: f64, mut path: Option<&mut Vec<(f64, f64)>>) -> (f64, f64, f64, f64, f64, f64) {
         let arr = match self.sec {
             Sec::Stream { arr, .. } => Some(arr),
             Sec::Wall => None,
         };
-        let (mut h, mut ts, mut m, mut q, mut g) = (h_in, ts0, 0.0, 0.0, 0.0);
+        let (mut h, mut ts, mut m, mut q, mut g, mut lat) = (h_in, ts0, 0.0, 0.0, 0.0, 0.0);
         let mut surv = 1.0;
         for _ in 0..self.nseg {
             let local = if matches!(arr, Some(Arr::Counter | Arr::Parallel)) { ts } else { ts0 };
-            let (dq, hn, dm, k) = self.segment(f, p, h, mdot, local, c_sec);
+            let (dq, hn, dm, k, dql) = self.segment(f, p, h, mdot, local, c_sec);
             h = hn;
             m += dm;
             q += dq;
             g += k;
+            lat += dql;
             if matches!(arr, Some(Arr::Counter | Arr::Parallel)) && c_sec > 1e-9 {
                 surv *= (1.0 - k / c_sec).clamp(0.0, 1.0);
             }
             match arr {
                 // counter flow: marching against the secondary, which lost dq on its way through the segment
-                Some(Arr::Counter) => ts += dq / c_sec,
-                Some(Arr::Parallel) => ts -= dq / c_sec,
+                Some(Arr::Counter) => ts += (dq - dql) / c_sec,
+                Some(Arr::Parallel) => ts -= (dq - dql) / c_sec,
                 _ => {}
             }
             if let Some(pp) = path.as_deref_mut() {
@@ -318,7 +418,7 @@ impl Hx {
         if matches!(arr, Some(Arr::Counter | Arr::Parallel)) {
             g = if c_sec > 1e-9 { c_sec * (1.0 - surv) } else { 0.0 };
         }
-        (h, q, m, ts, g)
+        (h, q, m, ts, g, lat)
     }
 
     /// March from (p, h_in): returns the outlet enthalpy; duty, mass, secondary outlet temperature and the
@@ -333,30 +433,33 @@ impl Hx {
         let mut path = std::mem::take(&mut self.path);
         path.clear();
         path.push((p, h_in));
-        let (h_out, q, m, ts_out, g) = match arr {
+        let (h_out, q, m, ts_out, g, lat) = match arr {
             Some(Arr::Counter) if c_sec > 1e-9 => {
-                // shoot the secondary outlet temperature (at the refrigerant inlet) so the secondary enters at ts_in
+                // shoot the secondary outlet temperature (at the refrigerant inlet) so the secondary enters at
+                // ts_in; tight tolerance: at large NTU the outlet enthalpy is sensitive to the shot temperature,
+                // and a looser one leaves noise in the cycle residuals that stalls the finite-difference Newton
                 let t_r = f.state(p, h_in).t;
                 let (lo, hi) = (ts_in.min(t_r) - 1.0, ts_in.max(t_r) + 1.0);
-                let tso = super::fluid::root(&|tso: f64| self.pass(f, p, h_in, mdot, tso, c_sec, None).3 - ts_in, lo, hi, 1e-5);
+                let tso = super::fluid::root(&|tso: f64| self.pass(f, p, h_in, mdot, tso, c_sec, None).3 - ts_in, lo, hi, 1e-9);
                 let r = self.pass(f, p, h_in, mdot, tso, c_sec, if rec { Some(&mut path) } else { None });
-                (r.0, r.1, r.2, tso, r.4)
+                (r.0, r.1, r.2, tso, r.4, r.5)
             }
             Some(Arr::Counter | Arr::Parallel) => {
                 let r = self.pass(f, p, h_in, mdot, ts_in, c_sec, if rec { Some(&mut path) } else { None });
-                (r.0, r.1, r.2, if arr == Some(Arr::Parallel) { r.3 } else { ts_in }, r.4)
+                (r.0, r.1, r.2, if arr == Some(Arr::Parallel) { r.3 } else { ts_in }, r.4, r.5)
             }
             Some(Arr::Cross) => {
                 let r = self.pass(f, p, h_in, mdot, ts_in, c_sec, if rec { Some(&mut path) } else { None });
-                (r.0, r.1, r.2, if c_sec > 1e-9 { ts_in - r.1 / c_sec } else { ts_in }, r.4)
+                (r.0, r.1, r.2, if c_sec > 1e-9 { ts_in - (r.1 - r.5) / c_sec } else { ts_in }, r.4, r.5)
             }
             None => {
                 let r = self.pass(f, p, h_in, mdot, ts_in, c_sec, if rec { Some(&mut path) } else { None });
-                (r.0, r.1, r.2, ts_in, r.4)
+                (r.0, r.1, r.2, ts_in, r.4, r.5)
             }
         };
         self.path = path;
         self.q = q;
+        self.q_lat = lat;
         self.mass = m;
         self.t_sec_out = ts_out;
         self.g = g;
@@ -380,7 +483,8 @@ impl Hx {
     fn subcooling(&self, f: &Fluid, p: f64, h: f64) -> f64 {
         let sat = f.sat(p);
         if h <= sat.hl {
-            sat.t - f.state(p, h).t
+            // below the bubble point (the dew point `sat.t` for blends with glide)
+            sat.tl - f.state(p, h).t
         } else {
             -(h - sat.hl) / 2000.0
         }
@@ -388,6 +492,31 @@ impl Hx {
 }
 
 impl Compressor {
+    /// Mass flow [kg/s], specific work [J/kg], volumetric efficiency and isentropic efficiency of the
+    /// compressor at the suction state `suc` and the discharge pressure `p_d` [Pa], at the speed `n`.
+    ///
+    /// Displacement model: ṁ = η_v·ρ_suc·V_d·n, w = (h_2s − h_1)/η_is. Map: ṁ and the power from the AHRI 540
+    /// polynomials (speed and suction density corrected), w = P/ṁ, η_is = (h_2s − h_1)/w and the volumetric
+    /// efficiency ṁ/(ρ_suc·V_d·n) of the displacement given for reference.
+    pub(super) fn flow_work(&self, f: &Fluid, suc: &State, p_d: f64) -> (f64, f64, f64, f64) {
+        let h2s = f.h_ps(p_d, suc.s);
+        match &self.map {
+            None => {
+                let eta_v = self.eta_v_at(p_d / suc.p);
+                let mdot = eta_v * suc.rho() * self.disp * self.n / 60.0;
+                (mdot, (h2s - suc.h) / self.eta_is.max(0.05), eta_v, self.eta_is)
+            }
+            Some(m) => {
+                let (mdot, power) = m.at(f, suc, p_d, self.n);
+                let w_s = (h2s - suc.h).max(1e-3);
+                let w = if mdot > 1e-12 { (power / mdot).max(0.2 * w_s) } else { w_s / self.eta_is.max(0.05) };
+                let swept = suc.rho() * self.disp * self.n / 60.0;
+                let eta_v = if swept > 1e-12 { mdot / swept } else { 0.0 };
+                (mdot, w, eta_v, (w_s / w).clamp(0.05, 1.0))
+            }
+        }
+    }
+
     pub(super) fn eta_v_at(&self, pr: f64) -> f64 {
         match self.eta_v {
             EtaV::Const(e) => e,
@@ -467,14 +596,13 @@ impl Loop {
         let qk: Vec<f64> = x[3..].iter().map(|v| v * QS).collect();
         let suc = f.state(pl, hs);
         let c = &mut self.comp;
-        let eta_v = c.eta_v_at(ph / pl);
-        let mdot = (eta_v * suc.rho() * c.disp * c.n / 60.0).max(1e-12);
-        let h2s = f.h_ps(ph, suc.s);
-        let w = (h2s - hs) / c.eta_is.max(0.05);
+        let (mdot, w, eta_v, eta_is) = c.flow_work(&f, &suc, ph);
+        let mdot = mdot.max(1e-12);
         let h2 = hs + (1.0 - c.f_loss) * w;
         if rec {
             c.mdot = mdot;
             c.eta_v_now = eta_v;
+            c.eta_is_now = eta_is;
             c.p_shaft = mdot * w;
             c.suc = Some(suc);
             c.dis = Some(f.state(ph, h2));
@@ -482,7 +610,7 @@ impl Loop {
                 .map(|i| {
                     let p = (pl.ln() + (ph.ln() - pl.ln()) * i as f64 / 8.0).exp();
                     let hsi = f.h_ps(p, suc.s);
-                    (p, hs + (1.0 - c.f_loss) * (hsi - hs) / c.eta_is.max(0.05))
+                    (p, hs + (1.0 - c.f_loss) * (hsi - hs) / eta_is.max(0.05))
                 })
                 .collect();
         }
@@ -619,6 +747,29 @@ impl Loop {
         nr
     }
 
+    /// Likely cause of an unconverged solve, for the warning (empty when none of the known limits applies).
+    ///
+    /// * Subcooling closure near the critical pressure: the condenser outlet cannot be subcooled below the
+    ///   critical pressure (an undersized condenser for the compressor at its secondary temperature, or a
+    ///   transcritical cycle), so the closure has no subcritical root.
+    /// * No lift: the high-side pressure came down to the low-side one (the high-side secondary is not
+    ///   warmer than the low-side one), outside the range of a vapor-compression cycle.
+    pub fn hint(&self) -> String {
+        let f = &self.fluid;
+        let subcool = matches!(self.closure, HiClosure::Subcool(_)) && self.receivers.is_empty() && !matches!(self.valve.mode, VMode::HighP(_));
+        if subcool && self.p_high > 0.95 * f.pc {
+            format!(
+                "; the condensing pressure ({:.1} bar) reached the critical pressure ({:.1} bar) before the condenser outlet was subcooled: the condenser is too small for the compressor at its secondary temperature (or the cycle is transcritical: use a gas cooler with a high-pressure control valve)",
+                self.p_high / 1e5,
+                f.pc / 1e5
+            )
+        } else if self.p_high < 1.05 * self.p_low {
+            format!("; the high pressure ({:.2} bar) came down to the low pressure ({:.2} bar): the high-side secondary is not warmer than the low-side one, so the cycle has no lift", self.p_high / 1e5, self.p_low / 1e5)
+        } else {
+            String::new()
+        }
+    }
+
     /// Damped Newton iteration from `x`: (solution, residual norm, iterations).
     fn newton(&mut self, x0: Vec<f64>) -> (Vec<f64>, f64, usize) {
         let mut x = x0;
@@ -696,6 +847,7 @@ impl Loop {
         c.eta_v_now = 0.0;
         for h in self.hxs.iter_mut() {
             h.q = 0.0;
+            h.q_lat = 0.0;
             h.g = 0.0;
             h.t_sec_out = h.t_sec;
             h.out = Some(f.state(p, f.h_pt(p, h.t_sec)));

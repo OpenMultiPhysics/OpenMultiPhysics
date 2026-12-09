@@ -1,5 +1,8 @@
 //! Refrigerant property tables (Cantera pure fluids, tabulated) against reference saturation data (NIST
-//! REFPROP / Webbook, IIR reference state h = 200 kJ/kg, s = 1 kJ/(kg·K) for saturated liquid at 0 °C): saturation
+//! Chemistry WebBook, SRD 69, doi:10.18434/T4D303, which tabulates the equations of state of Tillner-Roth & Baehr 1994,
+//! J. Phys. Chem. Ref. Data 23:657 (R-134a), Span & Wagner 1996, J. Phys. Chem. Ref. Data 25:1509 (CO2), Wagner &
+//! Pruß 2002, J. Phys. Chem. Ref. Data 31:387 (water, IAPWS-95) and Setzmann & Wagner 1991, J. Phys. Chem. Ref. Data
+//! 20:1061 (methane); IIR reference state h = 200 kJ/kg, s = 1 kJ/(kg·K) for saturated liquid at 0 °C): saturation
 //! pressures, the critical point, latent heats, and the consistency of the table's inverse functions.
 
 use omp::refrig::fluid::fluid;

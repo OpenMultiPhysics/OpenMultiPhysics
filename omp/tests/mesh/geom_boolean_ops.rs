@@ -339,6 +339,7 @@ fn geom_eval_asset_rotated_box_regions_3d() {
             growth: 1.4,
             auto_refine: false,
             crease_angle: DEFAULT_CREASE_ANGLE,
+            ext: Default::default(),
         });
 
         let outcome = eval_asset(&asset, &env, None).unwrap();

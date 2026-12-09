@@ -2,10 +2,13 @@
 //! evaluation, conforming single- and multi-region meshing, conversions from legacy `FePart` /
 //! `Geom2D`, and model interface synchronization.
 
+pub mod cad_bridge;
 pub mod convert;
 pub mod eval;
 pub mod mesh;
+pub mod solidcraft_bridge;
 pub mod sync;
+pub mod watch;
 
 use crate::chrono::cad::CadMassProps;
 use crate::expr::{self, Check};
@@ -757,6 +760,10 @@ pub struct MeshSpec {
     pub auto_refine: bool,
     #[serde(default = "default_crease")]
     pub crease_angle: f64,
+    /// Extended meshing options (curvature / proximity sizing, boundary-layer inflation, virtual
+    /// topology, periodic pairs, swept meshing); omitted from files when unset.
+    #[serde(default, skip_serializing_if = "crate::fe::meshops::MeshExt::is_default")]
+    pub ext: crate::fe::meshops::MeshExt,
 }
 
 impl MeshSpec {
@@ -781,6 +788,7 @@ impl Default for MeshSpec {
             growth: default_mesh_growth(),
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
+            ext: Default::default(),
         }
     }
 }
@@ -968,6 +976,8 @@ fn domain_to_str(d: Domain) -> &'static str {
         Domain::Fluid => "Fluid",
         Domain::Refrigerant => "Refrigerant",
         Domain::Valvetrain => "Valvetrain",
+        Domain::Liquid => "Liquid",
+        Domain::Duct => "Duct",
     }
 }
 
@@ -985,6 +995,8 @@ fn str_to_domain(s: &str) -> Result<Domain, String> {
         "Fluid" => Ok(Domain::Fluid),
         "Refrigerant" => Ok(Domain::Refrigerant),
         "Valvetrain" => Ok(Domain::Valvetrain),
+        "Liquid" => Ok(Domain::Liquid),
+        "Duct" => Ok(Domain::Duct),
         other => Err(format!("unknown domain '{other}'")),
     }
 }

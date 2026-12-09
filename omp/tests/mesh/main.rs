@@ -4,6 +4,17 @@
 mod common;
 
 mod cad_step_import;
+mod csg_bracket_mesh_cases_and_cancel;
+mod e7a_boundary_layer_inflation;
+mod e7a_curvature_proximity_sizing;
+mod e7a_demo_meshes_with_options;
+mod e7a_mesh_spec_options;
+mod e7a_periodic_pairing;
+mod e7a_quality_metrics;
+mod e7a_rivara_amr_l_shape;
+mod e7a_swept_hex_mesh;
+mod e7a_virtual_topology;
+mod e9_solidcraft_cad_assembly_and_conversion;
 mod geom_boolean_ops;
 mod geom_cache_invalidation;
 mod geom_determinism;

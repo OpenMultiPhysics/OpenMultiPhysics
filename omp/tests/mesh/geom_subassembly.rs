@@ -188,6 +188,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
             default: Value::Num(0.12),
             targets: Vec::new(),
         }],
+        default_fidelity: String::new(),
+        variants: Default::default(),
     });
     sync_geometries(&mut p);
 

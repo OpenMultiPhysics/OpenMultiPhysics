@@ -121,6 +121,7 @@ pub fn from_fe_part(part: &FePart, mp: &MeshParams, name: impl Into<String>) -> 
             growth: mp.growth,
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
+            ext: Default::default(),
         }),
         node_overrides,
         next_feature_id: 0,
@@ -697,6 +698,7 @@ fn single_feature_asset(
             growth: 1.4,
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
+            ext: Default::default(),
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
@@ -962,6 +964,7 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
                 growth: 1.3,
                 auto_refine: true,
                 crease_angle: DEFAULT_CREASE_ANGLE,
+                ext: Default::default(),
             });
             a.interfaces = vec![
                 pt_iface("end A", [0.0, 0.0, 0.0], Some(Domain::Mech)),
@@ -981,6 +984,7 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
                 growth: 1.3,
                 auto_refine: true,
                 crease_angle: DEFAULT_CREASE_ANGLE,
+                ext: Default::default(),
             });
             a.interfaces = rect_edge_interfaces(
                 [0.5, 0.25],
@@ -1003,6 +1007,7 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
                 growth: 1.3,
                 auto_refine: true,
                 crease_angle: DEFAULT_CREASE_ANGLE,
+                ext: Default::default(),
             });
             a.interfaces = box_face_interfaces(
                 [0.0, 0.0, 0.0],

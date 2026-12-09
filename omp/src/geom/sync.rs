@@ -133,7 +133,7 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
     };
     match comp.kind.as_str() {
         "fe_line" => Some(&[GeomDim::D1]),
-        "fe_shell" | "gas_rocket_nozzle" => Some(&[GeomDim::D2]),
+        "fe_shell" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" => Some(&[GeomDim::D2]),
         "fe_solid"
         | "conveyor"
         | "peri_solid"

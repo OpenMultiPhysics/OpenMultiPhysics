@@ -170,7 +170,7 @@ fn geom_migrate_v0_structural_and_thermal() {
     let log = migrate(&mut p);
     assert!(!log.is_empty());
     assert_eq!(p.format, FORMAT);
-    assert_eq!(FORMAT, 3);
+    assert_eq!(FORMAT, 4);
 
     for retired in ["solid", "thermal_solid", "beam", "cable", "plate", "ac_cutout"] {
         assert!(

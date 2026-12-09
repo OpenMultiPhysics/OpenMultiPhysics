@@ -355,12 +355,31 @@ pub fn mesh_asset_with_spec_cancel(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(fe::CANCELLED.into());
             }
+            if let Some(sw) = &spec.ext.sweep {
+                if sw.profile_asset == asset.id {
+                    return Err("sweep: a geometry cannot be swept from itself".into());
+                }
+                let profile = all_assets
+                    .and_then(|a| a.iter().find(|x| x.id == sw.profile_asset))
+                    .ok_or_else(|| format!("sweep: profile geometry #{} not found", sw.profile_asset))?;
+                let pspec = profile.mesh_spec.clone().unwrap_or_else(|| MeshSpec::default_for(profile.dim));
+                let pm = mesh_asset_with_spec_cancel(profile, &pspec, env, all_assets, cancel)?;
+                return crate::fe::meshops::apply_sweep(&pm, sw).map(Arc::new);
+            }
             let outcome = eval_asset_cached(asset, env, all_assets)?;
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(fe::CANCELLED.into());
             }
             let params = resolve_mesh_params(asset.dim, &outcome, spec);
-            build_mesh_from_outcome(asset, &outcome, &params, env, spec, cancel)
+            let m = build_mesh_from_outcome(asset, &outcome, &params, env, spec, cancel)?;
+            if !spec.ext.is_active() {
+                return Ok(m);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(fe::CANCELLED.into());
+            }
+            let out = crate::fe::meshops::apply_ext((*m).clone(), &spec.ext, params.size)?;
+            Ok(Arc::new(out))
         });
         match res {
             Err(ref e)

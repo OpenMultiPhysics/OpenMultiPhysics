@@ -14,12 +14,15 @@ use super::doc::Doc;
 use super::geom2d_editor::{
     Canvas2DState, draw_grid_axes, draw_sketch_guides, fit_bounds, s2w, snap_pt, w2s,
 };
-use super::icons::{self, ui as ic};
+use super::icons::{self, Icon, ui as ic};
 use super::props::{self, ExprCtx, expr_edit, num_edit};
 use super::theme;
 use super::view3d::{CadPreview, DrawOpts, Field, PickEntityKind, PickSubId, View3D};
 use super::{View, detach};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, UiBuilder,
+    Vec2, ViewportCommand, pos2, vec2,
+};
 use omp::assemble::{NodeSrc, Visual};
 use omp::fe::{ElemShape, Mesh, Plane, select::DEFAULT_CREASE_ANGLE, select::DEFAULT_TANGENT_ANGLE};
 use omp::geom::convert;
@@ -32,21 +35,120 @@ use omp::geom::sync::{
     prune_dangling_geom_connections, rename_feature, rename_interface, rename_region,
     sync_geometries,
 };
+use omp::geom::watch::{
+    GeomWatchState, WatchReloadEvent, count_watched_files, poll_watched_geometries, sync_stamps,
+};
 use omp::geom::{
     BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
     GeomSelector, GeometryAsset, ImportSource, MeshPreset, MeshQuality, MeshSpec, ParamEnv,
     ParamNum, ParamV2, ParamV3, RegionTag, sha256_hex, v2_num, v3_num,
 };
 use omp::geom2d::{P, Seg, Shape as G2Shape};
-use omp::model::{GeometryUsage, Project};
+use omp::model::{FnSpec, GeometryUsage, Project, Value};
 use omp::run::Snapshot;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
+
+/// Top-level 3-stage workflow ribbon in the Geometry Editor (CAD, Assembly, Meshing).
+/// Defaults to [`GeomEditorStage::MeshingInterfaces`] so opening existing `GeometryAsset`s keeps
+/// the familiar Setup/Meshing workflow.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeomEditorStage {
+    /// Stage 1: Parametric 2D constraint sketcher, B-Rep feature timeline, and Simulation Prep.
+    SketchCad,
+    /// Stage 2: Multi-part CAD assemblies, URDF/3MF/STL/OBJ import, materials, interference & Mate Migration Wizard.
+    AssemblyMaterials,
+    /// Stage 3: Existing OMP Geometry Asset setup, meshing, and persistent interface rules.
+    #[default]
+    MeshingInterfaces,
+}
+
+/// Workspace state for Stage 1 (`1. Sketch & CAD` + Simulation Prep) and Stage 2 (`2. Assembly, Joints & Materials`).
+pub struct CadWorkspaceState {
+    // Stage 1: parametric CadPart builder
+    pub part: omp_cad::CadPart,
+    pub selected_sketch: usize,
+    pub sketch_rect: [f64; 4],
+    pub sketch_circle: [f64; 3],
+    pub sketch_line: [f64; 4],
+    pub constraint_dim: f64,
+    pub last_solve: Option<omp_cad::SolveReport>,
+    pub extrude_depth: f64,
+    pub revolve_angle_deg: f64,
+    pub box_size: [f64; 3],
+    pub cyl_radius: f64,
+    pub cyl_height: f64,
+    pub hole_diameter: f64,
+    pub hole_depth: f64,
+    pub density_kg_m3: f64,
+    pub evaluated: Option<omp_cad::EvaluatedSolid>,
+    pub mass_props: Option<omp_cad::MassProps>,
+    pub eval_error: Option<String>,
+    pub show_faces_table: bool,
+    // Simulation Prep
+    pub defeature_min_area: f64,
+    pub defeature_max_fillet_r: f64,
+    pub midsurface_max_t: f64,
+    pub enclosure_pad: [f64; 3],
+    pub prep_log: String,
+    // Stage 2: assembly workspace
+    pub selected_asm: usize,
+    pub selected_inst: Option<usize>,
+    pub asm_status: String,
+    pub asm_eval_cache: BTreeMap<String, omp_cad::EvaluatedSolid>,
+    pub interference: Vec<omp_cad::InterferencePair>,
+    pub mate_report: Option<omp_cad::MateMigrationReport>,
+    pub new_joint_a: usize,
+    pub new_joint_b: usize,
+}
+
+impl Default for CadWorkspaceState {
+    fn default() -> Self {
+        let mut part = omp_cad::CadPart::new("part_1", "Parametric Part");
+        let mut sk = omp_cad::Sketch2D::new(1, "Base Sketch", omp_cad::SketchPlane::XY { z: 0.0 });
+        sk.add_rect(-0.05, -0.025, 0.10, 0.05, false);
+        part.add_sketch(sk);
+        Self {
+            part,
+            selected_sketch: 0,
+            sketch_rect: [-0.05, -0.025, 0.10, 0.05],
+            sketch_circle: [0.0, 0.0, 0.025],
+            sketch_line: [-0.04, 0.0, 0.04, 0.0],
+            constraint_dim: 0.05,
+            last_solve: None,
+            extrude_depth: 0.04,
+            revolve_angle_deg: 360.0,
+            box_size: [0.10, 0.06, 0.04],
+            cyl_radius: 0.03,
+            cyl_height: 0.08,
+            hole_diameter: 0.015,
+            hole_depth: 0.06,
+            density_kg_m3: 7850.0,
+            evaluated: None,
+            mass_props: None,
+            eval_error: None,
+            show_faces_table: false,
+            defeature_min_area: 1e-5,
+            defeature_max_fillet_r: 0.005,
+            midsurface_max_t: 0.02,
+            enclosure_pad: [0.2, 0.2, 0.2],
+            prep_log: String::new(),
+            selected_asm: 0,
+            selected_inst: None,
+            asm_status: String::new(),
+            asm_eval_cache: BTreeMap::new(),
+            interference: Vec::new(),
+            mate_report: None,
+            new_joint_a: 0,
+            new_joint_b: 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum GeomStep {
@@ -89,6 +191,7 @@ struct MeshRenderCache {
     mesh_key: String,
     asset_name: String,
     node_edit: bool,
+    color: [u8; 3],
     snap: Snapshot,
     visuals: Vec<Visual>,
     pick_points: Vec<([f64; 3], u32)>,
@@ -118,6 +221,9 @@ struct PendingDeleteModal {
 }
 
 pub struct GeomEditorState {
+    pub stage: GeomEditorStage,
+    pub cad: CadWorkspaceState,
+    pub solidcraft: super::solidcraft_ui::SolidCraftWorkspace,
     pub selected_asset: Option<u32>,
     pub step: GeomStep,
     pub selected_feature: Option<usize>,
@@ -137,13 +243,16 @@ pub struct GeomEditorState {
     pub status: String,
     status_at: Option<Instant>,
     pub embed_imports: bool,
+    pub watch: GeomWatchState,
+    watch_rev: u64,
+    watch_toast: Option<(String, bool, Instant)>,
     pub view3d: View3D,
     pub view2d: Canvas2DState,
     pub fit_requested: bool,
     /// True while dragging or typing inside the detached Geometry Editor viewport.
     pub interacting: bool,
-    // Key memoization: skip recomputing hashes when (geom_rev, selected_asset, active_case) unchanged
-    key_ctx: Option<(u64, Option<u32>, usize)>,
+    // Key memoization: skip recomputing hashes when (geom_rev, watch_rev, selected_asset, active_case) unchanged
+    key_ctx: Option<(u64, u64, Option<u32>, usize)>,
     cached_eval_hash: u64,
     cached_mesh_key: String,
     // Step 1 debounced background evaluation cache
@@ -165,6 +274,11 @@ pub struct GeomEditorState {
     last_mesh_key: String,
     last_mesh: Option<Arc<Mesh>>,
     last_quality: Option<MeshQuality>,
+    last_report: Option<omp::fe::quality::QualityReport>,
+    /// Periodic-pair match results of the current mesh: (mesh pointer, pair count, name -> (pairs, max error) or error).
+    last_periodic: Option<(usize, usize, Vec<(String, Result<(usize, f64), String>)>)>,
+    /// Apply constraints, loads and material of a Nastran / Abaqus deck to the part bound to the imported mesh.
+    apply_deck: bool,
     resolved_key: u64,
     resolved_ifaces: Vec<ResolvedInterface>,
     resolved_err: Option<String>,
@@ -180,6 +294,9 @@ pub struct GeomEditorState {
 impl Default for GeomEditorState {
     fn default() -> Self {
         Self {
+            stage: GeomEditorStage::MeshingInterfaces,
+            cad: CadWorkspaceState::default(),
+            solidcraft: super::solidcraft_ui::SolidCraftWorkspace::default(),
             selected_asset: None,
             step: GeomStep::Setup,
             selected_feature: None,
@@ -198,6 +315,9 @@ impl Default for GeomEditorState {
             status: String::new(),
             status_at: None,
             embed_imports: true,
+            watch: GeomWatchState::default(),
+            watch_rev: 0,
+            watch_toast: None,
             view3d: View3D {
                 field: Field::None,
                 show_glyphs: false,
@@ -225,6 +345,9 @@ impl Default for GeomEditorState {
             last_mesh_key: String::new(),
             last_mesh: None,
             last_quality: None,
+            last_report: None,
+            last_periodic: None,
+            apply_deck: false,
             resolved_key: 0,
             resolved_ifaces: Vec::new(),
             resolved_err: None,
@@ -280,6 +403,47 @@ impl GeomEditorState {
         self.status_at = None;
     }
 
+    /// Invalidates cached evaluation, mesh, interface resolution, and viewport data after an
+    /// external watched geometry file reloads from disk.
+    pub fn invalidate_for_watch_reload(&mut self) {
+        self.watch_rev = self.watch_rev.wrapping_add(1);
+        self.cancel_eval_jobs();
+        self.cancel_mesh_jobs();
+        self.key_ctx = None;
+        self.eval_key = 0;
+        self.eval_outcome = None;
+        self.eval_immediate = true;
+        self.eval_bounds_key = 0;
+        self.last_mesh_key.clear();
+        self.last_mesh = None;
+        self.last_quality = None;
+        self.last_report = None;
+        self.mesh_failed = None;
+        self.resolved_key = 0;
+        self.resolved_ifaces.clear();
+        self.resolved_err = None;
+        self.mesh_render_cache = None;
+        self.mesh_2d_cache = None;
+        self.outlines_2d_key = (0, 0);
+        self.gizmo_cache = None;
+    }
+
+    /// Applies watch-mode reload events to the editor caches, top-bar toast badge, and status line.
+    pub fn apply_watch_events(&mut self, events: &[WatchReloadEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        self.invalidate_for_watch_reload();
+        let msg = if events.len() == 1 {
+            events[0].summary()
+        } else {
+            format!("{} (+{} more)", events[0].summary(), events.len() - 1)
+        };
+        let any_err = events.iter().any(|e| e.error.is_some());
+        self.watch_toast = Some((msg.clone(), any_err, Instant::now()));
+        self.set_status(msg);
+    }
+
     pub fn reset_for_asset_switch(&mut self) {
         self.cancel_eval_jobs();
         self.cancel_mesh_jobs();
@@ -301,6 +465,7 @@ impl GeomEditorState {
         self.last_mesh_key.clear();
         self.last_mesh = None;
         self.last_quality = None;
+        self.last_report = None;
         self.mesh_failed = None;
         self.resolved_key = 0;
         self.resolved_ifaces.clear();
@@ -328,11 +493,38 @@ impl GeomEditorState {
     }
 }
 
+/// Polls watched external geometry files on `d` even when the detached Geometry Editor is closed
+/// or unfocused. Returns `true` if any geometry asset reloaded from disk.
+#[allow(dead_code)]
+pub fn poll_background_watch(ctx: &egui::Context, d: &mut Doc) -> bool {
+    if !d.geom_editor.watch.enabled {
+        return false;
+    }
+    ctx.request_repaint_after(Duration::from_millis(600));
+    let events = poll_watched_geometries(&mut d.project, &mut d.geom_editor.watch);
+    if events.is_empty() {
+        return false;
+    }
+    d.geom_editor.apply_watch_events(&events);
+    for ev in &events {
+        d.messages.push((ev.error.is_some(), ev.summary()));
+    }
+    sync_geometries(&mut d.project);
+    prune_dangling_geom_connections(&mut d.project);
+    d.touch();
+    true
+}
+
 /// Shows the detached Geometry Editor window (respecting `OMP_EMBED_WINDOWS=1`).
 pub fn geom_editor_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
     if !*open {
         d.geom_editor.cancel_jobs();
         d.geom_editor.interacting = false;
+        // the part being edited goes back to its project asset when the editor closes
+        if super::solidcraft_ui::persist_cad_part(d, true) {
+            d.touch();
+            d.commit();
+        }
         return;
     }
     d.geom_editor.reconcile_selection(&d.project);
@@ -341,9 +533,31 @@ pub fn geom_editor_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
     let mut discrete_commit = false;
     let mut changed = false;
 
-    detach::native_window(ctx, "geom_editor", &title, [1240.0, 760.0], open, |ui| {
+    detach::native_window_custom_titlebar(ctx, "geom_editor", &title, [1240.0, 760.0], open, |ui| {
         // Handle Undo / Redo and Escape inside the detached viewport's own input context
-        if !ui.ctx().egui_wants_keyboard_input() {
+        // (the CAD stage has its own undo history: the CAD editor handles Ctrl+Z / Ctrl+Y itself)
+        // ...and the project's own undo / redo take over when the CAD editor has nothing left to undo / redo
+        if d.geom_editor.stage == GeomEditorStage::SketchCad && !ui.ctx().egui_wants_keyboard_input() {
+            use egui::{Key, KeyboardShortcut as K, Modifiers as M};
+            let (can_u, can_r) = (d.geom_editor.solidcraft.host.can_undo(), d.geom_editor.solidcraft.host.can_redo());
+            let (redo, undo) = ui.input_mut(|i| {
+                let redo = !can_r && (i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)) || i.consume_shortcut(&K::new(M::COMMAND, Key::Y)));
+                let undo = !can_u && i.consume_shortcut(&K::new(M::COMMAND, Key::Z));
+                (redo, undo)
+            });
+            if redo || undo {
+                if super::solidcraft_ui::persist_cad_part(d, true) {
+                    d.touch();
+                    d.commit();
+                }
+                if redo {
+                    d.redo();
+                } else {
+                    d.undo();
+                }
+            }
+        }
+        if d.geom_editor.stage != GeomEditorStage::SketchCad && !ui.ctx().egui_wants_keyboard_input() {
             use egui::{Key, KeyboardShortcut as K, Modifiers as M};
             let (r1, r2, u, esc) = ui.input_mut(|i| {
                 (
@@ -373,6 +587,15 @@ pub fn geom_editor_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
         changed = out.changed;
         discrete_commit = out.discrete_commit;
         select_comp_id = out.select_comp;
+        // the CAD part's document follows its project asset (debounced while the pointer is down)
+        if super::solidcraft_ui::persist_cad_part(d, false) {
+            changed = true;
+            discrete_commit = true;
+        }
+        if d.geom_editor.solidcraft.has_pending_persist() {
+            // retry when the pointer is released
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
 
         let ptr_down = ui.input(|i| i.pointer.any_down());
         let typing = ui.ctx().egui_wants_keyboard_input()
@@ -410,11 +633,310 @@ enum InspectorAction {
     ReloadImport { feat_id: u32, path: PathBuf, embed: bool },
 }
 
-struct EditorOut {
-    changed: bool,
-    discrete_commit: bool,
-    select_comp: Option<u32>,
+pub(crate) struct EditorOut {
+    pub(crate) changed: bool,
+    pub(crate) discrete_commit: bool,
+    pub(crate) select_comp: Option<u32>,
     renames: Vec<PendingRename>,
+}
+
+const GEOM_BAR_H: f32 = 38.0;
+const MAC: bool = cfg!(target_os = "macos");
+const MAC_PAD: f32 = 76.0;
+
+fn titlebar_icon_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    enabled: bool,
+    selected: bool,
+    tip: &str,
+    icon: Icon,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let v = ui.visuals();
+    let col = if !enabled {
+        v.weak_text_color().gamma_multiply(0.6)
+    } else if resp.hovered() || selected {
+        v.strong_text_color()
+    } else {
+        v.text_color()
+    };
+    if enabled && (resp.hovered() || selected) {
+        let bg = Rect::from_center_size(rect.center(), vec2(size.x.min(30.0), 26.0));
+        let f = if resp.is_pointer_button_down_on() {
+            v.widgets.active.bg_fill
+        } else {
+            v.widgets.hovered.bg_fill
+        };
+        ui.painter().rect_filled(bg, 5.0, f.gamma_multiply(if selected && !resp.hovered() { 0.6 } else { 0.9 }));
+    }
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, col);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+    } else {
+        resp.on_hover_text(tip)
+    }
+}
+
+fn titlebar_window_button(ui: &mut egui::Ui, danger: bool, tip: &str, icon: Icon) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, GEOM_BAR_H), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        let bg = if danger { Color32::from_rgb(200, 50, 50) } else { ui.visuals().widgets.hovered.bg_fill };
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    let col = if hov && danger { Color32::WHITE } else { ui.visuals().text_color() };
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(20.0)), icon, col);
+    resp.on_hover_text(tip)
+}
+
+fn titlebar_vsep(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.add_space(4.0);
+}
+
+fn resolve_material_tint(materials: &[omp::materials::MaterialDef], mat_id: &str) -> Color32 {
+    let app = omp::materials::resolve_appearance(materials, mat_id);
+    let alpha = ((app.color[3] as f32) * app.opacity.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(app.color[0], app.color[1], app.color[2], alpha)
+}
+
+fn asset_material_color(project: &Project, asset: &GeometryAsset) -> Option<Color32> {
+    for r in &asset.regions {
+        if omp::materials::find_material(&project.materials, &r.name).is_some() {
+            return Some(resolve_material_tint(&project.materials, &r.name));
+        }
+    }
+    for asm in &project.assemblies {
+        if asm.name == asset.name
+            && let Some(mat_id) = asm
+                .instances
+                .iter()
+                .find_map(|i| i.material_override.as_deref())
+                .or_else(|| asm.parts.iter().find_map(|p| p.material_id.as_deref()))
+        {
+            return Some(resolve_material_tint(&project.materials, mat_id));
+        }
+    }
+    None
+}
+
+fn draw_geom_editor_titlebar(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
+    let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
+    let fill = theme::bar_fill(dark);
+    let native_chrome = detach::is_native_custom_titlebar(&ctx);
+
+    egui::Panel::top("geom_editor_titlebar")
+        .exact_size(GEOM_BAR_H)
+        .frame(egui::Frame::new().fill(fill))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let bar = ui.max_rect();
+
+            // Drag the window by empty bar space; double-click toggles maximize.
+            // Registered first so widgets added after take precedence.
+            if native_chrome {
+                let drag = ui.interact(bar, egui::Id::unique("geom_titlebar_drag"), Sense::click_and_drag());
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
+                }
+            }
+
+            // ---- Right side (right-to-left)
+            let mut right = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
+            right.spacing_mut().item_spacing.x = 4.0;
+            if native_chrome && !MAC {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if titlebar_window_button(&mut right, true, "Close", ic::CLOSE).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                if titlebar_window_button(
+                    &mut right,
+                    false,
+                    if maximized { "Restore" } else { "Maximize" },
+                    if maximized { ic::WIN_RESTORE } else { ic::WIN_MAX },
+                )
+                .clicked()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                if titlebar_window_button(&mut right, false, "Minimize", ic::WIN_MIN).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                right.add_space(6.0);
+            } else {
+                right.add_space(8.0);
+            }
+
+            if d.geom_editor.stage == GeomEditorStage::SketchCad {
+                let accent = theme::accent(dark);
+                if right
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Convert to OMP Model").small().strong().color(Color32::WHITE),
+                        )
+                        .fill(accent),
+                    )
+                    .on_hover_text("Convert the active CAD part / assembly into OpenMultiPhysics model components")
+                    .clicked()
+                {
+                    super::solidcraft_ui::trigger_convert_to_omp(d);
+                }
+                if right
+                    .add(
+                        egui::Button::new((icons::atom_sized(ic::SEARCH, 14.0), RichText::new("Commands").small()))
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text("Open the CAD command palette")
+                    .clicked()
+                {
+                    super::solidcraft_ui::toggle_command_palette(d);
+                }
+            }
+
+            // ---- Left side (left-to-right, clipped before the right controls)
+            let rx = right.min_rect().left();
+            let lr = Rect::from_min_max(bar.min, pos2((rx - 8.0).max(bar.left() + 240.0), bar.max.y));
+            let mut left = ui.new_child(UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
+            left.set_clip_rect(lr);
+            left.spacing_mut().item_spacing.x = 3.0;
+            left.add_space(if native_chrome && MAC { MAC_PAD } else { 8.0 });
+
+            // 1. Stage switcher pill group
+            egui::Frame::new()
+                .fill(left.visuals().extreme_bg_color)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(2))
+                .show(&mut left, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (st, lbl, tip) in [
+                        (
+                            GeomEditorStage::SketchCad,
+                            "1. CAD",
+                            "1. CAD — Embedded parametric CAD editor: 2D constraint sketcher, B-rep kernel, feature timeline, materials, case parameters and simulation prep. CAD engine based on SolidCraft (MIT OR Apache-2.0)",
+                        ),
+                        (
+                            GeomEditorStage::AssemblyMaterials,
+                            "2. Assembly & Materials",
+                            "2. Assembly, Joints & Materials — Multi-part assemblies, URDF/3MF/STL/OBJ import, material assignment, interference check, Mate Migration Wizard, and one-click Convert to OMP Model",
+                        ),
+                        (
+                            GeomEditorStage::MeshingInterfaces,
+                            "3. Meshing & Interfaces",
+                            "3. Meshing & Interfaces — Shared GeometryAsset setup, FE meshing, quality diagnostics, and persistent GeomSelector interface rules",
+                        ),
+                    ] {
+                        let sel = d.geom_editor.stage == st;
+                        if ui
+                            .add(
+                                egui::Button::selectable(sel, RichText::new(lbl).small().strong())
+                                    .min_size(vec2(0.0, 22.0))
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            d.geom_editor.stage = st;
+                        }
+                    }
+                });
+
+            // 2. Separator
+            titlebar_vsep(&mut left);
+
+            // 3. Part selector
+            super::solidcraft_ui::draw_part_selector(&mut left, d, out);
+
+            // 4. Undo / Redo icon buttons
+            let can_undo = d.can_undo() || super::solidcraft_ui::can_cad_undo(d);
+            let can_redo = !d.redo.is_empty() || super::solidcraft_ui::can_cad_redo(d);
+            let m = if MAC { "⌘" } else { "Ctrl+" };
+            if titlebar_icon_button(&mut left, vec2(28.0, GEOM_BAR_H), can_undo, false, &format!("Undo ({m}Z)"), ic::UNDO).clicked() {
+                if !(d.geom_editor.stage == GeomEditorStage::SketchCad && super::solidcraft_ui::trigger_cad_undo(d)) {
+                    d.undo();
+                }
+            }
+            if titlebar_icon_button(&mut left, vec2(28.0, GEOM_BAR_H), can_redo, false, &format!("Redo ({m}Y)"), ic::REDO).clicked() {
+                if !(d.geom_editor.stage == GeomEditorStage::SketchCad && super::solidcraft_ui::trigger_cad_redo(d)) {
+                    d.redo();
+                }
+            }
+
+            titlebar_vsep(&mut left);
+
+            // 5. Watch files toggle + Live indicator + reload toast
+            let count = d.geom_editor.watch.watched_count;
+            let watch_lbl = if count > 0 { format!("Watch ({count})") } else { "Watch".to_string() };
+            let watch_on = d.geom_editor.watch.enabled;
+            let icon_atom = if watch_on {
+                icons::atom_colored(ic::RELOAD, 14.0, theme::success(dark))
+            } else {
+                icons::atom_sized(ic::RELOAD, 14.0)
+            };
+            let watch_btn = egui::Button::selectable(watch_on, (icon_atom, RichText::new(watch_lbl).small()))
+                .frame_when_inactive(false);
+            let watch_tip = if count > 0 {
+                format!(
+                    "Live sync {count} external CAD/mesh/CSV file(s) on disk while preserving persistent GeomSelector interfaces"
+                )
+            } else {
+                "Watch external CAD/mesh/CSV files for on-disk edits and automatically reload while preserving persistent GeomSelector interfaces".to_string()
+            };
+            if left.add(watch_btn).on_hover_text(watch_tip).clicked() {
+                d.geom_editor.watch.enabled = !watch_on;
+                if d.geom_editor.watch.enabled {
+                    sync_stamps(&d.project, &mut d.geom_editor.watch);
+                    ctx.request_repaint_after(Duration::from_millis(600));
+                }
+            }
+
+            if d.geom_editor.watch.enabled {
+                let state_txt = if count > 0 {
+                    RichText::new("Live").small().color(theme::success(dark))
+                } else {
+                    RichText::new("No files").small().weak()
+                };
+                left.label(state_txt);
+            }
+
+            if let Some((msg, is_err, _)) = d.geom_editor.watch_toast.clone() {
+                let mut dismiss = false;
+                let badge_col = if is_err { theme::error(dark) } else { theme::success(dark) };
+                let badge_fill = badge_col.gamma_multiply(if dark { 0.16 } else { 0.12 });
+                egui::Frame::new()
+                    .fill(badge_fill)
+                    .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(&mut left, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            icons::show(ui, if is_err { ic::ERROR } else { ic::CHECK }, 12.0, badge_col);
+                            ui.label(RichText::new(&msg).small().color(badge_col));
+                            if icons::tool_button(ui, ic::CLOSE, 10.0, "Dismiss reload notice").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                if dismiss {
+                    d.geom_editor.watch_toast = None;
+                }
+            }
+
+            // Bottom hairline separator
+            ui.painter().hline(
+                bar.x_range(),
+                bar.bottom() - 0.5,
+                Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            );
+        });
 }
 
 fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
@@ -435,8 +957,37 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
         }
     }
 
+    // Auto-clear watch reload toast badge after ~8 s
+    if let Some((_, _, t)) = d.geom_editor.watch_toast {
+        let elapsed = t.elapsed();
+        if elapsed >= Duration::from_secs(8) {
+            d.geom_editor.watch_toast = None;
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_secs(8) - elapsed);
+        }
+    }
+
+    // Poll external geometry file watch mode when enabled
+    if d.geom_editor.watch.enabled {
+        ui.ctx().request_repaint_after(Duration::from_millis(600));
+        let events = poll_watched_geometries(&mut d.project, &mut d.geom_editor.watch);
+        if !events.is_empty() {
+            d.geom_editor.apply_watch_events(&events);
+            for ev in &events {
+                d.messages.push((ev.error.is_some(), ev.summary()));
+            }
+            out.changed = true;
+            out.discrete_commit = true;
+        }
+    } else {
+        d.geom_editor.watch.watched_count = count_watched_files(&d.project);
+    }
+
     // Poll async file import job (Browse / Reload / Import CAD)
     if poll_import_job(ui.ctx(), d) {
+        if d.geom_editor.watch.enabled {
+            sync_stamps(&d.project, &mut d.geom_editor.watch);
+        }
         out.changed = true;
         out.discrete_commit = true;
     }
@@ -445,6 +996,21 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
     if show_delete_modal(ui.ctx(), &mut d.project, &mut d.geom_editor) {
         out.changed = true;
         out.discrete_commit = true;
+    }
+
+    // ---- Unified custom titlebar (always visible across all 3 stages)
+    draw_geom_editor_titlebar(ui, d, &mut out);
+
+    match d.geom_editor.stage {
+        GeomEditorStage::SketchCad => {
+            super::solidcraft_ui::show_solidcraft_cad_ui(ui, d, &mut out);
+            return out;
+        }
+        GeomEditorStage::AssemblyMaterials => {
+            stage2_assembly_materials_ui(ui, d, &mut out);
+            return out;
+        }
+        GeomEditorStage::MeshingInterfaces => {}
     }
 
     let active_case = d.project.cases.cases.iter().position(|c| c.active).unwrap_or(0);
@@ -483,6 +1049,7 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
 
     let Some(mut asset) = d.project.geometry(asset_id).cloned() else {
         d.geom_editor.cancel_jobs();
+        egui::CentralPanel::default().show(ui, |_| {});
         return out;
     };
     let asset_before = asset.clone();
@@ -511,11 +1078,18 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
             (!asset.features.is_empty()).then_some(asset.features.len() - 1);
     }
 
-    // Compute cached keys only when (geom_rev, selected_asset, active_case) changed
-    let cur_ctx = (d.geom_rev, d.geom_editor.selected_asset, active_case);
+    // Compute cached keys only when (geom_rev, watch_rev, selected_asset, active_case) changed
+    let cur_ctx = (
+        d.geom_rev,
+        d.geom_editor.watch_rev,
+        d.geom_editor.selected_asset,
+        active_case,
+    );
     if d.geom_editor.key_ctx != Some(cur_ctx) || d.geom_editor.cached_eval_hash == 0 {
-        d.geom_editor.cached_eval_hash = eval_cache_key(&asset, &d.project.geometries, &env);
-        d.geom_editor.cached_mesh_key = mesh_job_key(&asset, &d.project.geometries, &env);
+        d.geom_editor.cached_eval_hash =
+            eval_cache_key(&asset, &d.project.geometries, &env, d.geom_editor.watch_rev);
+        d.geom_editor.cached_mesh_key =
+            mesh_job_key(&asset, &d.project.geometries, &env, d.geom_editor.watch_rev);
         d.geom_editor.key_ctx = Some(cur_ctx);
     }
     let eval_hash = d.geom_editor.cached_eval_hash;
@@ -598,6 +1172,7 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
         });
 
     // ---- Right viewport (3D/1D View3D or 2D orthographic canvas)
+    let mat_tint = asset_material_color(&d.project, &asset);
     egui::CentralPanel::default().show(ui, |ui| {
         let dc = viewport_panel(
             ui,
@@ -606,6 +1181,7 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
             &env,
             &eval_res,
             &mesh_res,
+            mat_tint,
         );
         out.discrete_commit |= dc;
     });
@@ -692,6 +1268,22 @@ fn add_and_select_asset(project: &mut Project, st: &mut GeomEditorState, mut ass
     st.reset_for_asset_switch();
 }
 
+/// Imports a geometry file (CAD, mesh or points) as a new geometry asset of the model, like the
+/// Import button of the geometry editor with "Embed" off. Returns false for an unsupported extension.
+pub fn import_geometry_file(project: &mut Project, st: &mut GeomEditorState, path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !GEOMETRY_IMPORT_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+    let asset = build_imported_asset(path, project, None);
+    add_and_select_asset(project, st, asset);
+    st.set_status(format!("Imported '{}'", path.display()));
+    true
+}
+
+/// File extensions the geometry import reads (CSV points are not dropped: a CSV is more likely a table).
+pub const GEOMETRY_IMPORT_EXTS: [&str; 13] = ["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "bdf", "nas"];
+
 fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, String, bool)> {
     let mut out = Vec::new();
     for c in &p.components {
@@ -762,12 +1354,12 @@ fn left_rail(ui: &mut egui::Ui, project: &mut Project, st: &mut GeomEditorState)
         ui.spacing_mut().item_spacing.x = 4.0;
         if ui
             .add(icons::button(ic::IMPORT, "Import…"))
-            .on_hover_text("Import STEP, IGES, BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, TetGen .node, or CSV points")
+            .on_hover_text("Import STEP, IGES, BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, Nastran .bdf, TetGen .node, or CSV points")
             .clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter(
                     "CAD / Mesh / Points",
-                    &["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "ele", "csv"],
+                    &["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "ele", "bdf", "nas", "dat", "csv"],
                 )
                 .pick_file()
         {
@@ -783,11 +1375,37 @@ fn left_rail(ui: &mut egui::Ui, project: &mut Project, st: &mut GeomEditorState)
                 st.set_status(format!("Imported '{}'", path.display()));
                 changed = true;
                 discrete = true;
+                note_deck_import(project, st, &path);
             }
         }
         ui.checkbox(&mut st.embed_imports, "Embed")
             .on_hover_text("Embed imported file bytes inside the model JSON so it stays portable");
     });
+    ui.checkbox(&mut st.apply_deck, "Apply constraints, loads and material from the deck")
+        .on_hover_text("Nastran (.bdf, .nas, .dat) and Abaqus (.inp) volume imports: also create the fixed supports and forces of the deck and set the material of the FE part bound to the mesh");
+    if let Some(sel) = st.selected_asset
+        && let Some(path) = deck_path_of(project, sel)
+    {
+        let part = bound_part(project, sel);
+        let resp = ui
+            .add_enabled(part.is_some(), egui::Button::new("Apply deck to bound part").small())
+            .on_hover_text(match part {
+                Some(_) => "Create the supports and loads of the deck and set the part material",
+                None => "Bind an FE part to this geometry first (component properties)",
+            });
+        if resp.clicked()
+            && let Some(part) = part
+        {
+            match apply_deck_file(project, part, &path) {
+                Ok(msg) => {
+                    st.set_status(msg);
+                    changed = true;
+                    discrete = true;
+                }
+                Err(e) => st.set_status(format!("Deck not applied: {e}")),
+            }
+        }
+    }
 
     if st.import_job.is_some() {
         ui.horizontal(|ui| {
@@ -980,6 +1598,7 @@ fn poll_import_job(ctx: &egui::Context, d: &mut Doc) -> bool {
                 let asset = build_imported_asset(&path, &d.project, embed.then_some(bytes.as_slice()));
                 add_and_select_asset(&mut d.project, &mut d.geom_editor, asset);
                 d.geom_editor.set_status(format!("Imported '{}'", path.display()));
+                note_deck_import(&mut d.project, &mut d.geom_editor, &path);
                 true
             }
             ImportTarget::ReloadFeature { asset_id, feat_id, path, embed } => {
@@ -1058,7 +1677,7 @@ fn build_imported_asset(
     }
     let (dim, shape) = match ext.as_str() {
         "csv" => (GeomDim::D1, GeomOp::PointsCsv { src }),
-        "msh" | "inp" | "node" | "ele" => (GeomDim::D3, GeomOp::VolumeImport { src }),
+        "msh" | "inp" | "node" | "ele" | "bdf" | "nas" | "dat" => (GeomDim::D3, GeomOp::VolumeImport { src }),
         _ => (GeomDim::D3, GeomOp::SurfaceImport { src }),
     };
     GeometryAsset {
@@ -1823,7 +2442,7 @@ fn step1_interfaces_section(
                             {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("chain angle°").small());
-                                    ui.add(egui::DragValue::new(&mut st.pick_angle).speed(0.5).range(0.0..=180.0));
+                                    super::numfield::bounded_drag(ui, &mut st.pick_angle, (0.0) as f64, (180.0) as f64, |dv| dv.speed(0.5));
                                 });
                             }
 
@@ -1973,7 +2592,396 @@ fn default_mesh_spec(dim: GeomDim) -> MeshSpec {
         growth: 1.35,
         auto_refine: true,
         crease_angle: DEFAULT_CREASE_ANGLE,
+        ext: Default::default(),
     }
+}
+
+
+// ============================================================================
+// Nastran / Abaqus deck: constraints, loads and material
+// ============================================================================
+
+fn is_deck_path(path: &str) -> bool {
+    let l = path.to_lowercase();
+    omp::fe::deck::is_nastran(path) || l.ends_with(".inp")
+}
+
+/// Deck file of a volume-import asset (path-based imports only), if it is one.
+fn deck_path_of(project: &Project, asset_id: u32) -> Option<String> {
+    let a = project.geometry(asset_id)?;
+    a.features.iter().find_map(|f| match &f.shape {
+        GeomOp::VolumeImport { src } if is_deck_path(&src.path) && std::path::Path::new(&src.path).is_file() => Some(src.path.clone()),
+        _ => None,
+    })
+}
+
+/// First component of the model bound to the geometry asset (the FE part the deck is applied to).
+fn bound_part(project: &Project, asset_id: u32) -> Option<u32> {
+    project.components.iter().find(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)).map(|c| c.id)
+}
+
+fn apply_deck_file(project: &mut Project, part: u32, path: &str) -> Result<String, String> {
+    let model = omp::fe::deck::read(path)?;
+    let r = omp::fe::deck::apply_deck(project, part, &model)?;
+    let mut msg = format!("Applied deck '{path}': {} support(s), {} load(s){}", r.supports, r.loads, if r.material { ", material" } else { "" });
+    if let Some(w) = r.warnings.first() {
+        msg.push_str(&format!(" ({} note(s), first: {w})", r.warnings.len()));
+    }
+    Ok(msg)
+}
+
+/// After a deck import with the checkbox on: apply it when an FE part is already bound, otherwise
+/// say what to do next.
+fn note_deck_import(project: &mut Project, st: &mut GeomEditorState, path: &std::path::Path) {
+    let ps = path.display().to_string();
+    if !st.apply_deck || !is_deck_path(&ps) {
+        return;
+    }
+    let Some(id) = st.selected_asset else { return };
+    match bound_part(project, id) {
+        Some(part) => match apply_deck_file(project, part, &ps) {
+            Ok(msg) => st.set_status(msg),
+            Err(e) => st.set_status(format!("Deck not applied: {e}")),
+        },
+        None => st.set_status(format!("Imported '{ps}'. Bind an FE part to the geometry, then press 'Apply deck to bound part'.")),
+    }
+}
+
+// ============================================================================
+// Advanced meshing (MeshSpec::ext)
+// ============================================================================
+
+fn drag_f(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64, speed: f64, tip: &str) -> bool {
+    super::numfield::bounded_drag(ui, v, lo, hi, |dv| dv.speed(speed).max_decimals(5)).on_hover_text(tip).changed()
+}
+
+fn drag_u(ui: &mut egui::Ui, v: &mut u32, lo: u32, hi: u32) -> bool {
+    ui.add(egui::DragValue::new(v).range(lo..=hi).speed(0.2)).changed()
+}
+
+fn v3_row(ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]) -> bool {
+    let mut ch = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).small());
+        for c in v.iter_mut() {
+            ch |= ui.add(egui::DragValue::new(c).speed(0.01).max_decimals(5)).changed();
+        }
+    });
+    ch
+}
+
+/// Plane selector (point + normal + tolerance) of a periodic face; other selector kinds set by MCP stay as they are.
+fn plane_sel_row(ui: &mut egui::Ui, label: &str, sel: &mut Vec<omp::fe::Selector>) -> bool {
+    let mut ch = false;
+    if !matches!(sel.as_slice(), [omp::fe::Selector::Plane { .. }]) {
+        if sel.is_empty() {
+            *sel = vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }];
+            ch = true;
+        } else {
+            ui.label(RichText::new(format!("{label}: {} selector(s) (edit via MCP)", sel.len())).small().weak());
+            if ui.small_button(format!("Replace {label} by a plane")).clicked() {
+                *sel = vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }];
+                ch = true;
+            }
+            return ch;
+        }
+    }
+    if let [omp::fe::Selector::Plane { point, normal, tol }] = sel.as_mut_slice() {
+        ui.label(RichText::new(format!("{label} plane")).small().strong());
+        ch |= v3_row(ui, "point [m]", point);
+        ch |= v3_row(ui, "normal", normal);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("tol [m]").small());
+            ch |= drag_f(ui, tol, 1e-9, 1.0, 1e-5, "Distance of nodes from the plane");
+        });
+    }
+    ch
+}
+
+/// "Advanced meshing" section of the mesh settings: curvature / proximity sizing, inflation layers,
+/// virtual topology, periodic pairs, swept mesh and the readout of the resulting mesh. Returns true
+/// when an option changed (remeshes).
+fn advanced_meshing(
+    ui: &mut egui::Ui,
+    sp: &mut MeshSpec,
+    self_id: u32,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+    dark: bool,
+) -> bool {
+    use omp::fe::inflation::InflationSpec;
+    use omp::fe::periodic::{PeriodicSpec, PeriodicTransform};
+    use omp::fe::sizing::SizingSpec;
+    use omp::fe::sweep::SweepPath;
+    use omp::fe::vtopo::VtopoSpec;
+    let mut ch = false;
+    let active = !sp.ext.is_default();
+    let title = if active { "Advanced meshing (active)" } else { "Advanced meshing" };
+    egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("adv_mesh").default_open(active).show(ui, |ui| {
+        ui.label(RichText::new("Applied after the mesher, in the order: virtual topology, size field, inflation, periodic check. Sizing and inflation need triangle / tetrahedron / quad / hex meshes.").small().weak());
+
+        // --- curvature / proximity sizing
+        let mut on = sp.ext.sizing.is_some();
+        if ui.checkbox(&mut on, "Curvature / proximity sizing").on_hover_text("Bisect elements towards a size field built from the boundary").changed() {
+            sp.ext.sizing = on.then(SizingSpec::default);
+            ch = true;
+        }
+        if let Some(sz) = sp.ext.sizing.as_mut() {
+            egui::Grid::new("adv_sizing").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Max size [m]");
+                ch |= drag_f(ui, &mut sz.h_max, 0.0, 100.0, 1e-3, "Largest size; 0 takes the element size above");
+                ui.end_row();
+                ui.label("Min size [m]");
+                ch |= drag_f(ui, &mut sz.h_min, 0.0, 100.0, 1e-4, "Smallest size; 0: max size / 64");
+                ui.end_row();
+                ui.label("Growth rate");
+                ch |= drag_f(ui, &mut sz.growth, 1.0, 3.0, 0.02, "Growth rate away from small-size sources");
+                ui.end_row();
+                ui.label("Curvature [°/elem]");
+                ch |= drag_f(ui, &mut sz.curvature_angle_deg, 0.0, 90.0, 0.5, "One element per this normal angle; 0 switches curvature sizing off");
+                ui.end_row();
+                ui.label("Crease [°]");
+                ch |= drag_f(ui, &mut sz.crease_deg, 1.0, 179.0, 0.5, "Turns above this angle are sharp features, not curvature");
+                ui.end_row();
+                ui.label("Proximity [elems]");
+                ch |= drag_f(ui, &mut sz.proximity_cells, 0.0, 20.0, 0.1, "Elements across a gap between opposing faces; 0 switches it off");
+                ui.end_row();
+                ui.label("Passes");
+                ch |= drag_u(ui, &mut sz.max_passes, 1, 20);
+                ui.end_row();
+            });
+            ch |= ui.checkbox(&mut sz.singular_corners, "Grade towards re-entrant corners").changed();
+            if sz.singular_corners {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("tip size [m]").small());
+                    ch |= drag_f(ui, &mut sz.singular_h_tip, 0.0, 100.0, 1e-4, "Size at the singular corner; 0: max size / 32");
+                });
+            }
+        }
+
+        // --- inflation
+        let mut on = sp.ext.inflation.is_some();
+        if ui.checkbox(&mut on, "Inflation layers").on_hover_text("Boundary-layer prisms / hexes on the wall facets").changed() {
+            sp.ext.inflation = on.then(InflationSpec::default);
+            ch = true;
+        }
+        if let Some(inf) = sp.ext.inflation.as_mut() {
+            egui::Grid::new("adv_infl").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("First height [m]");
+                ch |= drag_f(ui, &mut inf.first_height, 0.0, 10.0, 1e-4, "First layer height; 0: derived from the total thickness");
+                ui.end_row();
+                ui.label("Total thickness [m]");
+                ch |= drag_f(ui, &mut inf.total_thickness, 0.0, 10.0, 1e-3, "Gives the first height when that is 0, otherwise caps the sum");
+                ui.end_row();
+                ui.label("Growth rate");
+                ch |= drag_f(ui, &mut inf.growth, 1.0, 3.0, 0.01, "Height ratio of successive layers (at least 1)");
+                ui.end_row();
+                ui.label("Layers");
+                ch |= drag_u(ui, &mut inf.layers, 1, 50);
+                ui.end_row();
+                ui.label("Collision share");
+                ch |= drag_f(ui, &mut inf.collision_fraction, 0.05, 1.0, 0.01, "Share of the free distance across the domain the layers may use");
+                ui.end_row();
+            });
+            ui.label(RichText::new(if inf.wall.is_empty() { "Wall: the whole boundary" } else { "Wall: selected facets (edit via MCP)" }).small().weak());
+        }
+
+        // --- virtual topology
+        let mut on = sp.ext.vtopo.is_some();
+        if ui.checkbox(&mut on, "Virtual topology").on_hover_text("Merge small surface patches so they do not constrain the mesh").changed() {
+            sp.ext.vtopo = on.then(VtopoSpec::default);
+            ch = true;
+        }
+        if let Some(v) = sp.ext.vtopo.as_mut() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("merge below [m² / m]").small());
+                ch |= drag_f(ui, &mut v.min_size, 0.0, 100.0, 1e-6, "Merge patches smaller than this (area of solid faces, length of shell outline pieces); 0: off");
+            });
+            if !v.groups.is_empty() {
+                ui.label(RichText::new(format!("{} merge group(s) of selectors (edit via MCP)", v.groups.len())).small().weak());
+            }
+        }
+
+        // --- periodic pairs
+        ui.horizontal(|ui| {
+            ui.label(format!("Periodic pairs ({})", sp.ext.periodic.len()));
+            if ui.small_button("+ Add").on_hover_text("Pair two faces under a translation or rotation and check the match").clicked() {
+                let n = sp.ext.periodic.len() + 1;
+                sp.ext.periodic.push(PeriodicSpec {
+                    name: format!("pair{n}"),
+                    src: vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }],
+                    dst: vec![omp::fe::Selector::Plane { point: [1.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-6 }],
+                    transform: PeriodicTransform::Translation { d: [1.0, 0.0, 0.0] },
+                    tol: 0.0,
+                });
+                ch = true;
+            }
+        });
+        let mut remove = None;
+        for (i, pr) in sp.ext.periodic.iter_mut().enumerate() {
+            ui.push_id(("adv_per", i), |ui| {
+                egui::CollapsingHeader::new(RichText::new(&pr.name).small()).id_salt("hdr").default_open(false).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("name").small());
+                        ch |= ui.add(egui::TextEdit::singleline(&mut pr.name).desired_width(110.0)).changed();
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    let is_rot = matches!(pr.transform, PeriodicTransform::Rotation { .. });
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(!is_rot, "Translation").clicked() && is_rot {
+                            pr.transform = PeriodicTransform::Translation { d: [1.0, 0.0, 0.0] };
+                            ch = true;
+                        }
+                        if ui.selectable_label(is_rot, "Rotation").clicked() && !is_rot {
+                            pr.transform = PeriodicTransform::Rotation { point: [0.0; 3], axis: [0.0, 0.0, 1.0], angle_deg: 90.0 };
+                            ch = true;
+                        }
+                    });
+                    match &mut pr.transform {
+                        PeriodicTransform::Translation { d } => ch |= v3_row(ui, "shift [m]", d),
+                        PeriodicTransform::Rotation { point, axis, angle_deg } => {
+                            ch |= v3_row(ui, "axis point [m]", point);
+                            ch |= v3_row(ui, "axis dir", axis);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("angle [°]").small());
+                                ch |= drag_f(ui, angle_deg, -360.0, 360.0, 0.5, "Rotation of the source face onto the target face");
+                            });
+                        }
+                    }
+                    ch |= plane_sel_row(ui, "source", &mut pr.src);
+                    ch |= plane_sel_row(ui, "target", &mut pr.dst);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("match tol [m]").small());
+                        ch |= drag_f(ui, &mut pr.tol, 0.0, 1.0, 1e-6, "Matching tolerance; 0: 1e-6 of the mesh diagonal");
+                    });
+                });
+            });
+        }
+        if let Some(i) = remove {
+            sp.ext.periodic.remove(i);
+            ch = true;
+        }
+
+        // --- swept mesh
+        let mut on = sp.ext.sweep.is_some();
+        if ui.checkbox(&mut on, "Swept mesh from a 2D profile").on_hover_text("Replaces the volume mesher: the 2D asset's mesh is swept along a path into hexahedra / prisms").changed() {
+            sp.ext.sweep = on.then(|| {
+                let pa = all_assets.iter().filter(|a| a.dim == GeomDim::D2 && a.id != self_id).map(|a| a.id).min().unwrap_or(0);
+                omp::fe::meshops::SweepSpec { profile_asset: pa, path: SweepPath::Line { dir: [0.0, 0.0, 1.0] }, layers: 8, grading: 1.0 }
+            });
+            ch = true;
+        }
+        if let Some(sw) = sp.ext.sweep.as_mut() {
+            let mut profiles: Vec<(u32, &str)> = all_assets.iter().filter(|a| a.dim == GeomDim::D2 && a.id != self_id).map(|a| (a.id, a.name.as_str())).collect();
+            profiles.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+            if profiles.is_empty() {
+                ui.label(RichText::new("No 2D geometry asset to sweep: create one first.").small().color(theme::warn(dark)));
+            }
+            let cur = profiles.iter().find(|p| p.0 == sw.profile_asset).map(|p| p.1.to_string()).unwrap_or_else(|| format!("#{}", sw.profile_asset));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("profile").small());
+                egui::ComboBox::from_id_salt("adv_sweep_profile").selected_text(cur).show_ui(ui, |ui| {
+                    for (id, name) in &profiles {
+                        ch |= ui.selectable_value(&mut sw.profile_asset, *id, *name).changed();
+                    }
+                });
+            });
+            let is_rev = matches!(sw.path, SweepPath::Revolve { .. });
+            let is_poly = matches!(sw.path, SweepPath::Polyline { .. });
+            ui.horizontal(|ui| {
+                if ui.selectable_label(matches!(sw.path, SweepPath::Line { .. }), "Line").clicked() && (is_rev || is_poly) {
+                    sw.path = SweepPath::Line { dir: [0.0, 0.0, 1.0] };
+                    ch = true;
+                }
+                if ui.selectable_label(is_rev, "Revolve").clicked() && !is_rev {
+                    sw.path = SweepPath::Revolve { point: [0.0; 3], axis: [0.0, 1.0, 0.0], angle_deg: 90.0 };
+                    ch = true;
+                }
+                if is_poly {
+                    ui.label(RichText::new("Polyline (edit via MCP)").small().weak());
+                }
+            });
+            match &mut sw.path {
+                SweepPath::Line { dir } => ch |= v3_row(ui, "direction [m]", dir),
+                SweepPath::Revolve { point, axis, angle_deg } => {
+                    ch |= v3_row(ui, "axis point [m]", point);
+                    ch |= v3_row(ui, "axis dir", axis);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("angle [°]").small());
+                        ch |= drag_f(ui, angle_deg, -360.0, 360.0, 0.5, "Sweep angle");
+                    });
+                }
+                SweepPath::Polyline { .. } => {}
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("layers").small());
+                ch |= drag_u(ui, &mut sw.layers, 1, 1000);
+                ui.label(RichText::new("grading").small());
+                ch |= drag_f(ui, &mut sw.grading, 0.1, 10.0, 0.01, "Height ratio of successive layers (1: uniform)");
+            });
+        }
+
+        if ui.add_enabled(active, egui::Button::new("Reset advanced options").small()).clicked() {
+            sp.ext = Default::default();
+            ch = true;
+        }
+
+        // --- readout
+        ui.separator();
+        match mesh_res {
+            Some(Ok(mesh)) => {
+                let rep = st.last_report.get_or_insert_with(|| omp::fe::quality::mesh_report(mesh));
+                ui.label(RichText::new(format!("{} nodes · {} elements", rep.n_nodes, rep.n_elems)).small());
+                let mut line = String::new();
+                for key in ["aspect_ratio", "skew_equiangle", "orthogonal_quality", "scaled_jacobian"] {
+                    if let Some(s) = rep.stat(key).filter(|s| s.n > 0) {
+                        if !line.is_empty() {
+                            line.push_str(" · ");
+                        }
+                        line.push_str(&format!("{} {:.3} / {:.3}", s.label, s.min, s.max));
+                    }
+                }
+                if !line.is_empty() {
+                    ui.label(RichText::new(format!("min / max: {line}")).small());
+                }
+                if rep.n_inverted + rep.n_skewed + rep.n_poor_orthogonal > 0 {
+                    ui.colored_label(theme::warn(dark), RichText::new(format!("{} inverted · {} skewed (>0.9) · {} poorly orthogonal", rep.n_inverted, rep.n_skewed, rep.n_poor_orthogonal)).small());
+                }
+                if !sp.ext.periodic.is_empty() {
+                    let key = (Arc::as_ptr(mesh) as usize, sp.ext.periodic.len());
+                    if st.last_periodic.as_ref().is_none_or(|c| (c.0, c.1) != key) {
+                        let rows = sp.ext.periodic.iter().map(|pr| (pr.name.clone(), omp::fe::periodic::match_periodic(mesh, pr).map(|p| (p.nodes.len(), p.max_error)))).collect();
+                        st.last_periodic = Some((key.0, key.1, rows));
+                    }
+                    if let Some((_, _, rows)) = &st.last_periodic {
+                        for (name, r) in rows {
+                            match r {
+                                Ok((n, e)) => {
+                                    ui.label(RichText::new(format!("periodic '{name}': {n} node pairs, max error {e:.3e} m")).small().color(theme::success(dark)));
+                                }
+                                Err(e) => {
+                                    ui.label(RichText::new(format!("periodic '{name}': {e}")).small().color(theme::error(dark)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Mesh failed: {e}")).small().color(theme::error(dark)));
+            }
+            None => {
+                ui.label(RichText::new("No mesh yet").small().weak());
+            }
+        }
+    });
+    if ch {
+        st.last_periodic = None;
+    }
+    ch
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2078,8 +3086,7 @@ fn step2_meshing(
 
                 ui.label("Element size [m]");
                 let sz_spd = (disp_size * 0.02).max(1e-5);
-                if ui
-                    .add(egui::DragValue::new(&mut disp_size).speed(sz_spd).range(1e-6..=100.0).max_decimals(5))
+                if super::numfield::bounded_drag(ui, &mut disp_size, (1e-6) as f64, (100.0) as f64, |dv| dv.speed(sz_spd).max_decimals(5))
                     .changed()
                 {
                     sp.preset = None;
@@ -2091,8 +3098,7 @@ fn step2_meshing(
 
                 ui.label("Min size [m]");
                 let msz_spd = (disp_min_size * 0.02).max(1e-5);
-                if ui
-                    .add(egui::DragValue::new(&mut disp_min_size).speed(msz_spd).range(1e-7..=100.0).max_decimals(5))
+                if super::numfield::bounded_drag(ui, &mut disp_min_size, (1e-7) as f64, (100.0) as f64, |dv| dv.speed(msz_spd).max_decimals(5))
                     .changed()
                 {
                     sp.preset = None;
@@ -2103,8 +3109,7 @@ fn step2_meshing(
                 ui.end_row();
 
                 ui.label("Growth rate");
-                if ui
-                    .add(egui::DragValue::new(&mut disp_growth).speed(0.02).range(1.0..=3.0).max_decimals(3))
+                if super::numfield::bounded_drag(ui, &mut disp_growth, (1.0) as f64, (3.0) as f64, |dv| dv.speed(0.02).max_decimals(3))
                     .changed()
                 {
                     sp.preset = None;
@@ -2115,10 +3120,13 @@ fn step2_meshing(
                 ui.end_row();
 
                 ui.label("Crease angle [°]");
-                ui.add(egui::DragValue::new(&mut sp.crease_angle).speed(0.5).range(1.0..=179.0).max_decimals(1));
+                super::numfield::bounded_drag(ui, &mut sp.crease_angle, (1.0) as f64, (179.0) as f64, |dv| dv.speed(0.5).max_decimals(1));
                 ui.end_row();
             });
             ui.checkbox(&mut sp.auto_refine, "Auto-refine curved & small features");
+            if advanced_meshing(ui, sp, asset.id, all_assets, st, mesh_res, dark) {
+                discrete = true;
+            }
 
             ui.horizontal(|ui| {
                 if ui.button("Mesh Now").on_hover_text("Invalidate mesh cache and force a fresh remesh").clicked() {
@@ -2138,6 +3146,7 @@ fn step2_meshing(
             st.last_mesh_key.clear();
             st.last_mesh = None;
             st.last_quality = None;
+            st.last_report = None;
             st.mesh_failed = None;
             st.resolved_key = 0;
             st.mesh_render_cache = None;
@@ -2174,6 +3183,25 @@ fn step2_meshing(
                         ui.label(RichText::new(w).small().color(theme::warn(dark)));
                     });
                 }
+
+                let rep = st.last_report.get_or_insert_with(|| omp::fe::quality::mesh_report(mesh));
+                if rep.n_inverted > 0 {
+                    ui.colored_label(theme::error(dark), format!("{} inverted or degenerate element(s)", rep.n_inverted));
+                }
+                egui::CollapsingHeader::new(RichText::new("Quality histograms").small()).default_open(false).show(ui, |ui| {
+                    for s in rep.stats.iter().filter(|s| s.n > 0) {
+                        ui.label(RichText::new(format!("{}: min {:.3} · mean {:.3} · max {:.3}", s.label, s.min, s.mean, s.max)).small());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(180.0, 26.0), egui::Sense::hover());
+                        let top = s.counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+                        let w = rect.width() / s.counts.len() as f32;
+                        for (i, c) in s.counts.iter().enumerate() {
+                            let h = rect.height() * (*c as f32 / top);
+                            let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + i as f32 * w + 1.0, rect.bottom() - h), egui::pos2(rect.left() + (i + 1) as f32 * w - 1.0, rect.bottom()));
+                            ui.painter().rect_filled(bar, 0.0, ui.visuals().selection.bg_fill);
+                        }
+                        resp.on_hover_text(format!("{} element(s); range {} .. {}; bins {:?}", s.n, s.lo, s.hi, s.counts));
+                    }
+                });
 
                 ui.separator();
                 ui.label(RichText::new("Interface Node Overrides").strong());
@@ -2227,14 +3255,10 @@ fn step2_meshing(
                             if st.node_edit_mode == NodeEditMode::Brush {
                                 ui.label("r");
                                 let spd = (st.brush_radius * 0.02).max(1e-5);
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut st.brush_radius)
-                                            .speed(spd)
-                                            .range(1e-6..=1e4)
+                                if super::numfield::bounded_drag(ui, &mut st.brush_radius, (1e-6) as f64, (1e4) as f64, |dv| dv.speed(spd)
+                                            
                                             .suffix(" m")
-                                            .max_decimals(5),
-                                    )
+                                            .max_decimals(5),)
                                     .changed()
                                 {
                                     st.brush_radius_custom = true;
@@ -2302,11 +3326,12 @@ fn viewport_panel(
     env: &ParamEnv,
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
+    mat_tint: Option<Color32>,
 ) -> bool {
     if asset.dim == GeomDim::D2 {
         return viewport_2d(ui, asset, st, env, eval_res, mesh_res);
     }
-    viewport_3d(ui, asset, st, eval_res, mesh_res)
+    viewport_3d(ui, asset, st, eval_res, mesh_res, mat_tint)
 }
 
 fn preview_bounds(prev: &omp::geom::PreviewMesh) -> Option<([f64; 3], [f64; 3])> {
@@ -2674,6 +3699,7 @@ fn viewport_3d(
     st: &mut GeomEditorState,
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
+    mat_tint: Option<Color32>,
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
@@ -2707,7 +3733,7 @@ fn viewport_3d(
     if st.step == GeomStep::Meshing
         && let Some(Ok(mesh)) = mesh_res
     {
-        return viewport_3d_mesh(ui, asset, st, mesh);
+        return viewport_3d_mesh(ui, asset, st, mesh, mat_tint);
     }
 
     // Keep last_good_eval rendered with error banner instead of blanking 3D view
@@ -2791,7 +3817,7 @@ fn viewport_3d(
         base_color: if asset.dim == GeomDim::D1 {
             theme::geom_line_preview(dark)
         } else {
-            theme::geom_solid_preview(dark)
+            mat_tint.unwrap_or_else(|| theme::geom_solid_preview(dark))
         },
         face_colors: &[],
         highlight_faces: &hl_faces,
@@ -2805,7 +3831,7 @@ fn viewport_3d(
     };
 
     let hint = match st.pick_mode {
-        GeomPickMode::None => "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit",
+        GeomPickMode::None => "drag or middle-drag: orbit · shift+drag: pan · wheel: zoom to cursor · middle double-click: fit",
         GeomPickMode::PickFace => "click a face to add CadFace selector · Esc: done · drag: orbit",
         GeomPickMode::PickEdge => "click an edge to add CadEdge selector · Esc: done · drag: orbit",
         GeomPickMode::PickPoint => "click a vertex to add CadVertex selector · Esc: done · drag: orbit",
@@ -2824,7 +3850,16 @@ fn viewport_3d(
         orbit_center,
         ..Default::default()
     };
-    let ev = st.view3d.show(ui, &[], &snap, &opts);
+    st.view3d.ext_nav = true;
+    let nav_rect = super::geom_nav::viewport_rect(ui);
+    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, bounds, false);
+    let mut ev = st.view3d.show(ui, &[], &snap, &opts);
+    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, bounds, None);
+    if st.solidcraft.nav.claimed() {
+        ev.clicked = None;
+        ev.clicked_sub = None;
+        ev.clicked_empty = false;
+    }
 
     if let GeomPickMode::PickFeatureEdges(fid) = st.pick_mode
         && ev.clicked.is_some()
@@ -2912,9 +3947,14 @@ fn ensure_mesh_render_cache<'a>(
     st: &'a mut GeomEditorState,
     asset: &GeometryAsset,
     mesh: &Arc<Mesh>,
+    mat_tint: Option<Color32>,
 ) -> &'a MeshRenderCache {
+    let color = mat_tint.map(|c| [c.r(), c.g(), c.b()]).unwrap_or([170, 178, 198]);
     let key_matches = st.mesh_render_cache.as_ref().is_some_and(|c| {
-        c.mesh_key == st.last_mesh_key && c.asset_name == asset.name && c.node_edit == st.node_edit
+        c.mesh_key == st.last_mesh_key
+            && c.asset_name == asset.name
+            && c.node_edit == st.node_edit
+            && c.color == color
     });
     if !key_matches {
         let snap = Snapshot {
@@ -2928,11 +3968,12 @@ fn ensure_mesh_render_cache<'a>(
             tris: Arc::new(mesh.tris.clone()),
             tri_elem: Arc::new(vec![]),
             lines: Arc::new(mesh.lines.clone()),
-            color: [170, 178, 198],
+            color,
             name: asset.name.clone(),
             stress: None,
             scalar: false,
             efield: None,
+            line_radius: 0.0,
         }];
         let pick_points = if st.node_edit {
             mesh.nodes
@@ -2948,6 +3989,7 @@ fn ensure_mesh_render_cache<'a>(
             mesh_key: st.last_mesh_key.clone(),
             asset_name: asset.name.clone(),
             node_edit: st.node_edit,
+            color,
             snap,
             visuals,
             pick_points,
@@ -2962,6 +4004,7 @@ fn viewport_3d_mesh(
     asset: &mut GeometryAsset,
     st: &mut GeomEditorState,
     mesh: &Arc<Mesh>,
+    mat_tint: Option<Color32>,
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
@@ -2991,10 +4034,10 @@ fn viewport_3d_mesh(
             NodeEditMode::BoxSelect => "left-drag rectangle: box-select nodes · Esc: exit · right-drag: orbit",
         }
     } else {
-        "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit"
+        "drag or middle-drag: orbit · shift+drag: pan · wheel: zoom to cursor · middle double-click: fit"
     };
 
-    let cache_bounds = ensure_mesh_render_cache(st, asset, mesh).bounds;
+    let cache_bounds = ensure_mesh_render_cache(st, asset, mesh, mat_tint).bounds;
     let orbit_center = sync_orbit_center(st, cache_bounds);
     let cache = st.mesh_render_cache.as_ref().unwrap();
     let opts = DrawOpts {
@@ -3006,7 +4049,16 @@ fn viewport_3d_mesh(
         orbit_center,
         ..Default::default()
     };
-    let ev = st.view3d.show(ui, &cache.visuals, &cache.snap, &opts);
+    st.view3d.ext_nav = true;
+    let nav_rect = super::geom_nav::viewport_rect(ui);
+    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, cache_bounds, box_sel || paint_mode);
+    let mut ev = st.view3d.show(ui, &cache.visuals, &cache.snap, &opts);
+    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, cache_bounds, None);
+    if st.solidcraft.nav.claimed() {
+        ev.clicked = None;
+        ev.clicked_sub = None;
+        ev.clicked_empty = false;
+    }
 
     if st.node_edit
         && let Some(ref iname) = st.selected_iface
@@ -3303,14 +4355,9 @@ fn viewport_2d_toolbar(ui: &mut egui::Ui, st: &mut GeomEditorState) {
             st.view2d.fitted = false;
         }
         ui.checkbox(&mut st.view2d.snap_on, "Snap");
-        ui.add_enabled(
-            st.view2d.snap_on,
-            egui::DragValue::new(&mut st.view2d.snap)
-                .speed(0.001)
-                .range(1e-9..=1e6)
-                .suffix(" m")
-                .max_decimals(5),
-        );
+        ui.add_enabled_ui(st.view2d.snap_on, |ui| {
+            super::numfield::bounded_drag(ui, &mut st.view2d.snap, 1e-9, 1e6, |dv| dv.speed(0.001).suffix(" m").max_decimals(5));
+        });
         if st.step == GeomStep::Setup {
             ui.checkbox(&mut st.view2d.add_points, "Click adds points")
                 .on_hover_text("With a 2D Polygon, Polyline, or Sketch selected, clicking adds a vertex");
@@ -4121,11 +5168,17 @@ fn hash_env(env: &ParamEnv, h: &mut impl Hasher) {
     }
 }
 
-fn eval_cache_key(asset: &GeometryAsset, all_assets: &[GeometryAsset], env: &ParamEnv) -> u64 {
+fn eval_cache_key(
+    asset: &GeometryAsset,
+    all_assets: &[GeometryAsset],
+    env: &ParamEnv,
+    watch_rev: u64,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     hash_asset_core(asset, &mut h);
     hash_env(env, &mut h);
     hash_sub_assets(asset, all_assets, &mut h);
+    watch_rev.hash(&mut h);
     h.finish()
 }
 
@@ -4138,7 +5191,12 @@ fn resolved_cache_key(asset: &GeometryAsset, mesh_key: &str) -> u64 {
     h.finish()
 }
 
-fn mesh_job_key(asset: &GeometryAsset, all_assets: &[GeometryAsset], env: &ParamEnv) -> String {
+fn mesh_job_key(
+    asset: &GeometryAsset,
+    all_assets: &[GeometryAsset],
+    env: &ParamEnv,
+    watch_rev: u64,
+) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     hash_asset_core(asset, &mut h);
     let spec = asset.effective_mesh_spec();
@@ -4154,6 +5212,7 @@ fn mesh_job_key(asset: &GeometryAsset, all_assets: &[GeometryAsset], env: &Param
     spec.crease_angle.to_bits().hash(&mut h);
     hash_env(env, &mut h);
     hash_sub_assets(asset, all_assets, &mut h);
+    watch_rev.hash(&mut h);
     let digest_input = format!("{:016x}", h.finish());
     sha256_hex(digest_input.as_bytes())
 }
@@ -4268,6 +5327,7 @@ fn poll_or_start_mesh(
         if st.last_mesh_key != key {
             st.last_mesh_key = key.to_string();
             st.last_quality = Some(compute_mesh_quality(&m));
+            st.last_report = None;
         }
         st.last_mesh = Some(m.clone());
         return Some(Ok(m));
@@ -4337,6 +5397,7 @@ fn poll_or_start_mesh(
         Some(Ok(m)) => {
             st.last_mesh_key = key.to_string();
             st.last_quality = Some(compute_mesh_quality(&m));
+            st.last_report = None;
             st.last_mesh = Some(m.clone());
             Some(Ok(m))
         }
@@ -4909,7 +5970,7 @@ fn geom_op_1d_editor(
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("samples").small());
-                ui.add(egui::DragValue::new(samples).range(8..=500));
+                super::numfield::bounded_drag(ui, samples, (8) as f64, (500) as f64, |dv| dv);
             });
             let mut rm = None;
             for (k, p) in ctrl.iter_mut().enumerate() {
@@ -5002,7 +6063,7 @@ fn geom_op_2d_editor(
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("sides").small());
-                ui.add(egui::DragValue::new(sides).range(3..=256));
+                super::numfield::bounded_drag(ui, sides, (3) as f64, (256) as f64, |dv| dv);
                 ui.label(RichText::new("angle°").small());
                 discrete |= param_num_edit(ui, angle_deg, "deg", ex);
             });
@@ -5012,7 +6073,7 @@ fn geom_op_2d_editor(
                 ui.label(RichText::new("NACA").small());
                 ui.add(egui::TextEdit::singleline(code).desired_width(70.0));
                 ui.label(RichText::new("pts").small());
-                ui.add(egui::DragValue::new(n_pts).range(16..=400));
+                super::numfield::bounded_drag(ui, n_pts, (16) as f64, (400) as f64, |dv| dv);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("chord [m]").small());
@@ -5222,7 +6283,7 @@ fn geom_op_3d_editor(
                 ui,
                 src,
                 feat_id,
-                &["msh", "inp", "node", "ele"],
+                &["msh", "inp", "node", "ele", "bdf", "nas", "dat"],
                 embed,
                 actions,
             );
@@ -5614,4 +6675,766 @@ fn geom_sel_editor(ui: &mut egui::Ui, sel: &mut GeomSelector, regions: &[RegionT
         }
         GeomSelector::All => {}
     }
+}
+
+// =================================================================================================
+// Stage 1 (`1. Sketch & CAD` + Prep) and Stage 2 (`2. Assembly, Joints & Materials`)
+// =================================================================================================
+
+fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let [w, qx, qy, qz] = q;
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + w * tx + (qy * tz - qz * ty),
+        v[1] + w * ty + (qz * tx - qx * tz),
+        v[2] + w * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn transform_point(tf: &omp_cad::Transform3D, p: [f64; 3]) -> [f64; 3] {
+    let r = quat_rotate(tf.quat, p);
+    [r[0] + tf.pos[0], r[1] + tf.pos[1], r[2] + tf.pos[2]]
+}
+
+fn json_to_omp_value(kind: &str, key: &str, v: &serde_json::Value) -> Option<Value> {
+    let pkind = omp::library::def(kind)
+        .and_then(|d| d.params.iter().find(|p| p.key == key))
+        .map(|p| &p.kind);
+    match v {
+        serde_json::Value::Bool(b) => Some(Value::Bool(*b)),
+        serde_json::Value::Number(n) => {
+            if matches!(pkind, Some(omp::library::ParamKind::Int)) {
+                Some(Value::Int(n.as_i64().unwrap_or(0)))
+            } else {
+                Some(Value::Num(n.as_f64().unwrap_or(0.0)))
+            }
+        }
+        serde_json::Value::String(s) => {
+            if matches!(
+                pkind,
+                Some(omp::library::ParamKind::Choice(_) | omp::library::ParamKind::DynChoice(_))
+            ) {
+                Some(Value::Choice(s.clone()))
+            } else {
+                Some(Value::Text(s.clone()))
+            }
+        }
+        serde_json::Value::Array(arr) if arr.len() == 3 => Some(Value::Vec3([
+            arr[0].as_f64().unwrap_or(0.0),
+            arr[1].as_f64().unwrap_or(0.0),
+            arr[2].as_f64().unwrap_or(0.0),
+        ])),
+        serde_json::Value::Object(map) => {
+            if let Some(val) = map.get("Const").and_then(|c| c.get("v")).and_then(|x| x.as_f64()) {
+                Some(Value::Func(FnSpec::Const { v: val }))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_assembly_solids(asm: &omp_cad::AssemblyAsset) -> BTreeMap<String, omp_cad::EvaluatedSolid> {
+    let mut map = BTreeMap::new();
+    for p in &asm.parts {
+        if let Ok(s) = omp_cad::evaluate_part(p, &BTreeMap::new()) {
+            map.insert(p.id.clone(), s);
+        }
+    }
+    map
+}
+
+fn convert_assembly_to_omp_model(project: &mut Project, asm: &omp_cad::AssemblyAsset) -> String {
+    let solids = eval_assembly_solids(asm);
+    let report = omp_cad::migrate_joints(asm);
+    let mut inst_comp_ids: HashMap<String, u32> = HashMap::new();
+    let mut created_bodies = 0usize;
+    let mut created_joints = 0usize;
+    let mut created_conns = 0usize;
+
+    // Place new components cleanly below any existing map boxes
+    let base_y = project
+        .components
+        .iter()
+        .map(|c| c.pos[1])
+        .fold(80.0f32, f32::max)
+        + if project.components.is_empty() { 0.0 } else { 140.0 };
+
+    let need_ground = asm.joints.iter().any(|j| j.part_a.is_none());
+    let ground_id = if need_ground {
+        let gid = project.add("ground", [120.0, base_y]);
+        Some(gid)
+    } else {
+        None
+    };
+
+    for (idx, inst) in asm.instances.iter().enumerate() {
+        if inst.physics_role == omp_cad::PhysicsRole::Ignore {
+            continue;
+        }
+        let col_x = 120.0 + ((idx + usize::from(need_ground)) % 4) as f32 * 220.0;
+        let row_y = base_y + ((idx + usize::from(need_ground)) / 4) as f32 * 140.0;
+        let cid = project.add("body", [col_x, row_y]);
+        let mat_key = inst
+            .material_override
+            .as_deref()
+            .or_else(|| asm.part(&inst.part_id).and_then(|p| p.material_id.as_deref()));
+        let mat_opt = mat_key.and_then(|k| omp::materials::find_material(&project.materials, k));
+        let st = omp::materials::MaterialState::default();
+        let rho = mat_opt
+            .as_ref()
+            .map(|m| m.resolve(&st, &project.tables).rho)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(7850.0);
+        let tables_snapshot = project.tables.clone();
+        let rpy = inst.transform.to_rpy();
+        let rot_deg = [rpy[0].to_degrees(), rpy[1].to_degrees(), rpy[2].to_degrees()];
+
+        if let Some(c) = project.comp_mut(cid) {
+            if !inst.name.trim().is_empty() {
+                c.name = inst.name.clone();
+            }
+            if let Some(mat) = &mat_opt {
+                omp::materials::apply_material_to_component_params(
+                    mat,
+                    &st,
+                    &tables_snapshot,
+                    &c.kind,
+                    &mut c.params,
+                );
+            }
+            c.params.insert("pos".into(), Value::Vec3(inst.transform.pos));
+            c.params.insert("rot".into(), Value::Vec3(rot_deg));
+            c.params.insert("fixed".into(), Value::Bool(inst.fixed));
+            if let Some(solid) = solids.get(&inst.part_id)
+                && !solid.tris.is_empty()
+            {
+                let mp = omp_cad::compute_mass_props(solid, rho);
+                if mp.mass > 1e-9 && mp.mass.is_finite() {
+                    c.params.insert("mass_mode".into(), Value::Choice("Given mass and inertia".into()));
+                    c.params.insert("mass".into(), Value::Num(mp.mass));
+                    c.params.insert(
+                        "inertia".into(),
+                        Value::Vec3([
+                            mp.inertia_com[0][0].max(1e-9),
+                            mp.inertia_com[1][1].max(1e-9),
+                            mp.inertia_com[2][2].max(1e-9),
+                        ]),
+                    );
+                    c.params.insert(
+                        "inertia_xy".into(),
+                        Value::Vec3([
+                            mp.inertia_com[0][1],
+                            mp.inertia_com[0][2],
+                            mp.inertia_com[1][2],
+                        ]),
+                    );
+                }
+            }
+        }
+        inst_comp_ids.insert(inst.id.clone(), cid);
+        created_bodies += 1;
+    }
+
+    let joint_row_y = base_y + ((asm.instances.len() / 4) as f32 + 1.0) * 140.0;
+    for (ji, m) in report.mappings.iter().enumerate() {
+        let Some(j) = asm.joints.iter().find(|x| x.id == m.joint_id) else { continue };
+        let jpos = [160.0 + (ji % 4) as f32 * 220.0, joint_row_y + (ji / 4) as f32 * 120.0];
+        let jid = project.add(m.omp_kind, jpos);
+        if let Some(c) = project.comp_mut(jid) {
+            if !j.name.trim().is_empty() {
+                c.name = j.name.clone();
+            }
+            for (k, jv) in &m.params {
+                if let Some(val) = json_to_omp_value(m.omp_kind, k, jv) {
+                    c.params.insert(k.clone(), val);
+                }
+            }
+        }
+        let (if_a, if_b) = match m.omp_kind {
+            "rack_pinion" => ("pinion", "rack"),
+            _ => ("A", "B"),
+        };
+        let a_id = j
+            .part_a
+            .as_ref()
+            .and_then(|pa| inst_comp_ids.get(pa).copied())
+            .or(ground_id);
+        let b_id = inst_comp_ids.get(&j.part_b).copied();
+        if let Some(aid) = a_id
+            && project.connect_auto((aid, "frame"), (jid, if_a))
+        {
+            created_conns += 1;
+        }
+        if let Some(bid) = b_id
+            && project.connect_auto((bid, "frame"), (jid, if_b))
+        {
+            created_conns += 1;
+        }
+        created_joints += 1;
+
+        if let (Some(mk), Some(mp)) = (m.extra_motor_kind, &m.motor_params) {
+            let mid = project.add(mk, [jpos[0] + 90.0, jpos[1] + 55.0]);
+            if let Some(c) = project.comp_mut(mid) {
+                c.name = format!("{}_motor", j.name);
+                for (k, jv) in mp {
+                    if let Some(val) = json_to_omp_value(mk, k, jv) {
+                        c.params.insert(k.clone(), val);
+                    }
+                }
+            }
+            let (ma, mb) = if mk == "motor_lin" { ("guide", "slider") } else { ("stator", "rotor") };
+            if let Some(aid) = a_id
+                && project.connect_auto((aid, "frame"), (mid, ma))
+            {
+                created_conns += 1;
+            }
+            if let Some(bid) = b_id
+                && project.connect_auto((bid, "frame"), (mid, mb))
+            {
+                created_conns += 1;
+            }
+            created_joints += 1;
+        }
+    }
+
+    format!(
+        "Converted '{}' -> {created_bodies} body(s), {created_joints} joint/motor(s), {created_conns} connection(s)",
+        asm.name
+    )
+}
+
+fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
+    let dark = ui.visuals().dark_mode;
+    // the global library: the built-in presets and the materials of installed material packages
+    let library = omp::materials::library_materials();
+
+    egui::Panel::left("cad_stage2_panel")
+        .default_size(420.0)
+        .min_size(320.0)
+        .resizable(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("cad_stage2_scroll").show(ui, |ui| {
+                ui.label(RichText::new("Stage 2 · Multi-Part Assembly, Joints & Materials").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ New Assembly").clicked() {
+                        let idx = d.project.assemblies.len() + 1;
+                        d.project.assemblies.push(omp_cad::AssemblyAsset::new(format!("Assembly {idx}")));
+                        d.geom_editor.cad.selected_asm = d.project.assemblies.len() - 1;
+                        d.geom_editor.cad.asm_eval_cache.clear();
+                        out.changed = true;
+                        out.discrete_commit = true;
+                    }
+                    if ui
+                        .button("Import URDF / 3MF / STL / OBJ…")
+                        .on_hover_text("Import a robot/mechanism URDF, 3MF assembly, or STL/OBJ mesh into Project::assemblies")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("CAD / Assembly", &["urdf", "xml", "3mf", "stl", "obj"])
+                            .pick_file()
+                    {
+                        let ext = path
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "imported".into());
+                        let res: Result<omp_cad::AssemblyAsset, String> = match ext.as_str() {
+                            "urdf" | "xml" => std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|txt| omp_cad::import_urdf(&txt)),
+                            "3mf" => std::fs::read(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| omp_cad::import_3mf(&bytes)),
+                            "stl" => std::fs::read(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| omp_cad::import_stl(&bytes))
+                                .map(|solid| {
+                                    let mut asm = omp_cad::AssemblyAsset::new(stem.clone());
+                                    let mut part = omp_cad::CadPart::new("stl_1", stem.clone());
+                                    part.add_feature(
+                                        "Imported STL",
+                                        omp_cad::CadFeatureKind::ImportedMesh {
+                                            verts: solid.verts,
+                                            tris: solid.tris,
+                                            tag: stem.clone(),
+                                        },
+                                    );
+                                    asm.parts.push(part);
+                                    asm.instances.push(omp_cad::PartInstance {
+                                        id: "inst_1".into(),
+                                        name: stem,
+                                        part_id: "stl_1".into(),
+                                        transform: omp_cad::Transform3D::identity(),
+                                        fixed: false,
+                                        material_override: None,
+                                        physics_role: omp_cad::PhysicsRole::RigidBody,
+                                    });
+                                    asm
+                                }),
+                            "obj" => std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|txt| omp_cad::import_obj(&txt))
+                                .map(|solid| {
+                                    let mut asm = omp_cad::AssemblyAsset::new(stem.clone());
+                                    let mut part = omp_cad::CadPart::new("obj_1", stem.clone());
+                                    part.add_feature(
+                                        "Imported OBJ",
+                                        omp_cad::CadFeatureKind::ImportedMesh {
+                                            verts: solid.verts,
+                                            tris: solid.tris,
+                                            tag: stem.clone(),
+                                        },
+                                    );
+                                    asm.parts.push(part);
+                                    asm.instances.push(omp_cad::PartInstance {
+                                        id: "inst_1".into(),
+                                        name: stem,
+                                        part_id: "obj_1".into(),
+                                        transform: omp_cad::Transform3D::identity(),
+                                        fixed: false,
+                                        material_override: None,
+                                        physics_role: omp_cad::PhysicsRole::RigidBody,
+                                    });
+                                    asm
+                                }),
+                            _ => Err(format!("unsupported extension '.{ext}'")),
+                        };
+                        match res {
+                            Ok(asm) => {
+                                d.geom_editor.cad.asm_status = format!(
+                                    "Imported '{}' ({} parts, {} instances, {} joints)",
+                                    asm.name,
+                                    asm.parts.len(),
+                                    asm.instances.len(),
+                                    asm.joints.len()
+                                );
+                                d.geom_editor.cad.asm_eval_cache = eval_assembly_solids(&asm);
+                                d.project.assemblies.push(asm);
+                                d.geom_editor.cad.selected_asm = d.project.assemblies.len() - 1;
+                                d.geom_editor.cad.interference.clear();
+                                d.geom_editor.cad.mate_report = None;
+                                d.geom_editor.view3d.fitted = false;
+                                out.changed = true;
+                                out.discrete_commit = true;
+                            }
+                            Err(e) => d.geom_editor.cad.asm_status = format!("Import failed: {e}"),
+                        }
+                    }
+                });
+
+                if !d.geom_editor.cad.asm_status.is_empty() {
+                    ui.label(RichText::new(&d.geom_editor.cad.asm_status).small().color(theme::accent(dark)));
+                }
+
+                if d.project.assemblies.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("No assemblies yet. Click '+ New Assembly', 'Import URDF / 3MF / STL / OBJ…', or send a part from Stage 1.").small().weak());
+                    return;
+                }
+
+                let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
+                d.geom_editor.cad.selected_asm = ai;
+
+                ui.horizontal_wrapped(|ui| {
+                    for (i, a) in d.project.assemblies.iter().enumerate() {
+                        if ui.selectable_label(ai == i, &a.name).clicked() {
+                            d.geom_editor.cad.selected_asm = i;
+                            d.geom_editor.cad.asm_eval_cache = eval_assembly_solids(a);
+                            d.geom_editor.cad.interference.clear();
+                            d.geom_editor.cad.mate_report = None;
+                            d.geom_editor.view3d.fitted = false;
+                        }
+                    }
+                });
+
+                ui.separator();
+                let mut run_interference = false;
+                let mut run_migrate = false;
+                let mut run_convert = false;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Interference Check").clicked() {
+                        run_interference = true;
+                    }
+                    if ui.button("Mate Migration Wizard").clicked() {
+                        run_migrate = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Convert to OMP Model").color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(40, 130, 75)),
+                        )
+                        .on_hover_text("Create wired Rigid Body, Ground, and Joint components directly on the OMP Model Map")
+                        .clicked()
+                    {
+                        run_convert = true;
+                    }
+                });
+
+                if run_interference {
+                    let solids = eval_assembly_solids(&d.project.assemblies[ai]);
+                    let pairs = omp_cad::measure_interference(&d.project.assemblies[ai], &solids);
+                    let n_hit = pairs.iter().filter(|p| p.intersects).count();
+                    d.geom_editor.cad.asm_status = format!("Interference check: {n_hit} colliding pair(s) / {} checked", pairs.len());
+                    d.geom_editor.cad.asm_eval_cache = solids;
+                    d.geom_editor.cad.interference = pairs;
+                }
+                if run_migrate {
+                    let rep = omp_cad::migrate_joints(&d.project.assemblies[ai]);
+                    d.geom_editor.cad.asm_status = format!(
+                        "Mate Migration: Grübler DOF M = {} ({} constraints, over-constrained = {})",
+                        rep.grubler_dof, rep.total_constraints, rep.over_constrained
+                    );
+                    d.geom_editor.cad.mate_report = Some(rep);
+                }
+                if run_convert {
+                    let asm_clone = d.project.assemblies[ai].clone();
+                    let msg = convert_assembly_to_omp_model(&mut d.project, &asm_clone);
+                    d.geom_editor.cad.asm_status = msg.clone();
+                    d.messages.push((false, msg));
+                    out.changed = true;
+                    out.discrete_commit = true;
+                }
+
+                // ---- Assembly Tree: Instances & Material Assignment ----
+                ui.separator();
+                let project_mats = d.project.materials.clone();
+                let asm = &mut d.project.assemblies[ai];
+                egui::CollapsingHeader::new(RichText::new(format!("Part Instances ({})", asm.instances.len())).strong())
+                    .id_salt(("cad_s2_insts", ai))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (ii, inst) in asm.instances.iter_mut().enumerate() {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let sel = d.geom_editor.cad.selected_inst == Some(ii);
+                                    if ui.selectable_label(sel, RichText::new(&inst.name).strong()).clicked() {
+                                        d.geom_editor.cad.selected_inst = Some(ii);
+                                    }
+                                    if ui.checkbox(&mut inst.fixed, "fixed").changed() {
+                                        out.changed = true;
+                                    }
+                                    let role_lbl = |r: omp_cad::PhysicsRole| match r {
+                                        omp_cad::PhysicsRole::RigidBody => "RigidBody",
+                                        omp_cad::PhysicsRole::FeSolid => "FeSolid",
+                                        omp_cad::PhysicsRole::FeShell => "FeShell",
+                                        omp_cad::PhysicsRole::ThermalSolid => "ThermalSolid",
+                                        omp_cad::PhysicsRole::CfdSolid => "CfdSolid",
+                                        omp_cad::PhysicsRole::CfdFluid => "CfdFluid",
+                                        omp_cad::PhysicsRole::Ignore => "Ignore",
+                                    };
+                                    let prev_r = inst.physics_role;
+                                    egui::ComboBox::from_id_salt(("cad_s2_role", ai, ii))
+                                        .selected_text(role_lbl(inst.physics_role))
+                                        .width(92.0)
+                                        .show_ui(ui, |ui| {
+                                            for r in [
+                                                omp_cad::PhysicsRole::RigidBody,
+                                                omp_cad::PhysicsRole::FeSolid,
+                                                omp_cad::PhysicsRole::FeShell,
+                                                omp_cad::PhysicsRole::ThermalSolid,
+                                                omp_cad::PhysicsRole::CfdSolid,
+                                                omp_cad::PhysicsRole::CfdFluid,
+                                                omp_cad::PhysicsRole::Ignore,
+                                            ] {
+                                                ui.selectable_value(&mut inst.physics_role, r, role_lbl(r));
+                                            }
+                                        });
+                                    if inst.physics_role != prev_r {
+                                        out.changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Material").small().weak());
+                                    let cur_mat = inst
+                                        .material_override
+                                        .as_deref()
+                                        .unwrap_or("Unassigned (7850 kg/m³)");
+                                    egui::ComboBox::from_id_salt(("cad_s2_mat", ai, ii))
+                                        .selected_text(cur_mat)
+                                        .width(190.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(inst.material_override.is_none(), "Unassigned").clicked() {
+                                                inst.material_override = None;
+                                                out.changed = true;
+                                            }
+                                            if !project_mats.is_empty() {
+                                                ui.label(RichText::new("Project").small().weak());
+                                                for m in &project_mats {
+                                                    let on = inst.material_override.as_deref() == Some(m.id.as_str());
+                                                    if ui.selectable_label(on, format!("[Proj] {}", m.name)).clicked() {
+                                                        inst.material_override = Some(m.id.clone());
+                                                        out.changed = true;
+                                                    }
+                                                }
+                                                ui.separator();
+                                            }
+                                            ui.label(RichText::new(format!("Library ({})", library.entries.len())).small().weak());
+                                            for e in &library.entries {
+                                                let m = &e.material;
+                                                let on = inst.material_override.as_deref() == Some(m.id.as_str());
+                                                if ui.selectable_label(on, e.label()).clicked() {
+                                                    inst.material_override = Some(m.id.clone());
+                                                    // a material of an installed package comes with its tables
+                                                    omp::materials::adopt_package_material(
+                                                        &mut d.project.materials,
+                                                        &mut d.project.tables,
+                                                        &m.id,
+                                                    );
+                                                    out.changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                        }
+                    });
+
+                // ---- Assembly Joints / Mates ----
+                ui.separator();
+                egui::CollapsingHeader::new(RichText::new(format!("Joints / Mates ({})", asm.joints.len())).strong())
+                    .id_salt(("cad_s2_joints", ai))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if !asm.instances.is_empty() {
+                            let n_inst = asm.instances.len();
+                            d.geom_editor.cad.new_joint_a = d.geom_editor.cad.new_joint_a.min(n_inst); // 0 = Ground
+                            d.geom_editor.cad.new_joint_b = d.geom_editor.cad.new_joint_b.min(n_inst - 1);
+                            ui.horizontal_wrapped(|ui| {
+                                let a_lbl = if d.geom_editor.cad.new_joint_a == 0 {
+                                    "Ground"
+                                } else {
+                                    &asm.instances[d.geom_editor.cad.new_joint_a - 1].name
+                                };
+                                egui::ComboBox::from_id_salt("cad_s2_ja")
+                                    .selected_text(a_lbl)
+                                    .width(85.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.geom_editor.cad.new_joint_a, 0, "Ground");
+                                        for (i, inst) in asm.instances.iter().enumerate() {
+                                            ui.selectable_value(&mut d.geom_editor.cad.new_joint_a, i + 1, &inst.name);
+                                        }
+                                    });
+                                ui.label("→");
+                                egui::ComboBox::from_id_salt("cad_s2_jb")
+                                    .selected_text(&asm.instances[d.geom_editor.cad.new_joint_b].name)
+                                    .width(85.0)
+                                    .show_ui(ui, |ui| {
+                                        for (i, inst) in asm.instances.iter().enumerate() {
+                                            ui.selectable_value(&mut d.geom_editor.cad.new_joint_b, i, &inst.name);
+                                        }
+                                    });
+                                let add_joint = |asm: &mut omp_cad::AssemblyAsset, kind: omp_cad::JointKind, tag: &str, ja: usize, jb: usize| {
+                                    let jn = asm.joints.len() + 1;
+                                    let part_a = if ja == 0 { None } else { Some(asm.instances[ja - 1].id.clone()) };
+                                    let part_b = asm.instances[jb].id.clone();
+                                    let origin = asm.instances[jb].transform.pos;
+                                    asm.joints.push(omp_cad::AssemblyJoint {
+                                        id: format!("joint_{jn}"),
+                                        name: format!("{tag}_{jn}"),
+                                        kind,
+                                        part_a,
+                                        part_b,
+                                        frame_origin: origin,
+                                        axis: [0.0, 0.0, 1.0],
+                                        axis_b: None,
+                                        limits: None,
+                                        motor: None,
+                                        offset_param: None,
+                                        source_mate: format!("GUI {tag}"),
+                                    });
+                                };
+                                if ui.small_button("+ Revolute").clicked() {
+                                    add_joint(asm, omp_cad::JointKind::Revolute, "Revolute", d.geom_editor.cad.new_joint_a, d.geom_editor.cad.new_joint_b);
+                                    out.changed = true;
+                                }
+                                if ui.small_button("+ Prismatic").clicked() {
+                                    add_joint(asm, omp_cad::JointKind::Prismatic, "Prismatic", d.geom_editor.cad.new_joint_a, d.geom_editor.cad.new_joint_b);
+                                    out.changed = true;
+                                }
+                                if ui.small_button("+ Fixed").clicked() {
+                                    add_joint(asm, omp_cad::JointKind::Fixed, "Fixed", d.geom_editor.cad.new_joint_a, d.geom_editor.cad.new_joint_b);
+                                    out.changed = true;
+                                }
+                            });
+                        }
+                        let mut rm_j: Option<usize> = None;
+                        for (ji, j) in asm.joints.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({}) : {} → {}",
+                                        j.name,
+                                        j.kind.omp_kind(),
+                                        j.part_a.as_deref().unwrap_or("Ground"),
+                                        j.part_b
+                                    ))
+                                    .small(),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    rm_j = Some(ji);
+                                }
+                            });
+                        }
+                        if let Some(rm) = rm_j {
+                            asm.joints.remove(rm);
+                            out.changed = true;
+                        }
+                    });
+            });
+        });
+
+    // Right central panel: 3D assembly preview + Interference & Mate Migration Wizard diagnostics
+    egui::CentralPanel::default().show(ui, |ui| {
+        if !d.project.assemblies.is_empty() {
+            let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
+            if d.geom_editor.cad.asm_eval_cache.is_empty() && !d.project.assemblies[ai].parts.is_empty() {
+                d.geom_editor.cad.asm_eval_cache = eval_assembly_solids(&d.project.assemblies[ai]);
+            }
+            let asm = &d.project.assemblies[ai];
+            let mut surfaces = Vec::new();
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            for inst in &asm.instances {
+                let Some(solid) = d.geom_editor.cad.asm_eval_cache.get(&inst.part_id) else { continue };
+                if solid.verts.is_empty() || solid.tris.is_empty() {
+                    continue;
+                }
+                let mat_key = inst
+                    .material_override
+                    .as_deref()
+                    .or_else(|| asm.part(&inst.part_id).and_then(|p| p.material_id.as_deref()));
+                let mat_col = mat_key
+                    .map(|k| resolve_material_tint(&d.project.materials, k))
+                    .unwrap_or(if inst.fixed {
+                        Color32::from_rgb(130, 140, 155)
+                    } else {
+                        Color32::from_rgb(110, 165, 225)
+                    });
+                let verts: Vec<[f64; 3]> = solid
+                    .verts
+                    .iter()
+                    .map(|&p| {
+                        let q = transform_point(&inst.transform, p);
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(q[k]);
+                            bmax[k] = bmax[k].max(q[k]);
+                        }
+                        q
+                    })
+                    .collect();
+                let cols = vec![mat_col; verts.len()];
+                surfaces.push((verts, solid.tris.clone(), cols, true));
+            }
+            let bounds = bmin[0].is_finite().then_some((bmin, bmax));
+            let has_reports = !d.geom_editor.cad.interference.is_empty() || d.geom_editor.cad.mate_report.is_some();
+            let vp_h = if has_reports {
+                (ui.available_height() * 0.52).max(200.0)
+            } else {
+                ui.available_height().max(220.0)
+            };
+            ui.allocate_ui(vec2(ui.available_width(), vp_h), |ui| {
+                if !surfaces.is_empty() {
+                    let opts = DrawOpts {
+                        surfaces,
+                        bounds,
+                        hint: Some("drag: orbit · scroll: zoom".into()),
+                        ..Default::default()
+                    };
+                    let snap = Snapshot::default();
+                    d.geom_editor.view3d.ext_nav = true;
+                    let nav_rect = super::geom_nav::viewport_rect(ui);
+                    super::geom_nav::begin(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, bounds, false);
+                    d.geom_editor.view3d.show(ui, &[], &snap, &opts);
+                    super::geom_nav::finish(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, bounds, None);
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("No evaluated assembly geometry to preview yet.").weak());
+                    });
+                }
+            });
+
+            if has_reports {
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("cad_s2_reports").show(ui, |ui| {
+                    if let Some(rep) = &d.geom_editor.cad.mate_report {
+                        ui.label(RichText::new("Mate Migration Wizard & Grübler–Kutzbach Mobility").strong());
+                        let dof_col = if rep.over_constrained {
+                            theme::error(dark)
+                        } else if rep.grubler_dof == 0 {
+                            theme::warn(dark)
+                        } else {
+                            theme::success(dark)
+                        };
+                        ui.colored_label(
+                            dof_col,
+                            format!(
+                                "Grübler DOF M = {} · {} moving, {} fixed · {} constraints{}",
+                                rep.grubler_dof,
+                                rep.moving_bodies,
+                                rep.fixed_bodies,
+                                rep.total_constraints,
+                                if rep.over_constrained { " · OVER-CONSTRAINED" } else { "" }
+                            ),
+                        );
+                        for w in &rep.warnings {
+                            ui.colored_label(theme::warn(dark), RichText::new(format!("⚠ {w}")).small());
+                        }
+                        for sug in &rep.suggestions {
+                            ui.label(RichText::new(format!("💡 {}: {}", sug.issue, sug.suggestion)).small());
+                        }
+                        if !rep.mappings.is_empty() {
+                            egui::Grid::new("cad_s2_mate_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                                ui.label(RichText::new("Joint").strong().small());
+                                ui.label(RichText::new("OMP Kind").strong().small());
+                                ui.label(RichText::new("DOF Removed").strong().small());
+                                ui.label(RichText::new("Motor").strong().small());
+                                ui.end_row();
+                                for m in &rep.mappings {
+                                    ui.label(RichText::new(&m.joint_id).small().monospace());
+                                    ui.label(RichText::new(m.omp_kind).small().monospace());
+                                    ui.label(RichText::new(m.dof_removed.to_string()).small());
+                                    ui.label(RichText::new(m.extra_motor_kind.unwrap_or("—")).small());
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if !d.geom_editor.cad.interference.is_empty() {
+                        ui.label(RichText::new("Interference & Clearance Report").strong());
+                        egui::Grid::new("cad_s2_interf_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Pair").strong().small());
+                            ui.label(RichText::new("Status").strong().small());
+                            ui.label(RichText::new("Clearance / Depth [m]").strong().small());
+                            ui.end_row();
+                            for p in &d.geom_editor.cad.interference {
+                                ui.label(RichText::new(format!("{} ↔ {}", p.instance_a, p.instance_b)).small());
+                                if p.intersects {
+                                    ui.colored_label(
+                                        theme::error(dark),
+                                        RichText::new(format!("COLLISION ({} tris)", p.intersecting_tri_pairs)).small(),
+                                    );
+                                    ui.label(RichText::new(format!("depth {:.4e} m", p.penetration_depth)).small().monospace());
+                                } else {
+                                    ui.colored_label(theme::success(dark), RichText::new("Clear").small());
+                                    ui.label(RichText::new(format!("gap {:.4e} m", p.min_clearance)).small().monospace());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
+            }
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Create or import an assembly on the left to inspect parts, assign materials, check interference, and migrate joints.").weak());
+            });
+        }
+    });
 }

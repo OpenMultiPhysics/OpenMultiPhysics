@@ -5,7 +5,11 @@
 use super::doc::Doc;
 use super::icons::{self, ui as ic};
 use super::{BottomTab, Selection, View};
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, AtomExt as _, RichText};
+
+/// Maximum width (px) of the model name inside a Messages sidebar tab so long names truncate with
+/// an ellipsis while keeping the trailing `(N)` count readable (~150 px total max tab width).
+const MAX_MSG_TAB_NAME_W: f32 = 115.0;
 
 /// Description of the model: rendered markdown with an Edit button; editing switches to a monospace
 /// text box with Done / Cancel. Returns true when the description changed (the caller commits it
@@ -54,7 +58,7 @@ pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<
             }
             // manual sections and examples are opened by the app (see `follow_doc_link`)
             Some(l) => {
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("omp_doc_nav"), l));
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), l));
             }
             None => {}
         }
@@ -206,16 +210,21 @@ pub(super) fn global_panel(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -
             }
             for &i in &order {
                 let d = &docs[i];
+                let name = name_of(d);
                 let nerr = d.messages.iter().filter(|m| m.0).count() + d.issues.iter().filter(|x| x.error).count();
-                let mut text = RichText::new(format!("{} ({})", name_of(d), d.messages.len()));
-                if nerr > 0 {
-                    text = text.color(super::theme::error(dark));
-                }
-                if i == active {
-                    text = text.strong();
-                }
-                let tip = format!("Messages and model check of '{}'{}", name_of(d), if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() });
-                if ui.selectable_label(sel == Some(d.id), text).on_hover_text(tip).clicked() {
+                let style = |s: String| {
+                    let mut t = RichText::new(s);
+                    if nerr > 0 {
+                        t = t.color(super::theme::error(dark));
+                    }
+                    if i == active {
+                        t = t.strong();
+                    }
+                    t
+                };
+                let tip = format!("Messages and model check of '{name}'{}", if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() });
+                let label = (style(name).atom_max_width(MAX_MSG_TAB_NAME_W), style(format!("({})", d.messages.len())));
+                if ui.add(egui::Button::selectable(sel == Some(d.id), label).gap(3.0)).on_hover_text(tip).clicked() {
                     sel = Some(d.id);
                 }
             }
@@ -288,7 +297,7 @@ impl super::OmpApp {
     /// the overlay shown while files hover over the window.
     pub(super) fn handle_drops(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay"));
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_overlay"));
             let p = ctx.layer_painter(layer);
             let r = ctx.content_rect();
             p.rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));

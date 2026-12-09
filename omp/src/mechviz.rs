@@ -202,7 +202,7 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     if layout.comps.is_empty() {
         return None;
     }
-    let map_paths = crate::demos::layout_flow::conn_paths(project);
+    let map_paths = crate::layout_flow::conn_paths(project);
     for (ci, con) in project.connections.iter().enumerate() {
         let ka = (con.a.comp, con.a.interface.clone());
         let kb = (con.b.comp, con.b.interface.clone());
@@ -618,7 +618,9 @@ pub mod teeth {
 /// Mechanical joint and drivetrain glyphs of the 3D animation viewer: pure geometry (world-space
 /// polylines) of revolute / prismatic / spherical / cylindrical / universal / fixed joints, rotary
 /// and linear motors, gear pairs (toothed outlines on the pitch circles) and belt pulleys (belt
-/// path wrapped around both pulleys with moving tick marks). The viewer supplies the current
+/// path wrapped around both pulleys with moving tick marks), rotational spring-dampers (a clock spring wound by the
+/// relative rotation), bushings (rubber struts between two sleeves, stretched by the relative offset) and screws
+/// (threaded rod with a nut that advances with the relative translation). The viewer supplies the current
 /// positions of the anchor points on the two bodies and the rotation of each body about the joint
 /// axis since the reference pose (`twist_about`), and draws the polylines by tone.
 pub mod glyph {
@@ -637,6 +639,12 @@ pub mod glyph {
         MotorLin,
         Gear,
         Pulley,
+        /// rotational spring-damper: a clock spring wound about the axis
+        Rsda,
+        /// bushing: a rubber sleeve between an outer and an inner sleeve
+        Bushing,
+        /// screw: a threaded rod with a nut
+        Screw,
     }
 
     impl GlyphKind {
@@ -653,6 +661,9 @@ pub mod glyph {
                 "motor_lin" => GlyphKind::MotorLin,
                 "gear_3d" => GlyphKind::Gear,
                 "pulley" => GlyphKind::Pulley,
+                "rsda" => GlyphKind::Rsda,
+                "bushing" => GlyphKind::Bushing,
+                "screw" => GlyphKind::Screw,
                 _ => return None,
             })
         }
@@ -672,16 +683,23 @@ pub mod glyph {
         pub teeth: [u32; 2],
         /// internal (epicyclic) gear: the second gear is a ring around the first
         pub internal: bool,
+        /// thread pitch of a screw (advance per turn) [m]
+        #[serde(default)]
+        pub pitch: f64,
     }
 
     impl Glyph {
         /// Joint or motor at a point with an axis (absolute at the reference pose).
         pub fn joint(kind: GlyphKind, axis: [f64; 3]) -> Glyph {
-            Glyph { kind, axis, body_frame: false, r: [0.0; 2], teeth: [0; 2], internal: false }
+            Glyph { kind, axis, body_frame: false, r: [0.0; 2], teeth: [0; 2], internal: false, pitch: 0.0 }
+        }
+        /// Screw with the thread pitch `pitch` [m per turn] about an axis (absolute at the reference pose).
+        pub fn screw(axis: [f64; 3], pitch: f64) -> Glyph {
+            Glyph { pitch, ..Glyph::joint(GlyphKind::Screw, axis) }
         }
         /// Gear pair or pulleys on the two bodies' origins; `axis` in the frame of the first body.
         pub fn coupling(kind: GlyphKind, axis: [f64; 3], r: [f64; 2], teeth: [u32; 2], internal: bool) -> Glyph {
-            Glyph { kind, axis, body_frame: true, r, teeth, internal }
+            Glyph { kind, axis, body_frame: true, r, teeth, internal, pitch: 0.0 }
         }
     }
 
@@ -696,7 +714,7 @@ pub mod glyph {
         Pin,
         /// belt
         Belt,
-        /// belt tick marks (move with the belt)
+        /// belt tick marks (move with the belt); the rubber of a bushing
         Tick,
     }
 
@@ -871,9 +889,107 @@ pub mod glyph {
                 out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.4 * s), add(tip, mul(f.2, 0.4 * s))], tone: Tone::Moving });
                 wire_box(tip, &f, [0.5 * s, 0.5 * s, 0.15 * s], Tone::Moving, &mut out);
             }
+            GlyphKind::Rsda => {
+                let c = b.pos;
+                // drum (the guide side) with the spiral spring inside: the outer end is fixed to the drum, the inner end
+                // to the hub of the moving body, so the spring winds by the relative rotation
+                let (r_out, r_in) = (0.9 * s, 0.18 * s);
+                for z in [-0.25 * s, 0.25 * s] {
+                    out.push(Poly { pts: arc(c, &f, s, 0.0, TAU, z, 28), tone: Tone::Housing });
+                }
+                for k in 0..4 {
+                    let a0 = b.phase + k as f64 * PI * 0.5;
+                    out.push(Poly { pts: vec![at(c, &f, s, a0, -0.25 * s), at(c, &f, s, a0, 0.25 * s)], tone: Tone::Housing });
+                }
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.6 * s), at(c, &f, 0.0, 0.0, 0.6 * s)], tone: Tone::Pin });
+                out.push(Poly { pts: spiral(c, &f, r_out, r_in, b.phase, rel), tone: Tone::Moving });
+                // hub and its radial marker (turn with the moving body)
+                let a_in = b.phase + SPIRAL_TURNS * TAU + rel;
+                out.push(Poly { pts: arc(c, &f, r_in, 0.0, TAU, 0.0, 16), tone: Tone::Moving });
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, 0.0), at(c, &f, 1.15 * s, a_in, 0.0)], tone: Tone::Moving });
+                // tab of the outer end on the drum
+                out.push(Poly { pts: vec![at(c, &f, r_out, b.phase, 0.0), at(c, &f, s, b.phase, 0.0)], tone: Tone::Housing });
+            }
+            GlyphKind::Bushing => {
+                let c = b.pos;
+                let (r_o, r_i, h_o, h_i) = (0.95 * s, 0.45 * s, 0.5 * s, 0.7 * s);
+                let ci = bushing_center(&f, s, a.pos, b.pos);
+                wire_cyl(c, &f, r_o, -h_o, h_o, Tone::Housing, &mut out);
+                wire_cyl(ci, &f, r_i, -h_i, h_i, Tone::Moving, &mut out);
+                // rubber: struts between the sleeves at three sections, stretched and swirled by the deflection and twist
+                for k in 0..12 {
+                    let ang = TAU * k as f64 / 12.0;
+                    for z in [-0.8 * h_o, 0.0, 0.8 * h_o] {
+                        out.push(Poly { pts: vec![at(c, &f, r_o, ang, z), at(ci, &f, r_i, ang + rel, z)], tone: Tone::Tick });
+                    }
+                }
+            }
+            GlyphKind::Screw => {
+                let c = b.pos;
+                let r_rod = 0.35 * s;
+                let ext = (2.2 * s).max(slide.abs() + s);
+                // threaded rod fixed to the guide side: the thread is a helix of the (drawn) pitch
+                let turns = if g.pitch > 1e-12 { (2.0 * ext / g.pitch).clamp(4.0, 16.0) } else { 8.0 };
+                let n = (turns * 10.0).round() as usize;
+                let thread: Vec<[f64; 3]> = (0..=n).map(|i| {
+                    let t = i as f64 / n as f64;
+                    at(c, &f, r_rod, TAU * turns * t + b.phase, -ext + 2.0 * ext * t)
+                }).collect();
+                out.push(Poly { pts: thread, tone: Tone::Housing });
+                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -ext), at(c, &f, 0.0, 0.0, ext)], tone: Tone::Pin });
+                // hexagonal nut on the moving body: it advances along the rod and turns with the relative rotation
+                let cn = add(c, mul(f.2, slide));
+                for z in [-0.25 * s, 0.25 * s] {
+                    out.push(Poly { pts: (0..=6).map(|i| at(cn, &f, 0.9 * s, rel + TAU * i as f64 / 6.0, z)).collect(), tone: Tone::Moving });
+                }
+                for i in 0..6 {
+                    let ang = rel + TAU * i as f64 / 6.0;
+                    out.push(Poly { pts: vec![at(cn, &f, 0.9 * s, ang, -0.25 * s), at(cn, &f, 0.9 * s, ang, 0.25 * s)], tone: Tone::Moving });
+                }
+                out.push(Poly { pts: vec![at(cn, &f, 0.0, 0.0, 0.25 * s), at(cn, &f, 1.2 * s, rel, 0.25 * s)], tone: Tone::Moving });
+            }
             GlyphKind::Gear | GlyphKind::Pulley => {}
         }
         out
+    }
+
+    /// Turns of the spiral spring of a clock-spring glyph.
+    const SPIRAL_TURNS: f64 = 3.0;
+
+    /// Spiral of the radius `r0` at the angle `a0` (the fixed outer end) winding inward to the radius `r1` over
+    /// [`SPIRAL_TURNS`] turns; the inner end is turned by `twist` further than in the relaxed shape, distributed over the
+    /// spiral in proportion to the length along it (the spring winds up by the relative rotation).
+    fn spiral(c: [f64; 3], f: &Frame, r0: f64, r1: f64, a0: f64, twist: f64) -> Vec<[f64; 3]> {
+        let n = 72;
+        (0..=n)
+            .map(|i| {
+                let t = i as f64 / n as f64;
+                at(c, f, r0 + (r1 - r0) * t, a0 + t * (SPIRAL_TURNS * TAU + twist), 0.0)
+            })
+            .collect()
+    }
+
+    /// Center of the inner sleeve of a bushing glyph: the guide anchor `b` displaced by the relative offset of the
+    /// anchors, limited to the room inside the outer sleeve.
+    fn bushing_center(f: &Frame, s: f64, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        let d = sub(a, b);
+        let (dx, dy, dz) = (dot(d, f.0), dot(d, f.1), dot(d, f.2));
+        let lim = 0.4 * s;
+        let rad = dx.hypot(dy);
+        let k = if rad > lim { lim / rad } else { 1.0 };
+        add(b, add(add(mul(f.0, dx * k), mul(f.1, dy * k)), mul(f.2, dz.clamp(-0.5 * s, 0.5 * s))))
+    }
+
+    /// Deflection of a bushing glyph: 0 undeflected, 1 at the largest deflection or twist the glyph can show (radial
+    /// offset of 0.4 size, axial of 0.5 size, twist of 0.5 rad): the viewer tints the rubber by it.
+    pub fn bushing_strain(axis: [f64; 3], size: f64, a: Side, b: Side) -> f64 {
+        let f = frame(axis);
+        let d = sub(a.pos, b.pos);
+        let s = size.max(1e-12);
+        let radial = dot(d, f.0).hypot(dot(d, f.1)) / (0.4 * s);
+        let axial = dot(d, f.2).abs() / (0.5 * s);
+        let twist = (a.phase - b.phase).abs() / 0.5;
+        radial.max(axial).max(twist).clamp(0.0, 1.0)
     }
 
     /// Outline of a gear with `z` teeth and pitch radius `rp` about `c` in the plane of `f`,
@@ -1030,6 +1146,121 @@ pub mod glyph {
             let e = sub(pts[0], *pts.last().unwrap());
             let l = *len.last().unwrap() + dot(e, e).sqrt();
             assert!((l - exact).abs() / exact < 5e-3, "{l} vs {exact}");
+        }
+
+        fn side(pos: [f64; 3], phase: f64) -> Side {
+            Side { pos, phase }
+        }
+
+        /// Polylines of a tone, in order.
+        fn of_tone(v: &[Poly], tone: Tone) -> Vec<&Poly> {
+            v.iter().filter(|p| p.tone == tone).collect()
+        }
+
+        /// (min + max) / 2 of one coordinate of a polyline.
+        fn mid(p: &Poly, k: usize) -> f64 {
+            let lo = p.pts.iter().map(|q| q[k]).fold(f64::INFINITY, f64::min);
+            let hi = p.pts.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max);
+            0.5 * (lo + hi)
+        }
+
+        #[test]
+        fn glyph_kinds_of_the_new_components() {
+            assert_eq!(GlyphKind::of("rsda"), Some(GlyphKind::Rsda));
+            assert_eq!(GlyphKind::of("bushing"), Some(GlyphKind::Bushing));
+            assert_eq!(GlyphKind::of("screw"), Some(GlyphKind::Screw));
+            assert_eq!(GlyphKind::of("tsda"), None);
+            let g = Glyph::screw([0.0, 0.0, 1.0], 0.01);
+            assert_eq!((g.kind, g.pitch, g.body_frame), (GlyphKind::Screw, 0.01, false));
+        }
+
+        #[test]
+        fn rsda_spring_winds_with_the_relative_rotation() {
+            let g = Glyph::joint(GlyphKind::Rsda, [0.0, 0.0, 1.0]);
+            let spiral = |rel: f64| {
+                let v = polys(&g, [0.0, 0.0, 1.0], 0.05, side([0.0; 3], rel), side([0.0; 3], 0.0));
+                // the spring is the long Moving polyline
+                v.iter().find(|p| p.tone == Tone::Moving && p.pts.len() > 60).expect("spiral").pts.clone()
+            };
+            let (p0, p1) = (spiral(0.0), spiral(0.6));
+            // outer end fixed on the drum, inner end turned by the relative rotation, radii unchanged
+            assert!(sub(p0[0], p1[0]).iter().all(|d| d.abs() < 1e-12), "outer end moves");
+            let (e0, e1) = (p0.last().unwrap(), p1.last().unwrap());
+            let r0 = e0[0].hypot(e0[1]);
+            assert!((r0 - e1[0].hypot(e1[1])).abs() < 1e-12);
+            let turn = (e1[1].atan2(e1[0]) - e0[1].atan2(e0[0]) + 3.0 * PI).rem_euclid(TAU) - PI;
+            assert!((turn - 0.6).abs() < 1e-9, "inner end turned by {turn} rad");
+            // the spiral runs from the drum radius to the hub radius
+            assert!((p0[0][0].hypot(p0[0][1]) - 0.9 * 0.05).abs() < 1e-12);
+            assert!((r0 - 0.18 * 0.05).abs() < 1e-12);
+        }
+
+        #[test]
+        fn bushing_inner_sleeve_follows_the_relative_offset() {
+            let g = Glyph::joint(GlyphKind::Bushing, [0.0, 0.0, 1.0]);
+            let s = 0.05;
+            let at_off = |dx: f64| polys(&g, [0.0, 0.0, 1.0], s, side([dx, 0.0, 0.0], 0.0), side([0.0; 3], 0.0));
+            let centre = |v: &[Poly]| {
+                let m = of_tone(v, Tone::Moving);
+                (mid(m[0], 0), mid(m[0], 1))
+            };
+            let (cx, cy) = centre(&at_off(0.3 * s));
+            assert!((cx - 0.3 * s).abs() < 1e-12 && cy.abs() < 1e-12, "inner sleeve at ({cx}, {cy})");
+            // the deflection is limited to the room inside the outer sleeve (0.4 size)
+            let (cx, _) = centre(&at_off(5.0 * s));
+            assert!((cx - 0.4 * s).abs() < 1e-12, "limited offset {cx}");
+            // 36 rubber struts, stretched between the sleeves: undeflected they are radial and 0.5 size long
+            let v = at_off(0.0);
+            let rubber = of_tone(&v, Tone::Tick);
+            assert_eq!(rubber.len(), 36);
+            for p in &rubber {
+                assert!((dot(sub(p.pts[1], p.pts[0]), sub(p.pts[1], p.pts[0])).sqrt() - 0.5 * s).abs() < 1e-12);
+            }
+        }
+
+        #[test]
+        fn bushing_strain_grows_with_deflection_and_saturates() {
+            let (axis, s) = ([0.0, 0.0, 1.0], 0.05);
+            let strain = |dx: f64, ph: f64| bushing_strain(axis, s, side([dx, 0.0, 0.0], ph), side([0.0; 3], 0.0));
+            assert_eq!(strain(0.0, 0.0), 0.0);
+            assert!((strain(0.2 * s, 0.0) - 0.5).abs() < 1e-12);
+            assert!((strain(0.0, 0.25) - 0.5).abs() < 1e-12, "twist counts too");
+            assert_eq!(strain(10.0 * s, 0.0), 1.0);
+        }
+
+        #[test]
+        fn screw_nut_advances_with_the_slide_and_turns_with_the_rotation() {
+            let pitch = 0.01;
+            let g = Glyph::screw([0.0, 0.0, 1.0], pitch);
+            let s = 0.05;
+            let rel = 1.2;
+            // a nut turned by rel advances by pitch·rel/2π along the axis
+            let slide = pitch * rel / TAU;
+            let v = polys(&g, [0.0, 0.0, 1.0], s, side([0.0, 0.0, slide], rel), side([0.0; 3], 0.0));
+            let hexes: Vec<&Poly> = v.iter().filter(|p| p.tone == Tone::Moving && p.pts.len() == 7).collect();
+            assert_eq!(hexes.len(), 2, "two hexagon outlines");
+            let z = 0.5 * (mid(hexes[0], 2) + mid(hexes[1], 2));
+            assert!((z - slide).abs() < 1e-12, "nut at z = {z} vs {slide}");
+            // the nut is a closed hexagon of 0.9 size about the axis
+            for h in &hexes {
+                assert!(h.pts[0] == h.pts[6] || sub(h.pts[0], h.pts[6]).iter().all(|d| d.abs() < 1e-12));
+            }
+            // the rod is long enough to hold the nut after a long slide, and carries the helix of the thread
+            let far = polys(&g, [0.0, 0.0, 1.0], s, side([0.0, 0.0, 0.3], 0.0), side([0.0; 3], 0.0));
+            let thread = far.iter().find(|p| p.tone == Tone::Housing && p.pts.len() > 30).expect("thread");
+            let top = thread.pts.iter().map(|q| q[2]).fold(f64::NEG_INFINITY, f64::max);
+            assert!(top >= 0.3 + s - 1e-12, "rod ends at {top}");
+        }
+
+        #[test]
+        fn glyph_saved_before_the_pitch_existed_still_loads() {
+            let g = Glyph::coupling(GlyphKind::Gear, [0.0, 0.0, 1.0], [0.1, 0.2], [20, 40], false);
+            let mut j = serde_json::to_value(g).unwrap();
+            assert!(j.as_object_mut().unwrap().remove("pitch").is_some(), "the glyph writes its pitch");
+            let old: Glyph = serde_json::from_value(j).expect("glyph without pitch");
+            assert_eq!(old.pitch, 0.0);
+            assert_eq!(old.kind, GlyphKind::Gear);
+            assert_eq!(old.teeth, [20, 40]);
         }
 
         #[test]

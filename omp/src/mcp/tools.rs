@@ -252,6 +252,10 @@ fn canonical_tool_name(name: &str) -> &str {
     match name {
         "add_geom_feature" => "add_geometry_feature",
         "define_geom_interface" => "define_geometry_interface",
+        // pre-rename name, kept as a deprecated alias for one release
+        "cad_solidcraft_command" => "cad_brep_command",
+        // pre-rename name (evidence packs), kept as a deprecated alias for one release
+        "certify_model" => "attest_model",
         _ => name,
     }
 }
@@ -297,13 +301,17 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "interface_a": st("only connections at this interface of a"), "interface_b": st("only connections at this interface of b")}), &["a"])),
         t("set_connection_points", Edits, "Set explicit polyline bend points [[x, y], ...] on an existing connection to route it with clean 90° horizontal/vertical turns around boxes or crossings. Pass an empty list [] to clear bend points back to a direct line.",
             obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a (optional when only one connection joins a and b)"), "interface_b": st("interface of b (optional when only one connection joins a and b)"), "points": json!({"type": "array", "description": "ordered bend points [[x, y], ...] in canvas units from a toward b (empty [] clears bend points)", "items": {"type": "array", "items": {"type": "number"}}})}), &["a", "b", "points"])),
-        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*). The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
+        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family, buckling = linear buckling load factors and modes of the applied loads), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*), explicit-integrator mass lumping (explicit_lumping, explicit_ck, explicit_cr), periodic steady-state auto-stop (auto_stop_periodic, periodic_*), state checkpoint restart_file / save_checkpoint_file. The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
-                "kind": st("transient | static | modal | frequency | dc_sweep (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
-                "integrator": st("euler_linearized | euler_implicit | hht | newmark"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
+                "kind": st("transient | static | modal | frequency | dc_sweep | buckling (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
+                "integrator": st("euler_linearized | euler_implicit | hht | newmark | leapfrog | euler_explicit | euler_semi_implicit"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
                 "gravity": json!({"type": "array", "items": {"type": "number"}, "description": "[gx, gy, gz] m/s²"}), "max_iters": int("Newton iterations"), "tol": nu("solver tolerance"),
-                "n_modes": int("number of modes (modal)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"),
-                "f_min": nu("sweep start [Hz]"), "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
+                "n_modes": int("number of modes (modal) or of buckling load factors (buckling)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"), "static_continuation": st("load_control | arc_length (static: arc-length / Riks continuation past limit points; the applied loads and gravity are scaled by a load factor from 0 to arc_lambda_end, channel 'study / load factor')"), "arc_lambda_end": nu("arc-length: final load factor (default 1)"), "arc_dlambda": nu("arc-length: load factor increment of the first step (default 0.1)"), "arc_steps": int("arc-length: maximum number of steps (default 100)"),
+                "f_min": nu("sweep start [Hz]"),  "explicit_lumping": bo("explicit integrators (leapfrog, explicit Euler, semi-implicit Euler): diagonal mass lumping"), "explicit_ck": nu("diagonal lumping penalty stiffness ck [N/m] (> 0, default 1000; rotations ck/4 N·m/rad) of every joint, attachment and partially fixed single-node support: much larger than the stiffness it holds, below 4·m/dt² for the lightest mass it acts on; fully fixed nodes are exact"), "explicit_cr": nu("diagonal lumping penalty damping cr [N·s/m] (>= 0, default 0) on the constraint velocity"),
+                "auto_stop_periodic": bo("transient: stop once the channels repeat from cycle to cycle (needs periodic_period)"), "periodic_period": nu("cycle period T [s] for the periodic steady-state stop (> 0)"),
+                "periodic_tol": nu("max relative cycle-to-cycle change (default 1e-3)"), "periodic_min_cycles": int("cycles to complete before the stop may trigger (default 3)"),
+                "restart_file": st("path of a .omps state checkpoint to start from ('' clears)"), "save_checkpoint_file": st("path to write a .omps state checkpoint at the end of the run ('' clears)"),
+                "f_max": nu("sweep end [Hz]"), "n_freq": int("sweep points"), "freq_log": bo("logarithmic spacing"), "loss_factor": nu("structural loss factor η"),
                 "contact_method": st("smc | nsc"), "contact_model": st("hertz | hooke | flores | coulomb"), "multicore": st("auto | on | off"), "threads": int("OpenMP threads (0 = all)"),
                 "collision_envelope": nu("m (0 = automatic: NSC half the smallest half dimension of each body, at most 0.03; SMC none)"), "collision_margin": nu("m (0 = automatic: 2 % of the smallest half dimension of each body, at most 0.01)"), "stiff_contact": bo("SMC contact Jacobians in the implicit integration (stable for stiff contacts at large steps; needs a direct solver; impacts lose restitution through numerical damping at coarse steps)"),
                 "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-15"), "circuit_sw_points": nu("circuit steps per switching period"),
@@ -325,22 +333,34 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active cases)"}), "query": st("only report channels / spectra whose component or name contains this text"), "max_channels": int("most channels reported per case (default 24)"), "timeout_s": nu("stop after this many seconds (default 900)")}), &[])),
         t("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[])),
+        t("fatigue_analysis", ReadOnly, "Fatigue life of any channel of the last run treats the channel as a stress history [Pa] (stress = scale * channel + offset) and returns the damage, life and cycle statistics. Methods: 'rainflow' (ASTM E1049 rainflow + S-N + Palmgren-Miner, time domain), 'dirlik', 'narrow_band' and 'tovo_benasciutti' (spectral, from the Welch PSD of the channel) and 'steinberg' (three-band random vibration, needs z_allow and natural_frequency). The S-N curve is Basquin sigma_a = sf (2N)^b with an optional endurance limit se and mean-stress correction. Life monitor components (ctl_life_*) do the same inside a model.",
+            obj(json!({"channel": st("'Component | channel' of the signal, e.g. 'Cantilever | force'"), "case": int("case index (default: the first case with results)"), "method": st("rainflow (default), dirlik, narrow_band, tovo_benasciutti or steinberg"), "scale": nu("stress [Pa] per channel unit (default 1)"), "offset": nu("stress offset [Pa] (default 0)"), "t_skip": nu("ignore the first t_skip seconds (default 0)"), "gate": nu("rainflow hysteresis gate [Pa] (default 0)"), "sf": nu("Basquin fatigue strength coefficient [Pa] (default 900e6)"), "b": nu("Basquin exponent, negative (default -0.09)"), "su": nu("ultimate strength [Pa] (for the Goodman / Gerber correction)"), "se": nu("endurance limit [Pa] (0 = none)"), "mean_correction": st("none (default), goodman, gerber, soderberg or morrow"), "psd_segments": int("Welch segments for the spectral methods (default 8)"), "f_min": nu("lower band limit [Hz]"), "f_max": nu("upper band limit [Hz]"), "z_allow": nu("Steinberg allowable amplitude Z [signal unit * scale] (default 1e-3)"), "n_ref": nu("Steinberg reference cycles (default 2e7)"), "steinberg_b": nu("Steinberg exponent (default 6.4)"), "natural_frequency": nu("Steinberg natural frequency [Hz]")}), &["channel"])),
+        t("map_field", Files, "Map nodal fields between two non-matching volume meshes (.vtu from export_results, or .msh/.inp/.vtk): nearest | consistent (shape-function, exact for linear fields) | conservative_l2 | conservative_lumped (exact tet-tet supermesh; integral conserved to round-off) | rbf (Wendland C2 + linear polynomial). Reports integrals before/after, conservation error, uncovered volumes; optional output .vtu on the target mesh.",
+            obj(json!({"source": st("source .vtu (mesh with point data)"), "target": st("target mesh file"), "field": st("field to map (default: all scalar and vector point arrays)"), "method": st("nearest | consistent | conservative_l2 (default) | conservative_lumped | rbf"), "rbf_radius": nu("RBF support radius [m]"), "output": st("write the mapped fields on the target mesh to this .vtu")}), &["source", "target"])),
+        t("field_calculator", Files, "Evaluate an expression over the fields of a .vtu (scalar, vector, tensor point arrays; cell arrays averaged to nodes): + - * / ^, grad, div, curl, laplacian, mag, dot, cross, u.x, T.xy, trace, det, sym, dev, i1..i3, vonmises, eig1..3, qcrit, lambda2, constants pi, x, y, z. Returns statistics; optional output .vtu.",
+            obj(json!({"path": st(".vtu file"), "expression": st("e.g. mag(curl(u)) or qcrit(grad(u))"), "name": st("result name (default result)"), "output": st("write all fields plus the result to this .vtu")}), &["path", "expression"])),
+        t("vortex_cores", Files, "Q-criterion and lambda-2 vortex identification. From a .vtu with a velocity vector (exact per-tet gradients, mode elements | nodes) or, with source 'cfd', from the 3D volume frame of a CFD domain of the last results (solid cells ignored). Returns Q and lambda-2 ranges, vorticity, core volume and fraction.",
+            obj(json!({"path": st(".vtu file (omit for source cfd)"), "source": st("'cfd' to use the last run's CFD volume output"), "case": int("case index (cfd)"), "domain": st("CFD domain name filter"), "frame": int("CFD frame (default last with a volume)"), "velocity": st("vector array name (default velocity | u | U | vel)"), "mode": st("elements (default) | nodes"), "q_threshold": nu("core threshold [1/s^2]"), "q_fraction": nu("threshold as fraction of max Q"), "output": st("write Q, lambda2, vorticity, vortex_core to this .vtu")}), &[])),
+        t("probe_line", ReadOnly, "Sample a scalar field (or a vector component such as u.y) of a .vtu along a line; with exact (default) also the exact piecewise-linear line integral through the mesh.",
+            obj(json!({"path": st(".vtu file"), "field": st("array name or u.x"), "start": json!({"type": "array", "items": {"type": "number"}, "description": "[x, y, z] m"}), "end": json!({"type": "array", "items": {"type": "number"}, "description": "[x, y, z] m"}), "n": int("samples (default 50, max 2000)"), "exact": bo("also the exact line integral (default true)")}), &["path", "field", "start", "end"])),
+        t("diff_cases", Files, "Difference of the fields of two .vtu cases on the mesh of A (B is mapped first if its mesh differs; identical meshes give an exact node-wise difference). Reports L1, L2, Linf, relative L2 and the location of the maximum per field.",
+            obj(json!({"a": st("case A .vtu"), "b": st("case B .vtu"), "field": st("field (default: all common scalars)"), "method": st("mapping when the meshes differ (default consistent)"), "output": st("write <field>_diff on the mesh of A to this .vtu")}), &["a", "b"])),
         t("get_mag_field_summary", ReadOnly, "Structured JSON magnetics summary of the last run: peak |B|, stored energy / co-energy, winding flux linkages and inductances, core / eddy / copper losses, electromagnetic forces and torques, permanent-magnet demagnetization margins, 0D reluctance branch operating points, harmonic MQS spectrum peaks, and per-region field statistics (2D planar, axisymmetric, and 3D domains).",
             obj(json!({"case": int("case index (default: all cases with magnetics results)"), "domain": st("optional substring filter on domain / component name"), "frame": int("optional frame index (default: last frame)")}), &[])),
-        t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples.", physics_words())),
-            obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)")}), &[])),
+        t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples. Filter by complexity (simple, intermediate, advanced) and dim (0D, 1D, 2D, 3D).", physics_words())),
+            obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)"), "complexity": st("only examples of this complexity: simple | intermediate | advanced"), "dim": st("only examples with this model dimension: 0D | 1D | 2D | 3D (an example may have several, e.g. 0D+3D)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json, .ompr, .vtkhdf, .h5, or .hdf5, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
         t("save_model", Files, "Save the model to a .json file, or to a compressed HDF5/VTKHDF .ompr file together with the last results (with_results).", obj(json!({"path": st("file path (default: the file the model came from)"), "with_results": bo("store the results too (.ompr)")}), &[])),
-        t("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), or standard SPICE3 netlist ('spice', .cir; does not require running the study first).",
+        t("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA / 3D formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), standard SPICE3 netlist ('spice', .cir; does not require running the study first), binary glTF 2.0 3D scene ('glb', .glb; KHR transmission / IOR / emissive strength and textures of the component materials), self-contained offline WebGL2 HTML 3D viewer ('html3d', .html), or animated OpenUSD text scene for Omniverse / Blender / Houdini ('usda', .usda; time-sampled meshes, UsdPreviewSurface materials, camera; also works for a model without results). Texture files of 'glb' / 'usda' must lie inside the model's folder.",
             obj(json!({
-                "path": st("destination file path (extension .csv, .vtu, .pvd, .vtkhdf, .h5, .hdf5, .s1p, .s2p, or .cir)"),
-                "format": st("export format: 'csv', 'vtu', 'hdf5', 'touchstone', or 'spice' (optional: inferred from path extension)"),
-                "case": int("case index (CSV default: all cases; VTU / Touchstone / SPICE default: 0)"),
+                "path": st("destination file path (extension .csv, .vtu, .pvd, .vtkhdf, .h5, .hdf5, .s1p, .s2p, .cir, .glb, .html, or .usda)"),
+                "format": st("export format: 'csv', 'vtu', 'hdf5', 'touchstone', 'spice', 'glb', 'html3d', or 'usda' (optional: inferred from path extension)"),
+                "case": int("case index (CSV default: all cases; VTU / Touchstone / SPICE / GLB / HTML3D default: 0)"),
                 "channels": json!({"type": "array", "items": {"type": "string"}, "description": "CSV: optional channel/curve/spectrum name filters"}),
-                "source": st("VTU: spatial field source ('auto', 'fe', 'mag3d', 'mag2d', 'cfd', 'field')"),
-                "frame": int("VTU: frame or frequency index (default: last frame, or 0 for complex fields)"),
+                "source": st("VTU: spatial field source ('auto', 'fe', 'mag3d', 'mag2d', 'cfd', 'field', 'pde' = pde_field_2d)"),
+                "frame": int("VTU / GLB / HTML3D: frame or frequency index (default: last frame, or 0 for complex fields)"),
                 "domain": st("VTU: optional component / domain name filter"),
                 "all_frames": bo("VTU: export all frames as <stem>_NNNN.vtu plus a ParaView .pvd collection (default false)"),
                 "z0": nu("Touchstone: reference impedance Z0 in Ohms (default 50)"),
@@ -354,7 +374,28 @@ fn build_defs() -> Vec<ToolDef> {
                 "ref_channel": st("Touchstone: reference denominator channel so H = out / ref"),
                 "reciprocal": bo("Touchstone: assume S12 = S21 in 2-port mode (default false)"),
                 "include_analysis": bo("SPICE: emit .OP/.TRAN/.AC/.DC study directive (default true)"),
-                "include_node_map": bo("SPICE: emit node-connectivity header comments (default true)")
+                "include_node_map": bo("SPICE: emit node-connectivity header comments (default true)"),
+                "animate": bo("GLB / HTML3D: embed morph-target keyframe animation across frames (default false)"),
+                "max_frames": int("GLB / HTML3D: maximum animation frames when animate=true (default 24)"),
+                "frames": json!({"type": ["string", "integer", "object"], "description": "USDA: 'all' (default), 'last', a frame index, or {first, last, step} (indices, inclusive)"}),
+                "camera": json!({"description": "USDA: the camera of the scene, as render_view: 'fit' (default), or an object {eye, target, up, fov, ortho}"}),
+                "width": int("USDA: image width [px] that gives the aspect of the camera (default 1600)"),
+                "height": int("USDA: image height [px] (default 900)"),
+                "fps": nu("USDA: time codes per second (default: from the frame times, else 24)"),
+                "lights": bo("USDA: write a dome and a distant light (default true)"),
+                "displacement_scale": nu("GLB / HTML3D: deformation amplification factor (default 1.0)"),
+                "colormap": st("GLB / HTML3D: scalar field colormap ('turbo', 'viridis', 'coolwarm', 'plasma', default 'turbo')"),
+                "title": st("HTML3D: optional viewer page title (default: project name)")
+            }), &["path"])),
+        t("export_fmu", Files, "Write the open model as a Co-Simulation FMU (a .fmu file, FMI 2.0 or 3.0) that other tools can import: the live controls of the model (actuators, sources, heat sources, set-points, ...: the inputs of the real-time mode) become input variables, its result channels ('Component | channel', as in get_results) become outputs, and its case parameters become parameters (a drop-down case parameter becomes a String parameter). The FMU advances the model by the study step of the transient study per internal step; communication steps must be multiples of it. The model must have a Transient study. The FMU also needs the omp-fmu shared library (cargo build --release -p omp-fmu, or OMP_FMU_LIB): without it the file holds the description and resources only, and the result says so.",
+            obj(json!({
+                "path": st("destination file, ending in .fmu (the folder must exist)"),
+                "version": json!({"type": ["string", "integer"], "description": "FMI version: 2 or 3 (default 2)"}),
+                "case": int("case of the model to export (default 0): its case-parameter values are the start values of the FMU's parameters"),
+                "inputs": json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "live controls to expose as inputs, named 'Component | label' as in the real-time mode (default: all). A list, or one text with ';' between the names"}),
+                "outputs": json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "result channels to expose as outputs, named 'Component | channel' (default: all, at most 1000). A list, or one text with ';' between the names"}),
+                "params": json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "case parameters to expose as parameters (default: all; an empty list exposes none)"}),
+                "model_identifier": st("modelIdentifier = the file name of the library inside the FMU (default: the model name made of letters, digits and _)")
             }), &["path"])),
         t("list_geometries", ReadOnly, "List every shared GeometryAsset in the model (id, name, dimension, feature summary, regions, interfaces, meshing settings, and which components bind each asset). Use get_geometry for all features, selector details, and node IDs.",
             obj(json!({}), &[])),
@@ -376,10 +417,12 @@ fn build_defs() -> Vec<ToolDef> {
                 "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m (default [0, 0, 0])"}),
                 "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg (default [0, 0, 0])"})
             }), &[])),
-        t("import_geometry", Files, "Import a CAD, mesh, or points file from disk into a new GeometryAsset (or append an import feature to an existing asset when 'asset' is given). Supports STEP/IGES/BREP/STL/OBJ (SurfaceImport / ShellMeshImport), .msh/.inp/.vtk (VolumeImport), and .csv (PointsCsv).",
+        t("import_geometry", Files, "Import a CAD, mesh, or points file from disk into a new GeometryAsset (or append an import feature to an existing asset when 'asset' is given). Supports STEP/IGES/BREP/STL/OBJ (SurfaceImport / ShellMeshImport), volume meshes and FE decks .msh (Gmsh), .inp (Abaqus / CalculiX), .bdf / .nas (Nastran), .dat (Abaqus / generic deck), .node / .ele (TetGen) and .vtk / .vtu (VolumeImport), and .csv (PointsCsv).",
             obj(json!({
                 "path": st("file path on disk to import (alias: import_path)"),
                 "asset": geom_ref("optional existing geometry asset id or name to append the import feature to (omit to create a new asset)"),
+                "apply_deck": bo("Nastran / Abaqus deck: also create the fixed supports and forces of the deck and set the material of the FE part named in 'part'"),
+                "part": st("FE part (name or id) the deck is applied to; it is bound to the imported geometry if it has none"),
                 "name": st("unique asset name (when creating a new asset) or feature name (when appending to 'asset')"),
                 "dim": st("1D | 2D | 3D (for new asset; default inferred from file extension or import_kind)"),
                 "import_kind": st("optional import kind override: surface | volume | shell | points"),
@@ -419,7 +462,7 @@ fn build_defs() -> Vec<ToolDef> {
                 "selector": json!({"type": "object", "description": "single selector object (same schema as 'selectors' items)"}),
                 "surface_only": bo("restrict selection to boundary surface (default true, false for Volume)"),
                 "frame_axis": json!({"type": "array", "items": {"type": "number"}, "description": "optional [x, y, z] frame axis direction"}),
-                "domain": st("optional default domain: Mech | Heat | Fluid | Acoustic | Electric | Gas | Shaft | Vehicle | Signal | Refrigerant | Valvetrain"),
+                "domain": st("optional default domain: Mech | Heat | Fluid | Acoustic | Electric | Gas | Shaft | Vehicle | Signal | Refrigerant | Valvetrain | Liquid | Duct"),
                 "add_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to force-include via NodeOverride (inspect IDs with get_geometry)"}),
                 "remove_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to exclude via NodeOverride"}),
                 "add_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional [[x, y, z], ...] m points snapped to nearest boundary node and added via NodeOverride"}),
@@ -436,6 +479,7 @@ fn build_defs() -> Vec<ToolDef> {
                 "growth": nu("mesh size growth rate (>= 1.0)"),
                 "auto_refine": bo("automatic curvature/feature refinement and adaptive retry"),
                 "crease_angle": nu("surface crease angle [deg]"),
+                "ext": json!({"type": "object", "description": "extended mesh options (replaces the stored ones; {} clears them). Keys, all optional: sizing {h_max [m], h_min [m], growth, curvature_angle_deg (one element per this normal angle), crease_deg, proximity_cells (elements across a gap), singular_corners (grade towards re-entrant corners/edges as r^(1-mu/2)), singular_h_tip [m], max_passes} - Tri3/Tet4 meshes, refined by longest-edge bisection; inflation {first_height [m], total_thickness [m], growth, layers, collision_fraction, wall [selectors on the boundary; empty = whole boundary]} - Tri3/Quad4/Tet4/Hex8; vtopo {min_size, groups [[selectors]]}; periodic [{name, src [selectors], dst [selectors], transform {type: Translation, d} or {type: Rotation, point, axis, angle_deg}, tol}]; sweep {profile_asset, path {type: Line, dir} | {type: Revolve, point, axis, angle_deg} | {type: Polyline, pts}, layers, grading}. Selectors: {type: Plane, point, normal, tol}, {type: Box, min, max}, {type: Sphere, center, r}, {type: All}, ..."}),
                 "case": int("case index for evaluating parametric dimensions (default 0)"),
                 "timeout_s": nu("stop meshing after this many seconds (default 60)")
             }), &["asset"])),
@@ -462,11 +506,238 @@ fn build_defs() -> Vec<ToolDef> {
                 "x": nu("map x of the placed instance centre"),
                 "y": nu("map y of the placed instance centre")
             }), &["name"])),
+        // ---- Parametric CAD & Assemblies + Prep ----
+        t("cad_create_sketch", Edits, "Create a 2D parametric Sketch2D on a CAD part inside a project AssemblyAsset (creating the assembly/part if needed) with initial entities (point, line, circle, arc, rect, polygon, spline) or imported ASCII DXF.",
+            obj(json!({
+                "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
+                "part": st("part id or name (optional: defaults to existing single part or creates 'part_1')"),
+                "name": st("sketch name (default: 'Sketch_<id>')"),
+                "plane": st("embedding plane: XY | XZ | YZ | Custom (default XY)"),
+                "offset": nu("plane offset along normal [m] (default 0)"),
+                "origin": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane origin [x, y, z] [m]"}),
+                "x_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local X axis"}),
+                "y_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local Y axis"}),
+                "params": json!({"type": "object", "description": "optional initial named sketch parameters {name: value}"}),
+                "entities": json!({"type": "array", "items": {"type": "object"}, "description": "initial 2D entities: {type: 'point'|'line'|'circle'|'arc'|'rect'|'polygon'|'spline', construction?: bool, ...} in meters (arc angles in rad or start_deg/end_deg)"}),
+                "dxf": st("optional inline ASCII DXF text to import entities from"),
+                "dxf_path": st("optional path to an ASCII DXF file on disk")
+            }), &[])),
+        t("cad_sketch_constraint", Edits, "Add geometric/dimensional constraints (Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg) to a CAD sketch and run the Levenberg-Marquardt solver, returning DOF, status, and residual.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "part": st("part id or name (optional if only one part exists)"),
+                "sketch_id": int("sketch id (optional if part has only one sketch)"),
+                "params": json!({"type": "object", "description": "optional named sketch parameter updates {name: value} before solving"}),
+                "constraints": json!({"type": "array", "items": {"type": "object"}, "description": "constraints to add: [{type: 'Fixed'|'Coincident'|'Horizontal'|'Vertical'|'Parallel'|'Perpendicular'|'Tangent'|'Concentric'|'Equal'|'Midpoint'|'Symmetric'|'Distance'|'HorizontalDist'|'VerticalDist'|'Length'|'Radius'|'Diameter'|'AngleDeg', ...}]"}),
+                "constraint": json!({"type": "object", "description": "single constraint object (same schema as constraints items)"}),
+                "max_iters": int("maximum LM solver iterations (default 100)"),
+                "tol": nu("residual convergence tolerance (default 1e-9)")
+            }), &[])),
+        t("cad_add_feature", Edits, "Add a 3D parametric CAD feature (Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean) to a part timeline and evaluate persistent topological faces/edges and exact polyhedral mass properties.",
+            obj(json!({
+                "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
+                "part": st("part id or name (optional: defaults to existing single part or creates 'part_1')"),
+                "name": st("optional feature name"),
+                "kind": st("feature kind: Extrude | Revolve | Sweep | Loft | Box | Cylinder | Sphere | Cone | Shell | Fillet | Chamfer | LinearPattern | CircularPattern | Mirror | Hole | Boolean"),
+                "op": st("combination op for generative features: Add | Cut | Intersect | NewBody (default Add if solid exists, else NewBody)"),
+                "params": json!({"type": "object", "description": "feature parameters (SI meters, degrees for angles; DimValue fields accept numbers, parameter names, or arithmetic expressions)"}),
+                "part_params": json!({"type": "object", "description": "optional part parameter updates {name: value} before evaluating"}),
+                "density": nu("density [kg/m³] for mass properties when no material is assigned (default 7850)")
+            }), &["kind"])),
+        t("cad_import_assembly", Files, "Import a URDF, 3MF, STL, or OBJ file from disk into project.assemblies, returning parts, instances, joints, and assembly bounding box.",
+            obj(json!({
+                "path": st("path to .urdf, .xml, .3mf, .stl, or .obj file on disk"),
+                "name": st("optional override name for the imported assembly"),
+                "format": st("optional format override: urdf | 3mf | stl | obj (inferred from file extension)"),
+                "fixed": bo("for single-part STL/OBJ imports, mark the placed instance fixed in space (default false)")
+            }), &["path"])),
+        t("cad_define_joint", Edits, "Add or update a kinematic AssemblyJoint (any of the 17 OMP/Chrono joint families plus optional limits and motor) between two part instances (or ground) in a CAD assembly.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "id": st("optional unique joint id (default: generated)"),
+                "name": st("optional display name (default: id)"),
+                "kind": st("joint kind: Fixed | Revolute | Prismatic | Cylindrical | Spherical | Planar | RevPrismatic | PointOnLine | PointOnPlane | Parallel | Orthogonal | Distance | Universal | Screw | Gear | RackPinion | Generic6Dof"),
+                "part_a": st("parent part instance id (omit or pass 'ground'/'world' to attach to world ground)"),
+                "part_b": st("child/moving part instance id"),
+                "frame_origin": json!({"type": "array", "items": {"type": "number"}, "description": "world-space joint origin [x, y, z] [m] (default [0, 0, 0])"}),
+                "axis": json!({"type": "array", "items": {"type": "number"}, "description": "world-space primary joint axis [x, y, z] (default [0, 0, 1])"}),
+                "axis_b": json!({"type": "array", "items": {"type": "number"}, "description": "optional secondary axis (Universal shaft B or RackPinion rack direction)"}),
+                "distance": nu("Distance joint separation along Z [m]"),
+                "pitch": nu("Screw joint thread pitch [m/rev]"),
+                "ratio": nu("Gear kinematic ratio omega_A / omega_B"),
+                "radius_a": nu("Gear primitive radius A [m]"),
+                "radius_b": nu("Gear primitive radius B [m]"),
+                "radius": nu("RackPinion pinion pitch radius [m]"),
+                "lock_t": json!({"type": "array", "items": {"type": "boolean"}, "description": "Generic6Dof translational lock flags [cx, cy, cz]"}),
+                "lock_r": json!({"type": "array", "items": {"type": "boolean"}, "description": "Generic6Dof rotational lock flags [crx, cry, crz]"}),
+                "limits": json!({"type": "array", "items": {"type": "number"}, "description": "optional [min, max] limits [rad] (revolute) or [m] (prismatic)"}),
+                "motor": json!({"type": "object", "description": "optional joint motor: {kind: 'rotational'|'linear', mode: 'Angle'|'Speed'|'Torque'|'Position'|'Force', value: number}"}),
+                "offset_param": st("optional named parameter driving the joint offset")
+            }), &["kind", "part_b"])),
+        t("cad_migrate_assembly_joints", ReadOnly, "Run the Mate-to-Chrono Migration Wizard on a CAD assembly, returning OMP joint mappings, spatial Grübler-Kutzbach mobility DOF M, over-constraint/free-floating diagnostics, warnings, and auto-fix suggestions.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)")
+            }), &[])),
+        t("cad_expose_parameter", Edits, "Expose a CAD part or sketch parameter into AssemblyAsset::exposed_params and Project::cases.params (CaseParam) for sweeps, optimization, and UQ.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "part": st("part id or name"),
+                "param_name": st("parameter name on the CAD part or one of its sketches"),
+                "exposed_name": st("optional case parameter name (default: param_name)"),
+                "value": nu("optional parameter value (defaults to existing part/sketch value)"),
+                "unit": st("unit text (default: existing unit or 'm')"),
+                "min": nu("optional lower bound"),
+                "max": nu("optional upper bound")
+            }), &["part", "param_name"])),
+        t("cad_assign_material", Edits, "Assign a MaterialDef (project material or a library material: built-in preset or installed package) to a CAD part and/or instance, and optionally sync resolved properties to matching project components.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "material": st("material id or name (searches project materials, then the library of built-in presets and installed material packages, e.g. 'steel_s355', 'al_6061_t6', 'ti_6al_4v')"),
+                "part": st("CAD part id or name to assign material_id on"),
+                "instance": st("optional CAD part instance id to set material_override on"),
+                "sync_components": bo("also apply resolved material properties to matching components in the project (default true)"),
+                "temperature_k": nu("evaluation temperature [K] for synced properties (default 293.15)")
+            }), &["material"])),
+        t("cad_convert_to_model", Edits, "Convert a CAD AssemblyAsset in project.assemblies into live OMP body, joint, and motor_* components with exact polyhedral mass/inertia from assigned materials, wired connections, and clean model-map layout.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "default_density": nu("fallback density [kg/m³] for parts without an assigned material (default 7850)"),
+                "clear_existing": bo("clear existing project components and connections before converting (default false)"),
+                "arrange": bo("run arrange_layout on the model map after conversion (default true)")
+            }), &[])),
+        t("cad_measure_interference", ReadOnly, "Evaluate all part instances in a CAD assembly and run exact broad-phase AABB + Möller triangle-triangle interference and surface clearance analysis.",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "only_intersecting": bo("return only intersecting pairs (default false)")
+            }), &[])),
+        t("cad_prep", Edits, "Run CAD simulation-prep operations on a part solid: heal_mesh (vertex welding & watertightness), defeature_solid (small faces/fillets/slivers), extract_midsurface (thin-wall shell), extract_beam_centerline (1D beam PCA + section inertia), or extract_fluid_volume (CFD enclosure / internal cavity).",
+            obj(json!({
+                "assembly": st("assembly name (optional if only one assembly exists)"),
+                "part": st("part id or name"),
+                "op": st("prep operation: heal_mesh | defeature_solid | extract_midsurface | extract_beam_centerline | extract_fluid_volume"),
+                "weld_tol": nu("heal_mesh: vertex weld tolerance [m] (default 1e-6)"),
+                "min_face_area": nu("defeature_solid: minimum face area threshold [m²] (default 1e-6)"),
+                "max_fillet_radius": nu("defeature_solid: maximum fillet radius to remove [m] (default 0.002)"),
+                "sliver_aspect": nu("defeature_solid: maximum triangle aspect ratio before collapsing (default 20)"),
+                "max_thickness": nu("extract_midsurface: maximum wall thickness [m] (default 0.02)"),
+                "fluid_mode": st("extract_fluid_volume: enclosure | internal_cavity (default enclosure)"),
+                "pad_neg": json!({"type": "array", "items": {"type": "number"}, "description": "extract_fluid_volume (enclosure): negative XYZ padding [m] (default [0.2, 0.2, 0.2])"}),
+                "pad_pos": json!({"type": "array", "items": {"type": "number"}, "description": "extract_fluid_volume (enclosure): positive XYZ padding [m] (default [0.5, 0.2, 0.2])"}),
+                "cap_faces": json!({"type": "array", "items": {"description": "extract_fluid_volume (internal_cavity): face IDs [{feature_id, tag}] or 'feature_id:tag'"}}),
+                "apply": bo("write healed/defeatured/fluid solid back into the assembly (default false)")
+            }), &["part", "op"])),
+        t("cad_brep_command", Edits, "Execute a parametric B-rep CAD command (solid.box, solid.cylinder, solid.sphere, sketch.create, sketch.rect, sketch.finish, solid.extrude, solid.fillet, solid.chamfer, solid.shell, parameters.add, parameters.change, file.export_step, etc.) on an assembly's embedded B-rep CAD document.",
+            obj(json!({
+                "assembly": st("assembly name (created if missing)"),
+                "command": st("CAD command id (e.g. solid.box, parameters.add, file.export_step)"),
+                "params": json!({"type": "object", "description": "JSON parameters object passed to the CAD session"})
+            }), &["assembly", "command"])),
+        // ---- Unified Materials & Lookup Tables ----
+        t("manage_materials", Edits, "Manage unified multiphysics engineering materials: list_builtins (the material library: the built-in presets and the materials of installed material packages), list project materials, add_builtin, add_custom, eval at operating state (T, freq, H, wavelength), or assign_to_component.",
+            obj(json!({
+                "action": st("list_builtins | list | add_builtin | add_custom | eval | assign_to_component"),
+                "id": st("material id or name (for add_builtin, add_custom, eval, assign_to_component)"),
+                "name": st("human-readable material name (for add_custom)"),
+                "category": st("category filter (list_builtins) or category for add_custom: StructuralAlloy | Polymer | PcbPackaging | OpticalGlass | CoolantFluid | PhaseChange | Magnetic | Semiconductor | Composite | Custom"),
+                "query": st("substring search filter for list_builtins / list"),
+                "description": st("description for add_custom"),
+                "material": json!({"type": "object", "description": "optional full MaterialDef JSON object for add_custom"}),
+                "props": json!({"type": "object", "description": "property values/laws for add_custom (SI): rho [kg/m³], youngs/E [Pa], poisson/nu [-], yield_stress [Pa], hardening_modulus [Pa], k_th/k [W/(m·K)], cp [J/(kg·K)], alpha_cte [1/K], emissivity [-], sigma_el [S/m], eps_r [-], tan_delta [-], mu_r [-], br_remanence [T], n_refractive [-], sellmeier [B1,B2,B3,C1,C2,C3], dn_dt [1/K], steinmetz [ks,alpha,beta], curie_temp [K]"}),
+                "prop": st("single property name to evaluate for action='eval' (omit to resolve all properties)"),
+                "t_k": nu("evaluation temperature [K] (default 293.15)"),
+                "t_c": nu("evaluation temperature [°C] (overrides t_k when given)"),
+                "freq": nu("evaluation frequency [Hz] (default 0)"),
+                "h_field": nu("magnetic field |H| [A/m] (default 0)"),
+                "strain": nu("equivalent strain [-] (default 0)"),
+                "strain_rate": nu("equivalent strain rate [1/s] (default 0)"),
+                "wavelength_nm": nu("optical wavelength [nm] (default 587.5618)"),
+                "component": comp_ref("target component id or name for assign_to_component")
+            }), &["action"])),
+        t("manage_tables", Edits, "Manage first-class 1D/2D/3D engineering lookup tables (TableAsset with Linear, Akima, or monotonic PCHIP cubic interpolation and analytical gradients): list, add_1d, add_2d, import_csv, eval, or from_doe.",
+            obj(json!({
+                "action": st("list | add_1d | add_2d | import_csv | eval | from_doe"),
+                "name": st("unique table name"),
+                "description": st("optional table description"),
+                "axis_name": st("1D axis name (for add_1d)"),
+                "axis_unit": st("1D axis unit (for add_1d)"),
+                "coords": json!({"type": "array", "items": {"type": "number"}, "description": "1D breakpoints (add_1d) or evaluation query coordinates [x, ...] (eval)"}),
+                "axis0": json!({"type": "object", "description": "2D row axis {name, unit?, coords: [...]}"}),
+                "axis1": json!({"type": "object", "description": "2D column axis {name, unit?, coords: [...]}"}),
+                "values": json!({"type": "array", "description": "table values (flat row-major numbers, or 2D array of rows for add_2d)"}),
+                "value_unit": st("unit of table output values"),
+                "interp": st("interpolation scheme: linear | akima | monotonic_cubic (pchip) (default linear)"),
+                "extrap": st("extrapolation mode: clamp | linear | error (default clamp)"),
+                "csv": st("inline CSV/TSV text (for import_csv)"),
+                "path": st("path to CSV/TSV file on disk (for import_csv)"),
+                "csv_mode": st("import_csv mode: 1d | 2d_grid | scattered (default 1d)"),
+                "x_col": int("import_csv (1d): x column index (default 0)"),
+                "y_col": int("import_csv (1d): y column index (default 1)"),
+                "axis_cols": json!({"type": "array", "items": {"type": "integer"}, "description": "import_csv (scattered): 1..=3 axis column indices"}),
+                "val_col": int("import_csv (scattered): output value column index"),
+                "axis0_name": st("import_csv (2d_grid): row axis name"),
+                "axis0_unit": st("import_csv (2d_grid): row axis unit"),
+                "axis1_name": st("import_csv (2d_grid): column axis name"),
+                "axis1_unit": st("import_csv (2d_grid): column axis unit"),
+                "axis_params": json!({"type": "array", "items": {"type": "string"}, "description": "from_doe: 1..=3 CaseSetup parameter names (or custom axis names when samples given)"}),
+                "axis_units": json!({"type": "array", "items": {"type": "string"}, "description": "from_doe: optional axis units when explicit samples are provided"}),
+                "channel": st("from_doe: result channel or metric selector ('comp | name' or substring) to extract from c.results"),
+                "samples": json!({"type": "array", "items": {"type": "object"}, "description": "from_doe: optional explicit [{coords: [...], value: number}] samples"})
+            }), &["action"])),
+        // ---- Structural Post-Processing & Psychoacoustics ----
+        t("post_structural", ReadOnly, "Structural & multiphysics post-processing: linearize_stress (ASME BPVC Sec. VIII Div. 2 membrane/bending/peak), combine_cases (Linear/SRSS/Abs/Min/Max load-case combinations), mac (Modal Assurance Criterion, COMAC, FRAC), clt_laminate (Classical Laminate Theory ABD + Tsai-Wu/Hashin/Puck/MaxStress/MaxStrain first-ply failure), or mesh_expr (derived expression over FE mesh fields).",
+            obj(json!({
+                "action": st("linearize_stress | combine_cases | mac | clt_laminate | mesh_expr"),
+                "p_start": json!({"type": "array", "items": {"type": "number"}, "description": "linearize_stress: SCL start point [x, y, z] [m]"}),
+                "p_end": json!({"type": "array", "items": {"type": "number"}, "description": "linearize_stress: SCL end point [x, y, z] [m]"}),
+                "n_samples": int("linearize_stress: number of integration samples along SCL (default 51)"),
+                "stress_samples": json!({"type": "array", "description": "linearize_stress: array of 6-component Voigt stress tensors [[sxx, syy, szz, txy, tyz, txz], ...] [Pa] evenly spaced along SCL"}),
+                "stress_exprs": json!({"type": "object", "description": "linearize_stress: analytic Voigt component expressions {sxx?, syy?, szz?, txy?, tyz?, txz?} [Pa] of x, y, z, s, xi, t"}),
+                "cases": json!({"type": "array", "items": {"type": "object"}, "description": "combine_cases: [{case: int, factor: number}, ...] referencing stored CaseResults"}),
+                "rule": st("combine_cases: linear | srss | abs | min | max (default linear)"),
+                "case_a": int("mac: first CaseResult index containing modal shapes"),
+                "case_b": int("mac: second CaseResult index (default: case_a for auto-MAC)"),
+                "modes_a": json!({"type": "array", "description": "mac: explicit mode shape vectors [[v0, v1, ...], ...]"}),
+                "modes_b": json!({"type": "array", "description": "mac: second explicit mode shape set (default: modes_a)"}),
+                "comac_pairs": json!({"type": "array", "description": "mac: optional matched mode index pairs [[ia, ib], ...] for COMAC"}),
+                "frf_a": json!({"type": "array", "description": "mac: optional complex FRF vector [[re, im], ...] for FRAC"}),
+                "frf_b": json!({"type": "array", "description": "mac: second complex FRF vector [[re, im], ...] for FRAC"}),
+                "stackup": st("clt_laminate: composite layup notation, e.g. '[0/45/-45/90]s' or '[0/90]2s'"),
+                "ply_thickness": nu("clt_laminate: single ply thickness [m] (default 0.000125)"),
+                "material": any("clt_laminate: preset name ('carbon_epoxy', 'e_glass', 'nafems_r0031') or custom PlyMaterial object {name, e1, e2, g12, g13, g23, nu12, rho, xt, xc, yt, yc, s12}"),
+                "n_force": json!({"type": "array", "items": {"type": "number"}, "description": "clt_laminate: in-plane force resultants [Nx, Ny, Nxy] [N/m] (default [0, 0, 0])"}),
+                "m_moment": json!({"type": "array", "items": {"type": "number"}, "description": "clt_laminate: bending/twisting moments [Mx, My, Mxy] [N·m/m] (default [0, 0, 0])"}),
+                "criterion": st("clt_laminate: FPF criterion: tsai_wu | hashin | puck | max_stress | max_strain (default tsai_wu)"),
+                "expression": st("mesh_expr: derived field expression (e.g. 'sqrt(sxx^2 + syy^2 - sxx*syy + 3*txy^2) / 250e6' or 'umag * 1000')"),
+                "fields": json!({"type": "object", "description": "mesh_expr: optional explicit map {field_name: [f64, ...]} (omit to extract x, y, z, ux, uy, uz, umag, field, vm_stress from stored CaseResult)"}),
+                "case": int("mesh_expr: CaseResult index when extracting mesh fields from results (default 0)"),
+                "frame": int("mesh_expr: snapshot frame index (default: last frame)")
+            }), &["action"])),
+        t("analyze_psychoacoustics", ReadOnly, "Compute Zwicker loudness (method of ISO 532-1; sone/phon), DIN 45692 sharpness (acum), Daniel & Weber roughness (asper), Fastl & Zwicker fluctuation strength (vacil), ECMA-74 / tonal audibility / Aures tonality, A/C/Z-weighted SPL, optional EPNL, tachometric order tracking, H1/H2 FRF, or binaural HRTF stereo WAV export on an acoustic result channel.",
+            obj(json!({
+                "case": int("case result index (default 0)"),
+                "channel": st("optional audio track or channel selector ('comp | name' or substring; defaults to first acoustic track or Pa channel)"),
+                "field": st("ISO 532-1 acoustic field incidence: free | diffuse (default free)"),
+                "time_varying": bo("also compute ISO 532-1 time-varying loudness N5, N50, N_max (default false)"),
+                "epnl": bo("also compute EPNL [EPNdB] following 14 CFR Part 36 Appendix A (default false)"),
+                "rpm_channel": st("optional shaft speed channel selector for tachometric order tracking"),
+                "orders": json!({"type": "array", "items": {"type": "number"}, "description": "orders to extract when rpm_channel is provided (default [1, 2, 4, 6])"}),
+                "frf_input_channel": st("optional input channel selector for Welch H1/H2 FRF and coherence"),
+                "wav_out": st("optional destination .wav path to render binaural KEMAR HRTF stereo audio"),
+                "source_pos": json!({"type": "array", "items": {"type": "number"}, "description": "binaural WAV: initial 3D source position [x, y, z] [m] (default [2, 0, 0])"}),
+                "source_vel": json!({"type": "array", "items": {"type": "number"}, "description": "binaural WAV: 3D source velocity [vx, vy, vz] [m/s] (default [0, 0, 0])"}),
+                "listener_pos": json!({"type": "array", "items": {"type": "number"}, "description": "binaural WAV: 3D listener position [x, y, z] [m] (default [0, 0, 0])"})
+            }), &[])),
     ];
     // subassemblies (groups of components with exposed ports and parameters)
     v.extend(super::sub::defs());
     // design-space optimization, surrogates, and Monte Carlo UQ
     v.extend(super::opt::defs());
+    // measurement import, calibration bench, efficiency maps, drive cycles, report templates
+    v.extend(super::daq::defs());
+    // figures: still images and animations of the model or its results
+    v.extend(super::render::defs());
+    // spec-to-verified-model synthesis, ROMs, evidence packs, packages, remote workers
+    v.extend(super::e8::defs());
     v
 }
 
@@ -579,7 +850,7 @@ fn former_names(tool: &str, mut args: Json) -> Json {
     const RENAMED: [(&str, &str); 4] = [("port_a", "interface_a"), ("port_b", "interface_b"), ("connect_port", "connect_interface"), ("port", "interface")];
     const LINK_RENAMED: [(&str, &str); 6] = [("port_a", "interface_a"), ("port_b", "interface_b"), ("connect_port", "connect_interface"), ("port", "interface"), ("pts", "points"), ("bend_points", "points")];
     // (tool, former name, name)
-    const TOOL_RENAMED: [(&str, &str, &str); 18] = [
+    const TOOL_RENAMED: [(&str, &str, &str); 19] = [
         ("update_case", "index", "case"),
         ("remove_case", "index", "case"),
         ("run_study", "channels", "query"),
@@ -598,6 +869,7 @@ fn former_names(tool: &str, mut args: Json) -> Json {
         ("connect", "bend_points", "points"),
         ("set_connection_points", "pts", "points"),
         ("set_connection_points", "bend_points", "points"),
+        ("synthesize_from_spec", "certify", "attest"),
     ];
     fn rename(o: &mut serde_json::Map<String, Json>, pairs: &[(&str, &str)]) {
         for (old, new) in pairs {
@@ -639,13 +911,22 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
     check_args(def, &args)?;
     let out = match name {
         "run_study" => run_study(acc, &args, cancel),
+        "export_fmu" => export_fmu(acc, &args),
         "mesh_geometry" => geom_tools::mesh_geometry(acc, &args, cancel),
         "run_doe" => super::opt::run_doe(acc, &args, cancel),
         "run_optimization" => super::opt::run_optimization(acc, &args, cancel),
         "run_monte_carlo" => super::opt::run_monte_carlo(acc, &args, cancel),
+        "run_reliability" => super::opt::run_reliability(acc, &args, cancel),
+        "run_mop" => super::opt::run_mop(acc, &args, cancel),
         "train_surrogate" => super::opt::train_surrogate(acc, &args, cancel),
         "screen_surrogate" => super::opt::screen_surrogate(acc, &args, cancel),
         "promote_and_verify" => super::opt::promote_and_verify(acc, &args, cancel),
+        "calibrate_model" => super::daq::calibrate_model(acc, &args, cancel),
+        "render_view" => super::render::render_view(acc, &args, cancel),
+        "render_animation" => super::render::render_animation(acc, &args, cancel),
+        "validate_spec" | "synthesize_from_spec" | "train_rom" | "predict_rom" | "train_field_rom" | "save_rom" | "export_rom" | "attest_model" | "pkg_search" | "pkg_install" | "run_on_workers" => {
+            super::e8::call(acc, name, &args, cancel).unwrap_or_else(|| Err(format!("tool '{name}' is not implemented")))
+        }
         _ => {
             let (n, a) = (name.to_string(), args.clone());
             let effect = def.effect;
@@ -760,6 +1041,7 @@ fn dom(d: library::Domain) -> &'static str {
         library::Domain::Shaft => "shaft",
         library::Domain::Vehicle => "vehicle",
         library::Domain::Acoustic => "acoustic",
+        library::Domain::Duct => "duct",
         #[allow(unreachable_patterns)]
         other => other.name(),
     }
@@ -919,6 +1201,16 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "arrange_layout" => arrange_layout_tool(c.project),
         "validate_model" => Ok(validate_text(c.project)),
         "get_results" => get_results(c, a),
+        "fatigue_analysis" => fatigue_analysis(c, a),
+        "map_field" => crate::post3d::tools::map_field(a),
+        "field_calculator" => crate::post3d::tools::field_calculator(a),
+        "probe_line" => crate::post3d::tools::probe_line_tool(a),
+        "diff_cases" => crate::post3d::tools::diff_cases(a),
+        "vortex_cores" if s_arg(a, "source") == Some("cfd") => {
+            let case = u_arg(a, "case")?;
+            c.results.iter().find(|r| case.is_none_or(|i| r.case == i)).ok_or_else(|| "no results yet; run_study first".to_string()).and_then(|r| crate::post3d::tools::cfd_vortex_cores(r, a))
+        }
+        "vortex_cores" => crate::post3d::tools::vortex_cores(a),
         "get_mag_field_summary" => get_mag_field_summary(c, a),
         "list_examples" => list_examples(a),
         "load_example" => load_example(c, a),
@@ -954,7 +1246,23 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "get_mag_regions" => get_mag_regions(c.project, a),
         "set_mag_regions" => set_mag_regions(c.project, a),
         "ensure_stdcell" => ensure_stdcell_tool(c.project, a),
-        other => match super::sub::call(c, other, a).or_else(|| super::opt::call(c, other, a)) {
+        "cad_create_sketch" => cad_tools::cad_create_sketch(c.project, a),
+        "cad_sketch_constraint" => cad_tools::cad_sketch_constraint(c.project, a),
+        "cad_add_feature" => cad_tools::cad_add_feature(c.project, a),
+        "cad_import_assembly" => cad_tools::cad_import_assembly(c.project, a),
+        "cad_define_joint" => cad_tools::cad_define_joint(c.project, a),
+        "cad_migrate_assembly_joints" => cad_tools::cad_migrate_assembly_joints(c.project, a),
+        "cad_expose_parameter" => cad_tools::cad_expose_parameter(c.project, a),
+        "cad_assign_material" => cad_tools::cad_assign_material(c.project, a),
+        "cad_convert_to_model" => cad_tools::cad_convert_to_model(c.project, a),
+        "cad_measure_interference" => cad_tools::cad_measure_interference(c.project, a),
+        "cad_prep" => cad_tools::cad_prep(c.project, a),
+        "cad_brep_command" => cad_tools::cad_brep_command(c.project, a),
+        "manage_materials" => mat_tools::manage_materials(c.project, a),
+        "manage_tables" => mat_tools::manage_tables(c, a),
+        "post_structural" => post_tools::post_structural(c, a),
+        "analyze_psychoacoustics" => post_tools::analyze_psychoacoustics(c, a),
+        other => match super::sub::call(c, other, a).or_else(|| super::opt::call(c, other, a)).or_else(|| super::daq::call(c, other, a)) {
             Some(r) => r,
             None => Err(format!("tool '{other}' is not implemented")),
         },
@@ -1079,7 +1387,7 @@ fn describe_component(a: &Json) -> Result<String, String> {
     } else if crate::geom::convert::default_asset_for(d.kind).is_some() {
         s += "(places a default GeometryAsset bound to the component; customize with get_geometry / add_geometry_feature / define_geometry_interface / bind_component_geometry)\n";
         if d.kind == "cfd_domain" {
-            s += "(free_surface = true adds 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], and extra field 'fill fraction φ'; incompatible with thermal, passive_t, species, reactions, cfd_inlet, cfd_rotor, fsi_iter > 1, detailed IBM / FE parts, moving cfd_body, and two-way coupled cfd_particles)\n";
+            s += "(free_surface = true adds 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], and extra field 'fill fraction φ'; supports static/moving rigid cfd_body, wave-maker cfd_inlet, contact_angle, and porous cfd_body; incompatible with thermal, passive_t, species, reactions, gas-jet cfd_inlet, cfd_rotor, fsi_iter > 1, detailed IBM / FE parts, and two-way coupled cfd_particles)\n";
         }
     }
     match super::channels::channels_of(d.kind) {
@@ -1107,7 +1415,11 @@ fn study_str(s: &Study) -> String {
     let mut t = format!("study: {}", s.kind.name());
     match s.kind {
         StudyKind::Transient => t += &format!(", t_end={} s, dt={} s, out_dt={} s, {}", fmt_num(s.t_end), fmt_num(s.dt), fmt_num(s.out_dt), s.integrator.name()),
+        StudyKind::Static if s.static_continuation == crate::model::StaticContinuation::ArcLength => {
+            t += &format!(", arc-length continuation to load factor {} (first increment {}, at most {} steps)", fmt_num(s.arc_lambda_end), fmt_num(s.arc_dlambda), s.arc_steps)
+        }
         StudyKind::Static => t += &format!(", {}", if s.static_nonlinear { "nonlinear" } else { "linear" }),
+        StudyKind::Buckling => t += &format!(", {} load factors", s.n_modes),
         StudyKind::Modal => t += &format!(", {} modes{}{}", s.n_modes, if s.damped_modal { ", damped" } else { "" }, if s.modal_preload { ", with static pre-load" } else { "" }),
         StudyKind::Frequency => t += &format!(", {}–{} Hz, {} points{}, loss factor {}", fmt_num(s.f_min), fmt_num(s.f_max), s.n_freq, if s.freq_log { " (log)" } else { "" }, fmt_num(s.loss_factor)),
         StudyKind::DcSweep => {
@@ -2053,6 +2365,8 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
             StudyKind::Transient
         } else if n == "dcsweep" || n == "dc" || n == "sweep" || n.contains("dcsweep") {
             StudyKind::DcSweep
+        } else if n.contains("buckl") {
+            StudyKind::Buckling
         } else if n.contains("static") {
             StudyKind::Static
         } else if n.contains("modal") || n.contains("modes") || n.contains("eigen") {
@@ -2060,7 +2374,7 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
         } else if n.contains("freq") || n.contains("harmonic") || n.contains("steadystate") {
             StudyKind::Frequency
         } else {
-            return Err("kind must be transient, static, modal, frequency or dc_sweep".into());
+            return Err("kind must be transient, static, modal, frequency, dc_sweep or buckling".into());
         };
     }
     if let Some(v) = pos_arg(a, "t_end")? {
@@ -2078,7 +2392,10 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
             "eulerimplicit" | "euler" | "newton" | "eulerimplicitnewton" => Integrator::EulerImplicit,
             "hht" | "hhtalpha" | "hhtα" => Integrator::Hht,
             "newmark" => Integrator::Newmark,
-            _ => return Err("integrator must be euler_linearized, euler_implicit, hht or newmark".into()),
+            "leapfrog" => Integrator::Leapfrog,
+            "eulerexplicit" | "eulerexplicitii" | "explicit" => Integrator::EulerExplicitII,
+            "eulersemiimplicit" | "semiimplicit" | "symplecticeuler" => Integrator::EulerSemiImplicit,
+            _ => return Err("integrator must be euler_linearized, euler_implicit, hht, newmark, leapfrog, euler_explicit or euler_semi_implicit".into()),
         };
     }
     if let Some(v) = s_arg(a, "solver") {
@@ -2119,6 +2436,31 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
     if let Some(v) = b_arg(a, "static_nonlinear")? {
         next.static_nonlinear = v;
     }
+    if let Some(c) = s_arg(a, "static_continuation") {
+        let c = norm(c);
+        next.static_continuation = if c.contains("arc") || c.contains("riks") {
+            crate::model::StaticContinuation::ArcLength
+        } else if c.contains("load") || c == "none" || c.is_empty() {
+            crate::model::StaticContinuation::LoadControl
+        } else {
+            return Err("static_continuation must be load_control or arc_length".into());
+        };
+    }
+    if let Some(v) = f_arg(a, "arc_lambda_end")? {
+        if !v.is_finite() || v == 0.0 {
+            return Err("arc_lambda_end must be a nonzero load factor".into());
+        }
+        next.arc_lambda_end = v;
+    }
+    if let Some(v) = pos_arg(a, "arc_dlambda")? {
+        next.arc_dlambda = v;
+    }
+    if let Some(v) = u_arg(a, "arc_steps")? {
+        if v == 0 {
+            return Err("arc_steps must be at least 1".into());
+        }
+        next.arc_steps = v;
+    }
     if let Some(v) = pos_arg(a, "f_min")? {
         next.f_min = v;
     }
@@ -2139,6 +2481,42 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
     }
     if let Some(v) = f_arg(a, "loss_factor")? {
         next.loss_factor = v.max(0.0);
+    }
+    if let Some(v) = b_arg(a, "explicit_lumping")? {
+        next.explicit_lumping = v;
+    }
+    if let Some(v) = pos_arg(a, "explicit_ck")? {
+        next.explicit_ck = v;
+    }
+    if let Some(v) = f_arg(a, "explicit_cr")? {
+        if !v.is_finite() || v < 0.0 {
+            return Err("explicit_cr must be >= 0".into());
+        }
+        next.explicit_cr = v;
+    }
+    if let Some(v) = b_arg(a, "auto_stop_periodic")? {
+        next.auto_stop_periodic = v;
+    }
+    if let Some(v) = f_arg(a, "periodic_period")? {
+        if !v.is_finite() || v < 0.0 {
+            return Err("periodic_period must be >= 0 s (0 keeps the automatic stop off)".into());
+        }
+        next.periodic_period = v;
+    }
+    if let Some(v) = pos_arg(a, "periodic_tol")? {
+        next.periodic_tol = v;
+    }
+    if let Some(v) = u_arg(a, "periodic_min_cycles")? {
+        if v == 0 {
+            return Err("periodic_min_cycles must be at least 1".into());
+        }
+        next.periodic_min_cycles = v;
+    }
+    if let Some(v) = s_arg(a, "restart_file") {
+        next.restart_file = v.trim().to_string();
+    }
+    if let Some(v) = s_arg(a, "save_checkpoint_file") {
+        next.save_checkpoint_file = v.trim().to_string();
     }
     if let Some(v) = s_arg(a, "contact_method") {
         next.contact_method = match norm(v).as_str() {
@@ -2593,10 +2971,24 @@ fn list_examples(a: &Json) -> Result<String, String> {
         Some(p) => Some(library::Physics::parse(p).ok_or_else(|| format!("physics must be one of: {}", physics_words()))?),
         None => None,
     };
+    let cx_f = match s_arg(a, "complexity").map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => Some(crate::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).ok_or("complexity must be simple, intermediate or advanced")?),
+        None => None,
+    };
+    let dim_f = match s_arg(a, "dim").map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let d = d.to_uppercase();
+            if !["0D", "1D", "2D", "3D"].contains(&d.as_str()) {
+                return Err("dim must be 0D, 1D, 2D or 3D".into());
+            }
+            Some(d)
+        }
+        None => None,
+    };
     let demos = crate::demos::demos();
     let phys = crate::demos::demo_physics();
     let pnames = |i: usize| phys[i].iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
-    if q.trim().is_empty() && phys_f.is_none() {
+    if q.trim().is_empty() && phys_f.is_none() && cx_f.is_none() && dim_f.is_none() {
         let mut s = format!("{} examples, grouped by physics (an example belongs to every physics it simulates), then by problem type (topic: count):\n", demos.len());
         for ph in library::Physics::ALL {
             let n = phys.iter().filter(|v| v.contains(&ph)).count();
@@ -2609,6 +3001,9 @@ fn list_examples(a: &Json) -> Result<String, String> {
     let words: Vec<&str> = q.split_whitespace().collect();
     let hits: Vec<(usize, &crate::demos::Demo)> = demos.iter().enumerate().filter(|(i, d)| {
         if phys_f.is_some_and(|p| !phys[*i].contains(&p)) {
+            return false;
+        }
+        if cx_f.is_some_and(|c| d.complexity != c) || dim_f.as_deref().is_some_and(|x| !d.has_dim(x)) {
             return false;
         }
         let hay = format!("{} {} {} {} {} {}", d.id, d.name, d.topic, d.dim, d.chrono, pnames(*i)).to_lowercase();
@@ -2776,6 +3171,17 @@ fn get_results(c: &Ctx, a: &Json) -> Result<String, String> {
     Ok(s)
 }
 
+fn fatigue_analysis(c: &Ctx, a: &Json) -> Result<String, String> {
+    if c.results.is_empty() {
+        return Err("no results yet; run_study first".into());
+    }
+    let r = match u_arg(a, "case")? {
+        Some(i) => c.results.iter().find(|r| r.case == i).ok_or_else(|| format!("no results for case {i}; cases with results: {}", c.results.iter().map(|r| r.case.to_string()).collect::<Vec<_>>().join(", ")))?,
+        None => &c.results[0],
+    };
+    crate::life::fatigue_tool(r, a)
+}
+
 fn get_mag_field_summary(c: &Ctx, a: &Json) -> Result<String, String> {
     if c.results.is_empty() {
         return Err("no results yet; run_study first".into());
@@ -2829,11 +3235,18 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
         return Err(format!("folder {} does not exist", parent.display()));
     }
 
+    // OpenUSD scene (not an `ExportFormat`: it draws from the renderer's scene, not from the result channels)
+    let is_usd = |t: &str| matches!(t.trim().trim_start_matches('.').to_ascii_lowercase().as_str(), "usda" | "usd");
+    let usd_by_ext = s_arg(a, "format").is_none() && path.extension().is_some_and(|e| is_usd(&e.to_string_lossy()));
+    if s_arg(a, "format").is_some_and(is_usd) || usd_by_ext {
+        return super::render::export_usda(c, &path, a);
+    }
+
     let fmt = match s_arg(a, "format") {
         Some(f) => ExportFormat::parse(f)
-            .ok_or_else(|| format!("unknown export format '{f}' (use csv, vtu, hdf5, touchstone, or spice)"))?,
+            .ok_or_else(|| format!("unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, html3d, or usda)"))?,
         None => ExportFormat::from_path(&path)
-            .ok_or_else(|| format!("cannot infer export format from '{}'; specify 'format' (csv, vtu, hdf5, touchstone, spice)", path.display()))?,
+            .ok_or_else(|| format!("cannot infer export format from '{}'; specify 'format' (csv, vtu, hdf5, touchstone, spice, glb, html3d, usda)", path.display()))?,
     };
     let case = u_arg(a, "case")?;
 
@@ -2850,7 +3263,7 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
             let r = export::select_case(c.results, case)?;
             let source = match s_arg(a, "source") {
                 Some(s) => VtkSource::parse(s)
-                    .ok_or_else(|| format!("unknown VTK source '{s}' (use auto, fe, mag3d, mag2d, cfd, or field)"))?,
+                    .ok_or_else(|| format!("unknown VTK source '{s}' (use auto, fe, mag3d, mag2d, cfd, field, or pde)"))?,
                 None => VtkSource::Auto,
             };
             let opts = VtkOptions {
@@ -2898,6 +3311,36 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
                 include_node_map: b_arg(a, "include_node_map")?.unwrap_or(true),
             };
             export::export_spice(&path, c.project, &opts)?
+        }
+        ExportFormat::Glb | ExportFormat::Html3d => {
+            let colormap = match s_arg(a, "colormap") {
+                None => crate::gltf_export::Colormap::Turbo,
+                Some(cm) => match norm(cm).as_str() {
+                    "turbo" => crate::gltf_export::Colormap::Turbo,
+                    "viridis" => crate::gltf_export::Colormap::Viridis,
+                    "coolwarm" => crate::gltf_export::Colormap::Coolwarm,
+                    "plasma" => crate::gltf_export::Colormap::Plasma,
+                    _ => return Err(format!("unknown colormap '{cm}' (use turbo, viridis, coolwarm, or plasma)")),
+                },
+            };
+            let opts = crate::gltf_export::GlbOptions {
+                frame: u_arg(a, "frame")?,
+                animate: b_arg(a, "animate")?.unwrap_or(false),
+                max_frames: u_arg(a, "max_frames")?.unwrap_or(24).max(2),
+                displacement_scale: f_arg(a, "displacement_scale")?.unwrap_or(1.0) as f32,
+                colormap,
+                include_bodies: true,
+                include_fe: true,
+                appearances: crate::materials::component_appearances(c.project),
+                texture_dir: c.path.as_ref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()),
+                confine_textures: true,
+            };
+            if fmt == ExportFormat::Glb {
+                export::export_glb(&path, c.results, case, &opts)?
+            } else {
+                let title = s_arg(a, "title").unwrap_or(&c.project.name);
+                export::export_html3d(&path, title, c.results, case, &opts)?
+            }
         }
     };
 
@@ -2983,6 +3426,79 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
     Ok(s)
 }
 
+/// Writes the model as a Co-Simulation FMU. Works on a copy of the model (taken like `run_study` does), so the
+/// session is not locked while the model is assembled once to find its inputs and outputs.
+fn export_fmu(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    use crate::fmu_export::{FmiVersion, FmuOptions};
+
+    let path = PathBuf::from(s_arg(a, "path").ok_or("give a destination 'path' (a file ending in .fmu)")?);
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fmu")) {
+        return Err(format!("FMUs end in .fmu (got '{}')", path.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        return Err(format!("folder {} does not exist", parent.display()));
+    }
+    let version = match arg(a, "version") {
+        None => FmiVersion::V2,
+        Some(v) => {
+            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            FmiVersion::parse(&text).ok_or_else(|| format!("'version' must be 2 or 3 (got {text})"))?
+        }
+    };
+    // a list of names, or one text with ';' between them
+    let names = |k: &str| -> Result<Option<Vec<String>>, String> {
+        match arg(a, k) {
+            None => Ok(None),
+            Some(Json::String(s)) => Ok(Some(crate::fmu_import::split_names(s))),
+            Some(Json::Array(list)) => list
+                .iter()
+                .map(|x| x.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("'{k}' must be a list of names")))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(format!("'{k}' must be a list of names")),
+        }
+    };
+    let opts = FmuOptions {
+        version,
+        case: u_arg(a, "case")?.unwrap_or(0),
+        model_identifier: s_arg(a, "model_identifier").map(str::to_string),
+        inputs: names("inputs")?,
+        outputs: names("outputs")?,
+        params: names("params")?,
+        ..Default::default()
+    };
+    let snap = acc.edit("export_fmu", Box::new(|c| serde_json::to_value(&*crate::subassembly::rooted(c.project)).map_err(|e| e.to_string())))?;
+    let project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
+    if !project.cases.cases.is_empty() && opts.case >= project.cases.cases.len() {
+        return Err(format!("no case {} (cases 0..{})", opts.case, project.cases.cases.len() - 1));
+    }
+    let out = crate::fmu_export::write_fmu(&project, &opts, &path)?;
+    let list = |v: Vec<&str>| -> String {
+        let shown = v.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        if v.len() > 8 { format!("{shown}, ... ({} in all)", v.len()) } else { shown }
+    };
+    let mut s = format!(
+        "wrote {} ({} bytes): FMI {} Co-Simulation FMU '{}', internal step {} s, end time {} s, platform {}{}\n",
+        path.display(),
+        out.bytes.len(),
+        out.version.text(),
+        out.spec.model_identifier,
+        out.spec.dt,
+        out.spec.t_end,
+        out.platform,
+        if out.has_binary { "" } else { " (no library inside)" }
+    );
+    s += &format!("inputs ({}): {}\n", out.spec.inputs.len(), list(out.spec.inputs.iter().map(|i| i.name.as_str()).collect()));
+    s += &format!("outputs ({}): {}\n", out.spec.outputs.len(), list(out.spec.outputs.iter().map(|o| o.name.as_str()).collect()));
+    s += &format!("parameters ({}): {}\n", out.spec.params.len(), list(out.spec.params.iter().map(|p| p.name.as_str()).collect()));
+    for n in &out.notes {
+        s += &format!("note: {n}\n");
+    }
+    Ok(s)
+}
+
 // ---------------------------------------------------------------------------------------------
 // parametric geometry & meshing tools
 // ---------------------------------------------------------------------------------------------
@@ -3050,7 +3566,7 @@ mod geom_tools {
             };
         }
         let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if matches!(ext.as_str(), "msh" | "inp" | "ele" | "node" | "vtk" | "vtu") {
+        if matches!(ext.as_str(), "msh" | "inp" | "ele" | "node" | "vtk" | "vtu" | "bdf" | "nas" | "dat") {
             return Ok((GeomDim::D3, "VolumeImport"));
         }
         if matches!(ext.as_str(), "csv" | "txt" | "pts") || dim_hint == Some(GeomDim::D1) {
@@ -3853,7 +4369,9 @@ mod geom_tools {
             "fluid" | "cfd" | "cfdflow" => Ok(Domain::Fluid),
             "refrigerant" | "refrig" => Ok(Domain::Refrigerant),
             "valvetrain" => Ok(Domain::Valvetrain),
-            _ => Err(format!("unknown domain '{s}'; use Mech, Heat, Fluid, Acoustic, Electric, Gas, Shaft, Vehicle, Signal, Refrigerant, or Valvetrain")),
+            "liquid" | "hydraulic" | "hyd" | "coolant" => Ok(Domain::Liquid),
+            "duct" | "ductacoustic" | "ductacoustics" => Ok(Domain::Duct),
+            _ => Err(format!("unknown domain '{s}'; use Mech, Heat, Fluid, Acoustic, Electric, Gas, Shaft, Vehicle, Signal, Refrigerant, Valvetrain, Liquid, or Duct")),
         }
     }
 
@@ -4160,6 +4678,9 @@ mod geom_tools {
             spec.auto_refine,
             fmt_num(spec.crease_angle),
         );
+        if !spec.ext.is_default() {
+            s += &format!("mesh options (ext): {}\n", serde_json::to_string(&spec.ext).unwrap_or_default());
+        }
 
         let bound = bound_labels(p, asset.id);
         s += &format!("bound: {}\n", format_capped_bound(&bound, "(none)"));
@@ -4344,10 +4865,11 @@ mod geom_tools {
             if let Some(slot) = p.geometry_mut(asset_id) {
                 *slot = asset;
             }
+            let deck = apply_deck_arg(p, a, path, asset_id)?;
             let stored = p.geometry(asset_id).ok_or("geometry missing")?;
             let prev = preview_text(stored, p);
             return Ok(format!(
-                "imported '{}' as feature #{fid} ({ty}) into geometry #{asset_id} '{}' ({} feature(s){}); {prev}",
+                "imported '{}' as feature #{fid} ({ty}) into geometry #{asset_id} '{}' ({} feature(s){}){deck}; {prev}",
                 path,
                 stored.name,
                 stored.features.len(),
@@ -4399,14 +4921,35 @@ mod geom_tools {
         asset.features.push(GeomFeature { id: fid, name: ty.into(), enabled: true, op: BoolOpOrMod::Union, region: None, shape });
         eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))?;
         let id = p.add_geometry(asset);
+        let deck = apply_deck_arg(p, a, path, id)?;
         let stored = p.geometry(id).ok_or("geometry not created")?;
         let prev = preview_text(stored, p);
         Ok(format!(
-            "imported '{}' -> geometry asset_id={id} '{}' ({}, {ty}{}); {prev}",
+            "imported '{}' -> geometry asset_id={id} '{}' ({}, {ty}{}){deck}; {prev}",
             path,
             stored.name,
             dim_label(stored.dim),
             if embed { ", embedded" } else { "" }
+        ))
+    }
+
+    /// `import_geometry` with `apply_deck`: the supports, loads and material of a Nastran / Abaqus deck on the FE part `part`
+    fn apply_deck_arg(p: &mut Project, a: &Json, path: &str, asset_id: u32) -> Result<String, String> {
+        if !b_arg(a, "apply_deck")?.unwrap_or(false) {
+            return Ok(String::new());
+        }
+        let name = super::resolve_comp_name(p, arg(a, "part").ok_or("apply_deck needs 'part'")?)?;
+        let part = p.components.iter().find(|c| c.name == name).map(|c| c.id).ok_or_else(|| format!("no component '{name}'"))?;
+        if p.comp(part).and_then(|c| c.geom.as_ref()).map(|g| g.asset_id) != Some(asset_id) {
+            p.bind_geometry(part, asset_id, None, None);
+        }
+        let r = crate::fe::deck::apply_deck(p, part, &crate::fe::deck::read(path)?)?;
+        Ok(format!(
+            "; deck applied to '{name}': {} support(s), {} load(s){}{}",
+            r.supports,
+            r.loads,
+            if r.material { ", material" } else { "" },
+            r.warnings.first().map(|w| format!(" (note: {w})")).unwrap_or_default()
         ))
     }
 
@@ -4779,7 +5322,12 @@ mod geom_tools {
                             let physics = comp_choice(c, "physics");
                             let mp = matches!(
                                 physics.as_str(),
-                                "Thermal (multiphysics)" | "Thermo-elastic (multiphysics)" | "Hyperelastic Neo-Hookean (multiphysics)"
+                                "Thermal (multiphysics)"
+                                    | "Thermo-elastic (multiphysics)"
+                                    | "Hyperelastic Neo-Hookean (multiphysics)"
+                                    | "Hyperelastic Mooney-Rivlin (multiphysics)"
+                                    | "Hyperelastic Ogden (multiphysics)"
+                                    | "Elastoplastic J2 (multiphysics)"
                             );
                             if physics.starts_with("Scalar field") {
                                 sh = ElemShape::Tet4;
@@ -4893,6 +5441,9 @@ mod geom_tools {
         if let Some(ca) = f_arg(a, "crease_angle")? {
             spec.crease_angle = ca.clamp(0.0, 180.0);
         }
+        if let Some(v) = a.get("ext") {
+            spec.ext = serde_json::from_value(v.clone()).map_err(|e| format!("invalid 'ext' mesh options: {e}"))?;
+        }
         let env = case_env(&p.cases, case_idx);
         if spec.preset.is_some()
             && let Ok(outcome) = eval_asset_cached(&asset, &env, Some(&p.geometries))
@@ -4948,6 +5499,13 @@ mod geom_tools {
         );
         if !qual.warnings.is_empty() {
             s += &format!("\n  quality warnings: {}", qual.warnings.join("; "));
+        }
+        for l in crate::fe::quality::mesh_report(mesh).log_lines() {
+            s += "\n  ";
+            s += &l;
+        }
+        for w in mesh.warnings.iter().filter(|w| w.starts_with("sizing:") || w.starts_with("inflation:") || w.starts_with("periodic") || w.starts_with("virtual topology") || w.starts_with("mesh options:")) {
+            s += &format!("\n  {w}");
         }
         if !resolved.is_empty() {
             s += "\n  resolved interfaces:";
@@ -5118,5 +5676,3085 @@ mod geom_tools {
             name_of(p, comp_id),
             interfaces_str(&p.interfaces(comp_id))
         ))
+    }
+}
+
+/// Converts an `omp_cad::AssemblyAsset` into live OMP `body`, joint, and `motor_*` components
+/// inside `project`, computing exact signed-tetrahedron mass/inertia from assigned materials,
+/// migrating all assembly joints, wiring connections, and optionally arranging the model map.
+pub fn convert_assembly_to_project(
+    asm: &omp_cad::AssemblyAsset,
+    p: &mut Project,
+    default_density: f64,
+    clear_existing: bool,
+    arrange: bool,
+) -> Result<Json, String> {
+    cad_tools::convert_assembly_to_project_inner(asm, p, default_density, clear_existing, arrange)
+}
+
+// =================================================================================================
+// Parametric CAD, 2D Sketcher, Assemblies, Mate Migration & Simulation Prep
+// =================================================================================================
+mod cad_tools {
+    use super::*;
+    use omp_cad::{
+        AssemblyAsset, AssemblyJoint, BoolOp, BooleanTarget, CadEntityId, CadFeatureKind, CadParam,
+        CadPart, DimValue, EntityId, EvaluatedSolid, ExposedCadParam, FeatureOp, FluidVolumeMode,
+        JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PointAnchor,
+        PointRef, Sketch2D, SketchConstraint, SketchPlane, Transform3D, compute_mass_props,
+        defeature_solid, evaluate_part, extract_beam_centerline, extract_closed_loops,
+        extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf, import_dxf_sketch,
+        import_obj, import_stl, import_urdf, measure_interference, migrate_joints, solve_sketch,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+
+    fn unique_comp_name(p: &Project, base: &str) -> String {
+        let stem = base.trim();
+        let stem = if stem.is_empty() { "Part" } else { stem };
+        if !p.components.iter().any(|c| c.name == stem) {
+            return stem.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{stem}_{n}");
+            if !p.components.iter().any(|c| c.name == cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn unique_asm_name(p: &Project, base: &str) -> String {
+        let stem = base.trim();
+        let stem = if stem.is_empty() { "Assembly" } else { stem };
+        if !p.assemblies.iter().any(|a| a.name == stem) {
+            return stem.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{stem}_{n}");
+            if !p.assemblies.iter().any(|a| a.name == cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn find_assembly_idx(p: &Project, name: Option<&str>) -> Result<usize, String> {
+        if let Some(q) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = p.assemblies.iter().position(|a| a.name == q) {
+                return Ok(i);
+            }
+            if let Some(i) = p.assemblies.iter().position(|a| a.name.eq_ignore_ascii_case(q)) {
+                return Ok(i);
+            }
+            if let Ok(idx) = q.parse::<usize>()
+                && idx < p.assemblies.len()
+            {
+                return Ok(idx);
+            }
+            let avail: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
+            return Err(format!(
+                "no assembly '{q}' (available: {})",
+                if avail.is_empty() { "(none)".into() } else { avail.join(", ") }
+            ));
+        }
+        match p.assemblies.len() {
+            0 => Err("project has no CAD assemblies; create one with cad_create_sketch, cad_add_feature, or cad_import_assembly".into()),
+            1 => Ok(0),
+            _ => {
+                let avail: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
+                Err(format!("multiple assemblies exist ({}); specify 'assembly'", avail.join(", ")))
+            }
+        }
+    }
+
+    fn find_or_create_assembly_idx(p: &mut Project, name: Option<&str>) -> Result<usize, String> {
+        if let Some(q) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = p.assemblies.iter().position(|a| a.name == q || a.name.eq_ignore_ascii_case(q)) {
+                return Ok(i);
+            }
+            p.assemblies.push(AssemblyAsset::new(q));
+            return Ok(p.assemblies.len() - 1);
+        }
+        if p.assemblies.is_empty() {
+            p.assemblies.push(AssemblyAsset::new("Assembly"));
+            Ok(0)
+        } else if p.assemblies.len() == 1 {
+            Ok(0)
+        } else {
+            let avail: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
+            Err(format!("multiple assemblies exist ({}); specify 'assembly'", avail.join(", ")))
+        }
+    }
+
+    fn find_part_idx(asm: &AssemblyAsset, part_q: Option<&str>) -> Result<usize, String> {
+        if let Some(q) = part_q.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = asm.parts.iter().position(|pt| pt.id == q || pt.name == q) {
+                return Ok(i);
+            }
+            if let Some(i) = asm
+                .parts
+                .iter()
+                .position(|pt| pt.id.eq_ignore_ascii_case(q) || pt.name.eq_ignore_ascii_case(q))
+            {
+                return Ok(i);
+            }
+            let avail: Vec<String> = asm.parts.iter().map(|pt| format!("{} ({})", pt.id, pt.name)).collect();
+            return Err(format!(
+                "assembly '{}' has no part '{q}' (parts: {})",
+                asm.name,
+                if avail.is_empty() { "(none)".into() } else { avail.join(", ") }
+            ));
+        }
+        match asm.parts.len() {
+            0 => Err(format!("assembly '{}' has no parts", asm.name)),
+            1 => Ok(0),
+            _ => {
+                let avail: Vec<&str> = asm.parts.iter().map(|pt| pt.id.as_str()).collect();
+                Err(format!("assembly '{}' has multiple parts ({}); specify 'part'", asm.name, avail.join(", ")))
+            }
+        }
+    }
+
+    fn find_or_create_part_idx(asm: &mut AssemblyAsset, part_q: Option<&str>) -> Result<usize, String> {
+        if let Some(q) = part_q.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = asm.parts.iter().position(|pt| {
+                pt.id == q || pt.name == q || pt.id.eq_ignore_ascii_case(q) || pt.name.eq_ignore_ascii_case(q)
+            }) {
+                return Ok(i);
+            }
+            asm.parts.push(CadPart::new(q, q));
+            if !asm.instances.iter().any(|inst| inst.part_id == q) {
+                asm.instances.push(PartInstance {
+                    id: q.to_string(),
+                    name: q.to_string(),
+                    part_id: q.to_string(),
+                    transform: Transform3D::identity(),
+                    fixed: false,
+                    material_override: None,
+                    physics_role: PhysicsRole::RigidBody,
+                });
+            }
+            return Ok(asm.parts.len() - 1);
+        }
+        if asm.parts.is_empty() {
+            let pid = "part_1".to_string();
+            asm.parts.push(CadPart::new(&pid, &pid));
+            asm.instances.push(PartInstance {
+                id: pid.clone(),
+                name: pid.clone(),
+                part_id: pid,
+                transform: Transform3D::identity(),
+                fixed: false,
+                material_override: None,
+                physics_role: PhysicsRole::RigidBody,
+            });
+            Ok(0)
+        } else if asm.parts.len() == 1 {
+            Ok(0)
+        } else {
+            let avail: Vec<&str> = asm.parts.iter().map(|pt| pt.id.as_str()).collect();
+            Err(format!("assembly '{}' has multiple parts ({}); specify 'part'", asm.name, avail.join(", ")))
+        }
+    }
+
+    fn parse_vec3_opt(obj: &Map<String, Json>, key: &str, default: [f64; 3]) -> Result<[f64; 3], String> {
+        match obj.get(key).filter(|v| !v.is_null()) {
+            None => Ok(default),
+            Some(v) => params::vec3_of(v).ok_or_else(|| format!("'{key}' must be [x, y, z]")),
+        }
+    }
+
+    fn parse_dim_value(v: &Json, known_params: &BTreeMap<String, f64>) -> Result<DimValue, String> {
+        if let Some(n) = num_of(v) {
+            return Ok(DimValue::Value(n));
+        }
+        if let Some(s) = v.as_str() {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err("dimension value string is empty".into());
+            }
+            if known_params.contains_key(t) {
+                return Ok(DimValue::Param(t.to_string()));
+            }
+            if let Some(n) = params::num_in(v, "m") {
+                return Ok(DimValue::Value(n));
+            }
+            return Ok(DimValue::from(t));
+        }
+        Err(format!("invalid dimension value: {v}"))
+    }
+
+    fn parse_dim_opt(
+        obj: &Map<String, Json>,
+        key: &str,
+        default: f64,
+        known_params: &BTreeMap<String, f64>,
+    ) -> Result<DimValue, String> {
+        match obj.get(key).filter(|v| !v.is_null()) {
+            None => Ok(DimValue::Value(default)),
+            Some(v) => parse_dim_value(v, known_params),
+        }
+    }
+
+    fn parse_point_ref(v: &Json) -> Result<PointRef, String> {
+        let o = v.as_object().ok_or("PointRef must be an object {entity, anchor}")?;
+        let eid = o
+            .get("entity")
+            .and_then(num_of)
+            .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+            .map(|x| EntityId(x as u32))
+            .ok_or("PointRef missing integer 'entity'")?;
+        if let Some(c) = o.get("corner").and_then(num_of) {
+            return Ok(PointRef::corner(eid, (c as u8) % 4));
+        }
+        if let Some(ci) = o.get("control").and_then(num_of) {
+            return Ok(PointRef { entity: eid, anchor: PointAnchor::Control(ci.max(0.0) as usize) });
+        }
+        let anchor_str = o.get("anchor").and_then(|x| x.as_str()).unwrap_or("origin");
+        let n = norm(anchor_str);
+        let anchor = match n.as_str() {
+            "origin" | "point" => PointAnchor::Origin,
+            "start" | "p1" => PointAnchor::Start,
+            "end" | "p2" => PointAnchor::End,
+            "center" | "centre" => PointAnchor::Center,
+            "midpoint" | "mid" => PointAnchor::Midpoint,
+            "corner0" => PointAnchor::Corner(0),
+            "corner1" => PointAnchor::Corner(1),
+            "corner2" => PointAnchor::Corner(2),
+            "corner3" => PointAnchor::Corner(3),
+            s if s.starts_with("corner") => {
+                let idx = s[6..].parse::<u8>().map_err(|_| format!("invalid corner anchor '{anchor_str}'"))?;
+                PointAnchor::Corner(idx % 4)
+            }
+            s if s.starts_with("control") => {
+                let idx = s[7..].parse::<usize>().map_err(|_| format!("invalid control anchor '{anchor_str}'"))?;
+                PointAnchor::Control(idx)
+            }
+            _ => {
+                return Err(format!(
+                    "unknown PointAnchor '{anchor_str}'; use origin, start, end, center, midpoint, corner0..corner3, or control_N"
+                ));
+            }
+        };
+        Ok(PointRef { entity: eid, anchor })
+    }
+
+    fn parse_cad_entity_id(v: &Json, default_kind: omp_cad::CadEntityKind) -> Result<CadEntityId, String> {
+        if let Some(s) = v.as_str() {
+            let (fid_s, tag) = s
+                .split_once(':')
+                .ok_or_else(|| format!("entity id string '{s}' must be 'feature_id:tag'"))?;
+            let fid = fid_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("invalid feature_id in '{s}'"))?;
+            return Ok(CadEntityId { feature_id: fid, kind: default_kind, tag: tag.trim().to_string() });
+        }
+        let o = v.as_object().ok_or("CadEntityId must be 'feature_id:tag' or {feature_id, tag}")?;
+        let fid = o
+            .get("feature_id")
+            .and_then(num_of)
+            .map(|x| x as u32)
+            .ok_or("CadEntityId missing 'feature_id'")?;
+        let tag = o
+            .get("tag")
+            .and_then(|x| x.as_str())
+            .ok_or("CadEntityId missing 'tag'")?
+            .to_string();
+        Ok(CadEntityId { feature_id: fid, kind: default_kind, tag })
+    }
+
+    fn parse_entity_id_list(
+        obj: &Map<String, Json>,
+        key: &str,
+        kind: omp_cad::CadEntityKind,
+    ) -> Result<Vec<CadEntityId>, String> {
+        let Some(arr) = obj.get(key).and_then(|v| v.as_array()) else {
+            return Ok(Vec::new());
+        };
+        arr.iter().map(|v| parse_cad_entity_id(v, kind)).collect()
+    }
+
+    pub(super) fn cad_create_sketch(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_or_create_assembly_idx(p, s_arg(a, "assembly"))?;
+        let part_idx = find_or_create_part_idx(&mut p.assemblies[asm_idx], s_arg(a, "part"))?;
+        let asm_name = p.assemblies[asm_idx].name.clone();
+        let part = &mut p.assemblies[asm_idx].parts[part_idx];
+        let part_id = part.id.clone();
+
+        let next_sk_id = part.sketches.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let sk_name = s_arg(a, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Sketch_{next_sk_id}"));
+
+        let offset = f_arg(a, "offset")?.unwrap_or(0.0);
+        let plane = match norm(s_arg(a, "plane").unwrap_or("xy")).as_str() {
+            "xy" => SketchPlane::XY { z: offset },
+            "xz" => SketchPlane::XZ { y: offset },
+            "yz" => SketchPlane::YZ { x: offset },
+            "custom" => {
+                let origin = arg(a, "origin").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+                let x_axis = arg(a, "x_axis").and_then(params::vec3_of).unwrap_or([1.0, 0.0, 0.0]);
+                let y_axis = arg(a, "y_axis").and_then(params::vec3_of).unwrap_or([0.0, 1.0, 0.0]);
+                SketchPlane::Custom { origin, x_axis, y_axis }
+            }
+            other => return Err(format!("unknown plane '{other}'; use XY, XZ, YZ, or Custom")),
+        };
+
+        let mut sk = if let Some(dxf_text) = s_arg(a, "dxf") {
+            let mut imported = import_dxf_sketch(dxf_text)?;
+            imported.id = next_sk_id;
+            imported.name = sk_name.clone();
+            imported.plane = plane;
+            imported
+        } else if let Some(dxf_path) = s_arg(a, "dxf_path") {
+            let text = std::fs::read_to_string(dxf_path)
+                .map_err(|e| format!("cannot read DXF '{}': {e}", dxf_path))?;
+            let mut imported = import_dxf_sketch(&text)?;
+            imported.id = next_sk_id;
+            imported.name = sk_name.clone();
+            imported.plane = plane;
+            imported
+        } else {
+            Sketch2D::new(next_sk_id, sk_name.clone(), plane)
+        };
+
+        if let Some(pmap) = arg(a, "params").and_then(|v| v.as_object()) {
+            for (k, v) in pmap {
+                let val = num_of(v).ok_or_else(|| format!("sketch param '{k}' must be a finite number"))?;
+                sk.set_param(k.clone(), val);
+            }
+        }
+
+        if let Some(ents) = arg(a, "entities").and_then(|v| v.as_array()) {
+            for (ei, ev) in ents.iter().enumerate() {
+                let o = ev
+                    .as_object()
+                    .ok_or_else(|| format!("entities[{ei}] must be an object with 'type'"))?;
+                let ty = o
+                    .get("type")
+                    .or_else(|| o.get("kind"))
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| format!("entities[{ei}] missing 'type'"))?;
+                let cons = o.get("construction").and_then(params::bool_of).unwrap_or(false);
+                let num_k = |k: &str, def: f64| -> Result<f64, String> {
+                    match o.get(k) {
+                        None => Ok(def),
+                        Some(v) => num_of(v).ok_or_else(|| format!("entities[{ei}].{k} must be a number")),
+                    }
+                };
+                match norm(ty).as_str() {
+                    "point" | "pt" => {
+                        sk.add_point(num_k("x", 0.0)?, num_k("y", 0.0)?, cons);
+                    }
+                    "line" | "segment" => {
+                        sk.add_line(
+                            num_k("x1", 0.0)?,
+                            num_k("y1", 0.0)?,
+                            num_k("x2", 0.1)?,
+                            num_k("y2", 0.0)?,
+                            cons,
+                        );
+                    }
+                    "circle" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)?;
+                        sk.add_circle(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, cons);
+                    }
+                    "arc" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)?;
+                        let sa = if let Some(v) = o.get("start_deg").and_then(num_of) {
+                            v.to_radians()
+                        } else {
+                            num_k("start_angle", 0.0)?
+                        };
+                        let ea = if let Some(v) = o.get("end_deg").and_then(num_of) {
+                            v.to_radians()
+                        } else {
+                            num_k("end_angle", std::f64::consts::FRAC_PI_2)?
+                        };
+                        sk.add_arc(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, sa, ea, cons);
+                    }
+                    "rect" | "rectangle" => {
+                        sk.add_rect(
+                            num_k("x", 0.0)?,
+                            num_k("y", 0.0)?,
+                            num_k("w", num_k("width", 0.1)?)?,
+                            num_k("h", num_k("height", 0.1)?)?,
+                            cons,
+                        );
+                    }
+                    "polygon" | "regularpolygon" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)?;
+                        let sides = o.get("sides").and_then(num_of).map(|x| x.max(3.0) as u32).unwrap_or(6);
+                        let rot = if let Some(d) = o.get("rotation_deg").and_then(num_of) {
+                            d.to_radians()
+                        } else {
+                            num_k("rotation", 0.0)?
+                        };
+                        sk.add_regular_polygon(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, sides, rot, cons);
+                    }
+                    "spline" => {
+                        let pts_arr = o
+                            .get("points")
+                            .and_then(|x| x.as_array())
+                            .ok_or_else(|| format!("entities[{ei}] spline requires 'points' [[x, y], ...]"))?;
+                        let mut pts = Vec::with_capacity(pts_arr.len());
+                        for pt in pts_arr {
+                            let pa = pt.as_array().ok_or("spline point must be [x, y]")?;
+                            if pa.len() < 2 {
+                                return Err("spline point must have [x, y]".into());
+                            }
+                            pts.push([
+                                num_of(&pa[0]).ok_or("spline x must be a number")?,
+                                num_of(&pa[1]).ok_or("spline y must be a number")?,
+                            ]);
+                        }
+                        let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
+                        sk.add_spline(pts, closed, cons);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown sketch entity type '{other}'; use point, line, circle, arc, rect, polygon, or spline"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let entity_ids: Vec<u32> = sk.entities.iter().map(|e| e.id.0).collect();
+        let closed_loops = extract_closed_loops(&sk, 24).len();
+        let sk_id = part.add_sketch(sk);
+
+        let out = json!({
+            "assembly": asm_name,
+            "part_id": part_id,
+            "sketch_id": sk_id,
+            "name": sk_name,
+            "entity_count": entity_ids.len(),
+            "entity_ids": entity_ids,
+            "closed_loops": closed_loops,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
+        let asm_name = p.assemblies[asm_idx].name.clone();
+        let part = &mut p.assemblies[asm_idx].parts[part_idx];
+        let part_id = part.id.clone();
+
+        let sk_id = match u_arg(a, "sketch_id")? {
+            Some(id) => id as u32,
+            None => match part.sketches.len() {
+                0 => return Err(format!("part '{part_id}' has no sketches; call cad_create_sketch first")),
+                1 => part.sketches[0].id,
+                _ => {
+                    let ids: Vec<String> = part.sketches.iter().map(|s| s.id.to_string()).collect();
+                    return Err(format!("part '{part_id}' has multiple sketches ({}); specify 'sketch_id'", ids.join(", ")));
+                }
+            },
+        };
+
+        let sk = part
+            .sketches
+            .iter_mut()
+            .find(|s| s.id == sk_id)
+            .ok_or_else(|| format!("part '{part_id}' has no sketch_id {sk_id}"))?;
+
+        if let Some(pmap) = arg(a, "params").and_then(|v| v.as_object()) {
+            for (k, v) in pmap {
+                let val = num_of(v).ok_or_else(|| format!("sketch param '{k}' must be a finite number"))?;
+                sk.set_param(k.clone(), val);
+            }
+        }
+
+        let mut raw_list: Vec<&Json> = Vec::new();
+        if let Some(arr) = arg(a, "constraints").and_then(|v| v.as_array()) {
+            raw_list.extend(arr.iter());
+        }
+        if let Some(single) = arg(a, "constraint") {
+            raw_list.push(single);
+        }
+
+        let mut added = 0usize;
+        for (ci, cv) in raw_list.iter().enumerate() {
+            let o = cv
+                .as_object()
+                .ok_or_else(|| format!("constraints[{ci}] must be an object with 'type'"))?;
+            let ty = o
+                .get("type")
+                .or_else(|| o.get("kind"))
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("constraints[{ci}] missing 'type'"))?;
+            let ent_k = |k: &str| -> Result<EntityId, String> {
+                o.get(k)
+                    .and_then(num_of)
+                    .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                    .map(|x| EntityId(x as u32))
+                    .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing integer '{k}'"))
+            };
+            let pt_k = |k: &str| -> Result<PointRef, String> {
+                parse_point_ref(
+                    o.get(k)
+                        .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing PointRef '{k}'"))?,
+                )
+            };
+            let dim_k = |k: &str| -> Result<DimValue, String> {
+                let v = o
+                    .get(k)
+                    .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
+                parse_dim_value(v, &sk.params)
+            };
+
+            let c = match norm(ty).as_str() {
+                "fixed" => SketchConstraint::Fixed {
+                    target: pt_k("target")?,
+                    x: o.get("x").and_then(num_of).ok_or("Fixed missing number 'x'")?,
+                    y: o.get("y").and_then(num_of).ok_or("Fixed missing number 'y'")?,
+                },
+                "coincident" => SketchConstraint::Coincident { a: pt_k("a")?, b: pt_k("b")? },
+                "horizontal" => SketchConstraint::Horizontal { entity: ent_k("entity")? },
+                "vertical" => SketchConstraint::Vertical { entity: ent_k("entity")? },
+                "parallel" => SketchConstraint::Parallel { a: ent_k("a")?, b: ent_k("b")? },
+                "perpendicular" => SketchConstraint::Perpendicular { a: ent_k("a")?, b: ent_k("b")? },
+                "tangent" => SketchConstraint::Tangent { a: ent_k("a")?, b: ent_k("b")? },
+                "concentric" => SketchConstraint::Concentric { a: ent_k("a")?, b: ent_k("b")? },
+                "equal" => SketchConstraint::Equal { a: ent_k("a")?, b: ent_k("b")? },
+                "midpoint" => SketchConstraint::Midpoint { point: pt_k("point")?, line: ent_k("line")? },
+                "symmetric" => SketchConstraint::Symmetric {
+                    a: pt_k("a")?,
+                    b: pt_k("b")?,
+                    axis_line: ent_k("axis_line")?,
+                },
+                "distance" => SketchConstraint::Distance { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? },
+                "horizontaldist" | "hdist" => {
+                    SketchConstraint::HorizontalDist { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? }
+                }
+                "verticaldist" | "vdist" => {
+                    SketchConstraint::VerticalDist { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? }
+                }
+                "length" => SketchConstraint::Length { entity: ent_k("entity")?, value: dim_k("value")? },
+                "radius" => SketchConstraint::Radius { entity: ent_k("entity")?, value: dim_k("value")? },
+                "diameter" => SketchConstraint::Diameter { entity: ent_k("entity")?, value: dim_k("value")? },
+                "angledeg" | "angle" => {
+                    SketchConstraint::AngleDeg { a: ent_k("a")?, b: ent_k("b")?, value: dim_k("value")? }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown constraint type '{other}'; valid: Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg"
+                    ));
+                }
+            };
+            sk.add_constraint(c);
+            added += 1;
+        }
+
+        let max_iters = u_arg(a, "max_iters")?.unwrap_or(100).max(1);
+        let tol = f_arg(a, "tol")?.unwrap_or(1e-9).max(1e-15);
+        let report = solve_sketch(sk, max_iters, tol);
+
+        let out = json!({
+            "assembly": asm_name,
+            "part_id": part_id,
+            "sketch_id": sk_id,
+            "constraints_added": added,
+            "total_constraints": sk.constraints.len(),
+            "solve_report": report,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_add_feature(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_or_create_assembly_idx(p, s_arg(a, "assembly"))?;
+        let part_idx = find_or_create_part_idx(&mut p.assemblies[asm_idx], s_arg(a, "part"))?;
+        let asm_name = p.assemblies[asm_idx].name.clone();
+        let kind_str = s_arg(a, "kind").ok_or("missing 'kind'")?;
+        let empty_map = Map::new();
+        let po = arg(a, "params").and_then(|v| v.as_object()).unwrap_or(&empty_map);
+
+        // Pre-clone boolean target part if Boolean feature references another part in same assembly.
+        let bool_target_part: Option<CadPart> = if norm(kind_str) == "boolean" {
+            let tname = po
+                .get("target_part")
+                .and_then(|v| v.as_str())
+                .ok_or("Boolean feature requires params.target_part (part id in same assembly)")?;
+            let tidx = find_part_idx(&p.assemblies[asm_idx], Some(tname))?;
+            Some(p.assemblies[asm_idx].parts[tidx].clone())
+        } else {
+            None
+        };
+
+        // Resolve density from material before mutably borrowing assembly.
+        let mat_id_opt = p.assemblies[asm_idx].parts[part_idx].material_id.clone();
+        let mat_density = mat_id_opt
+            .as_deref()
+            .and_then(|id| crate::materials::find_material(&p.materials, id))
+            .map(|m| m.rho.eval(&crate::materials::MaterialState::default(), &p.tables))
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let density = f_arg(a, "density")?.or(mat_density).unwrap_or(7850.0);
+
+        let part = &mut p.assemblies[asm_idx].parts[part_idx];
+        let part_id = part.id.clone();
+
+        if let Some(pp) = arg(a, "part_params").and_then(|v| v.as_object()) {
+            for (k, v) in pp {
+                let val = num_of(v).ok_or_else(|| format!("part_params.{k} must be a finite number"))?;
+                part.add_param(CadParam::new(k.clone(), val, "m"));
+            }
+        }
+
+        let known_params: BTreeMap<String, f64> =
+            part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
+
+        let default_op = if part.features.is_empty() {
+            FeatureOp::NewBody
+        } else {
+            FeatureOp::Add
+        };
+        let op = match s_arg(a, "op") {
+            None => default_op,
+            Some(s) => match norm(s).as_str() {
+                "add" | "union" => FeatureOp::Add,
+                "cut" | "subtract" => FeatureOp::Cut,
+                "intersect" => FeatureOp::Intersect,
+                "newbody" | "new" => FeatureOp::NewBody,
+                _ => return Err(format!("unknown op '{s}'; use Add, Cut, Intersect, or NewBody")),
+            },
+        };
+
+        let sketch_id_arg = || -> Result<u32, String> {
+            if let Some(v) = po.get("sketch_id").or_else(|| po.get("profile_sketch_id")).and_then(num_of) {
+                return Ok(v as u32);
+            }
+            if part.sketches.len() == 1 {
+                return Ok(part.sketches[0].id);
+            }
+            Err("missing params.sketch_id".into())
+        };
+
+        let feat_kind = match norm(kind_str).as_str() {
+            "extrude" => CadFeatureKind::Extrude {
+                sketch_id: sketch_id_arg()?,
+                depth: parse_dim_opt(po, "depth", 0.05, &known_params)?,
+                symmetric: po.get("symmetric").and_then(params::bool_of).unwrap_or(false),
+                draft_deg: po.get("draft_deg").and_then(num_of).unwrap_or(0.0),
+                op,
+            },
+            "revolve" => CadFeatureKind::Revolve {
+                sketch_id: sketch_id_arg()?,
+                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
+                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 1.0, 0.0])?,
+                angle_deg: parse_dim_opt(po, "angle_deg", 360.0, &known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            },
+            "sweep" => {
+                let pts_arr = po
+                    .get("path_pts")
+                    .and_then(|v| v.as_array())
+                    .ok_or("Sweep requires params.path_pts [[x, y, z], ...]")?;
+                let mut path_pts = Vec::with_capacity(pts_arr.len());
+                for pt in pts_arr {
+                    path_pts.push(params::vec3_of(pt).ok_or("Sweep path_pts entry must be [x, y, z]")?);
+                }
+                CadFeatureKind::Sweep {
+                    profile_sketch_id: sketch_id_arg()?,
+                    path_pts,
+                    op,
+                }
+            }
+            "loft" => {
+                let prof_arr = po
+                    .get("profiles")
+                    .and_then(|v| v.as_array())
+                    .ok_or("Loft requires params.profiles [[offset_m, sketch_id], ...]")?;
+                let mut profiles = Vec::with_capacity(prof_arr.len());
+                for item in prof_arr {
+                    if let Some(pair) = item.as_array()
+                        && pair.len() >= 2
+                    {
+                        let off = num_of(&pair[0]).ok_or("Loft profile offset must be a number")?;
+                        let sid = num_of(&pair[1]).ok_or("Loft profile sketch_id must be an integer")? as u32;
+                        profiles.push((off, sid));
+                    } else if let Some(mo) = item.as_object() {
+                        let off = mo.get("offset").and_then(num_of).ok_or("Loft profile missing 'offset'")?;
+                        let sid = mo.get("sketch_id").and_then(num_of).ok_or("Loft profile missing 'sketch_id'")? as u32;
+                        profiles.push((off, sid));
+                    } else {
+                        return Err("Loft profiles item must be [offset_m, sketch_id] or {offset, sketch_id}".into());
+                    }
+                }
+                CadFeatureKind::Loft { profiles, op }
+            }
+            "box" | "primitivebox" => {
+                let size = match po.get("size").and_then(|v| v.as_array()) {
+                    Some(arr) if arr.len() == 3 => [
+                        parse_dim_value(&arr[0], &known_params)?,
+                        parse_dim_value(&arr[1], &known_params)?,
+                        parse_dim_value(&arr[2], &known_params)?,
+                    ],
+                    None => [
+                        parse_dim_opt(po, "sx", 0.1, &known_params)?,
+                        parse_dim_opt(po, "sy", 0.1, &known_params)?,
+                        parse_dim_opt(po, "sz", 0.1, &known_params)?,
+                    ],
+                    _ => return Err("Box params.size must be a 3-element array [sx, sy, sz]".into()),
+                };
+                CadFeatureKind::PrimitiveBox {
+                    center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                    size,
+                    op,
+                }
+            }
+            "cylinder" | "primitivecylinder" => CadFeatureKind::PrimitiveCylinder {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
+                radius: parse_dim_opt(po, "radius", 0.05, &known_params)?,
+                height: parse_dim_opt(po, "height", 0.1, &known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            },
+            "sphere" | "primitivesphere" => CadFeatureKind::PrimitiveSphere {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                radius: parse_dim_opt(po, "radius", 0.05, &known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(24),
+                op,
+            },
+            "cone" | "primitivecone" => CadFeatureKind::PrimitiveCone {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
+                radius_bottom: parse_dim_opt(po, "radius_bottom", 0.05, &known_params)?,
+                radius_top: parse_dim_opt(po, "radius_top", 0.02, &known_params)?,
+                height: parse_dim_opt(po, "height", 0.1, &known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            },
+            "shell" => CadFeatureKind::Shell {
+                thickness: parse_dim_opt(po, "thickness", 0.005, &known_params)?,
+                open_faces: parse_entity_id_list(po, "open_faces", omp_cad::CadEntityKind::Face)?,
+            },
+            "fillet" => CadFeatureKind::Fillet {
+                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
+                radius: parse_dim_opt(po, "radius", 0.003, &known_params)?,
+            },
+            "chamfer" => CadFeatureKind::Chamfer {
+                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
+                distance: parse_dim_opt(po, "distance", 0.003, &known_params)?,
+            },
+            "linearpattern" => CadFeatureKind::LinearPattern {
+                dir: parse_vec3_opt(po, "dir", [1.0, 0.0, 0.0])?,
+                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2),
+                spacing: parse_dim_opt(po, "spacing", 0.1, &known_params)?,
+            },
+            "circularpattern" => CadFeatureKind::CircularPattern {
+                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
+                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 0.0, 1.0])?,
+                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(4),
+                total_angle_deg: po.get("total_angle_deg").and_then(num_of).unwrap_or(360.0),
+            },
+            "mirror" => CadFeatureKind::Mirror {
+                plane_origin: parse_vec3_opt(po, "plane_origin", [0.0; 3])?,
+                plane_normal: parse_vec3_opt(po, "plane_normal", [1.0, 0.0, 0.0])?,
+            },
+            "hole" => CadFeatureKind::Hole {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, -1.0])?,
+                diameter: parse_dim_opt(po, "diameter", 0.01, &known_params)?,
+                depth: parse_dim_opt(po, "depth", 0.05, &known_params)?,
+            },
+            "boolean" => {
+                let bop_s = po.get("bool_op").or_else(|| po.get("op")).and_then(|v| v.as_str()).unwrap_or("subtract");
+                let bop = match norm(bop_s).as_str() {
+                    "union" | "add" => BoolOp::Union,
+                    "subtract" | "cut" | "difference" => BoolOp::Subtract,
+                    "intersect" => BoolOp::Intersect,
+                    _ => return Err(format!("unknown bool_op '{bop_s}'; use Union, Subtract, or Intersect")),
+                };
+                let target_p = bool_target_part.ok_or("Boolean missing target_part")?;
+                CadFeatureKind::Boolean {
+                    op: bop,
+                    target: BooleanTarget::Part(Box::new(target_p)),
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown CAD feature kind '{other}'; valid: Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean"
+                ));
+            }
+        };
+
+        let feat_name = s_arg(a, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{kind_str}_{}", part.features.len() + 1));
+
+        let feat_id = part.add_feature(feat_name.clone(), feat_kind);
+        let solid = evaluate_part(part, &BTreeMap::new())?;
+        let mp = compute_mass_props(&solid, density);
+
+        let faces: Vec<Json> = solid
+            .faces
+            .iter()
+            .take(24)
+            .map(|f| {
+                json!({
+                    "id": format!("{}:{}", f.id.feature_id, f.id.tag),
+                    "area_m2": f.area,
+                    "normal": f.normal,
+                    "centroid": f.centroid,
+                })
+            })
+            .collect();
+        let edges: Vec<Json> = solid
+            .edges
+            .iter()
+            .take(16)
+            .map(|e| {
+                json!({
+                    "id": format!("{}:{}", e.id.feature_id, e.id.tag),
+                    "length_m": e.length,
+                })
+            })
+            .collect();
+
+        let out = json!({
+            "assembly": asm_name,
+            "part_id": part_id,
+            "feature_id": feat_id,
+            "feature_name": feat_name,
+            "verts": solid.verts.len(),
+            "tris": solid.tris.len(),
+            "face_count": solid.faces.len(),
+            "edge_count": solid.edges.len(),
+            "faces": faces,
+            "edges": edges,
+            "bbox": {"min": solid.bbox.0, "max": solid.bbox.1},
+            "density_kg_m3": density,
+            "mass_props": mp,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, String> {
+        let path_str = s_arg(a, "path").ok_or("missing 'path'")?;
+        let path = Path::new(path_str);
+        if !path.is_file() {
+            return Err(format!("file not found: {}", path.display()));
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
+        let ext = s_arg(a, "format")
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            });
+        let fixed_single = b_arg(a, "fixed")?.unwrap_or(false);
+
+        let mut asm = match ext.as_str() {
+            "urdf" | "xml" => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+                import_urdf(&text)?
+            }
+            "3mf" => {
+                let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
+                import_3mf(&bytes)?
+            }
+            "stl" => {
+                let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
+                let solid = import_stl(&bytes)?;
+                wrap_solid_as_assembly(stem, solid, "stl_mesh", fixed_single)
+            }
+            "step" | "stp" => {
+                crate::geom::solidcraft_bridge::import_step_to_assembly(
+                    &path.to_string_lossy(),
+                    stem,
+                    None,
+                )?
+            }
+            "obj" => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+                let solid = import_obj(&text)?;
+                wrap_solid_as_assembly(stem, solid, "obj_mesh", fixed_single)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported CAD assembly format '{other}'; supported: step, stp, urdf, 3mf, stl, obj"
+                ));
+            }
+        };
+
+        let wanted_name = s_arg(a, "name").unwrap_or(&asm.name);
+        asm.name = unique_asm_name(p, wanted_name);
+
+        let (bmin, bmax) = assembly_bbox(&asm);
+        let parts_summary: Vec<Json> = asm
+            .parts
+            .iter()
+            .map(|pt| json!({"id": pt.id, "name": pt.name, "features": pt.features.len()}))
+            .collect();
+        let inst_summary: Vec<Json> = asm
+            .instances
+            .iter()
+            .map(|i| json!({"id": i.id, "part_id": i.part_id, "fixed": i.fixed, "pos": i.transform.pos}))
+            .collect();
+        let joint_summary: Vec<Json> = asm
+            .joints
+            .iter()
+            .map(|j| json!({"id": j.id, "kind": j.kind.omp_kind(), "part_a": j.part_a, "part_b": j.part_b}))
+            .collect();
+        let asm_name = asm.name.clone();
+        p.assemblies.push(asm);
+
+        let out = json!({
+            "assembly": asm_name,
+            "format": ext,
+            "parts": parts_summary,
+            "instances": inst_summary,
+            "joints": joint_summary,
+            "bbox": {"min": bmin, "max": bmax},
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: bool) -> AssemblyAsset {
+        let mut asm = AssemblyAsset::new(stem);
+        let mut part = CadPart::new(stem, stem);
+        part.add_feature(
+            tag,
+            CadFeatureKind::ImportedMesh {
+                verts: solid.verts,
+                tris: solid.tris,
+                tag: tag.to_string(),
+            },
+        );
+        asm.parts.push(part);
+        asm.instances.push(PartInstance {
+            id: stem.to_string(),
+            name: stem.to_string(),
+            part_id: stem.to_string(),
+            transform: Transform3D::identity(),
+            fixed,
+            material_override: None,
+            physics_role: PhysicsRole::RigidBody,
+        });
+        asm
+    }
+
+    fn assembly_bbox(asm: &AssemblyAsset) -> ([f64; 3], [f64; 3]) {
+        let mut solids: HashMap<&str, EvaluatedSolid> = HashMap::new();
+        for pt in &asm.parts {
+            if let Ok(s) = evaluate_part(pt, &BTreeMap::new()) {
+                solids.insert(pt.id.as_str(), s);
+            }
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for inst in &asm.instances {
+            if let Some(s) = solids.get(inst.part_id.as_str()) {
+                for &v in &s.verts {
+                    let w = inst.transform.transform_point(v);
+                    any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(w[k]);
+                        hi[k] = hi[k].max(w[k]);
+                    }
+                }
+            }
+        }
+        if any { (lo, hi) } else { ([0.0; 3], [0.0; 3]) }
+    }
+
+    pub(super) fn cad_define_joint(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let asm = &mut p.assemblies[asm_idx];
+
+        let part_b = s_arg(a, "part_b").ok_or("missing 'part_b'")?.trim().to_string();
+        if !asm.instances.iter().any(|i| i.id == part_b) {
+            let ids: Vec<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
+            return Err(format!("unknown instance part_b '{part_b}' (instances: {})", ids.join(", ")));
+        }
+        let part_a = s_arg(a, "part_a")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ground") && !s.eq_ignore_ascii_case("world"))
+            .map(str::to_string);
+        if let Some(ref pa) = part_a
+            && !asm.instances.iter().any(|i| i.id == *pa)
+        {
+            let ids: Vec<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
+            return Err(format!("unknown instance part_a '{pa}' (instances: {})", ids.join(", ")));
+        }
+
+        let kind_s = s_arg(a, "kind").ok_or("missing 'kind'")?;
+        let kind = match norm(kind_s).as_str() {
+            "fixed" | "fixedjoint" => JointKind::Fixed,
+            "revolute" | "hinge" => JointKind::Revolute,
+            "prismatic" | "slider" => JointKind::Prismatic,
+            "cylindrical" => JointKind::Cylindrical,
+            "spherical" | "ball" => JointKind::Spherical,
+            "planar" => JointKind::Planar,
+            "revprismatic" | "revoluteprismatic" => JointKind::RevPrismatic,
+            "pointonline" | "pointline" => JointKind::PointOnLine,
+            "pointonplane" | "pointplane" => JointKind::PointOnPlane,
+            "parallel" => JointKind::Parallel,
+            "orthogonal" => JointKind::Orthogonal,
+            "distance" | "distancez" => JointKind::Distance {
+                distance: f_arg(a, "distance")?.unwrap_or(0.0),
+            },
+            "universal" | "cardan" => JointKind::Universal,
+            "screw" => JointKind::Screw {
+                pitch: f_arg(a, "pitch")?.unwrap_or(0.01),
+            },
+            "gear" | "gear3d" => JointKind::Gear {
+                ratio: f_arg(a, "ratio")?.unwrap_or(1.0),
+                radius_a: f_arg(a, "radius_a")?,
+                radius_b: f_arg(a, "radius_b")?,
+            },
+            "rackpinion" => JointKind::RackPinion {
+                radius: f_arg(a, "radius")?.unwrap_or(0.05),
+            },
+            "generic6dof" | "generic" | "genericjoint" => {
+                let parse_b3 = |k: &str, def: [bool; 3]| -> Result<[bool; 3], String> {
+                    match arg(a, k) {
+                        None => Ok(def),
+                        Some(v) => {
+                            let arr = v.as_array().ok_or_else(|| format!("'{k}' must be [bool, bool, bool]"))?;
+                            if arr.len() != 3 {
+                                return Err(format!("'{k}' must have 3 booleans"));
+                            }
+                            Ok([
+                                params::bool_of(&arr[0]).ok_or("expected bool")?,
+                                params::bool_of(&arr[1]).ok_or("expected bool")?,
+                                params::bool_of(&arr[2]).ok_or("expected bool")?,
+                            ])
+                        }
+                    }
+                };
+                JointKind::Generic6Dof {
+                    lock_t: parse_b3("lock_t", [true, true, true])?,
+                    lock_r: parse_b3("lock_r", [false, false, false])?,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown joint kind '{other}'; valid: Fixed, Revolute, Prismatic, Cylindrical, Spherical, Planar, RevPrismatic, PointOnLine, PointOnPlane, Parallel, Orthogonal, Distance, Universal, Screw, Gear, RackPinion, Generic6Dof"
+                ));
+            }
+        };
+
+        let frame_origin = arg(a, "frame_origin").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+        let axis = arg(a, "axis").and_then(params::vec3_of).unwrap_or([0.0, 0.0, 1.0]);
+        let axis_b = arg(a, "axis_b").and_then(params::vec3_of);
+        let limits = match arg(a, "limits") {
+            None => None,
+            Some(v) => {
+                let arr = v.as_array().ok_or("'limits' must be [min, max]")?;
+                if arr.len() != 2 {
+                    return Err("'limits' must have 2 numbers [min, max]".into());
+                }
+                let lo = num_of(&arr[0]).ok_or("limits[0] must be a number")?;
+                let hi = num_of(&arr[1]).ok_or("limits[1] must be a number")?;
+                Some([lo, hi])
+            }
+        };
+        let motor = match arg(a, "motor") {
+            None => None,
+            Some(v) => {
+                let mo = v.as_object().ok_or("'motor' must be an object {kind, mode, value}")?;
+                let mk_s = mo.get("kind").and_then(|x| x.as_str()).unwrap_or("rotational");
+                let mk = match norm(mk_s).as_str() {
+                    "rotational" | "rot" | "motorrot" => JointMotorKind::Rotational,
+                    "linear" | "lin" | "motorlin" => JointMotorKind::Linear,
+                    _ => return Err(format!("unknown motor.kind '{mk_s}'; use rotational or linear")),
+                };
+                let mode = mo
+                    .get("mode")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(if mk == JointMotorKind::Rotational { "Speed" } else { "Position" })
+                    .to_string();
+                let value = mo.get("value").and_then(num_of).unwrap_or(0.0);
+                Some(JointMotorSpec { kind: mk, mode, value })
+            }
+        };
+
+        let jid = s_arg(a, "id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("joint_{}", asm.joints.len() + 1));
+        let jname = s_arg(a, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| jid.clone());
+
+        let dof_removed = kind.dof_removed();
+        let omp_kind = kind.omp_kind();
+        let joint = AssemblyJoint {
+            id: jid.clone(),
+            name: jname.clone(),
+            kind,
+            part_a,
+            part_b,
+            frame_origin,
+            axis,
+            axis_b,
+            limits,
+            motor,
+            offset_param: s_arg(a, "offset_param").map(str::to_string),
+            source_mate: format!("mcp:{kind_s}"),
+        };
+
+        if let Some(existing) = asm.joints.iter_mut().find(|j| j.id == jid) {
+            *existing = joint;
+        } else {
+            asm.joints.push(joint);
+        }
+
+        let out = json!({
+            "assembly": asm.name,
+            "joint_id": jid,
+            "name": jname,
+            "omp_kind": omp_kind,
+            "dof_removed": dof_removed,
+            "total_joints": asm.joints.len(),
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_migrate_assembly_joints(p: &Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let asm = &p.assemblies[asm_idx];
+        let report = migrate_joints(asm);
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_expose_parameter(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
+        let param_name = s_arg(a, "param_name").ok_or("missing 'param_name'")?.trim().to_string();
+        let exposed_name = s_arg(a, "exposed_name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&param_name)
+            .to_string();
+
+        let (part_id, val, unit, min_v, max_v) = {
+            let part = &mut p.assemblies[asm_idx].parts[part_idx];
+            let existing_p = part.parameters.get(&param_name).cloned();
+            let sketch_val = part.sketches.iter().find_map(|s| s.params.get(&param_name).copied());
+            let val = match f_arg(a, "value")? {
+                Some(v) => v,
+                None => existing_p
+                    .as_ref()
+                    .map(|pr| pr.value)
+                    .or(sketch_val)
+                    .ok_or_else(|| {
+                        format!(
+                            "parameter '{param_name}' not found on part '{}' or its sketches; pass 'value'",
+                            part.id
+                        )
+                    })?,
+            };
+            let unit = s_arg(a, "unit")
+                .map(str::to_string)
+                .or_else(|| existing_p.as_ref().map(|pr| pr.unit.clone()))
+                .unwrap_or_else(|| "m".into());
+            let min_v = f_arg(a, "min")?.or_else(|| existing_p.as_ref().and_then(|pr| pr.min));
+            let max_v = f_arg(a, "max")?.or_else(|| existing_p.as_ref().and_then(|pr| pr.max));
+
+            part.parameters.insert(
+                param_name.clone(),
+                CadParam {
+                    name: param_name.clone(),
+                    value: val,
+                    unit: unit.clone(),
+                    min: min_v,
+                    max: max_v,
+                    exposed_to_omp: true,
+                },
+            );
+            (part.id.clone(), val, unit, min_v, max_v)
+        };
+
+        let exposed = ExposedCadParam {
+            name: exposed_name.clone(),
+            part_id: part_id.clone(),
+            param_name: param_name.clone(),
+            value: val,
+            unit: unit.clone(),
+            min: min_v,
+            max: max_v,
+        };
+        let asm = &mut p.assemblies[asm_idx];
+        if let Some(ex) = asm.exposed_params.iter_mut().find(|e| e.name == exposed_name) {
+            *ex = exposed;
+        } else {
+            asm.exposed_params.push(exposed);
+        }
+        let asm_name = asm.name.clone();
+
+        // Mirror into Project::cases.params so sweeps, opt, and UQ can drive it directly.
+        let n_cases = p.cases.cases.len().max(1);
+        if let Some(cp) = p.cases.params.iter_mut().find(|cp| cp.name == exposed_name) {
+            cp.unit = unit.clone();
+            if cp.values.is_empty() {
+                cp.values = vec![val; n_cases];
+            } else {
+                cp.values[0] = val;
+            }
+        } else {
+            p.cases.params.push(CaseParam {
+                name: exposed_name.clone(),
+                unit: unit.clone(),
+                description: format!("CAD {asm_name}/{part_id}.{param_name}"),
+                values: vec![val; n_cases],
+            });
+        }
+
+        let out = json!({
+            "assembly": asm_name,
+            "part_id": part_id,
+            "param_name": param_name,
+            "exposed_name": exposed_name,
+            "value": val,
+            "unit": unit,
+            "min": min_v,
+            "max": max_v,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_assign_material(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let mat_q = s_arg(a, "material").ok_or("missing 'material'")?;
+        let mat = crate::materials::find_material(&p.materials, mat_q).ok_or_else(|| {
+            let sample: Vec<String> = crate::materials::library_materials()
+                .iter()
+                .take(10)
+                .map(|m| m.id.clone())
+                .collect();
+            format!("unknown material '{mat_q}'; examples: {}", sample.join(", "))
+        })?;
+        // Ensure material is registered in Project::materials so project stays self-contained.
+        // (a material of an installed package brings the tables it refers to)
+        crate::materials::adopt_library_material(&mut p.materials, &mut p.tables, &mat);
+
+        let part_q = s_arg(a, "part");
+        let inst_q = s_arg(a, "instance");
+        if part_q.is_none() && inst_q.is_none() {
+            return Err("specify 'part' and/or 'instance' to assign material to".into());
+        }
+
+        let mut target_names: Vec<String> = Vec::new();
+        let asm_name = p.assemblies[asm_idx].name.clone();
+
+        if let Some(pq) = part_q {
+            let pidx = find_part_idx(&p.assemblies[asm_idx], Some(pq))?;
+            let part = &mut p.assemblies[asm_idx].parts[pidx];
+            part.material_id = Some(mat.id.clone());
+            target_names.push(part.id.clone());
+            target_names.push(part.name.clone());
+        }
+        if let Some(iq) = inst_q {
+            let inst = p.assemblies[asm_idx]
+                .instances
+                .iter_mut()
+                .find(|i| i.id == iq || i.name.eq_ignore_ascii_case(iq))
+                .ok_or_else(|| format!("assembly '{asm_name}' has no instance '{iq}'"))?;
+            inst.material_override = Some(mat.id.clone());
+            target_names.push(inst.id.clone());
+            target_names.push(inst.name.clone());
+        }
+
+        let t_k = f_arg(a, "temperature_k")?.unwrap_or(crate::materials::T_REF_K);
+        let state = crate::materials::MaterialState::at_temp_k(t_k);
+        let resolved = mat.resolve(&state, &p.tables);
+
+        let mut synced = Vec::new();
+        if b_arg(a, "sync_components")?.unwrap_or(true) {
+            let tables_clone = p.tables.clone();
+            for comp in &mut p.components {
+                if target_names.iter().any(|tn| comp.name.eq_ignore_ascii_case(tn)) {
+                    crate::materials::apply_material_to_component_params(
+                        &mat,
+                        &state,
+                        &tables_clone,
+                        &comp.kind,
+                        &mut comp.params,
+                    );
+                    synced.push(comp.name.clone());
+                }
+            }
+        }
+
+        let out = json!({
+            "assembly": asm_name,
+            "material_id": mat.id,
+            "material_name": mat.name,
+            "temperature_k": t_k,
+            "rho_kg_m3": resolved.rho,
+            "youngs_pa": resolved.youngs,
+            "poisson": resolved.poisson,
+            "k_th_w_mk": resolved.k_th,
+            "synced_components": synced,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    fn json_to_omp_value(pd: &ParamDef, v: &Json) -> Result<Value, String> {
+        if matches!(pd.kind, library::ParamKind::Func(_, _))
+            && let Ok(spec) = serde_json::from_value::<FnSpec>(v.clone())
+        {
+            return Ok(Value::Func(spec));
+        }
+        parse_value(pd, v)
+    }
+
+    pub(super) fn convert_assembly_to_project_inner(
+        asm: &AssemblyAsset,
+        p: &mut Project,
+        default_density: f64,
+        clear_existing: bool,
+        arrange: bool,
+    ) -> Result<Json, String> {
+        if clear_existing {
+            p.components.clear();
+            p.connections.clear();
+        }
+
+        let mut eval_solids: HashMap<&str, EvaluatedSolid> = HashMap::new();
+        for part in &asm.parts {
+            let solid = evaluate_part(part, &BTreeMap::new()).unwrap_or_else(|_| EvaluatedSolid::empty());
+            eval_solids.insert(part.id.as_str(), solid);
+        }
+
+        let state = crate::materials::MaterialState::default();
+        let tables_snap = p.tables.clone();
+        let mats_snap = p.materials.clone();
+
+        let mut inst_to_comp: HashMap<String, u32> = HashMap::new();
+        let mut bodies_created = Vec::new();
+
+        for inst in &asm.instances {
+            if inst.physics_role == PhysicsRole::Ignore {
+                continue;
+            }
+            let part_opt = asm.part(&inst.part_id);
+            let mat_id = inst
+                .material_override
+                .as_deref()
+                .or_else(|| part_opt.and_then(|pt| pt.material_id.as_deref()));
+            let mat_def = mat_id.and_then(|id| crate::materials::find_material(&mats_snap, id));
+            let rho = mat_def
+                .as_ref()
+                .map(|m| m.rho.eval(&state, &tables_snap))
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(default_density);
+
+            let solid = eval_solids
+                .get(inst.part_id.as_str())
+                .cloned()
+                .unwrap_or_else(EvaluatedSolid::empty);
+            let mp = compute_mass_props(&solid, rho);
+            let urdf_mass = part_opt.and_then(|pt| pt.parameters.get("urdf_mass")).map(|cp| cp.value);
+
+            let slot = free_slot(p);
+            let cid = p.add("body", slot);
+            let cname = unique_comp_name(p, &inst.name);
+            p.rename(cid, &cname);
+
+            // Resize default box GeometryAsset to match evaluated solid bounding box when non-empty.
+            if !solid.verts.is_empty()
+                && let Some(aid) = p.comp(cid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id))
+                && let Some(asset) = p.geometry_mut(aid)
+            {
+                let (bmin, bmax) = solid.bbox;
+                let sz = [
+                    (bmax[0] - bmin[0]).abs().max(1e-4),
+                    (bmax[1] - bmin[1]).abs().max(1e-4),
+                    (bmax[2] - bmin[2]).abs().max(1e-4),
+                ];
+                let ctr = [
+                    0.5 * (bmin[0] + bmax[0]),
+                    0.5 * (bmin[1] + bmax[1]),
+                    0.5 * (bmin[2] + bmax[2]),
+                ];
+                if let Some(f0) = asset.features.first_mut() {
+                    f0.shape = crate::geom::GeomOp::Box {
+                        center: crate::geom::v3_num(ctr),
+                        size: crate::geom::v3_num(sz),
+                        rot_deg: crate::geom::v3_num([0.0; 3]),
+                    };
+                }
+            }
+
+            if let Some(comp) = p.comp_mut(cid) {
+                if let Some(ref m) = mat_def {
+                    crate::materials::apply_material_to_component_params(
+                        m,
+                        &state,
+                        &tables_snap,
+                        "body",
+                        &mut comp.params,
+                    );
+                } else {
+                    comp.params.insert("density".into(), Value::Num(rho));
+                }
+                let rpy = inst.transform.to_rpy();
+                comp.params.insert("pos".into(), Value::Vec3(inst.transform.pos));
+                comp.params.insert(
+                    "rot".into(),
+                    Value::Vec3([rpy[0].to_degrees(), rpy[1].to_degrees(), rpy[2].to_degrees()]),
+                );
+                comp.params.insert("fixed".into(), Value::Bool(inst.fixed));
+                if mp.mass > 1e-12 {
+                    comp.params
+                        .insert("mass_mode".into(), Value::Choice("Given mass, COM and inertia".into()));
+                    comp.params.insert("mass".into(), Value::Num(mp.mass));
+                    comp.params.insert("com".into(), Value::Vec3(mp.centroid));
+                    comp.params.insert(
+                        "inertia".into(),
+                        Value::Vec3([
+                            mp.inertia_com[0][0].abs().max(1e-9),
+                            mp.inertia_com[1][1].abs().max(1e-9),
+                            mp.inertia_com[2][2].abs().max(1e-9),
+                        ]),
+                    );
+                    comp.params.insert(
+                        "inertia_xy".into(),
+                        Value::Vec3([mp.inertia_com[0][1], mp.inertia_com[0][2], mp.inertia_com[1][2]]),
+                    );
+                } else if let Some(um) = urdf_mass.filter(|m| *m > 0.0) {
+                    comp.params
+                        .insert("mass_mode".into(), Value::Choice("Given mass (scaled inertia)".into()));
+                    comp.params.insert("mass".into(), Value::Num(um));
+                }
+            }
+
+            inst_to_comp.insert(inst.id.clone(), cid);
+            bodies_created.push(json!({
+                "instance_id": inst.id,
+                "comp_id": cid,
+                "name": cname,
+                "fixed": inst.fixed,
+                "mass_kg": if mp.mass > 0.0 { mp.mass } else { urdf_mass.unwrap_or(0.0) },
+                "material": mat_def.as_ref().map(|m| m.id.as_str()),
+            }));
+        }
+
+        let mig = migrate_joints(asm);
+        let mut joints_created = Vec::new();
+        let mut motors_created = Vec::new();
+        let mut connections_created = 0usize;
+
+        for (j, mapping) in asm.joints.iter().zip(&mig.mappings) {
+            let slot = free_slot(p);
+            let jid = p.add(mapping.omp_kind, slot);
+            let jname = unique_comp_name(p, &j.name);
+            p.rename(jid, &jname);
+
+            if let Some(def) = library::def(mapping.omp_kind)
+                && let Some(comp) = p.comp_mut(jid)
+            {
+                for (k, v) in &mapping.params {
+                    if let Some(pd) = def.param(k)
+                        && let Ok(val) = json_to_omp_value(pd, v)
+                    {
+                        comp.params.insert(pd.key.to_string(), val);
+                    }
+                }
+            }
+
+            let (iface_a, iface_b) = if mapping.omp_kind == "rack_pinion" {
+                ("pinion", "rack")
+            } else {
+                ("A", "B")
+            };
+            if let Some(pa) = &j.part_a
+                && let Some(&ca) = inst_to_comp.get(pa)
+                && p.connect((ca, "frame"), (jid, iface_a))
+            {
+                connections_created += 1;
+            }
+            if let Some(&cb) = inst_to_comp.get(&j.part_b)
+                && p.connect((cb, "frame"), (jid, iface_b))
+            {
+                connections_created += 1;
+            }
+            joints_created.push(json!({
+                "joint_id": j.id,
+                "comp_id": jid,
+                "name": jname,
+                "kind": mapping.omp_kind,
+            }));
+
+            if let (Some(mkind), Some(mparams)) = (mapping.extra_motor_kind, &mapping.motor_params) {
+                let mslot = free_slot(p);
+                let mid = p.add(mkind, mslot);
+                let mname = unique_comp_name(p, &format!("{}_motor", j.name));
+                p.rename(mid, &mname);
+                if let Some(mdef) = library::def(mkind)
+                    && let Some(comp) = p.comp_mut(mid)
+                {
+                    for (k, v) in mparams {
+                        if let Some(pd) = mdef.param(k)
+                            && let Ok(val) = json_to_omp_value(pd, v)
+                        {
+                            comp.params.insert(pd.key.to_string(), val);
+                        }
+                    }
+                }
+                let (m_moving, m_fixed) = if mkind == "motor_lin" {
+                    ("slider", "guide")
+                } else {
+                    ("rotor", "stator")
+                };
+                if let Some(&cb) = inst_to_comp.get(&j.part_b)
+                    && p.connect((cb, "frame"), (mid, m_moving))
+                {
+                    connections_created += 1;
+                }
+                if let Some(pa) = &j.part_a
+                    && let Some(&ca) = inst_to_comp.get(pa)
+                    && p.connect((ca, "frame"), (mid, m_fixed))
+                {
+                    connections_created += 1;
+                }
+                motors_created.push(json!({
+                    "joint_id": j.id,
+                    "comp_id": mid,
+                    "name": mname,
+                    "kind": mkind,
+                }));
+            }
+        }
+
+        if arrange && !p.components.is_empty() {
+            *p = crate::demos::layout::arrange(p.clone());
+        }
+
+        let issues = crate::subassembly::validate(p);
+        let validation_errors = issues.iter().filter(|i| i.error).count();
+
+        Ok(json!({
+            "assembly": asm.name,
+            "bodies_created": bodies_created.len(),
+            "joints_created": joints_created.len(),
+            "motors_created": motors_created.len(),
+            "connections_created": connections_created,
+            "grubler_dof": mig.grubler_dof,
+            "over_constrained": mig.over_constrained,
+            "validation_errors": validation_errors,
+            "bodies": bodies_created,
+            "joints": joints_created,
+            "motors": motors_created,
+            "warnings": mig.warnings,
+        }))
+    }
+
+    pub(super) fn cad_convert_to_model(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let asm = p.assemblies[asm_idx].clone();
+        let default_density = f_arg(a, "default_density")?.unwrap_or(7850.0);
+        let clear_existing = b_arg(a, "clear_existing")?.unwrap_or(false);
+        let arrange = b_arg(a, "arrange")?.unwrap_or(true);
+        let out = convert_assembly_to_project_inner(&asm, p, default_density, clear_existing, arrange)?;
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_measure_interference(p: &Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let asm = &p.assemblies[asm_idx];
+        let only_hit = b_arg(a, "only_intersecting")?.unwrap_or(false);
+
+        let mut solids: BTreeMap<String, EvaluatedSolid> = BTreeMap::new();
+        for part in &asm.parts {
+            let s = evaluate_part(part, &BTreeMap::new())?;
+            solids.insert(part.id.clone(), s);
+        }
+        let pairs = measure_interference(asm, &solids);
+        let intersecting_count = pairs.iter().filter(|pr| pr.intersects).count();
+        let min_clearance = pairs
+            .iter()
+            .map(|pr| pr.min_clearance)
+            .fold(f64::INFINITY, f64::min);
+        let shown: Vec<_> = pairs
+            .into_iter()
+            .filter(|pr| !only_hit || pr.intersects)
+            .collect();
+
+        let out = json!({
+            "assembly": asm.name,
+            "total_pairs": shown.len(),
+            "intersecting_count": intersecting_count,
+            "min_clearance_m": if min_clearance.is_finite() { json!(min_clearance) } else { Json::Null },
+            "pairs": shown,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
+        let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
+        let asm_name = p.assemblies[asm_idx].name.clone();
+        let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
+        let solid = evaluate_part(&p.assemblies[asm_idx].parts[part_idx], &BTreeMap::new())?;
+        let op_s = s_arg(a, "op").ok_or("missing 'op'")?;
+        let apply = b_arg(a, "apply")?.unwrap_or(false);
+
+        match norm(op_s).as_str() {
+            "healmesh" | "heal" => {
+                let weld_tol = f_arg(a, "weld_tol")?.unwrap_or(1e-6);
+                let (healed, report) = heal_mesh(&solid, weld_tol);
+                let (nv, nt) = (healed.verts.len(), healed.tris.len());
+                if apply {
+                    let part = &mut p.assemblies[asm_idx].parts[part_idx];
+                    part.features.clear();
+                    part.add_feature(
+                        "healed_mesh",
+                        CadFeatureKind::ImportedMesh {
+                            verts: healed.verts,
+                            tris: healed.tris,
+                            tag: "healed_surface".into(),
+                        },
+                    );
+                }
+                let out = json!({
+                    "assembly": asm_name,
+                    "part_id": part_id,
+                    "op": "heal_mesh",
+                    "applied": apply,
+                    "result_verts": nv,
+                    "result_tris": nt,
+                    "report": report,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "defeaturesolid" | "defeature" => {
+                let min_face_area = f_arg(a, "min_face_area")?.unwrap_or(1e-6);
+                let max_fillet_radius = f_arg(a, "max_fillet_radius")?.unwrap_or(0.002);
+                let sliver_aspect = f_arg(a, "sliver_aspect")?.unwrap_or(20.0);
+                let (defeat, report) = defeature_solid(&solid, min_face_area, max_fillet_radius, sliver_aspect);
+                let (nv, nt) = (defeat.verts.len(), defeat.tris.len());
+                if apply {
+                    let part = &mut p.assemblies[asm_idx].parts[part_idx];
+                    part.features.clear();
+                    part.add_feature(
+                        "defeatured_mesh",
+                        CadFeatureKind::ImportedMesh {
+                            verts: defeat.verts,
+                            tris: defeat.tris,
+                            tag: "defeatured_surface".into(),
+                        },
+                    );
+                }
+                let out = json!({
+                    "assembly": asm_name,
+                    "part_id": part_id,
+                    "op": "defeature_solid",
+                    "applied": apply,
+                    "result_verts": nv,
+                    "result_tris": nt,
+                    "report": report,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "extractmidsurface" | "midsurface" => {
+                let max_thickness = f_arg(a, "max_thickness")?.unwrap_or(0.02);
+                let mid = extract_midsurface(&solid, max_thickness)?;
+                let out = json!({
+                    "assembly": asm_name,
+                    "part_id": part_id,
+                    "op": "extract_midsurface",
+                    "verts": mid.verts.len(),
+                    "tris": mid.tris.len(),
+                    "pair_count": mid.pair_count,
+                    "mean_thickness_m": mid.mean_thickness,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "extractbeamcenterline" | "beamcenterline" | "beam" => {
+                let beam = extract_beam_centerline(&solid)?;
+                let out = json!({
+                    "assembly": asm_name,
+                    "part_id": part_id,
+                    "op": "extract_beam_centerline",
+                    "beam": beam,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "extractfluidvolume" | "fluidvolume" | "fluid" => {
+                let mode_s = s_arg(a, "fluid_mode").unwrap_or("enclosure");
+                let mode = match norm(mode_s).as_str() {
+                    "enclosure" | "external" => FluidVolumeMode::Enclosure {
+                        pad_neg: arg(a, "pad_neg").and_then(params::vec3_of).unwrap_or([0.2, 0.2, 0.2]),
+                        pad_pos: arg(a, "pad_pos").and_then(params::vec3_of).unwrap_or([0.5, 0.2, 0.2]),
+                    },
+                    "internalcavity" | "cavity" | "internal" => {
+                        let empty = Map::new();
+                        let obj_map = a.as_object().unwrap_or(&empty);
+                        FluidVolumeMode::InternalCavity {
+                            cap_faces: parse_entity_id_list(obj_map, "cap_faces", omp_cad::CadEntityKind::Face)?,
+                        }
+                    }
+                    _ => return Err(format!("unknown fluid_mode '{mode_s}'; use enclosure or internal_cavity")),
+                };
+                let fluid = extract_fluid_volume(&solid, mode)?;
+                let mp = compute_mass_props(&fluid, 1.0);
+                let face_tags: Vec<String> = fluid.faces.iter().map(|f| f.id.tag.clone()).collect();
+                let (nv, nt, bbox) = (fluid.verts.len(), fluid.tris.len(), fluid.bbox);
+                let mut created_part_id: Option<String> = None;
+                if apply {
+                    let fpid = format!("{part_id}_fluid");
+                    let mut fpart = CadPart::new(&fpid, format!("{part_id} Fluid"));
+                    fpart.add_feature(
+                        "fluid_volume",
+                        CadFeatureKind::ImportedMesh {
+                            verts: fluid.verts,
+                            tris: fluid.tris,
+                            tag: "fluid_volume".into(),
+                        },
+                    );
+                    let asm = &mut p.assemblies[asm_idx];
+                    asm.parts.retain(|pt| pt.id != fpid);
+                    asm.parts.push(fpart);
+                    if !asm.instances.iter().any(|i| i.id == fpid) {
+                        asm.instances.push(PartInstance {
+                            id: fpid.clone(),
+                            name: format!("{part_id} Fluid"),
+                            part_id: fpid.clone(),
+                            transform: Transform3D::identity(),
+                            fixed: true,
+                            material_override: None,
+                            physics_role: PhysicsRole::CfdFluid,
+                        });
+                    }
+                    created_part_id = Some(fpid);
+                }
+                let out = json!({
+                    "assembly": asm_name,
+                    "part_id": part_id,
+                    "op": "extract_fluid_volume",
+                    "applied": apply,
+                    "created_part_id": created_part_id,
+                    "verts": nv,
+                    "tris": nt,
+                    "fluid_volume_m3": mp.volume,
+                    "surface_area_m2": mp.surface_area,
+                    "faces": face_tags,
+                    "bbox": {"min": bbox.0, "max": bbox.1},
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            other => Err(format!(
+                "unknown cad_prep op '{other}'; valid: heal_mesh, defeature_solid, extract_midsurface, extract_beam_centerline, extract_fluid_volume"
+            )),
+        }
+    }
+
+    pub(super) fn cad_brep_command(p: &mut Project, a: &Json) -> Result<String, String> {
+        let asm_name = s_arg(a, "assembly").ok_or("missing 'assembly'")?;
+        let command = s_arg(a, "command").ok_or("missing 'command'")?;
+        let params = a.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let idx = if let Some(i) = p.assemblies.iter().position(|x| x.name == asm_name) {
+            i
+        } else {
+            p.assemblies.push(AssemblyAsset::new(asm_name));
+            p.assemblies.len() - 1
+        };
+
+        let (reply, bodies) = crate::geom::solidcraft_bridge::run_solidcraft_command_on_assembly(
+            &mut p.assemblies[idx],
+            command,
+            params,
+        )?;
+        let bodies_json: Vec<Json> = bodies
+            .iter()
+            .map(|b| {
+                json!({
+                    "name": b.name,
+                    "volume_m3": b.volume_m3,
+                    "area_m2": b.area_m2,
+                    "centroid_m": b.centroid_m,
+                    "faces": b.faces_count,
+                    "edges": b.edges_count,
+                    "verts": b.verts_m.len(),
+                    "tris": b.tris.len(),
+                })
+            })
+            .collect();
+        let out = json!({
+            "assembly": asm_name,
+            "command": command,
+            "reply": reply,
+            "bodies": bodies_json,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    }
+}
+
+// =================================================================================================
+// Unified Materials & First-Class 1D/2D/3D Lookup Tables
+// =================================================================================================
+mod mat_tools {
+    use super::*;
+    use crate::materials::{
+        LAMBDA_D_NM, MaterialCategory, MaterialDef, MaterialState, PropLaw, T_REF_K, TableAsset,
+        TableAxis, TableExtrap, TableInterp, apply_material_to_component_params,
+        find_builtin_material, find_material, find_table,
+    };
+
+    fn parse_category(s: &str) -> Result<MaterialCategory, String> {
+        match norm(s).as_str() {
+            "structuralalloy" | "alloy" | "metal" | "steel" => Ok(MaterialCategory::StructuralAlloy),
+            "polymer" | "elastomer" | "plastic" => Ok(MaterialCategory::Polymer),
+            "pcbpackaging" | "pcb" | "packaging" => Ok(MaterialCategory::PcbPackaging),
+            "opticalglass" | "optical" | "glass" => Ok(MaterialCategory::OpticalGlass),
+            "coolantfluid" | "coolant" | "fluid" => Ok(MaterialCategory::CoolantFluid),
+            "phasechange" | "pcm" => Ok(MaterialCategory::PhaseChange),
+            "magnetic" | "magnet" => Ok(MaterialCategory::Magnetic),
+            "semiconductor" | "semi" => Ok(MaterialCategory::Semiconductor),
+            "composite" => Ok(MaterialCategory::Composite),
+            "custom" => Ok(MaterialCategory::Custom),
+            _ => Err(format!(
+                "unknown category '{s}'; valid: StructuralAlloy, Polymer, PcbPackaging, OpticalGlass, CoolantFluid, PhaseChange, Magnetic, Semiconductor, Composite, Custom"
+            )),
+        }
+    }
+
+    fn parse_prop_law(v: &Json) -> Result<PropLaw, String> {
+        if let Some(n) = num_of(v) {
+            return Ok(PropLaw::Const(n));
+        }
+        serde_json::from_value::<PropLaw>(v.clone())
+            .map_err(|e| format!("invalid PropLaw (pass a number or PropLaw JSON): {e}"))
+    }
+
+    fn parse_state(a: &Json) -> Result<MaterialState, String> {
+        let t = match (f_arg(a, "t_c")?, f_arg(a, "t_k")?) {
+            (Some(tc), _) => tc + 273.15,
+            (None, Some(tk)) => tk,
+            (None, None) => T_REF_K,
+        };
+        Ok(MaterialState {
+            t,
+            freq: f_arg(a, "freq")?.unwrap_or(0.0),
+            h_field: f_arg(a, "h_field")?.unwrap_or(0.0),
+            strain: f_arg(a, "strain")?.unwrap_or(0.0),
+            strain_rate: f_arg(a, "strain_rate")?.unwrap_or(0.0),
+            wavelength_nm: f_arg(a, "wavelength_nm")?.unwrap_or(LAMBDA_D_NM),
+            extra: std::collections::BTreeMap::new(),
+        })
+    }
+
+    pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, String> {
+        let action = s_arg(a, "action").ok_or("missing 'action'")?;
+        match norm(action).as_str() {
+            "listbuiltins" | "builtins" => {
+                let cat_filter = match s_arg(a, "category") {
+                    Some(c) => Some(parse_category(c)?),
+                    None => None,
+                };
+                let q = s_arg(a, "query").unwrap_or("").to_lowercase();
+                let st_ref = MaterialState::default();
+                // the global library: the built-in presets, then the materials of installed material packages
+                let library = crate::materials::library_materials();
+                let items: Vec<Json> = library
+                    .entries
+                    .iter()
+                    .filter(|e| cat_filter.is_none_or(|c| e.material.category == c))
+                    .filter(|e| {
+                        let m = &e.material;
+                        q.is_empty()
+                            || m.id.to_lowercase().contains(&q)
+                            || m.name.to_lowercase().contains(&q)
+                            || m.description.to_lowercase().contains(&q)
+                    })
+                    .map(|e| {
+                        let m = &e.material;
+                        let r = m.resolve(&st_ref, &e.tables);
+                        let mut item = json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "category": m.category.label(),
+                            "rho": r.rho,
+                            "E": r.youngs,
+                            "nu": r.poisson,
+                            "k_th": r.k_th,
+                            "cp": r.cp,
+                        });
+                        if let Some(pkg) = &e.package {
+                            item["package"] = json!(pkg);
+                        }
+                        item
+                    })
+                    .collect();
+                let out = json!({"count": items.len(), "builtins": items});
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "list" => {
+                let q = s_arg(a, "query").unwrap_or("").to_lowercase();
+                let st_ref = MaterialState::default();
+                let items: Vec<Json> = p
+                    .materials
+                    .iter()
+                    .filter(|m| q.is_empty() || m.id.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q))
+                    .map(|m| {
+                        let r = m.resolve(&st_ref, &p.tables);
+                        json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "category": m.category.label(),
+                            "rho": r.rho,
+                            "E": r.youngs,
+                            "nu": r.poisson,
+                            "k_th": r.k_th,
+                            "cp": r.cp,
+                        })
+                    })
+                    .collect();
+                let out = json!({"count": items.len(), "materials": items});
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "addbuiltin" => {
+                let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("add_builtin requires 'id'")?;
+                let mat = find_builtin_material(id_q)
+                    .ok_or_else(|| format!("unknown built-in material '{id_q}'; call manage_materials action='list_builtins'"))?;
+                let (mid, mname) = (mat.id.clone(), mat.name.clone());
+                // a material of an installed package brings the tables it refers to
+                crate::materials::import_library_tables(&mat, &mut p.tables);
+                if let Some(ex) = p.materials.iter_mut().find(|m| m.id.eq_ignore_ascii_case(&mid)) {
+                    *ex = mat;
+                } else {
+                    p.materials.push(mat);
+                }
+                Ok(format!("added built-in material '{mid}' ({mname}); project has {} material(s)", p.materials.len()))
+            }
+            "addcustom" => {
+                let mat = if let Some(raw) = arg(a, "material") {
+                    serde_json::from_value::<MaterialDef>(raw.clone())
+                        .map_err(|e| format!("invalid MaterialDef JSON: {e}"))?
+                } else {
+                    let id = s_arg(a, "id").ok_or("add_custom requires 'id' (or 'material' object)")?.trim().to_string();
+                    if id.is_empty() {
+                        return Err("'id' must not be empty".into());
+                    }
+                    let name = s_arg(a, "name").unwrap_or(&id).trim().to_string();
+                    let category = match s_arg(a, "category") {
+                        Some(c) => parse_category(c)?,
+                        None => MaterialCategory::Custom,
+                    };
+                    let description = s_arg(a, "description").unwrap_or("").to_string();
+                    let empty = Map::new();
+                    let pr = arg(a, "props").and_then(|v| v.as_object()).unwrap_or(&empty);
+                    let law_or = |keys: &[&str], def: f64| -> Result<PropLaw, String> {
+                        for k in keys {
+                            if let Some(v) = pr.get(*k).filter(|x| !x.is_null()) {
+                                return parse_prop_law(v);
+                            }
+                        }
+                        Ok(PropLaw::Const(def))
+                    };
+                    let opt_law = |keys: &[&str]| -> Result<Option<PropLaw>, String> {
+                        for k in keys {
+                            if let Some(v) = pr.get(*k).filter(|x| !x.is_null()) {
+                                return Ok(Some(parse_prop_law(v)?));
+                            }
+                        }
+                        Ok(None)
+                    };
+                    let sellmeier = match pr.get("sellmeier").and_then(|v| v.as_array()) {
+                        Some(arr) if arr.len() == 6 => {
+                            let mut s = [0.0; 6];
+                            for i in 0..6 {
+                                s[i] = num_of(&arr[i]).ok_or("sellmeier must be 6 numbers")?;
+                            }
+                            Some(s)
+                        }
+                        None => None,
+                        _ => return Err("sellmeier must be [B1, B2, B3, C1, C2, C3]".into()),
+                    };
+                    let steinmetz = match pr.get("steinmetz").and_then(|v| v.as_array()) {
+                        Some(arr) if arr.len() == 3 => Some([
+                            num_of(&arr[0]).ok_or("steinmetz[0] must be number")?,
+                            num_of(&arr[1]).ok_or("steinmetz[1] must be number")?,
+                            num_of(&arr[2]).ok_or("steinmetz[2] must be number")?,
+                        ]),
+                        None => None,
+                        _ => return Err("steinmetz must be [ks, alpha, beta]".into()),
+                    };
+                    MaterialDef {
+                        id,
+                        name,
+                        category,
+                        description,
+                        color: [160, 168, 178, 255],
+                        appearance: None,
+                        rho: law_or(&["rho", "density"], 7850.0)?,
+                        youngs: law_or(&["youngs", "E", "e"], 200e9)?,
+                        poisson: law_or(&["poisson", "nu"], 0.30)?,
+                        yield_stress: opt_law(&["yield_stress", "yield", "sigma_y"])?,
+                        hardening_modulus: opt_law(&["hardening_modulus", "hardening"])?,
+                        orthotropic: None,
+                        constitutive: None,
+                        k_th: law_or(&["k_th", "k", "thermal_conductivity"], 45.0)?,
+                        k_th_ortho: None,
+                        cp: law_or(&["cp", "specific_heat"], 460.0)?,
+                        alpha_cte: law_or(&["alpha_cte", "alpha", "cte"], 1.2e-5)?,
+                        emissivity: law_or(&["emissivity"], 0.7)?,
+                        pcm: None,
+                        sigma_el: law_or(&["sigma_el", "sigma"], 0.0)?,
+                        eps_r: law_or(&["eps_r", "dk"], 1.0)?,
+                        tan_delta: law_or(&["tan_delta", "df"], 0.0)?,
+                        mu_r: law_or(&["mu_r"], 1.0)?,
+                        bh_table: pr.get("bh_table").and_then(|v| v.as_str()).map(str::to_string),
+                        bh_inline: None,
+                        curie_temp: pr.get("curie_temp").and_then(num_of),
+                        br_remanence: opt_law(&["br_remanence", "br"])?,
+                        steinmetz,
+                        n_refractive: opt_law(&["n_refractive", "n"])?,
+                        sellmeier,
+                        dn_dt: pr.get("dn_dt").and_then(num_of),
+                    }
+                };
+                let (mid, mname) = (mat.id.clone(), mat.name.clone());
+                if let Some(ex) = p.materials.iter_mut().find(|m| m.id.eq_ignore_ascii_case(&mid)) {
+                    *ex = mat;
+                } else {
+                    p.materials.push(mat);
+                }
+                Ok(format!("stored custom material '{mid}' ({mname}); project has {} material(s)", p.materials.len()))
+            }
+            "eval" => {
+                let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("eval requires 'id'")?;
+                let mat = find_material(&p.materials, id_q)
+                    .ok_or_else(|| format!("unknown material '{id_q}'"))?;
+                let state = parse_state(a)?;
+                if let Some(prop) = s_arg(a, "prop") {
+                    let val = mat.eval_prop(prop, &state, &p.tables)?;
+                    let out = json!({
+                        "material": mat.id,
+                        "prop": prop,
+                        "value": val,
+                        "unit": MaterialDef::prop_unit(prop),
+                        "temperature_k": state.t,
+                    });
+                    return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+                }
+                let r = mat.resolve(&state, &p.tables);
+                let out = json!({
+                    "id": mat.id,
+                    "name": mat.name,
+                    "temperature_k": state.t,
+                    "freq_hz": state.freq,
+                    "rho": r.rho,
+                    "youngs": r.youngs,
+                    "poisson": r.poisson,
+                    "shear_modulus": r.shear_modulus,
+                    "bulk_modulus": r.bulk_modulus,
+                    "yield_stress": r.yield_stress,
+                    "k_th": r.k_th,
+                    "cp": r.cp,
+                    "alpha_cte": r.alpha_cte,
+                    "emissivity": r.emissivity,
+                    "sigma_el": r.sigma_el,
+                    "eps_r": r.eps_r,
+                    "tan_delta": r.tan_delta,
+                    "mu_r": r.mu_r,
+                    "br_remanence": r.br_remanence,
+                    "n_refractive": r.n_refractive,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "assigntocomponent" | "assign" => {
+                let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("assign_to_component requires 'id'")?;
+                let mat = find_material(&p.materials, id_q)
+                    .ok_or_else(|| format!("unknown material '{id_q}'"))?;
+                if !p.materials.iter().any(|m| m.id.eq_ignore_ascii_case(&mat.id)) {
+                    p.materials.push(mat.clone());
+                }
+                let cid = find_arg(p, a, "component")?;
+                let state = parse_state(a)?;
+                let tables_snap = p.tables.clone();
+                let comp = p.comp_mut(cid).ok_or("no such component")?;
+                let kind = comp.kind.clone();
+                let cname = comp.name.clone();
+                apply_material_to_component_params(&mat, &state, &tables_snap, &kind, &mut comp.params);
+                Ok(format!(
+                    "applied material '{}' ({}) at T = {} K to component #{} '{}' [{}]",
+                    mat.id,
+                    mat.name,
+                    fmt_num(state.t),
+                    cid,
+                    cname,
+                    kind
+                ))
+            }
+            other => Err(format!(
+                "unknown manage_materials action '{other}'; valid: list_builtins, list, add_builtin, add_custom, eval, assign_to_component"
+            )),
+        }
+    }
+
+    fn parse_interp(s: Option<&str>) -> Result<TableInterp, String> {
+        match s.map(norm).as_deref() {
+            None | Some("linear") => Ok(TableInterp::Linear),
+            Some("akima") => Ok(TableInterp::Akima),
+            Some("monotoniccubic" | "pchip" | "cubic" | "monotonic") => Ok(TableInterp::MonotonicCubic),
+            Some(other) => Err(format!("unknown interp '{other}'; use linear, akima, or monotonic_cubic")),
+        }
+    }
+
+    fn parse_extrap(s: Option<&str>) -> Result<TableExtrap, String> {
+        match s.map(norm).as_deref() {
+            None | Some("clamp") => Ok(TableExtrap::Clamp),
+            Some("linear") => Ok(TableExtrap::Linear),
+            Some("error") => Ok(TableExtrap::Error),
+            Some(other) => Err(format!("unknown extrap '{other}'; use clamp, linear, or error")),
+        }
+    }
+
+    fn parse_f64_vec(v: &Json, label: &str) -> Result<Vec<f64>, String> {
+        let arr = v.as_array().ok_or_else(|| format!("'{label}' must be an array of numbers"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(sub) = item.as_array() {
+                for x in sub {
+                    out.push(num_of(x).ok_or_else(|| format!("'{label}' entries must be finite numbers"))?);
+                }
+            } else {
+                out.push(num_of(item).ok_or_else(|| format!("'{label}' entries must be finite numbers"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_axis(v: &Json, label: &str) -> Result<TableAxis, String> {
+        let o = v.as_object().ok_or_else(|| format!("'{label}' must be {{name, unit?, coords}}"))?;
+        let name = o.get("name").and_then(|x| x.as_str()).unwrap_or(label).to_string();
+        let unit = o.get("unit").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let coords = parse_f64_vec(
+            o.get("coords").ok_or_else(|| format!("'{label}' missing 'coords'"))?,
+            &format!("{label}.coords"),
+        )?;
+        Ok(TableAxis { name, unit, coords })
+    }
+
+    fn upsert_table(p: &mut Project, tbl: TableAsset) {
+        if let Some(ex) = p.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&tbl.name)) {
+            *ex = tbl;
+        } else {
+            p.tables.push(tbl);
+        }
+    }
+
+    pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
+        let action = s_arg(a, "action").ok_or("missing 'action'")?;
+        match norm(action).as_str() {
+            "list" => {
+                let items: Vec<Json> = c
+                    .project
+                    .tables
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "ndim": t.ndim(),
+                            "axes": t.axes.iter().map(|ax| json!({"name": ax.name, "unit": ax.unit, "len": ax.coords.len()})).collect::<Vec<_>>(),
+                            "value_unit": t.value_unit,
+                            "interp": t.interp.label(),
+                            "extrap": t.extrap.label(),
+                        })
+                    })
+                    .collect();
+                let out = json!({"count": items.len(), "tables": items});
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "add1d" => {
+                let name = s_arg(a, "name").ok_or("add_1d requires 'name'")?.trim().to_string();
+                let axis_name = s_arg(a, "axis_name").unwrap_or("x").to_string();
+                let axis_unit = s_arg(a, "axis_unit").unwrap_or("").to_string();
+                let xs = parse_f64_vec(arg(a, "coords").ok_or("add_1d requires 'coords'")?, "coords")?;
+                let vals = parse_f64_vec(arg(a, "values").ok_or("add_1d requires 'values'")?, "values")?;
+                let mut tbl = TableAsset::new_1d(
+                    name.clone(),
+                    axis_name,
+                    axis_unit,
+                    xs,
+                    vals,
+                    s_arg(a, "value_unit").unwrap_or(""),
+                    parse_interp(s_arg(a, "interp"))?,
+                    parse_extrap(s_arg(a, "extrap"))?,
+                )?;
+                if let Some(desc) = s_arg(a, "description") {
+                    tbl.description = desc.to_string();
+                }
+                let n = tbl.values.len();
+                upsert_table(c.project, tbl);
+                Ok(format!("stored 1D table '{name}' ({n} points)"))
+            }
+            "add2d" => {
+                let name = s_arg(a, "name").ok_or("add_2d requires 'name'")?.trim().to_string();
+                let ax0 = parse_axis(arg(a, "axis0").ok_or("add_2d requires 'axis0'")?, "axis0")?;
+                let ax1 = parse_axis(arg(a, "axis1").ok_or("add_2d requires 'axis1'")?, "axis1")?;
+                let vals = parse_f64_vec(arg(a, "values").ok_or("add_2d requires 'values'")?, "values")?;
+                let (nx, ny) = (ax0.coords.len(), ax1.coords.len());
+                let mut tbl = TableAsset::new_2d(
+                    name.clone(),
+                    ax0,
+                    ax1,
+                    vals,
+                    s_arg(a, "value_unit").unwrap_or(""),
+                    parse_interp(s_arg(a, "interp"))?,
+                    parse_extrap(s_arg(a, "extrap"))?,
+                )?;
+                if let Some(desc) = s_arg(a, "description") {
+                    tbl.description = desc.to_string();
+                }
+                upsert_table(c.project, tbl);
+                Ok(format!("stored 2D table '{name}' ({nx} x {ny} grid)"))
+            }
+            "importcsv" => {
+                let name = s_arg(a, "name").ok_or("import_csv requires 'name'")?.trim().to_string();
+                let text = if let Some(inline) = s_arg(a, "csv") {
+                    inline.to_string()
+                } else if let Some(path) = s_arg(a, "path") {
+                    std::fs::read_to_string(path)
+                        .map_err(|e| format!("cannot read CSV '{path}': {e}"))?
+                } else {
+                    return Err("import_csv requires 'csv' text or 'path'".into());
+                };
+                let interp = parse_interp(s_arg(a, "interp"))?;
+                let mode = norm(s_arg(a, "csv_mode").unwrap_or("1d"));
+                let mut tbl = match mode.as_str() {
+                    "1d" => TableAsset::from_csv_1d(
+                        name.clone(),
+                        &text,
+                        u_arg(a, "x_col")?.unwrap_or(0),
+                        u_arg(a, "y_col")?.unwrap_or(1),
+                        interp,
+                    )?,
+                    "2dgrid" | "2d" => TableAsset::from_csv_2d_grid(
+                        name.clone(),
+                        &text,
+                        s_arg(a, "axis0_name").unwrap_or("x"),
+                        s_arg(a, "axis0_unit").unwrap_or(""),
+                        s_arg(a, "axis1_name").unwrap_or("y"),
+                        s_arg(a, "axis1_unit").unwrap_or(""),
+                        s_arg(a, "value_unit").unwrap_or(""),
+                        interp,
+                    )?,
+                    "scattered" | "3d" => {
+                        let acols: Vec<usize> = arg(a, "axis_cols")
+                            .and_then(|v| v.as_array())
+                            .ok_or("csv_mode='scattered' requires 'axis_cols'")?
+                            .iter()
+                            .filter_map(num_of)
+                            .map(|x| x as usize)
+                            .collect();
+                        let vcol = u_arg(a, "val_col")?.ok_or("csv_mode='scattered' requires 'val_col'")?;
+                        TableAsset::from_csv_scattered(
+                            name.clone(),
+                            &text,
+                            &acols,
+                            vcol,
+                            s_arg(a, "value_unit").unwrap_or(""),
+                            interp,
+                        )?
+                    }
+                    other => return Err(format!("unknown csv_mode '{other}'; use 1d, 2d_grid, or scattered")),
+                };
+                tbl.extrap = parse_extrap(s_arg(a, "extrap"))?;
+                let ndim = tbl.ndim();
+                let nvals = tbl.values.len();
+                upsert_table(c.project, tbl);
+                Ok(format!("imported {ndim}D table '{name}' ({nvals} values)"))
+            }
+            "eval" => {
+                let name = s_arg(a, "name").ok_or("eval requires 'name'")?;
+                let tbl = find_table(&c.project.tables, name)
+                    .ok_or_else(|| format!("table '{name}' not found"))?;
+                let coords = parse_f64_vec(arg(a, "coords").ok_or("eval requires 'coords'")?, "coords")?;
+                let val = tbl.eval(&coords)?;
+                let grad = tbl.grad(&coords)?;
+                let out = json!({
+                    "name": tbl.name,
+                    "coords": coords,
+                    "value": val,
+                    "grad": grad,
+                    "value_unit": tbl.value_unit,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "fromdoe" => {
+                let name = s_arg(a, "name").ok_or("from_doe requires 'name'")?.trim().to_string();
+                let interp = parse_interp(s_arg(a, "interp"))?;
+                let axis_names_owned: Vec<String> = arg(a, "axis_params")
+                    .and_then(|v| v.as_array())
+                    .ok_or("from_doe requires 'axis_params' (1..=3 parameter names)")?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let axis_refs: Vec<&str> = axis_names_owned.iter().map(String::as_str).collect();
+                let value_unit = s_arg(a, "value_unit").unwrap_or("");
+
+                let mut tbl = if let Some(s_arr) = arg(a, "samples").and_then(|v| v.as_array()) {
+                    let units_owned: Vec<String> = arg(a, "axis_units")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_else(|| vec![String::new(); axis_refs.len()]);
+                    let unit_refs: Vec<&str> = units_owned.iter().map(String::as_str).collect();
+                    let mut samples = Vec::with_capacity(s_arr.len());
+                    for item in s_arr {
+                        let o = item.as_object().ok_or("each sample must be {coords, value}")?;
+                        let cs = parse_f64_vec(o.get("coords").ok_or("sample missing 'coords'")?, "coords")?;
+                        let val = o.get("value").and_then(num_of).ok_or("sample missing number 'value'")?;
+                        samples.push((cs, val));
+                    }
+                    TableAsset::from_doe_cases(name.clone(), &axis_refs, &unit_refs, value_unit, &samples, interp)?
+                } else {
+                    if c.results.is_empty() {
+                        return Err("no simulation results available for from_doe; run_study first or pass explicit 'samples'".into());
+                    }
+                    let q = s_arg(a, "channel")
+                        .ok_or("from_doe requires 'channel' selector (or explicit 'samples')")?
+                        .trim()
+                        .to_lowercase();
+                    TableAsset::from_case_results(
+                        name.clone(),
+                        &c.project.cases,
+                        c.results,
+                        &axis_refs,
+                        value_unit,
+                        |res| {
+                            if let Some((_, _, v, _)) = res.metrics.iter().find(|(comp, nm, _, _)| {
+                                format!("{comp} | {nm}").to_lowercase().contains(&q)
+                                    || nm.to_lowercase().contains(&q)
+                            }) {
+                                return Some(*v);
+                            }
+                            for (ci, ch) in res.channels.iter().enumerate() {
+                                let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
+                                if full.contains(&q) || ch.name.to_lowercase().contains(&q) {
+                                    if let Some(v) = res.data.get(ci).and_then(|d| d.last()).copied() {
+                                        return Some(v);
+                                    }
+                                }
+                            }
+                            None
+                        },
+                        interp,
+                    )?
+                };
+                tbl.extrap = parse_extrap(s_arg(a, "extrap"))?;
+                let dims: Vec<usize> = tbl.axes.iter().map(|ax| ax.coords.len()).collect();
+                upsert_table(c.project, tbl);
+                Ok(format!("created {}D DOE table '{name}' with grid {:?}", dims.len(), dims))
+            }
+            other => Err(format!(
+                "unknown manage_tables action '{other}'; valid: list, add_1d, add_2d, import_csv, eval, from_doe"
+            )),
+        }
+    }
+}
+
+// =================================================================================================
+// Structural Post-Processing & Psychoacoustics
+// =================================================================================================
+mod post_tools {
+    use super::*;
+    use crate::comp::{
+        FailureCriterion, PlyMaterial, compute_abd, first_ply_failure, parse_stackup_notation,
+        solve_clt,
+    };
+    use crate::post::{
+        CombinationRule, comac, combine_load_cases, eval_mesh_field_expr, extract_mode_vectors,
+        frac, linearize_stress_path, mac_matrix,
+    };
+    use crate::psychoacoustics::{
+        AirProperties, FieldType, HrtfModel, ListenerPose, Weighting, WindowKind, analyze_tonality,
+        compute_epnl, compute_frf, equivalent_level, fluctuation_strength, loudness_time_varying,
+        order_tracking, render_binaural_moving_source, roughness, sharpness_from_specific,
+        write_stereo_wav, zwicker_loudness,
+    };
+    use num_complex::Complex64;
+    use std::collections::BTreeMap;
+
+    fn extract_mesh_fields_from_case(r: &CaseResult, frame_opt: Option<usize>) -> Result<BTreeMap<String, Vec<f64>>, String> {
+        let frames = if !r.frames.is_empty() {
+            &r.frames
+        } else if let Some(m) = r.modes.first() {
+            &m.frames
+        } else {
+            return Err("case result contains no mesh frames; pass explicit 'fields'".into());
+        };
+        let fi = frame_opt.unwrap_or(frames.len() - 1).min(frames.len() - 1);
+        let snap = &frames[fi];
+        let ref_snap = &frames[0];
+        let n = snap.nodes.len();
+        let mut fields = BTreeMap::new();
+        if n > 0 {
+            let mut xs = Vec::with_capacity(n);
+            let mut ys = Vec::with_capacity(n);
+            let mut zs = Vec::with_capacity(n);
+            let mut ux = Vec::with_capacity(n);
+            let mut uy = Vec::with_capacity(n);
+            let mut uz = Vec::with_capacity(n);
+            let mut umag = Vec::with_capacity(n);
+            for i in 0..n {
+                let p = snap.nodes[i];
+                let p0 = ref_snap.nodes.get(i).copied().unwrap_or(p);
+                let dx = p[0] as f64 - p0[0] as f64;
+                let dy = p[1] as f64 - p0[1] as f64;
+                let dz = p[2] as f64 - p0[2] as f64;
+                xs.push(p[0] as f64);
+                ys.push(p[1] as f64);
+                zs.push(p[2] as f64);
+                ux.push(dx);
+                uy.push(dy);
+                uz.push(dz);
+                umag.push((dx * dx + dy * dy + dz * dz).sqrt());
+            }
+            fields.insert("x".into(), xs);
+            fields.insert("y".into(), ys);
+            fields.insert("z".into(), zs);
+            fields.insert("ux".into(), ux);
+            fields.insert("uy".into(), uy);
+            fields.insert("uz".into(), uz);
+            fields.insert("umag".into(), umag);
+            if snap.field.len() == n {
+                fields.insert("field".into(), snap.field.iter().map(|&v| v as f64).collect());
+            }
+        } else if let Some(st0) = snap.stress.first()
+            && !st0.is_empty()
+        {
+            fields.insert("vm_stress".into(), st0.iter().map(|&v| v as f64).collect());
+        } else {
+            return Err("snapshot contains neither FE nodes nor elemental stresses".into());
+        }
+        Ok(fields)
+    }
+
+    pub(super) fn post_structural(c: &Ctx, a: &Json) -> Result<String, String> {
+        let action = s_arg(a, "action").ok_or("missing 'action'")?;
+        match norm(action).as_str() {
+            "linearizestress" | "linearize" | "scl" => {
+                let p_start = arg(a, "p_start")
+                    .and_then(params::vec3_of)
+                    .ok_or("linearize_stress requires 'p_start' [x, y, z]")?;
+                let p_end = arg(a, "p_end")
+                    .and_then(params::vec3_of)
+                    .ok_or("linearize_stress requires 'p_end' [x, y, z]")?;
+                let n_samples = u_arg(a, "n_samples")?.unwrap_or(51);
+                let dx = p_end[0] - p_start[0];
+                let dy = p_end[1] - p_start[1];
+                let dz = p_end[2] - p_start[2];
+                let thick = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-18);
+
+                let res = if let Some(s_arr) = arg(a, "stress_samples").and_then(|v| v.as_array()) {
+                    let mut table: Vec<[f64; 6]> = Vec::with_capacity(s_arr.len());
+                    for row in s_arr {
+                        let ra = row.as_array().ok_or("each stress_samples row must be 6 numbers [sxx, syy, szz, txy, tyz, txz]")?;
+                        if ra.len() != 6 {
+                            return Err("each stress_samples row must have 6 Voigt components".into());
+                        }
+                        let mut v = [0.0; 6];
+                        for k in 0..6 {
+                            v[k] = num_of(&ra[k]).ok_or("stress component must be a finite number")?;
+                        }
+                        table.push(v);
+                    }
+                    if table.len() < 2 {
+                        return Err("stress_samples needs at least 2 sample points along the SCL".into());
+                    }
+                    let n_use = if u_arg(a, "n_samples")?.is_some() { n_samples } else { table.len() };
+                    linearize_stress_path(p_start, p_end, n_use, |pt| {
+                        let proj = ((pt[0] - p_start[0]) * dx + (pt[1] - p_start[1]) * dy + (pt[2] - p_start[2]) * dz)
+                            / (thick * thick);
+                        let u = proj.clamp(0.0, 1.0) * (table.len() - 1) as f64;
+                        let i0 = (u.floor() as usize).min(table.len() - 1);
+                        let i1 = (i0 + 1).min(table.len() - 1);
+                        let f = u - i0 as f64;
+                        let mut out = [0.0; 6];
+                        for k in 0..6 {
+                            out[k] = table[i0][k] * (1.0 - f) + table[i1][k] * f;
+                        }
+                        out
+                    })?
+                } else if let Some(eo) = arg(a, "stress_exprs").and_then(|v| v.as_object()) {
+                    let keys = ["sxx", "syy", "szz", "txy", "tyz", "txz"];
+                    let exprs: Vec<Option<String>> = keys
+                        .iter()
+                        .map(|k| eo.get(*k).and_then(|v| v.as_str()).map(str::to_string))
+                        .collect();
+                    let mut eval_err: Option<String> = None;
+                    let r = linearize_stress_path(p_start, p_end, n_samples, |pt| {
+                        let s = ((pt[0] - p_start[0]) * dx + (pt[1] - p_start[1]) * dy + (pt[2] - p_start[2]) * dz)
+                            / thick;
+                        let xi = (2.0 * s / thick - 1.0).clamp(-1.0, 1.0);
+                        let lk = |name: &str| -> Option<(f64, String)> {
+                            match name {
+                                "x" => Some((pt[0], "m".into())),
+                                "y" => Some((pt[1], "m".into())),
+                                "z" => Some((pt[2], "m".into())),
+                                "s" => Some((s, "m".into())),
+                                "xi" => Some((xi, "-".into())),
+                                "t" => Some((thick, "m".into())),
+                                _ => None,
+                            }
+                        };
+                        let mut out = [0.0; 6];
+                        for (k, ex) in exprs.iter().enumerate() {
+                            if let Some(txt) = ex {
+                                match crate::expr::eval(txt, &lk, "") {
+                                    Ok(v) => out[k] = v,
+                                    Err(e) => {
+                                        if eval_err.is_none() {
+                                            eval_err = Some(format!("{} expression error: {e}", keys[k]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    })?;
+                    if let Some(err) = eval_err {
+                        return Err(err);
+                    }
+                    r
+                } else {
+                    return Err("linearize_stress requires 'stress_samples' or 'stress_exprs'".into());
+                };
+
+                let out = json!({
+                    "thickness_m": res.thickness,
+                    "p_start": res.p_start,
+                    "p_end": res.p_end,
+                    "n_samples": res.samples.len(),
+                    "membrane": res.membrane,
+                    "bending": res.bending,
+                    "membrane_plus_bending_start": res.membrane_plus_bending_start,
+                    "membrane_plus_bending_end": res.membrane_plus_bending_end,
+                    "peak_start": res.peak_start,
+                    "peak_end": res.peak_end,
+                    "total_start": res.total_start,
+                    "total_end": res.total_end,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "combinecases" | "combine" => {
+                if c.results.is_empty() {
+                    return Err("no simulation results available; run_study first".into());
+                }
+                let arr = arg(a, "cases")
+                    .and_then(|v| v.as_array())
+                    .ok_or("combine_cases requires 'cases': [{case, factor}, ...]")?;
+                let mut weighted: Vec<(f64, &CaseResult)> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let o = item.as_object().ok_or("each cases item must be {case, factor}")?;
+                    let ci = o.get("case").and_then(num_of).ok_or("cases item missing 'case'")? as usize;
+                    let fac = o.get("factor").and_then(num_of).unwrap_or(1.0);
+                    let r = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == ci)
+                        .ok_or_else(|| format!("no result for case {ci}"))?;
+                    weighted.push((fac, r));
+                }
+                let rule = match norm(s_arg(a, "rule").unwrap_or("linear")).as_str() {
+                    "linear" => CombinationRule::Linear,
+                    "srss" => CombinationRule::Srss,
+                    "abs" => CombinationRule::Abs,
+                    "min" => CombinationRule::Min,
+                    "max" => CombinationRule::Max,
+                    other => return Err(format!("unknown rule '{other}'; use linear, srss, abs, min, or max")),
+                };
+                let comb = combine_load_cases(&weighted, rule)?;
+                let ch_summary: Vec<Json> = comb
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .take(24)
+                    .map(|(i, ch)| {
+                        let d = &comb.data[i];
+                        let mn = d.iter().copied().fold(f64::INFINITY, f64::min);
+                        let mx = d.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let last = d.last().copied().unwrap_or(f64::NAN);
+                        json!({"comp": ch.comp, "name": ch.name, "unit": ch.unit, "final": last, "min": mn, "max": mx})
+                    })
+                    .collect();
+                let max_disp = comb
+                    .nodal_displacements
+                    .iter()
+                    .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                    .fold(0.0f64, f64::max);
+                let max_stress = comb
+                    .stress_envelope
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .fold(0.0f64, f64::max);
+                let out = json!({
+                    "rule": comb.rule,
+                    "factors": comb.factors,
+                    "channel_count": comb.channels.len(),
+                    "channels": ch_summary,
+                    "metrics": comb.metrics,
+                    "max_nodal_displacement_m": max_disp,
+                    "max_stress_envelope_pa": max_stress,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "mac" | "modalcorrelation" | "frac" => {
+                let mut out_map = Map::new();
+                if let (Some(fa), Some(fb)) = (arg(a, "frf_a").and_then(|v| v.as_array()), arg(a, "frf_b").and_then(|v| v.as_array())) {
+                    let parse_c = |arr: &[Json]| -> Result<Vec<Complex64>, String> {
+                        arr.iter()
+                            .map(|z| {
+                                let pair = z.as_array().ok_or("FRF entry must be [re, im]")?;
+                                if pair.len() < 2 {
+                                    return Err("FRF entry must be [re, im]".into());
+                                }
+                                Ok(Complex64::new(
+                                    num_of(&pair[0]).ok_or("FRF re must be number")?,
+                                    num_of(&pair[1]).ok_or("FRF im must be number")?,
+                                ))
+                            })
+                            .collect()
+                    };
+                    let ha = parse_c(fa)?;
+                    let hb = parse_c(fb)?;
+                    out_map.insert("frac".into(), json!(frac(&ha, &hb)));
+                }
+
+                let parse_modes = |v: &Json| -> Result<Vec<Vec<f64>>, String> {
+                    let arr = v.as_array().ok_or("modes must be an array of numeric vectors")?;
+                    arr.iter()
+                        .map(|m| {
+                            let mv = m.as_array().ok_or("each mode must be an array of numbers")?;
+                            mv.iter()
+                                .map(|x| num_of(x).ok_or_else(|| "mode entries must be finite numbers".into()))
+                                .collect::<Result<Vec<f64>, String>>()
+                        })
+                        .collect()
+                };
+
+                let (modes_a, modes_b, freqs_a, freqs_b) = if let Some(ma_v) = arg(a, "modes_a") {
+                    let ma = parse_modes(ma_v)?;
+                    let mb = match arg(a, "modes_b") {
+                        Some(mb_v) => parse_modes(mb_v)?,
+                        None => ma.clone(),
+                    };
+                    (ma, mb, Vec::new(), Vec::new())
+                } else if !c.results.is_empty() {
+                    let ca = u_arg(a, "case_a")?.unwrap_or(0);
+                    let cb = u_arg(a, "case_b")?.unwrap_or(ca);
+                    let ra = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == ca)
+                        .ok_or_else(|| format!("no results for case_a={ca}"))?;
+                    let rb = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == cb)
+                        .ok_or_else(|| format!("no results for case_b={cb}"))?;
+                    (
+                        extract_mode_vectors(&ra.modes),
+                        extract_mode_vectors(&rb.modes),
+                        ra.modes.iter().map(|m| m.freq).collect::<Vec<_>>(),
+                        rb.modes.iter().map(|m| m.freq).collect::<Vec<_>>(),
+                    )
+                } else if !out_map.is_empty() {
+                    return serde_json::to_string_pretty(&Json::Object(out_map)).map_err(|e| e.to_string());
+                } else {
+                    return Err("mac requires 'modes_a' or stored modal CaseResults".into());
+                };
+
+                let mac = mac_matrix(&modes_a, &modes_b);
+                out_map.insert("n_modes_a".into(), json!(modes_a.len()));
+                out_map.insert("n_modes_b".into(), json!(modes_b.len()));
+                if !freqs_a.is_empty() {
+                    out_map.insert("frequencies_a_hz".into(), json!(freqs_a));
+                    out_map.insert("frequencies_b_hz".into(), json!(freqs_b));
+                }
+                out_map.insert("mac".into(), json!(mac));
+                if let Some(pairs_v) = arg(a, "comac_pairs").and_then(|v| v.as_array()) {
+                    let mut pairs = Vec::new();
+                    for pr in pairs_v {
+                        if let Some(pa) = pr.as_array()
+                            && pa.len() >= 2
+                            && let (Some(ia), Some(ib)) = (num_of(&pa[0]), num_of(&pa[1]))
+                        {
+                            pairs.push((ia as usize, ib as usize));
+                        }
+                    }
+                    out_map.insert("comac".into(), json!(comac(&modes_a, &modes_b, &pairs)));
+                }
+                serde_json::to_string_pretty(&Json::Object(out_map)).map_err(|e| e.to_string())
+            }
+            "cltlaminate" | "clt" | "laminate" => {
+                let stackup = s_arg(a, "stackup").ok_or("clt_laminate requires 'stackup' (e.g. '[0/45/-45/90]s')")?;
+                let ply_t = f_arg(a, "ply_thickness")?.unwrap_or(0.125e-3);
+                let mat = match arg(a, "material") {
+                    None => PlyMaterial::carbon_epoxy_as4_3501_6(),
+                    Some(Json::String(s)) => match norm(s).as_str() {
+                        "carbonepoxy" | "carbon" | "as435016" | "cfrp" => PlyMaterial::carbon_epoxy_as4_3501_6(),
+                        "eglass" | "eglassepoxy" | "glass" | "gfrp" => PlyMaterial::e_glass_epoxy(),
+                        "nafemsr0031" | "nafems" => PlyMaterial::nafems_r0031(),
+                        other => return Err(format!("unknown ply material preset '{other}'; use carbon_epoxy, e_glass, nafems_r0031, or a PlyMaterial object")),
+                    },
+                    Some(v) => serde_json::from_value::<PlyMaterial>(v.clone())
+                        .map_err(|e| format!("invalid PlyMaterial object: {e}"))?,
+                };
+                let layup = parse_stackup_notation(stackup, ply_t, &mat)?;
+                let abd = compute_abd(&layup)?;
+                let n_force = arg(a, "n_force").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+                let m_moment = arg(a, "m_moment").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+                let resp = solve_clt(&abd, n_force, m_moment)?;
+                let crit = match norm(s_arg(a, "criterion").unwrap_or("tsai_wu")).as_str() {
+                    "tsaiwu" => FailureCriterion::TsaiWu,
+                    "hashin" => FailureCriterion::Hashin,
+                    "puck" => FailureCriterion::Puck,
+                    "maxstress" => FailureCriterion::MaxStress,
+                    "maxstrain" => FailureCriterion::MaxStrain,
+                    other => return Err(format!("unknown failure criterion '{other}'; use tsai_wu, hashin, puck, max_stress, or max_strain")),
+                };
+                let fpf = first_ply_failure(&resp, &abd, crit)?;
+
+                let out = json!({
+                    "stackup": stackup,
+                    "material": mat.name,
+                    "ply_count": abd.plies.len(),
+                    "total_thickness_m": abd.total_thickness,
+                    "areal_mass_kg_m2": abd.areal_mass,
+                    "effective_moduli": {
+                        "Ex_pa": abd.ex,
+                        "Ey_pa": abd.ey,
+                        "Gxy_pa": abd.gxy,
+                        "nuxy": abd.nuxy,
+                        "Ex_flex_pa": abd.ex_flex,
+                        "Ey_flex_pa": abd.ey_flex,
+                        "Gxy_flex_pa": abd.gxy_flex,
+                    },
+                    "A": abd.a,
+                    "B": abd.b,
+                    "D": abd.d,
+                    "midplane_strain": resp.midplane_strain,
+                    "curvature": resp.curvature,
+                    "first_ply_failure": {
+                        "criterion": fpf.criterion,
+                        "load_factor": fpf.load_factor,
+                        "critical_ply": fpf.critical_ply,
+                        "critical_z_m": fpf.critical_z,
+                        "mode": fpf.mode,
+                    },
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            "meshexpr" | "expr" => {
+                let expr_txt = s_arg(a, "expression").ok_or("mesh_expr requires 'expression'")?;
+                let fields: BTreeMap<String, Vec<f64>> = if let Some(fo) = arg(a, "fields").and_then(|v| v.as_object()) {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in fo {
+                        let arr = v.as_array().ok_or_else(|| format!("fields.{k} must be an array of numbers"))?;
+                        let vec: Vec<f64> = arr
+                            .iter()
+                            .map(|x| num_of(x).ok_or_else(|| format!("fields.{k} contains non-number")))
+                            .collect::<Result<_, _>>()?;
+                        map.insert(k.clone(), vec);
+                    }
+                    map
+                } else {
+                    let ci = u_arg(a, "case")?.unwrap_or(0);
+                    let r = crate::export::select_case(c.results, Some(ci))?;
+                    extract_mesh_fields_from_case(r, u_arg(a, "frame")?)?
+                };
+                let res = eval_mesh_field_expr(expr_txt, &fields)?;
+                let preview: Vec<f64> = res.values.iter().take(20).copied().collect();
+                let out = json!({
+                    "expression": res.expression,
+                    "count": res.count,
+                    "min": res.min,
+                    "max": res.max,
+                    "mean": res.mean,
+                    "rms": res.rms,
+                    "sample_values": preview,
+                });
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            }
+            other => Err(format!(
+                "unknown post_structural action '{other}'; valid: linearize_stress, combine_cases, mac, clt_laminate, mesh_expr"
+            )),
+        }
+    }
+
+    fn extract_acoustic_signal(
+        r: &CaseResult,
+        filter: Option<&str>,
+    ) -> Result<(Vec<f64>, f64, String), String> {
+        let q = filter.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+
+        // 1. Prefer high-rate step-recorded acoustic tracks (`r.audio`).
+        if let Some(tr) = r.audio.iter().find(|tr| {
+            !tr.data.is_empty()
+                && tr.dt > 0.0
+                && match &q {
+                    None => true,
+                    Some(f) => {
+                        let full = format!("{} | {}", tr.comp, tr.name).to_lowercase();
+                        full.contains(f) || tr.comp.to_lowercase().contains(f) || tr.name.to_lowercase().contains(f)
+                    }
+                }
+        }) {
+            let samples: Vec<f64> = tr.data.iter().map(|&v| v as f64).collect();
+            return Ok((samples, 1.0 / tr.dt, format!("{} | {} (audio track)", tr.comp, tr.name)));
+        }
+
+        // 2. Fallback to regular time-series channels (`r.channels` + `r.time`).
+        if r.time.len() < 4 {
+            return Err("case result has no audio tracks and fewer than 4 time samples".into());
+        }
+        let dt_avg = (r.time[r.time.len() - 1] - r.time[0]) / (r.time.len() - 1) as f64;
+        if !(dt_avg > 0.0 && dt_avg.is_finite()) {
+            return Err("non-positive time step in case result".into());
+        }
+        let fs = 1.0 / dt_avg;
+
+        let pick_idx = if let Some(ref f) = q {
+            r.channels.iter().enumerate().find_map(|(i, ch)| {
+                let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
+                (r.data.get(i).is_some_and(|d| d.len() >= 4)
+                    && (full.contains(f) || ch.comp.to_lowercase().contains(f) || ch.name.to_lowercase().contains(f)))
+                    .then_some(i)
+            })
+        } else {
+            r.channels
+                .iter()
+                .enumerate()
+                .find_map(|(i, ch)| {
+                    let nl = ch.name.to_lowercase();
+                    (r.data.get(i).is_some_and(|d| d.len() >= 4)
+                        && (ch.unit == "Pa" || nl.contains("pressure") || nl.contains("sound") || nl.contains("mic")))
+                        .then_some(i)
+                })
+                .or_else(|| r.channels.iter().enumerate().find_map(|(i, _)| r.data.get(i).is_some_and(|d| d.len() >= 4).then_some(i)))
+        };
+
+        let ci = pick_idx.ok_or_else(|| {
+            let avail: Vec<String> = r.channels.iter().take(12).map(|ch| format!("{} | {} [{}]", ch.comp, ch.name, ch.unit)).collect();
+            format!("no matching acoustic channel (available: {})", avail.join(", "))
+        })?;
+        let raw = &r.data[ci];
+        let mean = raw.iter().sum::<f64>() / raw.len() as f64;
+        let samples: Vec<f64> = raw.iter().map(|&v| v - mean).collect();
+        let ch = &r.channels[ci];
+        Ok((samples, fs, format!("{} | {} [{}]", ch.comp, ch.name, ch.unit)))
+    }
+
+    fn resample_channel_to_len(r: &CaseResult, filter: &str, target_len: usize, to_rpm: bool) -> Result<Vec<f64>, String> {
+        let q = filter.trim().to_lowercase();
+        let ci = r
+            .channels
+            .iter()
+            .enumerate()
+            .find_map(|(i, ch)| {
+                let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
+                (r.data.get(i).is_some_and(|d| d.len() >= 2)
+                    && (full.contains(&q) || ch.comp.to_lowercase().contains(&q) || ch.name.to_lowercase().contains(&q)))
+                    .then_some(i)
+            })
+            .ok_or_else(|| format!("channel '{filter}' not found in case result"))?;
+        let src = &r.data[ci];
+        let scale = if to_rpm && r.channels[ci].unit.contains("rad/s") {
+            60.0 / std::f64::consts::TAU
+        } else {
+            1.0
+        };
+        let mut out = Vec::with_capacity(target_len);
+        for k in 0..target_len {
+            let u = (k as f64) * ((src.len() - 1) as f64) / ((target_len - 1).max(1) as f64);
+            let i0 = (u.floor() as usize).min(src.len() - 1);
+            let i1 = (i0 + 1).min(src.len() - 1);
+            let frac = u - i0 as f64;
+            out.push((src[i0] * (1.0 - frac) + src[i1] * frac) * scale);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn analyze_psychoacoustics(c: &Ctx, a: &Json) -> Result<String, String> {
+        let ci = u_arg(a, "case")?;
+        let r = crate::export::select_case(c.results, ci)?;
+        let (samples, fs, label) = extract_acoustic_signal(r, s_arg(a, "channel"))?;
+        if samples.len() < 16 {
+            return Err(format!("signal '{label}' is too short ({} samples)", samples.len()));
+        }
+        let field = match norm(s_arg(a, "field").unwrap_or("free")).as_str() {
+            "free" => FieldType::Free,
+            "diffuse" => FieldType::Diffuse,
+            other => return Err(format!("unknown field '{other}'; use free or diffuse")),
+        };
+
+        let laeq = equivalent_level(&samples, fs, Weighting::A);
+        let lceq = equivalent_level(&samples, fs, Weighting::C);
+        let lzeq = equivalent_level(&samples, fs, Weighting::Z);
+        let loud = zwicker_loudness(&samples, fs, field);
+        let sharp = sharpness_from_specific(&loud.specific_loudness);
+        let rough = roughness(&samples, fs);
+        let fluc = fluctuation_strength(&samples, fs);
+        let ton = analyze_tonality(&samples, fs);
+
+        let mut out = Map::new();
+        out.insert("case".into(), json!(r.case));
+        out.insert("channel".into(), json!(label));
+        out.insert("sample_rate_hz".into(), json!(fs));
+        out.insert("samples".into(), json!(samples.len()));
+        out.insert("duration_s".into(), json!(samples.len() as f64 / fs));
+        out.insert("field".into(), json!(field));
+        out.insert("laeq_dba".into(), json!(laeq));
+        out.insert("lceq_dbc".into(), json!(lceq));
+        out.insert("lzeq_db_spl".into(), json!(lzeq));
+        out.insert("loudness_sone".into(), json!(loud.loudness_sone));
+        out.insert("loudness_phon".into(), json!(loud.loudness_phon));
+        out.insert("sharpness_acum".into(), json!(sharp));
+        out.insert("roughness_asper".into(), json!(rough));
+        out.insert("fluctuation_vacil".into(), json!(fluc));
+        out.insert(
+            "tonality".into(),
+            json!({
+                "tnr_db": ton.tnr_db,
+                "pr_db": ton.pr_db,
+                "prominent": ton.prominent,
+                "tone_freq_hz": ton.tone_freq_hz,
+                "din_kt_db": ton.din_kt_db,
+                "aures_tu": ton.aures_tu,
+                "detected_tones": ton.tones.iter().take(6).collect::<Vec<_>>(),
+            }),
+        );
+
+        if b_arg(a, "time_varying")?.unwrap_or(false) {
+            let tv = loudness_time_varying(&samples, fs, field);
+            out.insert(
+                "time_varying_loudness".into(),
+                json!({
+                    "frames": tv.time_s.len(),
+                    "n5_sone": tv.n5,
+                    "n50_sone": tv.n50,
+                    "n_max_sone": tv.n_max,
+                }),
+            );
+        }
+
+        if b_arg(a, "epnl")?.unwrap_or(false) {
+            let ep = compute_epnl(&samples, fs, 0.5);
+            out.insert(
+                "epnl".into(),
+                json!({
+                    "epnl_epndb": ep.epnl_epndb,
+                    "pnltm_pndb": ep.pnltm,
+                    "duration_corr_d_db": ep.duration_corr_d,
+                }),
+            );
+        }
+
+        if let Some(rpm_q) = s_arg(a, "rpm_channel") {
+            let rpm_vec = resample_channel_to_len(r, rpm_q, samples.len(), true)?;
+            let orders: Vec<f64> = arg(a, "orders")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(num_of).collect())
+                .filter(|v: &Vec<f64>| !v.is_empty())
+                .unwrap_or_else(|| vec![1.0, 2.0, 4.0, 6.0]);
+            let ot = order_tracking(&samples, fs, &rpm_vec, &orders, 64, 4)?;
+            let cuts: Vec<Json> = ot
+                .order_cuts
+                .iter()
+                .map(|(ord, vals)| {
+                    let peak = vals.iter().copied().fold(0.0f64, f64::max);
+                    json!({"order": ord, "peak_pa": peak, "frames": vals.len()})
+                })
+                .collect();
+            out.insert(
+                "order_tracking".into(),
+                json!({
+                    "rpm_min": ot.rpm_axis.iter().copied().fold(f64::INFINITY, f64::min),
+                    "rpm_max": ot.rpm_axis.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    "order_cuts": cuts,
+                }),
+            );
+        }
+
+        if let Some(in_q) = s_arg(a, "frf_input_channel") {
+            let x_in = resample_channel_to_len(r, in_q, samples.len(), false)?;
+            let nfft = (samples.len() / 2).clamp(16, 2048).next_power_of_two().min(samples.len());
+            let overlap = nfft / 2;
+            let frf = compute_frf(&x_in, &samples, fs, nfft, overlap, WindowKind::Hann)?;
+            let (peak_k, peak_mag) = frf
+                .h1
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(k, h)| (k, h.norm()))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap_or((0, 0.0));
+            out.insert(
+                "frf".into(),
+                json!({
+                    "bins": frf.freq_hz.len(),
+                    "peak_freq_hz": frf.freq_hz.get(peak_k).copied().unwrap_or(0.0),
+                    "peak_h1_mag": peak_mag,
+                    "peak_coherence": frf.coherence.get(peak_k).copied().unwrap_or(0.0),
+                }),
+            );
+        }
+
+        if let Some(wav_path) = s_arg(a, "wav_out") {
+            let src_p0 = arg(a, "source_pos").and_then(params::vec3_of).unwrap_or([2.0, 0.0, 0.0]);
+            let src_vel = arg(a, "source_vel").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+            let lis_pos = arg(a, "listener_pos").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+            let src_traj: Vec<[f64; 3]> = (0..samples.len())
+                .map(|i| {
+                    let t = i as f64 / fs;
+                    [src_p0[0] + src_vel[0] * t, src_p0[1] + src_vel[1] * t, src_p0[2] + src_vel[2] * t]
+                })
+                .collect();
+            let lis_poses = vec![ListenerPose { pos: lis_pos, ..ListenerPose::default() }; samples.len()];
+            let (mut left, mut right) = render_binaural_moving_source(
+                &samples,
+                fs,
+                &src_traj,
+                &lis_poses,
+                &HrtfModel::default(),
+                Some(AirProperties::default()),
+            )?;
+            let peak = left
+                .iter()
+                .chain(&right)
+                .map(|v| v.abs())
+                .fold(0.0f64, f64::max)
+                .max(1e-12);
+            let gain = 0.9 / peak;
+            for v in &mut left {
+                *v *= gain;
+            }
+            for v in &mut right {
+                *v *= gain;
+            }
+            let wav_bytes = write_stereo_wav(&left, &right, fs.round().clamp(1000.0, 192_000.0) as u32);
+            std::fs::write(wav_path, &wav_bytes)
+                .map_err(|e| format!("cannot write binaural WAV '{wav_path}': {e}"))?;
+            out.insert("binaural_wav".into(), json!({"path": wav_path, "bytes": wav_bytes.len()}));
+        }
+
+        serde_json::to_string_pretty(&Json::Object(out)).map_err(|e| e.to_string())
     }
 }

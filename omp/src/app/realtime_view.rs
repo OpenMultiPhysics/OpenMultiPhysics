@@ -11,6 +11,8 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 use omp::model::Project;
 use omp::realtime::{RtAssessment, RtCmd, RtEvent, RtFrame, RtInit, RtRisk, VehicleTelemetry};
 use omp::run::{CaseResult, Snapshot};
+use omp::stream::rt_tap::RtTap;
+use omp::stream::{Format, MultiTransport, StreamConfig, Topics, Transport, endpoint};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +103,16 @@ pub struct RealtimeView {
     /// When false, it is kept in `last_result` so the user can still click "Save Results" after stopping.
     save_on_stop: bool,
     last_result: Option<Box<CaseResult>>,
+    /// live streaming of the session (`omp-stream` protocol) while active
+    tap: Option<RtTap>,
+    stream_open: bool,
+    /// endpoint strings, one per line (`ws-listen://127.0.0.1:8765`, `mqtt://broker:1883`, ...)
+    stream_endpoints: String,
+    stream_prefix: String,
+    stream_format: String,
+    stream_rate: f64,
+    stream_inputs: u64,
+    stream_error: Option<String>,
 }
 
 impl Default for RealtimeView {
@@ -135,6 +147,14 @@ impl Default for RealtimeView {
             show_hud: true,
             save_on_stop: false,
             last_result: None,
+            tap: None,
+            stream_open: false,
+            stream_endpoints: "ws-listen://127.0.0.1:8765".into(),
+            stream_prefix: "omp".into(),
+            stream_format: "json".into(),
+            stream_rate: 50.0,
+            stream_inputs: 0,
+            stream_error: None,
         }
     }
 }
@@ -213,6 +233,7 @@ impl RealtimeView {
 
     /// Stops and waits briefly for the worker thread to exit (used on app quit).
     pub fn shutdown(&mut self) -> bool {
+        self.stop_stream();
         self.abort_worker();
         let mut idle = true;
         if let Some(rx) = self.rx.take() {
@@ -240,6 +261,9 @@ impl RealtimeView {
                 },
                 None => break,
             };
+            if let Some(t) = self.tap.as_mut() {
+                t.on_event(&ev);
+            }
             match ev {
                 RtEvent::Ready(init) => {
                     self.on_ready(*init);
@@ -305,12 +329,120 @@ impl RealtimeView {
                 }
             }
         }
+        if let (Some(t), Some(cmd)) = (self.tap.as_mut(), self.cmd.as_ref()) {
+            self.stream_inputs += t.pump(cmd) as u64;
+        }
         if ended {
             self.cmd = None;
             self.rx = None;
             self.stop_flag = None;
+            self.stop_stream();
         }
         saved
+    }
+
+    /// Opens the stream endpoints and starts publishing the session (inputs received drive the live controls).
+    fn start_stream(&mut self) {
+        self.stream_error = None;
+        let Some(init) = self.init.as_ref() else {
+            self.stream_error = Some("no live session to stream".into());
+            return;
+        };
+        let prefix = if self.stream_prefix.trim().is_empty() { "omp".to_string() } else { self.stream_prefix.trim().to_string() };
+        let topics = Topics::new(&prefix);
+        let mut backends: Vec<Box<dyn Transport>> = Vec::new();
+        for spec in self.stream_endpoints.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            match endpoint::open(spec, &topics) {
+                Ok(t) => backends.push(t),
+                Err(e) => {
+                    for b in backends.iter_mut() {
+                        b.close();
+                    }
+                    self.stream_error = Some(format!("{spec}: {e}"));
+                    return;
+                }
+            }
+        }
+        if backends.is_empty() {
+            self.stream_error = Some("no endpoint given".into());
+            return;
+        }
+        let cfg = StreamConfig {
+            prefix,
+            model: "omp-live".into(),
+            format: Format::parse(self.stream_format.trim()).unwrap_or(Format::Json),
+            rate_hz: self.stream_rate.clamp(0.1, 1000.0),
+            ..Default::default()
+        };
+        self.tap = Some(RtTap::new(Box::new(MultiTransport::new(backends)), &cfg, init));
+        self.stream_inputs = 0;
+    }
+
+    fn stop_stream(&mut self) {
+        if let Some(mut t) = self.tap.take() {
+            t.close();
+        }
+    }
+
+    /// The "Stream" window: endpoints, prefix, format and rate; start / stop and the stream state.
+    fn stream_window(&mut self, ctx: &egui::Context) {
+        if !self.stream_open {
+            return;
+        }
+        let mut open = true;
+        let mut start = false;
+        let mut stop = false;
+        let streaming = self.tap.is_some();
+        let running = self.is_running();
+        egui::Window::new("Stream the live session").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(RichText::new("Publishes the live channels and takes inputs for the live controls (omp-stream protocol).").small().weak());
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!streaming, |ui| {
+                ui.label("Endpoints (one per line)");
+                ui.add(egui::TextEdit::multiline(&mut self.stream_endpoints).desired_rows(2).desired_width(320.0).font(egui::TextStyle::Monospace))
+                    .on_hover_text(endpoint::USAGE);
+                egui::Grid::new("rt_stream_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("Topic prefix");
+                    ui.add(egui::TextEdit::singleline(&mut self.stream_prefix).desired_width(120.0));
+                    ui.end_row();
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt("rt_stream_format").selected_text(self.stream_format.clone()).show_ui(ui, |ui| {
+                        for f in ["json", "bin", "cdr"] {
+                            ui.selectable_value(&mut self.stream_format, f.to_string(), f);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Rate");
+                    ui.add(egui::DragValue::new(&mut self.stream_rate).range(0.1..=1000.0).speed(1.0).suffix(" Hz"));
+                    ui.end_row();
+                });
+            });
+            ui.add_space(4.0);
+            if let Some(t) = &self.tap {
+                ui.label(format!("Streaming on {}: {} frames, {} inputs received, {} dropped", t.name(), t.frames(), self.stream_inputs, t.dropped()));
+            }
+            if let Some(e) = &self.stream_error {
+                ui.colored_label(theme::error(ui.visuals().dark_mode), e);
+            }
+            ui.horizontal(|ui| {
+                if streaming {
+                    if ui.button("Stop streaming").clicked() {
+                        stop = true;
+                    }
+                } else if ui.add_enabled(running, egui::Button::new("Start streaming")).clicked() {
+                    start = true;
+                }
+            });
+        });
+        if start {
+            self.start_stream();
+        }
+        if stop {
+            self.stop_stream();
+        }
+        if !open {
+            self.stream_open = false;
+        }
     }
 
     fn on_ready(&mut self, init: RtInit) {
@@ -408,6 +540,9 @@ impl RealtimeView {
         }
 
         let has_3d = self.init.as_ref().is_none_or(|i| i.has_3d);
+
+        let ctx = ui.ctx().clone();
+        self.stream_window(&ctx);
 
         // 1. Top Control & Telemetry Bar + Complexity / Slowdown Banner
         egui::Panel::top("rt_toolbar").show(ui, |ui| {
@@ -715,10 +850,19 @@ impl RealtimeView {
             if self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty()) {
                 ui.toggle_value(&mut self.show_hud, (icons::atom(ic::VEHICLE), "HUD")).on_hover_text("Toggle the vehicle telemetry HUD overlay");
             }
+            if running {
+                ui.toggle_value(&mut self.stream_open, (icons::atom(ic::LINK), "Stream…")).on_hover_text("Stream the live channels over WebSocket / MQTT and take inputs for the live controls");
+            }
 
             // Live status chips on the right
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(t) = &self.tap {
+                    let col = if dark { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) };
+                    status_chip(ui, &format!("streaming · {} frames · {} in", t.frames(), self.stream_inputs), col, dark);
+                } else if self.stream_error.is_some() {
+                    status_chip(ui, "stream error", theme::error(dark), dark);
+                }
                 if let Some(init) = &self.init {
                     if init.has_3d {
                         status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
@@ -1478,6 +1622,8 @@ impl RealtimeView {
             bounds: mag_out.bounds,
             mag_3d: self.mag3d_overlay.enabled.then_some(self.live_mag_3d.as_ref()).flatten(),
             mag_3d_frame: 0,
+            // volume of the traced presets; every new simulation frame is a new scene revision (the accumulation restarts)
+            media: mag_out.media,
             ..Default::default()
         };
         let ev = self.view3d.show(ui, &init.visuals, &frame.snap, &opts);
@@ -1773,7 +1919,7 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     }
     let dark = ui.visuals().dark_mode;
     let painter = ui.painter_at(rect);
-    let bg = if dark { Color32::from_rgba_unmultiplied(16, 19, 24, 210) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 225) };
+    let bg = if dark { Color32::from_rgba_unmultiplied(20, 20, 20, 210) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 225) };
     let border = if dark { Color32::from_rgba_unmultiplied(90, 105, 125, 130) } else { Color32::from_rgba_unmultiplied(150, 160, 175, 160) };
     let tc = if dark { Color32::from_gray(240) } else { Color32::from_gray(25) };
     let weak = if dark { Color32::from_gray(165) } else { Color32::from_gray(95) };
@@ -1891,7 +2037,7 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
     }
     let painter = ui.painter().with_clip_rect(rect);
     let bg = if dark {
-        Color32::from_rgba_unmultiplied(16, 20, 26, 210)
+        Color32::from_rgba_unmultiplied(21, 21, 21, 210)
     } else {
         Color32::from_rgba_unmultiplied(248, 250, 254, 222)
     };

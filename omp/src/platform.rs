@@ -6,7 +6,8 @@
 //! omp, omp-cli, omp-mcp            (macOS: OpenMultiPhysics.app/Contents/MacOS/omp + omp-cli, omp-mcp next to the app)
 //! lib/<omp|chrono|cantera|mkl|occt|runtime>/   bundled shared libraries, grouped by library
 //! data/ (vehicle, colormaps, cantera/)         run-time data
-//! LICENSE, THIRD_PARTY_NOTICES.md, licenses/   license texts
+//! LICENSE-MIT, LICENSE-APACHE,                license texts
+//! THIRD_PARTY_NOTICES.md, licenses/
 //! ```
 //!
 //! On Linux and macOS the executables and libraries find each other through relative rpaths. Windows has no rpath:
@@ -135,3 +136,41 @@ mod windows {
         std::process::exit(1)
     }
 }
+
+/// The per-user settings folder (`OMP_CONFIG_DIR` overrides it).
+pub fn config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("OMP_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/OpenMultiPhysics")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(&home).join("OpenMultiPhysics")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join("openmultiphysics")
+    }
+}
+
+/// Writes a file only the user can read.
+pub fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // an existing file keeps its old mode: tighten it
+        let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        f.write_all(content.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
+}
+
+/// `CREATE_NO_WINDOW`: a child process of a GUI program gets no console window.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;

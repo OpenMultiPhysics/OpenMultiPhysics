@@ -51,6 +51,14 @@ pub struct Snapshot {
     /// |E| per element [V/m] of each electrostatics part (index into `Built::electro`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efield: Vec<Vec<f32>>,
+    /// equivalent plastic strain per element of each stress part (same index as `stress`; empty for parts without J2 plasticity)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plastic: Vec<Vec<f32>>,
+    /// per-frame values of visuals that are not made of Chrono bodies: the valvetrain visuals
+    /// (`Visual::Valvetrain`) each read a slice of their own (cam angle [deg], cam lift [mm], valve lift [mm], lifts of
+    /// the followers [mm], as the result channels of the same step); see `valvetrain::link::VtRt::viz_values`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scalars: Vec<f64>,
 }
 
 /// Number of grid cells along a side of a deformable terrain tile.
@@ -131,6 +139,7 @@ pub fn soil_at(frames: &[Snapshot], k: usize) -> Vec<Vec<TerrainTile>> {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
+    /// natural frequency [Hz]; the load factor for a buckling study
     pub freq: f64,
     pub damping: f64,
     /// effective modal mass along x, y, z [kg] (zeros when not computed: frequency studies, modal-reduced parts)
@@ -369,12 +378,19 @@ pub struct CaseResult {
     /// cell fields of the 2D axisymmetric / 3D rocket nozzles at the result frames
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nozzle_fields: Vec<crate::gas::nozzle_fv::FieldViz>,
+    /// node fields of the 2D finite-element PDE components (`pde_field_2d`) at the result frames
+    /// (times, modes or frequencies)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pde_fields: Vec<crate::pde::field2d::PdeFieldViz>,
     /// 0D/2D/axisymmetric magnetic fields and hysteresis histories (Magnetics view)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag: Option<crate::mag::viz::MagViz>,
     /// 3D magnetic fields (View3D)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_3d: Option<crate::mag::viz::Mag3dViz>,
+    /// Post-run physics conservation and numerical integrity audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<crate::audit::PhysicsAudit>,
 }
 
 /// What a running case has computed since the last live message (appended to its partial result by
@@ -553,7 +569,15 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
     let contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
     let posts = b.electro.clone();
     let efield = posts.iter().map(|p| p.elem_field(&mut b.sim)).collect();
-    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil, efield }
+    let scalars = b.valvetrain.as_ref().map(|v| v.viz_values()).unwrap_or_default();
+    let mut plastic: Vec<Vec<f32>> = vec![];
+    if !b.plastic_parts.is_empty() {
+        plastic = vec![vec![]; b.stress_parts.len()];
+        for (si, solid, ne) in b.plastic_parts.clone() {
+            plastic[si] = b.sim.mp_plastic_strain(solid, ne).into_iter().map(|v| v as f32).collect();
+        }
+    }
+    Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil, efield, plastic, scalars }
 }
 
 pub(crate) fn record_sample(b: &mut Built) -> Vec<f64> {
@@ -574,6 +598,9 @@ pub(crate) fn record_sample(b: &mut Built) -> Vec<f64> {
     }
     if let Some(r) = &b.refrig {
         cache.refrig = r.out.clone();
+    }
+    if let Some(h) = &b.hyd {
+        cache.hyd = h.out.clone();
     }
     if let Some(m) = &b.mag {
         cache.mag = m.out.clone();
@@ -845,9 +872,322 @@ pub(crate) fn empty_result(project: &Project, case: usize) -> CaseResult {
         vehicles: vec![],
         cfd: None,
         nozzle_fields: vec![],
+        pde_fields: vec![],
         mag: None,
         mag_3d: None,
+        audit: None,
     }
+}
+
+/// Format version of `.omps` state checkpoint snapshots.
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+/// Serializable state checkpoint snapshot (`.omps` JSON) capturing final dynamic states of a run
+/// so a subsequent study can warm-start / restart without repeating the initial transient.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SimCheckpoint {
+    pub version: u32,
+    pub time: f64,
+    pub project_name: String,
+    pub case_name: String,
+    /// Thermal mass temperatures `(component_name, T [K])`.
+    #[serde(default)]
+    pub thermal_temps: Vec<(String, f64)>,
+    /// Circuit dynamic states `(component_name, attr_key, value)`:
+    /// capacitor voltage (`"ic"` [V]), inductor current (`"ic"` [A]), battery SOC (`"soc0"` [%]).
+    #[serde(default)]
+    pub circuit_states: Vec<(String, String, f64)>,
+    /// Gas volume states `(component_name, pressure [Pa], temperature [K])`.
+    #[serde(default)]
+    pub gas_states: Vec<(String, f64, f64)>,
+    /// Shaft angular speeds `(component_name, omega [rad/s])`.
+    #[serde(default)]
+    pub shaft_speeds: Vec<(String, f64)>,
+    /// Final finite values of all output channels `(component_name, channel_name, value)`.
+    #[serde(default)]
+    pub channels_final: Vec<(String, String, f64)>,
+}
+
+/// Extracts a [`SimCheckpoint`] from the final state of a completed [`CaseResult`].
+pub fn checkpoint_from_result(project: &Project, res: &CaseResult) -> SimCheckpoint {
+    let comp_kind: HashMap<&str, &str> = project.components.iter().map(|c| (c.name.as_str(), c.kind.as_str())).collect();
+    let mut thermal_temps = Vec::new();
+    let mut circuit_states = Vec::new();
+    let mut shaft_speeds = Vec::new();
+    let mut channels_final = Vec::new();
+    let mut gas_map: std::collections::BTreeMap<String, (Option<f64>, Option<f64>)> = std::collections::BTreeMap::new();
+
+    for (ch, series) in res.channels.iter().zip(&res.data) {
+        let Some(&v) = series.last() else { continue };
+        if !v.is_finite() {
+            continue;
+        }
+        channels_final.push((ch.comp.clone(), ch.name.clone(), v));
+        let Some(&kind) = comp_kind.get(ch.comp.as_str()) else { continue };
+        match (kind, ch.name.as_str(), ch.unit.as_str()) {
+            ("th_mass", "temperature", "K") => thermal_temps.push((ch.comp.clone(), v)),
+            ("el_capacitor", "voltage", "V") => circuit_states.push((ch.comp.clone(), "ic".into(), v)),
+            ("el_inductor", "current", "A") => circuit_states.push((ch.comp.clone(), "ic".into(), v)),
+            ("el_battery", "state of charge", "%") => circuit_states.push((ch.comp.clone(), "soc0".into(), v)),
+            ("gas_volume" | "gas_combustor", "pressure", "Pa") => {
+                gas_map.entry(ch.comp.clone()).or_insert((None, None)).0 = Some(v);
+            }
+            ("gas_volume" | "gas_combustor", "temperature", "K") => {
+                gas_map.entry(ch.comp.clone()).or_insert((None, None)).1 = Some(v);
+            }
+            ("shaft", "speed", "rad/s") => shaft_speeds.push((ch.comp.clone(), v)),
+            _ => {}
+        }
+    }
+
+    let gas_states: Vec<(String, f64, f64)> = gas_map
+        .into_iter()
+        .filter_map(|(name, (p, t))| Some((name, p?, t?)))
+        .collect();
+
+    SimCheckpoint {
+        version: CHECKPOINT_VERSION,
+        time: res.time.last().copied().unwrap_or(0.0),
+        project_name: project.name.clone(),
+        case_name: res.case_name.clone(),
+        thermal_temps,
+        circuit_states,
+        gas_states,
+        shaft_speeds,
+        channels_final,
+    }
+}
+
+/// Writes a [`SimCheckpoint`] as pretty-printed JSON (`.omps`).
+pub fn save_checkpoint(path: &std::path::Path, cp: &SimCheckpoint) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create directory '{}': {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(cp).map_err(|e| format!("serialize checkpoint: {e}"))?;
+    std::fs::write(path, text).map_err(|e| format!("write '{}': {e}", path.display()))
+}
+
+/// Reads and parses a [`SimCheckpoint`] JSON snapshot (`.omps`).
+pub fn load_checkpoint(path: &std::path::Path) -> Result<SimCheckpoint, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let cp: SimCheckpoint = serde_json::from_str(&text).map_err(|e| format!("parse checkpoint '{}': {e}", path.display()))?;
+    if cp.version == 0 {
+        return Err(format!("checkpoint '{}' has invalid version 0", path.display()));
+    }
+    Ok(cp)
+}
+
+/// Returns a cloned [`Project`] with initial-condition attributes updated from `cp`
+/// (`th_mass.T0`, `el_capacitor.ic`, `el_inductor.ic`, `el_battery.soc0`,
+/// `gas_volume.p0`/`T0`, `shaft.speed0`) ready for warm-started assembly.
+pub fn apply_checkpoint_to_project(project: &Project, cp: &SimCheckpoint) -> Project {
+    use crate::model::Value;
+    let mut out = project.clone();
+
+    for (name, temp) in &cp.thermal_temps {
+        if temp.is_finite() && *temp > 0.0
+            && let Some(c) = out.components.iter_mut().find(|c| c.name == *name && c.kind == "th_mass")
+        {
+            c.params.insert("T0".into(), Value::Num(*temp));
+        }
+    }
+
+    let mut applied_circuit_ic = false;
+    for (name, key, val) in &cp.circuit_states {
+        if !val.is_finite() {
+            continue;
+        }
+        let Some(c) = out.components.iter_mut().find(|c| c.name == *name) else { continue };
+        match (c.kind.as_str(), key.as_str()) {
+            ("el_capacitor", "ic" | "v0") => {
+                c.params.insert("ic".into(), Value::Num(*val));
+                applied_circuit_ic = true;
+            }
+            ("el_inductor", "ic" | "i0") => {
+                c.params.insert("ic".into(), Value::Num(*val));
+                applied_circuit_ic = true;
+            }
+            ("el_battery", "soc0") => {
+                c.params.insert("soc0".into(), Value::Num(*val));
+            }
+            _ => {}
+        }
+    }
+    if applied_circuit_ic {
+        // Ensure capacitor/inductor initial conditions from the checkpoint are not overwritten by DC operating-point init.
+        out.study.circuit.dc_init = false;
+    }
+
+    for (name, p, t) in &cp.gas_states {
+        if p.is_finite() && *p > 0.0 && t.is_finite() && *t > 0.0
+            && let Some(c) = out
+                .components
+                .iter_mut()
+                .find(|c| c.name == *name && matches!(c.kind.as_str(), "gas_volume" | "gas_combustor"))
+        {
+            c.params.insert("p0".into(), Value::Num(*p));
+            c.params.insert("T0".into(), Value::Num(*t));
+        }
+    }
+
+    for (name, omega) in &cp.shaft_speeds {
+        if omega.is_finite()
+            && let Some(c) = out.components.iter_mut().find(|c| c.name == *name && c.kind == "shaft")
+        {
+            c.params.insert("speed0".into(), Value::Num(*omega));
+        }
+    }
+
+    out
+}
+
+/// Whether channel `c` represents an instantaneous physical quantity suitable for cycle-to-cycle
+/// periodic steady-state comparison (excludes cumulative integrals, solver diagnostics, and quaternions).
+fn is_periodic_channel(c: &ChannelMeta) -> bool {
+    let n = c.name.as_str();
+    !(n.starts_with("quaternion")
+        || n.contains("wall time")
+        || n.contains("iteration")
+        || n.contains("switching operations")
+        || matches!(
+            n,
+            "heat transferred"
+                | "heat energy"
+                | "energy input"
+                | "energy delivered"
+                | "charge delivered"
+                | "heat released"
+        ))
+}
+
+/// Tracks per-cycle end values and cycle RMS across output channels to detect periodic steady state
+/// at integer multiples $k \cdot T$ of `period`.
+struct PeriodicTracker {
+    period: f64,
+    tol: f64,
+    min_cycles: usize,
+    indices: Vec<usize>,
+    completed_cycles: usize,
+    next_t: f64,
+    sum_sq: Vec<f64>,
+    last_val: Vec<f64>,
+    sample_count: usize,
+    prev_cycle: Option<(Vec<f64>, Vec<f64>)>,
+}
+
+impl PeriodicTracker {
+    fn new(channels: &[ChannelMeta], period: f64, tol: f64, min_cycles: usize) -> Option<Self> {
+        if !period.is_finite() || period <= 0.0 || channels.is_empty() {
+            return None;
+        }
+        let mut indices: Vec<usize> = channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| is_periodic_channel(c))
+            .map(|(i, _)| i)
+            .collect();
+        if indices.is_empty() {
+            indices = (0..channels.len()).collect();
+        }
+        let m = indices.len();
+        Some(PeriodicTracker {
+            period,
+            tol: tol.max(0.0),
+            min_cycles: min_cycles.max(2),
+            indices,
+            completed_cycles: 0,
+            next_t: period,
+            sum_sq: vec![0.0; m],
+            last_val: vec![0.0; m],
+            sample_count: 0,
+            prev_cycle: None,
+        })
+    }
+
+    fn will_cross(&self, t_next: f64) -> bool {
+        t_next + 1e-9 * self.period >= self.next_t
+    }
+
+    #[cfg(test)]
+    fn observe_slice(&mut self, sample: &[f64]) {
+        for (slot, &ch_idx) in self.indices.iter().enumerate() {
+            let v = sample.get(ch_idx).copied().unwrap_or(0.0);
+            self.last_val[slot] = v;
+            self.sum_sq[slot] += v * v;
+        }
+        self.sample_count += 1;
+    }
+
+    fn observe_data(&mut self, data: &[Vec<f64>]) {
+        for (slot, &ch_idx) in self.indices.iter().enumerate() {
+            let v = data.get(ch_idx).and_then(|d| d.last()).copied().unwrap_or(0.0);
+            self.last_val[slot] = v;
+            self.sum_sq[slot] += v * v;
+        }
+        self.sample_count += 1;
+    }
+
+    /// Completes the cycle ending at simulation time `t_now`. Returns `Some((cycles, max_rel_delta))`
+    /// once `completed_cycles >= min_cycles` and max relative cycle-to-cycle change is `<= tol`.
+    fn finish_cycle(&mut self, t_now: f64) -> Option<(usize, f64)> {
+        while t_now + 1e-9 * self.period >= self.next_t {
+            self.completed_cycles += 1;
+            self.next_t = (self.completed_cycles + 1) as f64 * self.period;
+        }
+        let n = self.sample_count.max(1) as f64;
+        let cur_end = self.last_val.clone();
+        let cur_rms: Vec<f64> = self.sum_sq.iter().map(|s| (s / n).sqrt()).collect();
+
+        let converged = if let Some((prev_end, prev_rms)) = &self.prev_cycle
+            && self.completed_cycles >= self.min_cycles
+        {
+            let mut max_rel = 0.0f64;
+            let mut valid = true;
+            for ((&a, &b), (&ra, &rb)) in cur_end.iter().zip(prev_end).zip(cur_rms.iter().zip(prev_rms)) {
+                if !a.is_finite() || !b.is_finite() || !ra.is_finite() || !rb.is_finite() {
+                    valid = false;
+                    break;
+                }
+                let end_scale = a.abs().max(b.abs()).max(ra).max(rb).max(1e-9);
+                let de = (a - b).abs() / end_scale;
+                let dr = (ra - rb).abs() / ra.abs().max(rb.abs()).max(1e-9);
+                max_rel = max_rel.max(de).max(dr);
+            }
+            if valid && max_rel <= self.tol {
+                Some((self.completed_cycles, max_rel))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        self.prev_cycle = Some((cur_end, cur_rms));
+        self.sum_sq.fill(0.0);
+        self.sample_count = 0;
+        converged
+    }
+}
+
+/// Runs the post-run physics audit on a non-errored case, populates `res.audit`, and appends a
+/// compact 1-line summary to the run log.
+fn finalize_audit(project: &Project, res: &mut CaseResult, lg: &mut Logger<'_>) {
+    if res.error.is_some() {
+        return;
+    }
+    // life monitors (ctl_life_*): post-processing of the finished run; adds metrics and history channels
+    let case = res.case;
+    for l in crate::life::finalize(project, case, res) {
+        lg.say(l);
+    }
+    res.log = std::mem::take(&mut lg.lines);
+    let audit = crate::audit::audit_case(project, res);
+    let line = format!("physics audit: {}", audit.summary);
+    lg.lines = std::mem::take(&mut res.log);
+    lg.say(line);
+    res.audit = Some(audit);
 }
 
 /// Configures the Chrono solver, integrator, contact model, and cancel flag on `b` from `project.study`.
@@ -867,6 +1207,12 @@ pub(crate) fn apply_study_settings(b: &mut Built, project: &Project, cancel: Opt
         log(format!("{}: integrating with {} instead of {}", one_sided.unwrap_or_default(), integrator.name(), st.integrator.name()));
     }
     b.sim.set_integrator(integrator.code(), st.max_iters, integrator.newton_abs_tol(st.tol));
+    if (4..=6).contains(&integrator.code()) && st.explicit_lumping {
+        match b.sim.set_explicit_integrator(integrator.code(), true, st.explicit_ck, st.explicit_cr) {
+            Ok(()) => log(format!("explicit integrator: diagonal mass lumping (ck {}, cr {})", st.explicit_ck, st.explicit_cr)),
+            Err(e) => log(format!("warning: diagonal mass lumping not applied: {e}")),
+        }
+    }
     b.sim.set_contact(st.stiff_contact, st.contact_model.code());
     b.sim.set_cancel(cancel);
     log(format!(
@@ -895,10 +1241,20 @@ pub fn run_case_with_mode(project: &Project, case: usize, mode: EvalMode, cancel
     run_case_impl(project, case, mode, false, false, cancel, progress, live, sink)
 }
 
+/// An explicit run whose state has blown up reports a singular matrix (the state-dependent mass matrices are NaN):
+/// say so, instead of leaving the hint at a missing support.
+fn explicit_divergence_hint(e: String, explicit: bool) -> String {
+    if explicit && e.contains("motions the constraints and supports leave free") {
+        format!("the state probably diverged (step too large for the explicit integrator, or stiffness-proportional damping β > 0), not a missing support: {e}")
+    } else {
+        e
+    }
+}
+
 fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: bool, already_flat: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), live: &mut dyn FnMut(&str), mut sink: Option<&mut dyn FnMut(LiveMsg)>) -> CaseResult {
     if !already_flat {
         // subassemblies: the run works on the flat model (components inside instances are named by their path)
-        match crate::subassembly::flatten_for_run(project) {
+        match crate::subassembly::flatten_for_run_case(project, case) {
             Ok(Some(flat)) => return run_case_impl(&flat, case, mode, skip_validate, true, cancel, progress, live, sink),
             Ok(None) => {}
             Err(e) => {
@@ -956,7 +1312,108 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
     // and helper sees the concrete Value::Choice selected for `case`
     let resolved_choices = project.resolve_choice_params(case);
     let project: &Project = resolved_choices.as_ref();
+    // automatic state checkpoint restart when `study.restart_file` is configured
+    let restarted_project;
+    let project: &Project = if !project.study.restart_file.trim().is_empty() {
+        let rpath = std::path::Path::new(project.study.restart_file.trim());
+        match load_checkpoint(rpath) {
+            Ok(cp) => {
+                lg.say(format!(
+                    "loaded restart checkpoint '{}' (t = {} s; {} thermal, {} circuit, {} gas, {} shaft states)",
+                    rpath.display(),
+                    crate::model::fmt_num(cp.time),
+                    cp.thermal_temps.len(),
+                    cp.circuit_states.len(),
+                    cp.gas_states.len(),
+                    cp.shaft_speeds.len()
+                ));
+                restarted_project = apply_checkpoint_to_project(project, &cp);
+                &restarted_project
+            }
+            Err(e) => {
+                lg.say(format!("restart checkpoint failed: {e}"));
+                res.error = Some(format!("failed to load restart checkpoint '{}': {e}", rpath.display()));
+                res.wall_time = t0.elapsed().as_secs_f64();
+                res.log = std::mem::take(&mut lg.lines);
+                return res;
+            }
+        }
+    } else {
+        project
+    };
+    let st = &project.study;
     res.field_name = scalar_field_name(project);
+    // 2D finite-element PDE fields (pde_field_2d): own mesh, assembly and solvers, no Chrono system needed
+    if crate::pde::field2d::pde_only(project) {
+        lg.say("2D finite-element PDE fields (Lagrange P1 / P2) …".into());
+        match crate::pde::field2d::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            Ok(v) => res.pde_fields = v,
+            Err(e) => {
+                lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+                res.error = Some(e);
+            }
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // 2D incompressible finite-volume flow (fvm_flow_2d): own mesh and solvers, no Chrono system needed
+    if crate::pde::fvm::model::fvm_only(project) {
+        lg.say("2D incompressible flow (finite volume, SIMPLEC / PISO) …".into());
+        if let Err(e) = crate::pde::fvm::model::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // two-fluid (Euler-Euler) finite-volume flow with wall boiling (fvm_twofluid_2d): no Chrono system needed
+    if crate::pde::fvm::twofluid_model::only(project) {
+        lg.say("two-phase flow (Euler-Euler finite volume) …".into());
+        if let Err(e) = crate::pde::fvm::twofluid_model::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // small-strain solid toolkit (solid_*): own meshes and solvers, no Chrono system needed
+    if crate::pde::solid::model::solid_only(project) {
+        lg.say("2D / RVE solid structural toolkit (contact, fracture, cohesive zone, RVE, draping, cure) …".into());
+        if let Err(e) = crate::pde::solid::model::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
     // chemistry studies (chem_*): Cantera sweeps and reactors, no Chrono system needed
     if crate::chem::has_chem(project) {
         lg.say("chemistry studies (Cantera thermodynamics, equilibrium, transport, kinetics) …".into());
@@ -969,6 +1426,23 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
             res.error = Some(e);
         }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    if crate::acoustics1d::is_standalone(project) {
+        lg.say("duct acoustics / Rayleigh radiation (analytic, no Chrono system) …".into());
+        if let Err(e) = crate::acoustics1d::link::run(project, case, &mut res, cancel, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
         res.wall_time = t0.elapsed().as_secs_f64();
         lg.say(match &res.error {
             Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
@@ -983,6 +1457,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
             res.error = Some(e);
         }
+        finalize_audit(project, &mut res, &mut lg);
         res.wall_time = t0.elapsed().as_secs_f64();
         lg.say(match &res.error {
             Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
@@ -1116,6 +1591,9 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
     // frequency-domain study: complex velocity amplitudes of the tracked bodies, (freqs, [v; ω])
     let mut harmonic: HashMap<i32, (Vec<f64>, Vec<[num_complex::Complex64; 6]>)> = HashMap::new();
     let mut harmonic_freqs: Vec<f64> = vec![];
+    // Modal study: in-vacuo modes of the surfaces of the FE parts wired to two-way vibroacoustic analyses
+    let mut modal_surf: HashMap<u32, crate::wbm_link::ModalSurface> = HashMap::new();
+    let needs_modal_surface = b.analyses.iter().any(|a| a.fe.is_some() && project.comp(a.comp).is_some_and(|c| crate::pde::vibroacoustic_cavity::is_cavity(&c.kind) || crate::acoustics1d::link::fluid_loading(c)));
     let has_analysis = !b.analyses.is_empty();
     let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
     // `Sim::energy()` of the frames of a static / modal / frequency study (the schematic views of mechanics)
@@ -1259,15 +1737,21 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 let t_step = Instant::now();
                 let mut tick = Tick::new(5.0);
                 let mut slog = SolverLog::default();
+                let mut periodic = if st.auto_stop_periodic && st.periodic_period > 0.0 {
+                    PeriodicTracker::new(&res.channels, st.periodic_period, st.periodic_tol, st.periodic_min_cycles)
+                } else {
+                    None
+                };
                 for k in 1..=nsteps {
                     if cancel.load(Ordering::Relaxed) {
                         lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
                         break;
                     }
+                    let pred_cycle = periodic.as_ref().is_some_and(|pt| pt.will_cross(b.sim.time() + dt));
                     if let Some(c) = b.cfd.as_mut() {
-                        c.want_field = !kpi_only && (k % every == 0 || k == nsteps);
+                        c.want_field = !kpi_only && (k % every == 0 || k == nsteps || pred_cycle);
                     }
-                    b.step(dt)?;
+                    b.step(dt).map_err(|e| explicit_divergence_hint(e, k > 1 && (4..=6).contains(&st.integrator.code())))?;
                     slog.add(b.sim.solver_stats());
                     if let Some(rec) = rec.as_mut() {
                         rec.sample(&b, k);
@@ -1284,8 +1768,10 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                             e[3] as i64
                         ));
                     }
-                    if k % every == 0 || k == nsteps {
-                        let t = b.sim.time();
+                    let t_now = b.sim.time();
+                    let cycle_crossed = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_now));
+                    if k % every == 0 || k == nsteps || cycle_crossed {
+                        let t = t_now;
                         res.time.push(t);
                         record(&mut b, &mut res.data);
                         if !kpi_only {
@@ -1325,11 +1811,36 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                             sent = res.time.len();
                             last_emit = Instant::now();
                         }
+                        if let Some(pt) = periodic.as_mut() {
+                            pt.observe_data(&res.data);
+                            if cycle_crossed
+                                && let Some((cycles, rel)) = pt.finish_cycle(t)
+                            {
+                                lg.say(format!(
+                                    "periodic steady state reached after {cycles} cycles (max rel Δ = {rel:.3e})"
+                                ));
+                                res.metrics.push((
+                                    "Study".into(),
+                                    "periodic steady state".into(),
+                                    cycles as f64,
+                                    "cycles".into(),
+                                ));
+                                res.metrics.push((
+                                    "Study".into(),
+                                    "periodic steady state residual".into(),
+                                    rel,
+                                    "-".into(),
+                                ));
+                                progress(chrono_frac);
+                                break;
+                            }
+                        }
                     }
                 }
                 if !kpi_only {
                     res.circ = crec.map(|r| r.finish());
                     let (mv, mv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
+                    if let Some(m) = b.mag.as_mut() { for n in m.take_notes() { lg.say(n); } }
                     let cm_fin = cmag.and_then(|cm| cm.finish());
                     res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
                     res.mag_3d = mv3;
@@ -1337,7 +1848,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     res.therm = crate::thermviz::build(project, &res);
                 }
                 if let Some(c) = b.cfd.as_mut() {
-                    for l in c.take_console().into_iter().filter(|l| l.contains("Warning") || l.contains("Error")).take(20) {
+                    for l in c.take_console().into_iter().take(20) {
                         lg.say(l);
                     }
                     if !kpi_only {
@@ -1351,7 +1862,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     lg.say(format!("{} acoustic signal(s) recorded at every study step for audio clips (Audio tab)", res.audio.len()));
                 }
                 lg.say(format!("time stepping done: {} frames stored, {:.2} s of solver time", res.time.len(), t_step.elapsed().as_secs_f64()));
-                let note = b.sim.solver_note();
+                let note = explicit_divergence_hint(b.sim.solver_note(), (4..=6).contains(&st.integrator.code()));
                 if !note.is_empty() {
                     lg.say(note);
                 }
@@ -1367,6 +1878,67 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         "warning: {n_term} Newton solve(s) reached the iteration limit without converging and were accepted: raise the iterations, lower the step or loosen the tolerance"
                     ));
                 }
+            }
+            StudyKind::Static if st.static_continuation == crate::model::StaticContinuation::ArcLength => {
+                stop()?;
+                let fmt = crate::model::fmt_num;
+                lg.say(format!(
+                    "arc-length continuation: the applied loads and gravity scaled by a load factor from 0 to {} (first increment {}, at most {} steps) …",
+                    fmt(st.arc_lambda_end),
+                    fmt(st.arc_dlambda),
+                    st.arc_steps.max(1)
+                ));
+                let t_s = Instant::now();
+                let solved = b.sim.arclength_solve(st.arc_steps.max(1), st.arc_dlambda, st.arc_lambda_end);
+                let note = b.sim.solver_note();
+                if !note.is_empty() {
+                    lg.say(note);
+                }
+                let lambdas = solved?;
+                stop()?;
+                let last = lambdas.last().copied().unwrap_or(0.0);
+                lg.say(format!("arc-length continuation: {} converged points of the equilibrium path in {:.2} s, final load factor {}", lambdas.len(), t_s.elapsed().as_secs_f64(), fmt(last)));
+                if (last - st.arc_lambda_end).abs() > 1e-9 * st.arc_lambda_end.abs().max(1.0) {
+                    lg.say(format!(
+                        "warning: the path ended at load factor {} before reaching {}: raise the number of steps or the first increment, or the Newton iterations failed at a turning point",
+                        fmt(last),
+                        fmt(st.arc_lambda_end)
+                    ));
+                }
+                // first limit point: the load factor stops growing along the path (snap-through)
+                let limit = (1..lambdas.len().saturating_sub(1)).find(|&k| lambdas[k] > lambdas[k - 1] && lambdas[k + 1] < lambdas[k]).map(|k| (k, lambdas[k]));
+                if let Some((k, l)) = limit {
+                    lg.say(format!("limit point (snap-through) near path point {k}: load factor {} (largest converged value before it falls)", fmt(l)));
+                    res.metrics.push(("study".into(), "limit load factor".into(), l, String::new()));
+                }
+                res.metrics.push(("study".into(), "final load factor".into(), last, String::new()));
+                for k in 0..lambdas.len() {
+                    stop()?;
+                    b.sim.arclength_show(k)?;
+                    res.time.push(k as f64);
+                    record(&mut b, &mut res.data);
+                    if !kpi_only {
+                        res.frames.push(snapshot(&mut b, k as f64));
+                        base_energy.push(b.sim.energy());
+                    }
+                    progress(chrono_frac * (k + 1) as f32 / lambdas.len().max(1) as f32);
+                }
+                // the time axis counts the converged points of the path; the load factor is a channel and a curve
+                res.channels.push(ChannelMeta { comp: "study".into(), name: "load factor".into(), unit: String::new() });
+                res.data.push(lambdas.clone());
+                res.curves.push(Curve {
+                    comp: "study".into(),
+                    name: "load factor".into(),
+                    x_name: "path point".into(),
+                    x_unit: String::new(),
+                    unit: String::new(),
+                    x: (0..lambdas.len()).map(|k| k as f64).collect(),
+                    y: lambdas,
+                    log_x: false,
+                    log_y: false,
+                    domain: CurveDomain::Other,
+                });
+                lg.say("arc-length path recorded (frame k: converged point k of the path, channel 'study / load factor')".into());
             }
             StudyKind::Static => {
                 res.time.push(0.0);
@@ -1429,6 +2001,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     } else {
                         (None, None)
                     };
+                    if let Some(m) = b.mag.as_mut() { for n in m.take_notes() { lg.say(n); } }
                     let cm_fin = cmag.and_then(|cm| cm.finish());
                     res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
                     res.mag_3d = mv3;
@@ -1465,6 +2038,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     } else {
                         (None, None)
                     };
+                    if let Some(m) = b.mag.as_mut() { for n in m.take_notes() { lg.say(n); } }
                     res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
                     res.mag_3d = mv3;
                     base_energy.push(b.sim.energy());
@@ -1494,6 +2068,47 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 if modes.len() > 30 {
                     lg.say(format!("  … and {} more", modes.len() - 30));
                 }
+                // surface traces and generalized masses of the modes for the two-way vibroacoustic analyses:
+                // every mode is displaced by `amp` (largest coordinate) and the surface vertices are read back
+                if needs_modal_surface && !flex.is_empty() && !modes.is_empty() {
+                    match b.sim.modal_generalized_mass(modes.len()) {
+                        None => lg.say("warning: the generalized modal masses are not available: the vibroacoustic analyses are skipped".into()),
+                        Some(gm) => {
+                            let nm = gm.len().min(modes.len());
+                            let amp = 1.0e-3 * b.size.max(1.0e-6);
+                            for (fe, ft) in flex.iter() {
+                                let x0: Vec<[f64; 3]> = ft
+                                    .ids
+                                    .iter()
+                                    .map(|i| {
+                                        let s = b.sim.node_get(*i);
+                                        [s[0], s[1], s[2]]
+                                    })
+                                    .collect();
+                                let mut shapes = Vec::with_capacity(nm);
+                                for i in 0..nm {
+                                    b.sim.modal_show(i, amp, 0.0)?;
+                                    shapes.push(
+                                        ft.ids
+                                            .iter()
+                                            .zip(&x0)
+                                            .map(|(id, x)| {
+                                                let s = b.sim.node_get(*id);
+                                                [(s[0] - x[0]) / amp, (s[1] - x[1]) / amp, (s[2] - x[2]) / amp]
+                                            })
+                                            .collect::<Vec<[f64; 3]>>(),
+                                    );
+                                }
+                                b.sim.modal_restore();
+                                lg.say(format!("{}: {} mode shapes of {} surface vertices exported for the vibroacoustic analyses", ft.name, nm, x0.len()));
+                                modal_surf.insert(
+                                    *fe,
+                                    crate::wbm_link::ModalSurface { name: ft.name.clone(), verts: x0, tris: ft.tris.clone(), freqs: modes.iter().take(nm).map(|m| m.0).collect(), mass: gm[..nm].to_vec(), shapes },
+                                );
+                            }
+                        }
+                    }
+                }
                 if kpi_only {
                     for (i, (f, z)) in modes.iter().enumerate() {
                         let eff_mass = eff.as_ref().and_then(|(_, m)| m.get(i).copied()).unwrap_or([0.0; 3]);
@@ -1515,6 +2130,72 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         let eff_mass = eff.as_ref().and_then(|(_, m)| m.get(i).copied()).unwrap_or([0.0; 3]);
                         res.modes.push(Mode { freq: *f, damping: *z, eff_mass, frames });
                         progress(chrono_frac * (0.1 + 0.9 * (i + 1) as f32 / modes.len().max(1) as f32));
+                    }
+                    b.sim.modal_restore();
+                }
+            }
+            StudyKind::Buckling => {
+                res.time.push(0.0);
+                record(&mut b, &mut res.data);
+                if !kpi_only {
+                    res.frames.push(snapshot(&mut b, 0.0));
+                    base_energy.push(b.sim.energy());
+                }
+                stop()?;
+                progress(0.1);
+                let fmt = crate::model::fmt_num;
+                lg.say(format!("linear buckling: pre-buckling static solve under the applied loads, then {} load factor(s) …", st.n_modes.max(1)));
+                let t_m = Instant::now();
+                let solved = b.sim.buckling_solve(st.n_modes.max(1));
+                let note = b.sim.solver_note();
+                if !note.is_empty() {
+                    lg.say(note);
+                }
+                let lf = solved?;
+                stop()?;
+                lg.say(format!(
+                    "linear buckling: {} load factors in {:.2} s (critical load = load factor × applied loads, gravity included; negative: reversed loads)",
+                    lf.len(),
+                    t_m.elapsed().as_secs_f64()
+                ));
+                for (i, l) in lf.iter().enumerate().take(30) {
+                    lg.say(format!("  mode {}: load factor {}", i + 1, fmt(*l)));
+                }
+                if let Some(crit) = lf.iter().copied().filter(|l| *l > 0.0).reduce(f64::min) {
+                    res.metrics.push(("study".into(), "critical load factor".into(), crit, String::new()));
+                } else if !lf.is_empty() {
+                    lg.say("warning: no positive load factor: the structure buckles only under the reversed loads".into());
+                }
+                for (i, l) in lf.iter().enumerate() {
+                    res.metrics.push(("study".into(), format!("load factor {}", i + 1), *l, String::new()));
+                }
+                // pre-buckling state (frame 1)
+                b.sim.modal_restore();
+                res.time.push(1.0);
+                record(&mut b, &mut res.data);
+                if !kpi_only {
+                    res.frames.push(snapshot(&mut b, 1.0));
+                    base_energy.push(b.sim.energy());
+                }
+                if kpi_only {
+                    for l in &lf {
+                        res.modes.push(Mode { freq: *l, damping: 0.0, eff_mass: [0.0; 3], frames: vec![] });
+                    }
+                    progress(chrono_frac);
+                } else {
+                    lg.say("generating buckling-mode animations …".into());
+                    let amp = 0.08 * b.size;
+                    let nph = 24;
+                    for (i, l) in lf.iter().enumerate() {
+                        stop()?;
+                        let mut frames = Vec::with_capacity(nph);
+                        for k in 0..nph {
+                            let ph = 2.0 * std::f64::consts::PI * k as f64 / nph as f64;
+                            b.sim.modal_show(i, amp, ph)?;
+                            frames.push(snapshot(&mut b, ph));
+                        }
+                        res.modes.push(Mode { freq: *l, damping: 0.0, eff_mass: [0.0; 3], frames });
+                        progress(chrono_frac * (0.1 + 0.9 * (i + 1) as f32 / lf.len().max(1) as f32));
                     }
                     b.sim.modal_restore();
                 }
@@ -1559,6 +2240,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         let _ = m.solve_static(0.0);
                         m.collect_viz_frame(0.0);
                         let (mv, mv3) = m.finish_viz();
+                        if let Some(m) = b.mag.as_mut() { for n in m.take_notes() { lg.say(n); } }
                         res.mag = crate::mag::viz::merge_mag_viz(res.mag.take(), mv);
                         res.mag_3d = mv3;
                     }
@@ -1775,6 +2457,10 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             r.curves(&mut res);
             lg.say(r.summary());
         }
+        if let Some(h) = &b.hyd {
+            h.metrics(&mut res.metrics);
+            lg.say(h.summary());
+        }
         if let Some(v) = &b.valvetrain {
             v.metrics(&mut res.metrics);
             v.curves(&mut res.curves);
@@ -1797,6 +2483,32 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             let name = project.comp(a.comp).map(|c| c.name.clone()).unwrap_or_default();
             if cancel.load(Ordering::Relaxed) {
                 lg.say(format!("{name}: WBM analysis skipped ({STOPPED})"));
+                continue;
+            }
+            // two-way vibroacoustic analyses on the modal surface of the connected part (Modal study)
+            if let Some(c) = project.comp(a.comp)
+                && (crate::pde::vibroacoustic_cavity::is_cavity(&c.kind) || crate::acoustics1d::link::fluid_loading(c))
+            {
+                let Some(ms) = a.fe.and_then(|fe| modal_surf.get(&fe)) else {
+                    let e = format!("{name}: needs the Modal study and a connected FE shell or solid part (no mode shapes of the part are available)");
+                    lg.say(format!("error: {e}"));
+                    res.error = Some(e);
+                    continue;
+                };
+                progress(chrono_frac + (1.0 - chrono_frac) * i as f32 / n);
+                let r = if crate::pde::vibroacoustic_cavity::is_cavity(&c.kind) {
+                    crate::pde::vibroacoustic_cavity::run(project, case, a.comp, ms, &mut res, cancel, &mut |s| lg.say(s))
+                } else {
+                    crate::acoustics1d::link::run_fluid_loaded(project, case, a.comp, ms, &mut res, cancel, &mut |s| lg.say(s))
+                };
+                match r {
+                    Ok(()) => {}
+                    Err(e) if e == STOPPED => lg.say(format!("{name}: vibroacoustic analysis {STOPPED}")),
+                    Err(e) => {
+                        lg.say(format!("error: {e}"));
+                        res.error = Some(e);
+                    }
+                }
                 continue;
             }
             let fs = crate::wbm_link::analysis_freqs(project, case, a.comp);
@@ -1838,6 +2550,19 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
             } else {
                 crate::wbm_link::Radiator::None
             };
+            if project.comp(a.comp).is_some_and(|c| crate::acoustics1d::is_rayleigh(&c.kind)) {
+                match &rad {
+                    crate::wbm_link::Radiator::Flexible(surf) => match crate::acoustics1d::link::run_flex(project, case, a.comp, surf) {
+                        Ok(mut s) => {
+                            lg.say(format!("{name}: Rayleigh radiation done in {:.2} s ({} spectra)", t_a.elapsed().as_secs_f64(), s.len()));
+                            res.spectra.append(&mut s);
+                        }
+                        Err(e) => lg.say(format!("{name}: Rayleigh radiation failed: {e}")),
+                    },
+                    _ => lg.say(format!("{name}: the Rayleigh radiator needs its FE source and a connected FE Solid Part (use the analytic sources without a part)")),
+                }
+                continue;
+            }
             // output histories of a transient run: acoustic excitations may be their Fourier transforms
             let signals = (st.kind == StudyKind::Transient).then(|| crate::wbm_link::TransientSignals { time: &res.time, channels: &res.channels, data: &res.data, t_end: st.t_end, rotors: &rotor_src });
             match crate::wbm_link::run_with_options(project, case, a.comp, rad, signals.as_ref(), !kpi_only, cancel, &mut prog) {
@@ -1868,6 +2593,24 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
         }
         lg.say("  (all channels are in the Plots tab and the Summary table)".into());
     }
+    // save state checkpoint snapshot if requested
+    if res.error.is_none() && !st.save_checkpoint_file.trim().is_empty() {
+        let cpath = std::path::Path::new(st.save_checkpoint_file.trim());
+        let cp = checkpoint_from_result(project, &res);
+        match save_checkpoint(cpath, &cp) {
+            Ok(()) => lg.say(format!(
+                "saved state checkpoint '{}' (t = {} s; {} thermal, {} circuit, {} gas, {} shaft states)",
+                cpath.display(),
+                crate::model::fmt_num(cp.time),
+                cp.thermal_temps.len(),
+                cp.circuit_states.len(),
+                cp.gas_states.len(),
+                cp.shaft_speeds.len()
+            )),
+            Err(e) => lg.say(format!("warning: failed to save state checkpoint '{}': {e}", cpath.display())),
+        }
+    }
+    finalize_audit(project, &mut res, &mut lg);
     res.wall_time = t0.elapsed().as_secs_f64();
     lg.say(match &res.error {
         Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
@@ -2251,9 +2994,11 @@ pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &s
     if cases.is_empty() {
         return;
     }
-    // subassemblies: the plan and the runs work on the flat model
+    // subassemblies: the plan uses case 0's flat model; when swappable-fidelity variants exist,
+    // keep `project` unflattened so each case worker resolves its own fidelity variant per case.
+    let has_fidelity_variants = project.subs.iter().any(|d| !d.variants.is_empty());
     let flat;
-    let project = match crate::subassembly::flatten_for_run(project) {
+    let plan_project = match crate::subassembly::flatten_for_run_case(project, cases[0]) {
         Ok(Some(f)) => {
             flat = f;
             &flat
@@ -2268,10 +3013,11 @@ pub fn run_cases(project: &Project, cases: &[usize], cancel: &AtomicBool, tx: &s
             return;
         }
     };
+    let project = if has_fidelity_variants { project } else { plan_project };
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let limit = max_parallel_cases();
-    let devices = if cases.len() > 1 { cfd_devices(project) } else { vec![] };
-    let plan = CasePlan::with_devices(project, cases.len(), cores, limit, &devices);
+    let devices = if cases.len() > 1 { cfd_devices(plan_project) } else { vec![] };
+    let plan = CasePlan::with_devices(plan_project, cases.len(), cores, limit, &devices);
     if cases.len() > 1 {
         let _ = tx.send(RunMsg::Log { case: cases[0], line: format!("[{}] {}", wall_clock(), plan.describe(cases.len(), limit)) });
     }
@@ -2408,16 +3154,18 @@ impl Drop for CaseDeviceGuard<'_> {
 }
 
 fn prepare_eval_project(project: &Project) -> Result<Project, String> {
-    let mut base = match crate::subassembly::flatten_for_run(project) {
+    let has_fidelity_variants = project.subs.iter().any(|d| !d.variants.is_empty());
+    let flat = match crate::subassembly::flatten_for_run(project) {
         Ok(Some(flat)) => flat,
         Ok(None) => project.clone(),
         Err(e) => return Err(format!("the model is not valid:\n  • subassembly: {e}")),
     };
-    let issues = crate::validate::validate(&base);
-    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&base)).collect();
+    let issues = crate::validate::validate(&flat);
+    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&flat)).collect();
     if !errors.is_empty() {
         return Err(format!("the model is not valid:\n  • {}", errors.join("\n  • ")));
     }
+    let mut base = if has_fidelity_variants { project.clone() } else { flat };
     // Strip optimization/MC definitions so worker clones do not deep-copy them per evaluation.
     base.opt = None;
     base.mc = None;
@@ -2438,6 +3186,13 @@ fn eval_one(
     } else {
         let req_id = req.id;
         let mode = req.mode;
+        // remote workers (OMP_REMOTE_WORKERS or <config>/cloud/workers.json): the worker applies the overrides to case 0
+        // of the unmodified project; any transport error falls through to the local run
+        if let Some(pool) = crate::cloud::remote_pool()
+            && let Ok(r) = pool.eval(project, 0, &req.overrides, mode, cancel)
+        {
+            return EvalOutcome { id: req.id, result: r };
+        }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut eval_proj = project.clone();
             eval_proj.cases = eval_proj.cases.with_overrides(0, &req.overrides);
@@ -2457,7 +3212,8 @@ fn eval_one(
                     let _ = tx.send(EvalMsg::Progress { id: req_id, frac: f });
                 }
             };
-            run_case_impl(&eval_proj, 0, mode, skip_validate, true, cancel, &mut prog, &mut |_| {}, None)
+            let already_flat = !eval_proj.subs.iter().any(|d| !d.variants.is_empty());
+            run_case_impl(&eval_proj, 0, mode, skip_validate, already_flat, cancel, &mut prog, &mut |_| {}, None)
         }))
         .unwrap_or_else(|e| {
             let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -2499,6 +3255,13 @@ pub fn run_eval_single(project: &Project, req: &EvalRequest, cancel: &AtomicBool
     eval_one(&base, req, cancel, &plan, &ledger, None, true).result
 }
 
+/// Evaluation threads: the local case workers, or more when remote workers offer more slots (each thread then
+/// mostly waits on a remote job).
+fn eval_thread_count(plan: &CasePlan, n_reqs: usize) -> usize {
+    let remote = crate::cloud::remote_pool().map(|p| p.capacity()).unwrap_or(0);
+    remote.min(n_reqs).max(plan.workers)
+}
+
 /// Evaluates a batch of [`EvalRequest`]s in parallel and reduces each [`EvalOutcome`] inside
 /// the worker thread before dropping the full [`CaseResult`].
 pub fn run_eval_batch_map<T: Send>(
@@ -2538,7 +3301,7 @@ pub fn run_eval_batch_map<T: Send>(
     let ledger = DeviceLedger::new(&plan.devices);
     let slots: Vec<Mutex<Option<T>>> = (0..reqs.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
-        for w in 0..plan.workers {
+        for w in 0..eval_thread_count(&plan, reqs.len()) {
             let next = &next;
             let base = &base;
             let plan = &plan;
@@ -2674,7 +3437,7 @@ pub fn run_eval_async_map<T: Send>(
 
     std::thread::scope(|s| {
         let _shutdown_guard = ShutdownGuard(&mu, &cv);
-        for w in 0..plan.workers {
+        for w in 0..eval_thread_count(&plan, cap) {
             let mu = &mu;
             let cv = &cv;
             let base = &base;
@@ -2854,8 +3617,11 @@ struct CaseMetaRef<'a> {
     vehicles: &'a [crate::vehicle::VehicleViz],
     cfd: &'a Option<crate::cfd::viz::CfdViz>,
     nozzle_fields: &'a [crate::gas::nozzle_fv::FieldViz],
+    pde_fields: &'a [crate::pde::field2d::PdeFieldViz],
     mag: &'a Option<crate::mag::viz::MagViz>,
     mag_3d: &'a Option<crate::mag::viz::Mag3dViz>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: &'a Option<crate::audit::PhysicsAudit>,
 }
 
 pub(crate) fn serialize_case_meta_json(r: &CaseResult) -> Result<Vec<u8>, String> {
@@ -2891,8 +3657,10 @@ pub(crate) fn serialize_case_meta_json(r: &CaseResult) -> Result<Vec<u8>, String
         vehicles: &r.vehicles,
         cfd: &r.cfd,
         nozzle_fields: &r.nozzle_fields,
+        pde_fields: &r.pde_fields,
         mag: &r.mag,
         mag_3d: &r.mag_3d,
+        audit: &r.audit,
     };
     serde_json::to_vec(&m).map_err(|e| format!("serialize case meta: {e}"))
 }
@@ -2954,5 +3722,110 @@ pub fn load_file_full(
         let mut p: Project = serde_json::from_value(v).map_err(|e| e.to_string())?;
         crate::subassembly::sync_instances(&mut p);
         Ok((p, vec![], None, None))
+    }
+}
+
+#[cfg(test)]
+mod tier16_tests {
+    use super::*;
+    use crate::model::{Component, Project, Value};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn periodic_tracker_converges_after_min_cycles() {
+        let chs = vec![
+            ChannelMeta { comp: "C1".into(), name: "voltage".into(), unit: "V".into() },
+            ChannelMeta { comp: "H1".into(), name: "heat transferred".into(), unit: "J".into() },
+        ];
+        let mut pt = PeriodicTracker::new(&chs, 1.0, 1e-3, 3).expect("tracker");
+        // Decaying transient + periodic sine: should not stop before min_cycles=3, should stop once settled.
+        let dt = 0.05;
+        let mut stopped = None;
+        for step in 1..=200 {
+            let t = step as f64 * dt;
+            let v = (2.0 * std::f64::consts::PI * t).sin() + 0.5 * (-2.0 * t).exp();
+            let q_cum = 10.0 * t; // cumulative integral must be ignored
+            pt.observe_slice(&[v, q_cum]);
+            if pt.will_cross(t)
+                && let Some(hit) = pt.finish_cycle(t)
+            {
+                stopped = Some(hit);
+                break;
+            }
+        }
+        let (cycles, rel) = stopped.expect("should reach periodic steady state");
+        assert!(cycles >= 3 && cycles <= 8, "cycles = {cycles}, rel = {rel}");
+        assert!(rel <= 1e-3);
+    }
+
+    #[test]
+    fn checkpoint_extract_save_load_and_apply() {
+        let mut p = Project::default();
+        p.name = "WarmStart".into();
+        p.study.circuit.dc_init = true;
+        let add = |p: &mut Project, id: u32, kind: &str, name: &str| {
+            p.components.push(Component {
+                id,
+                kind: kind.into(),
+                name: name.into(),
+                pos: [0.0, 0.0],
+                params: BTreeMap::new(),
+                note: String::new(),
+                legacy_fe: None,
+                interface_places: BTreeMap::new(),
+                size: None,
+                image: None,
+                units: BTreeMap::new(),
+                fn_exprs: BTreeMap::new(),
+                sub: None,
+                geom: None,
+                mag_regions: None,
+                material: None,
+                table_links: Default::default(),
+            });
+        };
+        add(&mut p, 1, "th_mass", "Heatsink");
+        add(&mut p, 2, "el_capacitor", "Cap1");
+        add(&mut p, 3, "el_inductor", "Ind1");
+        add(&mut p, 4, "el_battery", "Batt1");
+        add(&mut p, 5, "gas_volume", "Plenum");
+        add(&mut p, 6, "shaft", "Rotor");
+
+        let mut res = empty_result(&p, 0);
+        res.time = vec![0.0, 2.5];
+        let push = |res: &mut CaseResult, c: &str, n: &str, u: &str, v: f64| {
+            res.channels.push(ChannelMeta { comp: c.into(), name: n.into(), unit: u.into() });
+            res.data.push(vec![0.0, v]);
+        };
+        push(&mut res, "Heatsink", "temperature", "K", 345.6);
+        push(&mut res, "Cap1", "voltage", "V", 11.8);
+        push(&mut res, "Ind1", "current", "A", 2.4);
+        push(&mut res, "Batt1", "state of charge", "%", 72.5);
+        push(&mut res, "Plenum", "pressure", "Pa", 2.1e5);
+        push(&mut res, "Plenum", "temperature", "K", 410.0);
+        push(&mut res, "Rotor", "speed", "rad/s", 157.0);
+
+        let cp = checkpoint_from_result(&p, &res);
+        assert_eq!(cp.version, CHECKPOINT_VERSION);
+        assert!((cp.time - 2.5).abs() < 1e-12);
+        assert_eq!(cp.thermal_temps, vec![("Heatsink".into(), 345.6)]);
+        assert_eq!(cp.gas_states, vec![("Plenum".into(), 2.1e5, 410.0)]);
+        assert_eq!(cp.shaft_speeds, vec![("Rotor".into(), 157.0)]);
+
+        let path = std::env::temp_dir().join(format!("omp_cp_test_{}.omps", std::process::id()));
+        save_checkpoint(&path, &cp).expect("save");
+        let loaded = load_checkpoint(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cp, loaded);
+
+        let warm = apply_checkpoint_to_project(&p, &loaded);
+        assert!(!warm.study.circuit.dc_init);
+        assert_eq!(warm.comp(1).unwrap().params.get("T0"), Some(&Value::Num(345.6)));
+        assert_eq!(warm.comp(2).unwrap().params.get("ic"), Some(&Value::Num(11.8)));
+        assert_eq!(warm.comp(3).unwrap().params.get("ic"), Some(&Value::Num(2.4)));
+        assert_eq!(warm.comp(4).unwrap().params.get("soc0"), Some(&Value::Num(72.5)));
+        assert_eq!(warm.comp(5).unwrap().params.get("p0"), Some(&Value::Num(2.1e5)));
+        assert_eq!(warm.comp(5).unwrap().params.get("T0"), Some(&Value::Num(410.0)));
+        assert_eq!(warm.comp(6).unwrap().params.get("speed0"), Some(&Value::Num(157.0)));
     }
 }

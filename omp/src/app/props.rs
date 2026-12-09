@@ -114,37 +114,28 @@ pub fn vec3_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fm
     c
 }
 
-/// [`num_edit`] restricted to `lo..=hi` (typed and dragged values are clamped, existing ones too).
+/// [`num_edit`] restricted to `lo..=hi`: dragged values are clamped, a typed value is checked when the field
+/// loses focus and an out-of-range one is shown with a red frame and not stored (see `numfield`).
 fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
     let speed = (v.abs() * 0.01).max(1e-4).max(lo.max(0.0));
-    ui.add(
-        egui::DragValue::new(v)
-            .speed(speed)
-            .range(lo..=hi)
-            .custom_formatter(|n, _| omp::model::fmt_sci(n))
-            .custom_parser(omp::model::parse_sci),
-    )
-    .changed()
+    super::numfield::bounded_sci(ui, v, lo, hi, speed).changed()
 }
 
-/// Time-step limits for a value edited without a range (e.g. in another display unit): only values of at least
-/// `min` are accepted, with `allow_zero` 0 stays possible (meaning "automatic");
-/// below the minimum snaps to it (or 0), non-finite / negative values fall back to `before`.
-/// True when the result differs from `before`.
-fn step_snap(v: &mut f64, before: f64, allow_zero: bool, min: f64) -> bool {
-    if allow_zero && *v > 0.0 && *v < min {
-        // between 0 and the minimum: round to the nearer of the two
-        *v = if *v < 0.5 * min { 0.0 } else { min };
+/// Marks an absolute tolerance that uses its default: a weak "(default X)" tag while the value is the default
+/// (or 0 when `zero_is_default`, meaning "use the default"), otherwise a small reset button that restores
+/// it. `default` is the value restored; `default_text` names it. True when the reset changed the value.
+fn abs_tol_tag(ui: &mut egui::Ui, v: &mut f64, default: f64, zero_is_default: bool, default_text: &str) -> bool {
+    let is_default = *v == default || (zero_is_default && *v == 0.0);
+    if is_default {
+        ui.label(RichText::new(format!("(default {default_text})")).small().weak()).on_hover_text("This value is the default of the solver; type another value to override it.");
+        false
+    } else if ui.small_button("reset").on_hover_text(format!("Back to the default {default_text}")).clicked() {
+        *v = default;
+        true
+    } else {
+        false
     }
-    if !v.is_finite() || *v < 0.0 {
-        *v = before.max(if allow_zero { 0.0 } else { min });
-    }
-    if !allow_zero && *v < min {
-        *v = min;
-    }
-    *v != before
 }
-
 
 fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> bool {
     let mut changed = false;
@@ -574,12 +565,12 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                     }
                     Value::Num(v) => {
                         // time steps and sampling times: never negative, at least MIN_CIRCUIT_STEP (0 = automatic)
-                        let before = *v;
-                        let ch = num_with_unit(ui, format!("{id}_unit"), v, unit, disp).changed();
                         if *unit == "s" && matches!(key, "step" | "ts") {
-                            changed |= ch && step_snap(v, before, true, omp::model::MIN_CIRCUIT_STEP);
+                            let (a, b) = display_affine(unit, disp);
+                            changed |= super::numfield::checked_aff(ui, v, a, b, 1e-4, omp::model::MIN_CIRCUIT_STEP, f64::INFINITY, true).changed();
+                            unit_selector(ui, format!("{id}_unit"), unit, disp);
                         } else {
-                            changed |= ch;
+                            changed |= num_with_unit(ui, format!("{id}_unit"), v, unit, disp).changed();
                         }
                         let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                         let cur_val = *v;
@@ -642,7 +633,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 _ => 1,
             };
             let min_i = if matches!(default_val, Value::Int(d) if *d < 0) || i < 0 { -1 } else { 0 };
-            if ui.add(egui::DragValue::new(&mut i).range(min_i..=100000)).changed() {
+            if super::numfield::bounded_drag(ui, &mut i, (min_i) as f64, (100000) as f64, |dv| dv).changed() {
                 *val = Value::Int(i);
                 changed = true;
             }
@@ -1258,6 +1249,8 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         ui.label(RichText::new(format!("↳ {what}: ({:.4}, {:.4}, {:.4}) m", pos[0], pos[1], pos[2])).small().color(Color32::from_rgb(120, 200, 255)));
     }
     changed |= component_geometry_section(ui, project, &mut comp, ctx);
+    changed |= material_preset_section(ui, id, project, &mut comp);
+    changed |= semiconductor_import_section(ui, id, &mut comp);
     for group in def.groups() {
         let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in_cases(&comp, Some(project.study.kind), Some(&project.cases))).collect();
         if visible.is_empty() {
@@ -1278,7 +1271,9 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     let auto_hint = super::auto_hint::resolve(project, &comp, p, &val, &ex, ctx.resolved, &disp);
                     let res = ui.add_enabled_ui(!pin_wired, |ui| {
                         ui.horizontal(|ui| {
-                            let ed = value_edit(ui, &format!("{id}_{}", p.key), &p.kind, &mut val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default);
+                            let ed = super::tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
+                                value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
+                            });
                             if let Some((short, detail)) = &auto_hint {
                                 let dark = ui.visuals().dark_mode;
                                 let col = if dark { Color32::from_rgb(130, 195, 245) } else { Color32::from_rgb(25, 100, 175) };
@@ -1326,16 +1321,16 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     if ui.small_button("Load template").on_hover_text("Insert a valid multi-region JSON template").clicked() {
                         buf = match comp.kind.as_str() {
                             "mag_domain_axi" => r#"[
-  { "name": "core", "material": "Silicon steel M19", "features": [{ "Rect": { "min": [0.005, -0.02], "max": [0.015, 0.02] } }] },
+  { "name": "core", "material": "Non-oriented electrical steel (M19-class)", "features": [{ "Rect": { "min": [0.005, -0.02], "max": [0.015, 0.02] } }] },
   { "name": "coil", "material": "Copper", "features": [{ "Rect": { "min": [0.017, -0.015], "max": [0.025, 0.015] } }] },
   { "name": "air",  "material": "Air", "features": [{ "Rect": { "min": [0.0, -0.06], "max": [0.06, 0.06] } }] }
 ]"#.into(),
                             "mag_domain_3d" => r#"[
-  { "name": "core", "material": "Silicon steel M19", "use_total_potential": true, "features": [{ "Box": { "min": [-0.02, -0.02, -0.02], "max": [0.02, 0.02, 0.02] } }] },
+  { "name": "core", "material": "Non-oriented electrical steel (M19-class)", "use_total_potential": true, "features": [{ "Box": { "min": [-0.02, -0.02, -0.02], "max": [0.02, 0.02, 0.02] } }] },
   { "name": "air",  "material": "Air", "use_total_potential": false, "features": [{ "Box": { "min": [-0.08, -0.08, -0.08], "max": [0.08, 0.08, 0.08] } }] }
 ]"#.into(),
                             _ => r#"[
-  { "name": "core", "material": "Silicon steel M19", "features": [{ "Rect": { "min": [-0.02, -0.02], "max": [0.02, 0.02] } }] },
+  { "name": "core", "material": "Non-oriented electrical steel (M19-class)", "features": [{ "Rect": { "min": [-0.02, -0.02], "max": [0.02, 0.02] } }] },
   { "name": "coil", "material": "Copper", "features": [{ "Rect": { "min": [0.025, -0.015], "max": [0.035, 0.015] } }] },
   { "name": "air",  "material": "Air", "features": [{ "Rect": { "min": [-0.08, -0.08], "max": [0.08, 0.08] } }] }
 ]"#.into(),
@@ -1393,8 +1388,8 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         let mut sz = comp.size.unwrap_or([super::canvas::BOX_W, super::canvas::BOX_H]);
         ui.horizontal(|ui| {
             ui.label("Box size");
-            let a = ui.add(egui::DragValue::new(&mut sz[0]).range(36.0..=600.0).prefix("w "));
-            let b = ui.add(egui::DragValue::new(&mut sz[1]).range(30.0..=600.0).prefix("h "));
+            let a = super::numfield::bounded_drag(ui, &mut sz[0], (36.0) as f64, (600.0) as f64, |dv| dv.prefix("w "));
+            let b = super::numfield::bounded_drag(ui, &mut sz[1], (30.0) as f64, (600.0) as f64, |dv| dv.prefix("h "));
             if a.changed() || b.changed() {
                 comp.size = Some(sz);
                 changed = true;
@@ -1421,6 +1416,341 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     changed
 }
 
+fn is_material_accepting_kind(kind: &str) -> bool {
+    super::materials_editor::accepts_material(kind)
+}
+
+/// Material dropdown at the top of Properties for components with material fields: the model's materials and the
+/// built-in presets, "New material…" and "Edit…" (Materials editor). See [`super::materials_editor::material_field`].
+fn material_preset_section(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut Component) -> bool {
+    if !is_material_accepting_kind(&comp.kind) {
+        return false;
+    }
+    super::materials_editor::material_field(ui, id, project, comp)
+}
+
+fn is_semiconductor_kind(kind: &str) -> bool {
+    matches!(kind, "el_mosfet" | "el_igbt" | "el_nmos" | "el_pmos" | "el_npn" | "el_pnp" | "el_diode")
+}
+
+fn tdb_cli_kind_flag(kind: &str) -> &'static str {
+    match kind {
+        "el_mosfet" => "mosfet",
+        "el_igbt" => "igbt",
+        "el_diode" => "diode",
+        "el_nmos" => "nmos",
+        "el_pmos" => "pmos",
+        "el_npn" => "npn",
+        "el_pnp" => "pnp",
+        _ => "mosfet",
+    }
+}
+
+fn looks_like_raw_tdb_json(raw: &str) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    !map.contains_key("kind")
+        && (map.contains_key("switch")
+            || map.contains_key("c_oss")
+            || map.contains_key("housing_type")
+            || map.contains_key("manufacturer")
+            || map.contains_key("v_abs_max"))
+}
+
+fn imported_kind_label(dev: &omp::circuit::devices::ImportedDevice) -> &'static str {
+    use omp::circuit::devices::{ImportedDevice, SwitchKind};
+    match dev {
+        ImportedDevice::Switch { spec, .. } => match spec.kind {
+            SwitchKind::Mosfet => "power MOSFET",
+            SwitchKind::Igbt => "IGBT",
+            SwitchKind::Diode => "diode",
+            SwitchKind::Ideal => "ideal switch",
+        },
+        ImportedDevice::LogicMos { spec, .. } => if spec.is_pmos { "PMOS" } else { "NMOS" },
+        ImportedDevice::Bjt { spec, .. } => if spec.is_pnp { "PNP BJT" } else { "NPN BJT" },
+    }
+}
+
+/// Applies a validated [`ImportedDevice`] (`omp-device/v1`) onto a semiconductor component's
+/// `Custom` parameters, returning the imported device label on success.
+fn apply_imported_device(comp: &mut Component, imported: omp::circuit::devices::ImportedDevice) -> Result<String, String> {
+    use omp::circuit::devices::{ImportedDevice, SwitchKind};
+    let set_num = |comp: &mut Component, k: &str, v: f64| {
+        comp.params.insert(k.to_string(), Value::Num(v));
+    };
+    let set_bool = |comp: &mut Component, k: &str, v: bool| {
+        comp.params.insert(k.to_string(), Value::Bool(v));
+    };
+    let set_choice = |comp: &mut Component, k: &str, v: &str| {
+        comp.params.insert(k.to_string(), Value::Choice(v.to_string()));
+    };
+    let apply_power_losses_and_thermal = |comp: &mut Component, spec: &omp::circuit::devices::SwitchSpec, is_diode: bool| {
+        // Component parameters `eon`, `eoff`, `err` are stored in mJ (`LossSpec` is in J).
+        set_num(comp, "eon", if is_diode { 0.0 } else { spec.loss.e_on * 1e3 });
+        set_num(comp, "eoff", if is_diode { 0.0 } else { spec.loss.e_off * 1e3 });
+        set_num(comp, "err", spec.loss.e_rr * 1e3);
+        set_num(comp, "i_ref", spec.loss.i_ref);
+        set_num(comp, "v_ref", spec.loss.v_ref);
+        set_num(comp, "ke", spec.loss.ke);
+        set_num(comp, "kv", spec.loss.kv);
+        set_num(comp, "tc_e", spec.loss.tc_e);
+        if spec.thermal.r_jc > 0.0 {
+            set_bool(comp, "thermal", true);
+            set_num(comp, "rth_jc", spec.thermal.r_jc);
+            set_num(comp, "tau1", spec.thermal.tau1);
+            set_num(comp, "tau2", spec.thermal.tau2);
+            if spec.thermal.r_ca > 0.0 {
+                set_num(comp, "r_ca", spec.thermal.r_ca);
+            }
+        } else {
+            set_bool(comp, "thermal", false);
+        }
+    };
+
+    let comp_kind = comp.kind.clone();
+    match (comp_kind.as_str(), imported) {
+        ("el_mosfet", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Mosfet => {
+            set_choice(comp, "preset", "Custom");
+            set_bool(comp, "use_curve", false);
+            set_num(comp, "vth", spec.v_th);
+            set_num(comp, "rds_on", spec.r_on);
+            set_num(comp, "tc_r", spec.tc_r);
+            if let Some(d) = spec.diode {
+                set_num(comp, "vf", d.vf);
+                set_num(comp, "rd", d.rd);
+            }
+            apply_power_losses_and_thermal(comp, &spec, false);
+            Ok(name)
+        }
+        ("el_igbt", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Igbt => {
+            set_choice(comp, "preset", "Custom");
+            set_bool(comp, "use_curve", false);
+            set_num(comp, "vth", spec.v_th);
+            set_num(comp, "vce0", spec.v_ce0);
+            set_num(comp, "rce", spec.r_ce);
+            set_num(comp, "tc_vce", spec.tc_vce);
+            if let Some(d) = spec.diode {
+                set_num(comp, "vf", d.vf);
+                set_num(comp, "rd", d.rd);
+            }
+            apply_power_losses_and_thermal(comp, &spec, false);
+            Ok(name)
+        }
+        ("el_diode", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Diode => {
+            set_choice(comp, "mode", "Piecewise linear (V_f + r_d)");
+            set_choice(comp, "preset", "Custom");
+            set_bool(comp, "use_curve", false);
+            if let Some(d) = spec.diode {
+                set_num(comp, "vf", d.vf);
+                set_num(comp, "rd", d.rd);
+                set_num(comp, "tc_vf", d.tc_vf);
+            }
+            apply_power_losses_and_thermal(comp, &spec, true);
+            Ok(name)
+        }
+        (k @ ("el_nmos" | "el_pmos"), ImportedDevice::LogicMos { name, spec }) => {
+            let is_pmos = k == "el_pmos";
+            if spec.is_pmos != is_pmos {
+                return Err(format!(
+                    "device JSON is {}, but this component is {} ({k})",
+                    if spec.is_pmos { "PMOS" } else { "NMOS" },
+                    if is_pmos { "PMOS" } else { "NMOS" }
+                ));
+            }
+            set_choice(comp, "preset", "Custom");
+            // Clear raw device_json override so all imported Custom parameters are directly editable.
+            comp.params.insert("device_json".to_string(), Value::Text(String::new()));
+            set_num(comp, "w", spec.w);
+            set_num(comp, "l", spec.l);
+            set_num(comp, "vth0", if is_pmos { -spec.vth0.abs() } else { spec.vth0.abs() });
+            set_num(comp, "mu0", spec.mu0);
+            set_num(comp, "tox", spec.tox);
+            set_num(comp, "gamma", spec.gamma);
+            set_num(comp, "phi_f", if spec.phi_f < 0.55 { 2.0 * spec.phi_f } else { spec.phi_f });
+            set_num(comp, "lambda", spec.lambda);
+            set_num(comp, "vsat", spec.vsat);
+            set_num(comp, "theta", spec.theta);
+            set_num(comp, "dibl", spec.dibl);
+            set_num(comp, "alpha_vth", if is_pmos { -spec.alpha_vth } else { spec.alpha_vth });
+            set_num(comp, "k_mu", spec.k_mu.abs());
+            let cj0_area = if spec.cj0 > 0.0 && spec.cj0 < 1e-8 {
+                spec.cj0 / (3.0 * spec.w * spec.l).max(1e-18)
+            } else if spec.cj0 >= 1e-8 {
+                spec.cj0
+            } else {
+                1.0e-3
+            };
+            set_num(comp, "cj0", cj0_area);
+            set_num(comp, "cgso", spec.cgso);
+            set_num(comp, "cgdo", spec.cgdo);
+            set_num(comp, "cgbo", spec.cgbo);
+            if spec.thermal.r_jc > 0.0 {
+                set_bool(comp, "thermal", true);
+                set_num(comp, "rth_jc", spec.thermal.r_jc);
+                if spec.thermal.r_ca > 0.0 {
+                    set_num(comp, "r_ca", spec.thermal.r_ca);
+                }
+                if spec.thermal.tau1 > 0.0 {
+                    set_num(comp, "c_th", spec.thermal.tau1 / spec.thermal.r_jc);
+                }
+            } else {
+                set_bool(comp, "thermal", false);
+            }
+            Ok(name)
+        }
+        (k @ ("el_npn" | "el_pnp"), ImportedDevice::Bjt { name, spec }) => {
+            let is_pnp = k == "el_pnp";
+            if spec.is_pnp != is_pnp {
+                return Err(format!(
+                    "device JSON is {}, but this component is {} ({k})",
+                    if spec.is_pnp { "PNP" } else { "NPN" },
+                    if is_pnp { "PNP" } else { "NPN" }
+                ));
+            }
+            set_choice(comp, "preset", "Custom");
+            comp.params.insert("device_json".to_string(), Value::Text(String::new()));
+            set_num(comp, "is", spec.is);
+            set_num(comp, "bf", spec.bf);
+            set_num(comp, "br", spec.br);
+            set_num(comp, "nf", spec.nf);
+            set_num(comp, "nr", spec.nr);
+            set_num(comp, "vaf", spec.vaf);
+            set_num(comp, "var", spec.var);
+            set_num(comp, "ikf", spec.ikf);
+            set_num(comp, "rb", spec.rb);
+            set_num(comp, "rc", spec.rc);
+            set_num(comp, "re", spec.re);
+            set_num(comp, "cje", spec.cje);
+            set_num(comp, "cjc", spec.cjc);
+            set_num(comp, "tf", spec.tf);
+            set_num(comp, "tr", spec.tr);
+            set_num(comp, "eg", spec.eg);
+            set_num(comp, "xti", spec.xti);
+            set_num(comp, "xtb", spec.xtb);
+            if spec.thermal.r_jc > 0.0 {
+                set_bool(comp, "thermal", true);
+                set_num(comp, "rth_jc", spec.thermal.r_jc);
+                if spec.thermal.r_ca > 0.0 {
+                    set_num(comp, "r_ca", spec.thermal.r_ca);
+                }
+                if spec.thermal.tau1 > 0.0 {
+                    set_num(comp, "c_th", spec.thermal.tau1 / spec.thermal.r_jc);
+                }
+            } else {
+                set_bool(comp, "thermal", false);
+            }
+            Ok(name)
+        }
+        (k, other) => Err(format!("device JSON is a {}, incompatible with component kind '{k}'", imported_kind_label(&other))),
+    }
+}
+
+/// Device JSON (`omp-device/v1`) and Transistor Database (`upb-lea/transistordatabase`) import
+/// actions shown in the properties panel for supported semiconductor components.
+fn semiconductor_import_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool {
+    if !is_semiconductor_kind(&comp.kind) {
+        return false;
+    }
+    let mut changed = false;
+    let dark = ui.visuals().dark_mode;
+    let msg_id = egui::Id::new(("semi_device_import_msg", id));
+    let tdb_open_id = egui::Id::new(("semi_tdb_info_open", id));
+    let mut tdb_open = ui.ctx().data(|d| d.get_temp::<bool>(tdb_open_id)).unwrap_or(false);
+    let tdb_flag = tdb_cli_kind_flag(&comp.kind);
+    let tdb_cmd = format!("python3 scripts/import_tdb.py <tdb_export.json> --kind {tdb_flag} -o device_omp.json");
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Import device JSON…")
+            .on_hover_text("Load an omp-device/v1 JSON file (conduction curves, switching losses, Foster thermal network, or compact transistor parameters) and apply it to this component.")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("Import device JSON (omp-device/v1)")
+                .add_filter("Device JSON", &["json"])
+                .pick_file()
+        {
+            let file_label = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            let res: Result<String, String> = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Could not read {file_label}: {e}"))
+                .and_then(|raw| {
+                    let parsed = omp::circuit::devices::import_device_json(&raw).map_err(|e| {
+                        if looks_like_raw_tdb_json(&raw) {
+                            format!("{e} — looks like a raw transistordatabase export; convert it first with `{tdb_cmd}`.")
+                        } else {
+                            e
+                        }
+                    })?;
+                    apply_imported_device(comp, parsed)
+                });
+            match res {
+                Ok(dev_name) => {
+                    changed = true;
+                    let summary = if dev_name.trim().is_empty() {
+                        format!("Imported device parameters from {file_label} (switched to Custom).")
+                    } else {
+                        format!("Imported '{dev_name}' from {file_label} (switched to Custom).")
+                    };
+                    ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, summary)));
+                }
+                Err(err) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(msg_id, (false, err)));
+                }
+            }
+        }
+        if ui
+            .selectable_label(tdb_open, "Transistor DB (TDB) info")
+            .on_hover_text(
+                "Convert locally exported upb-lea/transistordatabase JSON files to omp-device/v1 using the standalone Python script `scripts/import_tdb.py`, then import the resulting JSON here. Click to view or copy the CLI command.",
+            )
+            .clicked()
+        {
+            tdb_open = !tdb_open;
+            ui.ctx().data_mut(|d| d.insert_temp(tdb_open_id, tdb_open));
+        }
+    });
+
+    if tdb_open {
+        egui::Frame::new()
+            .fill(theme::card_fill(dark, false))
+            .stroke(egui::Stroke::new(1.0, theme::card_stroke(dark)))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Convert a locally exported upb-lea/transistordatabase JSON file to omp-device/v1 using the standalone converter script, then load the output with \"Import device JSON…\":")
+                        .small(),
+                );
+                ui.add_space(2.0);
+                ui.label(RichText::new(&tdb_cmd).small().monospace().color(theme::info(dark)));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Copy command").on_hover_text("Copy the scripts/import_tdb.py command to the clipboard").clicked() {
+                        ui.ctx().copy_text(tdb_cmd.clone());
+                        ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, "Copied scripts/import_tdb.py command to clipboard.".to_string())));
+                    }
+                    if ui.small_button("Hide").clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(tdb_open_id, false));
+                    }
+                });
+            });
+    }
+
+    if let Some((ok, text)) = ui.ctx().data(|d| d.get_temp::<(bool, String)>(msg_id)) {
+        let col = if ok { theme::success(dark) } else { theme::error(dark) };
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, if ok { ic::CHECK } else { ic::ERROR }, 13.0, col);
+            ui.label(RichText::new(&text).small().color(col));
+            if ui.add(egui::Button::new(RichText::new("×").small().weak()).frame(false)).on_hover_text("Dismiss message").clicked() {
+                ui.ctx().data_mut(|d| d.remove::<(bool, String)>(msg_id));
+            }
+        });
+    }
+    ui.add_space(4.0);
+    changed
+}
+
 struct GeomBindingSpec {
     dims: &'static [GeomDim],
     optional: bool,
@@ -1438,6 +1768,8 @@ fn geom_binding_spec(comp: &Component) -> Option<GeomBindingSpec> {
         "fe_line" => GeomBindingSpec { dims: &[GeomDim::D1], optional: false, show_profile: false },
         "fe_shell" | "mag_domain_2d" | "mag_domain_axi" => GeomBindingSpec { dims: &[GeomDim::D2], optional: comp.kind != "fe_shell", show_profile: false },
         "gas_rocket_nozzle" => GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: true },
+        "pde_field_2d" => GeomBindingSpec { dims: &[GeomDim::D2], optional: true, show_profile: false },
+        "fvm_flow_2d" => GeomBindingSpec { dims: &[GeomDim::D2], optional: true, show_profile: false },
         "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" => GeomBindingSpec { dims: &[GeomDim::D3], optional: false, show_profile: false },
         "mag_domain_3d" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
         "body" | "floor" | "vehicle_terrain" | "cfd_rotor" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
@@ -1723,13 +2055,13 @@ fn run_num(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, base:
     c
 }
 
-/// Run-setup time-step input (limits of [`step_snap`]) with a time-unit dropdown.
+/// Run-setup time-step input (at least `min`, or 0 = automatic when `allow_zero`; checked on lost focus) with a time-unit dropdown.
 fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool, min: f64) -> bool {
     let mut d = unit_get(units, key);
     let before = d.clone();
-    let old = *v;
-    let ch = num_with_unit_speed(ui, format!("rs_u_{key}"), v, "s", &mut d, min).changed();
-    let mut c = ch && step_snap(v, old, allow_zero, min);
+    let (a, b) = display_affine("s", &d);
+    let mut c = super::numfield::checked_aff(ui, v, a, b, min, min, f64::INFINITY, allow_zero).changed();
+    unit_selector(ui, format!("rs_u_{key}"), "s", &mut d);
     c |= unit_put(units, key, d, &before);
     c
 }
@@ -1751,7 +2083,7 @@ fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> boo
     ui.end_row();
     label_info(ui, "Frequencies", omp::docs::study_help("n_freq"));
     ui.horizontal(|ui| {
-        changed |= ui.add(egui::DragValue::new(&mut st.n_freq).range(1..=5000)).changed();
+        changed |= super::numfield::bounded_drag(ui, &mut st.n_freq, (1) as f64, (5000) as f64, |dv| dv).changed();
         changed |= ui.selectable_value(&mut st.freq_log, false, "linear").changed();
         changed |= ui.selectable_value(&mut st.freq_log, true, "logarithmic").changed();
     });
@@ -1784,6 +2116,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
         }
     };
     let min_dt = omp::scope::min_dt_for(project);
+    let pardiso_advice = omp::model::LinearSolver::pardiso_advice(project);
     let sweep_comps: Vec<(String, String, Vec<String>)> = project
         .components
         .iter()
@@ -1849,6 +2182,24 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                                 label_info(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"));
                                 changed |= ui.checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)").changed();
                                 ui.end_row();
+                                label_info(ui, "Continuation", omp::docs::study_help("static_continuation"));
+                                egui::ComboBox::from_id_salt("static_continuation").selected_text(st.static_continuation.name()).show_ui(ui, |ui| {
+                                    for c in omp::model::StaticContinuation::ALL {
+                                        changed |= ui.selectable_value(&mut st.static_continuation, c, c.name()).changed();
+                                    }
+                                });
+                                ui.end_row();
+                                if st.static_continuation == omp::model::StaticContinuation::ArcLength {
+                                    label_info(ui, "Final load factor", omp::docs::study_help("arc_lambda_end"));
+                                    changed |= num_edit(ui, &mut st.arc_lambda_end);
+                                    ui.end_row();
+                                    label_info(ui, "First load increment", omp::docs::study_help("arc_dlambda"));
+                                    changed |= num_edit(ui, &mut st.arc_dlambda);
+                                    ui.end_row();
+                                    label_info(ui, "Maximum steps", omp::docs::study_help("arc_steps"));
+                                    changed |= super::numfield::bounded_drag(ui, &mut st.arc_steps, (1) as f64, (10000) as f64, |dv| dv).changed();
+                                    ui.end_row();
+                                }
                             }
                             if scope.circuit || scope.thermal {
                                 ui.label("");
@@ -1865,7 +2216,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         }
                         StudyKind::Modal => {
                             label_info(ui, "Number of modes", omp::docs::study_help("n_modes"));
-                            changed |= ui.add(egui::DragValue::new(&mut st.n_modes).range(1..=200)).changed();
+                            changed |= super::numfield::bounded_drag(ui, &mut st.n_modes, (1) as f64, (200) as f64, |dv| dv).changed();
                             ui.end_row();
                             label_info(ui, "Damped modes", omp::docs::study_help("damped_modal"));
                             changed |= ui.checkbox(&mut st.damped_modal, "ChModalSolverDamped (complex modes, damping ratios)").changed();
@@ -1876,6 +2227,11 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             if scope.sweep(StudyKind::Modal) {
                                 changed |= sweep_rows(ui, st, "Acoustic frequency range");
                             }
+                        }
+                        StudyKind::Buckling => {
+                            label_info(ui, "Number of load factors", omp::docs::study_help("n_modes"));
+                            changed |= super::numfield::bounded_drag(ui, &mut st.n_modes, (1) as f64, (200) as f64, |dv| dv).changed();
+                            ui.end_row();
                         }
                         StudyKind::Frequency => {
                             changed |= sweep_rows(ui, st, "Frequency range");
@@ -1936,7 +2292,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             ui.end_row();
                             ui.label("Points & spacing");
                             ui.horizontal(|ui| {
-                                changed |= ui.add(egui::DragValue::new(&mut ds.steps).range(2..=2000)).changed();
+                                changed |= super::numfield::bounded_drag(ui, &mut ds.steps, (2) as f64, (2000) as f64, |dv| dv).changed();
                                 changed |= ui.selectable_value(&mut ds.log, false, "linear").changed();
                                 changed |= ui.selectable_value(&mut ds.log, true, "logarithmic").changed();
                             });
@@ -2061,6 +2417,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             ui.horizontal(|ui| {
                                 changed |= num_edit_range(ui, &mut cs.lte_reltol, 1e-9, 1e-1);
                                 changed |= num_edit_range(ui, &mut cs.lte_abstol, 1e-18, 1e-1);
+                                changed |= abs_tol_tag(ui, &mut cs.lte_abstol, omp::model::CircuitSettings::default().lte_abstol, false, &omp::model::fmt_sci(omp::model::CircuitSettings::default().lte_abstol));
                             });
                             ui.end_row();
                             label_info(ui, "Smallest / largest step (0 = auto)", omp::docs::study_help("circuit_limits"));
@@ -2071,7 +2428,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             ui.end_row();
                         }
                         label_info(ui, "Steps per switching period", omp::docs::study_help("sw_points"));
-                        changed |= ui.add(egui::DragValue::new(&mut cs.sw_points).speed(1.0).range(1.0..=2000.0).max_decimals(0)).changed();
+                        changed |= super::numfield::bounded_drag(ui, &mut cs.sw_points, (1.0) as f64, (2000.0) as f64, |dv| dv.speed(1.0).max_decimals(0)).changed();
                         ui.end_row();
                         label_info(ui, "Initial state", omp::docs::study_help("circuit_init"));
                         ui.horizontal(|ui| {
@@ -2081,12 +2438,13 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.end_row();
                     }
                     label_info(ui, "Max. iterations per step", omp::docs::study_help("circuit_iters"));
-                    changed |= ui.add(egui::DragValue::new(&mut cs.max_iter).range(5..=1000)).changed();
+                    changed |= super::numfield::bounded_drag(ui, &mut cs.max_iter, (5) as f64, (1000) as f64, |dv| dv).changed();
                     ui.end_row();
                     label_info(ui, "Tolerances (relative / absolute)", omp::docs::study_help("circuit_tol"));
                     ui.horizontal(|ui| {
                         changed |= num_edit_range(ui, &mut cs.reltol, 1e-12, 1e-1);
                         changed |= num_edit_range(ui, &mut cs.abstol, 1e-15, 1e-1);
+                        changed |= abs_tol_tag(ui, &mut cs.abstol, omp::model::CircuitSettings::default().abstol, false, &omp::model::fmt_sci(omp::model::CircuitSettings::default().abstol));
                     });
                     ui.end_row();
                     label_info(ui, "Ambient temperature", omp::docs::study_help("t_amb"));
@@ -2095,7 +2453,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     });
                     ui.end_row();
                     ui.label("Sparse LU threshold (unknowns)");
-                    changed |= ui.add(egui::DragValue::new(&mut cs.sparse_threshold).range(0..=10000)).on_hover_text("Use faer sparse LU when MNA unknown count >= threshold (0 = always sparse)").changed();
+                    changed |= super::numfield::bounded_drag(ui, &mut cs.sparse_threshold, (0) as f64, (10000) as f64, |dv| dv).on_hover_text("Use faer sparse LU when MNA unknown count >= threshold (0 = always sparse)").changed();
                     ui.end_row();
                     ui.label("DC & transient robustness");
                     ui.horizontal_wrapped(|ui| {
@@ -2126,7 +2484,11 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.horizontal(|ui| {
                             changed |= num_edit_range(ui, &mut cs.rtol, 0.0, 1e-1);
                             changed |= num_edit_range(ui, &mut cs.atol, 0.0, 1e-1);
-                            ui.label(RichText::new("0 = Cantera defaults (1e-9 / 1e-15)").weak());
+                            if cs.rtol == 0.0 && cs.atol == 0.0 {
+                                ui.label(RichText::new("(default: Cantera 1e-9 / 1e-15)").small().weak());
+                            } else {
+                                ui.label(RichText::new("0 = Cantera default (1e-9 / 1e-15)").small().weak());
+                            }
                         });
                         ui.end_row();
                     }
@@ -2157,9 +2519,9 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.end_row();
                         label_info(ui, "Flame grid refinement", omp::docs::study_help("flame_refine"));
                         ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_ratio).speed(0.1).range(1.5..=100.0).prefix("ratio ")).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_slope).speed(0.005).range(0.001..=1.0).max_decimals(3).prefix("slope ")).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut cs.flame_curve).speed(0.005).range(0.001..=1.0).max_decimals(3).prefix("curve ")).changed();
+                            changed |= super::numfield::bounded_drag(ui, &mut cs.flame_ratio, (1.5) as f64, (100.0) as f64, |dv| dv.speed(0.1).prefix("ratio ")).changed();
+                            changed |= super::numfield::bounded_drag(ui, &mut cs.flame_slope, (0.001) as f64, (1.0) as f64, |dv| dv.speed(0.005).max_decimals(3).prefix("slope ")).changed();
+                            changed |= super::numfield::bounded_drag(ui, &mut cs.flame_curve, (0.001) as f64, (1.0) as f64, |dv| dv.speed(0.005).max_decimals(3).prefix("curve ")).changed();
                         });
                         ui.end_row();
                     }
@@ -2168,6 +2530,73 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.label(RichText::new("The equilibrium, property and transport studies have no numerical settings (Cantera defaults). Ignition delay, reactor and flame studies add theirs here.").small().weak());
                         ui.end_row();
                     }
+                });
+            });
+        }
+        // ------------------------------------------------------------------ periodic stop, restart, checkpoint
+        if matches!(st.kind, StudyKind::Transient | StudyKind::Static) {
+            section(ui, "Periodic stop, restart & checkpoint", "Stop a cyclic run at periodic steady state, start from the final state of an earlier run, and keep the final state of this one.", |ui| {
+                egui::Grid::new("rs_restart").num_columns(2).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                    if st.kind == StudyKind::Transient {
+                        label_info(ui, "Stop at periodic steady state", omp::docs::study_help("auto_stop_periodic"));
+                        changed |= ui.checkbox(&mut st.auto_stop_periodic, "end the run once the cycle repeats").changed();
+                        ui.end_row();
+                        if st.auto_stop_periodic {
+                            label_info(ui, "Cycle period T [s]", omp::docs::study_help("periodic_period"));
+                            changed |= num_edit(ui, &mut st.periodic_period);
+                            ui.end_row();
+                            label_info(ui, "Cycle-to-cycle tolerance", omp::docs::study_help("periodic_tol"));
+                            changed |= num_edit(ui, &mut st.periodic_tol);
+                            ui.end_row();
+                            label_info(ui, "Minimum cycles", omp::docs::study_help("periodic_min_cycles"));
+                            changed |= super::numfield::bounded_drag(ui, &mut st.periodic_min_cycles, (1) as f64, (1000) as f64, |dv| dv).changed();
+                            ui.end_row();
+                            if st.periodic_period <= 0.0 {
+                                ui.label("");
+                                ui.label(RichText::new("Set a cycle period T > 0, otherwise the automatic stop stays off.").small().color(theme::warn(ui.visuals().dark_mode)));
+                                ui.end_row();
+                            } else if st.t_end < st.periodic_period * st.periodic_min_cycles as f64 {
+                                ui.label("");
+                                ui.label(RichText::new("The end time is shorter than the minimum number of cycles: the run cannot stop early.").small().color(theme::warn(ui.visuals().dark_mode)));
+                                ui.end_row();
+                            }
+                        }
+                    }
+                    label_info(ui, "Restart from", omp::docs::study_help("restart_file"));
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut st.restart_file).desired_width(260.0).hint_text("state checkpoint (.omps), empty = fresh start")).changed();
+                        if ui.button("Browse…").clicked()
+                            && let Some(p) = rfd::FileDialog::new().add_filter("State checkpoint", &["omps"]).pick_file()
+                        {
+                            st.restart_file = p.to_string_lossy().into_owned();
+                            changed = true;
+                        }
+                        if !st.restart_file.is_empty() && ui.small_button("Clear").clicked() {
+                            st.restart_file.clear();
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+                    if !st.restart_file.trim().is_empty() && !std::path::Path::new(st.restart_file.trim()).is_file() {
+                        ui.label("");
+                        ui.label(RichText::new("The restart file does not exist; the run will fail.").small().color(theme::warn(ui.visuals().dark_mode)));
+                        ui.end_row();
+                    }
+                    label_info(ui, "Save checkpoint to", omp::docs::study_help("save_checkpoint_file"));
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut st.save_checkpoint_file).desired_width(260.0).hint_text("state checkpoint (.omps), empty = none")).changed();
+                        if ui.button("Browse…").clicked()
+                            && let Some(p) = rfd::FileDialog::new().add_filter("State checkpoint", &["omps"]).set_file_name("state.omps").save_file()
+                        {
+                            st.save_checkpoint_file = p.to_string_lossy().into_owned();
+                            changed = true;
+                        }
+                        if !st.save_checkpoint_file.is_empty() && ui.small_button("Clear").clicked() {
+                            st.save_checkpoint_file.clear();
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
                 });
             });
         }
@@ -2183,11 +2612,33 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             }
                         });
                         ui.end_row();
+                        if matches!(st.integrator, Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit) {
+                            label_info(ui, "Diagonal lumping", omp::docs::study_help("explicit_lumping"));
+                            changed |= ui.checkbox(&mut st.explicit_lumping, "lump the mass matrix (needed for FE parts)").changed();
+                            ui.end_row();
+                            if st.explicit_lumping {
+                                label_info(ui, "Lumping ck / cr", &format!("ck: {}\n\ncr: {}", omp::docs::study_help("explicit_ck"), omp::docs::study_help("explicit_cr")));
+                                ui.horizontal(|ui| {
+                                    changed |= num_edit(ui, &mut st.explicit_ck);
+                                    changed |= num_edit(ui, &mut st.explicit_cr);
+                                });
+                                ui.end_row();
+                            }
+                        }
                         label_info(ui, "Max. Newton iterations", omp::docs::study_help("max_iters"));
-                        changed |= ui.add(egui::DragValue::new(&mut st.max_iters).range(1..=200)).changed();
+                        changed |= super::numfield::bounded_drag(ui, &mut st.max_iters, (1) as f64, (200) as f64, |dv| dv).changed();
                         ui.end_row();
                         label_info(ui, "Abs. tolerance (0 = default)", omp::docs::study_help("tol"));
-                        changed |= num_edit(ui, &mut st.tol);
+                        ui.horizontal(|ui| {
+                            changed |= num_edit(ui, &mut st.tol);
+                            if matches!(st.integrator, Integrator::Hht | Integrator::Newmark) {
+                                changed |= abs_tol_tag(ui, &mut st.tol, 0.0, true, &omp::model::fmt_sci(omp::model::DEFAULT_NEWTON_ABS_TOL));
+                            } else if matches!(st.integrator, Integrator::EulerImplicit) {
+                                changed |= abs_tol_tag(ui, &mut st.tol, 0.0, true, &omp::model::fmt_sci(omp::model::DEFAULT_EULER_NEWTON_ABS_TOL));
+                            } else {
+                                changed |= abs_tol_tag(ui, &mut st.tol, 0.0, true, "of the solver");
+                            }
+                        });
                         ui.end_row();
                     }
                     label_info(ui, "Solver", omp::docs::study_help("solver"));
@@ -2208,6 +2659,18 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                     let missing = if cur.available() { "" } else { " Not in this build: SparseLU is used instead." };
                     ui.label(RichText::new(format!("{}{missing}", cur.detail())).small().weak());
                     ui.end_row();
+                    if let Some(msg) = &pardiso_advice {
+                        ui.label("");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("Recommended: {msg}")).small().color(theme::warn(ui.visuals().dark_mode)));
+                            if ui.small_button(format!("Use {}", omp::model::LinearSolver::PardisoMkl.label())).on_hover_text("Switch the solver of this study; the model and its other settings stay as they are").clicked() {
+                                st.solver = Some(omp::model::LinearSolver::PardisoMkl);
+                                st.solver_qr = false;
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+                    }
                     if st.kind == StudyKind::Transient {
                         label_info(ui, "Multicore (Chrono::Multicore)", omp::docs::study_help("multicore"));
                         ui.horizontal(|ui| {
@@ -2226,10 +2689,13 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         ui.end_row();
                     }
                     label_info(ui, "Threads (0 = automatic)", omp::docs::study_help("threads"));
-                    changed |= ui.add(egui::DragValue::new(&mut st.threads).range(0..=256)).changed();
+                    changed |= super::numfield::bounded_drag(ui, &mut st.threads, (0) as f64, (256) as f64, |dv| dv).changed();
                     ui.end_row();
                 });
             });
+        }
+        if let Some(l) = super::worker_status::active_line(&ui.ctx().clone()) {
+            ui.label(RichText::new(l).small());
         }
         // ------------------------------------------------------------------ global physics
         if scope.bodies || scope.contact {
@@ -2872,6 +3338,7 @@ fn quick_insert_chips(ui: &mut egui::Ui, project: &Project, insert_out: &mut Opt
             ("overshoot", "overshoot(\"comp.ch\", 1.0)"),
             ("metric()", "metric(\"comp\", \"name\")"),
             ("mode_freq(1)", "mode_freq(1)"),
+            ("user_kpi", "user_kpi(\"comp.ch\", \"builtin:physics\")"),
         ] {
             if ui.small_button(lbl).on_hover_text(format!("Insert `{snippet}` into the active expression")).clicked() {
                 *insert_out = Some(snippet.to_string());
@@ -3506,15 +3973,15 @@ fn opt_setup_ui(
                 ui.end_row();
 
                 ui.label("DOE samples");
-                changed |= ui.add(egui::DragValue::new(&mut opt.settings.doe_samples).range(1..=10000)).changed();
+                changed |= super::numfield::bounded_drag(ui, &mut opt.settings.doe_samples, (1) as f64, (10000) as f64, |dv| dv).changed();
                 ui.label("Max evals");
-                changed |= ui.add(egui::DragValue::new(&mut opt.settings.max_evals).range(1..=100000)).changed();
+                changed |= super::numfield::bounded_drag(ui, &mut opt.settings.max_evals, (1) as f64, (100000) as f64, |dv| dv).changed();
                 ui.end_row();
 
                 ui.label("Max wall [s]");
                 changed |= num_edit_range(ui, &mut opt.settings.max_wall_s, 1.0, 1e6);
                 ui.label("Batch size (0=auto)");
-                changed |= ui.add(egui::DragValue::new(&mut opt.settings.batch_size).range(0..=256)).changed();
+                changed |= super::numfield::bounded_drag(ui, &mut opt.settings.batch_size, (0) as f64, (256) as f64, |dv| dv).changed();
                 ui.end_row();
 
                 ui.label("Seed");
@@ -3547,7 +4014,7 @@ fn opt_setup_ui(
                     changed |= num_edit_range(ui, &mut opt.settings.rdo_sigma_weight, 0.0, 20.0);
                     if opt.settings.rdo_sigma_weight > 0.0 {
                         ui.label("samples");
-                        changed |= ui.add(egui::DragValue::new(&mut opt.settings.rdo_samples).range(2..=512)).changed();
+                        changed |= super::numfield::bounded_drag(ui, &mut opt.settings.rdo_samples, (2) as f64, (512) as f64, |dv| dv).changed();
                     }
                 });
                 ui.end_row();
@@ -4125,7 +4592,7 @@ fn mc_setup_ui(
                         }
                     });
                 ui.label("Samples (N)");
-                changed |= ui.add(egui::DragValue::new(&mut mc.settings.n_samples).range(4..=100000)).changed();
+                changed |= super::numfield::bounded_drag(ui, &mut mc.settings.n_samples, (4) as f64, (100000) as f64, |dv| dv).changed();
                 ui.end_row();
 
                 ui.label("Seed");
@@ -4138,7 +4605,7 @@ fn mc_setup_ui(
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(mc.settings.use_surrogate, |ui| {
                         ui.label("Train N");
-                        changed |= ui.add(egui::DragValue::new(&mut mc.settings.surrogate_train_samples).range(4..=5000)).changed();
+                        changed |= super::numfield::bounded_drag(ui, &mut mc.settings.surrogate_train_samples, (4) as f64, (5000) as f64, |dv| dv).changed();
                     });
                 });
                 ui.label("Surrogate kind");
@@ -4369,9 +4836,10 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
     let ex = ExprCtx::new(&cases);
     let Some(mut comp) = project.comp(id).cloned() else { return false };
     let Some(def_name) = comp.sub.as_ref().map(|s| s.def.clone()) else { return false };
-    let Some((description, n_comp, n_conn, ports, params)) = omp::subassembly::def(project, &def_name).map(|d| {
+    let Some((description, n_comp, n_conn, ports, params, default_fidelity, variant_names)) = omp::subassembly::def(project, &def_name).map(|d| {
         let params: Vec<(omp::subassembly::SubParam, Option<&'static ParamKind>)> = d.params.iter().map(|sp| (sp.clone(), omp::subassembly::param_kind(project, &def_name, &sp.name))).collect();
-        (d.description.clone(), d.components.len(), d.connections.len(), d.ports.clone(), params)
+        let variant_names: Vec<String> = d.variants.keys().cloned().collect();
+        (d.description.clone(), d.components.len(), d.connections.len(), d.ports.clone(), params, d.default_fidelity.clone(), variant_names)
     }) else {
         ui.colored_label(Color32::from_rgb(235, 90, 80), format!("the subassembly '{def_name}' does not exist in this model"));
         return false;
@@ -4414,6 +4882,93 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
         }
     });
     ui.separator();
+    if !variant_names.is_empty() {
+        egui::Grid::new(format!("sub_fid_{id}")).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            label_info(
+                ui,
+                "Fidelity variant",
+                "Swappable-fidelity implementation for this subassembly instance (stored in params[\"fidelity\"]). Choose a named variant, 'default', or bind to a Case Setup choice parameter [name].",
+            );
+            let cur_val = comp.params.get("fidelity").cloned();
+            let is_param = matches!(cur_val, Some(Value::Param(_)));
+            ui.horizontal(|ui| {
+                let mut use_param = is_param;
+                if ui
+                    .selectable_label(use_param, "[p]")
+                    .on_hover_text("Toggle between direct variant selection and a Case Setup choice parameter [name]")
+                    .clicked()
+                {
+                    use_param = !use_param;
+                    if use_param {
+                        let first_cp = project
+                            .cases
+                            .choice_params
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "fidelity".into());
+                        comp.params.insert("fidelity".into(), Value::Param(first_cp));
+                    } else {
+                        comp.params.remove("fidelity");
+                    }
+                    changed = true;
+                }
+                if use_param {
+                    let mut pname = match comp.params.get("fidelity") {
+                        Some(Value::Param(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut pname).desired_width(110.0).hint_text("param name"))
+                        .changed()
+                    {
+                        comp.params.insert("fidelity".into(), Value::Param(pname.clone()));
+                        changed = true;
+                    }
+                    if !project.cases.choice_params.is_empty() {
+                        egui::ComboBox::from_id_salt(("sub_fid_cp", id))
+                            .selected_text("▾")
+                            .width(20.0)
+                            .show_ui(ui, |ui| {
+                                for cp in &project.cases.choice_params {
+                                    if ui.selectable_label(pname == cp.name, format!("[{}]", cp.name)).clicked() {
+                                        comp.params.insert("fidelity".into(), Value::Param(cp.name.clone()));
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    let cur_name = match comp.params.get("fidelity") {
+                        Some(Value::Choice(s)) | Some(Value::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                        _ => "default".to_string(),
+                    };
+                    let def_label = if default_fidelity.is_empty() {
+                        "default".to_string()
+                    } else {
+                        format!("default ({default_fidelity})")
+                    };
+                    let shown = if cur_name == "default" { def_label.clone() } else { cur_name.clone() };
+                    egui::ComboBox::from_id_salt(("sub_fid_combo", id))
+                        .selected_text(shown)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur_name == "default", &def_label).clicked() {
+                                comp.params.remove("fidelity");
+                                changed = true;
+                            }
+                            for vname in &variant_names {
+                                if ui.selectable_label(cur_name == *vname, vname).clicked() {
+                                    comp.params.insert("fidelity".into(), Value::Choice(vname.clone()));
+                                    changed = true;
+                                }
+                            }
+                        });
+                }
+            });
+            ui.end_row();
+        });
+        ui.separator();
+    }
     let mut new_params: Vec<NewParam> = vec![];
     if params.is_empty() {
         ui.label(RichText::new("No exposed parameters: open the subassembly and expose attributes of its components in their panels.").small().weak());

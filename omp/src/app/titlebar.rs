@@ -404,6 +404,10 @@ impl OmpApp {
         if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Antigravity / Cursor").clicked() {
             self.assistant.open = !self.assistant.open;
         }
+        let gb = egui::Button::new(icon_atoms(icons::views::LOG, "Messages", compact)).selected(self.global_msgs_open).frame_when_inactive(false);
+        if ui.add(gb).on_hover_text("Global messages: the run logs, notices and model check results of every open model").clicked() {
+            self.global_msgs_open = !self.global_msgs_open;
+        }
         let ex_shown = self.home && self.home_tab == super::home::HomeTab::Examples;
         if ui.add(egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact)).selected(ex_shown).frame_when_inactive(false)).on_hover_text("Example library (home page)").clicked() {
             if ex_shown {
@@ -456,6 +460,14 @@ impl OmpApp {
             ui.close();
             self.save_active(true, true);
         }
+        ui.menu_button("Export", |ui| {
+            for k in super::export_menu::ExportKind::ALL {
+                if ui.button(format!("{}…", k.label())).clicked() {
+                    super::export_menu::open(ui.ctx(), k);
+                    ui.close();
+                }
+            }
+        });
         ui.separator();
         if ui.add(egui::Button::new("Close tab").shortcut_text(format!("{m}W"))).clicked() {
             ui.close();
@@ -495,32 +507,79 @@ impl OmpApp {
                     }
                 });
                 ui.separator();
-                if ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new("3D preview").size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked() {
-                    self.show_preview = !self.show_preview;
+                let results_view = d.view == View::Results;
+                if results_view {
+                    // the Results view's own tools: the pyomp recorder and the 3D exports of the shown case
+                    OmpApp::e1_m3_toolbar(ui, d, &mut self.show_script_window, true);
+                    ui.separator();
+                    let rom_open = super::rom_explorer::is_open(ui.ctx());
+                    if ui.selectable_label(rom_open, RichText::new("Explorer").size(14.0)).on_hover_text("Open the design-space explorer of this model: sliders for the design parameters of its optimization run or of a trained surrogate re-color the 3D response live, with an uncertainty overlay").clicked() {
+                        super::rom_explorer::set_open(ui.ctx(), !rom_open);
+                    }
+                } else {
+                    if ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new("3D preview").size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked() {
+                        self.show_preview = !self.show_preview;
+                    }
+                    if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), RichText::new("Geometry").size(14.0))).on_hover_text("Open the Geometry Editor window to build, import, partition, and mesh 1D / 2D / 3D geometries").clicked() {
+                        self.show_geom_editor = !self.show_geom_editor;
+                    }
+                    let (mat_open, tbl_open) = (super::materials_editor::is_open(ui.ctx()), super::tables_window::is_open(ui.ctx()));
+                    if ui.selectable_label(mat_open, RichText::new("Materials").size(14.0)).on_hover_text("Open the Materials editor: all materials, properties, assignment to components, import / export and backup").clicked() {
+                        super::materials_editor::set_open(ui.ctx(), !mat_open);
+                    }
+                    if ui.selectable_label(tbl_open, RichText::new("Tables").size(14.0)).on_hover_text("Open the Tables window: lookup tables and tabular inputs of this model").clicked() {
+                        super::tables_window::set_open(ui.ctx(), !tbl_open);
+                    }
                 }
-                if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), RichText::new("Geometry").size(14.0))).on_hover_text("Open the Geometry Editor window to build, import, partition, and mesh 1D / 2D / 3D geometries").clicked() {
-                    self.show_geom_editor = !self.show_geom_editor;
-                }
+                ui.menu_button(RichText::new("Tools").size(14.0), |ui| {
+                    for (label, tip, f, is_open) in [
+                        ("Calibration…", "Fit case parameters to measurement data", super::cal_window::set_open as fn(&egui::Context, bool), super::cal_window::is_open(ui.ctx())),
+                        ("Fatigue and life…", "Fatigue damage of result channels, bearing, thermal-cycling and aging life", super::fatigue_window::set_open, super::fatigue_window::is_open(ui.ctx())),
+                        ("Reliability and surrogates…", "FORM / SORM and the surrogate tournament (cross-validated R²) of the Monte Carlo setup", super::reliability_window::set_open, super::reliability_window::is_open(ui.ctx())),
+                        ("Remote workers…", "Status of the remote worker pool", super::worker_status::set_open, super::worker_status::is_open(ui.ctx())),
+                    ] {
+                        if ui.selectable_label(is_open, label).on_hover_text(tip).clicked() {
+                            f(ui.ctx(), !is_open);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if results_view {
+                        // results: only the run controls (no model check, study type or model info)
+                        ui.add_space(4.0);
+                        Self::run_controls(ui, d, tiny, false, &mut run_action, &mut open_tab);
+                        if !d.results.is_empty() && d.results_name != d.project.name {
+                            vsep(ui);
+                            ui.add(egui::Label::new(RichText::new(format!("Results of '{}'", d.results_name)).weak()).truncate()).on_hover_text("These results were computed for another model (or before the model was renamed)");
+                        }
+                        return;
+                    }
                     // right-to-left: the button ends up to the right of the study type
-                    let open = d.view == View::Map && d.canvas.selected.is_none() && d.canvas.show_info;
-                    if ui.selectable_label(open, (icons::atom(ic::INFO), RichText::new("Model info").size(14.0))).on_hover_text("Show the model's name, description and size in the side panel of the model map").clicked() {
+                    let open = d.view == View::Map && !d.canvas.props_showing() && d.canvas.show_info;
+                    if ui.selectable_label(open, (icons::atom(ic::INFO), RichText::new("Model info").size(14.0))).on_hover_text("Show the model's name, description, size, messages and model check in the side panel of the model map").clicked() {
                         d.view = View::Map;
-                        d.canvas.selected = None;
+                        d.canvas.props_open = false;
                         d.canvas.show_info = !open;
                     }
                     ui.label(RichText::new(d.project.study.kind.name()).small().weak()).on_hover_text("Study type (change it in Run Setup)");
                     // to the left of the study type: separator, then (right to left) the model check
                     // badge, the messages button, the progress bar and the run / stop button
                     vsep(ui);
-                    Self::run_controls(ui, d, tiny, &mut run_action, &mut open_tab);
+                    Self::run_controls(ui, d, tiny, true, &mut run_action, &mut open_tab);
                 });
             });
         });
         if let Some(t) = open_tab {
-            // clicking the open tab again closes the panel
-            if self.msgs_open && self.bottom == t {
+            // clicking the open tab again closes the panel (on the model map: the model info it sits in)
+            let d = &mut self.docs[self.active];
+            let on_map = d.view == View::Map;
+            let visible = !on_map || (!d.canvas.props_showing() && d.canvas.show_info);
+            if self.msgs_open && self.bottom == t && visible {
                 self.msgs_open = false;
+                if on_map {
+                    d.canvas.show_info = false;
+                }
             } else {
                 self.open_msgs(t);
             }
@@ -531,6 +590,9 @@ impl OmpApp {
             Some(RunAction::Optimization) => {
                 if let Some(t) = self.docs[self.active].start_optimization() {
                     self.open_msgs(t);
+                } else if self.docs[self.active].opt_rx.is_some() {
+                    // the run log (one line per evaluation) next to the live Design Space view
+                    self.open_msgs(BottomTab::Messages);
                 }
             }
             Some(RunAction::MonteCarlo) => {
@@ -543,8 +605,9 @@ impl OmpApp {
         }
     }
 
-    /// Model check badge, messages button, run progress and Run dropdown / Stop (laid out right to left).
-    fn run_controls(ui: &mut egui::Ui, d: &mut super::doc::Doc, tiny: bool, run_action: &mut Option<RunAction>, open_tab: &mut Option<BottomTab>) {
+    /// Model check badge (`check_badge`), messages button, run progress and Run dropdown / Stop (laid
+    /// out right to left).
+    fn run_controls(ui: &mut egui::Ui, d: &mut super::doc::Doc, tiny: bool, check_badge: bool, run_action: &mut Option<RunAction>, open_tab: &mut Option<BottomTab>) {
         ui.spacing_mut().item_spacing.x = 3.0;
         let nerr = d.issues.iter().filter(|i| i.error).count();
         let nwarn = d.issues.len() - nerr;
@@ -558,7 +621,7 @@ impl OmpApp {
         };
         let dark = ui.visuals().dark_mode;
         let col = if nerr > 0 { super::theme::error(dark) } else if nwarn > 0 { super::theme::warn(dark) } else { ui.visuals().weak_text_color() };
-        if ui.add(egui::Button::new((icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}   ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col))).frame_when_inactive(false)).on_hover_text("Model check: errors and warnings (click to show the list in the side panel)").clicked() {
+        if check_badge && ui.add(egui::Button::new((icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}   ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col))).frame_when_inactive(false)).on_hover_text("Model check: errors and warnings (click to show the list in the side panel)").clicked() {
             *open_tab = Some(BottomTab::Checks);
         }
         if ui.add(egui::Button::new(icons::atom(icons::views::LOG)).frame_when_inactive(false)).on_hover_text("Messages: run log and notices (click to show them in the side panel)").clicked() {

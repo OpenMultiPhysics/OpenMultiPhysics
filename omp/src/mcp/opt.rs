@@ -16,12 +16,17 @@ use crate::opt::engine::{
     run_optimization_with_setup, train_surrogates_from_result,
 };
 use crate::opt::kpi::check_measurement_expr;
+use crate::opt::mop::{MopSettings, run_mop_with_setup};
+use crate::opt::random_field::{
+    CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, lognormal_from_mean_cov,
+};
+use crate::opt::reliability::run_reliability_with_setup;
 use crate::opt::samplers::DomainCodec;
 use crate::opt::schema::{
     Candidate, CmpOp, Constraint, CorrelationSpec, DesignLogEntry, DesignVar, Distribution,
     DoeSampler, EvalStatus, GradMode, McOutputSpec, McSampler, McSettings, McSetup,
     MonteCarloResult, Objective, OptGoal, OptMethod, OptSettings, OptSetup, OptimizationResult,
-    SurrogateKind, UncertainVar, VarKind,
+    ReliabilitySettings, SurrogateKind, UncertainVar, VarKind,
 };
 use crate::opt::surrogate::screen_surrogate as opt_screen_surrogate;
 use crate::run::{CaseResult, EvalMode, EvalRequest, run_eval_batch, wall_clock};
@@ -133,6 +138,57 @@ pub(super) fn defs() -> Vec<ToolDef> {
             ),
         ),
         t(
+            "run_reliability",
+            Runs,
+            "Structural reliability of one limit state of the Monte Carlo setup (project.mc: uncertain vars, correlations, constraints; call define_monte_carlo first). The limit state is G = -(constraint margin), failure at G <= 0 (constraint 'expr <= limit' fails when expr > limit). Methods: form (iHL-RF design point), sorm (default; FORM + Breitung / Hohenbichler-Rackwitz / Tvedt), ispud (line sampling at the design point), importance_sampling, directional, subset, monte_carlo. Correlated and non-normal inputs use the Nataf transform. Every limit-state evaluation is a model run (<= 300 s; sampling methods <= 2000 samples). Returns beta, Pf, design point, importance factors, curvatures, confidence interval, run count.",
+            obj(
+                json!({
+                    "constraint": int("index of the constraint in project.mc.constraints (default 0)"),
+                    "method": st("form | sorm | ispud | importance_sampling | directional | subset | monte_carlo (default sorm)"),
+                    "nataf": crate::mcp::tools::bo("treat correlations as Pearson and solve the Nataf equation (default true); false = normal-score copula correlation"),
+                    "n_samples": int("samples / lines / directions / samples per level of the sampling methods (default 1000, <= 2000)"),
+                    "seed": int("RNG seed"),
+                    "fd_step": nu("finite-difference step of the gradient in standard-normal space (default 1e-3)"),
+                    "hessian_step": nu("finite-difference step of the SORM Hessian (default 2e-2)"),
+                    "max_iter": int("max HL-RF iterations (default 50)"),
+                    "improved_hlrf": crate::mcp::tools::bo("improved HL-RF line search (default true)"),
+                    "max_wall_s": nu("wall-time cap [s] (<= 300)")
+                }),
+                &[],
+            ),
+        ),
+        t(
+            "run_mop",
+            Runs,
+            "Surrogate tournament on the Monte Carlo setup (project.mc outputs as responses, vars as inputs): Sobol samples are run through the model, then a tournament of linear / quadratic / cubic polynomial, MLS, kriging, GP, PCE and RBF surrogates is scored by cross-validated R² (CV R²); inputs are filtered by CV R² importance (after Most & Will, 2008). Returns per output the best model, its CV R² (keys cv_r2, cv_r2_importance, cv_r2_all_inputs), the selected inputs and importances, and the tournament table (<= 300 s, <= 2000 samples).",
+            obj(
+                json!({
+                    "n_samples": int("model runs for the training sample (default 200, 10..2000)"),
+                    "settings": json!({"type": "object", "description": "optional settings of the surrogate tournament: {folds?, seed?, models?: ['linear'|'quadratic'|'cubic'|'mls'|'kriging'|'gp'|'pce'|'rbf_tps'|'rbf_gaussian'], filter_inputs?: bool, min_gain?, selection_models?, tie_tol?, max_filter_inputs?}"})
+                }),
+                &[],
+            ),
+        ),
+        t(
+            "define_random_field",
+            ReadOnly,
+            "Karhunen-Loeve expansion of a lognormal random field on a line [0, length] with `cells` equal cells (Nystroem midpoint). Returns eigenvalues, captured variance fraction and one model expression per cell, mean*exp(s*sum_k c_ik*xi_k - s^2/2), in the mode amplitudes xi1..xiM ~ N(0,1) (add them as case params and as uncertain vars N(0,1), set cell i's expression as the Young's modulus / property of segment i). Nothing in the model is changed.",
+            obj(
+                json!({
+                    "length": nu("length of the line [m]"),
+                    "cells": int("number of cells (segments), <= 2000"),
+                    "kernel": st("exponential | squared_exponential | matern32 | matern52 (default exponential)"),
+                    "corr_length": nu("correlation length [m]"),
+                    "mean": nu("mean of the field (e.g. Young's modulus [Pa])"),
+                    "cov": nu("coefficient of variation of the field (default 0.1)"),
+                    "modes": int("max number of KL modes (default 8)"),
+                    "variance_fraction": nu("variance fraction to retain (default 0.95)"),
+                    "prefix": st("name prefix of the amplitude case parameters (default 'xi')")
+                }),
+                &["length", "cells", "corr_length", "mean"],
+            ),
+        ),
+        t(
             "train_surrogate",
             Runs,
             "Train surrogate models (GpMatern52, Pce, Rbf, or MlpPinn) on verified candidates in the current optimization/DOE archive for all objectives and constraints. Computes LOO Q^2 and NRMSE diagnostics.",
@@ -215,6 +271,7 @@ pub(super) fn call(c: &mut Ctx, name: &str, a: &Json) -> Option<Result<String, S
         "define_monte_carlo" => define_monte_carlo(c, a),
         "get_design_space_summary" => get_design_space_summary(c, a),
         "apply_design" => apply_design(c, a),
+        "define_random_field" => define_random_field(c, a),
         _ => return None,
     })
 }
@@ -1768,6 +1825,120 @@ pub(super) fn run_monte_carlo(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
     );
 
     json_bounded(summary, &["stats_summary"])
+}
+
+pub(super) fn run_reliability(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    let (project, setup) = snapshot_project_and_mc(acc, "run_reliability")?;
+    validate_project_for_run(&project)?;
+    let mut st: ReliabilitySettings =
+        serde_json::from_value(a.clone()).map_err(|e| format!("invalid reliability arguments: {e}"))?;
+    if st.n_samples == 0 {
+        return Err("'n_samples' must be >= 1".into());
+    }
+    st.n_samples = st.n_samples.min(HARD_CAP_MC_DIRECT);
+    if !(st.max_wall_s > 0.0) || !st.max_wall_s.is_finite() {
+        return Err("'max_wall_s' must be positive".into());
+    }
+    st.max_wall_s = st.max_wall_s.min(HARD_CAP_WALL_S);
+
+    let res = run_reliability_with_setup(&project, &setup, &st, cancel)?;
+    let (beta, pf) = res
+        .sampling
+        .as_ref()
+        .map(|s| (s.beta, s.pf))
+        .or_else(|| res.sorm.as_ref().map(|s| (s.beta_tvedt, s.pf_tvedt)))
+        .or_else(|| res.form.as_ref().map(|f| (f.beta, f.pf)))
+        .unwrap_or((f64::NAN, f64::NAN));
+    let (method, n_evals) = (res.method.clone(), res.n_evals);
+    let _ = acc.edit(
+        "run_reliability results",
+        Box::new(move |c| {
+            c.design_log.push(DesignLogEntry {
+                timestamp: wall_clock(),
+                stage: "Reliability".into(),
+                summary: format!("{method}: Pf = {pf:.3e}, β = {beta:.3} ({n_evals} model runs)"),
+                verified: true,
+            });
+            Ok(Json::Null)
+        }),
+    );
+    json_bounded(serde_json::to_value(&res).map_err(|e| e.to_string())?, &[])
+}
+
+/// The cross-validated score of the tournament is a plain cross-validated R²: `cop*` keys of the result are reported as
+/// `cv_r2*`.
+fn rename_cv_r2_keys(v: &mut Json) {
+    match v {
+        Json::Object(o) => {
+            let keys: Vec<String> = o.keys().filter(|k| *k == "cop" || k.starts_with("cop_")).cloned().collect();
+            for k in keys {
+                if let Some(x) = o.remove(&k) {
+                    o.insert(format!("cv_r2{}", &k[3..]), x);
+                }
+            }
+            o.values_mut().for_each(rename_cv_r2_keys);
+        }
+        Json::Array(a) => a.iter_mut().for_each(rename_cv_r2_keys),
+        _ => {}
+    }
+}
+
+pub(super) fn run_mop(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    let (project, setup) = snapshot_project_and_mc(acc, "run_mop")?;
+    validate_project_for_run(&project)?;
+    let set: MopSettings = match arg(a, "settings") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("invalid run_mop settings: {e}"))?,
+        None => MopSettings::default(),
+    };
+    let n = u_arg(a, "n_samples")?.unwrap_or(200);
+    if !(10..=HARD_CAP_MC_DIRECT).contains(&n) {
+        return Err(format!("'n_samples' must be in 10..={HARD_CAP_MC_DIRECT}"));
+    }
+    let res = run_mop_with_setup(&project, &setup, &set, n, cancel)?;
+    let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+    if let Some(o) = val.as_object_mut() {
+        o.remove("samples_x");
+        o.remove("samples_y");
+    }
+    rename_cv_r2_keys(&mut val);
+    json_bounded(val, &["outputs"])
+}
+
+fn define_random_field(_c: &mut Ctx, a: &Json) -> Result<String, String> {
+    let length = f_arg(a, "length")?.ok_or("'length' is required")?;
+    let cells = u_arg(a, "cells")?.ok_or("'cells' is required")?;
+    if cells == 0 || cells > 2000 {
+        return Err("'cells' must be in 1..=2000".into());
+    }
+    let corr_length = f_arg(a, "corr_length")?.ok_or("'corr_length' is required")?;
+    let mean = f_arg(a, "mean")?.ok_or("'mean' is required")?;
+    let cov = f_arg(a, "cov")?.unwrap_or(0.1);
+    if !(mean > 0.0) || !(cov > 0.0) {
+        return Err("'mean' and 'cov' must be positive (lognormal field)".into());
+    }
+    let kernel: CovKernel = serde_json::from_value(json!(s_arg(a, "kernel").unwrap_or("exponential")))
+        .map_err(|_| "'kernel' must be exponential | squared_exponential | matern32 | matern52".to_string())?;
+    let prefix = s_arg(a, "prefix").unwrap_or("xi");
+    let dom = FieldDomain::line(length, cells)?;
+    let mut spec = RandomFieldSpec::new(kernel, corr_length, FieldMarginal::Translated(lognormal_from_mean_cov(mean, cov)));
+    spec.kl = KlSettings {
+        max_modes: u_arg(a, "modes")?.unwrap_or(8).max(1),
+        variance_fraction: f_arg(a, "variance_fraction")?.unwrap_or(0.95),
+        max_cells: 4000,
+    };
+    let rf = RandomField::build(&dom, &spec)?;
+    json_bounded(
+        json!({
+            "n_modes": rf.n_modes(),
+            "variance_captured": rf.kl().variance_captured(),
+            "eigenvalues": rf.kl().eigenvalues,
+            "amplitudes": (1..=rf.n_modes()).map(|k| format!("{prefix}{k}")).collect::<Vec<_>>(),
+            "expressions": rf.lognormal_cell_expressions(mean, cov, prefix),
+            "warnings": rf.warnings,
+            "note": "cell i of the line has its centroid at (i + 0.5) * length / cells; set expression i as the attribute of segment i, add the amplitudes as case params (value 0) and as uncertain vars N(0, 1) in define_monte_carlo"
+        }),
+        &["expressions"],
+    )
 }
 
 pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {

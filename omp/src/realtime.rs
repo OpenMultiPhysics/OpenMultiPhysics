@@ -314,6 +314,7 @@ fn has_chrono_mechanics(proj: &Project) -> bool {
             && !crate::wbm_link::is_wbm(k)
             && !crate::wbm_link::is_acoustic(k)
             && !crate::refrig::is_refrig(k)
+            && !crate::hyd::is_hyd(k)
             && !crate::control::is_control(k)
             && !crate::cfd::is_cfd(k)
             && !crate::valvetrain::is_vt(k)
@@ -1968,13 +1969,17 @@ mod tests {
             "gas_blowdown",
             "ref_heat_pump_pid",
             "mag_c_core_reluctance",
-            "ctl_pump_flow_cooling",
         ] {
             let proj = build(id);
             let a = assess_realtime(&proj, 0);
             assert_eq!(a.risk, RtRisk::Low, "{id} should be Low risk, got {:?}: {:?}", a.risk, a.warnings);
             assert!(a.has_controls, "{id} should expose interactive live controls");
         }
+
+        // Coupled mechanics + thermal + PID demo is supported (Moderate risk due to multiphysics co-simulation) with live controls.
+        let coupled_ctl = assess_realtime(&build("ctl_pump_flow_cooling"), 0);
+        assert_eq!(coupled_ctl.risk, RtRisk::Moderate, "ctl_pump_flow_cooling should be Moderate risk, got {:?}", coupled_ctl.risk);
+        assert!(coupled_ctl.has_controls, "ctl_pump_flow_cooling should expose interactive live controls");
 
         // Non-transient studies and chemistry-only studies must remain Unsupported.
         for id in [

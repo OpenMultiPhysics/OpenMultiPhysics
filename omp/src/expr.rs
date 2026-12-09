@@ -69,6 +69,8 @@ pub enum Node {
     Call(String, Vec<Node>),
     /// operand written in a unit: `2.5[N/m^2]` (the unit text is kept for display)
     Unit(Box<Node>, UnitVal, String),
+    /// string literal argument, e.g. table or material name (`"motor_eff"`, `"steel_s355"`)
+    Str(String),
 }
 
 /// Syntax error with its place in the text (character index and length).
@@ -111,6 +113,8 @@ const FUNCS: &[(&str, usize, usize)] = &[
     ("le", 2, 2),
     ("ge", 2, 2),
     ("if", 3, 3),
+    ("table", 2, 4),
+    ("mat", 3, 4),
 ];
 
 /// Names of all functions (for the editor help).
@@ -273,6 +277,20 @@ impl Parser {
             }
             return Ok(Node::Var(name));
         }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            self.i += 1;
+            let s = self.i;
+            while self.i < self.c.len() && self.c[self.i] != quote {
+                self.i += 1;
+            }
+            if self.i >= self.c.len() {
+                return self.err(format!("missing closing {quote}"), st, self.c.len() - st);
+            }
+            let text: String = self.c[s..self.i].iter().collect();
+            self.i += 1;
+            return Ok(Node::Str(text));
+        }
         if ch.is_ascii_digit() || ch == '.' {
             while self.i < self.c.len() && (self.c[self.i].is_ascii_digit() || self.c[self.i] == '.') {
                 self.i += 1;
@@ -423,7 +441,16 @@ fn scan_names(t: &str) -> Vec<String> {
     let b = t.as_bytes();
     let (mut out, mut i) = (vec![], 0);
     while i < b.len() {
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             let st = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
@@ -488,8 +515,16 @@ pub struct Analysis {
     pub target: Option<UnitVal>,
 }
 
+/// Optional project-level asset context for `table("name", ...)` and `mat("name", "prop", T)` lookups.
+#[derive(Clone, Copy, Default)]
+pub struct ExprContext<'a> {
+    pub tables: &'a [crate::materials::TableAsset],
+    pub materials: &'a [crate::materials::MaterialDef],
+}
+
 struct Ev<'a> {
     lookup: &'a Lookup<'a>,
+    ctx: &'a ExprContext<'a>,
     strict: bool,
     unknown: Vec<String>,
     problems: Vec<String>,
@@ -672,6 +707,84 @@ impl Ev<'_> {
                 };
                 Q { v, d }
             }
+            Node::Str(_) => {
+                self.problems.push("string literal can only be used as an argument to table() or mat()".into());
+                Q { v: f64::NAN, d: DimInfo::Any }
+            }
+            Node::Call(f, args) if f == "table" => {
+                let Node::Str(name) = &args[0] else {
+                    self.problems.push("table() first argument must be a quoted table name, e.g. table(\"map\", x)".into());
+                    return Q { v: f64::NAN, d: DimInfo::Any };
+                };
+                let qs: Vec<Q> = args[1..].iter().map(|a| self.ev(a)).collect();
+                let coords: Vec<f64> = qs.iter().map(|q| q.v).collect();
+                let Some(tbl) = crate::materials::find_table(self.ctx.tables, name) else {
+                    self.problems.push(format!("table \"{name}\" is not defined in Project::tables"));
+                    return Q { v: f64::NAN, d: DimInfo::Any };
+                };
+                match tbl.eval(&coords) {
+                    Ok(v) => {
+                        let d = if tbl.value_unit.trim().is_empty() {
+                            DimInfo::Any
+                        } else {
+                            units::parse_unit(&tbl.value_unit)
+                                .map(|u| DimInfo::Known(u.dim))
+                                .unwrap_or(DimInfo::Any)
+                        };
+                        let v_out = if self.strict {
+                            units::parse_unit(&tbl.value_unit)
+                                .map(|u| v * u.factor + u.offset)
+                                .unwrap_or(v)
+                        } else {
+                            v
+                        };
+                        Q { v: v_out, d }
+                    }
+                    Err(e) => {
+                        self.problems.push(e);
+                        Q { v: f64::NAN, d: DimInfo::Any }
+                    }
+                }
+            }
+            Node::Call(f, args) if f == "mat" => {
+                let (Node::Str(mat_name), Node::Str(prop_name)) = (&args[0], &args[1]) else {
+                    self.problems.push("mat() requires quoted material and property names, e.g. mat(\"steel_s355\", \"E\", 300)".into());
+                    return Q { v: f64::NAN, d: DimInfo::Any };
+                };
+                let t_q = self.ev(&args[2]);
+                let mut state = crate::materials::MaterialState::at_temp_k(t_q.v);
+                if let Some(arg3) = args.get(3) {
+                    let q3 = self.ev(arg3);
+                    if prop_name.eq_ignore_ascii_case("n") || prop_name.eq_ignore_ascii_case("n_refractive") {
+                        state.wavelength_nm = q3.v;
+                    } else if prop_name.eq_ignore_ascii_case("b") || prop_name.eq_ignore_ascii_case("bh") {
+                        state.h_field = q3.v;
+                    } else {
+                        state.freq = q3.v;
+                    }
+                }
+                let Some(mat) = crate::materials::find_material(self.ctx.materials, mat_name) else {
+                    self.problems.push(format!("material \"{mat_name}\" not found in project or built-in library"));
+                    return Q { v: f64::NAN, d: DimInfo::Any };
+                };
+                match mat.eval_prop(prop_name, &state, self.ctx.tables) {
+                    Ok(v) => {
+                        let u_str = crate::materials::MaterialDef::prop_unit(prop_name);
+                        let d = if u_str.is_empty() {
+                            DimInfo::Any
+                        } else {
+                            units::parse_unit(u_str)
+                                .map(|u| DimInfo::Known(u.dim))
+                                .unwrap_or(DimInfo::Any)
+                        };
+                        Q { v, d }
+                    }
+                    Err(e) => {
+                        self.problems.push(e);
+                        Q { v: f64::NAN, d: DimInfo::Any }
+                    }
+                }
+            }
             Node::Call(f, args) => {
                 let qs: Vec<Q> = args.iter().map(|a| self.ev(a)).collect();
                 let vs: Vec<f64> = qs.iter().map(|q| q.v).collect();
@@ -710,8 +823,13 @@ impl Ev<'_> {
 /// Evaluates a parsed expression and analyses its dimensions against the attribute unit `target_unit`
 /// (empty or not understood: no check, the value is left as computed).
 pub fn analyze(node: &Node, lookup: &Lookup, target_unit: &str) -> Analysis {
+    analyze_with_ctx(node, lookup, target_unit, &ExprContext::default())
+}
+
+/// Evaluates a parsed expression with access to project-level tables and materials.
+pub fn analyze_with_ctx(node: &Node, lookup: &Lookup, target_unit: &str, ctx: &ExprContext) -> Analysis {
     let strict = has_units(node);
-    let mut ev = Ev { lookup, strict, unknown: vec![], problems: vec![] };
+    let mut ev = Ev { lookup, ctx, strict, unknown: vec![], problems: vec![] };
     let q = ev.ev(node);
     let target = if target_unit.trim().is_empty() { None } else { units::parse_unit(target_unit).ok() };
     let mut value = q.v;
@@ -804,6 +922,11 @@ fn fail(verdict: Verdict, message: String, strict: bool) -> Check {
 
 /// Checks one expression text (a single value, no `;`) against the attribute unit `unit`.
 pub fn check(text: &str, lookup: &Lookup, unit: &str) -> Check {
+    check_with_ctx(text, lookup, unit, &ExprContext::default())
+}
+
+/// Checks one expression text with access to project-level tables and materials.
+pub fn check_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext) -> Check {
     let t = text.trim();
     let lead = text.len() - text.trim_start().len();
     if t.is_empty() {
@@ -824,7 +947,7 @@ pub fn check(text: &str, lookup: &Lookup, unit: &str) -> Check {
             }
         }
     };
-    let a = analyze(&node, lookup, unit);
+    let a = analyze_with_ctx(&node, lookup, unit, ctx);
     let mut c = Check { verdict: Verdict::Ok, message: String::new(), strict: a.strict, value: Some(a.value), dim: None, span: None, unknown: a.unknown.clone() };
     if let DimInfo::Known(d) = a.dim {
         c.dim = Some(d);
@@ -872,10 +995,15 @@ pub fn check(text: &str, lookup: &Lookup, unit: &str) -> Check {
 
 /// [`check`] for every `;`-separated part of a vector text; the spans are relative to the whole text.
 pub fn check_parts(text: &str, lookup: &Lookup, unit: &str) -> Vec<Check> {
+    check_parts_with_ctx(text, lookup, unit, &ExprContext::default())
+}
+
+/// [`check_with_ctx`] for every `;`-separated part of a vector text.
+pub fn check_parts_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext) -> Vec<Check> {
     parts(text)
         .into_iter()
         .map(|(off, p)| {
-            let mut c = check(p, lookup, unit);
+            let mut c = check_with_ctx(p, lookup, unit, ctx);
             if let Some((a, b)) = c.span {
                 c.span = Some((a + off, b + off));
             }
@@ -888,7 +1016,12 @@ pub fn check_parts(text: &str, lookup: &Lookup, unit: &str) -> Vec<Check> {
 /// results and, in unit-annotated expressions, dimension errors. Plain expressions with only a dimension
 /// complaint still evaluate (they are the pre-unit behaviour, the model check reports the complaint).
 pub fn eval(text: &str, lookup: &Lookup, unit: &str) -> Result<f64, String> {
-    let c = check(text, lookup, unit);
+    eval_with_ctx(text, lookup, unit, &ExprContext::default())
+}
+
+/// Evaluates an expression with access to project-level tables and materials.
+pub fn eval_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext) -> Result<f64, String> {
+    let c = check_with_ctx(text, lookup, unit, ctx);
     match c.verdict {
         Verdict::Syntax | Verdict::Unknown | Verdict::Math => Err(c.message),
         Verdict::Inconsistent | Verdict::Mismatch if c.strict => Err(c.message),
@@ -989,6 +1122,18 @@ pub fn highlight(text: &str, known: &dyn Fn(&str) -> bool) -> Vec<(usize, usize,
                 Tok::UnknownParam
             };
             out.push((byte(st), byte(i), kind));
+            after_operand = true;
+        } else if c == '"' || c == '\'' {
+            let st = i;
+            let q = c;
+            i += 1;
+            while i < n && ch[i].1 != q {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push((byte(st), byte(i), Tok::Constant));
             after_operand = true;
         } else if c == ')' {
             out.push((byte(i), byte(i + 1), Tok::Operator));

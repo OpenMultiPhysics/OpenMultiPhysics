@@ -11,7 +11,7 @@ use eframe::egui;
 use omp::mcp::bridge::UiJob;
 use omp::model::Project;
 use omp::opt::{McMsg, OptMsg};
-use omp::opt::schema::{DesignLogEntry, MonteCarloResult, OptimizationResult};
+use omp::opt::schema::{Candidate, DesignLogEntry, EvalStatus, MonteCarloResult, OptSetup, OptimizationResult};
 use omp::opt::surrogate::SurrogateModel;
 use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
@@ -80,6 +80,8 @@ pub struct Doc {
     pub opt_rx: Option<Receiver<OptMsg>>,
     pub opt_cancel: Arc<AtomicBool>,
     pub opt_progress: Option<(usize, usize, String)>,
+    /// candidates of the optimization / DOE run in progress and the partial result built from them
+    pub opt_live: OptLive,
     opt_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
     pub mc_rx: Option<Receiver<McMsg>>,
     pub mc_cancel: Arc<AtomicBool>,
@@ -89,6 +91,8 @@ pub struct Doc {
     /// populated for one frame when a background save finishes so `OmpApp` can update recents / pending close
     pub just_saved: Option<PathBuf>,
     pub messages: Vec<(bool, String)>,
+    /// model description being edited in the Model info panel (None: shown rendered)
+    pub desc_edit: Option<String>,
     // model checks and preview
     pub issues: Vec<Issue>,
     pub changed_at: Option<Instant>,
@@ -99,6 +103,8 @@ pub struct Doc {
     /// monotonically bumped whenever the project changes (used by geometry editor caching)
     pub geom_rev: u64,
     pub rt: RealtimeView,
+    /// GUI action recorder for reproducible `pyomp` script export
+    pub recorder: omp::recorder::ActionRecorder,
     /// a start-up / "New" model nobody has touched yet: opening something replaces this tab
     pub fresh: bool,
 }
@@ -134,6 +140,7 @@ impl Doc {
             opt_rx: None,
             opt_cancel: Arc::new(AtomicBool::new(false)),
             opt_progress: None,
+            opt_live: OptLive::default(),
             opt_err: None,
             mc_rx: None,
             mc_cancel: Arc::new(AtomicBool::new(false)),
@@ -142,6 +149,7 @@ impl Doc {
             save_job: None,
             just_saved: None,
             messages: vec![],
+            desc_edit: None,
             changed_at: Some(Instant::now() - Duration::from_secs(10)),
             preview: None,
             preview_rx: None,
@@ -149,6 +157,7 @@ impl Doc {
             geom_editor: GeomEditorState::default(),
             geom_rev: 1,
             rt: RealtimeView::default(),
+            recorder: omp::recorder::ActionRecorder::new(),
             fresh: false,
         }
     }
@@ -320,6 +329,7 @@ impl Doc {
             return;
         }
         let prev = std::mem::replace(&mut self.base, self.project.clone());
+        self.recorder.record_diff(&prev, &self.project);
         self.undo.push(prev);
         if self.undo.len() > 300 {
             self.undo.remove(0);
@@ -482,6 +492,7 @@ impl Doc {
         self.results_project = None;
         self.progress.clear();
         self.opt_progress = None;
+        self.opt_live = OptLive::default();
         self.mc_progress = None;
         self.opt_err = None;
         self.mc_err = None;
@@ -506,6 +517,7 @@ impl Doc {
             return Some(BottomTab::Checks);
         }
         self.fresh = false;
+        self.recorder.record(omp::recorder::RecordedAction::RunStudy { cases: None });
         let (tx, rx) = channel();
         self.cancel = Arc::new(AtomicBool::new(false));
         let p = self.project.clone();
@@ -563,6 +575,7 @@ impl Doc {
         let c = self.opt_cancel.clone();
         let total = opt.settings.doe_samples.max(1).min(opt.settings.max_evals.max(1));
         self.opt_progress = Some((0, total, "DOE".into()));
+        self.opt_live = OptLive::start(opt, "DOE");
         self.progress = vec![(0, 0.0)];
         self.opt_err = Some(err_slot);
         self.opt_rx = Some(rx);
@@ -575,6 +588,9 @@ impl Doc {
             })
             .ok();
         self.messages.push((false, format!("running DOE ({total} samples) on '{}' …", self.project.name)));
+        // the Design Space view fills in with the candidates as they finish
+        self.view = View::Results;
+        self.rview.tab = results::RTab::DesignSpace;
         None
     }
 
@@ -604,6 +620,7 @@ impl Doc {
         let c = self.opt_cancel.clone();
         let total = opt.settings.max_evals.max(1);
         self.opt_progress = Some((0, total, "Optimization".into()));
+        self.opt_live = OptLive::start(opt, "Optimization");
         self.progress = vec![(0, 0.0)];
         self.opt_err = Some(err_slot);
         self.opt_rx = Some(rx);
@@ -616,6 +633,9 @@ impl Doc {
             })
             .ok();
         self.messages.push((false, format!("running optimization (budget {total} evals) on '{}' …", self.project.name)));
+        // the Design Space view fills in with the candidates as they finish
+        self.view = View::Results;
+        self.rview.tab = results::RTab::DesignSpace;
         None
     }
 
@@ -660,8 +680,14 @@ impl Doc {
         None
     }
 
+    /// Optimization result the Design Space view shows: the partial result of a run in progress, else
+    /// the last finished one. Candidate indices of the view refer to it.
+    pub fn shown_opt(&self) -> Option<&Arc<OptimizationResult>> {
+        if self.opt_rx.is_some() { self.opt_live.result.as_ref() } else { self.opt_result.as_ref() }
+    }
+
     fn candidate_case_overrides(&self, idx: usize) -> Option<(usize, Vec<(String, f64)>)> {
-        let opt = self.opt_result.as_ref()?;
+        let opt = self.shown_opt()?;
         let cand = opt.candidates.get(idx)?;
         let mut out = Vec::with_capacity(opt.var_names.len());
         for (j, name) in opt.var_names.iter().enumerate() {
@@ -705,11 +731,7 @@ impl Doc {
         }
         let ci = self.active_case().min(self.project.cases.cases.len() - 1);
         let ncase = self.project.cases.cases.len();
-        let src_units: Vec<String> = self
-            .opt_result
-            .as_ref()
-            .map(|o| o.var_units.clone())
-            .unwrap_or_default();
+        let src_units: Vec<String> = self.shown_opt().map(|o| o.var_units.clone()).unwrap_or_default();
         for (j, (name, val)) in overrides.into_iter().enumerate() {
             if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == name) {
                 p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
@@ -745,11 +767,7 @@ impl Doc {
         }
         self.project.cases.cases[ci].name = name.clone();
         let ncase = self.project.cases.cases.len();
-        let src_units: Vec<String> = self
-            .opt_result
-            .as_ref()
-            .map(|o| o.var_units.clone())
-            .unwrap_or_default();
+        let src_units: Vec<String> = self.shown_opt().map(|o| o.var_units.clone()).unwrap_or_default();
         for (j, (pname, val)) in overrides.into_iter().enumerate() {
             if let Some(p) = self.project.cases.params.iter_mut().find(|p| p.name == pname) {
                 p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
@@ -857,10 +875,20 @@ impl Doc {
             loop {
                 match rx.try_recv() {
                     Ok(OptMsg::Progress { done, total, stage, .. }) => {
+                        if stage != self.opt_live.stage {
+                            self.messages.push((false, format!("{stage} ({done} / {total} evaluations)")));
+                            self.opt_live.stage = stage.clone();
+                        }
                         self.opt_progress = Some((done, total, stage));
                         self.progress = vec![(0, done as f32 / total.max(1) as f32)];
                     }
-                    Ok(OptMsg::CandidateDone(_)) => {}
+                    Ok(OptMsg::CandidateDone(c)) => {
+                        if let Some(line) = self.opt_live.log_line(&c) {
+                            self.messages.push(line);
+                        }
+                        self.opt_live.cands.push(*c);
+                        self.opt_live.dirty = true;
+                    }
                     Ok(OptMsg::Done(res)) => opt_done = Some(*res),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -869,7 +897,12 @@ impl Doc {
                     }
                 }
             }
+            if opt_done.is_none() && !disconnected && self.opt_live.rebuild() {
+                // first partial result: the Design Space view picks its axes and selection
+                self.rview.opt_view.sync_opt(self.opt_live.result.as_deref());
+            }
             if let Some(res) = opt_done {
+                self.opt_live = OptLive::default();
                 let n = res.candidates.len();
                 let method = res.method_used.clone();
                 self.design_log.extend(res.log.iter().cloned());
@@ -885,6 +918,7 @@ impl Doc {
             } else if disconnected {
                 self.opt_rx = None;
                 self.opt_progress = None;
+                self.opt_live = OptLive::default();
                 self.progress.clear();
                 if let Some(slot) = self.opt_err.take()
                     && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -1063,6 +1097,11 @@ impl Doc {
         if self.saving() {
             self.messages.push((false, "a save is already in progress for this model".into()));
             return SaveOutcome::CancelledOrFailed;
+        }
+        // the CAD part being edited may still wait for the pointer to be released
+        if super::solidcraft_ui::persist_cad_part(self, true) {
+            self.touch();
+            self.commit();
         }
         let is_ompr = |p: &std::path::Path| {
             p.extension().is_some_and(|e| {
@@ -1260,4 +1299,65 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
         stem.insert_str(0, "model_");
     }
     stem
+}
+
+/// Live state of an optimization / DOE run: the candidates evaluated so far and the partial result
+/// built from them for the Design Space view, rebuilt at most a few times a second.
+#[derive(Default)]
+pub struct OptLive {
+    setup: Option<OptSetup>,
+    method: String,
+    started: Option<Instant>,
+    pub cands: Vec<Candidate>,
+    /// partial result of the run so far (`None` until a candidate is in)
+    pub result: Option<Arc<OptimizationResult>>,
+    built: Option<Instant>,
+    dirty: bool,
+    /// stage of the last progress message, so that a stage change is logged once
+    stage: String,
+}
+
+impl OptLive {
+    fn start(setup: &OptSetup, method: &str) -> Self {
+        OptLive { setup: Some(setup.clone()), method: method.into(), started: Some(Instant::now()), stage: method.into(), ..Default::default() }
+    }
+
+    /// Rebuilds the partial result when candidates came in, at most twice a second. Returns true when
+    /// this built the first partial result of the run.
+    fn rebuild(&mut self) -> bool {
+        if !self.dirty || self.cands.is_empty() {
+            return false;
+        }
+        if self.built.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return false;
+        }
+        let Some(setup) = &self.setup else { return false };
+        let first = self.result.is_none();
+        let wall = self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        if let Ok(r) = omp::opt::partial_opt_result(setup, &self.method, self.cands.clone(), wall) {
+            self.result = Some(Arc::new(r));
+        }
+        self.built = Some(Instant::now());
+        self.dirty = false;
+        first && self.result.is_some()
+    }
+
+    /// One line of the run log for an evaluated candidate: its objectives, or why it failed.
+    fn log_line(&self, c: &Candidate) -> Option<(bool, String)> {
+        let setup = self.setup.as_ref()?;
+        let n = self.cands.len() + 1;
+        Some(match &c.status {
+            EvalStatus::Failed(e) => (false, format!("  eval {n} (#{}) failed: {e}", c.id)),
+            _ => {
+                let objs: Vec<String> = setup
+                    .objectives
+                    .iter()
+                    .zip(&c.objectives)
+                    .map(|(o, v)| if o.unit.is_empty() { format!("{} = {}", o.name, super::viewkit::fmt2(*v)) } else { format!("{} = {} {}", o.name, super::viewkit::fmt2(*v), o.unit) })
+                    .collect();
+                let feas = if c.feasible || setup.constraints.is_empty() { String::new() } else { format!(" (infeasible, violation {})", super::viewkit::fmt2(c.max_violation)) };
+                (false, format!("  eval {n} (#{}): {}{feas}", c.id, objs.join(", ")))
+            }
+        })
+    }
 }

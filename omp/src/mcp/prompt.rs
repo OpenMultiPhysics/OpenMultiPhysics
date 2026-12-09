@@ -6,14 +6,14 @@
 macro_rules! domains_text {
     () => {
         "Interface domains (only interfaces of the same domain connect): 3D mechanical (bodies, joints, FE parts), 1D shaft (power train), vehicle, acoustic, \
-electrical pin, magnetic flux, control signal (controller - converter - machine), heat, gas flow, CFD flow domain, refrigerant line. One exception: a heat interface also \
+electrical pin, magnetic flux, control signal (controller - converter - machine), heat, gas flow, CFD flow domain, refrigerant line, liquid line (hydraulic and coolant networks: hyd_* pipes, pumps, valves, plunger, injector), duct acoustic (1D duct networks: duct_* elements). One exception: a heat interface also \
 wires to a geometry interface of a thermal FE part. Bridging components have interfaces in several domains and describe_component shows a 'couples' line: \
 shaft_body / shaft_body_trans (shaft - 3D body), gearbox and motor_driveline (shaft - 3D), el_pmsm / el_induction / el_dc_motor ('shaft' to a Chrono shaft, \
 'heat' to a heat node, 'sense' to a controller), el_solenoid ('p'/'n' electric, 'shaft' / 'housing' mechanics, 'heat', 'sense'), every el_ device with a 'heat' interface (circuit - heat), \
 mag_mmf / mag_winding (magnetic - electric - heat), mag_reluctance / mag_motion_link (magnetic - shaft / 3D body / FE part), mag_core / mag_pm / mag_magnet (magnetic - heat), \
 mag_flux_probe / mag_field_probe (magnetic - control signal), gas_cylinder 'crank' / 'piston', \
 gas_compressor / gas_turbine 'shaft', ref_compressor 'shaft' / 'sensor', ref_condenser / ref_evaporator 'heat' (refrigerant - heat), \
-cfd_body 'body' / 'heat', cfd_rotor 'shaft' / 'mount' / 'acoustic' (rotor tones into a WBM acoustic domain), cfd_inlet 'gas' / 'domain' (gas network into a CFD box), gas_combustor and chem_reactor 'heat'.\n\
+hyd_plunger 'shaft' (liquid - shaft), hyd_injector 'cyl' (liquid - signal) / 'act' (a piezo or solenoid drive), el_piezo 'act' (circuit - signal), cfd_body 'body' / 'heat', cfd_rotor 'shaft' / 'mount' / 'acoustic' (rotor tones into a WBM acoustic domain), cfd_inlet 'gas' / 'domain' (gas network into a CFD box), gas_combustor and chem_reactor 'heat'.\n\
 Motor driving a body: source - inverter / H-bridge - el_pmsm or el_dc_motor (+ controller on 'cmd' / 'sense'), el_ground, a 'shaft' inertia wired to the motor's \
 shaft interface (the motor's own rotor inertia is ignored once a shaft is wired), a gear if needed, shaft_body, body, joint to ground.\n\
 Rules that stop a run or give a wrong one: every circuit needs an el_ground; every 0D magnetic reluctance island needs at least one mag_ground and must not mix 0D reluctance pins with FE mag_domain_* pins on the same magnetic node; \
@@ -101,19 +101,62 @@ mesh_geometry sets MeshSpec (enabled, shape, size, min_size, growth) and runs th
 macro_rules! cfd_text {
     () => {
         "CFD (lattice Boltzmann, omp-lbm Protocol v3 via CubeCL wgpu or CUDA; Transient study only):\n\
-- cfd_domain parameters: lattice ('Automatic (D2Q9 in 2D, D3Q19 in 3D)', 'D3Q19', 'D3Q27' in 3D for higher isotropy at higher memory; D3Q27 requires 3D dim), \
+- cfd_domain parameters: dim ('2D (D2Q9, x–y plane)', '3D (D3Q19)', '3D (D3Q27)' in 3D for higher isotropy at higher memory), \
 precision ('Automatic (FP32 in 2D, FP16S in 3D)', 'FP32', 'FP16S'), devices (comma-separated device IDs e.g. '0,1' multi-GPU or '0,0' intra-GPU sub-domains from one compute runtime; empty uses single 'device'), \
-free_surface (bool 'Free surface (VOF)': 1-phase PLIC/VOF liquid-gas interface φ), surface_tension (σ [N/m], active when free_surface = true). \
-When free_surface = true, cfd_domain adds channels 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], plus extra scalar field 'fill fraction φ'.\n\
+free_surface (bool 'Free surface (VOF)': 1-phase PLIC/VOF liquid-gas interface φ), surface_tension (σ [N/m], active when free_surface = true), contact_angle (θ_w [deg] static wetting angle when free_surface = true), \
+frozen_flow_after ([s] > 0 freezes momentum LBM to accelerate thermal/scalar/reaction transport on the steady velocity field), rheology ('Newtonian' or 'Carreau-Yasuda' with nu_zero, nu_inf, cy_lambda, cy_n, cy_a). \
+When free_surface = true, cfd_domain adds channels 'liquid mass' [kg], 'liquid volume' [m³], 'interface cells' [-], plus extra scalar field 'fill fraction φ'. \
+cfd_body also supports source = 'Porous / fan blockage' (Darcy-Forchheimer + axial fan curve); cfd_inlet supports mode = 'Wave maker (regular / JONSWAP)' in free-surface runs.\n\
 - cfd_liquid ('CFD Liquid Region'): wire domain (Domain::Fluid) to cfd_domain.objects (multiple regions unite via max(φ)). Requires free_surface = true on the wired cfd_domain. \
 Params: source ('Box / rectangle', 'Sphere / circle', 'Geometry asset'), center (vec3 [m]), size (vec3 [m]), radius (num [m]), or optional bound 2D/3D Geometry Asset (bind_component_geometry). Produces no own channels (liquid metrics report on cfd_domain).\n\
 - cfd_particles ('CFD Particle Set'): wire domain (Domain::Fluid) to cfd_domain.objects. \
 Params: mode ('Passive tracers (one-way)', 'Two-way coupled (Schiller–Naumann drag)'), count (int), rho_p (num [kg/m³]), diameter (num [m]; two-way point-particle valid for d <= 0.5*Δx), v0 (vec3 [m/s]), restitution (num [-]), seed (int), \
 region ('Box / rectangle', 'Point / single particle', 'Geometry asset'), center (vec3 [m]), size (vec3 [m]), stride (int), or optional bound 2D/3D Geometry Asset. \
 Channels: 'active count' [-], 'mean x', 'mean y', 'mean z' [m], 'mean speed', 'mean vx', 'mean vy', 'mean vz' [m/s], 'max speed' [m/s], 'kinetic energy' [J].\n\
-- Free-surface compatibility rules (free_surface = true): CANNOT be combined with thermal = true, passive_t = true, non-empty species, reaction != 'None', cfd_inlet, fsi_iter > 1 (strong FSI), \
-detailed IBM coupling (cfd_body detailed, cfd_domain.fsi = 'Detailed for every object', or flexible FE parts), moving cfd_body (any wired rigid body must have fixed = true, or leave body unwired), cfd_rotor, or 'Two-way coupled (Schiller–Naumann drag)' cfd_particles. \
-Static cfd_body (unwired or wired to a fixed = true rigid body with simplified coupling), cfd_probe, cfd_liquid, and 'Passive tracers (one-way)' cfd_particles work with free_surface = true.\n"
+- Free-surface compatibility rules (free_surface = true): CANNOT be combined with thermal = true, passive_t = true, non-empty species, reaction != 'None', gas-jet cfd_inlet (use mode = 'Wave maker (regular / JONSWAP)'), fsi_iter > 1 (strong FSI), \
+detailed IBM coupling (cfd_body detailed, cfd_domain.fsi = 'Detailed for every object', or flexible FE parts), cfd_rotor, or 'Two-way coupled (Schiller–Naumann drag)' cfd_particles. \
+Static and moving rigid cfd_body (simplified coupling), porous cfd_body ('Porous / fan blockage'), wave-maker cfd_inlet, cfd_probe, cfd_liquid, contact_angle, and 'Passive tracers (one-way)' cfd_particles work with free_surface = true.\n"
+    };
+}
+
+/// Structural studies and parts, bearings, standalone field solvers, 1D acoustics, ROM / user code, hydraulics
+/// and life / post-processing tools: shared by both prompts.
+macro_rules! features_text {
+    () => {
+        "Structural, field, acoustic and life features (describe_component lists the exact attributes and channels):\n\
+- Studies: set_study kind 'buckling' (linear buckling: critical load factors of the applied loads, n_modes of them, as metrics and buckling modes; apply a reference load, the result is the factor that multiplies it) and kind 'static' with static_continuation 'arc_length' (arc_lambda_end, arc_dlambda, arc_steps: follows the equilibrium path of the loads and gravity past limit points and snap-through; the frames are load-factor steps, not time). A nonlinear static run (static_nonlinear) with load control stops at a limit point: switch to arc length when it fails to converge near the peak.\n\
+- fe_solid physics: 'Elastoplastic J2 (multiphysics)' (sy, h_iso, Voce sigma_inf / voce_delta; plastic strain), 'Hyperelastic Mooney-Rivlin (multiphysics)' and 'Hyperelastic Ogden (multiphysics)' (large strain, rubber; use Static / Transient nonlinear solves) next to Neo-Hookean and Thermo-elastic. fe_rbe3 (interfaces 'nodes' to a face or connection area of a corotational / ANCF solid, 'ref' to a rigid body) is a load-distributing coupling without stiffening the face; fe_rbe2 (same interfaces; also beam / shell nodes; 'cm' Nastran component digits, default 123456) is the rigid coupling: the face moves as a rigid body with the reference (stiffens it); bolt_pretension ('a' and 'b' on the two cut faces of corotational / ANCF solids, axis, force [N], lock time t_lock, ref_mass) clamps a joint to a preload (channels 'section closure', 'bolt force').\n\
+- bearing_rolling (ISO 281 ball / roller, Hertz contact, load zone, EHL film) and bearing_journal (short / finite hydrodynamic film: eccentricity, attitude angle, film thickness, Sommerfeld number, friction torque, power loss) sit between a shaft body 'A' (inner ring) and a housing 'B' (outer ring), z along the bearing axis. They add stiffness and damping, so use a direct solver or ADMM, not BB / APGD / PSOR. ctl_life_bearing turns the radial / axial load and speed into ISO 281 bearing life.\n\
+- pde_field_2d (scalar field on a 2D domain, P1 / P2; physics Generic (Poisson), Heat conduction, Electrostatics, Acoustics (Helmholtz); Static, Transient, Modal, Frequency studies; boundary conditions by group; no Chrono system needed, the field is a result frame set) and fvm_flow_2d (2D incompressible finite-volume flow, SIMPLEC steady / PISO transient; shapes Channel, Lid-driven cavity, Backward-facing step, Flat plate or a bound Geometry). fvm_flow_2d turbulence: Laminar, 'k-ω SST', 'GEKO (generalised k-ω)' (geko_csep, geko_cnw, geko_cmix, geko_cjet), 'Reynolds stress (SSG/LRR-ω)'; transition = true adds the γ laminar-turbulent transition to the two-equation models (needs a first-cell y+ near 1); hybrid 'DDES shielding' gives RANS in the boundary layer and LES (sgs, e.g. WALE) elsewhere; energy = true adds heat transfer, and radiation 'Discrete ordinates (gray)' radiative exchange with the walls. Each runs only in a model made of its own kind of component alone (no other kinds, so no couplings); read the probe channels, the balance metrics and for fvm the y+ metric after a run.\n\
+- Duct acoustics: duct_source - duct_pipe / duct_chamber / duct_transition / duct_stub / duct_helmholtz / duct_perforated ... - duct_end on the duct acoustic domain is a transfer-matrix muffler chain; a Frequency study (f_min, f_max, n_freq) gives transmission loss, insertion loss and input impedance as curves. rayl_radiator (Rayleigh integral in a rigid baffle: analytic piston or plate, or the vibration of an FE part wired to 'body') gives radiated power, sound power level, radiation efficiency and SPL at the observation points as spectra (Frequency study; with fluid_loading it runs in the Modal study).\n\
+- Reduced-order models and user code: ctl_rom runs a ROM from a .omprom file or embedded in the model (source / rom_data) inside a signal graph (a dynamic operator-inference / DMD ROM or a parametric field ROM with probe indices), ctl_wasm runs a sandboxed WebAssembly (or builtin:pi) module with state (module, params, n_in, n_out, fuel). A field ROM comes from the tools: run the cases of a parametric model, train_field_rom (source pde_field, node_field, part_temperature, stress or channels), save_rom to a .omprom (the file that ctl_rom and the ROM explorer load), export_rom for a C99 / ONNX decoder.\n\
+- Hydraulics: liquid-line components hyd_* (pipes with water hammer, pumps, valves; liquid line domain); hyd_plunger is a cam-driven plunger element of an injection pump (wire 'in' / 'out' liquid and 'shaft'; channels lift, chamber pressure, delivery per stroke), hyd_injector a needle / nozzle with a drive on 'act' (an el_piezo 'act' stack or a solenoid; channels needle lift, injection rate, injected mass). el_piezo is a stack actuator with pins p, n and 'act' (nominal voltage, free stroke, blocking force, capacitance, moving mass).\n\
+- Life and post-processing: fatigue_analysis (rainflow / spectral methods on a stress channel; ctl_life_* monitors do the same inside a model), post_structural (linearized stress, load-case combination, MAC, laminates), and the 3D field tools on exported .vtu results: map_field, field_calculator, probe_line, diff_cases, vortex_cores.\n"
+    };
+}
+
+/// Marine hydrodynamics, sensors, ROM couplings, vibroacoustics, two-fluid flow, the solid toolkit, run-control settings
+/// and the measurement / report tools: shared by both prompts.
+macro_rules! toolkit_text {
+    () => {
+        "Hydrodynamics, sensors, reduced-order couplings, solvers and data tools (describe_component lists the exact attributes and channels):\n\
+- hydro_body (time-domain floating body, Chrono::FSI-TDPF): wire 'body' to a rigid body; 'h5' is the HydroChrono / BEMIO hydrodynamic database of that body (from WAMIT, NEMOH or Capytaine) and 'wave' selects still water, regular or irregular (JONSWAP) waves with height, period, direction, depth and ramp. \
+It needs a Chrono built with FSI-TDPF (the error names the CMake options otherwise); Transient study; channels surge / sway / heave [m], roll / pitch / yaw [deg], hydro force and torque, wave elevation [m]. Add gravity and a mooring (tsda / bushing to ground) to the body yourself.\n\
+- Sensors: sens_imu (acceleration and angular velocity of the wired body, with noise and bias) and sens_gps (latitude / longitude / altitude and local east / north / up) work without extras and also offer signal interfaces for control blocks; sens_camera and sens_lidar render the scene and need Chrono::Sensor with a ray tracing backend (the error names it). \
+Images and point clouds are not stored in the results: only summary channels (mean colour or depth, returns, ranges, frames).\n\
+- Reduced-order couplings: rom_thermal (heat1 … heatm wired to heat nodes: the ROM takes their temperatures and returns the heat flows) and rom_shaft ('shaft' to a shaft, 'housing' optional: the ROM takes the speed and returns a load or drive torque) run a .omprom file or an embedded ROM (attributes source, rom, rom_data) \
+that was trained on the first outputs being the interface flows; a model-check or run error names a non-passive or unstable ROM. Train with train_rom (dynamic ROM of a transient result), train_field_rom (POD field ROM over cases), keep and reuse them with save_rom / export_rom (C99 / ONNX) / predict_rom. Predictions are surrogate values, not simulation results.\n\
+- vibroacoustic_cavity (air box behind an FE shell / solid part wired to 'body', two-way coupled, Modal study with optional frequency response): metrics 'coupled f n', 'structural fraction n', 'cavity f n (rigid walls)', spectra 'SPL at probe n'. The box (lx, ly, lz, origin, face) must touch the part's surface; 'element' P2 needs about 4 elements per wavelength. Run Modal on the structure first; use 'n_cavity_modes' and 'residual' to control truncation.\n\
+- fvm_twofluid_2d (Euler-Euler liquid / dispersed phase, finite volume, Transient, no connections): a bubble column or a heated tube with subcooled flow boiling (RPI); channels are hold-up, outflows and, with boiling, wall heat and energy balance. Compare the hold-up with the drift-flux metric. Gravity comes from the study.\n\
+- Solid toolkit (solid_elastic_2d, solid_contact_2d, solid_crack_2d, solid_cohesive_2d, solid_rve, solid_drape, solid_cure): self-contained 2D / unit-cell solvers, each a single component with no interfaces and no Chrono system; a model holding only solid_* components runs without other components. \
+Study per kind: solid_elastic_2d Static (plate with a hole, optional submodel) or Modal (ring sector with cyclic symmetry), solid_contact_2d / solid_crack_2d / solid_cohesive_2d / solid_rve / solid_drape Static, solid_cure Transient (cure cycle with temperature profile). \
+Results are channels with one sample plus metrics (K_t, K_I, J, effective moduli, peak load, ...) with the analytic reference as a metric; node fields are in the field viewer. Choose the kind from the problem, set its attributes (describe_component), and compare the check metrics.\n\
+- set_study run control: auto_stop_periodic with periodic_period [s] (and periodic_tol, periodic_min_cycles) ends a transient once the channels repeat cycle to cycle, which suits drives, thermal cycles and ripple; save_checkpoint_file writes a .omps state at the end of a run and restart_file starts from one (the model must be the same); \
+explicit_lumping with explicit_ck and explicit_cr applies only to the explicit integrators (leapfrog, semi-implicit Euler; explicit Euler is unstable for oscillation) and gives a diagonal, mass-preserving (HRZ) mass matrix. ck [N/m, rotations ck/4 N·m/rad] is an absolute penalty stiffness of every joint, attachment and partially fixed single-node support: it must be much larger than the stiffness it holds and below 4·m/dt² for the lightest mass it acts on (fully fixed nodes are exact); cr [N·s/m] is the penalty damping. Explicit runs on FE parts need Rayleigh beta and ANCF damping = 0 and a step below h/c.\n\
+- th_pcm (lumped phase-change mass) and th_pcm_slab (1D slab of cells) store latent heat by the enthalpy method on a heat node (material from the library, e.g. paraffin_rt42, or t_melt / latent / cp_s / cp_l); channels temperature, liquid fraction, stored and latent energy. th_moist_coil (moist-air side of an evaporator coil: humidity, condensation, frost and defrost) uses ASHRAE psychrometrics (temperatures K, humidity ratio kg/kg dry air, enthalpy J/kg dry air); read its humidity, condensate and frost channels instead of computing dew points by hand.\n\
+- Measured data and reports: import_daq lists the channels of a .tdms / .mf4 / .h5 / .csv file; calibrate_model fits case parameters to those channels (guided setup, confidence intervals, apply = true writes them back); efficiency_map and drive_cycle give the torque-speed-efficiency map and WLTP / FTP-75 / US06 / NEDC energy of the first el_pmsm; \
+render_report fills a Markdown template (kpi / channel / metric / plot / table pointers) from the stored results of the last run. omp-stream (an external program, not an MCP tool) streams a running transient model's channels over WebSocket / MQTT in real time.\n\
+- Figures: render_view renders the model (or the stored results, field-colored) to a PNG and returns its path: use it for report figures or to check how a model or result looks (default preset raster, 1600x900, works headless; enhanced / pt / offline are path-traced and need a GPU). render_animation writes numbered frames of the results or a camera orbit (orbit, follow; orbit.frames turntables a model without results) and an mp4 (needs ffmpeg) or gif (needs nothing), bounded by max_seconds. Put the returned path into the report; nothing is drawn for a model without 3D geometry. Both take env for the path tracer presets ('default', 'studio', 'hdri:<id|path>[,intensity=k,rot=deg,sun=off,ground=plane|catcher|none]'; bundled ids studio, overcast, sunny, industrial), color_mode (data | flat | cinematic) and volume (a CFD or 3D magnetics quantity such as vorticity, speed, qcrit or bmag, or none).\n"
     };
 }
 
@@ -123,7 +166,36 @@ macro_rules! design_space_text {
         "Design-space exploration, surrogates & Monte Carlo UQ:\n\
 - Parametric optimization / DOE workflow: define_optimization (vars, objectives, constraints, settings; use \"[param]\" in attributes or geometry features) -> validate_model -> run_doe (or run_optimization: Auto, BayesianOpt, CMA-ES, NSGA-II, BOBYQA, NelderMead, L-BFGS-B, MultiFidelity) -> train_surrogate (GP Matern-5/2, PCE, RBF, MLP-PINN; check LOO Q^2) -> screen_surrogate (fast QMC + polish; returns candidates with \"verified\": false) -> promote_and_verify (runs true physics solver in full or kpi_only mode, sets \"verified\": true) -> apply_design (writes verified parameters into project.cases, converting units).\n\
 - Monte Carlo UQ workflow: define_monte_carlo (uncertain vars with distributions, optional rank correlations, outputs with optional LSL/USL, constraints) -> validate_model -> run_monte_carlo (Plain/LHS/Sobol, optional PCE/GP/RBF/PINN surrogate acceleration, Sobol sensitivity indices, Pf & reliability beta).\n\
+- Structural reliability / metamodels / random fields: with the Monte Carlo setup defined, run_reliability (constraint index, method form | sorm | ispud | importance_sampling | directional | subset; G = -(constraint margin), failure at G <= 0; Nataf transform for correlated or non-normal inputs) returns beta, Pf, design point and importance factors; run_mop runs a surrogate tournament per output (cross-validated R² (CV R²) of linear / polynomial / kriging / GP / PCE / RBF surrogates, input importance); define_random_field gives Karhunen-Loeve amplitudes xi1..xiM ~ N(0,1) and per-segment expressions for a spatially random property (add the xi as case params and uncertain vars).\n\
 - Guardrails: always run validate_model (or check validation_errors) before running; NEVER treat \"verified\": false surrogate predictions (from screen_surrogate) as ground-truth physics results; NEVER skip promote_and_verify before calling apply_design (apply_design refuses unverified candidates unless allow_unverified: true); use get_design_space_summary to inspect candidates, Pareto front, diagnostics and the Engineering Design Log.\n"
+    };
+}
+
+/// Spec-to-verified-model synthesis, ROMs, evidence packs, packages and workers: shared by both prompts.
+macro_rules! synthesis_text {
+    () => {
+        "Requirements-driven synthesis:\n\
+- A requirements spec (requirements.json, schema in omp/examples/requirements/requirements_schema.json) states what a model must achieve: physics_scope, targets (goal minimize | maximize | equal | at_most | at_least | within, a measurement expression such as final(\"Mass | temperature\") or max(\"Motor | speed\"), unit, value, tolerance {abs, rel}), constraints (same fields, no minimize / maximize), design_variables (case parameter name, component + attribute it drives, unit, min / max bounds, kind), study, budget, verification (audit_max_status, attest, check_set). \
+When the user gives requirements in words, write the spec yourself (state the units and tolerances you assume, ask when a number is missing), call validate_spec and fix every reported field before going on.\n\
+- synthesize_from_spec runs the pipeline: validate -> plan -> build -> apply -> optimize -> verify -> save -> attest. With an empty model it returns NEEDS_BUILD and a brief: build the model with the normal tools (list_components / describe_component, add_component, set_params, connect, set_model_info, arrange_layout, validate_model; geometry from the cad_* tools when the spec says needs_cad) so that the channels in the spec's expressions exist and the components named in design_variables carry those names; then call it again. \
+It never invents a pass: every target and constraint is evaluated on the run with its tolerance, and the conservation audit of every case must be PASS (or WARN when the spec allows). On FAIL read the line, change the model, the bounds or the budget, and call again with stage 'verify' or 'all'. Stage 'plan' only shows the plan.\n\
+- attest_model (former name certify_model) bundles model, results and manifest into a hash-signed evidence pack with the check sets named in check_set (default basic: tool identification, physics audit, reproducibility), also what the spec's verification.attest asks for; run it only on a model that passed. A pack and every verdict of synthesize_from_spec is a verification & validation benchmark report, not a regulatory certification or a substitute for independent physical testing and PE sign-off: say so when you summarize one to the user. \
+train_rom / predict_rom build and query a reduced-order model of a parametric model from samples or from the last DOE (from_doe): predictions are surrogate values, never report them as simulation results, and confirm a chosen design with run_study or promote_and_verify. \
+pkg_search / pkg_install find and install packages (libraries, materials, examples; use dry_run first); run_on_workers sends the cases of a saved model to omp-worker processes for long case lists.\n"
+    };
+}
+
+/// Parametric CAD/assemblies, unified materials & tables, post-processing, psychoacoustics,
+/// electronics thermal, wired control blocks, explicit integrators and 3D export: shared by both prompts.
+macro_rules! platform_tools_text {
+    () => {
+        "CAD, Materials/Tables, Post-Processing, Control, Thermal & 3D Export:\n\
+- Parametric CAD & Assemblies + Simulation Prep: author parts and assemblies in project.assemblies with cad_create_sketch (2D entities or DXF) -> cad_sketch_constraint (LM solver, DOF/residual) -> cad_add_feature (Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean) or cad_import_assembly (URDF, 3MF, STL, OBJ). Wire mates with cad_define_joint (17 joint families + limits/motor), audit mobility/over-constraints with cad_migrate_assembly_joints (Grübler DOF M), check clashes with cad_measure_interference, expose dimensions to CaseSetup via cad_expose_parameter, assign library materials via cad_assign_material, run prep via cad_prep (heal_mesh, defeature_solid, extract_midsurface, extract_beam_centerline, extract_fluid_volume), and convert to a live multibody model with cad_convert_to_model.\n\
+- Unified Materials & Lookup Tables: manage_materials (list_builtins for the material library (the built-in presets plus the materials of installed material packages), list, add_builtin (copies a library material and the tables it refers to into the model), add_custom with PropLaw/Sellmeier/Steinmetz, eval at T/freq/H/wavelength, assign_to_component) and manage_tables (list, add_1d, add_2d, import_csv 1d/2d_grid/scattered, eval with analytical gradient, from_doe from CaseResults). Expressions support mat(\"id\", \"prop\", T) and table(\"name\", x[, y[, z]]).\n\
+- Structural Post-Processing & Psychoacoustics: post_structural supports linearize_stress (ASME BPVC Sec. VIII Div. 2 membrane/bending/peak along SCL), combine_cases (Linear/SRSS/Abs/Min/Max), mac (MAC/COMAC/FRAC modal correlation), clt_laminate (Classical Laminate Theory ABD + Tsai-Wu/Hashin/Puck/MaxStress/MaxStrain FPF), and mesh_expr (derived expressions over FE mesh fields). analyze_psychoacoustics computes Zwicker loudness (method of ISO 532-1) (sone/phon), sharpness (acum), roughness (asper), fluctuation strength (vacil), ECMA-74 / tonal audibility / Aures tonality, A/C/Z-weighted SPL, optional time-varying loudness, EPNL, tachometric order tracking, H1/H2 FRF, and binaural KEMAR HRTF stereo WAV export.\n\
+- Electronics Compact Thermal, Control & Explicit Integrators: th_delphi models JEDEC 2-Resistor (junction/case/board) and 7-port DELPHI Star+Shunt IC thermal packages (and data-center macro components dc_rack_macro / dc_crac_macro / dc_perforated_tile_macro). Wired/wireless control blocks (ctl_sensor, ctl_actuator, ctl_gain, ctl_sum, ctl_math, ctl_filter, ctl_state_space, ctl_delay, ctl_rate_limit, ctl_saturate, ctl_relay, ctl_switch, ctl_mux, ctl_lut1d/2d/3d, ctl_state_machine, ctl_pid_gs, ctl_dq0, ctl_pll, ctl_grid_fault, ctl_wireless_tx/rx) wire on the control signal domain. Explicit multibody integrators in set_study: leapfrog (symplectic Verlet), euler_explicit (EulerExplicitII), euler_semi_implicit (symplectic Euler) for fast impact/contact/non-stiff transients. th_s2s_enclosure is a gray-diffuse surface-to-surface radiation enclosure (up to 16 surfaces: parallel plates, box or polygon list; ray-cast or closed-form view factors, exchange areas to each other and to the environment, optional solar load with shadowing); wire its heat interfaces s1..sN to Thermal Masses / Fixed Temperatures. Library-level (Rust) tools without components: omp::cfd::fwh (permeable-surface Ffowcs Williams-Hawkings, Farassat 1A, far-field pressure and spectra from CFD surface data), omp::cfd::spray (droplet transport on a frozen CFD velocity field with drag, d2-law evaporation, Finnie / Oka erosion maps) and omp::cfd::vof_fe (free-surface wall pressure to FE nodal loads).\n\
+- 3D Results Export: export_results supports csv, vtu, hdf5, touchstone, spice, plus glb (glTF 2.0 binary with vertex colormap, optional morph-target animation, KHR transmission / IOR / emissive and textures of the component materials), html3d (self-contained offline WebGL2 3D viewer) and usda (animated OpenUSD scene with UsdPreviewSurface materials and camera, for Omniverse / Blender / Houdini; works without results too).\n\
+- FMI / FMU: export_fmu writes a Transient model as a Co-Simulation FMU (FMI 2.0 or 3.0, path ending in .fmu): live controls ('Heater | P') become inputs, result channels ('Plant | temperature') outputs and case parameters parameters, so the model can be driven from Simulink, Modelica tools or Python (pyomp). Check inputs / outputs / params names in the reply; call run_study first when the model is new. The FMU needs the omp-fmu library, the reply says when it is missing. To use an FMU inside a model, add a ctl_fmu control block (FMU file, input / output variable names, start values 'name=value; ...' incl. String parameters; 'builtin:lag1' is a built-in test FMU) and wire its in1.. / out1.. like any signal block.\n"
     };
 }
 
@@ -132,7 +204,7 @@ pub const SERVER_INSTRUCTIONS: &str = concat!(
 OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chrono: rigid bodies, joints, \
 beams, shells, solids, shafts, hydraulics, vehicles, modal and frequency-domain studies, WBM acoustics; circuits, heat networks, gas dynamics and Cantera chemistry; \
 refrigeration and heat pump cycles with real refrigerants (ref_compressor loops through condensers / gas coolers, an expansion valve and evaporators; \
-R-134a, CO2, water, methane; heat interfaces to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
+R-134a, CO2, water, methane, R-290, R-600a, R-32, R-1234yf, R-1234ze(E), ammonia, R-410A, R-1233zd(E), R-1336mzz(Z), and the blends R-454B / R-454C / R-513A / R-515B with temperature glide (saturation temperatures are dew points); heat interfaces to thermal nodes, compressor shafts to motors; Transient runs are dynamic with pressure drops and equalization by default, compressor attribute model selects quasi-steady); \
 CFD with lattice Boltzmann (omp-lbm Protocol v3 via CubeCL wgpu or CUDA): cfd_domain boxes with wired cfd_body / cfd_rotor / cfd_inlet / cfd_probe / cfd_liquid / cfd_particles components \
 (a cfd_body follows a rigid body or a flexible FE part wired to its body interface; coupling simplified (voxelized rigid shape) or detailed \
 (immersed boundary, element-wise loads on FE nodes); cfd_domain fsi switches all objects), Transient study only, \
@@ -161,11 +233,19 @@ get_results gives more detail or time series. If a run fails, read the error and
     "\n",
     geom_text!(),
     "\n",
+    features_text!(),
+    "\n",
+    toolkit_text!(),
+    "\n",
     layout_text!(),
     "\n",
     subassembly_text!(),
     "\n",
     design_space_text!(),
+    "\n",
+    synthesis_text!(),
+    "\n",
+    platform_tools_text!(),
     "\n\
 Units are SI (m, kg, s, N, Pa, rad unless an attribute says otherwise, e.g. degrees for angles of orientation; a text with a unit such as \"20 mm\" is converted). \
 Functions of time can be numbers, \"sine(amp, freq_hz)\", objects like {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, {\"type\":\"ramp\",\"y0\":0,\"slope\":1} or tables [[t, y], …]. \
@@ -198,11 +278,19 @@ Functions of time: a number, \"sine(amp, freq_hz)\", {\"type\":\"step\",\"t0\":0
     "\n",
     geom_text!(),
     "\n",
+    features_text!(),
+    "\n",
+    toolkit_text!(),
+    "\n",
     layout_text!(),
     "\n",
     subassembly_text!(),
     "\n",
     design_space_text!(),
+    "\n",
+    synthesis_text!(),
+    "\n",
+    platform_tools_text!(),
     "\n\
 The user can attach images (a pasted screenshot of a model map or a result plot, a sketch, a datasheet or a drawing with dimensions) and files (PDF, text, CSV and other \
 data, source code) to a message. Text files arrive inline as <file name=\"...\"> blocks (cut at 200 kB with a note). Say what you read from an attachment, take dimensions and \

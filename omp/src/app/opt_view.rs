@@ -290,6 +290,17 @@ impl DesignSpaceView {
                     self.tab = t;
                 }
             }
+            if let Some(opt) = opt {
+                ui.separator();
+                if ui
+                    .button("3D Explorer")
+                    .on_hover_text("Open the live Design-Space Explorer window with a 3D GP response surface, interactive parameter sliders, and uncertainty overlay")
+                    .clicked()
+                {
+                    super::rom_explorer::load_from_opt(opt);
+                    super::rom_explorer::set_open(ui.ctx(), true);
+                }
+            }
         });
         ui.separator();
 
@@ -955,8 +966,8 @@ impl DesignSpaceView {
                         ui.label(RichText::new(get_name(a)).small().strong());
                         let [mut lo, mut hi] = self.pc_filters[a];
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut lo).speed(0.01).range(0.0..=hi).prefix("min "));
-                            ui.add(egui::DragValue::new(&mut hi).speed(0.01).range(lo..=1.0).prefix("max "));
+                            super::numfield::bounded_drag(ui, &mut lo, (0.0) as f64, (hi) as f64, |dv| dv.speed(0.01).prefix("min "));
+                            super::numfield::bounded_drag(ui, &mut hi, (lo) as f64, (1.0) as f64, |dv| dv.speed(0.01).prefix("max "));
                         });
                         self.pc_filters[a] = [lo.clamp(0.0, 1.0), hi.clamp(lo, 1.0)];
                     });

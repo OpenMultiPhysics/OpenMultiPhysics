@@ -71,10 +71,12 @@ pub enum Cat {
     Valvetrain,
     /// magnetics: 0D reluctance networks, 2D/axi and 3D magnetic FEA (`mag_*`)
     Magnetic,
+    /// liquid hydraulic and coolant networks: pipes, pumps, valves, cold plates, heat exchangers, water hammer (`hyd_*`)
+    Hydraulics,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 14] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Magnetic, Cat::Thermal, Cat::Gas, Cat::Valvetrain, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
+    pub const ALL: [Cat; 15] = [Cat::Rigid, Cat::Flexible, Cat::Connection, Cat::Boundary, Cat::Analysis, Cat::Vehicle, Cat::Electric, Cat::Magnetic, Cat::Thermal, Cat::Gas, Cat::Valvetrain, Cat::Hydraulics, Cat::Refrigeration, Cat::Chemistry, Cat::Cfd];
     pub fn name(self) -> &'static str {
         match self {
             Cat::Rigid => "Rigid bodies",
@@ -88,9 +90,10 @@ impl Cat {
             Cat::Thermal => "Heat transfer (lumped thermal network)",
             Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
             Cat::Chemistry => "Chemistry (Cantera)",
-            Cat::Cfd => "CFD (Lattice Boltzmann, omp-lbm)",
+            Cat::Cfd => "CFD (lattice Boltzmann and finite volume)",
             Cat::Refrigeration => "Refrigeration & heat pumps (real refrigerants, Cantera)",
             Cat::Valvetrain => "Valvetrain (cams, followers, springs, hydraulic and camless actuation)",
+            Cat::Hydraulics => "Liquid hydraulics & coolant loops (pipes, pumps, valves, water hammer)",
         }
     }
 }
@@ -122,6 +125,10 @@ pub enum Domain {
     Refrigerant,
     /// motion chain of a valvetrain (cam, follower, pushrod, rocker, valve, springs, valve lift to an engine cylinder)
     Valvetrain,
+    /// liquid line of a hydraulic or coolant network (pipes, pumps, valves, cold plates, tanks)
+    Liquid,
+    /// duct acoustic interface of the 1D transfer-matrix duct chain (`duct_*`: source, pipes, chambers, resonators, end)
+    Duct,
 }
 
 impl Domain {
@@ -139,6 +146,8 @@ impl Domain {
             Domain::Fluid => "CFD flow domain",
             Domain::Refrigerant => "refrigerant line",
             Domain::Valvetrain => "valvetrain (motion chain)",
+            Domain::Liquid => "liquid line",
+            Domain::Duct => "duct acoustic",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -155,6 +164,8 @@ impl Domain {
             Domain::Fluid => [70, 140, 235],
             Domain::Refrigerant => [40, 190, 160],
             Domain::Valvetrain => [190, 150, 90],
+            Domain::Liquid => [60, 110, 220],
+            Domain::Duct => [255, 130, 200],
         }
     }
 }
@@ -387,7 +398,7 @@ pub fn face_interface(face: &str) -> &'static str {
 pub const LOC_MODES: &[&str] = &["Auto (between parts)", "Absolute", "Relative to A", "Relative to B"];
 pub const AXIS_MODES: &[&str] = &["Absolute", "In A frame", "In B frame"];
 
-fn location_params(axis: bool, default_axis: [f64; 3]) -> Vec<ParamDef> {
+pub(crate) fn location_params(axis: bool, default_axis: [f64; 3]) -> Vec<ParamDef> {
     let mut p = vec![
         choice("loc_mode", "Location", "Placement", LOC_MODES, "Auto (between parts)").help(
             "Auto: at the finite element node if a beam or shell node is connected. Otherwise at the center of the overlap of the two parts' bounding boxes \
@@ -625,6 +636,48 @@ fn more_chrono() -> Vec<CompDef> {
             params: vec![num("max_gap", "Max. gap", "Main", "m", 0.01).help("nodes farther than this from the other surface are not tied")],
         },
         CompDef {
+            kind: "fe_rbe3",
+            name: "Distributing Coupling (RBE3)",
+            dim: Dim::D3,
+            cat: Cat::Connection,
+            also: &[Dim::D2],
+            icon: "⋔",
+            chrono: "ChLinkNodeSetFrame",
+            description: "Couples a face or connection area of an FE part (translational nodes: corotational / ANCF solids) to a reference body without stiffening it: the body follows the mean motion of the nodes, and a force F and moment M on it are distributed as f_i = (F + (J⁻¹M) × r_i)/n. Use it instead of a rigid attachment to introduce loads, joints or bolts into a face that must stay free to deform.",
+            interfaces: vec![interface("nodes", Mech, false, Left), interface("ref", Mech, false, Right)],
+            params: vec![],
+        },
+        CompDef {
+            kind: "fe_rbe2",
+            name: "Rigid Coupling (RBE2)",
+            dim: Dim::D3,
+            cat: Cat::Connection,
+            also: &[Dim::D2],
+            icon: "⊛",
+            chrono: "ChLinkNodeSetFrameRigid",
+            description: "Couples a face, edge or connection area of an FE part rigidly to a reference body: the nodes move with the body as points of it (translational nodes in position, beam / shell nodes also in rotation), so the face cannot deform. Use it for stiff load introductions, bolt spiders and rigid attachments; use RBE3 when the face must stay free to deform. Channels: reaction forces and moments on the reference body.",
+            interfaces: vec![interface("nodes", Mech, false, Left), interface("ref", Mech, false, Right)],
+            params: vec![text("cm", "Constrained components (CM)", "Main", "123456").help("Nastran CM digits in the axes of the reference body: 1-3 translations x, y, z, 4-6 rotations about x, y, z (nodes with rotations only: beams and shells)")],
+        },
+        CompDef {
+            kind: "bolt_pretension",
+            name: "Bolt Pretension",
+            dim: Dim::D3,
+            cat: Cat::Connection,
+            also: &[],
+            icon: "⊸",
+            chrono: "2 × ChLinkNodeSetFrame + ChLinkMotorLinearForce → ChLinkMotorLinearPosition",
+            description: "Pretension section of a solid bolt cut in two parts: the two cut faces are coupled by RBE3 to reference points, pulled together with the pretension force until the lock time, then held at the reached length (joint diagram: F_bolt = F_pre + Φ F_ext). Transient studies.",
+            interfaces: vec![interface("a", Mech, false, Left), interface("b", Mech, false, Right)],
+            params: vec![
+                num("force", "Pretension force", "Main", "N", 1e4),
+                func("fn", "Preload history (factor)", "Main", "t [s]", "-", FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.1, y1: 1.0 }),
+                num("t_lock", "Lock time", "Main", "s", 0.15),
+                vec3("axis", "Bolt axis (from side a to side b)", "Main", "-", [0.0, 0.0, 1.0]),
+                num("ref_mass", "Reference mass", "Advanced", "kg", 1e-3),
+            ],
+        },
+        CompDef {
             kind: "beam_sleeve",
             name: "Beam Sleeve (sliding outlet)",
             dim: Dim::D1,
@@ -742,12 +795,15 @@ pub const PHYSICS_3D: &[&str] = &[
     "Thermal (multiphysics)",
     "Thermo-elastic (multiphysics)",
     "Hyperelastic Neo-Hookean (multiphysics)",
+    "Hyperelastic Mooney-Rivlin (multiphysics)",
+    "Hyperelastic Ogden (multiphysics)",
+    "Elastoplastic J2 (multiphysics)",
     "Scalar field: heat conduction (Tetra 4_P)",
     "Scalar field: electrostatics (Tetra 4_P)",
 ];
 const PH_ELASTIC: &[&str] = &["Elastic (corotational / ANCF)"];
-const PH_MECH_MP: &[&str] = &["Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"];
-const PH_HAS_E: &[&str] = &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"];
+const PH_MECH_MP: &[&str] = &["Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)", "Elastoplastic J2 (multiphysics)"];
+const PH_HAS_E: &[&str] = &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Elastoplastic J2 (multiphysics)"];
 const PH_THERMAL: &[&str] = &["Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"];
 
 /// Help of the rolling / spinning friction coefficients of contact materials (ChContactMaterial::SetRollingFriction /
@@ -785,9 +841,11 @@ fn contact_params() -> Vec<ParamDef> {
 fn reduction_params() -> Vec<ParamDef> {
     vec![
         boolean("reduce", "Modal reduction (Chrono::Modal)", "Model reduction", false)
-            .help("Reduces the part with modal coordinates: connection-area nodes stay as boundary nodes, and all other nodes are replaced by modal coordinates."),
+            .help("Reduces the part with modal coordinates: connection-area nodes stay as boundary nodes, and all other nodes are replaced by modal coordinates. Chrono::Modal assumes six velocity coordinates per node, so it supports Euler, IGA and Timoshenko beams and Reissner shells; solids (3-DOF nodes), ANCF elements and field parts are refused. Both methods (Craig-Bampton and Herting) need the interfaces of the geometry as boundary nodes."),
         int("n_modes", "Retained modes", "Model reduction", 8).when("reduce", &["true"]),
-        choice("reduction", "Method", "Model reduction", &["Craig-Bampton", "Herting"], "Craig-Bampton").when("reduce", &["true"]),
+        choice("reduction", "Method", "Model reduction", &["Craig-Bampton", "Herting"], "Craig-Bampton")
+            .when("reduce", &["true"])
+            .help("Craig-Bampton: static constraint modes plus fixed-interface modes. Herting: static constraint modes plus free-interface (free-free) modes of the whole part, for parts that are free or lightly supported (needs at least 6 retained modes: the rigid-body modes)."),
     ]
 }
 
@@ -849,6 +907,7 @@ fn fe_parts() -> Vec<CompDef> {
     let mut p = vec![pd("element", "Element type", "Elements", ParamKind::DynChoice(elems_2d), Value::Choice("Reissner shell (4-node)".into()))];
     p.extend(vec![
         num("t", "Thickness", "Section", "m", 0.005),
+        text("layup", "Laminate layup (plies)", "Section", "").help("Plies from the bottom up, one per line: '<material> <thickness> [mm|um] <angle in deg>' (materials carbon_epoxy, e_glass_epoxy, nafems_r0031, custom:E1:E2:G12:nu12:rho; thickness in m; optional 'yield=<Pa> h=<Pa>'), or a stacking notation '[0/90]s carbon_epoxy 0.5 mm'. Angle 0 = along the element x axis. Empty: single layer from the Section / Material attributes. The laminate thickness replaces Thickness."),
         num("fiber", "Fiber angle", "Section", "deg", 0.0).when("material", &["Orthotropic"]),
         choice("material", "Material model", "Material", &["Isotropic", "Orthotropic"], "Isotropic"),
         num("E", "Young's modulus", "Material", "Pa", 7e10).when("material", &["Isotropic"]),
@@ -886,7 +945,7 @@ fn fe_parts() -> Vec<CompDef> {
     p.extend(vec![
         num("E", "Young's modulus", "Material", "Pa", 2.1e11).when("physics", PH_HAS_E),
         num("nu", "Poisson ratio", "Material", "-", 0.3).when("physics", PH_HAS_E),
-        num("rho", "Density", "Material", "kg/m³", 7800.0).when("physics", &["Elastic (corotational / ANCF)", "Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"]),
+        num("rho", "Density", "Material", "kg/m³", 7800.0).when("physics", &["Elastic (corotational / ANCF)", "Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)", "Elastoplastic J2 (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"]),
         num("beta", "Rayleigh β (stiffness)", "Material", "s", 1e-4).when("physics", PH_ELASTIC),
         num("ray_alpha", "Rayleigh α (mass)", "Material", "1/s", 0.0).when("physics", PH_ELASTIC).help("mass-proportional Rayleigh damping"),
         choice("plasticity", "Plasticity", "Plasticity", &["None", "J2 (von Mises)", "Drucker-Prager", "Drucker-Prager cap"], "None")
@@ -896,13 +955,36 @@ fn fe_parts() -> Vec<CompDef> {
         num("hardening_slope", "Hardening slope", "Plasticity", "Pa", 0.0).when("element", &["Hexa ANCF 3813_9"]),
         num("friction_angle", "Friction angle", "Plasticity", "deg", 10.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
         num("dilatancy", "Dilatancy angle", "Plasticity", "deg", 0.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
+        choice("dp_match", "Meaning of the yield stress", "Plasticity", &["Shear", "Compression", "Tension"], "Shear")
+            .when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"])
+            .help("Which test the Yield stress belongs to (linear Drucker-Prager cone √J2 + η·p = ξ·c with η = tan φ/√3, p = tr σ/3 positive in tension). Shear: ξ = 1/√3, the intercept q = √(3 J2) of the cone on the q axis (pure-shear strength c/√3, uniaxial compressive strength c/(1 − tan φ/3)). Compression: ξ = (1 − tan φ/3)/√3, so the uniaxial compressive strength is the Yield stress. Tension: ξ = (1 + tan φ/3)/√3, so the uniaxial tensile strength is the Yield stress."),
+        num("cap_beta", "Cap ratio β", "Plasticity", "-", 0.0)
+            .when("plasticity", &["Drucker-Prager cap"])
+            .help("Shape of the elliptical cap: its extent along the pressure axis relative to its height, (p − p_t + a)²/β² + J2/η² = a² with the cone apex pressure p_t = ξ·c/η and the hardening distance a. 0 selects 0.5·tan(friction angle) (cap eccentricity 0.5)."),
+        text("cap_hardening", "Cap hardening table", "Plasticity", "0:1e6, 0.02:2e6, 0.05:6e6")
+            .when("plasticity", &["Drucker-Prager cap"])
+            .help("Hydrostatic compression strength of the cap p_b [Pa] versus the plastic volumetric compaction α (> 0 when the soil compacts), as 'α:p_b' pairs separated by commas or lines, α increasing, at least two pairs; the first pair gives the initial cap position. The table is extrapolated linearly outside its range. The compaction hardens the cap: a(α) = (p_b + p_t)/(1 + β) is the distance between the cone apex and the cone-cap junction."),
+        num("sy", "Yield stress σ_y", "Plasticity", "Pa", 2.5e8).when("physics", &["Elastoplastic J2 (multiphysics)"]),
+        num("h_iso", "Isotropic hardening modulus", "Plasticity", "Pa", 0.0).when("physics", &["Elastoplastic J2 (multiphysics)"]).help("slope of the uniaxial yield stress vs. equivalent plastic strain"),
+        num("sigma_inf", "Saturation yield stress (Voce)", "Plasticity", "Pa", 2.5e8).when("physics", &["Elastoplastic J2 (multiphysics)"]).help("≤ σ_y: no Voce term"),
+        num("voce_delta", "Saturation rate (Voce)", "Plasticity", "-", 0.0).when("physics", &["Elastoplastic J2 (multiphysics)"]),
+        num("h_kin", "Kinematic hardening modulus", "Plasticity", "Pa", 0.0).when("physics", &["Elastoplastic J2 (multiphysics)"]).help("Prager linear kinematic hardening (Bauschinger effect); uniaxial plastic modulus = isotropic + kinematic"),
+        num("c10", "C10", "Material", "Pa", 4e5).when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)"]),
+        num("c01", "C01", "Material", "Pa", 1e5).when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)"]),
+        num("kappa", "Bulk modulus", "Material", "Pa", 5e7).when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_mu1", "Ogden μ1", "Material", "Pa", 6.3e5).when("physics", &["Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_a1", "Ogden α1", "Material", "-", 1.3).when("physics", &["Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_mu2", "Ogden μ2", "Material", "Pa", 1.2e3).when("physics", &["Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_a2", "Ogden α2", "Material", "-", 5.0).when("physics", &["Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_mu3", "Ogden μ3", "Material", "Pa", -1.0e4).when("physics", &["Hyperelastic Ogden (multiphysics)"]),
+        num("ogden_a3", "Ogden α3", "Material", "-", -2.0).when("physics", &["Hyperelastic Ogden (multiphysics)"]).help("terms with μ = 0 are ignored; every term needs μ·α > 0"),
         num("k", "Thermal conductivity", "Material", "W/(m·K)", 45.0).when("physics", PH_THERMAL),
         num("cp", "Specific heat", "Material", "J/(kg·K)", 460.0).when("physics", PH_THERMAL),
         num("alpha", "Thermal expansion", "Material", "1/K", 1.2e-5).when("physics", &["Thermo-elastic (multiphysics)"]),
         num("eps", "Permittivity", "Material", "F/m", 8.854e-12).when("physics", &["Scalar field: electrostatics (Tetra 4_P)"]),
         num("sigma", "Conductivity", "Material", "S/m", 0.0).when("physics", &["Scalar field: electrostatics (Tetra 4_P)"]).help("electrical conductivity of a leaky dielectric: free charge relaxes with τ = ε/σ (0: perfect insulator); regions with another ε or σ: Dielectric Region"),
         num("T0", "Initial temperature", "Initial state", "K", 293.0).when("physics", PH_THERMAL),
-        boolean("gravity", "Self weight (automatic gravity)", "Material", true).when("physics", &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)"]),
+        boolean("gravity", "Self weight (automatic gravity)", "Material", true).when("physics", &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)", "Elastoplastic J2 (multiphysics)"]),
     ]);
     p.extend(contact_params());
     let mut red = reduction_params();
@@ -923,7 +1005,7 @@ fn fe_parts() -> Vec<CompDef> {
         also: &[],
         icon: "◭",
         chrono: "ChMesh + ChElementTetraCorot_4|10 / ChElementHexaCorot_8|20 / ChElementHexaANCF_3813|3813_9|3843 / ChElementTetraCorot_4_P; ChFEModel* (multiphysics)",
-        description: "General solid part: boxes, spheres, cylinders, cones, tori and ellipsoids combined with boolean operations, imported STL/OBJ surfaces (CAD exports) or imported volume meshes; meshed with tetrahedra or hexahedra of order 1 or 2. Physics: elastic, thermal, thermo-elastic, hyperelastic or electrostatic.",
+        description: "General solid part: boxes, spheres, cylinders, cones, tori and ellipsoids combined with boolean operations, imported STL/OBJ surfaces (CAD exports) or imported volume meshes; meshed with tetrahedra or hexahedra of order 1 or 2. Physics: elastic, thermal, thermo-elastic, hyperelastic (Neo-Hookean, Mooney-Rivlin, Ogden), elastoplastic (J2 with isotropic / kinematic hardening) or electrostatic.",
         interfaces: vec![],
         params: p,
     });
@@ -1799,14 +1881,29 @@ fn build_library() -> Vec<CompDef> {
     ];
     v.extend(fe_parts());
     v.extend(more_chrono());
+    v.extend(crate::bearing::defs());
     v.extend(crate::wbm_link::defs());
+    v.extend(crate::acoustics1d::defs());
     v.extend(crate::circuit::defs());
     v.extend(crate::mag::defs::defs());
     v.extend(crate::thermal_net::defs());
+    v.extend(crate::delphi_dc::delphi_defs());
+    v.extend(crate::radiation::s2s_defs());
+    v.extend(crate::pde::field2d::defs());
+    v.extend(crate::pde::vibroacoustic_cavity::defs());
+    v.extend(crate::pde::fvm::model::defs());
+    v.extend(crate::pde::fvm::twofluid_model::defs());
+    v.extend(crate::pde::solid::model::defs());
     v.extend(crate::control::defs());
+    v.extend(crate::control_blocks::block_defs());
+    v.extend(crate::rom::couple::defs());
+    v.extend(crate::life::defs());
     v.extend(crate::gas::defs());
     v.extend(crate::refrig::defs());
     v.extend(crate::valvetrain::defs());
+    v.extend(crate::hydro::defs());
+    v.extend(crate::sensors::defs());
+    v.extend(crate::hyd::defs());
     v.extend(crate::chem::defs());
     v.extend(crate::cfd::defs());
     v.extend(crate::vehicle::defs());
@@ -1835,6 +1932,15 @@ pub fn def(kind: &str) -> Option<&'static CompDef> {
 pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
     if c.sub.is_some() {
         return crate::subassembly::interfaces(c);
+    }
+    if crate::delphi_dc::is_delphi(&c.kind) {
+        return crate::delphi_dc::delphi_interfaces(c);
+    }
+    if crate::radiation::is_s2s(&c.kind) {
+        return crate::radiation::s2s_interfaces(c);
+    }
+    if let Some(v) = crate::hyd::dynamic_interfaces(c) {
+        return v;
     }
     let mut v = def(&c.kind).map(|d| d.interfaces.clone()).unwrap_or_default();
     if let Some(g) = &c.geom {
@@ -1929,13 +2035,26 @@ impl Physics {
             Physics::Thermal => "Thermal",
         }
     }
-    /// Physics type from a (prefix of its) name, case-insensitive: "acoustic", "chem", "electric", "fluid", ...
+    /// Label of at most four letters for filter buttons ([`Physics::name`] stays the full name, for tooltips).
+    pub fn short(self) -> &'static str {
+        match self {
+            Physics::Acoustics => "Acou",
+            Physics::Chemistry => "Chem",
+            Physics::Electric => "Elec",
+            Physics::Cfd => "LBM",
+            Physics::Fluids => "Flu",
+            Physics::Magnetic => "Mag",
+            Physics::Mechanics => "Mech",
+            Physics::Thermal => "Ther",
+        }
+    }
+    /// Physics type from a (prefix of its) name or its short label, case-insensitive: "acoustic", "chem", "electric", "fluid", "lbm", ...
     pub fn parse(s: &str) -> Option<Physics> {
         let s = s.trim().to_lowercase();
         if s.is_empty() {
             return None;
         }
-        Physics::ALL.into_iter().find(|x| x.name().to_lowercase().starts_with(&s))
+        Physics::ALL.into_iter().find(|x| x.name().to_lowercase().starts_with(&s)).or_else(|| Physics::ALL.into_iter().find(|x| x.short().to_lowercase() == s))
     }
     pub fn icon(self) -> &'static str {
         match self {
@@ -1957,7 +2076,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "omp-lbm", "Gas network", "Magnetics solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "Duct acoustics", "omp-lbm", "Gas network", "Hydraulic network", "Magnetics solver", "PDE solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {
@@ -1993,8 +2112,26 @@ impl CompDef {
     /// carry all three of mechanics, thermal and electric (their physics attribute).
     pub fn physics(&self) -> Vec<Physics> {
         let k = self.kind;
+        if crate::pde::field2d::is_pde(k) {
+            return vec![Physics::Acoustics, Physics::Electric, Physics::Thermal];
+        }
+        if crate::pde::fvm::model::is_fvm(k) {
+            return vec![Physics::Cfd, Physics::Thermal];
+        }
+        if crate::pde::fvm::twofluid_model::is_twofluid(k) {
+            return vec![Physics::Cfd, Physics::Thermal];
+        }
+        if crate::pde::solid::model::is_solid(k) {
+            return crate::pde::solid::model::physics(k);
+        }
         if crate::wbm_link::is_wbm(k) || crate::wbm_link::is_acoustic(k) {
             return vec![Physics::Acoustics];
+        }
+        if crate::pde::vibroacoustic_cavity::is_cavity(k) {
+            return vec![Physics::Acoustics, Physics::Mechanics];
+        }
+        if crate::acoustics1d::is_acoustics1d(k) {
+            return if k == "rayl_radiator" { vec![Physics::Acoustics, Physics::Mechanics] } else { vec![Physics::Acoustics] };
         }
         if THERMAL_KINDS.contains(&k) || crate::thermal_net::is_thermal(k) {
             return vec![Physics::Thermal];
@@ -2033,6 +2170,14 @@ impl CompDef {
             let mut v = vec![Physics::Mechanics];
             if matches!(k, "vt_hydraulic" | "vt_actuator") {
                 v.push(Physics::Fluids);
+            }
+            v.sort();
+            return v;
+        }
+        if crate::hyd::is_hyd(k) {
+            let mut v = vec![Physics::Fluids, Physics::Thermal];
+            if self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
+                v.push(Physics::Mechanics);
             }
             v.sort();
             return v;

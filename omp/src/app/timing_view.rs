@@ -569,16 +569,16 @@ impl TimingView {
         ui.label(RichText::new("Logic Thresholds").strong());
         egui::Grid::new("timing_thresh").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("V_DD [V]");
-            ui.add(egui::DragValue::new(&mut self.vdd).speed(0.05).range(-99.0..=100.0));
+            super::numfield::bounded_drag(ui, &mut self.vdd, (-99.0) as f64, (100.0) as f64, |dv| dv.speed(0.05));
             ui.end_row();
             ui.label("V_SS [V]");
-            ui.add(egui::DragValue::new(&mut self.vss).speed(0.05).range(-100.0..=99.0));
+            super::numfield::bounded_drag(ui, &mut self.vss, (-100.0) as f64, (99.0) as f64, |dv| dv.speed(0.05));
             ui.end_row();
             ui.label("V_IL / span");
-            ui.add(egui::DragValue::new(&mut self.vil_frac).speed(0.01).range(0.05..=0.49));
+            super::numfield::bounded_drag(ui, &mut self.vil_frac, (0.05) as f64, (0.49) as f64, |dv| dv.speed(0.01));
             ui.end_row();
             ui.label("V_IH / span");
-            ui.add(egui::DragValue::new(&mut self.vih_frac).speed(0.01).range(0.51..=0.95));
+            super::numfield::bounded_drag(ui, &mut self.vih_frac, (0.51) as f64, (0.95) as f64, |dv| dv.speed(0.01));
             ui.end_row();
         });
         if self.vdd <= self.vss + 1e-3 {
@@ -1227,7 +1227,7 @@ impl TimingView {
                 if tr.top() < viewport.top() {
                     tr = tr.translate(Vec2::new(0.0, viewport.top() - tr.top() + 2.0));
                 }
-                painter.rect_filled(tr, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 242) });
+                painter.rect_filled(tr, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(23, 23, 23, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 242) });
                 painter.rect_stroke(tr, CornerRadius::same(4), Stroke::new(1.0, wall), StrokeKind::Inside);
                 painter.galley(tr.min + Vec2::splat(6.0), g, tc);
             }

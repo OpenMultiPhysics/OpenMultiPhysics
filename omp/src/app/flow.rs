@@ -561,7 +561,7 @@ impl FlowView {
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(246, 247, 249) };
+        let bg = if dark { Color32::from_gray(25) } else { Color32::from_rgb(246, 247, 249) };
         let tc = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
         let wall = if dark { Color32::from_gray(150) } else { Color32::from_gray(70) };
         painter.rect_filled(rect, 0.0, bg);
@@ -1182,7 +1182,7 @@ impl FlowView {
         }
         for (ei, (eg, (r, lines, cut))) in l.ecus.iter().zip(ecu_boxes.iter()).enumerate() {
             let (fnt, lh) = (ecu_font.clone(), ecu_font.size * 1.25);
-            painter.rect_filled(*r, CornerRadius::same(5), if dark { Color32::from_rgb(30, 36, 46) } else { Color32::from_rgb(232, 238, 248) });
+            painter.rect_filled(*r, CornerRadius::same(5), if dark { Color32::from_gray(36) } else { Color32::from_rgb(232, 238, 248) });
             painter.rect_stroke(*r, CornerRadius::same(5), Stroke::new(if self.extra_comp == Some((false, ei)) { 2.5 } else { 1.5 }, Color32::from_rgb(150, 120, 230)), StrokeKind::Outside);
             painter.text(r.left_top() + Vec2::new(7.0, 4.0), Align2::LEFT_TOP, format!("ECU {}", eg.comp), fnt.clone(), Color32::from_rgb(170, 140, 255));
             for (i, t) in lines.iter().enumerate() {
@@ -1306,7 +1306,7 @@ impl FlowView {
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(246, 247, 249) };
+        let bg = if dark { Color32::from_gray(25) } else { Color32::from_rgb(246, 247, 249) };
         let tc = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
         let wall = if dark { Color32::from_gray(150) } else { Color32::from_gray(70) };
         painter.rect_filled(rect, 0.0, bg);
@@ -1666,7 +1666,7 @@ fn clamped_tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: b
     if r.top() < rect.top() {
         r = r.translate(Vec2::new(0.0, rect.top() - r.top() + 4.0));
     }
-    painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 240) });
+    painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(23, 23, 23, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 240) });
     painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall), StrokeKind::Inside);
     painter.galley(r.min + Vec2::splat(6.0), g, tc);
 }

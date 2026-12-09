@@ -504,7 +504,7 @@ impl FieldView {
             }
             ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
             let mut deg = self.phase.to_degrees();
-            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ").max_decimals(2)).changed() {
+            if super::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
                 self.phase = deg.to_radians();
                 self.animate = false;
             }

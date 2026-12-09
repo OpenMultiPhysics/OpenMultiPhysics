@@ -806,7 +806,7 @@ impl ChemView {
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("search species…"));
         ui.horizontal(|ui| {
             ui.label("show top");
-            ui.add(egui::DragValue::new(&mut self.top_n).range(1..=40)).on_hover_text("Number of species drawn: the largest by their peak value among those matching the search");
+            super::numfield::bounded_drag(ui, &mut self.top_n, (1) as f64, (40) as f64, |dv| dv).on_hover_text("Number of species drawn: the largest by their peak value among those matching the search");
             ui.checkbox(&mut self.no_inert, "no N2, Ar").on_hover_text("Leave the inert gases out of the automatic selection");
         });
         let mass = self.mass && self.mass_ok(results, on);
@@ -1651,7 +1651,7 @@ fn draw_graph(ui: &mut egui::Ui, g: &PathGraph, thr: f64, labels: bool, search: 
         }
     }
     // nodes
-    let base = if dark { Color32::from_rgb(46, 50, 58) } else { Color32::from_rgb(232, 236, 242) };
+    let base = if dark { Color32::from_gray(50) } else { Color32::from_rgb(232, 236, 242) };
     let accent = Color32::from_rgb(86, 156, 236);
     let q = search.trim().to_lowercase();
     for v in 0..n {

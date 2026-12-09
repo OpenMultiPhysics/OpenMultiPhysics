@@ -671,7 +671,7 @@ impl NozzleView {
         let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
         let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), avail_h), Sense::click_and_drag());
         let rect = resp.rect;
-        let ground = if dark { Color32::from_rgb(28, 30, 36) } else { Color32::from_rgb(238, 239, 242) };
+        let ground = if dark { Color32::from_gray(31) } else { Color32::from_rgb(238, 239, 242) };
         painter.rect_filled(rect, 0.0, ground);
 
         let cross = f.dim3 && self.slice_mode == SliceMode::CrossSection;
@@ -818,7 +818,7 @@ impl NozzleView {
         // fixed-position color bar inside rect
         let bar_h = (rect.height() - 60.0).clamp(60.0, 200.0);
         let bar = Rect::from_min_size(Pos2::new(rect.right() - 82.0, rect.top() + 26.0), Vec2::new(14.0, bar_h));
-        let bg_bar = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
+        let bg_bar = if dark { Color32::from_rgba_unmultiplied(23, 23, 23, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
         painter.rect_filled(Rect::from_min_max(bar.min - Vec2::new(6.0, 8.0), Pos2::new(rect.right() - 4.0, bar.bottom() + 22.0)), 4.0, bg_bar);
         let nseg = 64;
         for s in 0..nseg {

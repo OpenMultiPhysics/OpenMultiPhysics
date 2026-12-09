@@ -667,7 +667,7 @@ impl EngineView {
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.cycle, CycleSel::Number, "cycle no.");
             let max = self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
-            if ui.add(egui::DragValue::new(&mut self.number).range(1..=max)).changed() {
+            if super::numfield::bounded_drag(ui, &mut self.number, (1) as f64, (max) as f64, |dv| dv).changed() {
                 self.cycle = CycleSel::Number;
             }
         });

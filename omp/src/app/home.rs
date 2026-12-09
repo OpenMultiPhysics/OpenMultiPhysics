@@ -334,7 +334,7 @@ impl OmpApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
-                ui.label(RichText::new("Working models to run as they are or adapt: pick a physics, then a problem type.").weak().size(14.0));
+                ui.label(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity and problem type.").weak().size(14.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
@@ -362,7 +362,7 @@ impl OmpApp {
                         if n == 0 {
                             continue;
                         }
-                        let r = chip(ui, self.examples.physics == Some(p), Some(icons::physics(p)), &format!("{} ({n})", p.name())).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
+                        let r = chip(ui, self.examples.physics == Some(p), Some(icons::physics(p)), &format!("{} ({n})", p.short())).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
                         if r.clicked() {
                             self.examples.physics = Some(p);
                             self.examples.topic = None;
@@ -375,19 +375,74 @@ impl OmpApp {
             }
         });
         ui.add_space(4.0);
-        // tier 2: problem types of the selected physics, alphabetically in a menu
-        let mut topics = omp::demos::topics_in(&demos, phys.unwrap_or(&[]), if phys.is_some() { self.examples.physics } else { None });
-        topics.sort_by_key(|t| t.0.to_lowercase());
+        // dimension and complexity filters (kept in the egui memory, not saved)
+        let fid = egui::Id::new("examples_filters");
+        let mut xf: ExFilters = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
+        let sel_phys = if phys.is_some() { self.examples.physics } else { None };
+        let phys_ok = |i: usize| sel_phys.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Dimension").weak()));
+            if chip(ui, xf.dim.is_none(), None, "All").clicked() {
+                xf.dim = None;
+            }
+            for dim in ["0D", "1D", "2D", "3D"] {
+                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)).count();
+                if n == 0 && xf.dim != Some(dim) {
+                    continue;
+                }
+                if chip(ui, xf.dim == Some(dim), None, &format!("{dim} ({n})")).on_hover_text(format!("Examples with a {dim} part (a model can combine several dimensions, e.g. 0D+3D)")).clicked() {
+                    xf.dim = if xf.dim == Some(dim) { None } else { Some(dim) };
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Complexity").weak()));
+            if chip(ui, xf.cx.is_none(), None, "All").clicked() {
+                xf.cx = None;
+            }
+            for cx in omp::demos::Complexity::ALL {
+                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))).count();
+                if n == 0 && xf.cx != Some(cx) {
+                    continue;
+                }
+                let tip = match cx {
+                    omp::demos::Complexity::Simple => "One concept, few components, usually an analytic check",
+                    omp::demos::Complexity::Intermediate => "A realistic single-domain model or a small coupling",
+                    omp::demos::Complexity::Advanced => "Coupled multiphysics, control, uncertainty or optimization studies, large models",
+                };
+                if chip(ui, xf.cx == Some(cx), None, &format!("{} ({n})", cx.name())).on_hover_text(tip).clicked() {
+                    xf.cx = if xf.cx == Some(cx) { None } else { Some(cx) };
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(fid, xf));
+        ui.add_space(4.0);
+        // tier 2: categories (problem types) of the examples that pass the other filters, alphabetically in a menu
+        // ("Applications", the real-world systems, first)
+        let pass_other = |i: usize, d: &omp::demos::Demo| phys_ok(i) && passes_chips(d, &xf);
+        let mut topics: Vec<(&'static str, usize)> = vec![];
+        for (i, d) in demos.iter().enumerate() {
+            if !pass_other(i, d) {
+                continue;
+            }
+            match topics.iter_mut().find(|t| t.0 == d.topic) {
+                Some(t) => t.1 += 1,
+                None => topics.push((d.topic, 1)),
+            }
+        }
+        topics.sort_by_key(|t| (t.0 != "Applications", t.0.to_lowercase()));
         if self.examples.topic.is_some_and(|t| !topics.iter().any(|x| x.0 == t)) {
             self.examples.topic = None;
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Problem type").weak()));
+            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Category").weak()));
             let total: usize = topics.iter().map(|t| t.1).sum();
             let current = match self.examples.topic {
                 Some(t) => format!("{t} ({})", topics.iter().find(|x| x.0 == t).map_or(0, |x| x.1)),
-                None => format!("All problem types ({total})"),
+                None => format!("All categories ({total})"),
             };
             let mut atoms = egui::Atoms::new(icons::atom_sized(ic::MENU, 15.0));
             atoms.push_right(RichText::new(current));
@@ -408,18 +463,19 @@ impl OmpApp {
                     }
                 });
             });
-            r.response.on_hover_text("Filter the examples by problem type");
-            if self.examples.topic.is_some() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Show all problem types").clicked() {
+            r.response.on_hover_text("Filter the examples by category (problem type or application)");
+            if self.examples.topic.is_some() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Show all categories").clicked() {
                 self.examples.topic = None;
             }
         });
         if searching {
-            ui.label(RichText::new("The search narrows the selected physics and problem type.").small().weak());
+            ui.label(RichText::new("The search narrows the selected filters; it looks into name, category, id, description and physics.").small().weak());
         }
         ui.add_space(10.0);
         // the examples that pass the filters, grouped by topic in alphabetical order (as in the menu)
         let f = self.examples.filter.trim().to_lowercase();
-        let sel_phys = if phys.is_some() { self.examples.physics } else { None };
+        // model descriptions are read in the background together with the physics groups
+        let descs = omp::demos::demo_descriptions_ready();
         let phys_names = |i: usize| -> String { phys.and_then(|v| v.get(i)).map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
         let mut order: Vec<&'static str> = vec![];
         for d in &demos {
@@ -427,16 +483,15 @@ impl OmpApp {
                 order.push(d.topic);
             }
         }
-        order.sort_by_key(|t| t.to_lowercase());
+        order.sort_by_key(|t| (*t != "Applications", t.to_lowercase()));
         let mut list: Vec<usize> = (0..demos.len())
             .filter(|i| {
                 let d = &demos[*i];
-                // the text search is one more filter on top of the physics and problem type selection
-                let text_ok = !searching || d.name.to_lowercase().contains(&f) || d.id.to_lowercase().contains(&f) || d.chrono.to_lowercase().contains(&f) || d.topic.to_lowercase().contains(&f) || phys_names(*i).contains(&f);
-                text_ok && sel_phys.is_none_or(|p| phys.is_some_and(|v| v[*i].contains(&p))) && self.examples.topic.is_none_or(|t| t == d.topic)
+                example_matches(d, &xf, phys_ok(*i), self.examples.topic, &f, || phys_names(*i), descs.and_then(|v| v.get(*i)).map(|t| t.as_str()))
             })
             .collect();
-        list.sort_by_key(|i| order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0));
+        // by category, then from simple to advanced, then by name
+        list.sort_by_key(|i| (order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0), demos[*i].complexity, demos[*i].name.to_lowercase()));
         // details of the selected example on the right, the list on the left
         let full = ui.available_width();
         egui::Panel::right("ex_detail")
@@ -465,7 +520,7 @@ impl OmpApp {
                     }
                     ui.add_space(10.0);
                     ui.label(RichText::new(d.name).size(20.0).strong().color(ui.visuals().strong_text_color()));
-                    ui.label(RichText::new(format!("{} · {}", d.dim, d.topic)).weak());
+                    ui.label(RichText::new(format!("{} · {} · {}", d.dim, d.topic, d.complexity.name())).weak());
                     if let Some(v) = phys.and_then(|v| v.get(sel)) {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -486,7 +541,10 @@ impl OmpApp {
                         ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
                         ui.add_space(4.0);
                     }
-                    ui.label(desc);
+                    // description: markdown, links go to the documentation (picked up by the app each frame)
+                    if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), &desc) {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("omp_doc_nav"), link));
+                    }
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
                     ui.add_space(16.0);
@@ -504,7 +562,7 @@ impl OmpApp {
                     ui.add_space(2.0);
                     last = d.topic;
                 }
-                let r = example_row(ui, &self.examples, *i, w, d.name, &format!("{} · {}", d.dim, d.topic), self.examples.selected == *i);
+                let r = example_row(ui, &self.examples, *i, w, d.name, &format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()), self.examples.selected == *i);
                 if r.clicked() {
                     self.examples.selected = *i;
                 }
@@ -623,6 +681,36 @@ fn action_card(ui: &mut egui::Ui, size: egui::Vec2, icon: Icon, title: &str, sub
     p.galley(pos2(x0, y0), g1, Color32::PLACEHOLDER);
     p.galley(pos2(x0, y0 + h1 + 4.0), g2, Color32::PLACEHOLDER);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(sub)
+}
+
+/// Dimension and complexity filters of the example library (kept in the egui memory).
+#[derive(Clone, Copy, Default)]
+struct ExFilters {
+    /// "0D" .. "3D" (None: all)
+    dim: Option<&'static str>,
+    cx: Option<omp::demos::Complexity>,
+}
+
+/// Whether a model passes the dimension and complexity chips (`None`: no restriction).
+fn passes_chips(d: &omp::demos::Demo, xf: &ExFilters) -> bool {
+    xf.dim.is_none_or(|x| d.has_dim(x)) && xf.cx.is_none_or(|c| c == d.complexity)
+}
+
+/// Whether example `d` is listed: it passes the physics chip (`phys_ok`), the dimension and complexity chips, the
+/// category `topic` (None: all), and the text search `query`, which is trimmed and lower case (empty: no search) and
+/// is looked for in name, id, Chrono demo, category, dimensions, complexity, physics (`phys_names`, lower case, computed
+/// only when needed) and the lower-case model description `desc`.
+fn example_matches(d: &omp::demos::Demo, xf: &ExFilters, phys_ok: bool, topic: Option<&str>, query: &str, phys_names: impl Fn() -> String, desc: Option<&str>) -> bool {
+    let text_ok = query.is_empty()
+        || d.name.to_lowercase().contains(query)
+        || d.id.to_lowercase().contains(query)
+        || d.chrono.to_lowercase().contains(query)
+        || d.topic.to_lowercase().contains(query)
+        || d.dim.to_lowercase().contains(query)
+        || d.complexity.name().to_lowercase().contains(query)
+        || phys_names().contains(query)
+        || desc.is_some_and(|t| t.contains(query));
+    text_ok && phys_ok && passes_chips(d, xf) && topic.is_none_or(|t| t == d.topic)
 }
 
 /// Pill-shaped filter toggle of the example library.
@@ -832,5 +920,151 @@ mod tests {
         assert_eq!(super::civil_from_days(0), (1970, 1, 1));
         assert_eq!(super::civil_from_days(20_819), (2027, 1, 1));
         assert_eq!(super::civil_from_days(19_782), (2024, 2, 29));
+    }
+
+    fn demo(dim: &'static str, complexity: omp::demos::Complexity) -> omp::demos::Demo {
+        omp::demos::Demo { id: "t", dim, topic: "T", name: "Test", chrono: "", complexity, build: || omp::model::Project::default() }
+    }
+
+    fn entry(id: &'static str, dim: &'static str, topic: &'static str, name: &'static str, chrono: &'static str, cx: omp::demos::Complexity) -> omp::demos::Demo {
+        omp::demos::Demo { id, dim, topic, name, chrono, complexity: cx, build: || omp::model::Project::default() }
+    }
+
+    fn pass(d: &omp::demos::Demo, xf: &super::ExFilters, phys_ok: bool, topic: Option<&str>, query: &str, phys: &str, desc: Option<&str>) -> bool {
+        super::example_matches(d, xf, phys_ok, topic, query, || phys.to_string(), desc)
+    }
+
+    const NONE: super::ExFilters = super::ExFilters { dim: None, cx: None };
+
+    #[test]
+    fn no_query_and_no_chip_lists_everything() {
+        use omp::demos::Complexity::*;
+        for cx in [Simple, Intermediate, Advanced] {
+            assert!(pass(&entry("a", "3D", "Topic", "Name", "", cx), &NONE, true, None, "", "", None));
+        }
+    }
+
+    #[test]
+    fn search_looks_into_every_text_field() {
+        use omp::demos::Complexity::Advanced;
+        let d = entry("el_buck_conv", "0D+3D", "Power Electronics", "Buck Converter", "ChDemoBuck", Advanced);
+        // name, id, Chrono demo, category, dimensions and complexity, the query being lower case
+        for q in ["buck conv", "el_buck", "chdemobuck", "power elec", "0d+3d", "adv"] {
+            assert!(pass(&d, &NONE, true, None, q, "", None), "`{q}` should match");
+        }
+        // physics and description come from the models
+        assert!(pass(&d, &NONE, true, None, "electrical", "mechanics electrical", None));
+        assert!(pass(&d, &NONE, true, None, "ripple", "", Some("output ripple of the converter")));
+        assert!(!pass(&d, &NONE, true, None, "ripple", "mechanics", None), "no description yet: nothing to find");
+        assert!(!pass(&d, &NONE, true, None, "gearbox", "mechanics", Some("output ripple")));
+    }
+
+    #[test]
+    fn physics_text_is_only_computed_when_the_other_fields_do_not_match() {
+        use omp::demos::Complexity::Simple;
+        let d = entry("id", "1D", "Topic", "Pendulum", "", Simple);
+        let calls = std::cell::Cell::new(0);
+        let m = super::example_matches(&d, &NONE, true, None, "pend", || { calls.set(calls.get() + 1); String::new() }, None);
+        assert!(m);
+        assert_eq!(calls.get(), 0);
+        let m = super::example_matches(&d, &NONE, true, None, "zzz", || { calls.set(calls.get() + 1); String::new() }, None);
+        assert!(!m);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn dimension_and_complexity_chips_narrow_the_list() {
+        use omp::demos::Complexity::{Advanced, Simple};
+        let mixed = entry("m", "0D+3D", "T", "Mixed", "", Simple);
+        let flat = entry("f", "2D", "T", "Flat", "", Advanced);
+        let dim3 = super::ExFilters { dim: Some("3D"), cx: None };
+        assert!(pass(&mixed, &dim3, true, None, "", "", None) && !pass(&flat, &dim3, true, None, "", "", None));
+        let adv = super::ExFilters { dim: None, cx: Some(Advanced) };
+        assert!(!pass(&mixed, &adv, true, None, "", "", None) && pass(&flat, &adv, true, None, "", "", None));
+        // both chips must hold
+        let both = super::ExFilters { dim: Some("0D"), cx: Some(Advanced) };
+        assert!(!pass(&mixed, &both, true, None, "", "", None) && !pass(&flat, &both, true, None, "", "", None));
+        let both = super::ExFilters { dim: Some("0D"), cx: Some(Simple) };
+        assert!(pass(&mixed, &both, true, None, "", "", None));
+    }
+
+    #[test]
+    fn physics_chip_and_category_narrow_the_list() {
+        use omp::demos::Complexity::Simple;
+        let d = entry("id", "3D", "Contact", "Box", "", Simple);
+        assert!(!pass(&d, &NONE, false, None, "", "", None), "outside the selected physics");
+        assert!(pass(&d, &NONE, true, Some("Contact"), "", "", None));
+        assert!(!pass(&d, &NONE, true, Some("Gears"), "", "", None));
+    }
+
+    /// The text search is one more filter on top of the chips and the category, not a replacement.
+    #[test]
+    fn search_narrows_the_selected_filters() {
+        use omp::demos::Complexity::Simple;
+        let d = entry("id", "3D", "Contact", "Box", "", Simple);
+        let dim2 = super::ExFilters { dim: Some("2D"), cx: None };
+        assert!(!pass(&d, &dim2, true, None, "box", "", None), "the name matches but the dimension chip does not");
+        assert!(!pass(&d, &NONE, true, Some("Gears"), "box", "", None));
+        assert!(!pass(&d, &NONE, false, None, "box", "", None));
+        assert!(pass(&d, &NONE, true, Some("Contact"), "box", "", None));
+    }
+
+    #[test]
+    fn chip_predicate_alone() {
+        use omp::demos::Complexity::Intermediate;
+        let d = entry("id", "1D+2D", "T", "N", "", Intermediate);
+        assert!(super::passes_chips(&d, &NONE));
+        assert!(super::passes_chips(&d, &super::ExFilters { dim: Some("2D"), cx: Some(Intermediate) }));
+        assert!(!super::passes_chips(&d, &super::ExFilters { dim: Some("3D"), cx: None }));
+    }
+
+    #[test]
+    fn filters_start_unrestricted() {
+        let f = super::ExFilters::default();
+        assert!(f.dim.is_none() && f.cx.is_none());
+    }
+
+    /// The dimension chip of the example library tests `has_dim` against each of "0D" .. "3D": a
+    /// model of mixed dimensions (`0D+3D`) belongs to each of its parts and to no other.
+    #[test]
+    fn dimension_filter_matches_each_part_of_a_mixed_model() {
+        let d = demo("0D+3D", omp::demos::Complexity::Simple);
+        assert!(d.has_dim("0D") && d.has_dim("3D"));
+        assert!(!d.has_dim("1D") && !d.has_dim("2D"));
+        let d = demo("2D", omp::demos::Complexity::Simple);
+        assert!(d.has_dim("2D") && !d.has_dim("3D") && !d.has_dim("0D"));
+        // a prefix or a padded entry is not a different dimension
+        let d = demo("1D + 2D", omp::demos::Complexity::Simple);
+        assert!(d.has_dim("1D") && d.has_dim("2D"));
+        assert!(!d.has_dim("D") && !d.has_dim("1") && !d.has_dim(""));
+    }
+
+    #[test]
+    fn complexity_levels_are_ordered_and_named() {
+        use omp::demos::Complexity::{Advanced, Intermediate, Simple};
+        assert!(Simple < Intermediate && Intermediate < Advanced);
+        assert_eq!(omp::demos::Complexity::ALL, [Simple, Intermediate, Advanced]);
+        let names: Vec<&str> = omp::demos::Complexity::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["Simple", "Intermediate", "Advanced"]);
+    }
+
+    /// What the filters and the text search read from the registry: every example is reachable
+    /// through the dimension chips and the complexity chips (the counts of the chips add up),
+    /// has a category, a name and a unique id.
+    #[test]
+    fn registry_entries_are_reachable_by_every_filter() {
+        let demos = omp::demos::demos();
+        assert!(!demos.is_empty());
+        let mut ids = std::collections::BTreeSet::new();
+        for d in &demos {
+            assert!(ids.insert(d.id), "duplicate example id {}", d.id);
+            assert!(!d.name.trim().is_empty() && !d.topic.trim().is_empty(), "{}: empty name or category", d.id);
+            let dims: Vec<&str> = d.dim.split('+').map(str::trim).collect();
+            assert!(!dims.is_empty() && dims.iter().all(|x| ["0D", "1D", "2D", "3D"].contains(x)), "{}: dim `{}` is not a join of 0D..3D", d.id, d.dim);
+            assert!(["0D", "1D", "2D", "3D"].iter().any(|x| d.has_dim(x)), "{}: no dimension chip shows it", d.id);
+            assert!(omp::demos::Complexity::ALL.contains(&d.complexity));
+        }
+        let by_cx: usize = omp::demos::Complexity::ALL.iter().map(|c| demos.iter().filter(|d| d.complexity == *c).count()).sum();
+        assert_eq!(by_cx, demos.len(), "the complexity chips partition the examples");
     }
 }

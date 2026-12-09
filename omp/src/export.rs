@@ -63,6 +63,8 @@ pub enum ExportFormat {
     VtkHdf,
     Touchstone,
     Spice,
+    Glb,
+    Html3d,
 }
 
 impl ExportFormat {
@@ -74,6 +76,8 @@ impl ExportFormat {
             "hdf5" | "vtkhdf" | "h5" => Some(Self::VtkHdf),
             "touchstone" | "ts" | "s1p" | "s2p" | "snp" => Some(Self::Touchstone),
             "spice" | "cir" | "sp" | "net" | "netlist" => Some(Self::Spice),
+            "glb" | "gltf" => Some(Self::Glb),
+            "html" | "html3d" | "viewer" => Some(Self::Html3d),
             _ => None,
         }
     }
@@ -92,6 +96,8 @@ impl ExportFormat {
             Self::VtkHdf => "hdf5",
             Self::Touchstone => "touchstone",
             Self::Spice => "spice",
+            Self::Glb => "glb",
+            Self::Html3d => "html3d",
         }
     }
 
@@ -103,6 +109,8 @@ impl ExportFormat {
             Self::VtkHdf => "vtkhdf",
             Self::Touchstone => "s1p",
             Self::Spice => "cir",
+            Self::Glb => "glb",
+            Self::Html3d => "html",
         }
     }
 
@@ -299,23 +307,22 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
             }
         }
 
-        // 3. Modal table
+        // 3. Modal table (buckling: the load factor λ, dimensionless, without damping or effective mass)
         if opts.include_modes && !r.modes.is_empty() {
+            let buck = r.kind == StudyKind::Buckling;
             if opts.include_header_comments {
-                out.push_str("# modes\n");
+                out.push_str(if buck { "# buckling modes\n" } else { "# modes\n" });
             }
-            out.push_str("mode,frequency [Hz],damping,eff_mass_x [kg],eff_mass_y [kg],eff_mass_z [kg]\n");
-            for (mi, m) in r.modes.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "{},{},{},{},{},{}",
-                    mi + 1,
-                    m.freq,
-                    m.damping,
-                    m.eff_mass[0],
-                    m.eff_mass[1],
-                    m.eff_mass[2]
-                );
+            if buck {
+                out.push_str("mode,load factor λ\n");
+                for (mi, m) in r.modes.iter().enumerate() {
+                    let _ = writeln!(out, "{},{}", mi + 1, m.freq);
+                }
+            } else {
+                out.push_str("mode,frequency [Hz],damping,eff_mass_x [kg],eff_mass_y [kg],eff_mass_z [kg]\n");
+                for (mi, m) in r.modes.iter().enumerate() {
+                    let _ = writeln!(out, "{},{},{},{},{},{}", mi + 1, m.freq, m.damping, m.eff_mass[0], m.eff_mass[1], m.eff_mass[2]);
+                }
             }
             out.push('\n');
             wrote_any = true;
@@ -405,7 +412,7 @@ pub fn export_csv(path: &Path, results: &[CaseResult], case: Option<usize>, opts
 /// Which field source inside a [`CaseResult`] to export to VTK `.vtu`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VtkSource {
-    /// Automatically pick the richest available spatial field (`Fe` -> `Mag3d` -> `Mag2d` -> `Cfd` -> `Field`).
+    /// Automatically pick the richest available spatial field (`Fe` -> `Mag3d` -> `Mag2d` -> `Cfd` -> `Field` -> `Pde`).
     #[default]
     Auto,
     /// Structural / multiphysics / thermal / electrostatic FE meshes (`CaseResult::visuals` + `frames`).
@@ -418,6 +425,8 @@ pub enum VtkSource {
     Cfd,
     /// Generic 3D complex harmonic fields (WBM acoustics / harmonic magnetics, `CaseResult::fields`).
     Field,
+    /// 2D finite-element PDE node fields (`pde_field_2d`, `CaseResult::pde_fields`): one frame per time step, mode or frequency.
+    Pde,
 }
 
 impl VtkSource {
@@ -429,6 +438,7 @@ impl VtkSource {
             "mag2d" | "mag" | "magnetics" | "axi" => Some(Self::Mag2d),
             "cfd" | "flow" | "lbm" => Some(Self::Cfd),
             "field" | "fields" | "wbm" | "acoustics" => Some(Self::Field),
+            "pde" | "pde_field" | "pde2d" | "pde_field_2d" => Some(Self::Pde),
             _ => None,
         }
     }
@@ -762,6 +772,7 @@ fn build_fe_vtk(res: &CaseResult, frame_opt: Option<usize>, domain: &Option<Stri
     let has_scalar = !snap.field.is_empty() && parts.iter().any(|p| matches!(p.src, NodeSrc::Global) && p.scalar);
     let has_stress = parts.iter().any(|p| p.stress.and_then(|si| snap.stress.get(si)).is_some_and(|v| !v.is_empty()));
     let has_efield = parts.iter().any(|p| p.efield.and_then(|ei| snap.efield.get(ei)).is_some_and(|v| !v.is_empty()));
+    let has_plastic = parts.iter().any(|p| p.stress.and_then(|si| snap.plastic.get(si)).is_some_and(|v| !v.is_empty()));
 
     let mut grid = VtkGrid::default();
     let mut disp_vec: Vec<f32> = vec![];
@@ -770,6 +781,7 @@ fn build_fe_vtk(res: &CaseResult, frame_opt: Option<usize>, domain: &Option<Stri
     let mut scalar_vals: Vec<f32> = vec![];
     let mut stress_vals: Vec<f32> = vec![];
     let mut efield_vals: Vec<f32> = vec![];
+    let mut plastic_vals: Vec<f32> = vec![];
     let mut part_ids: Vec<i32> = vec![];
     let mut offset: i32 = 0;
 
@@ -824,6 +836,9 @@ fn build_fe_vtk(res: &CaseResult, frame_opt: Option<usize>, domain: &Option<Stri
                 if has_efield {
                     efield_vals.push(part_efield.and_then(|e| e.get(ei).copied()).unwrap_or(0.0));
                 }
+                if has_plastic {
+                    plastic_vals.push(part.stress.and_then(|si| snap.plastic.get(si)).and_then(|e| e.get(ei).copied()).unwrap_or(0.0));
+                }
             }
         } else {
             for seg in part.lines {
@@ -841,6 +856,9 @@ fn build_fe_vtk(res: &CaseResult, frame_opt: Option<usize>, domain: &Option<Stri
                 }
                 if has_efield {
                     efield_vals.push(0.0);
+                }
+                if has_plastic {
+                    plastic_vals.push(0.0);
                 }
             }
         }
@@ -861,6 +879,9 @@ fn build_fe_vtk(res: &CaseResult, frame_opt: Option<usize>, domain: &Option<Stri
     }
     if has_stress {
         grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_Pa".into(), n_comp: 1, data: stress_vals });
+    }
+    if has_plastic {
+        grid.cell_f32.push(VtkArrayF32 { name: "equivalent_plastic_strain".into(), n_comp: 1, data: plastic_vals });
     }
     if has_efield {
         grid.cell_f32.push(VtkArrayF32 { name: "electric_field_mag_Vm".into(), n_comp: 1, data: efield_vals });
@@ -1259,6 +1280,41 @@ fn build_cfd_vtk(dom: &DomainViz, frame_opt: Option<usize>) -> Result<(VtkGrid, 
     Ok((grid, fr.t, note))
 }
 
+fn pde_usable(f: &crate::pde::field2d::PdeFieldViz) -> bool {
+    !f.frames.is_empty() && !f.tris.is_empty() && f.nodes.len() >= 3 && f.frames.iter().all(|fr| fr.values.len() == f.nodes.len())
+}
+
+/// One frame (time step, mode or frequency) of a 2D PDE node field on its display triangles; the
+/// frame value is the time [s], the mode number or the frequency [Hz] by `PdeFieldViz::axis`.
+fn build_pde_vtk(fld: &crate::pde::field2d::PdeFieldViz, frame: Option<usize>) -> Result<(VtkGrid, f64, String), String> {
+    if !pde_usable(fld) {
+        return Err(format!("PDE field '{}' has no mesh or values", fld.comp));
+    }
+    let fi = frame.unwrap_or(0).min(fld.frames.len() - 1);
+    let fr = &fld.frames[fi];
+    let mut grid = VtkGrid { points: fld.nodes.iter().map(|p| [p[0], p[1], 0.0]).collect(), ..Default::default() };
+    let n = fld.nodes.len() as u32;
+    let mut offset = 0i32;
+    for tri in fld.tris.iter().filter(|t| t.iter().all(|&i| i < n)) {
+        for &i in tri {
+            grid.connectivity.push(i as i32);
+        }
+        offset += 3;
+        grid.offsets.push(offset);
+        grid.types.push(VTK_TRIANGLE);
+    }
+    let name = if fld.field.is_empty() { "u".to_string() } else { sanitize_vtk_name(&fld.field) };
+    grid.point_f32.push(VtkArrayF32 { name, n_comp: 1, data: fr.values.clone() });
+    let what = match fld.axis.as_str() {
+        "t" => format!("t = {} s", crate::model::fmt_num(fr.t)),
+        "mode" => format!("mode {}", fr.t as i64),
+        "f" => format!("f = {} Hz", crate::model::fmt_num(fr.t)),
+        _ => "static".to_string(),
+    };
+    let note = format!("2D PDE field '{}: {}' [{}] ({} nodes, {} tris, frame {}/{}, {})", fld.comp, fld.field, fld.unit, grid.points.len(), grid.types.len(), fi + 1, fld.frames.len(), what);
+    Ok((grid, fr.t, note))
+}
+
 fn build_field_result_vtk(fld: &FieldResult, freq_opt: Option<usize>) -> Result<(VtkGrid, f64, String), String> {
     if fld.verts.is_empty() || fld.tris.is_empty() || fld.values.is_empty() {
         return Err(format!("field '{}' has no mesh or values", fld.name));
@@ -1344,7 +1400,10 @@ pub(crate) fn resolve_vtk_source(res: &CaseResult, opts: &VtkOptions) -> Result<
     {
         return Ok(VtkSource::Field);
     }
-    Err("this case result contains no spatial FE, magnetics, CFD, or 3D acoustic/harmonic fields to export as VTK".into())
+    if res.pde_fields.iter().any(|f| pde_usable(f) && domain_matches(&opts.domain, &f.comp)) {
+        return Ok(VtkSource::Pde);
+    }
+    Err("this case result contains no spatial FE, magnetics, CFD, PDE, or 3D acoustic/harmonic fields to export as VTK".into())
 }
 
 pub(crate) fn vtk_frame_count(res: &CaseResult, src: VtkSource, domain: &Option<String>) -> usize {
@@ -1374,6 +1433,7 @@ pub(crate) fn vtk_frame_count(res: &CaseResult, src: VtkSource, domain: &Option<
             .find(|f| !f.values.is_empty() && !f.tris.is_empty() && (domain_matches(domain, &f.comp) || domain_matches(domain, &f.name)))
             .map(|f| f.values.len())
             .unwrap_or(0),
+        VtkSource::Pde => res.pde_fields.iter().find(|f| pde_usable(f) && domain_matches(domain, &f.comp)).map(|f| f.frames.len()).unwrap_or(0),
         VtkSource::Auto => 0,
     }
 }
@@ -1412,6 +1472,14 @@ pub(crate) fn build_vtk_grid_for(res: &CaseResult, src: VtkSource, frame: Option
                 .find(|f| !f.values.is_empty() && !f.tris.is_empty() && (domain_matches(domain, &f.comp) || domain_matches(domain, &f.name)))
                 .ok_or_else(|| "no matching 3D complex field in this case result".to_string())?;
             build_field_result_vtk(fld, frame)
+        }
+        VtkSource::Pde => {
+            let fld = res
+                .pde_fields
+                .iter()
+                .find(|f| pde_usable(f) && domain_matches(domain, &f.comp))
+                .ok_or_else(|| "no matching 2D PDE field in this case result".to_string())?;
+            build_pde_vtk(fld, frame)
         }
         VtkSource::Auto => unreachable!(),
     }
@@ -2820,7 +2888,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
     if opts.include_analysis {
         out.push_str("\n* --- Study analysis ---\n");
         match proj.study.kind {
-            StudyKind::Static | StudyKind::Modal => {
+            StudyKind::Static | StudyKind::Modal | StudyKind::Buckling => {
                 out.push_str(".OP\n");
             }
             StudyKind::Transient => {
@@ -2882,6 +2950,45 @@ pub fn export_spice(path: &Path, project: &Project, opts: &SpiceOptions) -> Resu
     })
 }
 
+/// Writes a binary glTF 2.0 (`.glb`) 3D scene for one case result.
+pub fn export_glb(
+    path: &Path,
+    results: &[CaseResult],
+    case: Option<usize>,
+    opts: &crate::gltf_export::GlbOptions,
+) -> Result<ExportSummary, String> {
+    let r = select_case(results, case)?;
+    let bytes = crate::gltf_export::export_glb_file(path, r, opts)?;
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::Glb,
+        bytes,
+        records: 1,
+        note: format!("glTF 2.0 binary 3D scene ({bytes} bytes)"),
+        extra_files: vec![],
+    })
+}
+
+/// Writes a self-contained offline WebGL2 HTML 3D viewer embedding the case's `.glb` scene.
+pub fn export_html3d(
+    path: &Path,
+    title: &str,
+    results: &[CaseResult],
+    case: Option<usize>,
+    opts: &crate::gltf_export::GlbOptions,
+) -> Result<ExportSummary, String> {
+    let r = select_case(results, case)?;
+    let bytes = crate::gltf_export::export_html3d_file(path, title, r, opts)?;
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::Html3d,
+        bytes,
+        records: 1,
+        note: format!("Self-contained WebGL2 HTML 3D viewer ({bytes} bytes)"),
+        extra_files: vec![],
+    })
+}
+
 // --------------------------------------------------------------------------- unit tests
 
 #[cfg(test)]
@@ -2938,8 +3045,10 @@ mod tests {
             vehicles: vec![],
             cfd: None,
             nozzle_fields: vec![],
+            pde_fields: vec![],
             mag: None,
             mag_3d: None,
+            audit: None,
         }
     }
 
@@ -3003,6 +3112,7 @@ mod tests {
             stress: Some(0),
             scalar: false,
             efield: None,
+            line_radius: 0.0,
         });
         res.frames.push(Snapshot { t: 0.0, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], stress: vec![vec![0.0]], ..Default::default() });
         res.frames.push(Snapshot { t: 0.1, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.01], [0.0, 1.0, 0.02]], stress: vec![vec![1.5e7]], ..Default::default() });

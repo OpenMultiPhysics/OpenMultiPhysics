@@ -66,7 +66,7 @@ fn owner_of(c: &crate::model::Component, interface: &str) -> Option<Owner> {
         }
         _ => match pdef.domain {
             Domain::Shaft => Owner::Shaft,
-            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Magnetic | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => Owner::Vehicle,
+            Domain::Vehicle | Domain::Acoustic | Domain::Electric | Domain::Magnetic | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain | Domain::Liquid | Domain::Duct => Owner::Vehicle,
             Domain::Mech => Owner::Body,
         },
     })
@@ -518,6 +518,7 @@ fn component_damping_active(c: &crate::model::Component) -> bool {
     match c.kind.as_str() {
         "tsda" | "rsda" | "torsion_spring" | "elastic_gear" => num(c, "c").is_some_and(|v| v > 0.0),
         "bushing" => num(c, "ct").is_some_and(|v| v > 0.0) || num(c, "cr").is_some_and(|v| v > 0.0),
+        "bearing_rolling" | "bearing_journal" => true,
         "fe_line" | "fe_shell" | "fe_solid" => {
             num(c, "beta").is_some_and(|v| v > 0.0)
                 || num(c, "alpha").is_some_and(|v| v > 0.0)
@@ -525,6 +526,235 @@ fn component_damping_active(c: &crate::model::Component) -> bool {
                 || num(c, "damping").is_some_and(|v| v > 0.0)
         }
         _ => false,
+    }
+}
+
+/// Stable-step data of an FE part for explicit time integration (leapfrog, semi-implicit Euler).
+struct ExplicitFe {
+    /// smallest element size h [m]
+    h: Option<f64>,
+    /// elastic wave speed used by the estimate [m/s] (rod speed √(E/ρ); solids: dilatational speed c_p)
+    wave: Option<f64>,
+    /// estimated stable step of the undamped part [s] (central difference: 2/ω_max)
+    dt0: Option<f64>,
+    /// how dt0 was estimated, for the message
+    rule: &'static str,
+    /// stiffness-proportional damping coefficient (Rayleigh β or ANCF damping) [s]
+    beta: f64,
+    /// smallest lumped nodal mass [kg]
+    node_mass: Option<f64>,
+}
+
+/// Explicit stability estimate of an FE part. The undamped limit of the central-difference rule is dt ≤ 2/ω_max with
+/// ω_max ≈ 2·c/ℓ for a mesh of smallest element size h: lines, trusses and Euler / Timoshenko beams ℓ = h, c = √(E/ρ);
+/// corotational Tetra 4 / Hexa 8 ℓ = 0.8·h, c = c_p = √(E(1−ν)/((1+ν)(1−2ν)ρ)); other solids ℓ = 0.5·h, c_p; ANCF beams and
+/// shells ℓ = 0.5·min(h, t) with c = √(E/ρ). These are estimates: use a margin. With stiffness-proportional damping β the
+/// highest mode has ζ = β·ω_max/2 and the limit becomes dt ≤ (2/ω)(√(1+ζ²) − ζ), see [`damped_stable_step`].
+fn explicit_fe_estimate(p: &Project, c: &crate::model::Component) -> Option<ExplicitFe> {
+    let el = choice(c, "element");
+    let ms = c.geom.as_ref().and_then(|g| p.geometry(g.asset_id)).and_then(|a| a.mesh_spec.as_ref());
+    // a mesh preset chooses the sizes from the geometry when the part is meshed: the stored ones are then not the mesh's
+    let preset = ms.is_some_and(|m| m.preset.is_some());
+    let size = ms.map(|m| m.size).or_else(|| num(c, "size")).filter(|_| !preset);
+    let min_size = ms.map(|m| m.min_size).or_else(|| num(c, "min_size"));
+    let h = size.map(|s| min_size.filter(|m| *m > 0.0).map_or(s, |m| m.min(s))).filter(|h| *h > 0.0);
+    let pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+    let (wave, len, rule, beta, node_mass): (Option<f64>, Option<f64>, &'static str, f64, Option<f64>) = match c.kind.as_str() {
+        "fe_line" => {
+            if el == "Spring-damper" {
+                return None;
+            }
+            let ancf_beam = el == "ANCF beam 3243" || el == "ANCF beam 3333";
+            let wave = pos(num(c, "E")).zip(pos(num(c, "rho"))).map(|(e, r)| (e / r).sqrt());
+            let (area, thick) = if matches!(el.as_str(), "ANCF cable" | "Truss bar") {
+                let d = num(c, "d").unwrap_or(0.01);
+                (std::f64::consts::PI * d * d / 4.0, d)
+            } else if choice(c, "section") == "Circular" {
+                let d = num(c, "wy").unwrap_or(0.02);
+                (std::f64::consts::PI * d * d / 4.0, d)
+            } else {
+                let (wy, wz) = (num(c, "wy").unwrap_or(0.02), num(c, "wz").unwrap_or(0.02));
+                (wy * wz, wy.min(wz))
+            };
+            let len = if ancf_beam { h.map(|h| 0.5 * h.min(thick)) } else if el == "ANCF cable" { h.map(|h| 0.5 * h) } else { h };
+            let rule = if ancf_beam { "ANCF beam: 0.5·min(h, t)/c" } else if el == "ANCF cable" { "ANCF cable: 0.5·h/c" } else { "line element: h/c" };
+            let beta = num(c, if ancf_beam { "damping" } else { "beta" }).unwrap_or(0.0);
+            let m = pos(num(c, "rho")).zip(h).map(|(r, h)| r * area * h / 2.0);
+            (wave, len, rule, beta, m)
+        }
+        "fe_shell" => {
+            let e = if choice(c, "material") == "Orthotropic" {
+                ["Ex", "Ey", "Gxy"].iter().filter_map(|k| num(c, k)).fold(0.0, f64::max)
+            } else {
+                num(c, "E").unwrap_or(0.0)
+            };
+            let wave = pos(Some(e)).zip(pos(num(c, "rho"))).map(|(e, r)| (e / r).sqrt());
+            let t = num(c, "t").unwrap_or(0.005);
+            let ancf = el.starts_with("ANCF shell");
+            let len = if ancf { h.map(|h| 0.5 * h.min(t)) } else { h };
+            let rule = if ancf { "ANCF shell: 0.5·min(h, t)/c" } else { "shell element: h/c" };
+            let beta = num(c, if ancf { "damping" } else { "beta" }).unwrap_or(0.0);
+            let m = pos(num(c, "rho")).zip(h).map(|(r, h)| r * t * h * h / 4.0);
+            (wave, len, rule, beta, m)
+        }
+        "fe_solid" => {
+            if choice(c, "physics") != "Elastic (corotational / ANCF)" {
+                return None;
+            }
+            let nu = num(c, "nu").unwrap_or(0.3).clamp(0.0, 0.499);
+            let wave = pos(num(c, "E")).zip(pos(num(c, "rho"))).map(|(e, r)| (e * (1.0 - nu) / ((1.0 + nu) * (1.0 - 2.0 * nu) * r)).sqrt());
+            let corot_linear = el == "Tetra 4 (corotational)" || el == "Hexa 8 (corotational)";
+            let len = h.map(|h| if corot_linear { 0.8 * h } else { 0.5 * h });
+            let rule = if corot_linear { "linear solid: 0.8·h/c_p" } else { "higher-order / ANCF solid: 0.5·h/c_p" };
+            let m = pos(num(c, "rho")).zip(h).map(|(r, h)| r * h * h * h / 8.0);
+            (wave, len, rule, num(c, "beta").unwrap_or(0.0), m)
+        }
+        _ => return None,
+    };
+    let dt0 = wave.zip(len).map(|(w, l)| l / w);
+    Some(ExplicitFe { h, wave, dt0, rule, beta, node_mass })
+}
+
+/// Stable step of the central-difference rule with stiffness-proportional damping β on a mode of undamped limit `dt0`
+/// (ω = 2/dt0, ζ = β·ω/2): dt ≤ (2/ω)(√(1+ζ²) − ζ) = dt0/(√(1+ζ²) + ζ), which tends to dt0²/(2β) for β ≫ dt0.
+fn damped_stable_step(dt0: f64, beta: f64) -> f64 {
+    let z = beta / dt0;
+    dt0 / ((1.0 + z * z).sqrt() + z)
+}
+
+/// Model-check notes for Transient studies with an explicit integrator (leapfrog, explicit Euler, semi-implicit Euler):
+/// explicit Euler is unstable for oscillation, the step against the FE stability estimates, stiffness-proportional damping,
+/// and penalty constraints of the diagonal lumping. All are warnings.
+fn explicit_integration_checks(p: &Project, out: &mut Vec<Issue>) {
+    let st = &p.study;
+    if st.kind != StudyKind::Transient || !(4..=6).contains(&st.integrator.code()) {
+        return;
+    }
+    let fmt = crate::model::fmt_num;
+    let mut warn = |c: Option<u32>, m: String| out.push(Issue { error: false, comp: c, conn: None, msg: m });
+    let is_fe = |c: &crate::model::Component| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid");
+    // joints, constraints and springs: connections between mechanical interfaces (force elements are no penalty rows)
+    let is_link = |c: &crate::model::Component| {
+        library::def(&c.kind).is_some_and(|d| matches!(d.cat, Cat::Connection) && d.interfaces.iter().filter(|i| i.domain == Domain::Mech).count() >= 1)
+    };
+    let is_force_elem = |c: &crate::model::Component| matches!(c.kind.as_str(), "tsda" | "rsda" | "bushing");
+    let names = |v: &[String]| -> String {
+        let mut s = v.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > 4 {
+            s.push_str(&format!(" and {} more", v.len() - 4));
+        }
+        s
+    };
+
+    // (a) explicit Euler is unconditionally unstable for undamped oscillation
+    if st.integrator == crate::model::Integrator::EulerExplicitII {
+        let osc: Vec<String> = p.components.iter().filter(|c| is_fe(c) || is_link(c)).map(|c| c.name.clone()).collect();
+        if !osc.is_empty() {
+            warn(None, format!(
+                "Run Setup → integrator: explicit Euler is unconditionally unstable for undamped oscillation, so FE parts, springs and joints ({}) gain energy at any step. Use Leapfrog or semi-implicit Euler",
+                names(&osc)
+            ));
+        }
+    }
+
+    // (b), (c) FE parts: step against the stable-step estimate, stiffness-proportional damping
+    if st.dt > 0.0 {
+        for c in p.components.iter().filter(|c| is_fe(c)) {
+            let Some(e) = explicit_fe_estimate(p, c) else { continue };
+            let id = Some(c.id);
+            match e.dt0 {
+                Some(dt0) => {
+                    let (h, w) = (e.h.unwrap_or(0.0), e.wave.unwrap_or(0.0));
+                    if st.dt > dt0 {
+                        warn(id, format!(
+                            "the step dt = {} s is above the estimated explicit stability limit ≈ {} s of this FE part ({}; smallest element h = {} m, wave speed {} m/s): the explicit run will probably diverge. Use dt ≲ {} s, a coarser mesh or a softer / heavier material (the estimate is approximate: keep a margin)",
+                            fmt(st.dt), fmt(dt0), e.rule, fmt(h), fmt(w), fmt(0.8 * dt0)
+                        ));
+                    } else if e.beta > 0.0 {
+                        let dtd = damped_stable_step(dt0, e.beta);
+                        if st.dt > dtd {
+                            warn(id, format!(
+                                "stiffness-proportional damping β = {} s (Rayleigh β / ANCF damping) limits the explicit step of this FE part to ≈ {} s (undamped limit ≈ {} s, damped limit (2/ω)(√(1+ζ²)−ζ) with ζ = β·ω/2): dt = {} s will probably diverge. Set β = 0 for explicit runs (or use a step ≲ {} s)",
+                                fmt(e.beta), fmt(dtd), fmt(dt0), fmt(st.dt), fmt(0.8 * dtd)
+                            ));
+                        }
+                    }
+                }
+                None if e.beta > 0.0 => {
+                    warn(id, format!(
+                        "stiffness-proportional damping β = {} s (Rayleigh β / ANCF damping) lowers the explicit stable step to ≈ 2/(β·ω_max²) once β·ω_max ≫ 1, far below the undamped limit h/c: set β = 0 for explicit runs",
+                        fmt(e.beta)
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+
+    // (d) diagonal lumping: constraints act as penalties (ck, cr), which are bound by the lightest mass they hold
+    if st.explicit_lumping && st.explicit_ck.is_finite() {
+        let ck = if st.explicit_ck > 0.0 { st.explicit_ck } else { 1000.0 };
+        let linked = |id: u32| {
+            p.connections
+                .iter()
+                .filter_map(|k| if k.a.comp == id { p.comp(k.b.comp) } else if k.b.comp == id { p.comp(k.a.comp) } else { None })
+                .collect::<Vec<&crate::model::Component>>()
+        };
+        // (what holds, the parts whose masses it acts on)
+        let mut pen: Vec<(String, Vec<&crate::model::Component>)> = vec![];
+        for c in &p.components {
+            if is_link(c) && !is_force_elem(c) {
+                pen.push((c.name.clone(), linked(c.id)));
+            } else if c.kind == "fixed_support" {
+                let all = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().all(|k| flag(c, k));
+                let l = linked(c.id);
+                if l.iter().any(|x| x.kind == "body") || (!all && l.iter().any(|x| is_fe(x))) {
+                    pen.push((c.name.clone(), l));
+                }
+            } else if is_fe(c) {
+                // node-to-body attachment: an FE part wired to a rigid body
+                let l: Vec<_> = linked(c.id).into_iter().filter(|x| x.kind == "body").collect();
+                if !l.is_empty() {
+                    pen.push((c.name.clone(), std::iter::once(c).chain(l).collect()));
+                }
+            }
+        }
+        if !pen.is_empty() {
+            let who: Vec<String> = pen.iter().map(|(n, _)| n.clone()).collect();
+            // lightest estimable mass the penalties act on: given-mass bodies, lumped FE node masses
+            let mut m_min: Option<(f64, String)> = None;
+            for (_, parts) in &pen {
+                for x in parts {
+                    let m = if x.kind == "body" {
+                        (choice(x, "mass_mode") != "From density").then(|| num(x, "mass")).flatten()
+                    } else if is_fe(x) {
+                        explicit_fe_estimate(p, x).and_then(|e| e.node_mass)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = m.filter(|m| *m > 0.0)
+                        && m_min.as_ref().is_none_or(|(a, _)| m < *a)
+                    {
+                        m_min = Some((m, x.name.clone()));
+                    }
+                }
+            }
+            match m_min {
+                Some((m, part)) if st.dt > 0.0 => {
+                    let bound = 4.0 * m / (st.dt * st.dt);
+                    if ck > bound {
+                        warn(None, format!(
+                            "Run Setup → diagonal mass lumping: the penalty stiffness ck = {} N/m is above the explicit stability limit 4·m/dt² ≈ {} N/m of the lightest constrained mass ({} kg, {part}) at dt = {} s, so the penalty constraints ({}) will probably diverge. Rotational rows act with ck/4 N·m/rad on far smaller inertias and need a still smaller ck, while ck must stay ≫ the stiffness it holds. Lower ck or the step",
+                            fmt(ck), fmt(bound), fmt(m), fmt(st.dt), names(&who)
+                        ));
+                    }
+                }
+                _ => warn(None, format!(
+                    "Run Setup → diagonal mass lumping: with the mass lumped, the constraints ({}) act as penalties of stiffness ck = {} N/m (rotational rows ck/4 N·m/rad). ck must be ≫ the stiffness it holds (accuracy) and < 4·m/dt² for the lightest mass or inertia it acts on (stability): rotational rows need a much smaller ck than translations. Fully fixed nodes and node sets are exact and need no penalty",
+                    names(&who), fmt(ck)
+                )),
+            }
+        }
     }
 }
 
@@ -733,7 +963,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                     out,
                     None,
                     format!(
-                        "Run Setup: absolute Newton tolerance {} is very loose and terminates iterations early, causing artificial stiction/damping and residual errors on small motions; use 0 (default 1e-3 for HHT/Newmark) or 1e-4–1e-6",
+                        "Run Setup: absolute Newton tolerance {} is very loose and terminates iterations early, causing artificial stiction/damping and residual errors on small motions; use 0 (default 1e-3 for HHT/Newmark, 1e-6 for Euler implicit) or 1e-4–1e-6",
                         crate::model::fmt_sci(st.tol)
                     ),
                 );
@@ -742,7 +972,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                     out,
                     None,
                     format!(
-                        "Run Setup: absolute Newton tolerance {} is rarely reached by FEA stiffness conditioning and forces every step to run all {} Newton iterations; use 0 (default 1e-3) or 1e-6–1e-4",
+                        "Run Setup: absolute Newton tolerance {} is rarely reached by FEA stiffness conditioning and forces every step to run all {} Newton iterations; use 0 (default 1e-3 for HHT/Newmark, 1e-6 for Euler implicit) or 1e-6–1e-4",
                         crate::model::fmt_sci(st.tol),
                         st.max_iters
                     ),
@@ -797,6 +1027,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                     || crate::cfd::defs::is_cfd(&c.kind)
                     || crate::thermal_net::is_thermal(&c.kind)
                     || crate::chem::is_chem(&c.kind)
+                    || crate::acoustics1d::is_acoustics1d(&c.kind)
                 {
                     continue;
                 }
@@ -848,6 +1079,9 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
             let reason = match c.kind.as_str() {
                 "fe_solid" if choice(c, "physics") == "Hyperelastic Neo-Hookean (multiphysics)" => {
                     Some("hyperelastic Neo-Hookean material requires nonlinear iterations")
+                }
+                "fe_solid" if matches!(choice(c, "physics").as_str(), "Elastoplastic J2 (multiphysics)" | "Hyperelastic Mooney-Rivlin (multiphysics)" | "Hyperelastic Ogden (multiphysics)") => {
+                    Some("J2 plasticity / hyperelasticity requires nonlinear iterations")
                 }
                 "fe_solid" if choice(c, "element") == "Hexa ANCF 3813_9" && choice(c, "plasticity") != "None" => {
                     Some("elastoplasticity requires nonlinear load-stepping")
@@ -1286,6 +1520,17 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             } else if n.connected(c.id, a) && n.connected(c.id, b) && n.same_group(c.id, a, b) {
                 err(&mut out, id, "both sides are connected to the same part".into());
             }
+            // RBE3 and bolt pretension couple FE nodes: an unconnected side would act on ground
+            if matches!(def.kind, "fe_rbe3" | "fe_rbe2" | "bolt_pretension") {
+                for interface in [a, b] {
+                    if !n.connected(c.id, interface) {
+                        err(&mut out, id, format!("interface '{interface}' must be connected (to {})", if matches!(def.kind, "fe_rbe3" | "fe_rbe2") { "a face of an FE part ('nodes') and a rigid body ('ref')" } else { "a cut face of an FE solid part" }));
+                    }
+                }
+                if def.kind == "bolt_pretension" && p.study.kind == StudyKind::Static {
+                    warn(&mut out, id, "in a Static study the bolt pretension only applies the preload at t = 0 (the lock transition needs a Transient study)".into());
+                }
+            }
             for interface in [a, b] {
                 for o in n.owners(p, c.id, interface) {
                     if let Owner::Set { scalar: true, .. } = o {
@@ -1297,7 +1542,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
             // a constraint between two immovable parts has no effect: no Chrono link is created and its channels read 0
-            if !["tsda", "rsda", "bushing", "hydraulic_actuator"].contains(&def.kind) && !n.same_group(c.id, a, b) {
+            if !["tsda", "rsda", "bushing", "hydraulic_actuator", "bearing_rolling", "bearing_journal"].contains(&def.kind) && !n.same_group(c.id, a, b) {
                 if let (Some(x), Some(y)) = (immovable_end(p, &n, c, a), immovable_end(p, &n, c, b)) {
                     let what = match (x, y) {
                         (Some(u), Some(v)) => Some(format!("two fixed parts ('{u}' and '{v}')")),
@@ -1309,7 +1554,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     }
                 }
             }
-            let body_only = ["tsda", "rsda", "bushing", "gear_3d", "pulley", "screw", "rack_pinion", "hydraulic_actuator", "rev_sph", "rev_trans", "universal", "point_line", "point_plane", "oldham", "rev_prismatic", "align"];
+            let body_only = ["tsda", "rsda", "bushing", "bearing_rolling", "bearing_journal", "gear_3d", "pulley", "screw", "rack_pinion", "hydraulic_actuator", "rev_sph", "rev_trans", "universal", "point_line", "point_plane", "oldham", "rev_prismatic", "align"];
             if body_only.contains(&def.kind) {
                 for interface in [a, b] {
                     if n.owners(p, c.id, interface).iter().any(|o| matches!(o, Owner::Set { .. })) {
@@ -1501,7 +1746,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     }
                 }
                 let nc = interfaces.iter().filter(|x| n.connected(c.id, &x.name)).count();
-                if nc == 0 && p.study.kind == StudyKind::Static {
+                if nc == 0 && matches!(p.study.kind, StudyKind::Static | StudyKind::Buckling) {
                     err(&mut out, id, "is unconstrained: a static analysis needs every body to be supported".into());
                 }
                 // collision margin: the edges of GJK shapes (hulls, cylinders) are rounded by it
@@ -1580,6 +1825,45 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             if (44..=46).contains(&info.code) {
                                 warn(&mut out, id, "ANCF hexahedra assume brick-shaped elements: use a box geometry".into());
                             }
+                            if info.code == 45 {
+                                // plasticity of the Hexa ANCF 3813_9 brick (a case attribute gives one value per case)
+                                let plast: Vec<String> = match c.params.get("plasticity") {
+                                    Some(Value::Param(n)) => p.cases.choice_params.iter().find(|cp| cp.name == n.trim()).map(|cp| cp.values.clone()).unwrap_or_default(),
+                                    _ => vec![choice(c, "plasticity")],
+                                };
+                                let dp = plast.iter().any(|s| s.starts_with("Drucker-Prager"));
+                                let cap = plast.iter().any(|s| s == "Drucker-Prager cap");
+                                if !plast.iter().all(|s| s == "None") && num(c, "yield").map(|y| y <= 0.0).unwrap_or(false) {
+                                    err(&mut out, id, "plasticity needs a positive yield stress (cohesion)".into());
+                                }
+                                if dp {
+                                    let phi = num(c, "friction_angle").unwrap_or(0.0);
+                                    let psi = num(c, "dilatancy").unwrap_or(0.0);
+                                    if !(0.0..90.0).contains(&phi) {
+                                        err(&mut out, id, "Drucker-Prager friction angle must be in [0°, 90°)".into());
+                                    } else if choice(c, "dp_match") == "Compression" && phi.to_radians().tan() >= 3.0 {
+                                        err(&mut out, id, "Drucker-Prager 'Compression' match needs tan(friction angle) < 3 (φ < 71.6°): the uniaxial compressive strength would be unbounded".into());
+                                    }
+                                    if !(0.0..90.0).contains(&psi) {
+                                        err(&mut out, id, "Drucker-Prager dilatancy angle must be in [0°, 90°)".into());
+                                    } else if psi > phi {
+                                        warn(&mut out, id, "dilatancy angle larger than the friction angle: the flow rule would create more volume than the friction allows".into());
+                                    }
+                                }
+                                if cap {
+                                    if num(c, "friction_angle").map(|f| f <= 0.0).unwrap_or(false) {
+                                        err(&mut out, id, "Drucker-Prager cap needs a friction angle above 0° (the cap shape scales with tan φ)".into());
+                                    }
+                                    if num(c, "cap_beta").map(|b| b < 0.0).unwrap_or(false) {
+                                        err(&mut out, id, "cap ratio β must be ≥ 0 (0 selects 0.5·tan φ)".into());
+                                    }
+                                    // a case-parameter value is only known per case: checked when the case is assembled
+                                    let table_is_case_param = matches!(c.params.get("cap_hardening"), Some(Value::Param(_)));
+                                    if !table_is_case_param && let Err(e) = crate::assemble::parse_cap_hardening(&choice(c, "cap_hardening")) {
+                                        err(&mut out, id, format!("Drucker-Prager cap hardening table: {e}"));
+                                    }
+                                }
+                            }
                         }
                         if (21..=23).contains(&info.code) {
                             warn(&mut out, id, "ANCF shells assume rectangular elements: best with a single rectangle geometry".into());
@@ -1633,7 +1917,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             if field_part {
                                 err(&mut out, id, "modal reduction is not supported for scalar or multiphysics field parts".into());
                             } else if crate::fe::elem_info(&el).map(|e| !matches!(e.code, 0..=3 | 20)).unwrap_or(false) {
-                                err(&mut out, id, format!("modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell): '{el}' is not supported"));
+                                err(&mut out, id, format!("modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell): '{el}' is not supported (Chrono::Modal assumes six velocity coordinates per node; solid and ANCF nodes have another layout)"));
                             }
                             if choice(c, "reduction") == "Herting" && num(c, "n_modes").map(|m| m < 6.0).unwrap_or(false) {
                                 err(&mut out, id, "Herting modal reduction requires at least 6 modes (to include the 6 rigid-body modes)".into());
@@ -1641,7 +1925,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                         }
                     }
                 }
-                if !interfaces.iter().any(|x| n.connected(c.id, &x.name)) && p.study.kind == StudyKind::Static {
+                if !interfaces.iter().any(|x| n.connected(c.id, &x.name)) && matches!(p.study.kind, StudyKind::Static | StudyKind::Buckling) {
                     warn(&mut out, id, "part is not connected to anything".into());
                 }
             }
@@ -1857,8 +2141,48 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             err(&mut out, None, "DC Sweep: logarithmic sweep requires positive start and stop values".into());
         }
     }
-    if st.kind == StudyKind::Modal && st.n_modes == 0 {
+    if matches!(st.kind, StudyKind::Modal | StudyKind::Buckling) && st.n_modes == 0 {
         err(&mut out, None, "Run Setup: number of modes must be ≥ 1".into());
+    }
+    // arc-length continuation follows the mechanical equilibrium path only
+    if st.kind == StudyKind::Static && st.static_continuation == crate::model::StaticContinuation::ArcLength {
+        let coupled = p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
+        if coupled {
+            warn(&mut out, None, "arc-length continuation solves the mechanical equilibrium path only: circuit and heat network components are not coupled".into());
+        }
+        // path parameters: the load factor runs from 0 to arc_lambda_end in steps that start at arc_dlambda
+        if !st.arc_lambda_end.is_finite() || st.arc_lambda_end == 0.0 {
+            err(&mut out, None, "Run Setup → arc length: the final load factor must be a finite, nonzero number".into());
+        }
+        if !st.arc_dlambda.is_finite() || st.arc_dlambda <= 0.0 {
+            err(&mut out, None, "Run Setup → arc length: the first load-factor increment must be positive".into());
+        }
+        if st.arc_steps == 0 {
+            err(&mut out, None, "Run Setup → arc length: the maximum number of steps must be at least 1".into());
+        }
+    }
+    // state checkpoint written at the end of a successful run: the target has to be a writable file name
+    // (missing folders are created, so the nearest existing ancestor is what has to accept the file)
+    if !st.save_checkpoint_file.is_empty() {
+        let name = st.save_checkpoint_file.trim();
+        let path = std::path::Path::new(name);
+        if name.is_empty() {
+            warn(&mut out, None, "Run Setup → Save checkpoint: the file name is blank, no checkpoint is written".into());
+        } else if path.file_name().is_none() || name.ends_with('/') || name.ends_with(std::path::MAIN_SEPARATOR) || path.is_dir() {
+            err(&mut out, None, format!("Run Setup → Save checkpoint: '{name}' is not a file name (a folder, or no name after the folder)"));
+        } else {
+            if path.extension().is_none_or(|x| !x.eq_ignore_ascii_case("omps")) {
+                warn(&mut out, None, format!("Run Setup → Save checkpoint: '{name}' does not end in .omps, the extension of state checkpoints"));
+            }
+            match path.ancestors().skip(1).find(|a| !a.as_os_str().is_empty() && a.exists()) {
+                Some(dir) if !dir.is_dir() => err(&mut out, None, format!("Run Setup → Save checkpoint: '{}' is a file, so '{name}' cannot be created in it", dir.display())),
+                Some(dir) if std::fs::metadata(dir).is_ok_and(|m| m.permissions().readonly()) => warn(&mut out, None, format!("Run Setup → Save checkpoint: the folder '{}' is read-only, the checkpoint cannot be written", dir.display())),
+                _ => {}
+            }
+            if path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+                warn(&mut out, None, format!("Run Setup → Save checkpoint: '{name}' is read-only, the checkpoint cannot overwrite it"));
+            }
+        }
     }
     if p.components.is_empty() {
         err(&mut out, None, "the model is empty: add components (drag one from the library; add_component in the assistant) or open an example".into());
@@ -1872,6 +2196,117 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             out.push(Issue { error: false, comp: None, conn: None, msg: "Chrono::Multicore is not compiled into this build: the standard Chrono system is used".into() });
         } else if let Err(e) = crate::assemble::multicore_compatible(p) {
             err(&mut out, None, format!("Run Setup → Multicore is On, but {e} (set it to Auto or Off)"));
+        }
+    }
+    // diagonal mass lumping coefficients (the bridge replaces ck <= 0 by 1000 and cr < 0 by 0)
+    if st.explicit_lumping && st.kind == StudyKind::Transient {
+        if !st.explicit_ck.is_finite() || !st.explicit_cr.is_finite() {
+            err(&mut out, None, "Run Setup → diagonal mass lumping: the coefficients ck and cr must be finite numbers".into());
+        } else {
+            if st.explicit_ck <= 0.0 {
+                warn(&mut out, None, format!("Run Setup → diagonal mass lumping: ck = {} is not positive, the default 1000 is used", crate::model::fmt_num(st.explicit_ck)));
+            }
+            if st.explicit_cr < 0.0 {
+                warn(&mut out, None, format!("Run Setup → diagonal mass lumping: cr = {} is negative, 0 is used", crate::model::fmt_num(st.explicit_cr)));
+            }
+        }
+        if !(4..=6).contains(&st.integrator.code()) {
+            warn(&mut out, None, format!("Run Setup → diagonal mass lumping only applies to the explicit integrators (Leapfrog, explicit Euler): it is ignored with {}", st.integrator.name()));
+        }
+    }
+    if st.explicit_lumping && st.kind == StudyKind::Transient && st.multicore == crate::model::MulticoreMode::On
+        && matches!(st.integrator, crate::model::Integrator::Leapfrog | crate::model::Integrator::EulerExplicitII | crate::model::Integrator::EulerSemiImplicit) {
+        warn(&mut out, None, "Run Setup → diagonal mass lumping is not available with Chrono::Multicore: the run uses the full mass matrix".into());
+    }
+    explicit_integration_checks(p, &mut out);
+    // laminate layups of shells and user-code property laws of the project materials
+    for c in &p.components {
+        let id = Some(c.id);
+        if c.kind == "fe_rbe2" && let Some(Value::Text(cm)) = c.params.get("cm") && (cm.trim().is_empty() || !cm.trim().chars().all(|ch| ('1'..='6').contains(&ch))) {
+            err(&mut out, id, "'Constrained components (CM)' must be a non-empty set of the digits 1-6 (e.g. 123 or 123456)".into());
+        }
+        if c.kind == "fe_shell" && let Some(Value::Text(txt)) = c.params.get("layup") && !txt.trim().is_empty() {
+            match crate::materials::parse_layup(txt) {
+                Err(e) => err(&mut out, id, format!("layup: {e}")),
+                Ok(pl) => {
+                    let h = crate::materials::layup_thickness(&pl);
+                    if num(c, "t").is_some_and(|t| (t - h).abs() > 1e-6 * h) {
+                        warn(&mut out, id, format!("Thickness is ignored: the laminate is {h:.4e} m thick"));
+                    }
+                    if choice(c, "material") == "Orthotropic" {
+                        warn(&mut out, id, "the Material model attributes are ignored: the plies carry the material".into());
+                    }
+                    if pl.iter().any(|l| l.material.yield_stress.is_some()) && !matches!(choice(c, "element").as_str(), "Reissner shell (4-node)" | "BST thin shell (triangle)") {
+                        warn(&mut out, id, "ply plasticity (yield=) acts only in Reissner and BST shells".into());
+                    }
+                }
+            }
+        }
+    }
+    for m in &p.materials {
+        for msg in m.user_code_problems() {
+            err(&mut out, None, msg);
+        }
+    }
+    if let Some(msg) = crate::model::LinearSolver::pardiso_advice(p) {
+        warn(&mut out, None, format!("Run Setup → Solver: {msg}"));
+    }
+    // state checkpoint restart: the file must exist, parse, and belong to this model
+    if !st.restart_file.trim().is_empty() {
+        let path = std::path::Path::new(st.restart_file.trim());
+        if !path.is_file() {
+            err(&mut out, None, format!("Run Setup → Restart from: file '{}' does not exist (the run would fail to load it)", path.display()));
+        } else {
+            match crate::run::load_checkpoint(path) {
+                Err(e) => err(&mut out, None, format!("Run Setup → Restart from: {e}")),
+                Ok(cp) => {
+                    if !cp.project_name.is_empty() && cp.project_name != p.name {
+                        warn(&mut out, None, format!("Run Setup → Restart from: the checkpoint was written by model '{}', not '{}'", cp.project_name, p.name));
+                    }
+                    let known = |n: &str| p.components.iter().any(|c| c.name == n);
+                    let names = cp.thermal_temps.iter().map(|x| x.0.as_str())
+                        .chain(cp.circuit_states.iter().map(|x| x.0.as_str()))
+                        .chain(cp.gas_states.iter().map(|x| x.0.as_str()))
+                        .chain(cp.shaft_speeds.iter().map(|x| x.0.as_str()));
+                    let mut missing: Vec<&str> = names.filter(|n| !known(n)).collect();
+                    missing.sort_unstable();
+                    missing.dedup();
+                    if !missing.is_empty() {
+                        warn(&mut out, None, format!("Run Setup → Restart from: no component named {} in this model: those states are ignored", missing.join(", ")));
+                    }
+                    let total = cp.thermal_temps.len() + cp.circuit_states.len() + cp.gas_states.len() + cp.shaft_speeds.len();
+                    if total == 0 {
+                        warn(&mut out, None, "Run Setup → Restart from: the checkpoint holds no thermal, circuit, gas or shaft states: nothing is restarted".into());
+                    }
+                }
+            }
+        }
+    }
+    if st.auto_stop_periodic && st.kind != StudyKind::Transient {
+        warn(&mut out, None, "Run Setup → periodic steady-state stop only acts in the Transient study: it is ignored".into());
+    }
+    if st.auto_stop_periodic && st.kind == StudyKind::Transient {
+        if !st.periodic_period.is_finite() {
+            err(&mut out, None, "Run Setup → periodic steady-state stop: the cycle period must be a finite number".into());
+        } else if st.periodic_period <= 0.0 {
+            warn(&mut out, None, "Run Setup → periodic steady-state stop is on but the cycle period is not > 0: the stop stays off".into());
+        } else {
+            if st.dt > 0.0 && st.periodic_period < st.dt {
+                err(&mut out, None, "Run Setup → periodic steady-state stop: the cycle period is shorter than the time step, no cycle can be resolved".into());
+            } else if st.dt > 0.0 && (st.periodic_period / st.dt - (st.periodic_period / st.dt).round()).abs() > 1e-6 {
+                warn(&mut out, None, "Run Setup → periodic steady-state stop: the cycle period is not a whole number of time steps, so the cycle boundaries are taken at the nearest step and the cycles are compared with a small offset".into());
+            }
+            if st.t_end < st.periodic_period * st.periodic_min_cycles.max(2) as f64 {
+                warn(&mut out, None, "Run Setup → the end time is shorter than periodic_min_cycles cycles: the run cannot stop early".into());
+            }
+        }
+        if !st.periodic_tol.is_finite() || st.periodic_tol <= 0.0 {
+            err(&mut out, None, "Run Setup → periodic steady-state stop: the tolerance must be positive".into());
+        } else if st.periodic_tol >= 1.0 {
+            warn(&mut out, None, "Run Setup → periodic steady-state stop: a tolerance of 1 (100 %) or more accepts any run as periodic".into());
+        }
+        if st.periodic_min_cycles < 2 {
+            warn(&mut out, None, "Run Setup → periodic steady-state stop: at least 2 cycles are always compared, the minimum number of cycles is raised to 2".into());
         }
     }
     if st.kind == StudyKind::Transient && st.integrator != crate::model::Integrator::EulerImplicitLinearized
@@ -1894,7 +2329,8 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     if st.kind == StudyKind::Frequency {
         let loads = p.components.iter().any(|c| library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind));
         let acoustic_model = p.components.iter().any(|c| c.kind == "wbm_acoustics" && !choice(c, "mode").starts_with("Radiation")) || (!p.components.iter().any(|c| !crate::circuit::is_circuit(&c.kind) && !crate::gas::is_gas(&c.kind) && !crate::mag::is_magnetic(&c.kind) && library::interfaces_of(c).iter().any(|x| x.domain == Domain::Mech)) && p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind) || c.kind == "gas_source" || crate::mag::is_magnetic(&c.kind)));
-        if !loads && !acoustic_model {
+        // duct chains and analytic Rayleigh radiators are driven by their own source, not by a mechanical load
+        if !loads && !acoustic_model && !crate::acoustics1d::is_standalone(p) {
             out.push(Issue { error: false, comp: None, conn: None, msg: "frequency-domain study without a harmonic load (Force / Moment, Pressure, Torque Source, Applied Torque): the response is zero".into() });
         }
         if st.f_min <= 0.0 || st.f_max < st.f_min {
@@ -1973,7 +2409,11 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     }
     for c in &p.components {
         let slip = matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel") || c.kind == "vehicle_json" || (c.kind == "vehicle_wheeled" && choice(c, "brake") == "Shafts");
-        if slip && solver.is_direct() && st.kind == StudyKind::Transient {
+        if c.kind == "vehicle_wheeled" && slip && st.kind == StudyKind::Transient {
+            // wheeled vehicles need a direct solver or ADMM (the VI solvers are refused below): a released
+            // Shafts brake carries no torque, but any braking input makes its clutch a rigid lock
+            warn(&mut out, Some(c.id), "Shafts brakes: with the direct solvers and ADMM that wheeled vehicles use, any braking input locks the wheels (the brake clutch cannot slip); use the Simple brake for partial braking".into());
+        } else if slip && solver.is_direct() && st.kind == StudyKind::Transient {
             warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD or PSOR in the Run Setup for slipping clutches and brakes (rigid / shaft systems)".into());
         }
         // the clearance contact is a one-sided (unilateral) constraint: a direct solver treats it as an equality,
@@ -1985,7 +2425,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         // tracked vehicles (kinematic track-shoe joints, no tires), drivers and rigid terrains
         // run with the VI solvers, as in Chrono's btest_VEH_m113Acc (NSC + PSOR)
         let veh_rigid = matches!(c.kind.as_str(), "vehicle_tracked" | "vehicle_driver" | "vehicle_metrics") || (c.kind == "vehicle_terrain" && !choice(c, "type").contains("SCM"));
-        let stiff = matches!(c.kind.as_str(), "elastic_gear" | "bushing" | "fe_line" | "fe_shell" | "fe_solid") || (crate::vehicle::is_vehicle(&c.kind) && !veh_rigid);
+        let stiff = matches!(c.kind.as_str(), "elastic_gear" | "bushing" | "bearing_rolling" | "bearing_journal" | "fe_line" | "fe_shell" | "fe_solid") || (crate::vehicle::is_vehicle(&c.kind) && !veh_rigid);
         if rigid_vi && stiff {
             err(&mut out, Some(c.id), "this component has stiffness matrices (FEA, compliant loads, vehicle tires): ChSolverBB / APGD / PSOR handle rigid systems only — use a direct solver or ChSolverADMM".into());
         }
@@ -2105,7 +2545,10 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             crate::model::Integrator::EulerImplicit => Some(1.0),
             crate::model::Integrator::Hht => Some(1.0 / (0.8 * 0.36)),
             crate::model::Integrator::Newmark => Some(1.0 / 0.25),
-            crate::model::Integrator::EulerImplicitLinearized => None,
+            crate::model::Integrator::EulerImplicitLinearized
+            | crate::model::Integrator::Leapfrog
+            | crate::model::Integrator::EulerExplicitII
+            | crate::model::Integrator::EulerSemiImplicit => None,
         };
         if let (Some(limit), true, true) = (newton_limit, st.kind == StudyKind::Transient && !st.stiff_contact, st.dt > 0.0) {
             let h2 = st.dt * st.dt;
@@ -2206,10 +2649,20 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     numerical_artifact_checks(p, &active_cases, first_case, &mut out);
     crate::circuit::link::validate(p, &mut out);
     crate::thermal_net::validate(p, &mut out);
+    crate::delphi_dc::validate_delphi(p, &mut out);
+    crate::radiation::validate_s2s(p, &mut out);
+    crate::pde::field2d::validate(p, &mut out);
+    crate::pde::vibroacoustic_cavity::validate(p, &mut out);
+    crate::pde::fvm::model::validate(p, &mut out);
+    crate::pde::fvm::twofluid_model::validate(p, &mut out);
+    crate::pde::solid::model::validate(p, &mut out);
     crate::control::validate(p, &mut out);
+    crate::life::validate(p, &mut out);
+    crate::control_blocks::validate_blocks(p, &mut out);
     crate::gas::link::validate(p, &mut out);
     crate::gas::nozzle::validate(p, &mut out);
     crate::cfd::link::validate(p, &mut out);
+    crate::bearing::validate(p, &mut out);
     housing_checks(p, &mut out);
     opt_and_mc_checks(p, &mut out);
     ydir_checks(p, &mut out);
@@ -2221,9 +2674,14 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         }
     }
     crate::refrig::validate(p, &mut out);
+    crate::hyd::validate(p, &mut out);
     crate::valvetrain::validate(p, &mut out);
+    crate::hydro::validate(p, &mut out);
+    crate::sensors::validate(p, &mut out);
     crate::mag::link::validate(p, &mut out);
     crate::chem::check(p, &mut out);
+    crate::acoustics1d::validate(p, &mut out);
+    crate::rom::couple::validate(p, &mut out);
     for r in all_referenced_params(p) {
         if !p.cases.has_param(&r) {
             err(&mut out, None, format!("case parameter [{r}] is used but not defined in the Case Setup"));
@@ -2239,7 +2697,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     if !p.cases.cases.iter().any(|c| c.active) {
         err(&mut out, None, "no active case in the Case Setup".into());
     }
-    if p.study.kind == StudyKind::Static {
+    if matches!(p.study.kind, StudyKind::Static | StudyKind::Buckling) {
         for (id, m) in static_free_parts(p, &n) {
             warn(&mut out, Some(id), m);
         }

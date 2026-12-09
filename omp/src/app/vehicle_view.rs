@@ -550,7 +550,7 @@ impl VehicleView {
 
         // chassis
         let body = Rect::from_two_pos(to(xc + hl, hw), to(xc - hl, -hw));
-        painter.rect_filled(body, CornerRadius::same((0.25 * s).min(30.0) as u8), if dark { Color32::from_rgb(52, 56, 64) } else { Color32::from_rgb(222, 226, 232) });
+        painter.rect_filled(body, CornerRadius::same((0.25 * s).min(30.0) as u8), if dark { Color32::from_gray(57) } else { Color32::from_rgb(222, 226, 232) });
         painter.rect_stroke(body, CornerRadius::same((0.25 * s).min(30.0) as u8), Stroke::new(1.5, wall), StrokeKind::Inside);
         // front mark
         let nose = to(xc + hl, 0.0);
@@ -586,7 +586,7 @@ impl VehicleView {
                 let tr = Rect::from_two_pos(to(xc + hl * 0.95, y + 0.25), to(xc - hl * 0.95, y - 0.25));
                 let tq = val(&format!("sprocket torque {label}")).unwrap_or(0.0);
                 let a = (tq.abs() / c.torque_max).min(1.0) as f32;
-                let col = mix(if dark { Color32::from_rgb(70, 72, 78) } else { Color32::from_rgb(120, 122, 128) }, if tq >= 0.0 { DRIVE_COL } else { BRAKE_COL }, 0.8 * a);
+                let col = mix(if dark { Color32::from_gray(73) } else { Color32::from_rgb(120, 122, 128) }, if tq >= 0.0 { DRIVE_COL } else { BRAKE_COL }, 0.8 * a);
                 let stroke = if tracks_sel { Stroke::new(2.5, Color32::from_rgb(255, 210, 60)) } else { Stroke::new(1.0, wall) };
                 painter.rect_filled(tr, CornerRadius::same(6), col);
                 painter.rect_stroke(tr, CornerRadius::same(6), stroke, StrokeKind::Inside);
@@ -620,7 +620,7 @@ impl VehicleView {
             let pts = vec![corner(r_w, w_w / 2.0), corner(r_w, -w_w / 2.0), corner(-r_w, -w_w / 2.0), corner(-r_w, w_w / 2.0)];
             let fz = q("tire force Fz").unwrap_or(0.0);
             let load = (fz / c.fz_max).clamp(0.0, 1.0) as f32;
-            let base = if dark { Color32::from_rgb(38, 40, 46) } else { Color32::from_rgb(70, 72, 78) };
+            let base = if dark { Color32::from_gray(41) } else { Color32::from_rgb(70, 72, 78) };
             let fill = if show_loads { load_color(load, base) } else { base };
             let stroke = if self.sel == Some(Node::Wheel(wi)) { Stroke::new(2.5, Color32::from_rgb(255, 210, 60)) } else { Stroke::new(1.0, wall) };
             painter.add(Shape::convex_polygon(pts.clone(), fill, stroke));
@@ -687,7 +687,7 @@ impl VehicleView {
             path_inset(&ctx_ui, &painter, ir, r, &c, k, tc, wall, dark);
         }
         let title = match r.kind {
-            StudyKind::Static => format!("{} · {} · {}", r.case_name, v.name, if k == 0 { "initial state" } else { "static equilibrium" }),
+            StudyKind::Static => format!("{} · {} · {}", r.case_name, v.name, super::results::static_caption(r, k)),
             _ => format!("{} · {} · t = {}", r.case_name, v.name, viewkit::fmt_time(r.time[k])),
         };
         let title_pos = rect.left_top() + Vec2::new(10.0, 8.0);
@@ -794,7 +794,7 @@ impl VehicleView {
         }
         let max_h = (rect.height() - 36.0).max(40.0);
         let panel = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 28.0), Vec2::new(180.0, need_h.min(max_h)));
-        painter.rect_filled(panel, CornerRadius::same(6), if dark { Color32::from_rgba_unmultiplied(30, 33, 38, 220) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 230) });
+        painter.rect_filled(panel, CornerRadius::same(6), if dark { Color32::from_rgba_unmultiplied(34, 34, 34, 220) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 230) });
         let dp = painter.with_clip_rect(panel);
 
         let mut y = y0;
@@ -899,7 +899,7 @@ fn wheel_text(ctx: &egui::Context, r: &CaseResult, c: &Cache, v: &VehicleViz, wi
 fn path_inset(ctx: &egui::Context, painter: &egui::Painter, ir: Rect, r: &CaseResult, c: &Cache, k: usize, tc: Color32, wall: Color32, dark: bool) {
     let (Some(ix), Some(iy)) = (c.idx.get("position x"), c.idx.get("position y")) else { return };
     let (px, py) = (&r.data[*ix], &r.data[*iy]);
-    painter.rect_filled(ir, CornerRadius::same(6), if dark { Color32::from_rgba_unmultiplied(30, 33, 38, 220) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 230) });
+    painter.rect_filled(ir, CornerRadius::same(6), if dark { Color32::from_rgba_unmultiplied(34, 34, 34, 220) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 230) });
     painter.rect_stroke(ir, CornerRadius::same(6), Stroke::new(1.0, wall.gamma_multiply(0.5)), StrokeKind::Inside);
     let ip = painter.with_clip_rect(ir);
     ip.text(ir.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "path", FontId::proportional(10.0), tc.gamma_multiply(0.7));

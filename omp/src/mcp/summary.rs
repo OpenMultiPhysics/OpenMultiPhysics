@@ -136,10 +136,16 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     if idx.len() > o.max_channels {
         s += &format!("    … {} more channels (get_results with a query narrows them)\n", idx.len() - o.max_channels);
     }
-    if r.kind == StudyKind::Modal || !r.modes.is_empty() {
-        s += &format!("  modes ({}):", r.modes.len());
+    if r.kind == StudyKind::Modal || r.kind == StudyKind::Buckling || !r.modes.is_empty() {
+        // buckling: Mode::freq is the load factor λ (dimensionless), without damping
+        let buck = r.kind == StudyKind::Buckling;
+        s += &format!("  {} ({}):", if buck { "buckling load factors λ" } else { "modes" }, r.modes.len());
         for (i, m) in r.modes.iter().take(12).enumerate() {
-            s += &format!(" #{} {} Hz (ζ={})", i + 1, g(m.freq), g(m.damping));
+            if buck {
+                s += &format!(" #{} λ={}", i + 1, g(m.freq));
+            } else {
+                s += &format!(" #{} {} Hz (ζ={})", i + 1, g(m.freq), g(m.damping));
+            }
         }
         if r.modes.len() > 12 {
             s += &format!(" … +{}", r.modes.len() - 12);
@@ -180,6 +186,9 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     }
     if !r.fields.is_empty() {
         s += &format!("  {} field result(s) (view them in the Results tab)\n", r.fields.len());
+    }
+    if let Some(a) = &r.audit {
+        s += &format!("  physics audit: {}\n", a.summary);
     }
     if o.log_tail > 0 && !r.log.is_empty() {
         // a failed run: the end of the log; otherwise only its warnings
@@ -306,7 +315,7 @@ pub fn geometries_section(p: &crate::model::Project) -> String {
             format!(", interfaces: {}{}", names.join(", "), if more > 0 { format!(" +{more}") } else { String::new() })
         };
         let mesh_str = match &a.mesh_spec {
-            Some(ms) if ms.enabled => format!(", mesh: {:?} size {} m", ms.shape, fmt_num(ms.size)),
+            Some(ms) if ms.enabled => format!(", mesh: {:?} size {} m{}", ms.shape, fmt_num(ms.size), if ms.ext.is_default() { "" } else { " + mesh options" }),
             Some(_) => ", mesh: disabled".into(),
             None => String::new(),
         };

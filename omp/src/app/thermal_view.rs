@@ -492,7 +492,7 @@ impl ThermView {
                 if !t.is_empty() {
                     let gl = painter.layout_no_wrap(t, small.clone(), tc);
                     let rr = Align2::CENTER_BOTTOM.anchor_size(Pos2::new(c.x, box_.top() - 2.0), gl.size());
-                    painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(24, 26, 30, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
+                    painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(27, 27, 27, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
                     painter.galley(rr.min, gl, tc);
                 }
             }
@@ -1086,7 +1086,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
     let zs = z.sqrt();
     let c = to(g.pos);
     let stroke = Stroke::new((1.8 * zs).clamp(1.2, 3.4), ctx.tc);
-    let fill = if ctx.dark { Color32::from_rgb(38, 42, 52) } else { Color32::from_rgb(228, 232, 242) };
+    let fill = if ctx.dark { Color32::from_gray(44) } else { Color32::from_rgb(228, 232, 242) };
     let half = Vec2::new(g.size[0], g.size[1]) * 0.5 * z;
     let pin_pos = |name: &str| g.pins.iter().find(|x| x.name == name).map(|x| to(x.pos));
     let pc = |n: &str| pin_c(r, tv, g, n, k);

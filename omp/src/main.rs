@@ -22,6 +22,14 @@ fn main() -> eframe::Result<()> {
     // before MKL / OpenMP start: the Intel OpenMP runtime must not busy-wait next to the other threads
     wbm::sparse::init_runtime();
     omp::platform::preload();   // Windows: load the delay-loaded DLLs now, with a clear message if one is missing
+    // scripted scene check without a window (hashes and software renderings of every 3D example, see app/scene_baseline.rs)
+    if let Some(dir) = std::env::var_os("OMP_SCENE_BASELINE") {
+        if let Err(e) = app::run_scene_baseline(std::path::Path::new(&dir)) {
+            eprintln!("scene baseline: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 980.0])
@@ -37,6 +45,12 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     // graphics backend: DX12 first on Windows (Vulkan flickers on many setups); OMP_RENDERER=wgpu|dx12|vulkan|gl|glow overrides
-    let options = wbm::gpu::configure(options);
+    let mut options = wbm::gpu::configure(options);
+    // the device request of the renderer: the optional hardware features (mesh shaders, ray queries) the adapter reports, with the
+    // limits its geometry and tracing paths need; an adapter without them gets the plain request
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        use omp::render::gpu_caps::{DeviceWant, GpuCaps, device_descriptor};
+        setup.device_descriptor = std::sync::Arc::new(|adapter| device_descriptor(adapter, &GpuCaps::from_adapter(adapter), DeviceWant::default(), "omp device").0);
+    }
     eframe::run_native("OpenMultiPhysics", options, Box::new(|cc| Ok(Box::new(app::OmpApp::new(cc)))))
 }

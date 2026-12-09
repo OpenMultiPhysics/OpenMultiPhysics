@@ -21,7 +21,7 @@ kinds! {
     "el_ideal_transformer", "el_vsource", "el_isource", "el_pwm", "el_vcvs", "el_vccs", "el_ccvs", "el_cccs",
     "el_diode", "el_switch", "el_mosfet", "el_igbt", "el_nmos", "el_pmos", "el_npn", "el_pnp",
     "el_opamp", "el_comparator", "el_schmitt", "el_gate", "el_dff", "el_dlatch", "el_clock", "el_pattern", "el_adc", "el_dac",
-    "el_saturable_inductor", "el_solenoid",
+    "el_saturable_inductor", "el_solenoid", "el_piezo",
     "el_half_bridge", "el_hbridge", "el_inverter3",
     "el_pmsm", "el_induction", "el_dc_motor", "el_foc", "el_vhz", "el_dc_ctrl", "el_afe_ctrl", "el_dab_ctrl",
     "el_voltmeter", "el_ammeter", "el_zprobe",
@@ -42,6 +42,68 @@ kinds! {
     "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
+    // liquid hydraulic and coolant networks
+    "hyd_setup", "hyd_pipe", "hyd_junction", "hyd_pump", "hyd_valve_2way", "hyd_valve_3way", "hyd_valve_4way", "hyd_thermostat",
+    "hyd_cold_plate", "hyd_hx", "hyd_tank", "hyd_ambient", "hyd_orifice", "hyd_check_valve", "hyd_relief_valve", "hyd_cylinder", "hyd_plunger", "hyd_injector",
+    // control blocks, life monitors, duct acoustics, later physics
+    "ctl_sensor",
+    "ctl_rom",
+    "ctl_wasm",
+    "rom_thermal",
+    "rom_shaft",
+    "ctl_actuator",
+    "ctl_gain",
+    "ctl_sum",
+    "ctl_math",
+    "ctl_filter",
+    "ctl_state_space",
+    "ctl_fmu",
+    "ctl_delay",
+    "ctl_rate_limit",
+    "ctl_saturate",
+    "ctl_relay",
+    "ctl_switch",
+    "ctl_mux",
+    "ctl_lut1d",
+    "ctl_lut2d",
+    "ctl_lut3d",
+    "ctl_state_machine",
+    "ctl_pid_gs",
+    "ctl_dq0",
+    "ctl_pll",
+    "ctl_grid_fault",
+    "ctl_wireless_tx",
+    "ctl_wireless_rx",
+    "ctl_life_fatigue",
+    "ctl_life_solder",
+    "ctl_life_bondwire",
+    "ctl_life_aging",
+    "ctl_life_bearing",
+    "ctl_life_battery",
+    "duct_pipe",
+    "duct_chamber",
+    "duct_transition",
+    "duct_stub",
+    "duct_helmholtz",
+    "duct_perforated",
+    "duct_end",
+    "duct_source",
+    "rayl_radiator",
+    "pde_field_2d",
+    "fvm_flow_2d",
+    "fvm_twofluid_2d",
+    "solid_elastic_2d",
+    "solid_contact_2d",
+    "solid_crack_2d",
+    "solid_cohesive_2d",
+    "solid_rve",
+    "solid_drape",
+    "solid_cure",
+    "th_s2s_enclosure",
+    "th_pcm",
+    "th_pcm_slab",
+    "th_moist_coil",
+    "th_delphi",
     // valvetrains
     "vt_cam", "vt_tappet", "vt_pushrod", "vt_rocker", "vt_desmo", "vt_hydraulic", "vt_valve", "vt_spring", "vt_actuator",
 }
@@ -792,6 +854,142 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arrow([19.0, 14.0], [5.0, 14.0], 2.2);
         }
 
+        // ---------------------------------------------------------------- liquid hydraulic and coolant networks
+        "hyd_setup" => {
+            // gauge: dial with a needle
+            p.circle([12.0, 13.0], 8.5);
+            p.line([12.0, 13.0], [17.0, 8.0]);
+            p.dot([12.0, 13.0], 1.2);
+            p.thin(|p| p.arc([12.0, 13.0], 6.0, 3.6, 5.8));
+        }
+        "hyd_pipe" => {
+            // pipe walls with the flow arrow
+            p.line([2.0, 7.0], [22.0, 7.0]);
+            p.line([2.0, 17.0], [22.0, 17.0]);
+            p.arrow([5.0, 12.0], [19.0, 12.0], 2.4);
+        }
+        "hyd_junction" => {
+            p.line([2.0, 12.0], [22.0, 12.0]);
+            p.line([12.0, 12.0], [12.0, 22.0]);
+            p.dot([12.0, 12.0], 2.2);
+        }
+        "hyd_pump" => {
+            // circle with the discharge triangle and the outlet branch (ISO 1219 pump)
+            p.circle([12.0, 13.0], 8.0);
+            p.line([12.0, 5.0], [20.0, 3.0]);
+            p.line([20.0, 3.0], [22.0, 3.0]);
+            p.closed(&[[7.0, 17.5], [12.0, 6.5], [17.0, 17.5]]);
+        }
+        "hyd_valve_2way" => {
+            p.closed(&[[3.0, 7.0], [12.0, 12.0], [3.0, 17.0]]);
+            p.closed(&[[21.0, 7.0], [12.0, 12.0], [21.0, 17.0]]);
+            p.line([12.0, 12.0], [12.0, 4.0]);
+            p.line([8.0, 4.0], [16.0, 4.0]);
+        }
+        "hyd_valve_3way" => {
+            p.line([2.0, 12.0], [10.0, 12.0]);
+            p.closed(&[[10.0, 8.0], [10.0, 16.0], [16.0, 12.0]]);
+            p.line([16.0, 12.0], [22.0, 6.0]);
+            p.line([16.0, 12.0], [22.0, 18.0]);
+            p.line([12.0, 4.0], [12.0, 8.0]);
+        }
+        "hyd_valve_4way" => {
+            p.rect(4.0, 6.0, 20.0, 18.0, 1.0);
+            p.line([9.0, 6.0], [9.0, 18.0]);
+            p.line([15.0, 6.0], [15.0, 18.0]);
+            p.arrow([4.5, 16.0], [8.5, 8.0], 2.0);
+            p.arrow([15.5, 8.0], [19.5, 16.0], 2.0);
+        }
+        "hyd_thermostat" => {
+            // two-way valve with a wax-element bulb
+            p.closed(&[[3.0, 10.0], [12.0, 14.0], [3.0, 18.0]]);
+            p.closed(&[[21.0, 10.0], [12.0, 14.0], [21.0, 18.0]]);
+            p.line([12.0, 14.0], [12.0, 8.0]);
+            p.circle([12.0, 5.5], 2.5);
+        }
+        "hyd_cold_plate" => {
+            // plate with a serpentine channel
+            p.rect(3.0, 4.0, 21.0, 20.0, 1.5);
+            p.poly(&[[3.0, 8.0], [17.0, 8.0], [17.0, 12.0], [7.0, 12.0], [7.0, 16.0], [21.0, 16.0]]);
+        }
+        "hyd_hx" => {
+            p.rect(3.0, 5.0, 21.0, 19.0, 1.5);
+            p.arrow([5.0, 9.0], [19.0, 9.0], 2.2);
+            p.arrow([19.0, 15.0], [5.0, 15.0], 2.2);
+        }
+        "hyd_tank" => {
+            // open tank with the free surface
+            p.poly(&[[5.0, 3.0], [5.0, 20.0], [19.0, 20.0], [19.0, 3.0]]);
+            p.thin(|p| p.wave(5.5, 18.5, 10.0, 0.7, 1.5));
+            p.line([2.0, 17.0], [5.0, 17.0]);
+        }
+        "hyd_ambient" => {
+            // ground-like reference of the line: fixed pressure and temperature
+            p.line([12.0, 3.0], [12.0, 12.0]);
+            p.line([5.0, 12.0], [19.0, 12.0]);
+            p.line([7.5, 16.0], [16.5, 16.0]);
+            p.line([10.0, 20.0], [14.0, 20.0]);
+        }
+        "hyd_orifice" => {
+            p.line([2.0, 12.0], [8.0, 12.0]);
+            p.line([16.0, 12.0], [22.0, 12.0]);
+            p.line([8.0, 4.0], [8.0, 9.5]);
+            p.line([8.0, 14.5], [8.0, 20.0]);
+            p.line([16.0, 4.0], [16.0, 9.5]);
+            p.line([16.0, 14.5], [16.0, 20.0]);
+        }
+        "hyd_check_valve" => {
+            // ball seated against the flow
+            p.line([2.0, 12.0], [22.0, 12.0]);
+            p.circle([11.0, 12.0], 3.5);
+            p.poly(&[[15.5, 6.0], [15.5, 18.0]]);
+            p.line([15.5, 6.0], [18.5, 6.0]);
+            p.line([15.5, 18.0], [18.5, 18.0]);
+        }
+        "hyd_relief_valve" => {
+            // square with the offset arrow and the spring
+            p.rect(6.0, 8.0, 18.0, 20.0, 0.5);
+            p.arrow([12.0, 19.0], [12.0, 9.0], 2.4);
+            p.line([12.0, 3.0], [12.0, 8.0]);
+            p.thin(|p| p.zigzag([21.0, 8.0], [21.0, 20.0], 4, 1.4));
+            p.line([2.0, 14.0], [6.0, 14.0]);
+        }
+        "hyd_cylinder" => {
+            p.rect(3.0, 7.0, 15.0, 17.0, 0.5);
+            p.line([15.0, 12.0], [22.0, 12.0]);
+            p.line([9.0, 7.0], [9.0, 17.0]);
+            p.thin(|p| p.line([9.0, 12.0], [15.0, 12.0]));
+        }
+        "hyd_plunger" => {
+            // barrel with the plunger, the cam below
+            p.rect(7.0, 2.0, 17.0, 13.0, 0.5);
+            p.rect(9.5, 8.0, 14.5, 17.0, 0.3);
+            p.circle([12.0, 20.0], 3.0);
+            p.line([2.0, 5.0], [7.0, 5.0]);
+            p.line([17.0, 5.0], [22.0, 5.0]);
+        }
+        "hyd_injector" => {
+            // nozzle body tapering to the tip, needle, spray
+            p.poly(&[[8.0, 2.0], [8.0, 14.0], [12.0, 19.0], [16.0, 14.0], [16.0, 2.0]]);
+            p.thin(|p| p.line([12.0, 4.0], [12.0, 17.0]));
+            p.thin(|p| {
+                p.line([12.0, 19.0], [9.0, 23.0]);
+                p.line([12.0, 19.0], [15.0, 23.0]);
+            });
+        }
+        "el_piezo" => {
+            // stack of layers between the electrodes
+            p.rect(7.0, 3.0, 17.0, 21.0, 0.5);
+            p.thin(|p| {
+                for k in 1..6 {
+                    let y = 3.0 + 3.0 * k as f32;
+                    p.line([7.0, y], [17.0, y]);
+                }
+            });
+            p.line([2.0, 12.0], [7.0, 12.0]);
+            p.line([17.0, 12.0], [22.0, 12.0]);
+        }
+
         // ---------------------------------------------------------------- valvetrains
         "vt_cam" => {
             // egg-shaped lobe on its shaft
@@ -929,6 +1127,442 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([2.5, 12.0], [7.5, 12.0]);
             p.line([16.5, 12.0], [21.5, 12.0]);
             p.dot([12.0, 12.0], 1.6);
+        }
+        _ => return draw_ext(name, p),
+    }
+    true
+}
+
+/// Icons of control blocks, life monitors, 1D duct acoustics and later physics families
+/// (field solver, finite volume flow, radiation enclosure, phase change, compact thermal models).
+fn draw_ext(name: &str, p: &mut Pen) -> bool {
+    match name {
+        // ---------------------------------------------------------------- control blocks
+        "ctl_rom" => {
+            // reduced-order block: big state-space block squeezed into a small one
+            p.rect(3.0, 4.0, 14.0, 20.0, 1.5);
+            p.rect(15.5, 9.0, 21.0, 15.0, 1.0);
+            p.thin(|p| p.poly(&[[14.0, 7.0], [15.5, 9.0]]));
+            p.thin(|p| p.poly(&[[14.0, 17.0], [15.5, 15.0]]));
+            p.dot([6.5, 9.0], 1.1);
+            p.dot([10.5, 9.0], 1.1);
+            p.dot([6.5, 15.0], 1.1);
+            p.dot([10.5, 15.0], 1.1);
+        }
+        "ctl_wasm" => {
+            // module block with a W-shaped trace
+            p.rect(3.5, 3.5, 20.5, 20.5, 2.0);
+            p.poly(&[[6.5, 8.5], [9.0, 16.5], [12.0, 10.0], [15.0, 16.5], [17.5, 8.5]]);
+        }
+        "rom_thermal" => {
+            // thermometer feeding a reduced model block
+            p.rect(11.5, 5.0, 21.0, 19.0, 1.5);
+            p.poly(&[[13.5, 12.0], [15.5, 9.0], [17.0, 15.0], [19.0, 12.0]]);
+            p.line([3.0, 12.0], [6.0, 12.0]);
+            p.circle([8.0, 16.5], 2.2);
+            p.poly(&[[8.0, 14.3], [8.0, 6.0]]);
+            p.line([6.0, 12.0], [10.0, 12.0]);
+        }
+        "rom_shaft" => {
+            // shaft with a disc load and the reduced-model bracket on it
+            p.line([2.5, 12.0], [21.5, 12.0]);
+            p.ellipse([9.0, 12.0], 2.2, 6.0);
+            p.poly(&[[17.0, 5.0], [14.5, 5.0], [14.5, 19.0], [17.0, 19.0]]);
+            p.poly(&[[19.5, 5.0], [21.5, 5.0], [21.5, 19.0], [19.5, 19.0]]);
+        }
+        "ctl_sensor" => {
+            // dial with needle, signal out
+            p.arc([10.0, 14.0], 7.5, 180.0, 360.0);
+            p.line([2.5, 14.0], [17.5, 14.0]);
+            p.line([10.0, 14.0], [14.0, 8.0]);
+            p.arrow([17.5, 14.0], [22.0, 14.0], 2.0);
+        }
+        "ctl_actuator" => {
+            // drive box with a rod that extends
+            p.rect(2.5, 7.0, 12.0, 17.0, 1.5);
+            p.line([12.0, 12.0], [17.0, 12.0]);
+            p.line([17.0, 8.5], [17.0, 15.5]);
+            p.arrow([17.0, 12.0], [22.0, 12.0], 2.0);
+        }
+        "ctl_gain" => {
+            p.closed(&[[5.0, 4.0], [5.0, 20.0], [20.0, 12.0]]);
+            p.line([1.5, 12.0], [5.0, 12.0]);
+        }
+        "ctl_sum" => {
+            p.circle([12.0, 12.0], 7.0);
+            p.line([12.0, 8.5], [12.0, 15.5]);
+            p.line([8.5, 12.0], [15.5, 12.0]);
+            p.line([1.5, 12.0], [5.0, 12.0]);
+            p.arrow([19.0, 12.0], [22.5, 12.0], 2.0);
+        }
+        "ctl_math" => {
+            block(p);
+            p.line([8.5, 8.5], [15.5, 15.5]);
+            p.line([15.5, 8.5], [8.5, 15.5]);
+        }
+        "ctl_filter" => {
+            // low-pass magnitude response
+            block(p);
+            p.poly(&[[6.0, 9.5], [11.0, 9.5]]);
+            p.bezier([11.0, 9.5], [14.0, 9.5], [14.0, 16.0], [18.0, 16.0]);
+        }
+        "ctl_state_space" => {
+            // matrix brackets with dots
+            p.poly(&[[8.0, 4.0], [4.5, 4.0], [4.5, 20.0], [8.0, 20.0]]);
+            p.poly(&[[16.0, 4.0], [19.5, 4.0], [19.5, 20.0], [16.0, 20.0]]);
+            for (x, y) in [(10.0, 9.0), (14.0, 9.0), (10.0, 15.0), (14.0, 15.0)] {
+                p.dot([x, y], 1.2);
+            }
+        }
+        "ctl_fmu" => {
+            // packaged unit: cube
+            p.closed(&[[12.0, 3.0], [20.0, 7.5], [20.0, 16.5], [12.0, 21.0], [4.0, 16.5], [4.0, 7.5]]);
+            p.poly(&[[4.0, 7.5], [12.0, 12.0], [20.0, 7.5]]);
+            p.line([12.0, 12.0], [12.0, 21.0]);
+        }
+        "ctl_delay" => {
+            // clock face: a sample is held back in time
+            p.circle([12.0, 12.0], 8.5);
+            p.poly(&[[12.0, 6.5], [12.0, 12.0], [16.0, 14.0]]);
+        }
+        "ctl_rate_limit" => {
+            // step input answered by a ramp of limited slope
+            p.thin(|p| p.poly(&[[4.0, 19.0], [4.0, 6.0], [20.0, 6.0]]));
+            p.poly(&[[4.0, 19.0], [17.0, 6.0]]);
+        }
+        "ctl_saturate" => {
+            // clipped ramp
+            p.poly(&[[3.5, 17.5], [8.0, 17.5], [16.0, 6.5], [20.5, 6.5]]);
+            p.thin(|p| {
+                p.line([3.5, 12.0], [20.5, 12.0]);
+                p.line([12.0, 3.5], [12.0, 20.5]);
+            });
+        }
+        "ctl_relay" => {
+            // hysteresis loop
+            p.poly(&[[3.5, 17.0], [14.0, 17.0], [14.0, 7.0], [20.5, 7.0]]);
+            p.poly(&[[20.5, 7.0], [10.0, 7.0], [10.0, 17.0]]);
+            p.head([14.0, 12.0], 270.0, 2.2);
+            p.head([10.0, 12.0], 90.0, 2.2);
+        }
+        "ctl_switch" => {
+            // two-way selector
+            p.line([2.5, 7.0], [7.0, 7.0]);
+            p.line([2.5, 17.0], [7.0, 17.0]);
+            p.line([17.0, 12.0], [21.5, 12.0]);
+            p.line([7.0, 17.0], [16.0, 9.0]);
+            p.dot([7.0, 7.0], 1.4);
+            p.dot([17.0, 12.0], 1.4);
+        }
+        "ctl_mux" => {
+            p.closed(&[[8.0, 4.0], [16.0, 8.0], [16.0, 16.0], [8.0, 20.0]]);
+            for y in [8.0, 12.0, 16.0] {
+                p.line([2.5, y], [8.0, y]);
+            }
+            p.line([16.0, 12.0], [21.5, 12.0]);
+        }
+        "ctl_lut1d" => {
+            // tabulated curve with sample points
+            p.poly(&[[4.0, 19.0], [4.0, 4.5]]);
+            p.poly(&[[4.0, 19.0], [20.0, 19.0]]);
+            let pts: [[f32; 2]; 4] = [[7.0, 16.0], [11.0, 11.0], [15.0, 12.5], [19.0, 6.0]];
+            p.poly(&pts);
+            for q in pts {
+                p.dot(q, 1.3);
+            }
+        }
+        "ctl_lut2d" => {
+            p.rect(3.5, 3.5, 20.5, 20.5, 1.5);
+            p.line([3.5, 9.0], [20.5, 9.0]);
+            p.line([3.5, 15.0], [20.5, 15.0]);
+            p.line([9.0, 3.5], [9.0, 20.5]);
+            p.line([15.0, 3.5], [15.0, 20.5]);
+        }
+        "ctl_lut3d" => {
+            // two table layers
+            p.rect(3.5, 8.5, 16.0, 20.5, 1.0);
+            p.line([3.5, 14.5], [16.0, 14.5]);
+            p.line([9.75, 8.5], [9.75, 20.5]);
+            p.poly(&[[7.5, 8.5], [7.5, 4.5], [20.5, 4.5], [20.5, 16.5], [16.0, 16.5]]);
+        }
+        "ctl_state_machine" => {
+            // two states with transitions
+            p.circle([7.0, 7.5], 3.5);
+            p.circle([17.0, 16.5], 3.5);
+            p.arrow([10.5, 7.5], [17.0, 7.5], 2.0);
+            p.line([17.0, 7.5], [17.0, 12.0]);
+            p.arrow([17.0, 12.0], [17.0, 12.9], 1.5);
+            p.arrow([13.5, 16.5], [7.0, 16.5], 2.0);
+            p.line([7.0, 16.5], [7.0, 12.0]);
+            p.arrow([7.0, 12.0], [7.0, 11.1], 1.5);
+        }
+        "ctl_pid_gs" => {
+            // controller with stepped (scheduled) gain levels
+            block(p);
+            p.poly(&[[5.5, 17.0], [9.0, 17.0], [9.0, 13.0], [13.0, 13.0], [13.0, 9.0], [18.5, 9.0]]);
+        }
+        "ctl_dq0" => {
+            // rotating frame axes
+            p.arrow([12.0, 20.0], [12.0, 4.0], 2.5);
+            p.arrow([4.0, 12.0], [20.0, 12.0], 2.5);
+            p.arc([12.0, 12.0], 7.0, 300.0, 330.0 + 30.0);
+        }
+        "ctl_pll" => {
+            // locked oscillator
+            p.circle([12.0, 12.0], 9.0);
+            p.wave(6.0, 18.0, 12.0, 3.5, 1.0);
+        }
+        "ctl_grid_fault" => {
+            // sine that sags
+            p.wave(2.5, 12.0, 12.0, 6.0, 1.0);
+            p.wave(12.0, 21.5, 12.0, 2.0, 1.0);
+        }
+        "ctl_wireless_tx" => {
+            p.line([7.0, 21.0], [7.0, 10.0]);
+            p.dot([7.0, 9.0], 1.6);
+            p.arc([7.0, 9.0], 5.0, -50.0, 50.0);
+            p.arc([7.0, 9.0], 9.0, -50.0, 50.0);
+            p.arc([7.0, 9.0], 13.0, -45.0, 45.0);
+        }
+        "ctl_wireless_rx" => {
+            p.line([17.0, 21.0], [17.0, 10.0]);
+            p.dot([17.0, 9.0], 1.6);
+            p.arc([17.0, 9.0], 5.0, 130.0, 230.0);
+            p.arc([17.0, 9.0], 9.0, 130.0, 230.0);
+            p.arc([17.0, 9.0], 13.0, 135.0, 225.0);
+        }
+
+        // ---------------------------------------------------------------- life monitors
+        "ctl_life_fatigue" => {
+            // S-N curve
+            p.poly(&[[4.0, 3.5], [4.0, 20.0], [21.0, 20.0]]);
+            p.bezier([6.0, 6.0], [9.0, 15.0], [14.0, 15.5], [20.0, 15.5]);
+        }
+        "ctl_life_solder" => {
+            // solder ball between two pads with a crack
+            p.line([3.0, 5.0], [21.0, 5.0]);
+            p.line([3.0, 19.0], [21.0, 19.0]);
+            p.closed(&[[7.0, 5.0], [7.0, 8.0], [5.5, 12.0], [7.0, 16.0], [7.0, 19.0], [17.0, 19.0], [17.0, 16.0], [18.5, 12.0], [17.0, 8.0], [17.0, 5.0]]);
+            p.poly(&[[7.0, 12.0], [11.0, 10.5], [10.0, 13.5], [14.0, 12.0]]);
+        }
+        "ctl_life_bondwire" => {
+            // wire loop between two pads
+            p.rect(2.5, 16.0, 8.0, 20.0, 0.5);
+            p.rect(16.0, 16.0, 21.5, 20.0, 0.5);
+            p.bezier([5.0, 16.0], [5.0, 3.0], [19.0, 3.0], [19.0, 16.0]);
+        }
+        "ctl_life_aging" => {
+            // hourglass
+            p.line([6.0, 3.5], [18.0, 3.5]);
+            p.line([6.0, 20.5], [18.0, 20.5]);
+            p.closed(&[[7.5, 3.5], [16.5, 3.5], [12.0, 12.0]]);
+            p.closed(&[[12.0, 12.0], [16.5, 20.5], [7.5, 20.5]]);
+        }
+        "ctl_life_bearing" => {
+            // rolling element ring
+            p.circle([12.0, 12.0], 9.0);
+            p.circle([12.0, 12.0], 4.0);
+            for [x, y] in [[12.0, 6.5], [12.0, 17.5], [6.5, 12.0], [17.5, 12.0]] {
+                p.dot([x, y], 1.3);
+            }
+        }
+        "ctl_life_battery" => {
+            // cell with a partly worn charge level
+            p.rect(2.5, 7.0, 19.5, 17.0, 1.5);
+            p.line([21.5, 10.5], [21.5, 13.5]);
+            p.fill_rect(5.0, 9.5, 9.0, 14.5, 0.5);
+            p.thin(|p| p.line([12.0, 12.0], [17.0, 12.0]));
+        }
+
+        // ---------------------------------------------------------------- 1D duct acoustics
+        "duct_pipe" => {
+            p.line([2.5, 8.0], [21.5, 8.0]);
+            p.line([2.5, 16.0], [21.5, 16.0]);
+        }
+        "duct_chamber" => {
+            p.poly(&[[2.5, 9.5], [6.0, 9.5], [6.0, 4.5], [18.0, 4.5], [18.0, 9.5], [21.5, 9.5]]);
+            p.poly(&[[2.5, 14.5], [6.0, 14.5], [6.0, 19.5], [18.0, 19.5], [18.0, 14.5], [21.5, 14.5]]);
+        }
+        "duct_transition" => {
+            p.poly(&[[2.5, 9.0], [8.0, 9.0], [16.0, 5.5], [21.5, 5.5]]);
+            p.poly(&[[2.5, 15.0], [8.0, 15.0], [16.0, 18.5], [21.5, 18.5]]);
+        }
+        "duct_stub" => {
+            // closed side branch
+            p.line([2.5, 17.0], [21.5, 17.0]);
+            p.poly(&[[2.5, 12.0], [9.0, 12.0], [9.0, 3.5], [15.0, 3.5], [15.0, 12.0], [21.5, 12.0]]);
+        }
+        "duct_helmholtz" => {
+            // neck and cavity on a pipe
+            p.line([2.5, 4.0], [21.5, 4.0]);
+            p.poly(&[[2.5, 9.0], [10.5, 9.0], [10.5, 12.5]]);
+            p.poly(&[[21.5, 9.0], [13.5, 9.0], [13.5, 12.5]]);
+            p.poly(&[[10.5, 12.5], [6.0, 12.5], [6.0, 21.0], [18.0, 21.0], [18.0, 12.5], [13.5, 12.5]]);
+        }
+        "duct_perforated" => {
+            // pipe wall with holes
+            p.line([2.5, 7.0], [21.5, 7.0]);
+            p.line([2.5, 17.0], [21.5, 17.0]);
+            for x in [7.0, 12.0, 17.0] {
+                p.dot([x, 7.0], 1.5);
+                p.dot([x, 17.0], 1.5);
+            }
+            p.thin(|p| p.line([3.0, 12.0], [21.0, 12.0]));
+        }
+        "duct_end" => {
+            // termination: wall with hatching
+            p.line([2.5, 8.0], [17.0, 8.0]);
+            p.line([2.5, 16.0], [17.0, 16.0]);
+            p.line([17.0, 4.5], [17.0, 19.5]);
+            p.thin(|p| {
+                for y in [6.0, 10.0, 14.0, 18.0] {
+                    p.line([17.0, y + 2.0], [20.5, y - 1.5]);
+                }
+            });
+        }
+        "duct_source" => {
+            // piston at the pipe inlet
+            p.line([8.0, 8.0], [21.5, 8.0]);
+            p.line([8.0, 16.0], [21.5, 16.0]);
+            p.line([8.0, 5.0], [8.0, 19.0]);
+            p.arrow([2.5, 12.0], [6.0, 12.0], 2.0);
+            p.thin(|p| p.wave(11.0, 20.0, 12.0, 2.5, 1.0));
+        }
+        "rayl_radiator" => {
+            // baffled piston radiating spherical waves
+            p.line([4.0, 3.5], [4.0, 20.5]);
+            p.line([6.5, 8.0], [6.5, 16.0]);
+            p.arc([4.0, 12.0], 7.0, -50.0, 50.0);
+            p.arc([4.0, 12.0], 11.0, -50.0, 50.0);
+            p.arc([4.0, 12.0], 15.0, -40.0, 40.0);
+        }
+
+        // ---------------------------------------------------------------- fields and other physics
+        "pde_field_2d" => {
+            // triangulated domain with a field contour
+            p.rect(3.5, 3.5, 20.5, 20.5, 1.5);
+            p.thin(|p| {
+                p.line([3.5, 20.5], [20.5, 3.5]);
+                p.line([3.5, 12.0], [12.0, 3.5]);
+                p.line([12.0, 20.5], [20.5, 12.0]);
+            });
+            p.circle([12.0, 12.0], 3.5);
+        }
+        "fvm_flow_2d" => {
+            // channel with an obstacle and streamlines
+            p.rect(2.5, 4.5, 21.5, 19.5, 1.5);
+            p.circle([10.0, 12.0], 2.8);
+            p.arrow([3.5, 8.0], [8.0, 8.0], 2.0);
+            p.arrow([3.5, 16.0], [8.0, 16.0], 2.0);
+            p.arrow([13.5, 12.0], [20.0, 12.0], 2.0);
+        }
+        "solid_elastic_2d" => {
+            // plate with a hole under tension
+            p.rect(5.5, 6.5, 18.5, 17.5, 1.0);
+            p.circle([12.0, 12.0], 2.8);
+            p.arrow([18.5, 12.0], [22.5, 12.0], 2.0);
+            p.arrow([5.5, 12.0], [1.5, 12.0], 2.0);
+        }
+        "solid_contact_2d" => {
+            // roller pressed on a block
+            p.circle([12.0, 9.0], 5.0);
+            p.rect(3.0, 14.0, 21.0, 21.0, 1.0);
+            p.thin(|p| p.arrow([12.0, 0.5], [12.0, 3.5], 1.5));
+        }
+        "solid_crack_2d" => {
+            // cracked panel opened by tension
+            p.rect(4.5, 4.0, 19.5, 20.0, 1.0);
+            p.line([4.5, 12.0], [11.5, 12.0]);
+            p.arrow([12.0, 4.0], [12.0, 0.8], 1.8);
+            p.arrow([12.0, 20.0], [12.0, 23.2], 1.8);
+        }
+        "solid_cohesive_2d" => {
+            // split beam with cohesive ligaments ahead of the crack
+            p.rect(2.5, 6.0, 21.5, 10.5, 0.5);
+            p.rect(2.5, 13.5, 21.5, 18.0, 0.5);
+            p.thin(|p| {
+                for x in [11.0, 14.5, 18.0] {
+                    p.line([x, 10.5], [x, 13.5]);
+                }
+            });
+            p.arrow([4.5, 6.0], [4.5, 2.0], 1.8);
+            p.arrow([4.5, 18.0], [4.5, 22.0], 1.8);
+        }
+        "solid_rve" => {
+            // periodic cell with a fibre
+            p.rect(4.0, 4.0, 20.0, 20.0, 0.5);
+            p.circle([12.0, 12.0], 4.5);
+            p.thin(|p| {
+                p.arc([4.0, 4.0], 3.0, 0.0, 90.0);
+                p.arc([20.0, 4.0], 3.0, 90.0, 180.0);
+                p.arc([20.0, 20.0], 3.0, 180.0, 270.0);
+                p.arc([4.0, 20.0], 3.0, 270.0, 360.0);
+            });
+        }
+        "solid_drape" => {
+            // fabric net draped over a dome
+            p.arc([12.0, 19.0], 9.0, 180.0, 360.0);
+            p.line([2.0, 19.0], [22.0, 19.0]);
+            p.thin(|p| {
+                p.ellipse_arc([12.0, 19.0], 4.5, 9.0, 180.0, 360.0);
+                p.ellipse_arc([12.0, 19.0], 9.0, 4.5, 180.0, 360.0);
+                p.line([12.0, 10.0], [12.0, 19.0]);
+            });
+        }
+        "solid_cure" => {
+            // degree of cure rising along an S curve to full cure
+            p.rect(3.0, 3.0, 21.0, 21.0, 1.0);
+            p.poly(&[[5.0, 18.5], [8.5, 18.0], [11.0, 15.5], [13.0, 10.5], [15.5, 7.0], [19.0, 6.0]]);
+            p.thin(|p| p.line([5.0, 6.0], [19.0, 6.0]));
+        }
+        "fvm_twofluid_2d" => {
+            // vertical column with rising bubbles
+            p.rect(6.5, 2.5, 17.5, 21.5, 1.5);
+            p.circle([10.0, 16.0], 1.6);
+            p.circle([14.0, 12.0], 1.6);
+            p.circle([10.5, 8.0], 1.6);
+            p.arrow([12.0, 20.0], [12.0, 4.0], 2.0);
+        }
+        "th_s2s_enclosure" => {
+            // surfaces exchanging radiation
+            p.rect(3.5, 3.5, 20.5, 20.5, 1.5);
+            p.arrow([7.0, 7.0], [17.0, 17.0], 2.5);
+            p.arrow([17.0, 7.0], [7.0, 17.0], 2.5);
+        }
+        "th_pcm" => {
+            // phase change material: solid hatched below, melt waves above
+            p.rect(4.5, 3.5, 19.5, 20.5, 2.0);
+            p.wave(6.0, 18.0, 9.0, 1.4, 1.5);
+            p.thin(|p| {
+                p.line([6.0, 18.0], [10.0, 14.0]);
+                p.line([10.0, 18.5], [14.0, 14.5]);
+                p.line([14.0, 18.5], [18.0, 14.5]);
+            });
+        }
+        "th_pcm_slab" => {
+            // slab with a melt front
+            p.rect(2.5, 6.5, 21.5, 17.5, 1.5);
+            p.line([12.0, 6.5], [12.0, 17.5]);
+            p.wave(14.0, 20.0, 12.0, 1.8, 1.0);
+            p.thin(|p| {
+                p.line([4.0, 15.5], [8.0, 8.5]);
+                p.line([7.0, 15.5], [11.0, 8.5]);
+            });
+        }
+        "th_moist_coil" => {
+            // coil with condensate drop
+            p.zigzag([2.5, 8.0], [21.5, 8.0], 6, 3.0);
+            p.closed(&[[12.0, 14.0], [9.5, 18.0], [10.0, 20.0], [12.0, 21.0], [14.0, 20.0], [14.5, 18.0]]);
+        }
+        "th_delphi" => {
+            // chip package with pins
+            p.rect(7.0, 7.0, 17.0, 17.0, 1.0);
+            for v in [9.5, 12.0, 14.5] {
+                p.line([v, 3.5], [v, 7.0]);
+                p.line([v, 17.0], [v, 20.5]);
+                p.line([3.5, v], [7.0, v]);
+                p.line([17.0, v], [20.5, v]);
+            }
         }
         _ => return false,
     }

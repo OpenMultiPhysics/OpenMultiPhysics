@@ -5,44 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The per-user settings folder (`OMP_CONFIG_DIR` overrides it).
-pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("OMP_CONFIG_DIR") {
-        return PathBuf::from(d);
-    }
-    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/OpenMultiPhysics")
-    } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(&home).join("OpenMultiPhysics")
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join("openmultiphysics")
-    }
-}
+// shared with the library modules that store per-user files (packages, subassemblies, cloud workers)
+pub use crate::platform::{CREATE_NO_WINDOW, config_dir, write_private};
 
 /// Where the running app leaves its port and token for MCP servers.
 pub fn control_dir() -> PathBuf {
     config_dir().join("control")
-}
-
-/// Writes a file only the user can read.
-pub fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        // an existing file keeps its old mode: tighten it
-        let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        f.write_all(content.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-    }
 }
 
 /// A random hex token (OS-seeded hasher keys, time and a counter mixed in).
@@ -406,9 +374,6 @@ pub fn find_exe(name: &str) -> Option<PathBuf> {
     let pathext = std::env::var("PATHEXT").ok();
     resolve_program(name, &dirs, cfg!(windows), pathext.as_deref(), &|p| p.is_file())
 }
-
-/// `CREATE_NO_WINDOW`: a child process of a GUI program gets no console window.
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How a resolved program is started.
 #[derive(Debug, PartialEq, Eq)]

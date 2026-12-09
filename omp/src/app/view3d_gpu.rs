@@ -791,3 +791,196 @@ impl GpuView {
         (self.last.map(|l| (l.3, l.4)), fresh)
     }
 }
+
+// ---- live renderer (Enhanced and Path traced presets) ---------------------------------------------------------------
+
+use eframe::egui_wgpu;
+use omp::render::live::{LiveRenderer, LiveSettings, LiveStatus};
+use omp::render::project::Cam as LiveCam;
+use omp::render::scene::RenderScene;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BLIT: &str = "
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var o: VOut;
+    o.pos = vec4<f32>(p[i], 0.0, 1.0);
+    o.uv = vec2<f32>((p[i].x + 1.0) * 0.5, (1.0 - p[i].y) * 0.5);
+    return o;
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, smp, i.uv);
+}
+";
+
+/// Draws the image of a live renderer (premultiplied alpha) into the viewport rectangle of an egui paint callback.
+struct Blit {
+    layout: wgpu::BindGroupLayout,
+    pipe: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+}
+
+impl Blit {
+    fn new(dev: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d live blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
+        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d live blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d live blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d live blit"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        Blit { layout, pipe, sampler }
+    }
+
+    fn bind(&self, dev: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d live blit"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
+        })
+    }
+}
+
+/// The live renderer of one 3D view and what the last frame left of it.
+#[derive(Default)]
+struct Slot {
+    r: Option<LiveRenderer>,
+    bind: Option<wgpu::BindGroup>,
+    status: Option<LiveStatus>,
+    /// the renderer failed: the view draws with the raster
+    error: Option<String>,
+}
+
+/// The live renderers of all views, kept in the callback resources of egui-wgpu.
+#[derive(Default)]
+struct LiveStore {
+    slots: HashMap<u64, Slot>,
+    blit: Option<Blit>,
+}
+
+static LIVE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Handle of the live renderer of one 3D view (created on first use, removed with the view).
+pub struct LiveView {
+    id: u64,
+}
+
+impl LiveView {
+    pub fn new() -> Self {
+        LiveView { id: LIVE_ID.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    /// The paint callback of one frame: `scene` with its revision (uploaded when the revision is new), the camera, the target size
+    /// in pixels and the settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn callback(&self, rect: egui::Rect, scene: Arc<RenderScene>, revision: u64, cam: LiveCam, w: u32, h: u32, settings: LiveSettings, interacting: bool) -> egui::PaintCallback {
+        egui_wgpu::Callback::new_paint_callback(rect, LiveCb { id: self.id, scene, revision, cam, w, h, settings, interacting })
+    }
+
+    /// Status of the renderer and its error, if any.
+    pub fn status(&self) -> (Option<LiveStatus>, Option<String>) {
+        let Some(g) = gpu() else { return (None, Some("no GPU".into())) };
+        let r = g.rs.renderer.read();
+        match r.callback_resources.get::<LiveStore>().and_then(|s| s.slots.get(&self.id)) {
+            Some(s) => (s.status.clone(), s.error.clone()),
+            None => (None, None),
+        }
+    }
+
+    /// Component (packed pick id) under pixel (x, y) of the last image.
+    pub fn pick(&self, x: u32, y: u32) -> Option<u32> {
+        let g = gpu()?;
+        let r = g.rs.renderer.read();
+        r.callback_resources.get::<LiveStore>()?.slots.get(&self.id)?.r.as_ref()?.pick(x, y)
+    }
+}
+
+impl Drop for LiveView {
+    fn drop(&mut self) {
+        if let Some(g) = gpu() {
+            if let Some(s) = g.rs.renderer.write().callback_resources.get_mut::<LiveStore>() {
+                s.slots.remove(&self.id);
+            }
+        }
+    }
+}
+
+struct LiveCb {
+    id: u64,
+    scene: Arc<RenderScene>,
+    revision: u64,
+    cam: LiveCam,
+    w: u32,
+    h: u32,
+    settings: LiveSettings,
+    interacting: bool,
+}
+
+impl egui_wgpu::CallbackTrait for LiveCb {
+    fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, _sd: &egui_wgpu::ScreenDescriptor, enc: &mut wgpu::CommandEncoder, res: &mut egui_wgpu::CallbackResources) -> Vec<wgpu::CommandBuffer> {
+        let Some(g) = gpu() else { return vec![] };
+        if res.get::<LiveStore>().is_none() {
+            res.insert(LiveStore::default());
+        }
+        let Some(store) = res.get_mut::<LiveStore>() else { return vec![] };
+        let LiveStore { slots, blit } = store;
+        let blit = blit.get_or_insert_with(|| Blit::new(device, g.rs.target_format));
+        let slot = slots.entry(self.id).or_default();
+        if slot.error.is_some() {
+            slot.bind = None;
+            return vec![];
+        }
+        if slot.r.is_none() {
+            match LiveRenderer::new(&g.rs.adapter, device, queue, g.rs.target_format) {
+                Ok(r) => slot.r = Some(r),
+                Err(e) => {
+                    slot.error = Some(e);
+                    return vec![];
+                }
+            }
+        }
+        let Slot { r, bind, status, error } = slot;
+        let Some(r) = r.as_mut() else { return vec![] };
+        r.set_scene(&self.scene, self.revision);
+        match r.render(enc, &self.cam, self.w.max(1), self.h.max(1), &self.settings, self.interacting) {
+            Ok(view) => *bind = Some(blit.bind(device, view)),
+            Err(e) => {
+                *bind = None;
+                *error = Some(e);
+            }
+        }
+        *status = Some(r.status());
+        vec![]
+    }
+
+    fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, res: &egui_wgpu::CallbackResources) {
+        let Some(store) = res.get::<LiveStore>() else { return };
+        let (Some(blit), Some(bind)) = (store.blit.as_ref(), store.slots.get(&self.id).and_then(|s| s.bind.as_ref())) else { return };
+        pass.set_pipeline(&blit.pipe);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}

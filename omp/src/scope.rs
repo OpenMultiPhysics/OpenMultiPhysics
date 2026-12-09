@@ -104,6 +104,8 @@ impl RunScope {
             StudyKind::Frequency => self.mech || self.circuit || self.magnetic || self.gas || self.wbm,
             // DC parametric sweep of electrical circuits
             StudyKind::DcSweep => self.circuit,
+            // critical load factors of the Chrono system's loads
+            StudyKind::Buckling => self.mech,
         }
     }
 
@@ -118,7 +120,7 @@ impl RunScope {
             StudyKind::Frequency => self.mech || self.circuit || self.magnetic || self.gas || self.wbm,
             // acoustic analyses run over the sweep after a static / modal study
             StudyKind::Static | StudyKind::Modal => self.wbm,
-            StudyKind::Transient | StudyKind::DcSweep => false,
+            StudyKind::Transient | StudyKind::DcSweep | StudyKind::Buckling => false,
         }
     }
 }

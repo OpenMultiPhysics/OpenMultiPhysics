@@ -19,13 +19,13 @@ pub const ALL: &[Icon] = &[
     Icon("orthogonal_axes"), Icon("distance_z"), Icon("point_line"), Icon("point_plane"), Icon("oldham"), Icon("rev_prismatic"), Icon("align"), Icon("triad"),
     Icon("rev_sph"), Icon("rev_trans"), Icon("rod"), Icon("spring_damper"), Icon("rotary_spring"), Icon("bushing"), Icon("gear_pair"), Icon("pulley"),
     Icon("screw"), Icon("rack_pinion"), Icon("motor_m"), Icon("linear_motor"), Icon("joint_brake"), Icon("clearance"), Icon("linear_actuator"),
-    Icon("point_spline"), Icon("trajectory"), Icon("driveline_motor"), Icon("driveline_linear_motor"), Icon("node_tie"),
+    Icon("point_spline"), Icon("trajectory"), Icon("driveline_motor"), Icon("driveline_linear_motor"), Icon("node_tie"), Icon("node_rigid"),
     // boundary conditions and loads
     Icon("ground"), Icon("floor"), Icon("conveyor"), Icon("fixed_support"), Icon("prescribed_motion"), Icon("force"), Icon("thermometer_bc"),
     Icon("heat_flux"), Icon("convection_wall"), Icon("radiation_sun"), Icon("flame"), Icon("voltage_bolt"), Icon("space_charge"), Icon("surface_charge"), Icon("dielectric_region"), Icon("feeder"), Icon("weight"), Icon("added_mass"),
     // analysis and acoustics
     Icon("point_probe"), Icon("relative_probe"), Icon("energy_probe"), Icon("speaker_waves"), Icon("ac_domain"), Icon("ac_obstacle"), Icon("ac_wall"),
-    Icon("ac_source"), Icon("plane_wave"), Icon("microphone"),
+    Icon("ac_source"), Icon("plane_wave"), Icon("microphone"), Icon("vibro_cavity"),
     // vehicles
     Icon("car"), Icon("vehicle_json"), Icon("car_custom"), Icon("tank"), Icon("terrain"), Icon("steering_wheel"), Icon("chassis"), Icon("axle"),
     Icon("steering_rack"), Icon("driveline"), Icon("engine_block"), Icon("shifter"), Icon("tire"), Icon("stopwatch"),
@@ -85,6 +85,11 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("tsda", Icon("spring_damper")),
     ("rsda", Icon("rotary_spring")),
     ("bushing", Icon("bushing")),
+    ("bearing_rolling", Icon("revolute")),
+    ("bearing_journal", Icon("revolute")),
+    ("fe_rbe3", Icon("node_tie")),
+    ("fe_rbe2", Icon("node_rigid")),
+    ("bolt_pretension", Icon("screw")),
     ("gear_3d", Icon("gear_pair")),
     ("pulley", Icon("pulley")),
     ("screw", Icon("screw")),
@@ -117,11 +122,18 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("feeder", Icon("feeder")),
     ("added_inertia", Icon("weight")),
     ("hydro_added_mass", Icon("added_mass")),
+    ("hydro_body", Icon("added_mass")),
+    ("sens_imu", Icon("point_probe")),
+    ("sens_gps", Icon("point_probe")),
+    ("sens_camera", Icon("point_probe")),
+    ("sens_lidar", Icon("point_probe")),
+    ("sens_radar", Icon("point_probe")),
     ("point_probe", Icon("point_probe")),
     ("relative_probe", Icon("relative_probe")),
     ("energy_probe", Icon("energy_probe")),
     ("wbm_acoustics", Icon("speaker_waves")),
     ("ac_domain", Icon("ac_domain")),
+    ("vibroacoustic_cavity", Icon("vibro_cavity")),
     ("ac_obstacle", Icon("ac_obstacle")),
     ("ac_wall", Icon("ac_wall")),
     ("ac_block", Icon("ac_domain")),
@@ -675,6 +687,15 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([16.5, 12.0], [22.0, 12.0]);
             p.line([2.5, 19.5], [21.5, 19.5]);
         }
+        "node_rigid" => {
+            // rigid spider: reference block with straight legs to the nodes
+            p.rect(9.5, 3.0, 14.5, 8.0, 0.5);
+            p.line([2.5, 19.5], [21.5, 19.5]);
+            for x in [4.5, 12.0, 19.5] {
+                p.dot([x, 19.5], 1.6);
+                p.line([12.0, 8.0], [x, 19.5]);
+            }
+        }
         "node_tie" => {
             p.poly(&[[2.5, 19.5], [7.5, 14.0], [12.0, 19.5], [16.5, 14.0], [21.5, 19.5]]);
             p.line([2.5, 19.5], [21.5, 19.5]);
@@ -831,6 +852,13 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.closed(&[[3.0, 9.5], [7.0, 9.5], [12.0, 5.0], [12.0, 19.0], [7.0, 14.5], [3.0, 14.5]]);
             p.arc([12.0, 12.0], 5.5, -50.0, 50.0);
             p.arc([12.0, 12.0], 9.5, -50.0, 50.0);
+        }
+        "vibro_cavity" => {
+            // air box with a vibrating wall (wavy top) and pressure waves inside
+            p.poly(&[[3.0, 8.0], [3.0, 20.0], [21.0, 20.0], [21.0, 8.0]]);
+            p.wave(3.0, 21.0, 6.0, 1.5, 2.0);
+            p.arc([12.0, 20.0], 4.0, 200.0, 340.0);
+            p.arc([12.0, 20.0], 7.5, 215.0, 325.0);
         }
         "ac_domain" => {
             p.rect(3.0, 4.0, 21.0, 20.0, 1.5);

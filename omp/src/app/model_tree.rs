@@ -1,4 +1,4 @@
-//! Autodesk Fusion-style collapsible Model Tree overlay anchored to the left side of the Model Map.
+//! Collapsible Model Tree overlay anchored to the left side of the Model Map.
 //! Includes integrated search over placed components (highlighting matching components and dimming
 //! non-matching ones on the map canvas), hierarchical folders for Geometries, Subassemblies,
 //! component categories, Connections, and Notes.
@@ -39,11 +39,12 @@ fn cat_short_name(cat: Cat) -> &'static str {
         Cat::Cfd => "CFD",
         Cat::Refrigeration => "Refrigeration",
         Cat::Valvetrain => "Valvetrain",
+        Cat::Hydraulics => "Hydraulics",
         Cat::Magnetic => "Magnetics",
     }
 }
 
-/// Paints a small Autodesk Fusion-style disclosure triangle (`▸` or `▾`).
+/// Paints a small disclosure triangle (`▸` or `▾`).
 fn paint_disclosure(painter: &egui::Painter, center: Pos2, open: bool, col: Color32) {
     let pts = if open {
         vec![
@@ -68,7 +69,7 @@ struct RowRes {
     geom_clicked: bool,
 }
 
-/// Renders one compact Autodesk Fusion-style tree row (optional disclosure arrow, icon, truncated
+/// Renders one compact tree row (optional disclosure arrow, icon, truncated
 /// label, optional right-side badge/action) with subtle pill backing and blue selection highlight.
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
@@ -105,7 +106,7 @@ fn tree_row(
 
     let painter = ui.painter();
 
-    // Fusion-style blue selection pill / soft hover pill / subtle leaf card
+    // Blue selection pill / soft hover pill / subtle leaf card
     let sel_bg = theme::tree_sel_bg();
     let pill_bg = if selected {
         Some(sel_bg)
@@ -236,7 +237,7 @@ fn toggle_folder(ctx: &egui::Context, id: egui::Id, cur: bool) {
     ctx.data_mut(|d| d.insert_temp(id, !cur));
 }
 
-/// Draws the collapsible Autodesk Fusion-style Model Tree overlay anchored to the left side of the
+/// Draws the collapsible Model Tree overlay anchored to the left side of the
 /// Model Map viewport (`canvas.last_rect`), including the live component search bar.
 pub fn show(
     ctx: &egui::Context,
@@ -389,7 +390,7 @@ pub fn show(
                 // ---- Search box inside the Model Tree (highlights matching components on the map)
                 let search_id = egui::Id::unique(("model_tree_search", doc_id));
                 let search_frame = egui::Frame::new()
-                    .fill(if dark { Color32::from_rgb(24, 26, 32) } else { Color32::from_rgb(240, 242, 247) })
+                    .fill(if dark { Color32::from_gray(26) } else { Color32::from_rgb(240, 242, 247) })
                     .stroke(Stroke::new(
                         1.0,
                         if searching {
@@ -463,7 +464,7 @@ pub fn show(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.5;
 
-                        // 1. Document / Study summary row (like Fusion's "Units: in")
+                        // 1. Document / Study summary row
                         if !searching {
                             let n_cases = project.cases.cases.len().max(1);
                             let study_lbl = format!(
@@ -472,7 +473,7 @@ pub fn show(
                                 n_cases,
                                 if n_cases == 1 { "case" } else { "cases" }
                             );
-                            let info_sel = canvas.selected.is_none() && canvas.show_info;
+                            let info_sel = !canvas.props_showing() && canvas.show_info;
                             let r = tree_row(
                                 ui,
                                 0,
@@ -616,6 +617,7 @@ pub fn show(
                                         out.enter_sub = Some(c.id);
                                     } else if sr.clicked {
                                         canvas.selected = Some(Selection::Comp(c.id));
+                                        canvas.props_open = true;
                                         canvas.multi.clear();
                                         canvas.focus_comp = Some(c.id);
                                         canvas.focus_if_offscreen = true;
@@ -650,7 +652,7 @@ pub fn show(
                             }
                         }
 
-                        // 4. Components grouped by Category (Fusion Browser folder hierarchy)
+                        // 4. Components grouped by Category (folder hierarchy)
                         for cat in Cat::ALL {
                             let mut items: Vec<(&omp::model::Component, &'static omp::library::CompDef)> = project
                                 .components
@@ -718,11 +720,13 @@ pub fn show(
                                         out.open_geom = Some(aid);
                                     } else if cr.double_clicked {
                                         canvas.selected = Some(Selection::Comp(c.id));
+                                        canvas.props_open = true;
                                         canvas.multi.clear();
                                         canvas.focus_comp = Some(c.id);
                                         canvas.focus_if_offscreen = false;
                                     } else if cr.clicked {
                                         canvas.selected = Some(Selection::Comp(c.id));
+                                        canvas.props_open = true;
                                         canvas.multi.clear();
                                         canvas.focus_comp = Some(c.id);
                                         canvas.focus_if_offscreen = true;
@@ -792,6 +796,7 @@ pub fn show(
                                     );
                                     if cr.clicked || cr.double_clicked {
                                         canvas.selected = Some(Selection::Conn(ci));
+                                        canvas.props_open = true;
                                         canvas.multi.clear();
                                     }
                                 }
@@ -854,6 +859,7 @@ pub fn show(
                                     );
                                     if nr.clicked || nr.double_clicked {
                                         canvas.selected = Some(Selection::Note(ni));
+                                        canvas.props_open = true;
                                         canvas.multi.clear();
                                     }
                                 }

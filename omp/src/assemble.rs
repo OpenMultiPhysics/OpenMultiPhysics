@@ -48,6 +48,8 @@ pub enum Probe {
     Field(Arc<Vec<i32>>, usize),
     /// von Mises stress of a part: (part, elements, 0 max / 1 mean)
     Stress(i32, usize, usize),
+    /// equivalent plastic strain of a multiphysics J2 solid: (solid, elements, 0 max / 1 mean over the elements)
+    MpPlastic(i32, usize, usize),
     /// other stress scalars of a part: (part, elements, 1 max principal (max over elements) / 2 min principal (min) /
     /// 3 mean hydrostatic (value of largest magnitude))
     StressKind(i32, usize, usize),
@@ -88,6 +90,8 @@ pub enum Probe {
     Cfd(usize),
     /// output of the refrigerant loops (index into their output vector)
     Refrig(usize),
+    /// output of the liquid hydraulic network (index into its output vector)
+    Hyd(usize),
     /// output of the magnetics solver (index into `MagRuntime::out`)
     Mag(usize),
     /// output of the valvetrain dynamics: shared output buffer of the valvetrain and the index into it
@@ -181,8 +185,13 @@ pub enum Visual {
         scalar: bool,
         /// index into `Built::electro` / `Snapshot::efield` (|E| per element of an electrostatics part)
         efield: Option<usize>,
+        /// radius of the section of a 1D part (beam, cable, truss) [m]: drawn as a tube (0: thin lines)
+        #[serde(default)]
+        line_radius: f32,
     },
-    Link { a: Anchor, b: Anchor, style: LinkStyle, comp: u32 },
+    /// `l0`: free length of a spring / housing length of an actuator [m]; `r`: coil radius of a spring [m]
+    /// (0: the viewer derives both from the first frame)
+    Link { a: Anchor, b: Anchor, style: LinkStyle, comp: u32, #[serde(default)] l0: f64, #[serde(default)] r: f64 },
     Joint { at: Anchor, axis: [f64; 3], comp: u32, name: String },
     /// joint or drivetrain part drawn as a glyph (revolute pin, motor housing and rotor, gear teeth, belt): `at` is the
     /// anchor on the guide / stator body (or the second gear), `first` on the moving / rotor body (or the first gear)
@@ -194,6 +203,9 @@ pub enum Visual {
     Terrain { comp: u32, dynamic: Option<usize>, x0: f64, y0: f64, dx: f64, dy: f64, nx: usize, ny: usize, heights: Arc<Vec<f32>>, base: f64, deformable: bool },
     /// particles of a cloud (positions in `Snapshot::particles[cloud]`)
     Particles { comp: u32, cloud: usize, radius: f64, color: [u8; 3], name: String },
+    /// a valve of a valvetrain (`vt_valve`) with its cam, followers and spring, drawn from the per-frame values in
+    /// `Snapshot::scalars` (see [`crate::valvetrain::viz`]): the valvetrain is not made of Chrono bodies
+    Valvetrain { comp: u32, name: String, viz: Arc<crate::valvetrain::viz::Viz> },
 }
 
 /// Request for an analysis run after the Chrono study (e.g. WBM acoustics).
@@ -232,6 +244,8 @@ pub struct Built {
     pub mp_solids: Vec<i32>,
     /// (part id, element count) of parts with stress output
     pub stress_parts: Vec<(i32, usize)>,
+    /// (stress part index, multiphysics solid, element count) of J2 plastic parts, for the plastic strain colour field
+    pub plastic_parts: Vec<(usize, i32, usize)>,
     pub has_field: bool,
     /// electrostatics parts (result evaluation, circuit ports, |E| per element)
     pub electro: Vec<Arc<crate::fe::electro::Post>>,
@@ -255,14 +269,22 @@ pub struct Built {
     pub circuit: Option<crate::circuit::link::Runtime>,
     /// lumped thermal network (`th_*` components, heat interfaces), coupled to circuits and FE parts
     pub thermal: Option<crate::thermal_net::Runtime>,
+    /// reduced-order models on heat and shaft interfaces (`rom_thermal`, `rom_shaft`)
+    pub rom: Option<crate::rom::couple::RomRt>,
     /// gas dynamics network (`gas_*` components), coupled to Chrono shafts and bodies
     pub gas: Option<crate::gas::link::GasRt>,
     /// CFD domains (`cfd_*` components, `omp-lbm` helper process), coupled to bodies, shafts and the thermal network
     pub cfd: Option<crate::cfd::link::CfdRt>,
     /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
     pub refrig: Option<crate::refrig::link::RefRt>,
+    /// liquid hydraulic and coolant networks (`hyd_*` components), coupled to the thermal network, shafts and bodies
+    pub hyd: Option<crate::hyd::link::HydRt>,
     /// magnetics solver (0D reluctance networks and 2D/axi/3D magnetic FE domains)
     pub mag: Option<crate::mag::link::MagRuntime>,
+    /// wave hydrodynamics of floating bodies (`hydro_body`, Chrono::FSI-TDPF)
+    pub hydro: Option<crate::hydro::link::HydroRt>,
+    /// body sensors (`sens_*`, Chrono::Sensor), sampled after each Chrono step
+    pub sensors: Option<crate::sensors::link::SensorRt>,
     /// valvetrains (`vt_*` components): cams, followers, springs and valves, coupled to Chrono shafts and the gas network
     pub valvetrain: Option<crate::valvetrain::link::VtRt>,
     /// control blocks (`ctl_*` components) sampling channels and driving inputs of the other solvers
@@ -423,6 +445,40 @@ impl<'a> P<'a> {
     }
 }
 
+/// Cap hardening table of a Drucker-Prager cap solid: pairs `alpha:p_b` (plastic volumetric compaction, hydrostatic
+/// compression strength in Pa) separated by commas, semicolons, spaces or lines. At least two pairs, alpha strictly
+/// increasing, p_b > 0 and non-decreasing (a hardening cap; the table is interpolated and extrapolated linearly).
+pub fn parse_cap_hardening(text: &str) -> Result<Vec<(f64, f64)>, String> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for tok in text.split(|c: char| c == ',' || c == ';' || c == '\n' || c.is_whitespace()).filter(|t| !t.is_empty()) {
+        let (a, b) = tok.split_once(':').ok_or_else(|| format!("'{tok}' is not an 'alpha:p_b' pair"))?;
+        let a: f64 = a.trim().parse().map_err(|_| format!("'{a}' is not a number"))?;
+        let b: f64 = b.trim().parse().map_err(|_| format!("'{b}' is not a number"))?;
+        if !a.is_finite() || !b.is_finite() {
+            return Err(format!("'{tok}' is not finite"));
+        }
+        out.push((a, b));
+    }
+    if out.is_empty() {
+        return Err("empty: give the cap hardening as 'alpha:p_b' pairs (plastic volumetric compaction : hydrostatic compression strength in Pa), for example '0:1e6, 0.02:2e6'".into());
+    }
+    if out.len() < 2 {
+        return Err("needs at least two 'alpha:p_b' pairs".into());
+    }
+    if out[0].1 <= 0.0 {
+        return Err("the hydrostatic compression strength p_b must be positive".into());
+    }
+    for w in out.windows(2) {
+        if w[1].0 <= w[0].0 {
+            return Err("alpha must increase from pair to pair".into());
+        }
+        if w[1].1 < w[0].1 {
+            return Err("p_b must not decrease with alpha (the cap hardens with compaction)".into());
+        }
+    }
+    Ok(out)
+}
+
 pub fn euler_quat(deg: [f64; 3]) -> [f64; 4] {
     let h = |a: f64| (a.to_radians() * 0.5).sin_cos();
     let (sx, cx) = h(deg[0]);
@@ -509,6 +565,9 @@ pub struct Ctx {
     max_body: i32,
     mp_solids: Vec<i32>,
     stress_parts: Vec<(i32, usize)>,
+    /// node ranges (first, count) of the FE parts reduced with Chrono::Modal
+    modal_node_ranges: Vec<(i32, i32)>,
+    plastic_parts: Vec<(usize, i32, usize)>,
     /// IGA beam parts with their stress-recovery section data (part, c, A, I)
     beam_parts: Vec<(i32, f64, f64, f64)>,
     has_field: bool,
@@ -1415,6 +1474,8 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         max_body: -1,
         mp_solids: vec![],
         stress_parts: vec![],
+        modal_node_ranges: vec![],
+        plastic_parts: vec![],
         beam_parts: vec![],
         has_field: false,
         electro: vec![],
@@ -1977,6 +2038,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                             }
                             "Given mass and inertia" => {
                                 spec.mass_mode = 2;
+                                // center of mass at the centroid of the asset, inertia axes parallel to the reference
+                                // frame (not the principal axes the mesh body computes)
+                                set_com = Some(crate::geom::sync::derive_mass_props(prev, 1.0).map(|mp| mp.centroid).unwrap_or([0.0; 3]));
                             }
                             "Given mass, COM and inertia" => {
                                 spec.mass_mode = 3;
@@ -2114,7 +2178,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         let label = |i: usize| plabel(&all_interfaces[i]);
         match dom {
             // acoustic models are not Chrono items: they are read by the WBM analysis
-            Domain::Acoustic | Domain::Electric | Domain::Magnetic | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain => {}
+            Domain::Acoustic | Domain::Electric | Domain::Magnetic | Domain::Signal | Domain::Heat | Domain::Gas | Domain::Fluid | Domain::Refrigerant | Domain::Valvetrain | Domain::Liquid | Domain::Duct => {}
             Domain::Mech => {
                 let primary = owners
                     .iter()
@@ -2286,6 +2350,10 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &set_interfaces, &mut thermal)?;
     // refrigerant loops, coupled to the thermal network (heat exchanger and sensor interfaces) and the compressor shafts
     let refrig = crate::refrig::link::build(&mut cx, project, case, &shaft_interfaces, &mut thermal)?;
+    // liquid hydraulic and coolant networks, coupled to the thermal network, the pump / motor shafts and the cylinder bodies
+    let hyd = crate::hyd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &mut thermal)?;
+    // reduced-order models on heat interfaces (implicit in the thermal network) and on Chrono shafts
+    let rom = crate::rom::couple::build(&mut cx, project, case, &shaft_interfaces, &mut thermal)?;
     // magnetics solver (0D reluctance + 2D/axi/3D FEA), coupled to circuits, Chrono shafts/bodies/FEA, and thermal
     let mut mag = crate::mag::link::build(
         &mut cx,
@@ -2301,6 +2369,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     if let Some(m) = mag.as_mut() {
         m.push_forces_to_chrono(&mut cx.sim)?;
     }
+    // wave hydrodynamics (TDPF) of floating bodies and body sensors
+    let hydro = crate::hydro::link::build(&mut cx, project, case, &mech_interfaces)?;
+    let sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces)?;
     // control blocks (PID) across the solvers
     let control = crate::control::build(&mut cx, project, case)?;
     if cx.interactive {
@@ -2317,7 +2388,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
             cfd.as_ref(),
         );
     }
-    if (cfd.is_some() || refrig.is_some() || valvetrain.is_some() || mag.is_some()) && cx.max_body < 0 {
+    if (cfd.is_some() || refrig.is_some() || hyd.is_some() || valvetrain.is_some() || mag.is_some() || hydro.is_some() || sensors.is_some()) && cx.max_body < 0 {
         // keeps the Chrono clock running for a model without bodies
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
@@ -2345,6 +2416,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         visuals: cx.visuals,
         mp_solids: cx.mp_solids,
         stress_parts: cx.stress_parts,
+        plastic_parts: cx.plastic_parts,
         has_field: cx.has_field,
         electro: cx.electro_posts,
         log: cx.log,
@@ -2361,6 +2433,10 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         gas,
         cfd,
         refrig,
+        hyd,
+        rom,
+        hydro,
+        sensors,
         mag,
         valvetrain,
         control,
@@ -2447,6 +2523,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         "Thermal (multiphysics)" => Some(0),
         "Thermo-elastic (multiphysics)" => Some(1),
         "Hyperelastic Neo-Hookean (multiphysics)" => Some(3),
+        "Elastoplastic J2 (multiphysics)" | "Hyperelastic Mooney-Rivlin (multiphysics)" | "Hyperelastic Ogden (multiphysics)" => Some(2),
         _ => None,
     };
     let scalar = physics.starts_with("Scalar field");
@@ -2729,7 +2806,24 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
                     "Drucker-Prager cap" => 3.0,
                     _ => 0.0,
                 };
-                vec![p.num("E")?, p.num("nu")?, p.num("rho")?, p.num("beta")?, plast, p.num("yield")?, p.num("hardening_slope")?, p.num("friction_angle")?, p.num("dilatancy")?, p.num("ray_alpha")?]
+                let mut v = vec![p.num("E")?, p.num("nu")?, p.num("rho")?, p.num("beta")?, plast, p.num("yield")?, p.num("hardening_slope")?, p.num("friction_angle")?, p.num("dilatancy")?, p.num("ray_alpha")?];
+                if plast >= 2.0 {
+                    // v[10] cone match (1 tension, 2 compression, 3 shear), v[11] cap ratio (0: 0.5·tan φ), v[12] table length,
+                    // then the cap hardening pairs (α, p_b)
+                    v.push(match p.choice("dp_match").as_str() {
+                        "Tension" => 1.0,
+                        "Compression" => 2.0,
+                        _ => 3.0,
+                    });
+                    v.push(p.num("cap_beta")?);
+                    let table = if plast >= 3.0 { parse_cap_hardening(&p.text("cap_hardening")).map_err(|e| format!("{name}: cap hardening table: {e}"))? } else { vec![] };
+                    v.push(table.len() as f64);
+                    for (alpha, pb) in table {
+                        v.push(alpha);
+                        v.push(pb);
+                    }
+                }
+                v
             }
         }
     };
@@ -2740,6 +2834,26 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         let etype = if shape == ElemShape::Tet4 { 0 } else { 1 };
         let m8 = [p.num("rho")?, p.num("E")?, p.num("nu")?, p.num("k")?, p.num("cp")?, p.num("alpha")?, p.num("T0")?, gravity as i32 as f64];
         let solid = cx.sim.mp_part_add(mode, etype, &xyz, &conn, m8)?;
+        match physics.as_str() {
+            "Elastoplastic J2 (multiphysics)" => {
+                cx.sim.mp_material_set(solid, 0, &[p.num("rho")?, p.num("E")?, p.num("nu")?, p.num("sy")?, p.num("h_iso")?, p.num("sigma_inf")?, p.num("voce_delta")?, p.num("h_kin")?])?;
+                cx.ch(name, "equivalent plastic strain max", "-", Probe::MpPlastic(solid, mesh.elems.len(), 0));
+                cx.ch(name, "equivalent plastic strain mean", "-", Probe::MpPlastic(solid, mesh.elems.len(), 1));
+            }
+            "Hyperelastic Mooney-Rivlin (multiphysics)" => cx.sim.mp_material_set(solid, 1, &[p.num("rho")?, p.num("c10")?, p.num("c01")?, p.num("kappa")?])?,
+            "Hyperelastic Ogden (multiphysics)" => {
+                let mut v = vec![p.num("rho")?, p.num("kappa")?];
+                for k in 1..=3 {
+                    let mu = p.num(&format!("ogden_mu{k}"))?;
+                    if mu != 0.0 {
+                        v.push(mu);
+                        v.push(p.num(&format!("ogden_a{k}"))?);
+                    }
+                }
+                cx.sim.mp_material_set(solid, 2, &v)?;
+            }
+            _ => {}
+        }
         cx.mp_solids.push(solid);
         let ct = p.choice("contact");
         if ct != "None" && !ct.is_empty() {
@@ -2751,6 +2865,9 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
             cx.stress_parts.push((-solid - 1, mesh.elems.len()));
             cx.stress_parts.len() - 1
         });
+        if physics == "Elastoplastic J2 (multiphysics)" && let Some(si) = stress {
+            cx.plastic_parts.push((si, solid, mesh.elems.len()));
+        }
         ((0..mesh.nodes.len() as i32).collect(), Some(solid), stress, None)
     } else {
         let mesh_id = if reduce {
@@ -2763,7 +2880,17 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         } else {
             cx.sim.mesh_add(gravity)?
         };
-        let (first, n, pid) = cx.sim.fe_part_add(mesh_id, code, &xyz, Some(&dirs), if reduce { Some(&boundary) } else { None }, &conn, npe, &mat)?;
+        let layup = if part_dim == PartDim::Shell { crate::materials::parse_layup(&p.text("layup")).map_err(|e| format!("{name}: layup: {e}"))? } else { vec![] };
+        let (first, n, pid) = if layup.is_empty() {
+            cx.sim.fe_part_add(mesh_id, code, &xyz, Some(&dirs), if reduce { Some(&boundary) } else { None }, &conn, npe, &mat)?
+        } else {
+            cx.log.push(format!("{name}: laminate of {} plies, h = {:.4e} m", layup.len(), crate::materials::layup_thickness(&layup)));
+            let plies = crate::materials::layup_ply_table(&layup, mat[11]);
+            cx.sim.fe_shell_laminate_add(mesh_id, code, &xyz, Some(&dirs), if reduce { Some(&boundary) } else { None }, &conn, npe, &plies, crate::materials::LAYUP_STRIDE, None)?
+        };
+        if reduce {
+            cx.modal_node_ranges.push((first, n));
+        }
         if part_dim == PartDim::Line {
             let v0 = p.vec3("vel")?;
             if v0 != [0.0; 3] {
@@ -2927,6 +3054,18 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         Some(_) => NodeSrc::Mp(cx.mp_solids.len() - 1),
         None => NodeSrc::Global,
     };
+    let line_radius = if matches!(part_dim, PartDim::Line) {
+        match label.as_str() {
+            "Spring-damper" => 0.0,
+            "ANCF cable" | "Truss bar" => 0.5 * p.num("d").unwrap_or(0.0),
+            _ => {
+                let wy = p.num("wy").unwrap_or(0.0);
+                if p.choice("section") == "Circular" { 0.5 * wy } else { 0.5 * wy.max(p.num("wz").unwrap_or(0.0)) }
+            }
+        }
+    } else {
+        0.0
+    };
     cx.visuals.push(Visual::Mesh {
         comp: comp.id,
         src,
@@ -2939,6 +3078,7 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         stress,
         scalar,
         efield: efield_idx,
+        line_radius: line_radius as f32,
     });
     // channels
     let whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
@@ -3214,7 +3354,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             let id = cx.sim.lock_link_add(2, ia, ib, pa, pb, [0.0, 0.0, 1.0], &[p.num("offset")?], f, &[])?;
             cx.reaction_channels(name, id, true);
             if let (Some(a), Some(b)) = (cx.anchor(FrameRef::Body(ia), pa), cx.anchor(FrameRef::Body(ib), pb)) {
-                cx.visuals.push(Visual::Link { a, b, style: LinkStyle::Actuator, comp: comp.id });
+                cx.visuals.push(Visual::Link { a, b, style: LinkStyle::Actuator, comp: comp.id, l0: 0.0, r: 0.0 });
                 cx.arrows.push(ArrowMeta { comp: comp.id, name: name.into(), at: b, src: ArrowSrc::Item(id) });
             }
             return Ok(());
@@ -3235,7 +3375,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             cx.reaction_channels(name, id, true);
             for w in pts.windows(2) {
                 if let (Some(a), Some(b)) = (cx.anchor(FrameRef::Body(ib), w[0]), cx.anchor(FrameRef::Body(ib), w[1])) {
-                    cx.visuals.push(Visual::Link { a, b, style: LinkStyle::Rod, comp: comp.id });
+                    cx.visuals.push(Visual::Link { a, b, style: LinkStyle::Rod, comp: comp.id, l0: 0.0, r: 0.0 });
                 }
             }
             if let Some(an) = cx.anchor(FrameRef::Body(ia), pa) {
@@ -3380,7 +3520,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             cx.resolved.push((comp.id, "point A".into(), pa));
             cx.resolved.push((comp.id, "point B".into(), pb));
             if let (Some(x), Some(y)) = (cx.anchor(a, pa), cx.anchor(b, pb)) {
-                cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Rod, comp: comp.id });
+                cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Rod, comp: comp.id, l0: 0.0, r: 0.0 });
             }
         }
         "tsda" => {
@@ -3403,7 +3543,60 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             cx.resolved.push((comp.id, "point B".into(), pb));
             let x = Anchor { body: ia, local: anchor_local(cx, ia, pa) };
             let y = Anchor { body: ib, local: anchor_local(cx, ib, pb) };
-            cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Spring, comp: comp.id });
+            cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Spring, comp: comp.id, l0: p.num("l0").unwrap_or(0.0).max(0.0), r: 0.0 });
+        }
+        "bearing_rolling" | "bearing_journal" => {
+            let (fa, fb) = (frame(cx, "A")?, frame(cx, "B")?);
+            let (pos, axis) = resolve_location(cx, p, "A", "B", fa, fb, [1.0, 0.0, 0.0])?;
+            let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
+            cx.resolved.push((comp.id, "location".into(), pos));
+            let law = crate::bearing::law_from_params(def.kind, p)?;
+            let chans = law.channels();
+            let id = cx.sim.bodybody_law_add(ia, ib, pos, axis, law)?;
+            for (k, (cname, unit)) in chans.iter().enumerate() {
+                cx.ch(name, cname, unit, Probe::Item(id, k));
+            }
+            use crate::mechviz::glyph::{Glyph, GlyphKind};
+            let (at, first) = (Anchor { body: ib, local: anchor_local(cx, ib, pos) }, Anchor { body: ia, local: anchor_local(cx, ia, pos) });
+            cx.visuals.push(Visual::Glyph { at, first, glyph: Glyph::joint(GlyphKind::Bushing, axis), comp: comp.id, name: name.into() });
+        }
+        "fe_rbe3" => {
+            let set = match rf("nodes") {
+                Some(Ref::Set(s)) if s.mp.is_none() && !s.scalar => s,
+                Some(Ref::Set(_)) => return Err("RBE3 needs translational FE nodes: use a corotational / ANCF solid ('Elastic' physics)".into()),
+                _ => return Err("wire 'nodes' to a face or connection area of an FE part".into()),
+            };
+            let body = match frame(cx, "ref")? {
+                FrameRef::Body(b) => b,
+                _ => return Err("wire 'ref' to a rigid body (the reference point of the coupling)".into()),
+            };
+            let id = cx.sim.rbe3_add(&set.nodes, &[], body)?;
+            cx.reaction_channels(name, id, false);
+        }
+        "fe_rbe2" => {
+            let set = match rf("nodes") {
+                Some(Ref::Set(s)) if s.mp.is_none() && !s.scalar => s,
+                Some(Ref::Set(_)) => return Err("RBE2 needs FE nodes with positions: use a corotational / ANCF solid, a shell or a beam ('Elastic' physics)".into()),
+                _ => return Err("wire 'nodes' to a face, edge or connection area of an FE part".into()),
+            };
+            let body = match frame(cx, "ref")? {
+                FrameRef::Body(b) => b,
+                _ => return Err("wire 'ref' to a rigid body (the reference point of the coupling)".into()),
+            };
+            let cm = p.text("cm");
+            let mask: [bool; 6] = std::array::from_fn(|k| cm.contains(char::from(b'1' + k as u8)));
+            let id = cx.sim.rbe2_add(&set.nodes, Some(mask), body)?;
+            cx.reaction_channels(name, id, false);
+        }
+        "bolt_pretension" => {
+            let (sa, sb) = match (rf("a"), rf("b")) {
+                (Some(Ref::Set(a)), Some(Ref::Set(b))) if a.mp.is_none() && b.mp.is_none() => (a, b),
+                _ => return Err("wire 'a' and 'b' to the two cut faces of corotational / ANCF solid parts".into()),
+            };
+            let fid = cx.func_live(p.project, comp.id, name, def.kind, "fn", "Preload", "-", 0.0, 1.0, false, &p.func("fn"))?;
+            let id = cx.sim.bolt_pretension_add(&sa.nodes, &sb.nodes, p.vec3("axis")?, p.num("force")?, fid, p.num("t_lock")?, p.num("ref_mass")?)?;
+            cx.ch(name, "section closure", "m", Probe::Item(id, 0));
+            cx.ch(name, "bolt force", "N", Probe::Item(id, 2));
         }
         "rsda" | "bushing" | "screw" => {
             let (fa, fb) = (frame(cx, "A")?, frame(cx, "B")?);
@@ -3439,8 +3632,17 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
                     cx.reaction_channels(name, id, true);
                 }
             }
-            if let Some(an) = cx.anchor(FrameRef::Body(ib), pos) {
-                cx.visuals.push(Visual::Joint { at: an, axis, comp: comp.id, name: name.into() });
+            // drawn as a glyph between the two anchors: the viewer winds the spring, deflects the rubber and turns the nut from
+            // the relative motion of the bodies
+            {
+                use crate::mechviz::glyph::{Glyph, GlyphKind};
+                let glyph = match def.kind {
+                    "rsda" => Glyph::joint(GlyphKind::Rsda, axis),
+                    "bushing" => Glyph::joint(GlyphKind::Bushing, axis),
+                    _ => Glyph::screw(axis, p.num("pitch")?),
+                };
+                let (at, first) = (Anchor { body: ib, local: anchor_local(cx, ib, pos) }, Anchor { body: ia, local: anchor_local(cx, ia, pos) });
+                cx.visuals.push(Visual::Glyph { at, first, glyph, comp: comp.id, name: name.into() });
             }
         }
         "gear_3d" | "pulley" | "rack_pinion" => {
@@ -3541,7 +3743,7 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             cx.ch(name, "valve command", "-", Probe::Item(id, 4));
             let x = Anchor { body: ia, local: anchor_local(cx, ia, pa) };
             let y = Anchor { body: ib, local: anchor_local(cx, ib, pb) };
-            cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Actuator, comp: comp.id });
+            cx.visuals.push(Visual::Link { a: x, b: y, style: LinkStyle::Actuator, comp: comp.id, l0: prm[2] + prm[3], r: 0.0 });
         }
         "shaft_body" | "shaft_body_trans" => {
             let s = shaft("shaft").ok_or("shaft interface is not connected")?;
@@ -3733,19 +3935,19 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             };
             crate::vehicle::connect(cx, def.kind, p, v, veh_terrain)?;
         }
-        k if crate::wbm_link::is_wbm(k) => {
-            // the part wired to the 'body' interface: a rigid body, or an FE solid part (any of its areas)
+        k if crate::wbm_link::is_wbm(k) || crate::acoustics1d::is_rayleigh(k) || crate::pde::vibroacoustic_cavity::is_cavity(k) => {
+            // the part wired to the 'body' interface: a rigid body, or an FE solid or shell part (any of its areas)
             let fe_part = p
                 .project
                 .connections
                 .iter()
                 .filter_map(|c| if c.a.comp == comp.id && c.a.interface == "body" { Some(c.b.comp) } else if c.b.comp == comp.id && c.b.interface == "body" { Some(c.a.comp) } else { None })
-                .find(|id| p.project.comp(*id).map(|c| c.kind == "fe_solid").unwrap_or(false));
+                .find(|id| p.project.comp(*id).map(|c| c.kind == "fe_solid" || c.kind == "fe_shell").unwrap_or(false));
             let body = match rf("body") {
                 Some(Ref::Frame(FrameRef::Body(b))) => Some(b),
                 Some(Ref::Frame(FrameRef::Ground)) | None => None,
                 Some(_) if fe_part.is_some() => None,
-                Some(_) => return Err("the body interface must be connected to a rigid body or to an FE Solid Part".into()),
+                Some(_) => return Err("the body interface must be connected to a rigid body or to an FE Solid or Shell Part".into()),
             };
             let info = body.map(|b| {
                 let (sh, d) = cx.body_shape.get(&b).copied().unwrap_or((0, [0.2; 3]));
@@ -3800,6 +4002,13 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             let all = mask.iter().all(|m| *m > 0.5);
             match r {
                 Ref::Frame(FrameRef::Ground) => cx.log.push(format!("{name}: connected to ground only — nothing to support")),
+                // a boundary node of a modally reduced part keeps the constraint: the reduction needs its DOFs
+                Ref::Frame(FrameRef::Node(n)) if all && !cx.modal_node_ranges.iter().any(|&(f, c)| (f..f + c).contains(n)) => {
+                    // fully fixed single node (rotational FE node, e.g. a beam end): exact, like the node-set path, instead
+                    // of a penalty / Lagrange constraint (which is stiffness-limited with diagonal lumping and explicit steps)
+                    cx.sim.node_fix(*n, true);
+                    cx.support_channels(name, &[], &[*n], None, true)?;
+                }
                 Ref::Frame(f @ (FrameRef::Body(_) | FrameRef::Node(_))) => {
                     let id = cx.sim.support_add(*f, mask)?;
                     cx.reaction_channels(name, id, false);
@@ -3830,8 +4039,12 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                         cx.support_channels(name, &[], &s.nodes, Some(m), false)?;
                     } else {
                         let (mut items, mut fixed) = (vec![], vec![]);
+                        // boundary nodes of a modally reduced part keep a constraint link (as in the single-node case above): nodes
+                        // fixed in the full state drop out of the degrees of freedom the reduction works on, and the reduced part
+                        // then moves as a free body
+                        let reduced = s.rot && s.nodes.first().is_some_and(|n| cx.modal_node_ranges.iter().any(|&(f, c)| (f..f + c).contains(n)));
                         for n in &s.nodes {
-                            if all {
+                            if all && !reduced {
                                 cx.sim.node_fix(*n, true);
                                 fixed.push(*n);
                             } else if !s.rot && mask[..3].iter().all(|m| *m > 0.5) {
@@ -4285,6 +4498,8 @@ pub struct EvalCache {
     pub cfd: Vec<f64>,
     /// refrigerant loop outputs of the sample (filled from `Built::refrig`)
     pub refrig: Vec<f64>,
+    /// liquid hydraulic network outputs of the sample (filled from `Built::hyd`)
+    pub hyd: Vec<f64>,
     /// magnetics solver outputs of the sample (filled from `Built::mag`)
     pub mag: Vec<f64>,
     mp: HashMap<i32, Vec<f64>>,
@@ -4344,6 +4559,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
         Probe::Cfd(i) => cache.cfd.get(*i).copied().unwrap_or(0.0),
         Probe::Refrig(i) => cache.refrig.get(*i).copied().unwrap_or(0.0),
+        Probe::Hyd(i) => cache.hyd.get(*i).copied().unwrap_or(0.0),
         Probe::Mag(i) => cache.mag.get(*i).copied().unwrap_or(0.0),
         Probe::Vt(buf, i) => buf.lock().map(|b| b.get(*i).copied().unwrap_or(0.0)).unwrap_or(0.0),
         Probe::Body(id, k) => {
@@ -4465,6 +4681,10 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
                 1 => vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
                 _ => vals.iter().sum::<f64>() / vals.len().max(1) as f64,
             }
+        }
+        Probe::MpPlastic(m, n, what) => {
+            let v = sim.mp_plastic_strain(*m, *n);
+            if *what == 0 { v.iter().cloned().fold(0.0, f64::max) } else { v.iter().sum::<f64>() / v.len().max(1) as f64 }
         }
         Probe::Stress(part, ne, k) => {
             let v = cache.stress.entry(*part).or_insert_with(|| sim.fe_part_stress(*part, *ne));

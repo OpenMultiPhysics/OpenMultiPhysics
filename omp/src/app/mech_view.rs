@@ -300,7 +300,7 @@ impl MechView {
                 let gl = painter.layout_no_wrap(t, small.clone(), tc);
                 let pos = Pos2::new(c.x, box_.top() - 2.0);
                 let rr = Align2::CENTER_BOTTOM.anchor_size(pos, gl.size());
-                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(24, 26, 30, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
+                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(27, 27, 27, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
                 painter.galley(rr.min, gl, tc);
             }
         }
@@ -355,7 +355,7 @@ impl MechView {
                 let fv = fr.as_ref().and_then(|x| x.get(f).copied()).unwrap_or(0.0);
                 format!("{} · f = {} (base state shown; ring = response amplitude)", r.case_name, fmt_unit(hz_sel.v(fv), &hz_sel.shown))
             }
-            (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "static equilibrium" }),
+            (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, super::results::static_caption(r, k)),
             (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name),
             _ => format!("{} · t = {}", r.case_name, r.time.get(k).copied().map(viewkit::fmt_time).unwrap_or_default()),
         };
@@ -605,7 +605,7 @@ impl MechView {
         let stroke = Stroke::new((1.8 * z.sqrt()).clamp(1.2, 3.4), ctx.tc);
         let v = |n: &str| ch(r, g, n, k);
         let pin_pos = |name: &str| g.pins.iter().find(|x| x.name == name).map(|x| to(x.pos));
-        let fill = if ctx.dark { Color32::from_rgb(38, 42, 52) } else { Color32::from_rgb(228, 232, 242) };
+        let fill = if ctx.dark { Color32::from_gray(44) } else { Color32::from_rgb(228, 232, 242) };
         let w_max = cache.w_max.get(ci).copied().unwrap_or(0.0);
         let defl_max = cache.defl_max.get(ci).copied().unwrap_or(0.0);
         let w_frac = |n: &str| -> f32 { (v(n).unwrap_or(0.0).abs() / w_max.max(1e-9)).clamp(0.0, 1.0) };

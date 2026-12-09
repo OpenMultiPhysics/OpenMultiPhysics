@@ -1840,7 +1840,7 @@ fn kpi_chip(ui: &mut egui::Ui, label: &str, value: &str, accent: Option<Color32>
             c,
         )
     } else if dark {
-        (Color32::from_rgb(34, 37, 44), Color32::from_rgb(58, 63, 74), Color32::from_gray(235))
+        (Color32::from_gray(38), Color32::from_gray(65), Color32::from_gray(235))
     } else {
         (Color32::from_rgb(240, 242, 246), Color32::from_rgb(206, 212, 222), Color32::from_gray(25))
     };
@@ -2355,7 +2355,7 @@ impl MagView {
                         if self.contours {
                             ui.horizontal(|ui| {
                                 ui.label("Levels");
-                                ui.add(egui::DragValue::new(&mut self.n_contours).range(4..=48));
+                                super::numfield::bounded_drag(ui, &mut self.n_contours, (4) as f64, (48) as f64, |dv| dv);
                             });
                         }
                         ui.checkbox(&mut self.vectors, "field vector arrows");
@@ -2364,7 +2364,7 @@ impl MagView {
                                 ui.radio_value(&mut self.vector_h, false, "B");
                                 ui.radio_value(&mut self.vector_h, true, "H");
                                 ui.label("Grid");
-                                ui.add(egui::DragValue::new(&mut self.vector_density).range(6..=40));
+                                super::numfield::bounded_drag(ui, &mut self.vector_density, (6) as f64, (40) as f64, |dv| dv);
                             });
                         }
                         ui.checkbox(&mut self.boundaries, "region outlines");
@@ -2475,7 +2475,7 @@ impl MagView {
                             ui.radio_value(&mut self.slice_vector_h, false, "B");
                             ui.radio_value(&mut self.slice_vector_h, true, "H");
                             ui.label("Grid");
-                            ui.add(egui::DragValue::new(&mut self.slice_vector_density).range(6..=36));
+                            super::numfield::bounded_drag(ui, &mut self.slice_vector_density, (6) as f64, (36) as f64, |dv| dv);
                         });
                     }
                     if !dom.coils.is_empty() {
@@ -2817,7 +2817,7 @@ impl MagView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _wall) = theme(dark);
         let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(20, 22, 26, 210)
+            Color32::from_rgba_unmultiplied(23, 23, 23, 210)
         } else {
             Color32::from_rgba_unmultiplied(250, 251, 253, 220)
         };
@@ -3241,7 +3241,7 @@ impl MagView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _wall) = theme(dark);
         let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(20, 22, 26, 210)
+            Color32::from_rgba_unmultiplied(23, 23, 23, 210)
         } else {
             Color32::from_rgba_unmultiplied(250, 251, 253, 220)
         };
@@ -3457,7 +3457,7 @@ impl MagView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = theme(dark);
         let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(20, 22, 26, 215)
+            Color32::from_rgba_unmultiplied(23, 23, 23, 215)
         } else {
             Color32::from_rgba_unmultiplied(250, 251, 253, 225)
         };
@@ -4734,7 +4734,7 @@ impl MagView {
 
         ui.horizontal_wrapped(|ui| {
             ui.label("r_gap [m]");
-            ui.add(egui::DragValue::new(&mut self.gap_radius).speed(max_r * 0.005).range(1e-5..=max_r));
+            super::numfield::bounded_drag(ui, &mut self.gap_radius, (1e-5) as f64, (max_r) as f64, |dv| dv.speed(max_r * 0.005));
             if let Some(gc) = &self.geom_cache && ui.small_button("auto").clicked() {
                 self.gap_radius = gc.default_gap_r;
             }
@@ -4921,7 +4921,7 @@ fn paint_mag_net_symbol(
     zoom: f32,
 ) {
     let (_, tc, wall) = theme(dark);
-    let fill_base = if dark { Color32::from_rgb(36, 40, 48) } else { Color32::from_rgb(238, 241, 246) };
+    let fill_base = if dark { Color32::from_gray(41) } else { Color32::from_rgb(238, 241, 246) };
     let border_col = if selected {
         Color32::from_rgb(80, 185, 255)
     } else if br.is_some_and(|b| b.demagnetized) {
@@ -5089,7 +5089,7 @@ fn paint_device_schematic(
     let i_frac = (fr.current_a.abs() / max_i).clamp(0.0, 1.0) as f32;
     let rgb = Colormap::Turbo.eval(b_frac as f64);
     let b_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    let iron_base = if dark { Color32::from_rgb(76, 84, 98) } else { Color32::from_rgb(138, 148, 164) };
+    let iron_base = if dark { Color32::from_gray(86) } else { Color32::from_rgb(138, 148, 164) };
     let iron_col = viewkit::mix(iron_base, b_col, 0.18 + 0.52 * b_frac);
     let cu_col = viewkit::mix(Color32::from_rgb(185, 108, 48), Color32::from_rgb(255, 175, 65), i_frac);
 

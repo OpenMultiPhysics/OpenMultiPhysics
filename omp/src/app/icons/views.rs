@@ -34,6 +34,8 @@ pub const VEHICLE: Icon = Icon("car");
 
 // Controls
 pub const SKIP_START: Icon = Icon("skip_start");
+/// Loop playback toggle: closed track with an arrow head.
+pub const LOOP: Icon = Icon("loop");
 pub const SLICE_SQUARE: Icon = Icon("slice_square");
 pub const SLICE_CIRCLE: Icon = Icon("slice_circle");
 
@@ -54,7 +56,7 @@ pub const WAVE: Icon = Icon("wave");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, NOZZLE, MAGNET, TIMING, TABLE, LOG, SKIP_START, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
+    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, NOZZLE, MAGNET, TIMING, TABLE, LOG, SKIP_START, LOOP, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
     RADIATION, HEAT_SOURCE, WAVE,
 ];
 
@@ -142,6 +144,12 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([8.5, 9.0], [15.5, 9.0]);
             p.line([8.5, 12.5], [15.5, 12.5]);
             p.line([8.5, 16.0], [12.5, 16.0]);
+        }
+        "loop" => {
+            p.line([7.0, 7.5], [17.0, 7.5]);
+            p.bezier([17.0, 7.5], [22.5, 7.5], [22.5, 16.5], [17.0, 16.5]);
+            p.arrow([17.0, 16.5], [7.0, 16.5], 4.0);
+            p.bezier([7.0, 16.5], [1.5, 16.5], [1.5, 7.5], [7.0, 7.5]);
         }
         "skip_start" => {
             p.line([6.0, 5.5], [6.0, 18.5]);

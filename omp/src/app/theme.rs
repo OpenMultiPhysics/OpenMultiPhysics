@@ -27,9 +27,9 @@ pub fn unsaved(dark: bool) -> Color32 {
     if dark { Color32::from_rgb(235, 170, 60) } else { Color32::from_rgb(160, 90, 0) }
 }
 
-/// Fill of the home page's navigation sidebar (a slightly blue tint of the title bar).
+/// Fill of the home page's navigation sidebar (a neutral grey in dark mode, a slightly blue tint of the title bar in light mode).
 pub fn sidebar_fill(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(22, 28, 40) } else { Color32::from_rgb(226, 231, 240) }
+    if dark { Color32::from_gray(24) } else { Color32::from_rgb(226, 231, 240) }
 }
 
 /// Fill of cards and tables on the home page, and when hovered.
@@ -159,6 +159,24 @@ fn visuals(dark: bool) -> Visuals {
     let (text, weak) = if dark { (185, 135) } else { (45, 96) };
     v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(text);
     v.weak_text_color = Some(Color32::from_gray(weak));
+    if dark {
+        // neutral greys (R = G = B) for every background, no blue hue
+        v.panel_fill = Color32::from_gray(27);
+        v.window_fill = Color32::from_gray(27);
+        v.extreme_bg_color = Color32::from_gray(15);
+        v.faint_bg_color = Color32::from_gray(32);
+        v.code_bg_color = Color32::from_gray(48);
+        v.widgets.noninteractive.bg_fill = Color32::from_gray(27);
+        v.widgets.noninteractive.weak_bg_fill = Color32::from_gray(27);
+        v.widgets.inactive.bg_fill = Color32::from_gray(48);
+        v.widgets.inactive.weak_bg_fill = Color32::from_gray(48);
+        v.widgets.hovered.bg_fill = Color32::from_gray(66);
+        v.widgets.hovered.weak_bg_fill = Color32::from_gray(66);
+        v.widgets.active.bg_fill = Color32::from_gray(75);
+        v.widgets.active.weak_bg_fill = Color32::from_gray(75);
+        v.widgets.open.bg_fill = Color32::from_gray(40);
+        v.widgets.open.weak_bg_fill = Color32::from_gray(40);
+    }
     v
 }
 

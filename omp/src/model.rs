@@ -437,6 +437,15 @@ pub struct Component {
     /// Optional multi-region magnetic material/excitation specification (JSON fallback when no GeometryAsset is bound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_regions: Option<String>,
+    /// Id of the material last assigned to this component (Materials editor / attribute editor). Assigning copies the
+    /// material's properties into the attributes; the field is cleared when one of them is edited by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// Function attributes that follow a project table (attribute key → table name, 1D tables). At run time the
+    /// attribute is replaced by the table's current data ([`Project::resolve_choice_params`]); the function stored
+    /// in `params` is the copy shown in the attribute editor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_links: BTreeMap<String, String>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -603,10 +612,12 @@ pub enum StudyKind {
     Frequency,
     /// DC parametric sweep of a source or component attribute (with optional nested secondary sweep)
     DcSweep,
+    /// linear (eigenvalue) buckling: critical load factors and buckling modes of the applied loads
+    Buckling,
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 5] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency, StudyKind::DcSweep];
+    pub const ALL: [StudyKind; 6] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency, StudyKind::DcSweep, StudyKind::Buckling];
     pub fn name(self) -> &'static str {
         match self {
             StudyKind::Transient => "Transient (time domain)",
@@ -614,6 +625,7 @@ impl StudyKind {
             StudyKind::Modal => "Modal analysis (Chrono::Modal)",
             StudyKind::Frequency => "Steady State (Frequency Domain)",
             StudyKind::DcSweep => "DC sweep",
+            StudyKind::Buckling => "Linear buckling",
         }
     }
     /// Short name used in attribute visibility conditions ("@study").
@@ -624,6 +636,7 @@ impl StudyKind {
             StudyKind::Modal => "Modal",
             StudyKind::Frequency => "Frequency",
             StudyKind::DcSweep => "DcSweep",
+            StudyKind::Buckling => "Buckling",
         }
     }
 }
@@ -680,16 +693,33 @@ pub enum Integrator {
     EulerImplicit,
     Hht,
     Newmark,
+    /// Explicit Leapfrog (symplectic 2nd-order, C1 Chrono wiring).
+    Leapfrog,
+    /// Explicit 2nd-order Euler (C1 Chrono wiring).
+    EulerExplicitII,
+    /// Semi-implicit (symplectic) Euler (C1 Chrono wiring).
+    EulerSemiImplicit,
 }
 
 impl Integrator {
-    pub const ALL: [Integrator; 4] = [Integrator::EulerImplicitLinearized, Integrator::EulerImplicit, Integrator::Hht, Integrator::Newmark];
+    pub const ALL: [Integrator; 7] = [
+        Integrator::EulerImplicitLinearized,
+        Integrator::EulerImplicit,
+        Integrator::Hht,
+        Integrator::Newmark,
+        Integrator::Leapfrog,
+        Integrator::EulerExplicitII,
+        Integrator::EulerSemiImplicit,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Integrator::EulerImplicitLinearized => "Euler implicit, linearized",
             Integrator::EulerImplicit => "Euler implicit (Newton)",
             Integrator::Hht => "HHT-α",
             Integrator::Newmark => "Newmark",
+            Integrator::Leapfrog => "Leapfrog (explicit)",
+            Integrator::EulerExplicitII => "Euler explicit II",
+            Integrator::EulerSemiImplicit => "Euler semi-implicit",
         }
     }
     pub fn code(self) -> i32 {
@@ -698,15 +728,20 @@ impl Integrator {
             Integrator::EulerImplicit => 1,
             Integrator::Hht => 2,
             Integrator::Newmark => 3,
+            Integrator::Leapfrog => 4,
+            Integrator::EulerExplicitII => 5,
+            Integrator::EulerSemiImplicit => 6,
         }
     }
     /// Absolute Newton tolerance handed to Chrono; `tol` > 0 is used as given. For 0, HHT and Newmark get
-    /// [`DEFAULT_NEWTON_ABS_TOL`]: Chrono's own default (1e-10) is never met by FE models, so every step
-    /// would run the maximum number of iterations.
+    /// [`DEFAULT_NEWTON_ABS_TOL`] and Euler implicit (Newton) [`DEFAULT_EULER_NEWTON_ABS_TOL`]: Chrono's own
+    /// default (1e-10) is never met by FE models, so every step would run the maximum number of iterations
+    /// and be reported as not converged.
     pub fn newton_abs_tol(self, tol: f64) -> f64 {
         match self {
             _ if tol > 0.0 => tol,
             Integrator::Hht | Integrator::Newmark => DEFAULT_NEWTON_ABS_TOL,
+            Integrator::EulerImplicit => DEFAULT_EULER_NEWTON_ABS_TOL,
             _ => 0.0,
         }
     }
@@ -714,6 +749,11 @@ impl Integrator {
 
 /// Default absolute tolerance of the HHT / Newmark Newton iterations (study tolerance 0).
 pub const DEFAULT_NEWTON_ABS_TOL: f64 = 1e-3;
+
+/// Default absolute tolerance of the Euler implicit (Newton) iterations (study tolerance 0). The first-order rule has no
+/// numerical damping to hide an unconverged step, so it is tighter than the HHT / Newmark one; the FE residuals of the
+/// examples reach it (j2 bar: converged in 1 to 2 iterations at 1e-6, against 10 of 10 at Chrono's 1e-10).
+pub const DEFAULT_EULER_NEWTON_ABS_TOL: f64 = 1e-6;
 
 /// Linear / VI solver of the Chrono system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,6 +837,29 @@ impl LinearSolver {
     /// Compiled into this build (PardisoMKL / MUMPS need Chrono built with those modules).
     pub fn available(self) -> bool {
         crate::chrono::solver_available(self.code())
+    }
+
+    /// Advice to switch to the multithreaded direct solver (Pardiso MKL, Apple Accelerate on macOS), or `None`
+    /// when it does not apply. It applies when the solver is compiled in, the study uses one of the two default
+    /// direct solvers (an explicitly chosen VI / ADMM / MUMPS solver is left alone), the model has FE parts
+    /// (large sparse systems) and nothing that needs a VI solver: no clutch, brake or freewheel (slipping) and no
+    /// NSC contact. The solver is never switched automatically, because it changes the factorization and
+    /// so the last digits of existing results; this only reports the reason to the user.
+    pub fn pardiso_advice(p: &Project) -> Option<String> {
+        let st = &p.study;
+        if !LinearSolver::PardisoMkl.available() || !matches!(st.linear_solver(), LinearSolver::SparseLU | LinearSolver::SparseQR) {
+            return None;
+        }
+        let kinds = |names: &[&str]| p.components.iter().filter(|c| names.contains(&c.kind.as_str())).count();
+        let fe = kinds(&["fe_line", "fe_shell", "fe_solid"]);
+        if fe == 0 || kinds(&["clutch", "brake", "freewheel"]) > 0 {
+            return None;
+        }
+        if st.contact_method == ContactMethod::Nsc && p.components.iter().any(crate::scope::has_contact) {
+            return None;
+        }
+        let name = LinearSolver::PardisoMkl.label();
+        Some(format!("The model has {fe} FE part{} and needs no slipping clutch, brake or freewheel and no NSC contact: {name} (multithreaded direct solver) is usually much faster than {} on large FE systems.", if fe == 1 { "" } else { "s" }, st.linear_solver().label()))
     }
 }
 
@@ -986,6 +1049,18 @@ pub struct Study {
     /// run a static equilibrium before the modal analysis (pre-load)
     pub modal_preload: bool,
     pub static_nonlinear: bool,
+    /// path following of the Static study: load control (default) or arc-length continuation past limit points
+    #[serde(default, skip_serializing_if = "StaticContinuation::is_load_control")]
+    pub static_continuation: StaticContinuation,
+    /// arc-length continuation: load factor (multiple of the applied loads and gravity) at which the path ends
+    #[serde(default = "one")]
+    pub arc_lambda_end: f64,
+    /// arc-length continuation: load factor increment of the first step (sets the arc length)
+    #[serde(default = "arc_dlambda_default")]
+    pub arc_dlambda: f64,
+    /// arc-length continuation: maximum number of steps along the path
+    #[serde(default = "arc_steps_default")]
+    pub arc_steps: usize,
     /// the default direct solver (equilibrated fast sparse LU / LDLᵀ with redundant constraint rows left
     /// out, rank-revealing sparse QR when motions are free) instead of SparseLU
     #[serde(default = "yes")]
@@ -1015,6 +1090,15 @@ pub struct Study {
     /// OpenMP threads of the Chrono system (0 = all cores)
     #[serde(default)]
     pub threads: usize,
+    /// explicit integrators (leapfrog, explicit Euler, semi-implicit Euler): diagonal mass lumping
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_lumping: bool,
+    /// stiffness-proportional coefficient ck of the diagonal lumping (> 0, default 1000)
+    #[serde(default = "default_explicit_ck")]
+    pub explicit_ck: f64,
+    /// damping-proportional coefficient cr of the diagonal lumping (>= 0, default 0)
+    #[serde(default)]
+    pub explicit_cr: f64,
     /// frequency-domain study: sweep from `f_min` to `f_max` (Hz), `n_freq` points
     #[serde(default = "f_min_default")]
     pub f_min: f64,
@@ -1037,12 +1121,33 @@ pub struct Study {
     /// chemistry study settings (models with `chem_*` components)
     #[serde(default)]
     pub chem: ChemSettings,
+    /// stop a transient study early once periodic steady state is reached over integer multiples of `periodic_period`
+    #[serde(default)]
+    pub auto_stop_periodic: bool,
+    /// cycle period T [s] for periodic steady-state auto-stop (> 0 to enable)
+    #[serde(default)]
+    pub periodic_period: f64,
+    /// max relative cycle-to-cycle change tolerance for periodic steady-state auto-stop
+    #[serde(default = "default_periodic_tol")]
+    pub periodic_tol: f64,
+    /// minimum number of completed cycles before periodic steady-state auto-stop can trigger
+    #[serde(default = "default_periodic_min_cycles")]
+    pub periodic_min_cycles: usize,
+    /// optional path to a `.omps` state checkpoint snapshot to load initial conditions from before assembly
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restart_file: String,
+    /// optional path to save a `.omps` state checkpoint snapshot at the end of a successful run
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub save_checkpoint_file: String,
     /// units the run setup shows its quantities in (key → unit name, only non-default choices);
     /// the values themselves stay in their fixed units (s, m, Hz, °C, m/s², K)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub units: BTreeMap<String, String>,
 }
 
+fn default_explicit_ck() -> f64 {
+    1000.0
+}
 fn f_min_default() -> f64 {
     1.0
 }
@@ -1054,6 +1159,12 @@ fn n_freq_default() -> usize {
 }
 fn loss_default() -> f64 {
     0.02
+}
+fn default_periodic_tol() -> f64 {
+    1e-3
+}
+fn default_periodic_min_cycles() -> usize {
+    3
 }
 
 impl Study {
@@ -1075,6 +1186,36 @@ impl Study {
 fn yes() -> bool {
     true
 }
+fn arc_dlambda_default() -> f64 {
+    0.1
+}
+fn arc_steps_default() -> usize {
+    100
+}
+
+/// Path following of a Static study.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StaticContinuation {
+    /// Newton iterations at the full load (nonlinear) or one linear solve
+    #[default]
+    LoadControl,
+    /// arc-length (Riks / Crisfield) continuation: the load factor of the applied loads and gravity follows the
+    /// equilibrium path past limit points (snap-through) up to `arc_lambda_end`
+    ArcLength,
+}
+
+impl StaticContinuation {
+    pub const ALL: [StaticContinuation; 2] = [StaticContinuation::LoadControl, StaticContinuation::ArcLength];
+    pub fn name(self) -> &'static str {
+        match self {
+            StaticContinuation::LoadControl => "Load control",
+            StaticContinuation::ArcLength => "Arc-length continuation",
+        }
+    }
+    pub fn is_load_control(&self) -> bool {
+        *self == StaticContinuation::LoadControl
+    }
+}
 
 impl Default for Study {
     fn default() -> Self {
@@ -1091,6 +1232,10 @@ impl Default for Study {
             damped_modal: false,
             modal_preload: false,
             static_nonlinear: true,
+            static_continuation: StaticContinuation::LoadControl,
+            arc_lambda_end: 1.0,
+            arc_dlambda: arc_dlambda_default(),
+            arc_steps: arc_steps_default(),
             solver_qr: true,
             contact_method: ContactMethod::Smc,
             collision_envelope: 0.0,
@@ -1100,6 +1245,9 @@ impl Default for Study {
             solver: None,
             multicore: MulticoreMode::Auto,
             threads: 0,
+            explicit_lumping: false,
+            explicit_ck: 1000.0,
+            explicit_cr: 0.0,
             f_min: f_min_default(),
             f_max: f_max_default(),
             n_freq: n_freq_default(),
@@ -1108,6 +1256,12 @@ impl Default for Study {
             circuit: CircuitSettings::default(),
             dc_sweep: DcSweepSettings::default(),
             chem: ChemSettings::default(),
+            auto_stop_periodic: false,
+            periodic_period: 0.0,
+            periodic_tol: default_periodic_tol(),
+            periodic_min_cycles: default_periodic_min_cycles(),
+            restart_file: String::new(),
+            save_checkpoint_file: String::new(),
             units: BTreeMap::new(),
         }
     }
@@ -1344,6 +1498,32 @@ pub struct Note {
     pub text: String,
 }
 
+/// Versioned physics-behavior flags allowing older models to preserve historical solver and
+/// constitutive conventions while newer models opt into updated physics cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsFlags {
+    /// Engine version baseline that created or migrated this model's physics conventions
+    /// (e.g. `"0.4.0-legacy"` for migrated legacy models, or [`crate::VERSION`] for fresh models).
+    #[serde(default)]
+    pub baseline_version: String,
+    /// Explicit per-feature overrides (`flag_key` → enabled).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flags: BTreeMap<String, bool>,
+}
+
+impl PhysicsFlags {
+    /// Returns whether physics feature `key` is enabled, honoring an explicit override in `flags`
+    /// and otherwise falling back to `default_on`.
+    pub fn enabled(&self, key: &str, default_on: bool) -> bool {
+        self.flags.get(key).copied().unwrap_or(default_on)
+    }
+
+    /// True when neither `baseline_version` nor any override flag is set.
+    pub fn is_empty(&self) -> bool {
+        self.baseline_version.is_empty() && self.flags.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
@@ -1379,14 +1559,26 @@ pub struct Project {
     pub opt: Option<crate::opt::schema::OptSetup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mc: Option<crate::opt::schema::McSetup>,
+    /// Versioned physics-behavior baseline and explicit opt-in/opt-out flags.
+    #[serde(default, skip_serializing_if = "PhysicsFlags::is_empty")]
+    pub physics_flags: PhysicsFlags,
+    /// Project-level unified multiphysics materials (`FORMAT = 4`; see [`crate::materials`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<crate::materials::MaterialDef>,
+    /// Project-level first-class 1D/2D/3D lookup tables (`FORMAT = 4`; see [`crate::materials`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<crate::materials::TableAsset>,
+    /// Parametric CAD assemblies with joints/mates (`E9`; see `omp_cad::AssemblyAsset`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assemblies: Vec<omp_cad::AssemblyAsset>,
 }
 
 fn one_u32() -> u32 {
     1
 }
 
-/// Current version of the model format (see [`Project::format`] and `migrate`). 3: shared geometry assets.
-pub const FORMAT: u32 = 3;
+/// Current version of the model format (see [`Project::format`] and `migrate`). 3: shared geometry assets. 4: unified materials, 1D/2D/3D lookup tables, and CAD assemblies.
+pub const FORMAT: u32 = 4;
 
 impl Default for Project {
     fn default() -> Self {
@@ -1406,6 +1598,13 @@ impl Default for Project {
             next_geom_id: 1,
             opt: None,
             mc: None,
+            physics_flags: PhysicsFlags {
+                baseline_version: crate::VERSION.to_string(),
+                flags: BTreeMap::new(),
+            },
+            materials: vec![],
+            tables: vec![],
+            assemblies: vec![],
         }
     }
 }
@@ -1511,6 +1710,30 @@ impl Project {
 
     pub fn geometry_mut(&mut self, id: u32) -> Option<&mut crate::geom::GeometryAsset> {
         self.geometries.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Looks up a material in `self.materials` first, then falls back to the built-in library.
+    pub fn material(&self, id_or_name: &str) -> Option<crate::materials::MaterialDef> {
+        crate::materials::find_material(&self.materials, id_or_name)
+    }
+
+    /// Looks up a project-level 1D/2D/3D lookup table by name.
+    pub fn table(&self, name: &str) -> Option<&crate::materials::TableAsset> {
+        crate::materials::find_table(&self.tables, name)
+    }
+
+    /// Evaluates an attribute expression for `case` with access to `self.tables` (`table(...)`) and `self.materials` (`mat(...)`).
+    pub fn eval_attr_with_assets(&self, text: &str, case: usize, unit: &str) -> Result<f64, String> {
+        let lk = self.cases.lookup(case);
+        let ctx = crate::expr::ExprContext { tables: &self.tables, materials: &self.materials };
+        crate::expr::eval_with_ctx(text, &lk, unit, &ctx)
+    }
+
+    /// Checks an attribute expression for `case` with access to `self.tables` and `self.materials`.
+    pub fn check_attr_with_assets(&self, text: &str, case: usize, unit: &str) -> Vec<crate::expr::Check> {
+        let lk = self.cases.lookup(case);
+        let ctx = crate::expr::ExprContext { tables: &self.tables, materials: &self.materials };
+        crate::expr::check_parts_with_ctx(text, &lk, unit, &ctx)
     }
 
     /// Reports components, other assets (via `ExtrudeTarget::Profile`), and geometry-interface connections using `asset_id`.
@@ -1678,6 +1901,8 @@ impl Project {
             sub: None,
             geom: None,
             mag_regions: None,
+            material: None,
+            table_links: Default::default(),
         });
         if let Some((mut asset, profile)) = crate::geom::convert::default_asset_for(kind) {
             asset.name = format!("{name} Geometry");
@@ -1972,10 +2197,34 @@ impl Project {
                     && crate::library::def(&c.kind).and_then(|d| d.param(key)).is_some_and(|p| p.kind.is_choice())
             })
         });
-        if !has_any {
+        let has_tables = self.components.iter().any(|c| !c.table_links.is_empty() || lut_table_keys(c).any(|k| matches!(c.params.get(k), Some(Value::Text(s)) if crate::materials::find_table(&self.tables, s).is_some())));
+        if !has_any && !has_tables {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut p = self.clone();
+        if has_tables {
+            // table references (function attributes that follow a table, 2D table names in LUT attributes) become the
+            // table's data here, in the one place every run, check and export passes through
+            for c in &mut p.components {
+                // only function (curve) attributes follow a table; a link on any other attribute is ignored
+                let def = crate::library::def(&c.kind);
+                for (key, name) in &c.table_links {
+                    if !def.and_then(|d| d.param(key)).is_some_and(|pd| matches!(pd.kind, crate::library::ParamKind::Func(..))) {
+                        continue;
+                    }
+                    if let Some(f) = crate::materials::find_table(&p.tables, name).and_then(table_as_fn) {
+                        c.params.insert(key.clone(), Value::Func(f));
+                    }
+                }
+                for key in lut_table_keys(c).collect::<Vec<_>>() {
+                    if let Some(Value::Text(s)) = c.params.get(key)
+                        && let Some(json) = crate::materials::find_table(&p.tables, s).and_then(table_as_lut_json)
+                    {
+                        c.params.insert(key.to_string(), Value::Text(json));
+                    }
+                }
+            }
+        }
         for c in &mut p.components {
             let Some(def) = crate::library::def(&c.kind) else { continue };
             for (key, v) in &mut c.params {
@@ -1989,6 +2238,41 @@ impl Project {
         }
         std::borrow::Cow::Owned(p)
     }
+}
+
+/// A 1D table as a curve: its points for linear interpolation, otherwise resampled over the table's range so that the
+/// spline shape (Akima / PCHIP) is kept by the piecewise linear function. The curve is flat outside the table's range:
+/// the table's own extrapolation setting is not carried over.
+fn table_as_fn(t: &crate::materials::TableAsset) -> Option<FnSpec> {
+    if t.ndim() != 1 || t.validate().is_err() {
+        return None;
+    }
+    if t.interp == crate::materials::TableInterp::Linear {
+        return t.to_fn_spec_1d();
+    }
+    let xs = &t.axes[0].coords;
+    let (lo, hi) = (*xs.first()?, *xs.last()?);
+    let n = (xs.len() * 8).clamp(64, 512);
+    let pts: Vec<[f64; 2]> = (0..=n).filter_map(|k| {
+        // the last sample is exactly `hi`, which rounding could otherwise put outside the table
+        let x = if k == n { hi } else { lo + (hi - lo) * k as f64 / n as f64 };
+        t.eval_1d(x).ok().map(|y| [x, y])
+    }).collect();
+    (pts.len() >= 2).then_some(FnSpec::Table { pts })
+}
+
+/// A 2D table as the JSON of a LUT attribute: `{"i_grid": axis 1, "x_grid": axis 2, "vals": row-major values}`.
+fn table_as_lut_json(t: &crate::materials::TableAsset) -> Option<String> {
+    if t.ndim() != 2 || t.validate().is_err() {
+        return None;
+    }
+    Some(serde_json::json!({ "i_grid": t.axes[0].coords, "x_grid": t.axes[1].coords, "vals": t.values }).to_string())
+}
+
+/// Attributes of a component that may hold the name of a 2D table instead of LUT JSON.
+fn lut_table_keys(c: &Component) -> impl Iterator<Item = &'static str> {
+    let keys: &'static [&'static str] = if c.kind == "el_solenoid" { &["psi_lut", "force_lut"] } else { &[] };
+    keys.iter().copied()
 }
 
 /// One dropdown attribute bound to a case parameter ([`Project::choice_param_sites`]).

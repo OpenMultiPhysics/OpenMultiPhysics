@@ -1,0 +1,200 @@
+//! PDE field view: the nodal fields of the 2D finite-element PDE components (`pde_field_2d`,
+//! `CaseResult::pde_fields`, `omp::pde::field2d::PdeFieldViz`) on their triangle mesh, colored per
+//! node. One frame per time step (Transient), mode (Modal), frequency (Frequency) or a single
+//! frame (Static). Reads stored results only; nothing is recomputed.
+
+use super::viewkit::{self, fmt2, Cam};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use omp::pde::field2d::PdeFieldViz;
+use omp::run::CaseResult;
+use std::collections::HashMap;
+use wbm::render::Colormap;
+
+/// True when the case has a usable PDE field.
+pub fn has_data(r: &CaseResult) -> bool {
+    r.pde_fields.iter().any(usable)
+}
+
+fn usable(f: &PdeFieldViz) -> bool {
+    !f.frames.is_empty() && f.nodes.len() >= 3 && !f.tris.is_empty() && f.frames.iter().all(|fr| fr.values.len() == f.nodes.len())
+}
+
+/// Frame axis of a field: "t", "mode", "f" or "" (static).
+pub fn axis_name(axis: &str) -> &'static str {
+    match axis {
+        "t" => "time",
+        "mode" => "mode",
+        "f" => "frequency",
+        _ => "static",
+    }
+}
+
+#[derive(Default)]
+pub struct PdeView {
+    /// index into `CaseResult::pde_fields`
+    pub comp: usize,
+    pub cmap: Option<Colormap>,
+    /// color scale over the whole run (else per frame)
+    pub fixed: bool,
+    pub cam: Cam,
+    /// (case, field, bounds lo, bounds hi) of the mesh nodes
+    bounds: Option<(usize, usize, [f32; 2], [f32; 2])>,
+    /// (case, field) -> value range over all frames
+    ranges: HashMap<(usize, usize), (f32, f32)>,
+}
+
+impl PdeView {
+    pub fn reset(&mut self) {
+        self.comp = 0;
+        self.bounds = None;
+        self.ranges.clear();
+        self.cam.fitted = false;
+    }
+
+    /// The selected field (the first usable one when the selection is stale).
+    pub fn dom<'a>(&self, r: &'a CaseResult) -> Option<&'a PdeFieldViz> {
+        r.pde_fields.get(self.comp).filter(|f| usable(f)).or_else(|| r.pde_fields.iter().find(|f| usable(f)))
+    }
+
+    /// Frame values of the shared slider (times, mode numbers or frequencies).
+    pub fn frame_axis(&self, r: &CaseResult) -> Vec<f64> {
+        self.dom(r).map(|f| f.frames.iter().map(|x| x.t).collect()).unwrap_or_default()
+    }
+
+    pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        ui.label(RichText::new("PDE field").strong());
+        let mut names: Vec<(usize, String)> = r.pde_fields.iter().enumerate().filter(|(_, f)| usable(f)).map(|(i, f)| (i, format!("{} — {} [{}]", f.comp, f.field, f.unit))).collect();
+        names.sort_by(|a, b| a.1.cmp(&b.1));
+        for (i, n) in names {
+            if ui.selectable_label(self.comp == i, n).clicked() {
+                self.comp = i;
+                self.bounds = None;
+                self.cam.fitted = false;
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("Display").strong());
+        ui.horizontal(|ui| {
+            ui.label("Colormap");
+            let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
+            egui::ComboBox::from_id_salt("pde_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cmap, None, "Default");
+                for c in Colormap::ALL {
+                    ui.selectable_value(&mut self.cmap, Some(c), c.name());
+                }
+            });
+        });
+        ui.checkbox(&mut self.fixed, "one color scale for the whole run");
+    }
+
+    fn range(&mut self, case: usize, f: &PdeFieldViz, fi: usize) -> (f32, f32) {
+        let key = (case, self.comp);
+        let minmax = |it: &mut dyn Iterator<Item = f32>| it.filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
+        let (mut lo, mut hi) = if self.fixed {
+            *self.ranges.entry(key).or_insert_with(|| {
+                f.frames.iter().map(|fr| minmax(&mut fr.values.iter().copied())).fold((f32::INFINITY, f32::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+            })
+        } else {
+            minmax(&mut f.frames[fi].values.iter().copied())
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            (lo, hi) = (0.0, 1.0);
+        }
+        if hi - lo < 1e-30 * hi.abs().max(1.0) {
+            let m = 1e-6_f32.max(hi.abs() * 1e-3);
+            (lo, hi) = (lo - m, hi + m);
+        }
+        (lo, hi)
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, frame: usize) {
+        let Some(f) = self.dom(r) else { return };
+        // keep the selection index in step with the field actually shown
+        if let Some(i) = r.pde_fields.iter().position(|g| std::ptr::eq(g, f)) {
+            self.comp = i;
+        }
+        let fi = frame.min(f.frames.len() - 1);
+        let fr = &f.frames[fi];
+        let (lo, hi) = self.range(case, f, fi);
+        let signed = lo < 0.0 && hi > 0.0 && f.axis != "t";
+        let cmap = self.cmap.unwrap_or(if signed { Colormap::Diverging } else { Colormap::Turbo });
+        let col = |v: f32| {
+            let c = cmap.eval(((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64);
+            Color32::from_rgb(c[0], c[1], c[2])
+        };
+        let (b_lo, b_hi) = match self.bounds {
+            Some((c, i, a, b)) if c == case && i == self.comp => (a, b),
+            _ => {
+                let mut a = [f32::INFINITY; 2];
+                let mut b = [f32::NEG_INFINITY; 2];
+                for p in &f.nodes {
+                    for k in 0..2 {
+                        a[k] = a[k].min(p[k]);
+                        b[k] = b[k].max(p[k]);
+                    }
+                }
+                self.bounds = Some((case, self.comp, a, b));
+                self.cam.fitted = false;
+                (a, b)
+            }
+        };
+        let caption = if !fr.label.is_empty() {
+            fr.label.clone()
+        } else {
+            match f.axis.as_str() {
+                "t" => format!("t = {}", viewkit::fmt_time(fr.t)),
+                "mode" => format!("mode {}", fr.t as i64),
+                "f" => format!("f = {} Hz", fmt2(fr.t)),
+                _ => "static".into(),
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                self.cam.fitted = false;
+            }
+            ui.label(RichText::new(format!("{} — {} [{}], {} ({} {} of {}), {} nodes", f.comp, f.field, f.unit, caption, axis_name(&f.axis), fi + 1, f.frames.len(), f.nodes.len())).small().weak());
+        });
+        let dark = ui.visuals().dark_mode;
+        let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
+        let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), ui.available_height().max(200.0)), Sense::click_and_drag());
+        let rect = resp.rect;
+        painter.rect_filled(rect, 0.0, if dark { Color32::from_gray(31) } else { Color32::from_rgb(238, 239, 242) });
+        let (w, h) = ((b_hi[0] - b_lo[0]).max(1e-12), (b_hi[1] - b_lo[1]).max(1e-12));
+        let k = 560.0 / w.max(h);
+        let (cw, ch) = (w * k, h * k);
+        self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 100.0);
+        let cp = painter.with_clip_rect(rect);
+        let org = rect.min + self.cam.pan;
+        let z = self.cam.zoom;
+        let to_screen = |p: [f32; 2]| Pos2::new(org.x + (p[0] - b_lo[0]) * k * z, org.y + (b_hi[1] - p[1]) * k * z);
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(f.nodes.len());
+        for (p, v) in f.nodes.iter().zip(&fr.values) {
+            mesh.colored_vertex(to_screen(*p), if v.is_finite() { col(*v) } else { Color32::TRANSPARENT });
+        }
+        let n = f.nodes.len() as u32;
+        for t in f.tris.iter().filter(|t| t.iter().all(|i| *i < n)) {
+            mesh.add_triangle(t[0], t[1], t[2]);
+        }
+        cp.add(egui::Shape::mesh(mesh));
+        let plane = Rect::from_min_size(org, Vec2::new(cw, ch) * z);
+        cp.rect_stroke(plane, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.3)), StrokeKind::Outside);
+        let edge = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
+        for s in &f.outline {
+            cp.line_segment([to_screen(s[0]), to_screen(s[1])], Stroke::new(1.6, edge));
+        }
+        cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(b_lo[0] as f64)), FontId::proportional(11.0), tc);
+        cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(b_hi[0] as f64)), FontId::proportional(11.0), tc);
+        cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("y = {} m", fmt2(b_hi[1] as f64)), FontId::proportional(11.0), tc);
+        viewkit::legend(&painter, rect, &format!("{} [{}]", f.field, f.unit), lo, hi, tc, &col);
+        if let Some(p) = resp.hover_pos().filter(|p| plane.contains(*p)) {
+            let wx = b_lo[0] + (p.x - org.x) / (k * z);
+            let wy = b_hi[1] - (p.y - org.y) / (k * z);
+            if let Some((i, _)) = f.nodes.iter().enumerate().map(|(i, q)| (i, (q[0] - wx).powi(2) + (q[1] - wy).powi(2))).min_by(|a, b| a.1.total_cmp(&b.1)) {
+                let q = f.nodes[i];
+                let text = format!("x = {} m, y = {} m (node {i})\n{} = {} {}", fmt2(q[0] as f64), fmt2(q[1] as f64), f.field, fmt2(fr.values[i] as f64), f.unit);
+                viewkit::tip(&painter, rect, p, &text, dark);
+            }
+        }
+    }
+}

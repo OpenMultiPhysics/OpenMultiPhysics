@@ -32,14 +32,180 @@
 //! results with 3D geometry and frames to play.
 
 use super::view3d::{DrawOpts, Field, View3D};
-use omp::model::StudyKind;
+use omp::model::{CaseParam, CaseSetup, StudyKind};
 use omp::opt::schema::{MonteCarloResult, OptimizationResult};
+use omp::post::{
+    CombinationRule, LoadCombinationResult, StressLinearizationResult, combine_load_cases,
+    extract_mode_vectors, linearize_stress_path, mac_matrix,
+};
 use omp::run::{CaseResult, Snapshot};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use super::icons::{self, ui, views};
 use super::viewkit::{self, Hover, Orders, UnitSel};
 use egui_plot::LineStyle;
 use std::collections::{BTreeSet, HashMap};
+
+/// Plot mode inside `RTab::Plots`: standard time/sweep traces or 2D operating-point contour/carpet map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PlotMode {
+    #[default]
+    TimeSweep,
+    Contour2d,
+}
+
+/// Scalar reduction applied to a channel time series when building a 2D operating-point contour map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ContourStat {
+    #[default]
+    Final,
+    Max,
+    Min,
+    Mean,
+    Rms,
+}
+
+impl ContourStat {
+    pub const ALL: [ContourStat; 5] = [
+        ContourStat::Final,
+        ContourStat::Max,
+        ContourStat::Min,
+        ContourStat::Mean,
+        ContourStat::Rms,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Final => "Final",
+            Self::Max => "Max",
+            Self::Min => "Min",
+            Self::Mean => "Mean",
+            Self::Rms => "RMS",
+        }
+    }
+
+    /// Evaluates this statistic over the finite samples of `data`.
+    pub fn eval(self, data: &[f64]) -> Option<f64> {
+        match self {
+            Self::Final => data.iter().rev().copied().find(|v| v.is_finite()),
+            Self::Max => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::max),
+            Self::Min => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::min),
+            Self::Mean => {
+                let (mut sum, mut n) = (0.0, 0usize);
+                for &v in data {
+                    if v.is_finite() {
+                        sum += v;
+                        n += 1;
+                    }
+                }
+                (n > 0).then(|| sum / n as f64)
+            }
+            Self::Rms => {
+                let (mut sum2, mut n) = (0.0, 0usize);
+                for &v in data {
+                    if v.is_finite() {
+                        sum2 += v * v;
+                        n += 1;
+                    }
+                }
+                (n > 0).then(|| (sum2 / n as f64).sqrt())
+            }
+        }
+    }
+}
+
+/// Z-axis quantity selected for the 2D Contour / Carpet Map.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ContourZ {
+    Channel(String, String),
+    Metric(String, String),
+}
+
+impl ContourZ {
+    pub fn comp(&self) -> &str {
+        match self {
+            Self::Channel(c, _) | Self::Metric(c, _) => c.as_str(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Channel(_, n) | Self::Metric(_, n) => n.as_str(),
+        }
+    }
+
+    pub fn is_metric(&self) -> bool {
+        matches!(self, Self::Metric(_, _))
+    }
+
+    pub fn label(&self, unit: &str) -> String {
+        let prefix = if self.is_metric() { "Metric · " } else { "" };
+        if unit.trim().is_empty() || unit.trim() == "-" {
+            format!("{prefix}{}: {}", self.comp(), self.name())
+        } else {
+            format!("{prefix}{}: {} [{unit}]", self.comp(), self.name())
+        }
+    }
+}
+
+struct ContourSample {
+    x: f64,
+    y: f64,
+    z: f64,
+    case_name: String,
+}
+
+struct ContourLevel {
+    value: f64,
+    t: f32,
+    /// Segments in normalized `(u, v) in [0, 1]^2` plot coordinates (`v = 0` bottom, `v = 1` top).
+    segs: Vec<([f32; 2], [f32; 2])>,
+    label_pos: Option<[f32; 2]>,
+}
+
+struct ContourCache {
+    key: u64,
+    tex: egui::TextureHandle,
+    gx: usize,
+    gy: usize,
+    /// Row-major `iy * gx + ix` (`iy = 0` is `y_min`, `iy = gy - 1` is `y_max`).
+    grid: Vec<f64>,
+    samples: Vec<ContourSample>,
+    x_range: (f64, f64),
+    y_range: (f64, f64),
+    z_range: (f64, f64),
+    z_unit: String,
+    is_tensor_grid: bool,
+    levels: Vec<ContourLevel>,
+}
+
+/// State of the 2D operating-point contour / carpet plot in `RTab::Plots`.
+pub struct Contour2dState {
+    pub x_param: usize,
+    pub y_param: usize,
+    pub z_sel: Option<ContourZ>,
+    pub stat: ContourStat,
+    pub cmap: wbm::render::Colormap,
+    pub n_levels: usize,
+    pub show_markers: bool,
+    pub show_labels: bool,
+    cache: Option<ContourCache>,
+}
+
+impl Default for Contour2dState {
+    fn default() -> Self {
+        Self {
+            x_param: 0,
+            y_param: 1,
+            z_sel: None,
+            stat: ContourStat::Final,
+            cmap: wbm::render::Colormap::Turbo,
+            n_levels: 6,
+            show_markers: true,
+            show_labels: true,
+            cache: None,
+        }
+    }
+}
 
 /// Plot style of the Spectra tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +227,7 @@ pub enum RTab {
     Engine,
     Cfd,
     Nozzle,
+    PdeField,
     Magnetics,
     Circuit,
     Timing,
@@ -75,6 +242,56 @@ pub enum RTab {
     DesignSpace,
 }
 
+/// State for the compact Structural Post-Processing utility (ASME Sec. VIII linearization,
+/// load-case combination, and Modal Assurance Criterion matrix) in the results inspector.
+pub struct StructPostState {
+    // ASME Sec. VIII Div. 2 Stress Classification Line (SCL)
+    scl_start: [f64; 3],
+    scl_end: [f64; 3],
+    scl_samples: usize,
+    scl_mem_mpa: f64,
+    scl_bend_mpa: f64,
+    scl_peak_mpa: f64,
+    scl_result: Option<Result<StressLinearizationResult, String>>,
+    // Multi-case load combination
+    comb_rule: CombinationRule,
+    comb_factors: Vec<f64>,
+    comb_result: Option<Result<LoadCombinationResult, String>>,
+    // MAC matrix comparison
+    mac_case_a: usize,
+    mac_case_b: usize,
+    mac_matrix: Option<(String, String, Vec<f64>, Vec<f64>, Vec<Vec<f64>>)>,
+}
+
+impl Default for StructPostState {
+    fn default() -> Self {
+        Self {
+            scl_start: [0.0, 0.0, -0.01],
+            scl_end: [0.0, 0.0, 0.01],
+            scl_samples: 51,
+            scl_mem_mpa: 100.0,
+            scl_bend_mpa: 45.0,
+            scl_peak_mpa: 15.0,
+            scl_result: None,
+            comb_rule: CombinationRule::Linear,
+            comb_factors: Vec::new(),
+            comb_result: None,
+            mac_case_a: 0,
+            mac_case_b: 1,
+            mac_matrix: None,
+        }
+    }
+}
+
+impl StructPostState {
+    fn reset(&mut self) {
+        self.scl_result = None;
+        self.comb_factors.clear();
+        self.comb_result = None;
+        self.mac_matrix = None;
+    }
+}
+
 pub struct ResultsView {
     pub selected: BTreeSet<(String, String)>,
     pub case_on: Vec<bool>,
@@ -83,6 +300,8 @@ pub struct ResultsView {
     reset_plots: bool,
     pub frame: usize,
     pub playing: bool,
+    /// wrap to the first frame when playback reaches the last one (default on)
+    pub loop_play: bool,
     pub speed: f32,
     play_t: f64,
     pub mode: usize,
@@ -108,6 +327,10 @@ pub struct ResultsView {
     pub cfd3: super::cfd3d::Cfd3d,
     /// 2D / 3D rocket nozzle fields: the Nozzle tab and the nozzle in the Animation
     pub nozzle: super::nozzle_view::NozzleView,
+    /// 2D finite-element PDE node fields (`pde_field_2d`): the PDE tab
+    pub pde: super::pde_view::PdeView,
+    /// arc-length static: Plots use the load factor λ as x axis (else the path point)
+    pub arc_lambda_x: bool,
     /// 2D/axi magnetic fields and hysteresis loops
     pub mag: super::mag_view::MagView,
     /// magnetics overlays in the 3D Animation (2D planar, 2D axisymmetric, 3D coils/probes, actuators)
@@ -147,6 +370,8 @@ pub struct ResultsView {
     pub chem: super::chem_view::ChemView,
     /// optimization / DOE / Monte Carlo design-space post-processor
     pub opt_view: super::opt_view::DesignSpaceView,
+    /// the Design Space summary sidebar is shown (clicking the open Design Space tab toggles it)
+    ds_tree: bool,
     /// live log of the run in progress: (case name, time-stamped line)
     pub live: Vec<(String, String)>,
     /// case tab selected in the log (None: all cases) and the cached (line count, (warnings, errors) per case)
@@ -158,8 +383,20 @@ pub struct ResultsView {
     running: bool,
     /// channel tree grouped by quantity type (position, velocity, force, ...), else by component
     pub by_type: bool,
+    /// view mode inside `RTab::Plots` (Time / Sweep vs 2D Contour / Carpet Map)
+    pub plot_mode: PlotMode,
+    /// settings and cached grid/texture for the 2D Operating-Point Contour / Carpet Map
+    pub contour: Contour2dState,
+    /// snapshot of project numeric case parameters for 2D contour axis selection
+    case_params: Vec<CaseParam>,
+    /// snapshot of project case names for index fallback
+    case_names: Vec<String>,
     /// video / GIF / PNG frame export of the animations (see [`playback`](ResultsView::playback))
     export: anim_export::State,
+    /// dialog of the render export (headless renderer) of the 3D animation tab
+    render_export: super::render_export::RenderExport,
+    /// compact structural post-processing utility (ASME / load comb / MAC)
+    struct_post: StructPostState,
 }
 
 /// Judges a (time-stamped) log line: 2 = error, 1 = warning, 3 = progress / time-step line (dimmed),
@@ -273,6 +510,7 @@ impl Default for ResultsView {
             reset_plots: false,
             frame: 0,
             playing: false,
+            loop_play: true,
             speed: 1.0,
             play_t: 0.0,
             mode: 0,
@@ -289,6 +527,8 @@ impl Default for ResultsView {
             cfd: Default::default(),
             cfd3: Default::default(),
             nozzle: Default::default(),
+            pde: Default::default(),
+            arc_lambda_x: true,
             mag: Default::default(),
             mag3: Default::default(),
             timing: Default::default(),
@@ -310,13 +550,20 @@ impl Default for ResultsView {
             curves: Default::default(),
             chem: Default::default(),
             opt_view: Default::default(),
+            ds_tree: true,
             live: vec![],
             log_tab: None,
             log_counts: (0, vec![]),
             live_progress: vec![],
             running: false,
             by_type: true,
+            plot_mode: PlotMode::TimeSweep,
+            contour: Contour2dState::default(),
+            case_params: vec![],
+            case_names: vec![],
             export: Default::default(),
+            render_export: Default::default(),
+            struct_post: StructPostState::default(),
         }
     }
 }
@@ -343,6 +590,21 @@ fn matches_filter(filter: &str, parts: &[&str]) -> bool {
 }
 
 impl ResultsView {
+    /// Updates the cached numeric case parameters from `project.cases` for the 2D Contour / Carpet Map.
+    /// Call right before [`ResultsView::show`].
+    pub fn set_cases(&mut self, cases: &CaseSetup) {
+        if self.case_params != cases.params {
+            self.case_params = cases.params.clone();
+            self.contour.cache = None;
+        }
+        let names_differ = self.case_names.len() != cases.cases.len()
+            || self.case_names.iter().zip(&cases.cases).any(|(a, b)| a != &b.name);
+        if names_differ {
+            self.case_names = cases.cases.iter().map(|c| c.name.clone()).collect();
+            self.contour.cache = None;
+        }
+    }
+
     /// The first partial results of a run in progress arrived: choose what is shown.
     pub fn live_begin(&mut self, results: &[CaseResult]) {
         self.reset(results);
@@ -394,6 +656,8 @@ impl ResultsView {
     /// Called when a new set of results arrives.
     pub fn reset(&mut self, results: &[CaseResult]) {
         self.case_on = vec![true; results.len()];
+        self.struct_post.reset();
+        self.export.reset_range();
         self.frame = results.first().filter(|r| r.kind == StudyKind::Static).map(|r| r.time.len().saturating_sub(1)).unwrap_or(0);
         self.ee.clear();
         self.spec_ref = None;
@@ -449,30 +713,41 @@ impl ResultsView {
                 None
             }
         };
+        // valvetrain visuals alone do not make an animation-first run
+        let has_vis = r.visuals.iter().any(|v| !matches!(v, omp::assemble::Visual::Valvetrain { .. }));
         self.tab = match r.kind {
-            StudyKind::Modal => {
-                if r.visuals.is_empty() && super::mech_view::has_data(r) { RTab::Mechanics } else { RTab::Modes }
+            StudyKind::Modal | StudyKind::Buckling => {
+                if !has_vis && super::mech_view::has_data(r) { RTab::Mechanics } else { RTab::Modes }
             }
             StudyKind::Frequency => {
                 if super::mag_view::has_data(r) && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty()) && r.circ.is_none() {
                     RTab::Magnetics
                 } else if super::circuit_view::has_data(r) {
                     RTab::Circuit
-                } else if r.spectra.is_empty() && r.visuals.is_empty() {
+                } else if r.spectra.is_empty() && !has_vis {
                     schematic(r).unwrap_or(RTab::Spectra)
                 } else {
                     RTab::Spectra
                 }
             }
             StudyKind::Static => {
-                if r.visuals.is_empty() { schematic(r).unwrap_or(RTab::Table) } else { RTab::Table }
+                if arc_load_factor(r).is_some() && has_animation(r) {
+                    // arc-length path: one frame per converged point, shown as an animation
+                    RTab::Animation
+                } else if !has_vis && super::pde_view::has_data(r) {
+                    RTab::PdeField
+                } else if !has_vis {
+                    schematic(r).unwrap_or(RTab::Table)
+                } else {
+                    RTab::Table
+                }
             }
             StudyKind::Transient => {
                 if super::cfd_view::has_data(r) {
                     RTab::Cfd
                 } else if super::motor_view::has_data(r) {
                     RTab::Motor
-                } else if r.visuals.is_empty() {
+                } else if !has_vis {
                     if super::nozzle_view::has_data(r) {
                         RTab::Nozzle
                     } else if super::mag_view::has_data(r) && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty()) {
@@ -513,6 +788,10 @@ impl ResultsView {
         if self.tab == RTab::Plots && super::vehicle_view::has_data(r) {
             self.tab = RTab::Vehicle;
         }
+        // 2D PDE components: the field first (their Modal / Frequency studies have no mode shapes or spectra tab content)
+        if !has_vis && super::pde_view::has_data(r) && matches!(self.tab, RTab::Plots | RTab::Modes | RTab::Spectra | RTab::Table) {
+            self.tab = RTab::PdeField;
+        }
         // views of the schematic data need it
         if (self.tab == RTab::Circuit && !super::circuit_view::has_data(r))
             || (self.tab == RTab::Timing && !super::timing_view::has_data(r))
@@ -522,11 +801,12 @@ impl ResultsView {
             || (self.tab == RTab::Thermal && !super::thermal_view::has_data(r))
             || (self.tab == RTab::Vehicle && !super::vehicle_view::has_data(r))
         {
-            self.tab = if r.visuals.is_empty() { RTab::Plots } else { RTab::Animation };
+            self.tab = if !has_vis { RTab::Plots } else { RTab::Animation };
         }
         self.cfd.reset();
         self.cfd3.reset();
         self.nozzle.reset();
+        self.pde.reset();
         self.audio.reset();
         self.mag.refit();
         self.mag3.reset();
@@ -541,6 +821,7 @@ impl ResultsView {
         self.soil_acc = Default::default();
         self.t_range_cache.set(None);
         self.arrow_max.set(None);
+        self.contour.cache = None;
         if self.tab == RTab::Modes && !tab_available(RTab::Modes, results) {
             self.tab = RTab::Plots;
         }
@@ -548,7 +829,7 @@ impl ResultsView {
             && (r.channels.is_empty() || r.visuals.is_empty())
             && !matches!(
                 self.tab,
-                RTab::Flow | RTab::Magnetics | RTab::Circuit | RTab::Mechanics | RTab::Thermal | RTab::Cfd | RTab::Nozzle | RTab::Engine | RTab::Motor | RTab::Vehicle | RTab::Chemistry
+                RTab::Flow | RTab::Magnetics | RTab::Circuit | RTab::Mechanics | RTab::Thermal | RTab::Cfd | RTab::Nozzle | RTab::PdeField | RTab::Engine | RTab::Motor | RTab::Vehicle | RTab::Chemistry
             )
         {
             self.tab = RTab::Spectra;
@@ -561,7 +842,7 @@ impl ResultsView {
             && r.channels.is_empty()
             && !matches!(
                 self.tab,
-                RTab::Flow | RTab::Circuit | RTab::Thermal | RTab::Nozzle | RTab::Magnetics | RTab::Mechanics | RTab::Engine | RTab::Motor | RTab::Vehicle | RTab::Cfd
+                RTab::Flow | RTab::Circuit | RTab::Thermal | RTab::Nozzle | RTab::PdeField | RTab::Magnetics | RTab::Mechanics | RTab::Engine | RTab::Motor | RTab::Vehicle | RTab::Cfd
             )
         {
             self.tab = RTab::Curves;
@@ -593,6 +874,7 @@ impl ResultsView {
         mc_result: Option<&MonteCarloResult>,
     ) -> Option<super::opt_view::DesignSpaceAction> {
         self.running = running;
+        self.export.render_ok = false;
         // a frame export follows its playback bar: when another tab (without one) opens, it stops
         if self.export.active() && !std::mem::take(&mut self.export.touched) {
             self.export.cancel();
@@ -615,6 +897,10 @@ impl ResultsView {
         if !tab_available_full(self.tab, results, has_opt_mc) {
             self.tab = fallback_tab_full(results, has_opt_mc);
         }
+        let can_contour = results.len() >= 2 && self.case_params.len() >= 2;
+        if !can_contour && self.plot_mode == PlotMode::Contour2d {
+            self.plot_mode = PlotMode::TimeSweep;
+        }
         if running && !results.is_empty() {
             egui::Panel::top("res_live").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -627,7 +913,9 @@ impl ResultsView {
                 });
             });
         }
-        egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results, opt_result, mc_result));
+        if self.tab != RTab::DesignSpace || self.ds_tree {
+            egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results, opt_result, mc_result));
+        }
         ui.horizontal_wrapped(|ui| {
             for (t, icon, name) in [
                 (RTab::Plots, views::PLOT, "Plots"),
@@ -637,6 +925,7 @@ impl ResultsView {
                 (RTab::Engine, views::ENGINE, "Engine"),
                 (RTab::Cfd, ui::PHYS_CFD, "CFD"),
                 (RTab::Nozzle, views::NOZZLE, "Nozzle"),
+                (RTab::PdeField, views::FIELD, "PDE field"),
                 (RTab::Magnetics, views::MAGNET, "Magnetics"),
                 (RTab::Circuit, views::BOLT, "Circuit"),
                 (RTab::Timing, views::TIMING, "Timing"),
@@ -656,12 +945,26 @@ impl ResultsView {
                 if !tab_available_full(t, results, has_opt_mc) {
                     continue;
                 }
-                if ui.add(icons::selectable(self.tab == t, icon, name)).clicked() {
+                let mut r = ui.add(icons::selectable(self.tab == t, icon, name));
+                if t == RTab::DesignSpace && self.tab == t {
+                    r = r.on_hover_text(if self.ds_tree { "Click again to hide the Design Space sidebar" } else { "Click again to show the Design Space sidebar" });
+                }
+                if r.clicked() {
+                    if t == RTab::DesignSpace && self.tab == t {
+                        self.ds_tree = !self.ds_tree;
+                    }
                     self.tab = t;
                 }
             }
             ui.separator();
-            if matches!(self.tab, RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Chemistry | RTab::DesignSpace)
+            if self.tab == RTab::Plots && can_contour {
+                ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSweep, "Time / Sweep");
+                ui.selectable_value(&mut self.plot_mode, PlotMode::Contour2d, "2D Contour Map")
+                    .on_hover_text("2D operating-point contour / carpet map across any two numeric case parameters");
+                ui.separator();
+            }
+            if ((self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
+                || matches!(self.tab, RTab::Spectra | RTab::Curves | RTab::Chemistry | RTab::DesignSpace))
                 && ui.button("Reset views").on_hover_text("Fit every plot back to its data (undo panning and zooming)").clicked()
             {
                 match self.tab {
@@ -672,7 +975,7 @@ impl ResultsView {
                     _ => {}
                 }
             }
-            if self.tab == RTab::Plots && kind == StudyKind::Transient {
+            if self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && kind == StudyKind::Transient {
                 ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
                 let ee_tip = if self.fft {
                     "Time-domain RMS / THD read-outs are unavailable while FFT is enabled"
@@ -683,23 +986,24 @@ impl ResultsView {
                     .on_disabled_hover_text(ee_tip)
                     .on_hover_text(ee_tip);
             }
-            if matches!(
-                self.tab,
-                RTab::Plots
-                    | RTab::Spectra
-                    | RTab::Curves
-                    | RTab::Chemistry
-                    | RTab::Flow
-                    | RTab::Engine
-                    | RTab::Cfd
-                    | RTab::Magnetics
-                    | RTab::Circuit
-                    | RTab::Motor
-                    | RTab::Mechanics
-                    | RTab::Thermal
-                    | RTab::Vehicle
-                    | RTab::DesignSpace
-            ) {
+            if ((self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
+                || matches!(
+                    self.tab,
+                    RTab::Spectra
+                        | RTab::Curves
+                        | RTab::Chemistry
+                        | RTab::Flow
+                        | RTab::Engine
+                        | RTab::Cfd
+                        | RTab::Magnetics
+                        | RTab::Circuit
+                        | RTab::Motor
+                        | RTab::Mechanics
+                        | RTab::Thermal
+                        | RTab::Vehicle
+                        | RTab::DesignSpace
+                ))
+            {
                 viewkit::legend_checkbox(ui);
             }
             if !results.is_empty() && self.tab != RTab::DesignSpace && ui.button("Export CSV…").on_hover_text("Selected channels of every case, in the units shown in the plots").clicked() {
@@ -707,7 +1011,9 @@ impl ResultsView {
             }
         });
         ui.separator();
-        let fft_view = (self.tab == RTab::Plots && self.fft && kind == StudyKind::Transient) || (self.tab == RTab::Spectra && self.spec_mode == SpecMode::Amplitude) || self.tab == RTab::Audio;
+        let fft_view = (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && self.fft && kind == StudyKind::Transient)
+            || (self.tab == RTab::Spectra && self.spec_mode == SpecMode::Amplitude)
+            || self.tab == RTab::Audio;
         if fft_view {
             let detected = if self.tab == RTab::Plots {
                 self.selected.first().and_then(|(c, n)| results.iter().find_map(|r| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n).and_then(|k| viewkit::fundamental(&r.time, &r.data[k]))))
@@ -721,7 +1027,13 @@ impl ResultsView {
         }
         let mut ds_action = None;
         match self.tab {
-            RTab::Plots => self.plots(ui, results),
+            RTab::Plots => {
+                if self.plot_mode == PlotMode::Contour2d {
+                    self.contour_plot(ui, results);
+                } else {
+                    self.plots(ui, results);
+                }
+            }
             RTab::Animation => self.animation(ui, results),
             RTab::Modes => self.modes(ui, results),
             RTab::Spectra => self.spectra(ui, results),
@@ -735,6 +1047,7 @@ impl ResultsView {
             RTab::Engine => self.engine_tab(ui, results),
             RTab::Cfd => self.cfd_tab(ui, results),
             RTab::Nozzle => self.nozzle_tab(ui, results),
+            RTab::PdeField => self.pde_tab(ui, results),
             RTab::Magnetics => self.mag_tab(ui, results),
             RTab::Timing => self.timing_tab(ui, results),
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
@@ -746,6 +1059,21 @@ impl ResultsView {
             RTab::Table => self.table(ui, results),
             RTab::Log => self.log(ui, results),
             RTab::DesignSpace => ds_action = self.opt_view.show(ui, opt_result, mc_result),
+        }
+        // the render export dialog stays on screen (and its job is followed) whichever tab is open
+        if std::mem::take(&mut self.export.render_req) {
+            self.render_export.open();
+        }
+        if !results.is_empty() {
+            let c = self.anim_case.min(results.len() - 1);
+            if self.render_export.show(ui.ctx(), &results[c], &self.view, self.frame) == super::render_export::Action::Fallback {
+                if self.tab == RTab::Animation {
+                    let n = results[c].frames.len();
+                    self.export.start(n, self.frame, self.playing);
+                } else {
+                    self.export.status_note("open the Animation tab and use Export… for the screen-capture export");
+                }
+            }
         }
         ds_action
     }
@@ -764,7 +1092,7 @@ impl ResultsView {
             return;
         }
         ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Nozzle | RTab::Magnetics | RTab::Circuit | RTab::Timing | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
+        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Nozzle | RTab::PdeField | RTab::Magnetics | RTab::Circuit | RTab::Timing | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
         for (i, r) in results.iter().enumerate() {
             ui.horizontal(|ui| {
                 if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("Case shown in this view").clicked() {
@@ -778,6 +1106,7 @@ impl ResultsView {
                     self.cfd.reset();
                     self.cfd3.reset();
                     self.nozzle.reset();
+                    self.pde.reset();
                     self.audio.reset();
                     self.mag.refit();
                     self.timing.refit();
@@ -795,6 +1124,8 @@ impl ResultsView {
                 }
             });
         }
+        ui.separator();
+        self.structural_post_section(ui, results);
         ui.separator();
         // the selector follows the open view
         match self.tab {
@@ -823,6 +1154,10 @@ impl ResultsView {
             RTab::Nozzle => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("nozzle_tree").show(ui, |ui| self.nozzle.tree(ui, &results[c]));
+            }
+            RTab::PdeField => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("pde_tree").show(ui, |ui| self.pde.tree(ui, &results[c]));
             }
             RTab::Magnetics => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -863,8 +1198,258 @@ impl ResultsView {
                     self.anim_tree(ui, results);
                 });
             }
+            RTab::Plots if self.plot_mode == PlotMode::Contour2d => self.contour_tree(ui, results),
             _ => self.channel_tree(ui, results),
         }
+    }
+
+    /// Compact collapsible Structural Post utility (ASME Sec. VIII stress linearization,
+    /// multi-case load combination, and Modal Assurance Criterion matrix).
+    fn structural_post_section(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        egui::CollapsingHeader::new(RichText::new("Structural Post (stress linearization / load combinations / MAC)").small().strong())
+            .id_salt("res_struct_post_g1")
+            .default_open(false)
+            .show(ui, |ui| {
+                let sp = &mut self.struct_post;
+                // 1. ASME Sec. VIII Div. 2 Stress Linearization
+                egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Linearization").small().strong())
+                    .id_salt("g1_asme_scl")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let case_peak_mpa = results
+                            .get(self.anim_case.min(results.len().saturating_sub(1)))
+                            .and_then(|r| r.frames.last())
+                            .map(|f| {
+                                f.stress
+                                    .iter()
+                                    .flat_map(|v| v.iter())
+                                    .copied()
+                                    .filter(|v| v.is_finite())
+                                    .fold(0.0f32, f32::max) as f64
+                                    * 1e-6
+                            })
+                            .unwrap_or(0.0);
+                        if case_peak_mpa > 0.0 {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Active FE peak: {case_peak_mpa:.1} MPa")).small().weak());
+                                if ui.small_button("Seed").on_hover_text("Seed membrane stress from active case peak FE von Mises stress").clicked() {
+                                    sp.scl_mem_mpa = case_peak_mpa * 0.65;
+                                    sp.scl_bend_mpa = case_peak_mpa * 0.25;
+                                    sp.scl_peak_mpa = case_peak_mpa * 0.10;
+                                }
+                            });
+                        }
+                        egui::Grid::new("g1_scl_grid").num_columns(2).spacing([6.0, 3.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Start [m]").small());
+                            ui.horizontal(|ui| {
+                                for c in &mut sp.scl_start {
+                                    ui.add(egui::DragValue::new(c).speed(0.001).max_decimals(4));
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(RichText::new("End [m]").small());
+                            ui.horizontal(|ui| {
+                                for c in &mut sp.scl_end {
+                                    ui.add(egui::DragValue::new(c).speed(0.001).max_decimals(4));
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(RichText::new("Samples").small());
+                            super::numfield::bounded_drag(ui, &mut sp.scl_samples, (3) as f64, (201) as f64, |dv| dv);
+                            ui.end_row();
+                            ui.label(RichText::new("σ_m / σ_b / σ_F").small())
+                                .on_hover_text("Membrane, bending, and quadratic peak stress profile [MPa] sampled along the Stress Classification Line");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut sp.scl_mem_mpa).speed(1.0).suffix(" MPa"));
+                                ui.add(egui::DragValue::new(&mut sp.scl_bend_mpa).speed(1.0));
+                                ui.add(egui::DragValue::new(&mut sp.scl_peak_mpa).speed(1.0));
+                            });
+                            ui.end_row();
+                        });
+                        if ui.small_button("Linearize SCL").clicked() {
+                            let p0 = sp.scl_start;
+                            let p1 = sp.scl_end;
+                            let dx = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                            let len2 = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).max(1e-24);
+                            let sm = sp.scl_mem_mpa * 1e6;
+                            let sb = sp.scl_bend_mpa * 1e6;
+                            let sf = sp.scl_peak_mpa * 1e6;
+                            sp.scl_result = Some(linearize_stress_path(p0, p1, sp.scl_samples, |pt| {
+                                let t_frac = ((pt[0] - p0[0]) * dx[0]
+                                    + (pt[1] - p0[1]) * dx[1]
+                                    + (pt[2] - p0[2]) * dx[2])
+                                    / len2;
+                                let xi = 2.0 * t_frac - 1.0;
+                                // Quadratic Legendre peak (3*xi^2 - 1)/2 has zero membrane & bending integral
+                                let sxx = sm + sb * xi + sf * 0.5 * (3.0 * xi * xi - 1.0);
+                                [sxx, 0.0, 0.0, 0.0, 0.0, 0.0]
+                            }));
+                        }
+                        if let Some(res) = &sp.scl_result {
+                            match res {
+                                Ok(r) => {
+                                    ui.label(RichText::new(format!("t = {:.4} m ({} pts)", r.thickness, r.samples.len())).small().weak());
+                                    ui.label(RichText::new(format!("P_m: vM {:.2} MPa, S_int {:.2} MPa", r.membrane.von_mises * 1e-6, r.membrane.stress_intensity * 1e-6)).small());
+                                    ui.label(RichText::new(format!("P_b: vM {:.2} MPa, S_int {:.2} MPa", r.bending.von_mises * 1e-6, r.bending.stress_intensity * 1e-6)).small());
+                                    ui.label(RichText::new(format!("P_m+P_b (end): {:.2} MPa · F: {:.2} MPa", r.membrane_plus_bending_end.von_mises * 1e-6, r.peak_end.von_mises * 1e-6)).small());
+                                }
+                                Err(e) => {
+                                    ui.colored_label(Color32::from_rgb(230, 100, 80), RichText::new(e).small());
+                                }
+                            }
+                        }
+                    });
+
+                // 2. Multi-case Load Combination
+                if !results.is_empty() {
+                    if sp.comb_factors.len() != results.len() {
+                        sp.comb_factors = vec![1.0; results.len()];
+                    }
+                    egui::CollapsingHeader::new(RichText::new("Load Combination").small().strong())
+                        .id_salt("g1_load_comb")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let rule_name = |r: CombinationRule| match r {
+                                CombinationRule::Linear => "Linear (Σ α·v)",
+                                CombinationRule::Srss => "SRSS (√Σ (α·v)²)",
+                                CombinationRule::Abs => "Abs (Σ |α·v|)",
+                                CombinationRule::Min => "Min envelope",
+                                CombinationRule::Max => "Max envelope",
+                            };
+                            egui::ComboBox::from_id_salt("g1_comb_rule")
+                                .selected_text(rule_name(sp.comb_rule))
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for r in [
+                                        CombinationRule::Linear,
+                                        CombinationRule::Srss,
+                                        CombinationRule::Abs,
+                                        CombinationRule::Min,
+                                        CombinationRule::Max,
+                                    ] {
+                                        ui.selectable_value(&mut sp.comb_rule, r, rule_name(r));
+                                    }
+                                });
+                            for (i, r) in results.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut sp.comb_factors[i]).speed(0.05).prefix("α="));
+                                    ui.label(RichText::new(&r.case_name).small());
+                                });
+                            }
+                            if ui.small_button("Combine Load Cases").clicked() {
+                                let weighted: Vec<(f64, &CaseResult)> = results
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, r)| (sp.comb_factors[i], r))
+                                    .collect();
+                                sp.comb_result = Some(combine_load_cases(&weighted, sp.comb_rule));
+                            }
+                            if let Some(res) = &sp.comb_result {
+                                match res {
+                                    Ok(c) => {
+                                        let max_u = c
+                                            .nodal_displacements
+                                            .iter()
+                                            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                                            .fold(0.0f64, f64::max);
+                                        ui.label(RichText::new(format!("{} channels · {} metrics · max |u| = {:.3e} m", c.channels.len(), c.metrics.len(), max_u)).small().weak());
+                                        for (comp, name, val, unit) in c.metrics.iter().take(6) {
+                                            ui.label(RichText::new(format!("{comp}.{name}: {} {unit}", omp::model::fmt_sci(*val))).small());
+                                        }
+                                        if c.metrics.is_empty() {
+                                            for (ch, series) in c.channels.iter().zip(&c.data).take(5) {
+                                                let peak = series.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+                                                ui.label(RichText::new(format!("{}.{}: peak {:.4} {}", ch.comp, ch.name, peak, ch.unit)).small());
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        ui.colored_label(Color32::from_rgb(230, 100, 80), RichText::new(e).small());
+                                    }
+                                }
+                            }
+                        });
+                }
+
+                // 3. Modal Assurance Criterion (MAC) matrix when 2+ modal cases exist
+                let modal_cases: Vec<usize> = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.modes.is_empty())
+                    .map(|(i, _)| i)
+                    .collect();
+                if modal_cases.len() >= 2 {
+                    if !modal_cases.contains(&sp.mac_case_a) {
+                        sp.mac_case_a = modal_cases[0];
+                    }
+                    if !modal_cases.contains(&sp.mac_case_b) {
+                        sp.mac_case_b = modal_cases[1];
+                    }
+                    egui::CollapsingHeader::new(RichText::new("MAC Matrix (Modal Correlation)").small().strong())
+                        .id_salt("g1_mac_matrix")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("g1_mac_a")
+                                    .selected_text(&results[sp.mac_case_a].case_name)
+                                    .width(95.0)
+                                    .show_ui(ui, |ui| {
+                                        for &ci in &modal_cases {
+                                            ui.selectable_value(&mut sp.mac_case_a, ci, &results[ci].case_name);
+                                        }
+                                    });
+                                ui.label("vs");
+                                egui::ComboBox::from_id_salt("g1_mac_b")
+                                    .selected_text(&results[sp.mac_case_b].case_name)
+                                    .width(95.0)
+                                    .show_ui(ui, |ui| {
+                                        for &ci in &modal_cases {
+                                            ui.selectable_value(&mut sp.mac_case_b, ci, &results[ci].case_name);
+                                        }
+                                    });
+                            });
+                            if ui.small_button("Compute MAC").clicked() {
+                                let ra = &results[sp.mac_case_a];
+                                let rb = &results[sp.mac_case_b];
+                                let va = extract_mode_vectors(&ra.modes);
+                                let vb = extract_mode_vectors(&rb.modes);
+                                let mat = mac_matrix(&va, &vb);
+                                let fa: Vec<f64> = ra.modes.iter().map(|m| m.freq).collect();
+                                let fb: Vec<f64> = rb.modes.iter().map(|m| m.freq).collect();
+                                sp.mac_matrix = Some((ra.case_name.clone(), rb.case_name.clone(), fa, fb, mat));
+                            }
+                            if let Some((na, nb, fa, fb, mat)) = &sp.mac_matrix {
+                                ui.label(RichText::new(format!("{na} ({}) × {nb} ({})", fa.len(), fb.len())).small().weak());
+                                let max_show = 8;
+                                egui::ScrollArea::horizontal().id_salt("g1_mac_scroll").show(ui, |ui| {
+                                    egui::Grid::new("g1_mac_grid").spacing([4.0, 2.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("A\\B").small().weak());
+                                        for (j, f) in fb.iter().take(max_show).enumerate() {
+                                            ui.label(RichText::new(format!("M{}", j + 1)).small().weak())
+                                                .on_hover_text(format!("{f:.2} Hz"));
+                                        }
+                                        ui.end_row();
+                                        for (i, row) in mat.iter().take(max_show).enumerate() {
+                                            ui.label(RichText::new(format!("M{}", i + 1)).small().weak())
+                                                .on_hover_text(format!("{:.2} Hz", fa.get(i).copied().unwrap_or(0.0)));
+                                            for &v in row.iter().take(max_show) {
+                                                let col = if v >= 0.85 {
+                                                    Color32::from_rgb(75, 195, 115)
+                                                } else if v >= 0.4 {
+                                                    Color32::from_rgb(230, 175, 70)
+                                                } else {
+                                                    ui.visuals().weak_text_color()
+                                                };
+                                                ui.label(RichText::new(format!("{v:.2}")).small().monospace().color(col));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+            });
     }
 
     /// Channel selector of the Plots tab (and the other tabs without a tree of their own). Quantities are
@@ -1205,7 +1790,7 @@ impl ResultsView {
             if h.auto_scale {
                 ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor").max_decimals(2));
             } else {
-                ui.add(egui::DragValue::new(&mut h.manual).speed(0.1).range(0.0..=1e9).prefix("deformation × ").custom_formatter(|v, _| viewkit::fmt2(v))).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
+                super::numfield::bounded_drag(ui, &mut h.manual, (0.0) as f64, (1e9) as f64, |dv| dv.speed(0.1).prefix("deformation × ").custom_formatter(|v, _| viewkit::fmt2(v))).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
             }
         }
         ui.checkbox(&mut self.view.show_names, "labels");
@@ -1238,7 +1823,7 @@ impl ResultsView {
                 ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale").max_decimals(2));
             } else {
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut f.manual).speed(1e-5).range(1e-12..=1e6).custom_formatter(|v, _| viewkit::fmt2(v)));
+                    super::numfield::bounded_drag(ui, &mut f.manual, (1e-12) as f64, (1e6) as f64, |dv| dv.speed(1e-5).custom_formatter(|v, _| viewkit::fmt2(v)));
                     ui.label("m per N (N·m)");
                 });
             }
@@ -1305,11 +1890,23 @@ impl ResultsView {
         let static_x = r0.kind == StudyKind::Static;
         let ctx = ui.ctx().clone();
         // x axis: load step (no unit), frequency or time; both can be shown in other units of their family
-        let (xn, xnative, xname) = if static_x { ("step", "", "load step (0 = initial, 1 = equilibrium)") } else if self.fft { ("f", "Hz", "frequency") } else { ("t", "s", "time") };
+        let arc_x = static_x && self.arc_lambda_x && arc_load_factor(r0).is_some();
+        let (xn, xnative, xname) = if arc_x {
+            ("λ", "", "load factor λ")
+        } else if static_x && arc_load_factor(r0).is_some() {
+            ("point", "", "path point (converged point of the arc-length path)")
+        } else if static_x {
+            ("step", "", "load step (0 = initial, 1 = equilibrium)")
+        } else if self.fft { ("f", "Hz", "frequency") } else { ("t", "s", "time") };
         let xs = if xnative.is_empty() { UnitSel::none("") } else { UnitSel::get(&ctx, xnative) };
         let ord = if self.fft && !static_x { Orders::get(&ctx) } else { Orders::default() };
         let xs = ord.x_sel(&xs);
         let (xname, xnative) = if ord.on_axis() { ("order", "") } else { (xname, xnative) };
+        if static_x && arc_load_factor(r0).is_some() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.arc_lambda_x, "x axis: load factor λ").on_hover_text("Arc-length (Riks) study: plot against the load factor λ (a load vs displacement curve with the displacement quantities) or against the path point");
+            });
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
@@ -1331,7 +1928,10 @@ impl ResultsView {
                                 continue;
                             }
                             any = true;
-                            let pts: Vec<[f64; 2]> = if self.fft { ys.xy(&xs, amplitude_spectrum(&r.time, &r.data[k]).into_iter().map(|p| (p[0], p[1]))) } else { ys.xy(&xs, r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| (*t, *y))) };
+                            let lam = if arc_x { arc_load_factor(r) } else { None };
+                            let pts: Vec<[f64; 2]> = if let Some(l) = lam {
+                                ys.xy(&xs, l.iter().zip(r.data[k].iter()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)))
+                            } else if self.fft { ys.xy(&xs, amplitude_spectrum(&r.time, &r.data[k]).into_iter().map(|p| (p[0], p[1]))) } else { ys.xy(&xs, r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| (*t, *y))) };
                             let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
                             let (col, style) = if ncases > 1 {
                                 (
@@ -1376,6 +1976,685 @@ impl ResultsView {
                 viewkit::ee_table(ui, "plots_ee", &rows, 300.0);
             }
         });
+    }
+
+    /// Collects all unique channels and scalar metrics across enabled cases, sorted predictably.
+    fn contour_z_options(&self, results: &[CaseResult]) -> Vec<(ContourZ, String, bool)> {
+        // (ContourZ, native_unit, any_nonzero)
+        let mut map: HashMap<ContourZ, (String, bool)> = HashMap::new();
+        for (ci, r) in results.iter().enumerate() {
+            if !self.case_on.get(ci).copied().unwrap_or(true) {
+                continue;
+            }
+            for (k, ch) in r.channels.iter().enumerate() {
+                let key = ContourZ::Channel(ch.comp.clone(), ch.name.clone());
+                let entry = map.entry(key).or_insert_with(|| (ch.unit.clone(), false));
+                if !entry.1
+                    && let Some(vals) = r.data.get(k)
+                    && vals.iter().any(|v| v.is_finite() && v.abs() > viewkit::NEAR_ZERO_TOL)
+                {
+                    entry.1 = true;
+                }
+            }
+            for (comp, name, val, unit) in &r.metrics {
+                if !val.is_finite() {
+                    continue;
+                }
+                let key = ContourZ::Metric(comp.clone(), name.clone());
+                let entry = map.entry(key).or_insert_with(|| (unit.clone(), false));
+                if val.abs() > viewkit::NEAR_ZERO_TOL {
+                    entry.1 = true;
+                }
+            }
+        }
+        let mut out: Vec<(ContourZ, String, bool)> = map.into_iter().map(|(z, (u, nz))| (z, u, nz)).collect();
+        out.sort_by(|a, b| {
+            a.0.is_metric()
+                .cmp(&b.0.is_metric())
+                .then_with(|| a.0.comp().cmp(b.0.comp()))
+                .then_with(|| a.0.name().cmp(b.0.name()))
+        });
+        out
+    }
+
+    /// Ensures `self.contour.z_sel` points to a valid channel or metric in `z_opts`.
+    fn ensure_contour_z(&mut self, z_opts: &[(ContourZ, String, bool)]) {
+        if let Some(cur) = &self.contour.z_sel
+            && z_opts.iter().any(|(z, _, _)| z == cur)
+        {
+            return;
+        }
+        // Prefer any channel already selected in Time / Sweep
+        for (c, n) in &self.selected {
+            let cand = ContourZ::Channel(c.clone(), n.clone());
+            if z_opts.iter().any(|(z, _, _)| z == &cand) {
+                self.contour.z_sel = Some(cand);
+                return;
+            }
+        }
+        // Else prefer the first nonzero quantity, falling back to the first available
+        self.contour.z_sel = z_opts
+            .iter()
+            .find(|(_, _, nz)| *nz)
+            .or_else(|| z_opts.first())
+            .map(|(z, _, _)| z.clone());
+    }
+
+    /// Sidebar single-select Z quantity / metric picker shown when `RTab::Plots` is in 2D Contour mode.
+    fn contour_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let z_opts = self.contour_z_options(results);
+        self.ensure_contour_z(&z_opts);
+        ui.label(RichText::new("Contour Z quantity").strong());
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
+        let f = self.filter.clone();
+        egui::ScrollArea::vertical().id_salt("contour_z_tree").show(ui, |ui| {
+            let metrics: Vec<&(ContourZ, String, bool)> = z_opts
+                .iter()
+                .filter(|(z, u, _)| z.is_metric() && matches_filter(&f, &[z.comp(), z.name(), u, "metric"]))
+                .collect();
+            let channels: Vec<&(ContourZ, String, bool)> = z_opts
+                .iter()
+                .filter(|(z, u, _)| !z.is_metric() && matches_filter(&f, &[z.comp(), z.name(), u, quantity_group(z.name(), u)]))
+                .collect();
+            if !metrics.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!("Metrics ({})", metrics.len())).strong())
+                    .id_salt("contour_metrics_hdr")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (z, u, _) in metrics {
+                            let sel = self.contour.z_sel.as_ref() == Some(z);
+                            let lbl = if u.trim().is_empty() || u.trim() == "-" {
+                                format!("{}: {}", z.comp(), z.name())
+                            } else {
+                                format!("{}: {} [{u}]", z.comp(), z.name())
+                            };
+                            if ui.selectable_label(sel, lbl).clicked() {
+                                self.contour.z_sel = Some(z.clone());
+                            }
+                        }
+                    });
+            }
+            if !channels.is_empty() {
+                // Group channels by component (alphabetical, already sorted)
+                let mut comps: Vec<&str> = Vec::new();
+                for (z, _, _) in &channels {
+                    if comps.last().copied() != Some(z.comp()) {
+                        comps.push(z.comp());
+                    }
+                }
+                for comp in comps {
+                    let members: Vec<&(ContourZ, String, bool)> = channels.iter().copied().filter(|(z, _, _)| z.comp() == comp).collect();
+                    let has_sel = members.iter().any(|(z, _, _)| self.contour.z_sel.as_ref() == Some(z));
+                    egui::CollapsingHeader::new(RichText::new(format!("{comp} ({})", members.len())).strong())
+                        .id_salt(("contour_comp", comp))
+                        .default_open(has_sel || !f.is_empty())
+                        .show(ui, |ui| {
+                            for (z, u, _) in members {
+                                let sel = self.contour.z_sel.as_ref() == Some(z);
+                                let lbl = if u.trim().is_empty() || u.trim() == "-" {
+                                    z.name().to_string()
+                                } else {
+                                    format!("{} [{u}]", z.name())
+                                };
+                                if ui.selectable_label(sel, lbl).clicked() {
+                                    self.contour.z_sel = Some(z.clone());
+                                }
+                            }
+                        });
+                }
+            }
+            if z_opts.is_empty() {
+                ui.label(RichText::new("No channels or metrics available.").weak());
+            }
+        });
+    }
+
+    /// 2D Operating-Point Contour / Carpet Map rendered cleanly with `egui::Painter`:
+    /// bilinear interpolation on regular tensor-product grids or normalized Shepard IDW on scattered
+    /// DOE grids, marching-squares iso-contours with inline labels, case markers, axis ticks,
+    /// vertical colorbar legend, and interactive hover readout.
+    fn contour_plot(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        if self.case_params.len() < 2 || results.len() < 2 {
+            ui.label(RichText::new("2D Contour Map requires at least 2 simulated cases and 2 numeric case parameters.").weak());
+            return;
+        }
+        let n_params = self.case_params.len();
+        self.contour.x_param = self.contour.x_param.min(n_params - 1);
+        self.contour.y_param = self.contour.y_param.min(n_params - 1);
+        if self.contour.x_param == self.contour.y_param {
+            self.contour.y_param = (self.contour.x_param + 1) % n_params;
+        }
+
+        let z_opts = self.contour_z_options(results);
+        self.ensure_contour_z(&z_opts);
+
+        let param_label = |p: &CaseParam| -> String {
+            if p.unit.trim().is_empty() || p.unit.trim() == "-" {
+                p.name.clone()
+            } else {
+                format!("{} [{}]", p.name, p.unit)
+            }
+        };
+
+        // Controls toolbar for X, Y, Z, Stat, Colormap, Contour levels, and overlays
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("X:").strong());
+            let x_lbl = param_label(&self.case_params[self.contour.x_param]);
+            let mut new_x = self.contour.x_param;
+            egui::ComboBox::from_id_salt("contour_x_param")
+                .selected_text(x_lbl)
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    for (i, p) in self.case_params.iter().enumerate() {
+                        ui.selectable_value(&mut new_x, i, param_label(p));
+                    }
+                });
+            if new_x != self.contour.x_param {
+                if new_x == self.contour.y_param {
+                    self.contour.y_param = self.contour.x_param;
+                }
+                self.contour.x_param = new_x;
+            }
+
+            ui.label(RichText::new("Y:").strong());
+            let y_lbl = param_label(&self.case_params[self.contour.y_param]);
+            let mut new_y = self.contour.y_param;
+            egui::ComboBox::from_id_salt("contour_y_param")
+                .selected_text(y_lbl)
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    for (i, p) in self.case_params.iter().enumerate() {
+                        ui.selectable_value(&mut new_y, i, param_label(p));
+                    }
+                });
+            if new_y != self.contour.y_param {
+                if new_y == self.contour.x_param {
+                    self.contour.x_param = self.contour.y_param;
+                }
+                self.contour.y_param = new_y;
+            }
+
+            ui.label(RichText::new("Z:").strong());
+            let cur_z_lbl = self
+                .contour
+                .z_sel
+                .as_ref()
+                .and_then(|cur| z_opts.iter().find(|(z, _, _)| z == cur).map(|(z, u, _)| z.label(u)))
+                .unwrap_or_else(|| "Select quantity".into());
+            egui::ComboBox::from_id_salt("contour_z_sel")
+                .selected_text(cur_z_lbl)
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (z, u, _) in &z_opts {
+                        let sel = self.contour.z_sel.as_ref() == Some(z);
+                        if ui.selectable_label(sel, z.label(u)).clicked() {
+                            self.contour.z_sel = Some(z.clone());
+                        }
+                    }
+                });
+
+            let is_metric = self.contour.z_sel.as_ref().is_some_and(ContourZ::is_metric);
+            if is_metric {
+                ui.label(RichText::new("Scalar metric").small().weak());
+            } else {
+                egui::ComboBox::from_id_salt("contour_stat")
+                    .selected_text(self.contour.stat.name())
+                    .width(68.0)
+                    .show_ui(ui, |ui| {
+                        for st in ContourStat::ALL {
+                            ui.selectable_value(&mut self.contour.stat, st, st.name());
+                        }
+                    });
+            }
+
+            egui::ComboBox::from_id_salt("contour_cmap")
+                .selected_text(self.contour.cmap.name())
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for c in wbm::render::Colormap::ALL {
+                        ui.selectable_value(&mut self.contour.cmap, c, c.name());
+                    }
+                });
+
+            super::numfield::bounded_drag(ui, &mut self.contour.n_levels, (3) as f64, (12) as f64, |dv| dv.speed(0.1).prefix("levels "))
+                .on_hover_text("Number of evenly spaced iso-contour levels");
+            ui.checkbox(&mut self.contour.show_markers, "cases")
+                .on_hover_text("Show simulated operating-point markers");
+            ui.checkbox(&mut self.contour.show_labels, "labels")
+                .on_hover_text("Show inline iso-contour level values");
+        });
+        ui.separator();
+
+        let Some(z_sel) = self.contour.z_sel.clone() else {
+            ui.label(RichText::new("No finite channel or metric is available for the enabled cases.").weak());
+            return;
+        };
+        let z_native_unit = z_opts
+            .iter()
+            .find(|(z, _, _)| z == &z_sel)
+            .map(|(_, u, _)| u.as_str())
+            .unwrap_or("");
+        let z_usel = UnitSel::get(ui.ctx(), z_native_unit);
+
+        let xp = &self.case_params[self.contour.x_param];
+        let yp = &self.case_params[self.contour.y_param];
+
+        // Compute cache key for the interpolated field, texture, and marching-squares contours
+        let cache_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (results.as_ptr() as usize, results.len()).hash(&mut h);
+            self.case_on.hash(&mut h);
+            self.contour.x_param.hash(&mut h);
+            self.contour.y_param.hash(&mut h);
+            z_sel.hash(&mut h);
+            self.contour.stat.hash(&mut h);
+            self.contour.cmap.name().hash(&mut h);
+            self.contour.n_levels.hash(&mut h);
+            z_usel.shown.hash(&mut h);
+            xp.name.hash(&mut h);
+            yp.name.hash(&mut h);
+            for &v in &xp.values {
+                v.to_bits().hash(&mut h);
+            }
+            for &v in &yp.values {
+                v.to_bits().hash(&mut h);
+            }
+            for (ci, r) in results.iter().enumerate() {
+                if self.case_on.get(ci).copied().unwrap_or(true) {
+                    (r.case, r.time.len(), r.channels.len(), r.metrics.len()).hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+
+        if self.contour.cache.as_ref().is_none_or(|c| c.key != cache_key) {
+            // Extract (x, y, z) samples across enabled cases
+            let mut samples: Vec<ContourSample> = Vec::new();
+            for (ci, r) in results.iter().enumerate() {
+                if !self.case_on.get(ci).copied().unwrap_or(true) {
+                    continue;
+                }
+                let pidx = if r.case < xp.values.len() && r.case < yp.values.len() {
+                    Some(r.case)
+                } else {
+                    self.case_names
+                        .iter()
+                        .position(|n| n == &r.case_name)
+                        .filter(|&i| i < xp.values.len() && i < yp.values.len())
+                };
+                let Some(pi) = pidx else { continue };
+                let (x, y) = (xp.values[pi], yp.values[pi]);
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                let z_raw = match &z_sel {
+                    ContourZ::Channel(comp, name) => r
+                        .channels
+                        .iter()
+                        .position(|ch| &ch.comp == comp && &ch.name == name)
+                        .and_then(|k| r.data.get(k))
+                        .and_then(|vals| self.contour.stat.eval(vals)),
+                    ContourZ::Metric(comp, name) => r
+                        .metrics
+                        .iter()
+                        .find(|(c, n, _, _)| c == comp && n == name)
+                        .map(|(_, _, v, _)| *v),
+                };
+                let Some(zv) = z_raw.map(|v| z_usel.v(v)).filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                samples.push(ContourSample {
+                    x,
+                    y,
+                    z: zv,
+                    case_name: r.case_name.clone(),
+                });
+            }
+
+            if samples.len() < 2 {
+                self.contour.cache = None;
+                ui.label(
+                    RichText::new("Need at least 2 enabled cases with finite X, Y, and Z values to render a 2D contour map.")
+                        .weak(),
+                );
+                return;
+            }
+            let x_lo = samples.iter().map(|s| s.x).fold(f64::INFINITY, f64::min);
+            let x_hi = samples.iter().map(|s| s.x).fold(f64::NEG_INFINITY, f64::max);
+            let y_lo = samples.iter().map(|s| s.y).fold(f64::INFINITY, f64::min);
+            let y_hi = samples.iter().map(|s| s.y).fold(f64::NEG_INFINITY, f64::max);
+            let x_span = x_hi - x_lo;
+            let y_span = y_hi - y_lo;
+            if x_span <= 1e-12 * x_hi.abs().max(x_lo.abs()).max(1.0) {
+                self.contour.cache = None;
+                ui.label(
+                    RichText::new(format!(
+                        "Parameter '{}' is constant ({}) across enabled cases — choose two varying parameters for X and Y.",
+                        xp.name,
+                        viewkit::fmt_unit(x_lo, &xp.unit)
+                    ))
+                    .weak(),
+                );
+                return;
+            }
+            if y_span <= 1e-12 * y_hi.abs().max(y_lo.abs()).max(1.0) {
+                self.contour.cache = None;
+                ui.label(
+                    RichText::new(format!(
+                        "Parameter '{}' is constant ({}) across enabled cases — choose two varying parameters for X and Y.",
+                        yp.name,
+                        viewkit::fmt_unit(y_lo, &yp.unit)
+                    ))
+                    .weak(),
+                );
+                return;
+            }
+
+            const GX: usize = 81;
+            const GY: usize = 61;
+            let (grid, is_tensor_grid) = eval_contour_grid(&samples, (x_lo, x_hi), (y_lo, y_hi), GX, GY);
+            let mut z_lo = f64::INFINITY;
+            let mut z_hi = f64::NEG_INFINITY;
+            for &v in &grid {
+                if v.is_finite() {
+                    z_lo = z_lo.min(v);
+                    z_hi = z_hi.max(v);
+                }
+            }
+            for s in &samples {
+                z_lo = z_lo.min(s.z);
+                z_hi = z_hi.max(s.z);
+            }
+            if !z_lo.is_finite() || !z_hi.is_finite() {
+                self.contour.cache = None;
+                ui.label(RichText::new("No finite Z values found.").weak());
+                return;
+            }
+
+            // Build RGBA heatmap texture (row 0 = y_max, row GY - 1 = y_min)
+            let z_span = z_hi - z_lo;
+            let mut rgba = vec![0u8; GX * GY * 4];
+            for row in 0..GY {
+                let iy = (GY - 1) - row;
+                for ix in 0..GX {
+                    let v = grid[iy * GX + ix];
+                    let t = if z_span > 1e-15 { ((v - z_lo) / z_span).clamp(0.0, 1.0) } else { 0.5 };
+                    let rgb = self.contour.cmap.eval(t);
+                    let off = (row * GX + ix) * 4;
+                    rgba[off] = rgb[0];
+                    rgba[off + 1] = rgb[1];
+                    rgba[off + 2] = rgb[2];
+                    rgba[off + 3] = 255;
+                }
+            }
+            let ci = egui::ColorImage::from_rgba_unmultiplied([GX, GY], &rgba);
+            let tex = ui.ctx().load_texture("omp_contour_2d", ci, egui::TextureOptions::LINEAR);
+            let levels = build_marching_squares(&grid, GX, GY, (z_lo, z_hi), self.contour.n_levels);
+
+            self.contour.cache = Some(ContourCache {
+                key: cache_key,
+                tex,
+                gx: GX,
+                gy: GY,
+                grid,
+                samples,
+                x_range: (x_lo, x_hi),
+                y_range: (y_lo, y_hi),
+                z_range: (z_lo, z_hi),
+                z_unit: z_usel.shown.clone(),
+                is_tensor_grid,
+                levels,
+            });
+        }
+
+        let Some(cache) = &self.contour.cache else { return };
+        let dark = ui.visuals().dark_mode;
+        let (bg, tc, wall) = viewkit::theme(dark);
+        let weak_tc = ui.visuals().weak_text_color();
+
+        let avail = ui.available_size().max(Vec2::new(300.0, 240.0));
+        let (outer, resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let painter = ui.painter_at(outer);
+        painter.rect_filled(outer, CornerRadius::same(4), bg);
+
+        let left_m = 68.0_f32;
+        let right_m = 108.0_f32;
+        let top_m = 28.0_f32;
+        let bot_m = 48.0_f32;
+        let plot_rect = Rect::from_min_max(
+            Pos2::new(outer.left() + left_m, outer.top() + top_m),
+            Pos2::new(outer.right() - right_m, outer.bottom() - bot_m),
+        );
+        if plot_rect.width() < 40.0 || plot_rect.height() < 40.0 {
+            return;
+        }
+
+        // 1. Color-filled interpolated heatmap
+        painter.image(
+            cache.tex.id(),
+            plot_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        let uv_to_screen = |u: f32, v: f32| -> Pos2 {
+            Pos2::new(
+                plot_rect.left() + u * plot_rect.width(),
+                plot_rect.bottom() - v * plot_rect.height(),
+            )
+        };
+        let xy_to_screen = |x: f64, y: f64| -> Pos2 {
+            let u = ((x - cache.x_range.0) / (cache.x_range.1 - cache.x_range.0)) as f32;
+            let v = ((y - cache.y_range.0) / (cache.y_range.1 - cache.y_range.0)) as f32;
+            uv_to_screen(u, v)
+        };
+
+        // 2. Crisp marching-squares iso-contour lines & inline value labels
+        let plot_painter = ui.painter_at(plot_rect);
+        let mut placed_labels: Vec<Pos2> = Vec::new();
+        for lv in &cache.levels {
+            let rgb = self.contour.cmap.eval(lv.t as f64);
+            let lum = 0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32;
+            let (line_col, lbl_bg, lbl_fg) = if lum > 135.0 {
+                (
+                    Color32::from_rgba_unmultiplied(18, 22, 30, 195),
+                    Color32::from_rgba_unmultiplied(248, 250, 252, 210),
+                    Color32::from_rgb(18, 22, 30),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                    Color32::from_rgba_unmultiplied(18, 22, 30, 210),
+                    Color32::WHITE,
+                )
+            };
+            let stroke = Stroke::new(1.25, line_col);
+            for &(a, b) in &lv.segs {
+                plot_painter.line_segment([uv_to_screen(a[0], a[1]), uv_to_screen(b[0], b[1])], stroke);
+            }
+            if self.contour.show_labels
+                && let Some(lp) = lv.label_pos
+            {
+                let sp = uv_to_screen(lp[0], lp[1]);
+                let far_enough = placed_labels.iter().all(|p| p.distance(sp) >= 38.0);
+                if far_enough && plot_rect.shrink(18.0).contains(sp) {
+                    let txt = viewkit::fmt2(lv.value);
+                    let g = plot_painter.layout_no_wrap(txt, FontId::proportional(10.5), lbl_fg);
+                    let pad = Vec2::new(4.0, 1.5);
+                    let r = Rect::from_center_size(sp, g.size() + pad * 2.0);
+                    plot_painter.rect_filled(r, CornerRadius::same(3), lbl_bg);
+                    plot_painter.galley(r.min + pad, g, lbl_fg);
+                    placed_labels.push(sp);
+                }
+            }
+        }
+
+        // Determine hovered point & nearest simulated case
+        let hover_pt = resp.hover_pos().filter(|p| plot_rect.contains(*p));
+        let nearest_idx = hover_pt.and_then(|hp| {
+            cache
+                .samples
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (xy_to_screen(a.x, a.y) - hp).length_sq();
+                    let db = (xy_to_screen(b.x, b.y) - hp).length_sq();
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+        });
+
+        // 3. Simulated case markers
+        if self.contour.show_markers {
+            let dot_fill = if dark { Color32::WHITE } else { Color32::from_rgb(20, 24, 32) };
+            let dot_ring = if dark { Color32::from_gray(21) } else { Color32::WHITE };
+            for (i, s) in cache.samples.iter().enumerate() {
+                let sp = xy_to_screen(s.x, s.y);
+                let is_near = nearest_idx == Some(i);
+                if is_near {
+                    plot_painter.circle_stroke(sp, 7.5, Stroke::new(2.0, Color32::from_rgb(255, 220, 70)));
+                }
+                plot_painter.circle_filled(sp, 3.8, dot_fill);
+                plot_painter.circle_stroke(sp, 3.8, Stroke::new(1.3, dot_ring));
+            }
+        }
+
+        // 4. Plot frame, X/Y ticks, and parameter unit labels
+        painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
+        let tick_stroke = Stroke::new(1.0, wall);
+        let tick_font = FontId::proportional(11.0);
+
+        let (x_ticks, x_step) = contour_nice_ticks(cache.x_range.0, cache.x_range.1, ((plot_rect.width() / 78.0) as usize).clamp(3, 9));
+        for xv in x_ticks {
+            let u = ((xv - cache.x_range.0) / (cache.x_range.1 - cache.x_range.0)) as f32;
+            let sx = plot_rect.left() + u * plot_rect.width();
+            painter.line_segment([Pos2::new(sx, plot_rect.bottom()), Pos2::new(sx, plot_rect.bottom() + 4.5)], tick_stroke);
+            painter.text(
+                Pos2::new(sx, plot_rect.bottom() + 7.0),
+                Align2::CENTER_TOP,
+                viewkit::fmt_tick(xv, x_step),
+                tick_font.clone(),
+                tc,
+            );
+        }
+
+        let (y_ticks, y_step) = contour_nice_ticks(cache.y_range.0, cache.y_range.1, ((plot_rect.height() / 46.0) as usize).clamp(3, 8));
+        for yv in y_ticks {
+            let v = ((yv - cache.y_range.0) / (cache.y_range.1 - cache.y_range.0)) as f32;
+            let sy = plot_rect.bottom() - v * plot_rect.height();
+            painter.line_segment([Pos2::new(plot_rect.left() - 4.5, sy), Pos2::new(plot_rect.left(), sy)], tick_stroke);
+            painter.text(
+                Pos2::new(plot_rect.left() - 7.0, sy),
+                Align2::RIGHT_CENTER,
+                viewkit::fmt_tick(yv, y_step),
+                tick_font.clone(),
+                tc,
+            );
+        }
+
+        let x_title = param_label(xp);
+        let y_title = param_label(yp);
+        painter.text(
+            Pos2::new(plot_rect.center().x, outer.bottom() - 8.0),
+            Align2::CENTER_BOTTOM,
+            x_title,
+            FontId::proportional(12.0),
+            tc,
+        );
+        painter.text(
+            Pos2::new(plot_rect.left(), plot_rect.top() - 7.0),
+            Align2::LEFT_BOTTOM,
+            y_title,
+            FontId::proportional(12.0),
+            tc,
+        );
+        let method_tag = if cache.is_tensor_grid {
+            format!("{} cases · bilinear grid", cache.samples.len())
+        } else {
+            format!("{} cases · scattered IDW", cache.samples.len())
+        };
+        painter.text(
+            Pos2::new(plot_rect.right(), plot_rect.top() - 7.0),
+            Align2::RIGHT_BOTTOM,
+            method_tag,
+            FontId::proportional(10.5),
+            weak_tc,
+        );
+
+        // 5. Vertical colorbar legend on the right
+        let bar_h = plot_rect.height().min(300.0).max(60.0);
+        let bar_top = plot_rect.center().y - bar_h * 0.5;
+        let bar = Rect::from_min_size(Pos2::new(plot_rect.right() + 18.0, bar_top), Vec2::new(14.0, bar_h));
+        let n_seg = 48usize;
+        for i in 0..n_seg {
+            let t0 = i as f32 / n_seg as f32;
+            let t1 = (i + 1) as f32 / n_seg as f32;
+            let y1 = bar.bottom() - t0 * bar_h;
+            let y0 = bar.bottom() - t1 * bar_h;
+            let rgb = self.contour.cmap.eval((0.5 * (t0 + t1)) as f64);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
+                0.0,
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            );
+        }
+        // Mark iso-contour levels on the colorbar
+        for lv in &cache.levels {
+            let sy = bar.bottom() - lv.t * bar_h;
+            let rgb = self.contour.cmap.eval(lv.t as f64);
+            let lum = 0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32;
+            let lcol = if lum > 135.0 { Color32::from_black_alpha(170) } else { Color32::from_white_alpha(200) };
+            painter.line_segment([Pos2::new(bar.left(), sy), Pos2::new(bar.right(), sy)], Stroke::new(1.0, lcol));
+        }
+        painter.rect_stroke(bar, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
+        let (zlo, zhi) = cache.z_range;
+        let z_hdr = if cache.z_unit.trim().is_empty() || cache.z_unit.trim() == "-" {
+            if z_sel.is_metric() { z_sel.name().to_string() } else { format!("{} ({})", z_sel.name(), self.contour.stat.name()) }
+        } else if z_sel.is_metric() {
+            format!("[{}]", cache.z_unit)
+        } else {
+            format!("{} [{}]", self.contour.stat.name(), cache.z_unit)
+        };
+        painter.text(Pos2::new(bar.left(), bar.top() - 7.0), Align2::LEFT_BOTTOM, z_hdr, FontId::proportional(11.0), tc);
+        painter.text(Pos2::new(bar.right() + 5.0, bar.top()), Align2::LEFT_CENTER, viewkit::fmt2(zhi), tick_font.clone(), tc);
+        painter.text(Pos2::new(bar.right() + 5.0, bar.center().y), Align2::LEFT_CENTER, viewkit::fmt2(0.5 * (zlo + zhi)), tick_font.clone(), tc);
+        painter.text(Pos2::new(bar.right() + 5.0, bar.bottom()), Align2::LEFT_CENTER, viewkit::fmt2(zlo), tick_font, tc);
+
+        // 6. Interactive crosshair and hover tooltip (X, Y, Z + nearest case)
+        if let Some(hp) = hover_pt {
+            let cross_col = Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 120 } else { 150 });
+            plot_painter.line_segment([Pos2::new(hp.x, plot_rect.top()), Pos2::new(hp.x, plot_rect.bottom())], Stroke::new(1.0, cross_col));
+            plot_painter.line_segment([Pos2::new(plot_rect.left(), hp.y), Pos2::new(plot_rect.right(), hp.y)], Stroke::new(1.0, cross_col));
+
+            let u = ((hp.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0) as f64;
+            let v = ((plot_rect.bottom() - hp.y) / plot_rect.height()).clamp(0.0, 1.0) as f64;
+            let x_cur = cache.x_range.0 + u * (cache.x_range.1 - cache.x_range.0);
+            let y_cur = cache.y_range.0 + v * (cache.y_range.1 - cache.y_range.0);
+            let z_cur = sample_bilinear_grid(&cache.grid, cache.gx, cache.gy, u, v);
+
+            let stat_tag = if z_sel.is_metric() { String::new() } else { format!(" ({})", self.contour.stat.name()) };
+            let mut tip_txt = format!(
+                "{}: {}\n{}: {}\n{}{}: {}",
+                xp.name,
+                viewkit::fmt_unit(x_cur, &xp.unit),
+                yp.name,
+                viewkit::fmt_unit(y_cur, &yp.unit),
+                z_sel.name(),
+                stat_tag,
+                viewkit::fmt_unit(z_cur, &cache.z_unit),
+            );
+            if let Some(ni) = nearest_idx
+                && let Some(ns) = cache.samples.get(ni)
+            {
+                tip_txt.push_str(&format!(
+                    "\nNearest case: {} ({})",
+                    ns.case_name,
+                    viewkit::fmt_unit(ns.z, &cache.z_unit)
+                ));
+            }
+            viewkit::tip(&painter, outer, hp, &tip_txt, dark);
+        }
     }
 
     /// Camera controls of the 3D views (everything else is in the tree on the left).
@@ -1531,6 +2810,7 @@ impl ResultsView {
             self.harmonic_animation(ui, results);
             return;
         }
+        self.export.render_ok = true;
         self.anim_controls(ui, results);
         let mag_times = if has_m3d || has_mag_ov {
             super::mag_view::times(r)
@@ -1667,12 +2947,15 @@ impl ResultsView {
                 .collect(),
             meshes: std::mem::take(&mut cfd.meshes).into_iter().chain(mag_out.meshes).collect(),
             dots: std::mem::take(&mut cfd.dots).into_iter().chain(mag_out.dots).collect(),
+            spheres: std::mem::take(&mut cfd.spheres),
             values: if hide_primary { None } else { cfd.values.as_ref() },
             paint: if hide_primary { None } else { cfd.paint.as_ref() },
             bounds: merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds),
             mag_3d: self.mag3.enabled.then_some(r.mag_3d.as_ref()).flatten(),
             mag_3d_frame: self.frame,
             mag_3d_phase,
+            // the rendered volume of the CFD or magnetics panel (Enhanced / Path traced presets only)
+            media: cfd.media.take().or(mag_out.media),
             ..Default::default()
         };
         let view_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
@@ -1751,6 +3034,7 @@ impl ResultsView {
                 self.frame = 0;
                 self.playing = false;
             }
+            viewkit::loop_toggle(ui, &mut self.loop_play);
             ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed").max_decimals(2)).on_hover_text(if uniform_idx { format!("at 1× playback advances at {} frames/s", viewkit::fmt2(rate)) } else if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", viewkit::fmt2(rate)) } else { "1× = real time".into() });
             let mut f = self.frame;
             ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(100.0);
@@ -1758,7 +3042,7 @@ impl ResultsView {
                 self.frame = f;
                 self.playing = false;
             }
-            if let Some((f, p)) = self.export.controls(ui, n, self.frame, self.playing) {
+            if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
                 self.frame = f.min(n - 1);
                 self.playing = p;
             }
@@ -1780,7 +3064,14 @@ impl ResultsView {
                     self.frame += 1;
                 }
             }
-            if self.frame + 1 >= n {
+            if self.frame + 1 >= n && !self.export.active() {
+                if self.loop_play && n > 1 {
+                    self.frame = 0;
+                    self.play_t = idx_time(0);
+                } else {
+                    self.playing = false;
+                }
+            } else if self.frame + 1 >= n {
                 self.playing = false;
             }
             ui.ctx().request_repaint();
@@ -1866,6 +3157,32 @@ impl ResultsView {
         }
         let k = self.frame.min(times.len().saturating_sub(1));
         self.nozzle.show(ui, self.anim_case, r, times[k]);
+    }
+
+    fn pde_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !super::pde_view::has_data(r) {
+            ui.label(RichText::new("This case has no PDE field frames to show.").weak());
+            return;
+        }
+        let axis = self.pde.frame_axis(r);
+        let kind = self.pde.dom(r).map(|f| f.axis.clone()).unwrap_or_default();
+        if axis.len() > 1 {
+            if kind == "t" {
+                self.playback(ui, &axis, true);
+            } else {
+                // modes and frequencies are not a time line: a plain frame slider
+                self.frame = self.frame.min(axis.len() - 1);
+                ui.horizontal(|ui| {
+                    ui.label(if kind == "mode" { "Mode" } else { "Frequency" });
+                    ui.add(egui::Slider::new(&mut self.frame, 0..=axis.len() - 1).show_value(false));
+                    ui.label(if kind == "mode" { format!("{} of {}", self.frame + 1, axis.len()) } else { format!("{} Hz", viewkit::fmt2(axis[self.frame])) });
+                });
+            }
+        }
+        let k = self.frame.min(axis.len().saturating_sub(1));
+        self.pde.show(ui, self.anim_case, r, k);
     }
 
     fn mag_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -1974,6 +3291,7 @@ impl ResultsView {
             "vehicle" | "vehicles" => RTab::Vehicle,
             "audio" => RTab::Audio,
             "nozzle" => RTab::Nozzle,
+            "pde" | "pde_field" | "pde_fields" => RTab::PdeField,
             "magnetics" | "mag" => RTab::Magnetics,
             "timing" | "logic" => RTab::Timing,
             "table" | "summary" => RTab::Table,
@@ -2004,7 +3322,7 @@ impl ResultsView {
             }
             ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
             let mut deg = h.phase.to_degrees();
-            if ui.add(egui::DragValue::new(&mut deg).range(0.0..=360.0).suffix("°").prefix("ωt ").max_decimals(2)).changed() {
+            if super::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
                 h.phase = deg.to_radians();
                 h.animate = false;
             }
@@ -2082,12 +3400,16 @@ impl ResultsView {
             if r.modes.is_empty() {
                 ui.label(RichText::new(r.error.clone().unwrap_or_else(|| "no modes".into())).weak());
             }
-            let has_eff = r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0));
-            let ncols = if has_eff { 4 } else { 3 };
+            // buckling: Mode::freq holds the load factor λ (dimensionless); no damping or effective mass
+            let buck = r.kind == StudyKind::Buckling;
+            let has_eff = !buck && r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0));
+            let ncols = if buck { 2 } else if has_eff { 4 } else { 3 };
             egui::Grid::new(format!("modes_{ci}")).striped(true).num_columns(ncols).show(ui, |ui| {
                 ui.label(RichText::new("Mode").strong());
-                ui.label(RichText::new("Frequency [Hz]").strong());
-                ui.label(RichText::new("Damping ζ").strong());
+                ui.label(RichText::new(if buck { "Load factor λ" } else { "Frequency [Hz]" }).strong());
+                if !buck {
+                    ui.label(RichText::new("Damping ζ").strong());
+                }
                 if has_eff {
                     ui.label(RichText::new("Eff. mass x/y/z [kg]").strong());
                 }
@@ -2099,7 +3421,9 @@ impl ResultsView {
                         self.mode = i;
                     }
                     ui.label(viewkit::fmt2(m.freq));
-                    ui.label(viewkit::fmt2(m.damping));
+                    if !buck {
+                        ui.label(viewkit::fmt2(m.damping));
+                    }
                     if has_eff {
                         if m.eff_mass.iter().any(|&v| v.abs() > 0.0) {
                             ui.label(format!(
@@ -2160,7 +3484,11 @@ impl ResultsView {
         let k = ((self.mode_phase * m.frames.len() as f64) as usize).min(m.frames.len() - 1);
         let snap: &Snapshot = &m.frames[k];
         let reference = r.frames.first().unwrap_or(snap);
-        let overlay = format!("{} · mode {} · {} Hz · ζ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq), viewkit::fmt2(m.damping));
+        let overlay = if r.kind == StudyKind::Buckling {
+            format!("{} · buckling mode {} · load factor λ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq))
+        } else {
+            format!("{} · mode {} · {} Hz · ζ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq), viewkit::fmt2(m.damping))
+        };
         let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing, ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
@@ -2599,12 +3927,18 @@ impl ResultsView {
             if n_modes_hit > 0 {
                 ui.label(RichText::new("Modes").strong());
                 let fs = UnitSel::get(&ctx, "Hz");
-                let has_eff = enabled.iter().any(|r| r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0)));
+                let has_eff = enabled.iter().any(|r| r.kind != StudyKind::Buckling && r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0)));
+                // buckling modes hold the load factor λ (dimensionless) instead of a frequency
+                let with_modes: Vec<&&CaseResult> = enabled.iter().filter(|r| !r.modes.is_empty()).collect();
+                let all_buck = !with_modes.is_empty() && with_modes.iter().all(|r| r.kind == StudyKind::Buckling);
+                let any_buck = with_modes.iter().any(|r| r.kind == StudyKind::Buckling);
                 egui::Grid::new("summary_modes").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Case").strong());
                     ui.label(RichText::new("Mode").strong());
-                    ui.label(RichText::new(format!("Frequency [{}]", fs.shown)).strong());
-                    ui.label(RichText::new("Damping ζ").strong());
+                    ui.label(RichText::new(if all_buck { "Load factor λ".to_string() } else if any_buck { format!("Frequency [{}] / load factor λ", fs.shown) } else { format!("Frequency [{}]", fs.shown) }).strong());
+                    if !all_buck {
+                        ui.label(RichText::new("Damping ζ").strong());
+                    }
                     if has_eff {
                         ui.label(RichText::new("Eff. mass x/y/z [kg]").strong());
                     }
@@ -2617,8 +3951,11 @@ impl ResultsView {
                             }
                             ui.label(&r.case_name);
                             ui.label(format!("{}", i + 1));
-                            ui.label(viewkit::fmt2(fs.v(m.freq)));
-                            ui.label(viewkit::fmt2(m.damping));
+                            let buck = r.kind == StudyKind::Buckling;
+                            ui.label(viewkit::fmt2(if buck { m.freq } else { fs.v(m.freq) }));
+                            if !all_buck {
+                                ui.label(if buck { "–".to_string() } else { viewkit::fmt2(m.damping) });
+                            }
                             if has_eff {
                                 if m.eff_mass.iter().any(|&v| v.abs() > 0.0) {
                                     ui.label(format!(
@@ -2833,7 +4170,14 @@ impl ResultsView {
                 }
                 s.push('\n');
             }
-            if !r.modes.is_empty() {
+            if !r.modes.is_empty() && r.kind == StudyKind::Buckling {
+                // buckling: the load factor λ (dimensionless) of each mode
+                s.push_str("# buckling modes\nmode,load factor λ\n");
+                for (mi, m) in r.modes.iter().enumerate() {
+                    s.push_str(&format!("{},{}\n", mi + 1, m.freq));
+                }
+                s.push('\n');
+            } else if !r.modes.is_empty() {
                 s.push_str(&format!(
                     "# modes\nmode,{},damping,eff_mass_x [kg],eff_mass_y [kg],eff_mass_z [kg]\n",
                     csv_cell(&format!("frequency [{}]", fs.shown))
@@ -2886,6 +4230,260 @@ impl ResultsView {
         }
         let _ = std::fs::write(path, s);
     }
+}
+
+/// Evaluates a `gx × gy` scalar grid over `(x_range, y_range)` from `samples`.
+/// Uses exact bilinear interpolation if `samples` forms a complete regular tensor-product grid,
+/// otherwise falls back to normalized Shepard inverse-distance weighting (IDW, p = 2).
+/// Returns `(grid, is_tensor_grid)` with `grid` stored row-major (`iy * gx + ix`, `iy = 0` at `y_min`).
+fn eval_contour_grid(
+    samples: &[ContourSample],
+    x_range: (f64, f64),
+    y_range: (f64, f64),
+    gx: usize,
+    gy: usize,
+) -> (Vec<f64>, bool) {
+    let x_span = (x_range.1 - x_range.0).max(1e-30);
+    let y_span = (y_range.1 - y_range.0).max(1e-30);
+
+    let unique_sorted = |vals: Vec<f64>, tol: f64| -> Vec<f64> {
+        let mut v = vals;
+        v.sort_by(f64::total_cmp);
+        let mut out: Vec<f64> = Vec::new();
+        for x in v {
+            if out.last().is_none_or(|&prev| (x - prev).abs() > tol) {
+                out.push(x);
+            }
+        }
+        out
+    };
+
+    let tol_x = 1e-6 * x_span;
+    let tol_y = 1e-6 * y_span;
+    let ux = unique_sorted(samples.iter().map(|s| s.x).collect(), tol_x);
+    let uy = unique_sorted(samples.iter().map(|s| s.y).collect(), tol_y);
+
+    // Check if samples fill every (ix, iy) slot of ux × uy
+    let tensor_table: Option<Vec<f64>> = if ux.len() >= 2 && uy.len() >= 2 && samples.len() >= ux.len() * uy.len() {
+        let nx = ux.len();
+        let ny = uy.len();
+        let mut sums = vec![0.0_f64; nx * ny];
+        let mut counts = vec![0usize; nx * ny];
+        for s in samples {
+            let ix = ux.iter().enumerate().min_by(|(_, a), (_, b)| (s.x - **a).abs().total_cmp(&(s.x - **b).abs())).map(|(i, _)| i);
+            let iy = uy.iter().enumerate().min_by(|(_, a), (_, b)| (s.y - **a).abs().total_cmp(&(s.y - **b).abs())).map(|(i, _)| i);
+            if let (Some(ix), Some(iy)) = (ix, iy)
+                && (s.x - ux[ix]).abs() <= tol_x * 10.0
+                && (s.y - uy[iy]).abs() <= tol_y * 10.0
+            {
+                sums[iy * nx + ix] += s.z;
+                counts[iy * nx + ix] += 1;
+            }
+        }
+        if counts.iter().all(|&c| c > 0) {
+            Some(sums.into_iter().zip(counts).map(|(s, c)| s / c as f64).collect())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut grid = vec![0.0_f64; gx * gy];
+    if let Some(table) = tensor_table {
+        let nx = ux.len();
+        let ny = uy.len();
+        for iy in 0..gy {
+            let y = y_range.0 + (iy as f64 / (gy - 1).max(1) as f64) * y_span;
+            let jy = uy.partition_point(|&v| v <= y).saturating_sub(1).min(ny - 2);
+            let ty = ((y - uy[jy]) / (uy[jy + 1] - uy[jy]).max(1e-30)).clamp(0.0, 1.0);
+            for ix in 0..gx {
+                let x = x_range.0 + (ix as f64 / (gx - 1).max(1) as f64) * x_span;
+                let jx = ux.partition_point(|&v| v <= x).saturating_sub(1).min(nx - 2);
+                let tx = ((x - ux[jx]) / (ux[jx + 1] - ux[jx]).max(1e-30)).clamp(0.0, 1.0);
+                let z00 = table[jy * nx + jx];
+                let z10 = table[jy * nx + (jx + 1)];
+                let z01 = table[(jy + 1) * nx + jx];
+                let z11 = table[(jy + 1) * nx + (jx + 1)];
+                let z0 = z00 + tx * (z10 - z00);
+                let z1 = z01 + tx * (z11 - z01);
+                grid[iy * gx + ix] = z0 + ty * (z1 - z0);
+            }
+        }
+        (grid, true)
+    } else {
+        // Normalized Shepard inverse-distance weighting (p = 2) on [0, 1]^2
+        let norm_pts: Vec<(f64, f64, f64)> = samples
+            .iter()
+            .map(|s| ((s.x - x_range.0) / x_span, (s.y - y_range.0) / y_span, s.z))
+            .collect();
+        for iy in 0..gy {
+            let v = iy as f64 / (gy - 1).max(1) as f64;
+            for ix in 0..gx {
+                let u = ix as f64 / (gx - 1).max(1) as f64;
+                let mut w_sum = 0.0;
+                let mut wz_sum = 0.0;
+                let mut exact = None;
+                for &(uk, vk, zk) in &norm_pts {
+                    let du = u - uk;
+                    let dv = v - vk;
+                    let d2 = du * du + dv * dv;
+                    if d2 < 1e-18 {
+                        exact = Some(zk);
+                        break;
+                    }
+                    let w = 1.0 / d2;
+                    w_sum += w;
+                    wz_sum += w * zk;
+                }
+                grid[iy * gx + ix] = exact.unwrap_or_else(|| if w_sum > 0.0 { wz_sum / w_sum } else { 0.0 });
+            }
+        }
+        (grid, false)
+    }
+}
+
+/// Bilinearly samples `grid` (`gx × gy`) at normalized coordinates `(u, v) in [0, 1]^2`.
+fn sample_bilinear_grid(grid: &[f64], gx: usize, gy: usize, u: f64, v: f64) -> f64 {
+    if gx < 2 || gy < 2 || grid.len() < gx * gy {
+        return grid.first().copied().unwrap_or(0.0);
+    }
+    let fx = u.clamp(0.0, 1.0) * (gx - 1) as f64;
+    let fy = v.clamp(0.0, 1.0) * (gy - 1) as f64;
+    let ix = (fx.floor() as usize).min(gx - 2);
+    let iy = (fy.floor() as usize).min(gy - 2);
+    let tx = (fx - ix as f64).clamp(0.0, 1.0);
+    let ty = (fy - iy as f64).clamp(0.0, 1.0);
+    let z00 = grid[iy * gx + ix];
+    let z10 = grid[iy * gx + (ix + 1)];
+    let z01 = grid[(iy + 1) * gx + ix];
+    let z11 = grid[(iy + 1) * gx + (ix + 1)];
+    let z0 = z00 + tx * (z10 - z00);
+    let z1 = z01 + tx * (z11 - z01);
+    z0 + ty * (z1 - z0)
+}
+
+/// Extracts `n_levels` evenly spaced marching-squares iso-contour levels in normalized `[0, 1]^2` coordinates.
+fn build_marching_squares(grid: &[f64], gx: usize, gy: usize, z_range: (f64, f64), n_levels: usize) -> Vec<ContourLevel> {
+    let (z_lo, z_hi) = z_range;
+    let z_span = z_hi - z_lo;
+    if gx < 2 || gy < 2 || n_levels == 0 || !z_span.is_finite() || z_span <= 1e-12 * z_hi.abs().max(z_lo.abs()).max(1.0) {
+        return vec![];
+    }
+    let inv_x = 1.0 / (gx - 1) as f32;
+    let inv_y = 1.0 / (gy - 1) as f32;
+    let lerp_edge = |pa: [f32; 2], pb: [f32; 2], va: f64, vb: f64, lv: f64| -> [f32; 2] {
+        let d = vb - va;
+        let t = if d.abs() > 1e-30 { ((lv - va) / d).clamp(0.0, 1.0) as f32 } else { 0.5 };
+        [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t]
+    };
+
+    let mut levels = Vec::with_capacity(n_levels);
+    for k in 0..n_levels {
+        let frac = (k + 1) as f64 / (n_levels + 1) as f64;
+        let lv = z_lo + frac * z_span;
+        let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+        for iy in 0..(gy - 1) {
+            let v0_y = iy as f32 * inv_y;
+            let v1_y = (iy + 1) as f32 * inv_y;
+            for ix in 0..(gx - 1) {
+                let v0 = grid[iy * gx + ix];
+                let v1 = grid[iy * gx + (ix + 1)];
+                let v2 = grid[(iy + 1) * gx + (ix + 1)];
+                let v3 = grid[(iy + 1) * gx + ix];
+                let mask = u8::from(v0 >= lv)
+                    | (u8::from(v1 >= lv) << 1)
+                    | (u8::from(v2 >= lv) << 2)
+                    | (u8::from(v3 >= lv) << 3);
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+                let u0 = ix as f32 * inv_x;
+                let u1 = (ix + 1) as f32 * inv_x;
+                let p0 = [u0, v0_y];
+                let p1 = [u1, v0_y];
+                let p2 = [u1, v1_y];
+                let p3 = [u0, v1_y];
+                let e0 = lerp_edge(p0, p1, v0, v1, lv); // bottom
+                let e1 = lerp_edge(p1, p2, v1, v2, lv); // right
+                let e2 = lerp_edge(p3, p2, v3, v2, lv); // top
+                let e3 = lerp_edge(p0, p3, v0, v3, lv); // left
+                match mask {
+                    1 | 14 => segs.push((e3, e0)),
+                    2 | 13 => segs.push((e0, e1)),
+                    3 | 12 => segs.push((e3, e1)),
+                    4 | 11 => segs.push((e1, e2)),
+                    6 | 9 => segs.push((e0, e2)),
+                    7 | 8 => segs.push((e3, e2)),
+                    5 => {
+                        if 0.25 * (v0 + v1 + v2 + v3) >= lv {
+                            segs.push((e3, e2));
+                            segs.push((e0, e1));
+                        } else {
+                            segs.push((e3, e0));
+                            segs.push((e1, e2));
+                        }
+                    }
+                    10 => {
+                        if 0.25 * (v0 + v1 + v2 + v3) >= lv {
+                            segs.push((e3, e0));
+                            segs.push((e1, e2));
+                        } else {
+                            segs.push((e3, e2));
+                            segs.push((e0, e1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Pick an interior segment midpoint closest to plot center for the inline value label
+        let label_pos = segs
+            .iter()
+            .map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])])
+            .filter(|m| m[0] >= 0.08 && m[0] <= 0.92 && m[1] >= 0.08 && m[1] <= 0.92)
+            .min_by(|a, b| {
+                let da = (a[0] - 0.5).powi(2) + (a[1] - 0.5).powi(2);
+                let db = (b[0] - 0.5).powi(2) + (b[1] - 0.5).powi(2);
+                da.total_cmp(&db)
+            })
+            .or_else(|| {
+                segs.get(segs.len() / 2)
+                    .map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])])
+            });
+        levels.push(ContourLevel {
+            value: lv,
+            t: frac as f32,
+            segs,
+            label_pos,
+        });
+    }
+    levels
+}
+
+/// Computes nicely spaced axis ticks inside `[lo, hi]` with approximately `target` intervals.
+fn contour_nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
+    let span = hi - lo;
+    if !(span > 0.0) || !span.is_finite() {
+        return (vec![lo], 1.0);
+    }
+    let raw = span / target.max(2) as f64;
+    let step = viewkit::nice_length(raw * 1.5);
+    let k0 = (lo / step).ceil() as i64;
+    let k1 = (hi / step).floor() as i64;
+    let mut ticks = Vec::new();
+    if k1 >= k0 && (k1 - k0) <= 32 {
+        for k in k0..=k1 {
+            let v = k as f64 * step;
+            if v >= lo - 1e-9 * span && v <= hi + 1e-9 * span {
+                ticks.push(if v.abs() < 1e-12 * step { 0.0 } else { v });
+            }
+        }
+    }
+    if ticks.len() < 2 {
+        ticks = vec![lo, 0.5 * (lo + hi), hi];
+    }
+    (ticks, step)
 }
 
 /// Quantity types of the channel tree, in display order ("Other" last).
@@ -2962,6 +4560,26 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
     }
 }
 
+/// Load factor of each path point of an arc-length (Riks) static run (channel "study / load factor",
+/// one value per result frame); `None` for any other result.
+pub fn arc_load_factor(r: &CaseResult) -> Option<&Vec<f64>> {
+    if r.kind != StudyKind::Static {
+        return None;
+    }
+    let k = r.channels.iter().position(|c| c.comp == "study" && c.name == "load factor")?;
+    r.data.get(k).filter(|d| d.len() > 1)
+}
+
+/// Caption of frame `k` of a static result: initial / equilibrium state, or the load factor and path
+/// point of an arc-length run.
+pub fn static_caption(r: &CaseResult, k: usize) -> String {
+    match arc_load_factor(r).and_then(|l| l.get(k)) {
+        Some(l) => format!("λ = {} (path point {k})", viewkit::fmt2(*l)),
+        None if k == 0 => "initial state".into(),
+        None => "static equilibrium".into(),
+    }
+}
+
 /// True when the case has 3D geometry and frames to show / animate (the Animation tab): Chrono visuals,
 /// CFD / rocket-nozzle domains, or 2D / axisymmetric / 3D magnetics overlays.
 pub fn has_animation(r: &CaseResult) -> bool {
@@ -2992,6 +4610,7 @@ pub fn tab_available_full(t: RTab, results: &[CaseResult], has_opt_mc: bool) -> 
         RTab::Engine => any(&super::engine_view::has_data),
         RTab::Cfd => any(&super::cfd_view::has_data),
         RTab::Nozzle => any(&super::nozzle_view::has_data),
+        RTab::PdeField => any(&super::pde_view::has_data),
         RTab::Magnetics => any(&super::mag_view::has_data),
         RTab::Timing => any(&super::timing_view::has_data),
         RTab::Circuit => any(&super::circuit_view::has_data),
@@ -3017,7 +4636,7 @@ fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTab {
         return RTab::Plots;
     }
     [
-        RTab::Chemistry, RTab::Cfd, RTab::Nozzle, RTab::Animation, RTab::Modes, RTab::Engine, RTab::Vehicle, RTab::Circuit, RTab::Motor, RTab::Mechanics, RTab::Thermal, RTab::Spectra,
+        RTab::Chemistry, RTab::Cfd, RTab::Nozzle, RTab::PdeField, RTab::Animation, RTab::Modes, RTab::Engine, RTab::Vehicle, RTab::Circuit, RTab::Motor, RTab::Mechanics, RTab::Thermal, RTab::Spectra,
         RTab::Curves, RTab::Magnetics, RTab::Timing, RTab::Fields, RTab::Flow, RTab::Audio, RTab::Table, RTab::DesignSpace,
     ]
     .into_iter()
@@ -3091,6 +4710,9 @@ fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
     }
     if r.frames.iter().any(|f| !f.field.is_empty()) {
         v.push((Field::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
+    }
+    if r.frames.iter().any(|f| f.plastic.iter().any(|e| e.iter().any(|x| *x > 0.0))) {
+        v.push((Field::Plastic, "equivalent plastic strain".to_string()));
     }
     if r.frames.iter().any(|f| f.efield.iter().any(|e| !e.is_empty())) {
         v.push((Field::EField, "electric field |E|".to_string()));
@@ -3185,6 +4807,12 @@ pub(super) mod anim_export {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum RangeMode {
+        Frames,
+        Duration,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Stage {
         /// show the next frame
         Set,
@@ -3236,7 +4864,21 @@ pub(super) mod anim_export {
         /// every n-th frame (0: chosen from the number of frames when the menu opens)
         pub every: usize,
         pub fps: f32,
+        /// range input mode: frame indices or simulation time in seconds
+        pub range_mode: RangeMode,
+        /// inclusive 0-based start/end frame indices for non-cyclic exports
+        pub start_frame: usize,
+        pub end_frame: usize,
+        /// start/end simulation time in seconds (used when `range_mode == RangeMode::Duration`)
+        pub start_time: f64,
+        pub end_time: f64,
+        /// `(n, t0_bits, t1_bits)` of the animation the current range was initialized for
+        range_key: Option<(usize, u64, u64)>,
         job: Option<Job>,
+        /// the render export can start from this tab (set by the animation tab each pass)
+        pub render_ok: bool,
+        /// the "Render export…" menu entry was chosen
+        pub render_req: bool,
         /// the playback bar was drawn this pass (the export stops when no bar follows it)
         pub touched: bool,
         /// area below the playback bar of the last pass: what is captured
@@ -3253,7 +4895,27 @@ pub(super) mod anim_export {
 
     impl Default for State {
         fn default() -> Self {
-            State { fmt: Fmt::Gif, every: 0, fps: 20.0, job: None, touched: false, rect: Rect::NOTHING, status: Default::default(), ffmpeg: None, cyclic: false, cycle_n: 48, restore_phase: 0.0 }
+            State {
+                fmt: Fmt::Gif,
+                every: 0,
+                fps: 20.0,
+                range_mode: RangeMode::Frames,
+                start_frame: 0,
+                end_frame: 0,
+                start_time: 0.0,
+                end_time: 0.0,
+                range_key: None,
+                job: None,
+                render_ok: false,
+                render_req: false,
+                touched: false,
+                rect: Rect::NOTHING,
+                status: Default::default(),
+                ffmpeg: None,
+                cyclic: false,
+                cycle_n: 48,
+                restore_phase: 0.0,
+            }
         }
     }
 
@@ -3294,7 +4956,68 @@ pub(super) mod anim_export {
         Some(([w, h], out))
     }
 
+    /// Nearest frame index in a non-decreasing `times` slice for simulation time `t`.
+    fn nearest_frame(times: &[f64], t: f64) -> usize {
+        if times.len() <= 1 {
+            return 0;
+        }
+        let idx = times.partition_point(|&x| x < t);
+        if idx == 0 {
+            0
+        } else if idx >= times.len() {
+            times.len() - 1
+        } else if (t - times[idx - 1]) <= (times[idx] - t) {
+            idx - 1
+        } else {
+            idx
+        }
+    }
+
     impl State {
+        /// Resets the selected export range and stride so the next animation defaults to its full range.
+        pub fn reset_range(&mut self) {
+            self.range_key = None;
+            self.start_frame = 0;
+            self.end_frame = 0;
+            self.start_time = 0.0;
+            self.end_time = 0.0;
+            self.every = 0;
+        }
+
+        /// Ensures the stored frame/time range is initialized for `(n, times)` and validly clamped.
+        fn sync_range(&mut self, n: usize, times: &[f64]) -> (f64, f64, bool) {
+            let last = n.saturating_sub(1);
+            let t0 = times.first().copied().unwrap_or(0.0);
+            let t1 = times.last().copied().unwrap_or(0.0);
+            let has_time = times.len() == n && n >= 2 && t0.is_finite() && t1.is_finite() && t1 > t0;
+            let key = (n, t0.to_bits(), t1.to_bits());
+            if self.range_key != Some(key) {
+                self.range_key = Some(key);
+                self.start_frame = 0;
+                self.end_frame = last;
+                self.start_time = if has_time { t0 } else { 0.0 };
+                self.end_time = if has_time { t1 } else { 0.0 };
+            } else {
+                self.start_frame = self.start_frame.min(last);
+                self.end_frame = self.end_frame.min(last).max(self.start_frame);
+                if has_time {
+                    self.start_time = self.start_time.clamp(t0, t1);
+                    self.end_time = self.end_time.clamp(self.start_time, t1);
+                }
+            }
+            (t0, t1, has_time)
+        }
+
+        fn sync_frames_from_times(&mut self, times: &[f64]) {
+            if times.is_empty() {
+                return;
+            }
+            let s = nearest_frame(times, self.start_time);
+            let e = nearest_frame(times, self.end_time).max(s);
+            self.start_frame = s;
+            self.end_frame = e;
+        }
+
         pub fn active(&self) -> bool {
             self.job.is_some()
         }
@@ -3325,11 +5048,27 @@ pub(super) mod anim_export {
             Some(job.restore)
         }
 
-        /// Asks for the destination and starts exporting every `every`-th of `n` frames; the shown frame
-        /// and play state are restored at the end.
-        fn start(&mut self, n: usize, frame: usize, playing: bool) {
+        /// Shows `text` in the status line next to the Export… menu.
+        pub fn status_note(&self, text: &str) {
+            say(&self.status, false, text);
+        }
+
+        /// Asks for the destination and starts exporting every `every`-th frame in the selected range;
+        /// the shown frame and play state are restored at the end.
+        pub fn start(&mut self, n: usize, frame: usize, playing: bool) {
+            if n == 0 {
+                return;
+            }
+            let last = n - 1;
+            let (lo, hi) = if self.cyclic {
+                (0, last)
+            } else {
+                let lo = self.start_frame.min(last);
+                let hi = self.end_frame.min(last).max(lo);
+                (lo, hi)
+            };
             let step = if self.cyclic { 1 } else { self.every.max(1) };
-            let frames: Vec<usize> = (0..n).step_by(step).collect();
+            let frames: Vec<usize> = (lo..=hi).step_by(step).collect();
             let (dest, dir) = match self.fmt {
                 Fmt::Png => {
                     let Some(d) = rfd::FileDialog::new().set_title("Folder for the PNG frames").pick_folder() else { return };
@@ -3469,7 +5208,7 @@ pub(super) mod anim_export {
                 self.restore_phase = frac;
             }
             let n = self.cycle_n;
-            self.controls(ui, n, 0, false).map(|_| self.restore_phase)
+            self.controls(ui, n, &[], 0, false).map(|_| self.restore_phase)
         }
 
         /// Marks the area below the control row as the part to capture.
@@ -3479,7 +5218,7 @@ pub(super) mod anim_export {
 
         /// Export menu (idle) or progress and Cancel (running) in the playback bar. Returns the frame and
         /// play state to go back to when the export was cancelled.
-        pub fn controls(&mut self, ui: &mut egui::Ui, n: usize, frame: usize, playing: bool) -> Option<(usize, bool)> {
+        pub fn controls(&mut self, ui: &mut egui::Ui, n: usize, times: &[f64], frame: usize, playing: bool) -> Option<(usize, bool)> {
             let mut back = None;
             if let Some((k, total)) = self.progress() {
                 ui.add(egui::ProgressBar::new(k as f32 / total.max(1) as f32).desired_width(110.0).text(format!("export {k}/{total}")));
@@ -3494,6 +5233,17 @@ pub(super) mod anim_export {
             }
             ui.menu_button("Export…", |ui| {
                 ui.label(egui::RichText::new("Export the animation").strong());
+                if ui
+                    .add_enabled(self.render_ok, egui::Button::new("Render export…"))
+                    .on_hover_text("Stills, image sequences (PNG, 16-bit PNG, EXR with AOVs) and videos made by the renderer at a chosen size, preset and camera path")
+                    .on_disabled_hover_text("Available in the Animation tab")
+                    .clicked()
+                {
+                    self.render_req = true;
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Screen capture").strong());
                 ui.label(egui::RichText::new("the area below this bar is captured frame by frame").small().weak());
                 ui.radio_value(&mut self.fmt, Fmt::Png, "PNG frames (folder)");
                 ui.radio_value(&mut self.fmt, Fmt::Gif, "animated GIF");
@@ -3504,23 +5254,126 @@ pub(super) mod anim_export {
                 if self.cyclic {
                     ui.horizontal(|ui| {
                         ui.label("one cycle in");
-                        ui.add(egui::DragValue::new(&mut self.cycle_n).range(4..=360).speed(0.5).suffix(" images"));
+                        crate::app::numfield::bounded_drag(ui, &mut self.cycle_n, (4) as f64, (360) as f64, |dv| dv.speed(0.5).suffix(" images"));
                     });
                 } else {
-                    if self.every == 0 {
-                        self.every = n.div_ceil(150).max(1);
+                    let last = n.saturating_sub(1);
+                    let (t0, t1, has_time) = self.sync_range(n, times);
+                    let mode = if has_time { self.range_mode } else { RangeMode::Frames };
+                    ui.horizontal(|ui| {
+                        ui.label("range");
+                        if ui.selectable_label(mode == RangeMode::Frames, "Frames").clicked() {
+                            self.range_mode = RangeMode::Frames;
+                        }
+                        ui.add_enabled_ui(has_time, |ui| {
+                            let r = ui
+                                .selectable_label(mode == RangeMode::Duration, "Duration")
+                                .on_disabled_hover_text("No time span available for this animation");
+                            if r.clicked() {
+                                self.range_mode = RangeMode::Duration;
+                                self.start_time = times[self.start_frame];
+                                self.end_time = times[self.end_frame];
+                            }
+                        });
+                        if (self.start_frame > 0 || self.end_frame < last)
+                            && ui.small_button("Full").on_hover_text("Reset to full animation range").clicked()
+                        {
+                            self.start_frame = 0;
+                            self.end_frame = last;
+                            if has_time {
+                                self.start_time = t0;
+                                self.end_time = t1;
+                            }
+                        }
+                    });
+                    match mode {
+                        RangeMode::Frames => {
+                            ui.horizontal(|ui| {
+                                ui.label("start");
+                                if crate::app::numfield::bounded_drag(ui, &mut self.start_frame, 0.0, last as f64, |dv| dv.speed(0.5)).changed() {
+                                    if self.start_frame > self.end_frame {
+                                        self.end_frame = self.start_frame;
+                                    }
+                                    if has_time {
+                                        self.start_time = times[self.start_frame];
+                                        self.end_time = times[self.end_frame];
+                                    }
+                                }
+                                ui.label("end");
+                                if crate::app::numfield::bounded_drag(ui, &mut self.end_frame, 0.0, last as f64, |dv| dv.speed(0.5)).changed() {
+                                    if self.end_frame < self.start_frame {
+                                        self.start_frame = self.end_frame;
+                                    }
+                                    if has_time {
+                                        self.start_time = times[self.start_frame];
+                                        self.end_time = times[self.end_frame];
+                                    }
+                                }
+                                ui.label(egui::RichText::new(format!("/ {last}")).small().weak());
+                            });
+                            if has_time {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "time {} s – {} s",
+                                        omp::model::fmt_sci(times[self.start_frame]),
+                                        omp::model::fmt_sci(times[self.end_frame]),
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        }
+                        RangeMode::Duration => {
+                            let speed = ((t1 - t0) / 200.0).max(1e-12);
+                            fn parse_time(s: &str) -> Option<f64> {
+                                omp::model::parse_sci(s.trim().trim_end_matches('s').trim())
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("start");
+                                if crate::app::numfield::bounded_drag(ui, &mut self.start_time, t0, t1, |dv| {
+                                    dv.speed(speed).suffix(" s").custom_formatter(|v, _| omp::model::fmt_sci(v)).custom_parser(parse_time)
+                                })
+                                .changed()
+                                {
+                                    if self.start_time > self.end_time {
+                                        self.end_time = self.start_time;
+                                    }
+                                    self.sync_frames_from_times(times);
+                                }
+                                ui.label("end");
+                                if crate::app::numfield::bounded_drag(ui, &mut self.end_time, t0, t1, |dv| {
+                                    dv.speed(speed).suffix(" s").custom_formatter(|v, _| omp::model::fmt_sci(v)).custom_parser(parse_time)
+                                })
+                                .changed()
+                                {
+                                    if self.end_time < self.start_time {
+                                        self.start_time = self.end_time;
+                                    }
+                                    self.sync_frames_from_times(times);
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(format!("frames {}..={} of {last}", self.start_frame, self.end_frame))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     }
-                    self.every = self.every.clamp(1, n.max(1));
+                    let range_n = self.end_frame.saturating_sub(self.start_frame) + 1;
+                    if self.every == 0 {
+                        self.every = range_n.div_ceil(150).max(1);
+                    }
+                    self.every = self.every.clamp(1, range_n.max(1));
                     ui.horizontal(|ui| {
                         ui.label("every");
-                        ui.add(egui::DragValue::new(&mut self.every).range(1..=n.max(1)).speed(0.2));
-                        ui.label(format!("frame(s) → {} images", n.div_ceil(self.every)));
+                        crate::app::numfield::bounded_drag(ui, &mut self.every, (1) as f64, (range_n.max(1)) as f64, |dv| dv.speed(0.2));
+                        ui.label(format!("frame(s) → {} images", range_n.div_ceil(self.every)));
                     });
                 }
                 if self.fmt != Fmt::Png {
                     ui.horizontal(|ui| {
                         ui.label("speed");
-                        ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=60.0).suffix(" frames/s"));
+                        crate::app::numfield::bounded_drag(ui, &mut self.fps, (1.0) as f64, (60.0) as f64, |dv| dv.suffix(" frames/s"));
                     });
                 }
                 ui.label(egui::RichText::new("keep the window size and the animation tab unchanged while exporting").small().weak());
@@ -3575,192 +5428,9 @@ pub(super) mod anim_export {
 
     // ---------------------------------------------------------------------------------- GIF
 
-    /// Writes the frame files `frame_00000.png ...` of `dir` as an animated GIF (global palette by median
-    /// cut of the colors of all frames; frames wider than 960 px are scaled down).
+    /// Writes the frame files `frame_00000.png ...` of `dir` as an animated GIF ([`omp::render::gif::write_gif`]).
     fn write_gif(dir: &Path, n: usize, fps: f32, dest: &Path) -> Result<(), String> {
-        const MAX_W: u32 = 960;
-        let load = |i: usize| -> Result<image::RgbImage, String> {
-            let img = image::open(dir.join(format!("frame_{i:05}.png"))).map_err(|e| e.to_string())?.to_rgb8();
-            if img.width() > MAX_W {
-                let h = (img.height() as f32 * MAX_W as f32 / img.width() as f32).round().max(1.0) as u32;
-                Ok(image::imageops::resize(&img, MAX_W, h, image::imageops::FilterType::Triangle))
-            } else {
-                Ok(img)
-            }
-        };
-        let key = |p: &image::Rgb<u8>| ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
-        let mut hist = vec![0u32; 32768];
-        let mut dims = (0u32, 0u32);
-        for i in 0..n {
-            let img = load(i)?;
-            dims = img.dimensions();
-            for p in img.pixels() {
-                hist[key(p)] += 1;
-            }
-        }
-        if n == 0 || dims.0 == 0 {
-            return Err("no frames".into());
-        }
-        let pal = median_cut(&hist);
-        // palette index of every 15-bit color that occurs
-        let mut lut = vec![0u8; 32768];
-        for (k, c) in hist.iter().enumerate() {
-            if *c == 0 {
-                continue;
-            }
-            let rgb = [expand5(k >> 10), expand5((k >> 5) & 31), expand5(k & 31)];
-            let d = |q: &[u8; 3]| (0..3).map(|j| (rgb[j] as i32 - q[j] as i32).pow(2)).sum::<i32>();
-            lut[k] = pal.iter().enumerate().min_by_key(|(_, q)| d(q)).map(|(i, _)| i as u8).unwrap_or(0);
-        }
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(b"GIF89a");
-        out.extend_from_slice(&(dims.0 as u16).to_le_bytes());
-        out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
-        out.extend_from_slice(&[0xF7, 0, 0]);
-        for i in 0..256 {
-            out.extend_from_slice(&pal.get(i).copied().unwrap_or([0, 0, 0]));
-        }
-        // endless loop
-        out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
-        out.extend_from_slice(b"NETSCAPE2.0");
-        out.extend_from_slice(&[3, 1, 0, 0, 0]);
-        let delay = ((100.0 / fps.max(1.0)).round() as u16).max(2);
-        for i in 0..n {
-            let img = load(i)?;
-            if img.dimensions() != dims {
-                return Err("the frames differ in size".into());
-            }
-            let idx: Vec<u8> = img.pixels().map(|p| lut[key(p)]).collect();
-            out.extend_from_slice(&[0x21, 0xF9, 4, 0x00]);
-            out.extend_from_slice(&delay.to_le_bytes());
-            out.extend_from_slice(&[0, 0]);
-            out.push(0x2C);
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            out.extend_from_slice(&(dims.0 as u16).to_le_bytes());
-            out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
-            out.push(0);
-            out.push(8);
-            for chunk in lzw(&idx).chunks(255) {
-                out.push(chunk.len() as u8);
-                out.extend_from_slice(chunk);
-            }
-            out.push(0);
-        }
-        out.push(0x3B);
-        std::fs::write(dest, out).map_err(|e| format!("{}: {e}", dest.display()))
-    }
-
-    fn expand5(v: usize) -> u8 {
-        ((v << 3) | (v >> 2)) as u8
-    }
-
-    /// Up to 256 colors representing a histogram of 15-bit colors (median cut).
-    fn median_cut(hist: &[u32]) -> Vec<[u8; 3]> {
-        let items: Vec<(u16, u32)> = hist.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| (k as u16, *c)).collect();
-        if items.is_empty() {
-            return vec![[0, 0, 0]];
-        }
-        let chan = |k: u16, c: usize| ((k >> (10 - 5 * c)) & 31) as i32;
-        let pop = |b: &Vec<(u16, u32)>| b.iter().map(|x| x.1 as u64).sum::<u64>();
-        let mut boxes: Vec<Vec<(u16, u32)>> = vec![items];
-        while boxes.len() < 256 {
-            let Some(bi) = (0..boxes.len()).filter(|&i| boxes[i].len() > 1).max_by_key(|&i| pop(&boxes[i])) else { break };
-            let mut b = boxes.swap_remove(bi);
-            let (mut best, mut best_range) = (0, -1);
-            for c in 0..3 {
-                let (lo, hi) = b.iter().fold((31, 0), |a, x| (a.0.min(chan(x.0, c)), a.1.max(chan(x.0, c))));
-                if hi - lo > best_range {
-                    best_range = hi - lo;
-                    best = c;
-                }
-            }
-            b.sort_by_key(|x| chan(x.0, best));
-            let total = pop(&b);
-            let mut acc = 0u64;
-            let mut cut = 1;
-            for (i, x) in b.iter().enumerate() {
-                acc += x.1 as u64;
-                if acc * 2 >= total {
-                    cut = i + 1;
-                    break;
-                }
-            }
-            let cut = cut.clamp(1, b.len() - 1);
-            let hi = b.split_off(cut);
-            boxes.push(b);
-            boxes.push(hi);
-        }
-        boxes
-            .iter()
-            .map(|b| {
-                let total = pop(b).max(1) as f64;
-                let mut m = [0.0f64; 3];
-                for x in b {
-                    for (c, v) in m.iter_mut().enumerate() {
-                        *v += chan(x.0, c) as f64 * x.1 as f64;
-                    }
-                }
-                [expand5((m[0] / total).round() as usize), expand5((m[1] / total).round() as usize), expand5((m[2] / total).round() as usize)]
-            })
-            .collect()
-    }
-
-    /// GIF flavor of LZW (8-bit indices, LSB-first codes of 9 to 12 bits, clear code 256, end code 257).
-    fn lzw(data: &[u8]) -> Vec<u8> {
-        const CLEAR: u32 = 256;
-        const END: u32 = 257;
-        struct Bits {
-            out: Vec<u8>,
-            acc: u32,
-            n: u32,
-        }
-        impl Bits {
-            fn put(&mut self, code: u32, size: u32) {
-                self.acc |= code << self.n;
-                self.n += size;
-                while self.n >= 8 {
-                    self.out.push(self.acc as u8);
-                    self.acc >>= 8;
-                    self.n -= 8;
-                }
-            }
-        }
-        let mut w = Bits { out: Vec::with_capacity(data.len() / 3), acc: 0, n: 0 };
-        let mut size = 9u32;
-        let mut next = END + 1;
-        let mut dict: HashMap<u32, u32> = HashMap::new();
-        w.put(CLEAR, size);
-        let Some(&first) = data.first() else {
-            w.put(END, size);
-            return w.out;
-        };
-        let mut cur = first as u32;
-        for &b in &data[1..] {
-            let key = (cur << 8) | b as u32;
-            if let Some(&c) = dict.get(&key) {
-                cur = c;
-                continue;
-            }
-            w.put(cur, size);
-            if next < 4096 {
-                dict.insert(key, next);
-                next += 1;
-                if next == (1 << size) + 1 && size < 12 {
-                    size += 1;
-                }
-            } else {
-                w.put(CLEAR, size);
-                dict.clear();
-                size = 9;
-                next = END + 1;
-            }
-            cur = b as u32;
-        }
-        w.put(cur, size);
-        w.put(END, size);
-        if w.n > 0 {
-            w.out.push(w.acc as u8);
-        }
-        w.out
+        let frames: Vec<std::path::PathBuf> = (0..n).map(|i| dir.join(format!("frame_{i:05}.png"))).collect();
+        omp::render::gif::write_gif(&frames, fps, dest, &mut || true).map(|_| ())
     }
 }

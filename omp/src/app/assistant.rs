@@ -896,9 +896,9 @@ impl Assistant {
     fn model_limits(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Reply token limit");
-            ui.add(egui::DragValue::new(&mut self.settings.max_tokens).range(512..=64000).speed(64)).on_hover_text("Most tokens of one reply, thinking included");
+            super::numfield::bounded_drag(ui, &mut self.settings.max_tokens, (512) as f64, (64000) as f64, |dv| dv.speed(64)).on_hover_text("Most tokens of one reply, thinking included");
             ui.label("Most tool round trips per message");
-            ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(1..=100));
+            super::numfield::bounded_drag(ui, &mut self.settings.max_steps, (1) as f64, (100) as f64, |dv| dv);
         });
         if self.settings.provider == Provider::OpenAi {
             ui.horizontal(|ui| {
@@ -984,7 +984,9 @@ impl Assistant {
             ui.checkbox(&mut self.settings.mcp_server, "Let MCP clients connect (Claude Desktop, Claude Code, Antigravity, Cursor, …)");
             ui.horizontal(|ui| {
                 ui.label("Preferred port");
-                ui.add_enabled(self.settings.mcp_server, egui::DragValue::new(&mut self.settings.mcp_port).range(1024..=65520));
+                ui.add_enabled_ui(self.settings.mcp_server, |ui| {
+                    super::numfield::bounded_drag(ui, &mut self.settings.mcp_port, 1024.0, 65520.0, |dv| dv);
+                });
                 if ui.small_button("default").clicked() {
                     self.settings.mcp_port = DEFAULT_MCP_PORT;
                 }
@@ -1085,7 +1087,7 @@ impl Assistant {
                     ui.end_row();
                     for entry in log.iter().rev() {
                         ui.label(RichText::new(&entry.timestamp).monospace().small().weak());
-                        let stage_bg = if dark { Color32::from_rgb(48, 56, 72) } else { Color32::from_rgb(228, 234, 244) };
+                        let stage_bg = if dark { Color32::from_gray(56) } else { Color32::from_rgb(228, 234, 244) };
                         egui::Frame::new()
                             .fill(stage_bg)
                             .corner_radius(4.0)

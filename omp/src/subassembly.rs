@@ -84,6 +84,8 @@ pub struct SubParam {
     pub targets: Vec<SubTarget>,
 }
 
+pub use crate::control_blocks::{SubVariant, SwappableFidelitySpec};
+
 /// Definition of a subassembly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubDef {
@@ -101,6 +103,12 @@ pub struct SubDef {
     pub ports: Vec<SubPort>,
     #[serde(default)]
     pub params: Vec<SubParam>,
+    /// Default fidelity variant name (empty / "default" uses the base `SubDef` contents).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_fidelity: String,
+    /// Named swappable-fidelity variants (e.g. "detailed", "map", "rt") sharing the same boundary ports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<String, SubVariant>,
 }
 
 /// What an instance component refers to.
@@ -389,6 +397,7 @@ struct Flattener<'a> {
     comp_trace: BTreeMap<u32, (Vec<u32>, u32)>,
     conn_trace: Vec<(Vec<u32>, usize)>,
     stack: Vec<String>,
+    case: usize,
 }
 
 /// 2D affine placement mapping a subassembly's local editor coordinates onto the flattened
@@ -801,7 +810,16 @@ impl Flattener<'_> {
                 return Err(format!("{path}: subassembly '{}' contains itself", r.def));
             }
             let def = subs.iter().find(|d| d.name == r.def).ok_or_else(|| format!("{path}: unknown subassembly '{}'", r.def))?;
-            let mut inner = def.components.clone();
+            let fid_spec = SwappableFidelitySpec {
+                default_fidelity: def.default_fidelity.clone(),
+                variants: def.variants.clone(),
+            };
+            let (_, active_var) = fid_spec.resolve_fidelity(c, &self.out.cases, self.case)?;
+            let (base_comps, base_conns, base_ports) = match active_var {
+                Some(v) => (&v.components, &v.connections, &v.ports),
+                None => (&def.components, &def.connections, &def.ports),
+            };
+            let mut inner = base_comps.clone();
             let inst_map = apply_params(def, c, &mut inner);
             let mut merged_params = active_params.clone();
             merged_params.extend(inst_map);
@@ -819,11 +837,11 @@ impl Flattener<'_> {
             let mut ch = chain.to_vec();
             ch.push(c.id);
             self.stack.push(def.name.clone());
-            let m = self.scope(&inner, &def.connections, &format!("{path}{SEP}"), &ch, &merged_params, child_xform);
+            let m = self.scope(&inner, base_conns, &format!("{path}{SEP}"), &ch, &merged_params, child_xform);
             self.stack.pop();
             let m = m?;
             let mut pm = BTreeMap::new();
-            for pt in &def.ports {
+            for pt in base_ports {
                 let tgt = InterfaceRef { comp: pt.comp, interface: pt.interface.clone() };
                 let fr = m.resolve(&tgt).map_err(|e| format!("{path}: port '{}': {e}", pt.name))?;
                 pm.insert(pt.name.clone(), fr);
@@ -857,6 +875,11 @@ impl Flattener<'_> {
 
 /// Flattens the hierarchical model `p` (its levels are written back first): see the module documentation.
 pub fn flatten(p: &Project) -> Result<Flat, String> {
+    flatten_for_case(p, 0)
+}
+
+/// Flattens the hierarchical model `p` for a specific Case Setup index `case`, resolving swappable-fidelity subassemblies.
+pub fn flatten_for_case(p: &Project, case: usize) -> Result<Flat, String> {
     let root = rooted(p);
     let root: &Project = &root;
     let top_next = root.components.iter().map(|c| c.id + 1).max().unwrap_or(1);
@@ -876,8 +899,12 @@ pub fn flatten(p: &Project) -> Result<Flat, String> {
         next_geom_id: root.next_geom_id,
         opt: root.opt.clone(),
         mc: root.mc.clone(),
+        physics_flags: root.physics_flags.clone(),
+        materials: root.materials.clone(),
+        tables: root.tables.clone(),
+        assemblies: root.assemblies.clone(),
     };
-    let mut fx = Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![] };
+    let mut fx = Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![], case };
     let empty_params = BTreeMap::new();
     fx.scope(&root.components, &root.connections, "", &[], &empty_params, LayoutXform::identity())?;
     let mut used: BTreeSet<u32> = BTreeSet::new();
@@ -899,10 +926,15 @@ pub fn flatten(p: &Project) -> Result<Flat, String> {
 
 /// The flat model a run, preview or assembly works on: None when the model has no subassemblies (use `p` as it is).
 pub fn flatten_for_run(p: &Project) -> Result<Option<Project>, String> {
+    flatten_for_run_case(p, 0)
+}
+
+/// Case-aware variant of [`flatten_for_run`] resolving swappable-fidelity subassemblies for `case`.
+pub fn flatten_for_run_case(p: &Project, case: usize) -> Result<Option<Project>, String> {
     if !needs_flatten(p) {
         return Ok(None);
     }
-    flatten(p).map(|f| Some(f.project))
+    flatten_for_case(p, case).map(|f| Some(f.project))
 }
 
 /// Model check of a hierarchical model: the issues of the flat model, attached to what the model map shows
@@ -985,6 +1017,8 @@ fn make_instance(p: &mut Project, def: &str, pos: [f32; 2], name: &str) -> Resul
         sub: Some(SubRef { def: def.to_string(), ports }),
         geom: None,
         mag_regions: None,
+        material: None,
+        table_links: Default::default(),
     });
     Ok(id)
 }
@@ -1464,7 +1498,18 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
     let next_id = members.iter().map(|c| c.id + 1).max().unwrap_or(1);
     let port_names: Vec<String> = ports.iter().map(|x| x.name.clone()).collect();
     let values: BTreeMap<String, Value> = params.iter().map(|sp| (sp.name.clone(), sp.default.clone())).collect();
-    p.subs.push(SubDef { name: def_name.clone(), description: String::new(), components: members, connections: internal, notes: vec![], next_id, ports, params });
+    p.subs.push(SubDef {
+        name: def_name.clone(),
+        description: String::new(),
+        components: members,
+        connections: internal,
+        notes: vec![],
+        next_id,
+        ports,
+        params,
+        default_fidelity: String::new(),
+        variants: BTreeMap::new(),
+    });
     let size = block_size(&port_defs(&p.subs, &def_name, 0));
     p.components.push(Component {
         id: inst_id,
@@ -1482,6 +1527,8 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
         sub: Some(SubRef { def: def_name.clone(), ports: vec![] }),
         geom: None,
         mag_regions: None,
+        material: None,
+        table_links: Default::default(),
     });
     sync_instances(p);
     Ok(Grouped { def: def_name, instance: inst_id, ports: port_names, notes })
@@ -1925,7 +1972,7 @@ pub fn import(p: &mut Project, mut f: SubFile) -> Result<String, String> {
 
 /// The folder of the user's subassembly library (next to the assistant settings).
 pub fn user_dir() -> PathBuf {
-    crate::mcp::config::config_dir().join("subassemblies")
+    crate::platform::config_dir().join("subassemblies")
 }
 
 /// File name (without folder) a subassembly is stored under.
@@ -1943,13 +1990,21 @@ pub fn save_to_user_library(p: &Project, name: &str) -> Result<PathBuf, String> 
 
 /// The subassemblies of the user library: (name, file), by name.
 pub fn user_library() -> Vec<(String, PathBuf)> {
-    let Ok(rd) = std::fs::read_dir(user_dir()) else { return vec![] };
-    let mut v: Vec<(String, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().ends_with(FILE_EXT)))
-        .filter_map(|f| read_file(&f).ok().map(|s| (s.main, f)))
-        .collect();
+    let mut v: Vec<(String, PathBuf)> = match std::fs::read_dir(user_dir()) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().ends_with(FILE_EXT)))
+            .filter_map(|f| read_file(&f).ok().map(|s| (s.main, f)))
+            .collect(),
+        Err(_) => vec![],
+    };
+    // subassemblies of installed packages (`omp-cli pkg install`); a local file of the same name wins
+    for (name, f) in crate::pkg::installed_subassemblies() {
+        if !v.iter().any(|(n, _)| *n == name) {
+            v.push((name, f));
+        }
+    }
     v.sort();
     v
 }

@@ -15,7 +15,8 @@
 //! * **3D hover field readout**: point-in-tet lookup for 3D FE domains and projected point-in-triangle
 //!   lookup for 2D planar & axisymmetric domains.
 
-use super::view3d::{Mag3dField, Mag3dOpts};
+use super::render_panel::{self, MediaInput, VolumeUi};
+use super::view3d::{Mag3dField, Mag3dOpts, Mag3dOptsUi};
 use super::viewkit::{fmt2, fmt_unit};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::Visual;
@@ -24,6 +25,8 @@ use omp::mag::viz::{
     Mag3dDomainViz, Mag3dFrame, Mag3dViz, MagCoil3dViz, MagDevice3dMeta, MagDeviceFrame,
     MagDeviceViz, MagDomainViz, MagFrame, MagRegionKind, MagViz,
 };
+use omp::render::export::VolumeChoice;
+use omp::render::volume::{self, MagQuantity, TfShape};
 use omp::run::Snapshot;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
@@ -40,6 +43,8 @@ pub struct Mag3dOutput {
     pub legend: Option<(String, f32, f32)>,
     pub bounds: Option<([f64; 3], [f64; 3])>,
     pub animating_harmonic: bool,
+    /// scalar volume of the 3D domains for the Enhanced and Path traced presets
+    pub media: Option<MediaInput>,
 }
 
 /// Scalar field displayed on 2D planar and 2D axisymmetric magnetic domains inside the 3D view.
@@ -321,7 +326,11 @@ pub struct MagOverlay3d {
     pub show_3d_coils: bool,
     pub show_3d_probes: bool,
     pub show_devices: bool,
+    /// quantity of the volume drawn by the Enhanced and Path traced presets, and its transfer function
+    pub live_q: MagQuantity,
+    pub volume: VolumeUi,
 
+    media_cache: Option<(u64, Option<MediaInput>)>,
     range_cache: Option<((usize, usize, Mag2dField3d), (f32, f32))>,
     pot_range_cache: Option<((usize, usize), (f32, f32))>,
     geom_cache: Option<((usize, usize), Vec<DomainGeomCache>)>,
@@ -349,6 +358,9 @@ impl Default for MagOverlay3d {
             show_3d_coils: true,
             show_3d_probes: true,
             show_devices: true,
+            live_q: MagQuantity::BMag,
+            volume: VolumeUi::default(),
+            media_cache: None,
             range_cache: None,
             pot_range_cache: None,
             geom_cache: None,
@@ -367,6 +379,7 @@ impl MagOverlay3d {
         self.geom_cache = None;
         self.device_peak_cache = None;
         self.catalog_cache = None;
+        self.media_cache = None;
     }
 
     /// True when the case has any magnetics overlay data (2D/axi FE domains, 3D FE domains,
@@ -524,6 +537,23 @@ impl MagOverlay3d {
                     ui.checkbox(&mut self.show_3d_probes, "show 3D field probes");
                 }
             }
+            ui.separator();
+            ui.label(RichText::new("Rendered volume").strong()).on_hover_text(
+                "A translucent volume of one quantity for the Enhanced and Path traced presets (menu at the top right of the 3D view). The Raster preset shows the surface heatmap, slice, streamlines and isosurface above as before.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Quantity");
+                egui::ComboBox::from_id_salt("mag3d_live_q")
+                    .selected_text(self.live_q.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for q in [MagQuantity::BMag, MagQuantity::HMag, MagQuantity::JMag] {
+                            ui.selectable_value(&mut self.live_q, q, q.label());
+                        }
+                    });
+            });
+            let unit = self.live_q.label().split_once('[').map(|(_, u)| u.trim_end_matches(']').to_string()).unwrap_or_default();
+            self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
         }
 
         let has_2d = mag.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
@@ -748,6 +778,34 @@ impl MagOverlay3d {
             }
         }
 
+        if has_3d_media(mag_3d) && self.volume.on && render_panel::volume_wanted() {
+            out.media = mag_3d.and_then(|m| self.volume_media(m, frame_idx));
+        } else {
+            self.media_cache = None;
+        }
+        out
+    }
+
+    /// The scalar volume of the 3D domains in frame `frame_idx` for the traced presets (rebuilt when the frame, the quantity or
+    /// the transfer function change).
+    fn volume_media(&mut self, viz: &Mag3dViz, frame_idx: usize) -> Option<MediaInput> {
+        use std::hash::{Hash, Hasher};
+        let shape = TfShape::Magnitude;
+        self.volume.follow(shape);
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (viz.domains.as_ptr() as usize, viz.domains.len(), frame_idx, self.live_q as u8, self.volume.key(shape)).hash(&mut h);
+            h.finish()
+        };
+        if let Some((k, m)) = &self.media_cache
+            && *k == key
+        {
+            return m.clone();
+        }
+        let setting = self.volume.setting(VolumeChoice::Mag(self.live_q), shape);
+        let media = volume::mag_volume(viz, frame_idx, self.live_q, 128).and_then(|g| render_panel::media_from_grid(g, shape, &setting).ok());
+        let out = media.map(|m| MediaInput { media: std::sync::Arc::new(m), setting, key });
+        self.media_cache = Some((key, out.clone()));
         out
     }
 
@@ -3087,4 +3145,9 @@ fn tet_barycentric(
     } else {
         None
     }
+}
+
+/// Whether the result has 3D magnetics domains with frames (the source of the volume).
+fn has_3d_media(m: Option<&Mag3dViz>) -> bool {
+    m.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()))
 }

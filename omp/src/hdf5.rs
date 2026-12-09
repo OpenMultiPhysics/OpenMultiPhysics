@@ -35,7 +35,7 @@ use crate::run::{CaseResult, serialize_case_meta_json};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -527,6 +527,8 @@ struct ChunkLeaf {
 pub struct Hdf5Writer<W: Write + Seek> {
     sink: BinSink<W>,
     groups: Vec<GroupBuilder>,
+    last_dataset_addr: Option<u64>,
+    ref_counts: HashMap<u64, u32>,
 }
 
 impl Hdf5Writer<Cursor<Vec<u8>>> {
@@ -550,6 +552,8 @@ impl<W: Write + Seek> Hdf5Writer<W> {
         Ok(Self {
             sink,
             groups: vec![GroupBuilder { name: String::new(), ..Default::default() }],
+            last_dataset_addr: None,
+            ref_counts: HashMap::new(),
         })
     }
 
@@ -598,6 +602,20 @@ impl<W: Write + Seek> Hdf5Writer<W> {
             return Err(format!("duplicate HDF5 link '{ds_name}' in group '{parent_path}'"));
         }
         self.groups[gid].datasets.push((ds_name.to_string(), obj_hdr_addr));
+        self.last_dataset_addr = Some(obj_hdr_addr);
+        Ok(())
+    }
+
+    /// Returns the HDF5 object header address of the most recently written or linked dataset.
+    pub fn last_dataset_addr(&self) -> Option<u64> {
+        self.last_dataset_addr
+    }
+
+    /// Creates a standard HDF5 hard link at `path` pointing to an existing dataset object header `obj_hdr_addr`.
+    pub fn link_dataset(&mut self, path: &str, obj_hdr_addr: u64) -> Result<(), String> {
+        let (parent, name) = Self::split_parent_leaf(path)?;
+        self.attach_dataset(&parent, &name, obj_hdr_addr)?;
+        *self.ref_counts.entry(obj_hdr_addr).or_insert(1) += 1;
         Ok(())
     }
 
@@ -1110,6 +1128,17 @@ impl<W: Write + Seek> Hdf5Writer<W> {
 
         self.sink.inner.seek(SeekFrom::Start(0)).map_err(|e| format!("HDF5 seek error: {e}"))?;
         self.sink.inner.write_all(&sb).map_err(|e| format!("HDF5 superblock write error: {e}"))?;
+        for (obj_addr, count) in &self.ref_counts {
+            // HDF5 v1 Object Header: ref_count is a u32 at byte offset +4.
+            self.sink
+                .inner
+                .seek(SeekFrom::Start(*obj_addr + 4))
+                .map_err(|e| format!("HDF5 ref_count seek error: {e}"))?;
+            self.sink
+                .inner
+                .write_all(&count.to_le_bytes())
+                .map_err(|e| format!("HDF5 ref_count write error: {e}"))?;
+        }
         self.sink.inner.flush().map_err(|e| format!("HDF5 flush error: {e}"))?;
         Ok(self.sink.inner)
     }
@@ -2094,10 +2123,17 @@ struct VtkhdfStats {
     note: String,
 }
 
+#[derive(Default)]
+struct SharedFieldLinks {
+    time_addr: Option<u64>,
+    channel_addrs: HashMap<usize, u64>,
+}
+
 fn write_vtkhdf_field_data<W: Write + Seek>(
     w: &mut Hdf5Writer<W>,
     res: &CaseResult,
     include_curves_spectra: bool,
+    shared: Option<&SharedFieldLinks>,
 ) -> Result<usize, String> {
     w.ensure_group("/VTKHDF/FieldData")?;
     let mut used = HashSet::new();
@@ -2105,14 +2141,19 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
 
     if !res.time.is_empty() {
         let tname = unique_child_name("time", &mut used);
-        let unit = if res.kind == crate::model::StudyKind::Static { "-" } else { "s" };
-        w.write_dataset_auto(
-            &format!("/VTKHDF/FieldData/{tname}"),
-            DType::F64,
-            &[res.time.len() as u64],
-            &f64_le_bytes(&res.time),
-            &[("unit", AttrValue::Str(unit.into()))],
-        )?;
+        let dst = format!("/VTKHDF/FieldData/{tname}");
+        if let Some(addr) = shared.and_then(|s| s.time_addr) {
+            w.link_dataset(&dst, addr)?;
+        } else {
+            let unit = if res.kind == crate::model::StudyKind::Static { "-" } else { "s" };
+            w.write_dataset_auto(
+                &dst,
+                DType::F64,
+                &[res.time.len() as u64],
+                &f64_le_bytes(&res.time),
+                &[("unit", AttrValue::Str(unit.into()))],
+            )?;
+        }
         count += 1;
     }
 
@@ -2122,17 +2163,22 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
             continue;
         }
         let dname = unique_child_name(&format!("{}_{}", ch.comp, ch.name), &mut used);
-        w.write_dataset_auto(
-            &format!("/VTKHDF/FieldData/{dname}"),
-            DType::F64,
-            &[vals.len() as u64],
-            &f64_le_bytes(vals),
-            &[
-                ("comp", AttrValue::Str(ch.comp.clone())),
-                ("name", AttrValue::Str(ch.name.clone())),
-                ("unit", AttrValue::Str(ch.unit.clone())),
-            ],
-        )?;
+        let dst = format!("/VTKHDF/FieldData/{dname}");
+        if let Some(&addr) = shared.and_then(|s| s.channel_addrs.get(&k)) {
+            w.link_dataset(&dst, addr)?;
+        } else {
+            w.write_dataset_auto(
+                &dst,
+                DType::F64,
+                &[vals.len() as u64],
+                &f64_le_bytes(vals),
+                &[
+                    ("comp", AttrValue::Str(ch.comp.clone())),
+                    ("name", AttrValue::Str(ch.name.clone())),
+                    ("unit", AttrValue::Str(ch.unit.clone())),
+                ],
+            )?;
+        }
         count += 1;
     }
 
@@ -2220,6 +2266,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
     opts: &VtkOptions,
     max_spatial_tuples: Option<usize>,
     include_curves_spectra: bool,
+    shared: Option<&SharedFieldLinks>,
 ) -> Result<VtkhdfStats, String> {
     w.ensure_group("/VTKHDF")?;
     w.set_group_attr("/VTKHDF", "Version", AttrValue::I64Array(vec![2, 1]))?;
@@ -2237,7 +2284,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
         });
     };
 
-    let n_field_arrays = write_vtkhdf_field_data(w, res, include_curves_spectra)?;
+    let n_field_arrays = write_vtkhdf_field_data(w, res, include_curves_spectra, shared)?;
 
     let Ok(src) = resolve_vtk_source(res, opts) else {
         write_empty_vtkhdf_grid(w)?;
@@ -2590,7 +2637,7 @@ pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Res
 
     let mut stats_out: Option<VtkhdfStats> = None;
     let bytes = write_atomic_hdf5(path, |mut w| {
-        let stats = write_vtkhdf_group(&mut w, Some(result), opts, None, true)?;
+        let stats = write_vtkhdf_group(&mut w, Some(result), opts, None, true, None)?;
         stats_out = Some(stats);
         w.finish()
     })? as usize;
@@ -2635,11 +2682,7 @@ pub fn save_ompr_hdf5(
         .map_err(|e| format!("serialize mc_result: {e}"))?;
 
     write_atomic_hdf5(path, |mut w| {
-        // 1. /VTKHDF for direct ParaView compatibility
-        let vtk_opts = VtkOptions::default();
-        write_vtkhdf_group(&mut w, results.first(), &vtk_opts, Some(2_500_000), false)?;
-
-        // 2. /omp lossless OpenMultiPhysics schema
+        // 1. /omp lossless OpenMultiPhysics schema (written first so /VTKHDF/FieldData can hard-link case 0 arrays with zero duplication)
         w.ensure_group("/omp")?;
         w.write_dataset_auto("/omp/format_version", DType::U32, &[], &OMPR_HDF5_FORMAT_VERSION.to_le_bytes(), &[])?;
         w.write_dataset_auto("/omp/num_cases", DType::U32, &[], &(results.len() as u32).to_le_bytes(), &[])?;
@@ -2652,17 +2695,22 @@ pub fn save_ompr_hdf5(
             w.write_dataset_auto("/omp/mc_json", DType::U8, &[mj.len() as u64], mj, &[])?;
         }
 
+        let mut shared_links = SharedFieldLinks::default();
         w.ensure_group("/omp/cases")?;
         for (ci, r) in results.iter().enumerate() {
             let cdir = format!("/omp/cases/case_{ci}");
             w.ensure_group(&cdir)?;
+            let time_unit = if r.kind == crate::model::StudyKind::Static { "-" } else { "s" };
             w.write_dataset_auto(
                 &format!("{cdir}/time"),
                 DType::F64,
                 &[r.time.len() as u64],
                 &f64_le_bytes(&r.time),
-                &[],
+                &[("unit", AttrValue::Str(time_unit.into()))],
             )?;
+            if ci == 0 && !r.time.is_empty() {
+                shared_links.time_addr = w.last_dataset_addr();
+            }
             let meta_json = serialize_case_meta_json(r)?;
             w.write_dataset_auto(
                 &format!("{cdir}/meta_json"),
@@ -2695,8 +2743,17 @@ pub fn save_ompr_hdf5(
                         ("unit", AttrValue::Str(unit.into())),
                     ],
                 )?;
+                if ci == 0 && !vals.is_empty()
+                    && let Some(addr) = w.last_dataset_addr()
+                {
+                    shared_links.channel_addrs.insert(k, addr);
+                }
             }
         }
+
+        // 2. /VTKHDF for direct ParaView compatibility (hard-links case 0 time & channel datasets)
+        let vtk_opts = VtkOptions::default();
+        write_vtkhdf_group(&mut w, results.first(), &vtk_opts, Some(2_500_000), false, Some(&shared_links))?;
         w.finish()
     })?;
     Ok(())
@@ -2844,6 +2901,7 @@ mod tests {
                 stress: Some(0),
                 scalar: false,
                 efield: None,
+                line_radius: 0.0,
             }],
             arrows: vec![],
             fields: vec![],
@@ -2877,8 +2935,10 @@ mod tests {
             vehicles: vec![],
             cfd: None,
             nozzle_fields: vec![],
+            pde_fields: vec![],
             mag: None,
             mag_3d: None,
+            audit: None,
         }
     }
 

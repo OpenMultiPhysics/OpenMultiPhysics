@@ -330,8 +330,8 @@ impl MotorView {
     fn cross_section(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, tc: Color32, wall: Color32, dark: bool) {
         let c = rect.center() + Vec2::new(0.0, 6.0);
         let rad = 0.5 * rect.size().min_elem() - 16.0;
-        let iron = if dark { Color32::from_rgb(58, 64, 76) } else { Color32::from_rgb(196, 202, 214) };
-        let iron2 = if dark { Color32::from_rgb(78, 86, 100) } else { Color32::from_rgb(170, 178, 194) };
+        let iron = if dark { Color32::from_gray(66) } else { Color32::from_rgb(196, 202, 214) };
+        let iron2 = if dark { Color32::from_gray(88) } else { Color32::from_rgb(170, 178, 194) };
         let pt = |a: f32, r: f32| -> Pos2 { c + Vec2::new(a.cos(), -a.sin()) * r };
         let rotor_mark = if dark { Color32::WHITE } else { Color32::from_rgb(25, 28, 36) };
         let pp = m.pp.max(1.0) as f32;
@@ -353,7 +353,7 @@ impl MotorView {
             let cur = s.iabc[ph] * sg;
             let col = PHASE[ph];
             let strength = (cur.abs() / imax).clamp(0.0, 1.0);
-            ring(p, c, rad * 0.76, rad * 0.9, a - slot_half, a + slot_half, if dark { Color32::from_rgb(30, 33, 40) } else { Color32::from_rgb(230, 233, 240) });
+            ring(p, c, rad * 0.76, rad * 0.9, a - slot_half, a + slot_half, if dark { Color32::from_gray(34) } else { Color32::from_rgb(230, 233, 240) });
             let q = pt(a, rad * 0.83);
             p.circle_filled(q, (rad * 0.055 * (12.0 / ns.max(12) as f32).sqrt()).max(2.5), mix(if dark { Color32::from_gray(70) } else { Color32::from_gray(190) }, col, 0.25 + 0.75 * strength));
             if strength > 0.12 {
@@ -605,7 +605,7 @@ impl MotorView {
         let (ya, yb) = pad(y0, y1);
         let sx = |w: f32| plot.left() + (w - xa) / (xb - xa) * plot.width();
         let sy = |t: f32| plot.bottom() - (t - ya) / (yb - ya) * plot.height();
-        p.rect_filled(plot, 2.0, if dark { Color32::from_rgb(18, 20, 24) } else { Color32::WHITE });
+        p.rect_filled(plot, 2.0, if dark { Color32::from_gray(20) } else { Color32::WHITE });
         let clip = p.with_clip_rect(plot);
         // grid and axes (speed in rpm)
         let ticks = |lo: f32, hi: f32, n: usize| -> Vec<f32> {

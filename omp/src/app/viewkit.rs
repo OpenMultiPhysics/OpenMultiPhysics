@@ -127,6 +127,15 @@ pub fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32
     painter.add(Shape::convex_polygon(vec![b, b - u * h + rot(u) * h * 0.45, b - u * h - rot(u) * h * 0.45], col, Stroke::NONE));
 }
 
+/// Loop toggle of the playback bars of the result viewers (on by default). When on, playback wraps
+/// to the first frame after the last one; when off it stops on the last frame.
+pub fn loop_toggle(ui: &mut egui::Ui, looping: &mut bool) {
+    let tip = if *looping { "Looping on: playback restarts after the last frame (click to stop at the last frame)" } else { "Looping off: playback stops at the last frame (click to loop)" };
+    if ui.add(egui::Button::selectable(*looping, icons::atom(super::icons::views::LOOP))).on_hover_text(tip).clicked() {
+        *looping = !*looping;
+    }
+}
+
 /// Tooltip box at the pointer.
 pub fn tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: bool) {
     let (_, tc, wall) = theme(dark);
@@ -507,15 +516,15 @@ pub fn orders_controls(ui: &mut egui::Ui, detected: Option<f64>) -> Orders {
     if o.on {
         let (mut v, suffix) = if o.rpm { (o.f0 * 60.0, " rpm") } else { (o.f0, " Hz") };
         let speed = (v.abs() * 0.01).max(0.01);
-        if ui.add(egui::DragValue::new(&mut v).speed(speed).range(1e-3..=1e7).prefix("fundamental ").suffix(suffix)).on_hover_text("Fundamental (order 1)").changed() {
+        if super::numfield::bounded_drag(ui, &mut v, (1e-3) as f64, (1e7) as f64, |dv| dv.speed(speed).prefix("fundamental ").suffix(suffix)).on_hover_text("Fundamental (order 1)").changed() {
             o.f0 = if o.rpm { v / 60.0 } else { v };
         }
         ui.selectable_value(&mut o.rpm, false, "Hz");
         ui.selectable_value(&mut o.rpm, true, "rpm").on_hover_text("Rotational speed: fundamental = rpm / 60");
         ui.checkbox(&mut o.lines, "lines").on_hover_text("Draw a vertical line at the orders");
         if o.lines {
-            ui.add(egui::DragValue::new(&mut o.step).speed(0.1).range(1..=100).prefix("every ").suffix(". order")).on_hover_text("Spacing of the lines: every n-th order (2 = orders 2, 4, 6 …)");
-            ui.add(egui::DragValue::new(&mut o.count).speed(0.2).range(1..=200).suffix(" lines")).on_hover_text("Number of lines drawn");
+            super::numfield::bounded_drag(ui, &mut o.step, (1) as f64, (100) as f64, |dv| dv.speed(0.1).prefix("every ").suffix(". order")).on_hover_text("Spacing of the lines: every n-th order (2 = orders 2, 4, 6 …)");
+            super::numfield::bounded_drag(ui, &mut o.count, (1) as f64, (200) as f64, |dv| dv.speed(0.2).suffix(" lines")).on_hover_text("Number of lines drawn");
         }
         ui.checkbox(&mut o.x_orders, "x in orders").on_hover_text("Frequency axis in orders (frequency / fundamental)");
         if let Some(f) = detected

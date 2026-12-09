@@ -1048,7 +1048,7 @@ fn logic_legend(painter: &egui::Painter, rect: Rect, v_il: f32, v_ih: f32, dark:
     let row_h = 16.0;
     let box_h = 18.0 + row_h * items.len() as f32;
     let r = Rect::from_min_size(Pos2::new(rect.right() - box_w - 10.0, rect.top() + 34.0), Vec2::new(box_w, box_h));
-    painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 215) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 225) });
+    painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(23, 23, 23, 215) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 225) });
     painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.6)), StrokeKind::Inside);
     painter.text(Pos2::new(r.left() + 6.0, r.top() + 4.0), Align2::LEFT_TOP, "logic levels", FontId::proportional(10.5), tc.gamma_multiply(0.8));
     for (i, ((col, _), g)) in items.iter().zip(gals).enumerate() {
@@ -1217,7 +1217,7 @@ fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]
     };
     let g_ = ctx.painter.layout_no_wrap(text, ctx.small.clone(), ctx.tc);
     let r = al.anchor_size(pos, g_.size());
-    ctx.painter.rect_filled(r.expand(2.0), CornerRadius::same(3), if ctx.dark { Color32::from_rgba_unmultiplied(24, 26, 30, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
+    ctx.painter.rect_filled(r.expand(2.0), CornerRadius::same(3), if ctx.dark { Color32::from_rgba_unmultiplied(27, 27, 27, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
     ctx.painter.galley(r.min, g_, ctx.tc);
 }
 
@@ -1607,7 +1607,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let z = zr;
             let hw = g.size[0] * 0.38 * z;
             let hh = g.size[1] * 0.42 * z;
-            let fill = if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) };
+            let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             let tri = vec![Pos2::new(c.x - hw, c.y - hh), Pos2::new(c.x - hw, c.y + hh), Pos2::new(c.x + hw, c.y)];
             p.add(Shape::convex_polygon(tri, fill, stroke));
             for pn in &g.pins {
@@ -1648,7 +1648,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_gate" | "el_dff" | "el_dlatch" | "el_pattern" | "el_adc" | "el_dac" | "el_clock" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.62, g.size[1] * 0.88) * z);
-            let fill = if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) };
+            let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             p.rect(r, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
             for pn in &g.pins {
                 let pp = to(pn.pos);
@@ -1752,7 +1752,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_peltier" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.65, g.size[1] * 0.78) * z);
-            let fill = if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) };
+            let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             if heat > 0.0 {
                 let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.rect_filled(r.expand(4.0 * z), CornerRadius::same(6), hcol);
@@ -1775,7 +1775,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_voice_coil" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.56, g.size[1] * 0.72) * z);
-            let fill = if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) };
+            let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             p.rect(r, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
             for pn in &g.pins {
                 let pp = to(pn.pos);
@@ -1799,7 +1799,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_solenoid" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.65, g.size[1] * 0.78) * z);
-            let fill = if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) };
+            let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             p.rect(r, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
             for pn in &g.pins {
                 let pp = to(pn.pos);
@@ -1881,7 +1881,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.rect_filled(r.expand(4.0 * z), CornerRadius::same(6), hcol);
             }
-            p.rect(r, CornerRadius::same(4), if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) }, stroke, StrokeKind::Inside);
+            p.rect(r, CornerRadius::same(4), if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) }, stroke, StrokeKind::Inside);
             for pn in &g.pins {
                 let pp = to(pn.pos);
                 let inner = Pos2::new(pp.x.clamp(r.left(), r.right()), pp.y.clamp(r.top(), r.bottom()));
@@ -1927,7 +1927,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 p.line_segment([pp, c - dir * rad], Stroke::new(ctx.lw, cm(vlt)));
                 p.circle_filled(pp, (2.4 * z.sqrt()).max(2.0), cm(vlt));
             }
-            p.circle(c, rad, if ctx.dark { Color32::from_rgb(34, 38, 46) } else { Color32::from_rgb(232, 236, 244) }, stroke);
+            p.circle(c, rad, if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) }, stroke);
             p.text(c - Vec2::new(0.0, 5.0 * z), Align2::CENTER_CENTER, if g.kind == "el_pmsm" { "PM" } else { "IM" }, ctx.font.clone(), ctx.tc);
             p.text(c + Vec2::new(0.0, 7.0 * z), Align2::CENTER_CENTER, "3~", ctx.small.clone(), ctx.tc);
             let th = st.x.get(1).copied().unwrap_or(0.0);
@@ -1939,7 +1939,7 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1] * 0.9) * z);
-            p.rect(r, CornerRadius::same(5), if ctx.dark { Color32::from_rgb(40, 44, 58) } else { Color32::from_rgb(226, 230, 244) }, stroke, StrokeKind::Inside);
+            p.rect(r, CornerRadius::same(5), if ctx.dark { Color32::from_gray(47) } else { Color32::from_rgb(226, 230, 244) }, stroke, StrokeKind::Inside);
             for pn in &g.pins {
                 let pp = to(pn.pos);
                 p.circle_filled(pp, (2.4 * z.sqrt()).max(2.0), Color32::from_rgb(150, 170, 210));

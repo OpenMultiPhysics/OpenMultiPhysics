@@ -270,6 +270,9 @@ fn prompts_document_design_space_workflow_and_guardrails() {
             "apply_design",
             "define_monte_carlo",
             "run_monte_carlo",
+            "run_reliability",
+            "run_mop",
+            "define_random_field",
             "\"verified\": false",
         ] {
             assert!(p.contains(w), "prompt lacks design-space keyword '{w}'");
@@ -286,6 +289,9 @@ fn design_space_tools_registered_and_validate_inputs() {
         "run_doe",
         "run_optimization",
         "run_monte_carlo",
+        "run_reliability",
+        "run_mop",
+        "define_random_field",
         "train_surrogate",
         "screen_surrogate",
         "get_design_space_summary",
@@ -441,7 +447,7 @@ fn stringified_object_args_are_accepted_by_tools() {
     let r = ok(&l, "add_component", json!({"kind": "body", "name": "B", "params": "{\"mass\": 5, \"pos\": [1, 2, 3]}"}));
     assert!(r.contains("B"), "{r}");
     let g = ok(&l, "get_component", json!({"component": "B"}));
-    assert!(g.contains("mass = 5") && g.contains("pos = [1, 2, 3]"), "{g}");
+    assert!(g.contains("mass = 5") && g.contains("pos = (1, 2, 3)"), "{g}");
 
     // Stringified `params` in `create_geometry`
     let cg = ok(&l, "create_geometry", json!({"name": "Ball", "preset": "Sphere", "params": "{\"radius\": \"20 mm\"}"}));
@@ -449,7 +455,7 @@ fn stringified_object_args_are_accepted_by_tools() {
 
     // Stringified `components` array and `params` object in subassembly tools
     ok(&l, "create_subassembly", json!({"name": "PipeSub", "components": "[\"AirFilterPipe\"]"}));
-    ok(&l, "enter_subassembly", json!({"instance": "PipeSub"}));
+    ok(&l, "enter_subassembly", json!({"subassembly": "PipeSub"}));
     ok(&l, "expose_param", json!({"component": "AirFilterPipe", "key": "dx", "name": "cell_dx"}));
     ok(&l, "exit_subassembly", json!({}));
     let r = ok(&l, "add_subassembly_instance", json!({"subassembly": "PipeSub", "name": "PipeSub2", "params": "{\"cell_dx\": 0.04}"}));
@@ -469,7 +475,7 @@ fn stringified_array_args_and_nested_items_are_accepted() {
 
     // Stringified `gravity` array in `set_study`
     let r = ok(&l, "set_study", json!({"kind": "transient", "gravity": "[0, -9.81, 0]"}));
-    assert!(r.contains("transient"), "{r}");
+    assert!(r.contains("Transient") && r.contains("(0, -9.81, 0)"), "{r}");
 
     // Stringified `links` array containing former key names (`port_a`)
     let r = ok(&l, "connect", json!({"links": "[{\"a\": \"S1\", \"b\": \"Gnd\", \"port_a\": \"A\"}, {\"a\": \"S1\", \"b\": \"B1\", \"port_a\": \"B\"}]"}));
@@ -511,9 +517,9 @@ fn stringified_param_values_for_vec3_and_functions_are_accepted() {
 
     // Vec3 as stringified JSON array or JSON object
     ok(&l, "set_params", json!({"component": "B", "params": {"pos": "[1, 2, 3]"}}));
-    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = [1, 2, 3]"));
+    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = (1, 2, 3)"));
     ok(&l, "set_param", json!({"component": "B", "key": "pos", "value": "{\"x\": 4, \"y\": 5, \"z\": 6}"}));
-    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = [4, 5, 6]"));
+    assert!(ok(&l, "get_component", json!({"component": "B"})).contains("pos = (4, 5, 6)"));
 
     // Vec3 case parameter expression "[a; b; c]" still works, while "[a]" is still rejected
     ok(&l, "set_params", json!({"component": "B", "params": {"pos": "[a; b; c]"}}));
@@ -567,4 +573,68 @@ fn invalid_stringified_args_are_still_rejected_and_text_is_preserved() {
     assert!(e.contains("missing required argument 'params'"), "{e}");
     let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}", "bogus": 1})).unwrap_err();
     assert!(e.contains("unknown argument 'bogus'"), "{e}");
+}
+
+#[test]
+fn describe_component_lists_channels_of_skipped_kinds() {
+    let l = Local::new();
+    // fixed lists come from the bearing laws themselves
+    let d = ok(&l, "describe_component", json!({"kind": "bearing_rolling"}));
+    assert!(d.contains("radial force Fr [N]") && d.contains("min film thickness [m]"), "{d}");
+    let d = ok(&l, "describe_component", json!({"kind": "bearing_journal"}));
+    // dimensionless channels are listed without a unit bracket
+    assert!(d.contains("eccentricity ratio, attitude angle [deg]") && d.contains("Sommerfeld number, friction torque [N·m]"), "{d}");
+    assert!(!d.contains("Sommerfeld number ["), "{d}");
+    // standalone solvers and spectra: a note naming the real channels / curves
+    let d = ok(&l, "describe_component", json!({"kind": "pde_field_2d"}));
+    assert!(d.contains("probe") && d.contains("heat inflow"), "{d}");
+    let d = ok(&l, "describe_component", json!({"kind": "fvm_flow_2d"}));
+    assert!(d.contains("u probe") && d.contains("pressure drop inlet-outlet"), "{d}");
+    let d = ok(&l, "describe_component", json!({"kind": "duct_pipe"}));
+    assert!(d.contains("transmission loss") && d.contains("input impedance"), "{d}");
+    let d = ok(&l, "describe_component", json!({"kind": "rayl_radiator"}));
+    assert!(d.contains("radiation efficiency") && d.contains("SPL at point"), "{d}");
+    let d = ok(&l, "describe_component", json!({"kind": "th_s2s_enclosure"}));
+    assert!(d.contains("radiation heat flow"), "{d}");
+}
+
+#[test]
+fn field_rom_tools_check_their_input() {
+    let l = Local::new();
+    // no results yet: the error says what to run
+    let e = call(&l, "train_field_rom", json!({"name": "f"})).unwrap_err();
+    assert!(e.contains("no results") && e.contains("run_study"), "{e}");
+    let e = call(&l, "train_field_rom", json!({"name": "f", "source": "channels"})).unwrap_err();
+    assert!(e.contains("channels"), "{e}");
+    let e = call(&l, "train_field_rom", json!({"name": "f", "source": "bogus"})).unwrap_err();
+    assert!(e.contains("source"), "{e}");
+    // saving and exporting need a trained ROM
+    let e = call(&l, "save_rom", json!({"name": "missing", "path": "x.omprom"})).unwrap_err();
+    assert!(e.contains("no ROM 'missing'"), "{e}");
+    let e = call(&l, "export_rom", json!({"name": "missing", "format": "c99", "path": "x.h"})).unwrap_err();
+    assert!(e.contains("no ROM 'missing'"), "{e}");
+}
+
+#[test]
+fn scalar_rom_saves_and_exports() {
+    let l = Local::new();
+    let dir = std::env::temp_dir().join(format!("omp_rom_tools_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(
+        &l,
+        "train_rom",
+        json!({"name": "lin", "param_names": ["a"], "bounds": [[0, 1]], "inputs": [[0.0], [0.25], [0.5], [0.75], [1.0]], "outputs": [[1.0, 0.0], [1.5, 0.5], [2.0, 1.0], [2.5, 1.5], [3.0, 2.0]]}),
+    );
+    let rom = dir.join("lin.omprom");
+    let r = ok(&l, "save_rom", json!({"name": "lin", "path": rom.to_string_lossy()}));
+    assert!(r.contains("ctl_rom") && rom.is_file(), "{r}");
+    let h = dir.join("lin.h");
+    ok(&l, "export_rom", json!({"name": "lin", "format": "c99", "path": h.to_string_lossy(), "prefix": "lin"}));
+    assert!(std::fs::read_to_string(&h).unwrap().contains("lin_decode"));
+    let o = dir.join("lin.onnx");
+    ok(&l, "export_rom", json!({"name": "lin", "format": "onnx", "path": o.to_string_lossy()}));
+    assert!(std::fs::metadata(&o).unwrap().len() > 0);
+    let e = call(&l, "export_rom", json!({"name": "lin", "format": "pdf", "path": dir.join("x").to_string_lossy()})).unwrap_err();
+    assert!(e.contains("format"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

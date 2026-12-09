@@ -793,7 +793,7 @@ impl CfdView {
         let avail = Vec2::new(ui.available_width(), (ui.available_height() - plot_h - bpf_h - 8.0).max(120.0));
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
         let rect = resp.rect;
-        let bg = if dark { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(246, 247, 249) };
+        let bg = if dark { Color32::from_gray(25) } else { Color32::from_rgb(246, 247, 249) };
         let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
         painter.rect_filled(rect, 0.0, bg);
         let aspect = (d.extent[0] / d.extent[1].max(1e-12)) as f32;
@@ -923,6 +923,7 @@ impl CfdView {
                 1.0
             };
             let outline = Stroke::new(0.8, Color32::from_black_alpha(180));
+            let px_per_m = (to_screen([1.0, 0.0]).x - to_screen([0.0, 0.0]).x).abs();
             for (idx, pf) in fr.particles.iter().enumerate() {
                 let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
                 let set_col = match set_meta {
@@ -931,6 +932,8 @@ impl CfdView {
                     }
                     _ => viewkit::pal(idx),
                 };
+                // physical radius on screen (at least 2 px so that tiny particles stay visible)
+                let rad_px = set_meta.filter(|s| s.diameter > 0.0).map_or(3.0, |s| (0.5 * s.diameter as f32 * px_per_m).clamp(2.0, 60.0));
                 for (k, pos) in pf.pos.iter().enumerate() {
                     if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
                         continue;
@@ -950,8 +953,8 @@ impl CfdView {
                     } else {
                         set_col
                     };
-                    cp.circle_filled(s, 3.0, col);
-                    cp.circle_stroke(s, 3.0, outline);
+                    cp.circle_filled(s, rad_px, col);
+                    cp.circle_stroke(s, rad_px, outline);
                 }
             }
         }

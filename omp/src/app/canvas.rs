@@ -57,7 +57,7 @@ enum Drag {
     Resize(u32),
     /// drawing a connection from a component (its interface is chosen on release)
     WireComp(u32, Pos2),
-    /// selection rectangle (shift + drag on the background), from this screen point
+    /// selection rectangle (shift + drag on the background; ⌘/Ctrl held on release adds to the selection), from this screen point
     Band(Pos2),
 }
 
@@ -174,7 +174,7 @@ pub fn comp_color_and_tag(
                 Cat::Electric => (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical"),
                 Cat::Magnetic => (Color32::from_rgb(75, 195, 180), "MAG", "Magnetics"),
                 Cat::Thermal => (Color32::from_rgb(232, 118, 42), "THERM", "Thermal"),
-                Cat::Gas | Cat::Refrigeration => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
+                Cat::Gas | Cat::Refrigeration | Cat::Hydraulics => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
                 Cat::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
                 Cat::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
                 Cat::Vehicle | Cat::Valvetrain | Cat::Rigid | Cat::Flexible => (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics"),
@@ -331,12 +331,207 @@ pub fn comp_color_and_tag(
     }
 }
 
+/// Statistic extracted from a channel time-series for the Schematic RLT Contour Overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum RltStat {
+    #[default]
+    Final,
+    PeakAbs,
+    Mean,
+    Min,
+    Max,
+}
+
+impl RltStat {
+    pub const ALL: [RltStat; 5] = [
+        RltStat::Final,
+        RltStat::PeakAbs,
+        RltStat::Mean,
+        RltStat::Min,
+        RltStat::Max,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Final => "Final",
+            Self::PeakAbs => "Peak |·|",
+            Self::Mean => "Mean",
+            Self::Min => "Min",
+            Self::Max => "Max",
+        }
+    }
+
+    /// Evaluates this statistic over the finite samples of `data`.
+    pub fn eval(self, data: &[f64]) -> Option<f64> {
+        match self {
+            Self::Final => data.iter().rev().copied().find(|v| v.is_finite()),
+            Self::PeakAbs => data.iter().copied().filter(|v| v.is_finite()).map(f64::abs).reduce(f64::max),
+            Self::Mean => {
+                let (mut sum, mut n) = (0.0, 0usize);
+                for &v in data {
+                    if v.is_finite() {
+                        sum += v;
+                        n += 1;
+                    }
+                }
+                (n > 0).then(|| sum / n as f64)
+            }
+            Self::Min => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::min),
+            Self::Max => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::max),
+        }
+    }
+}
+
+/// Extracted scalar result value for one component on the Model Map RLT overlay.
+#[derive(Clone, Debug)]
+pub struct RltCompValue {
+    pub value: f64,
+    pub unit: String,
+    pub channel: String,
+}
+
+/// Curated quantity presets for the Schematic RLT Contour Overlay toolbar selector.
+pub const RLT_QUANTITY_PRESETS: &[(&str, &str)] = &[
+    ("", "Auto"),
+    ("temperature", "Temperature"),
+    ("voltage", "Voltage"),
+    ("current", "Current"),
+    ("power", "Power"),
+    ("heat flow", "Heat flow"),
+    ("displacement", "Displacement"),
+    ("stress", "Stress"),
+    ("pressure", "Pressure"),
+    ("force", "Force"),
+    ("torque", "Torque"),
+    ("velocity", "Velocity"),
+    ("flux density", "Flux density"),
+];
+
+/// Turbo-inspired colormap for the Schematic RLT Contour Overlay:
+/// `0.0 -> blue`, `0.33 -> cyan/green`, `0.66 -> amber`, `1.0 -> crimson`.
+fn rlt_colormap(t: f32) -> Color32 {
+    const STOPS: [(f32, [f32; 3]); 4] = [
+        (0.00, [42.0, 110.0, 232.0]),  // vivid blue
+        (0.33, [34.0, 190.0, 148.0]),  // cyan / green
+        (0.66, [242.0, 172.0, 38.0]),  // amber
+        (1.00, [216.0, 46.0, 62.0]),   // crimson
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+            let r = (c0[0] + (c1[0] - c0[0]) * f).round() as u8;
+            let g = (c0[1] + (c1[1] - c0[1]) * f).round() as u8;
+            let b = (c0[2] + (c1[2] - c0[2]) * f).round() as u8;
+            return Color32::from_rgb(r, g, b);
+        }
+    }
+    Color32::from_rgb(216, 46, 62)
+}
+
+/// High-contrast text color (dark ink or white) over a colored badge fill.
+fn rlt_contrast_text(col: Color32) -> Color32 {
+    let lum = 0.299 * col.r() as f32 + 0.587 * col.g() as f32 + 0.114 * col.b() as f32;
+    if lum > 152.0 { Color32::from_rgb(18, 20, 26) } else { Color32::WHITE }
+}
+
+/// Compact engineering formatting for RLT value pills and legend bounds (auto-scales common SI units).
+fn fmt_rlt_value(v: f64, unit: &str) -> String {
+    if !v.is_finite() {
+        return super::viewkit::fmt_unit(v, unit);
+    }
+    let a = v.abs();
+    let u = unit.trim();
+    match u {
+        "N" if a >= 1e6 => format!("{} MN", super::viewkit::fmt2(v * 1e-6)),
+        "N" if a >= 1e3 => format!("{} kN", super::viewkit::fmt2(v * 1e-3)),
+        "Pa" if a >= 1e9 => format!("{} GPa", super::viewkit::fmt2(v * 1e-9)),
+        "Pa" if a >= 1e6 => format!("{} MPa", super::viewkit::fmt2(v * 1e-6)),
+        "Pa" if a >= 1e3 => format!("{} kPa", super::viewkit::fmt2(v * 1e-3)),
+        "W" if a >= 1e6 => format!("{} MW", super::viewkit::fmt2(v * 1e-6)),
+        "W" if a >= 1e3 => format!("{} kW", super::viewkit::fmt2(v * 1e-3)),
+        "W" if a > 0.0 && a < 1e-1 => format!("{} mW", super::viewkit::fmt2(v * 1e3)),
+        "V" if a >= 1e3 => format!("{} kV", super::viewkit::fmt2(v * 1e-3)),
+        "V" if a > 0.0 && a < 1e-1 => format!("{} mV", super::viewkit::fmt2(v * 1e3)),
+        "A" if a >= 1e3 => format!("{} kA", super::viewkit::fmt2(v * 1e-3)),
+        "A" if a > 0.0 && a < 1e-1 => format!("{} mA", super::viewkit::fmt2(v * 1e3)),
+        "m" if a > 0.0 && a < 1e-1 => super::viewkit::fmt_length(v),
+        "T" if a > 0.0 && a < 1e-1 => format!("{} mT", super::viewkit::fmt2(v * 1e3)),
+        "N·m" | "Nm" if a >= 1e3 => format!("{} kN·m", super::viewkit::fmt2(v * 1e-3)),
+        _ => super::viewkit::fmt_unit(v, u),
+    }
+}
+
+/// Returns match strength (`Some(2)` direct substring, `Some(1)` physical alias/unit match) for `q_lc`.
+fn rlt_channel_matches(name: &str, unit: &str, q_lc: &str) -> Option<u8> {
+    let n = name.to_lowercase();
+    let u = unit.trim();
+    let u_lc = u.to_lowercase();
+    if n.contains(q_lc) || (!u_lc.is_empty() && u_lc == q_lc) {
+        return Some(2);
+    }
+    let alias = match q_lc {
+        "temperature" => matches!(u, "K" | "°C" | "degC" | "°F") || n.contains("temp"),
+        "voltage" => matches!(u, "V" | "mV" | "kV" | "µV" | "uV") || n.contains("volt"),
+        "current" => matches!(u, "A" | "mA" | "kA" | "µA" | "uA") || n.contains("curr"),
+        "power" => matches!(u, "W" | "kW" | "MW" | "mW" | "hp") && !n.contains("heat"),
+        "heat flow" => n.contains("heat") || n.contains("q_dot") || matches!(u, "W/m²" | "W/m2"),
+        "displacement" => n.contains("disp") || n.contains("position") || n.contains("|u|") || n.contains("stroke"),
+        "stress" => n.contains("von mises") || n.contains("sigma") || n.contains("stress"),
+        "pressure" => matches!(u, "Pa" | "kPa" | "MPa" | "bar" | "mbar" | "psi" | "atm") && !n.contains("stress"),
+        "force" => matches!(u, "N" | "kN" | "MN" | "mN" | "lbf") || n.contains("thrust") || n.contains("drag"),
+        "torque" => matches!(u, "N·m" | "Nm" | "kN·m" | "mN·m") || n.contains("moment"),
+        "velocity" => matches!(u, "m/s" | "mm/s" | "km/h" | "mph" | "rad/s" | "rpm") || n.contains("speed"),
+        "flux density" => matches!(u, "T" | "mT") || n.contains("|b|") || n.contains("b_mag") || n.contains("bmag") || n.contains("flux"),
+        _ => false,
+    };
+    alias.then_some(1)
+}
+
+/// Priority rank (higher is preferred) for choosing a component's primary physical channel in `"Auto"` mode.
+fn rlt_auto_priority(name: &str, unit: &str) -> u8 {
+    let n = name.to_lowercase();
+    let u = unit.trim();
+    let penalty: u8 = if n.contains("error") || n.contains("residual") || n.contains("setpoint") { 0 } else { 20 };
+    let base: u8 = if n.contains("temperature") || matches!(u, "K" | "°C" | "degC" | "°F") {
+        16
+    } else if n.contains("von mises") || n.contains("stress") {
+        15
+    } else if n.contains("flux density") || n.contains("|b|") || matches!(u, "T" | "mT" | "Wb") {
+        14
+    } else if n.contains("pressure") || (matches!(u, "Pa" | "kPa" | "MPa" | "bar") && !n.contains("stress")) {
+        13
+    } else if n.contains("voltage") || matches!(u, "V" | "mV" | "kV") {
+        12
+    } else if n.contains("heat") || n.contains("power") || matches!(u, "W" | "kW" | "MW" | "mW") {
+        11
+    } else if n.contains("current") || matches!(u, "A" | "mA" | "kA") {
+        10
+    } else if n.contains("torque") || n.contains("force") || matches!(u, "N·m" | "Nm" | "N" | "kN") {
+        9
+    } else if n.contains("velocity") || n.contains("speed") || matches!(u, "m/s" | "rad/s" | "rpm") {
+        8
+    } else if n.contains("displacement") || n.contains("position") || matches!(u, "m" | "mm") {
+        7
+    } else {
+        4
+    };
+    base + penalty
+}
+
 pub struct Canvas {
     pub pan: Vec2,
     pub zoom: f32,
     pub selected: Option<Selection>,
     /// the "Model info" side panel is wanted (shown while nothing is selected)
     pub show_info: bool,
+    /// the selected item's properties are shown in the side panel (opened by a double-click, a right-click, or
+    /// a selection made outside the map; a plain left-click on the map only selects)
+    pub props_open: bool,
+    /// the map decided `props_open` for the selection it made this frame (read and cleared by the app)
+    pub props_decided: bool,
     /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected (edit-connections mode)
     bend: Option<(usize, usize)>,
     /// segment right-clicked for the context menu: (connection, segment, projected canvas pos)
@@ -353,7 +548,7 @@ pub struct Canvas {
     pub pick: Option<u32>,
     /// connection waiting for the interface choice (popup)
     pub pending: Option<PendingConn>,
-    /// several components selected (shift + click, or shift + drag a rectangle): 2 or more, else empty
+    /// several components selected (shift or ⌘/Ctrl + click, or shift + drag a rectangle): 2 or more, else empty
     pub multi: Vec<u32>,
     /// subassembly whose instance is placed by the next click on the map
     pub placing_sub: Option<String>,
@@ -361,7 +556,7 @@ pub struct Canvas {
     pub info: Option<String>,
     /// live search filter for components placed on the map (entered in the Model Tree)
     pub search: String,
-    /// whether the Autodesk Fusion-style Model Tree overlay on the left of the map is expanded
+    /// whether the Model Tree overlay on the left of the map is expanded
     pub tree_open: bool,
     /// one-shot request to pan/center the map onto this component id
     pub focus_comp: Option<u32>,
@@ -373,6 +568,26 @@ pub struct Canvas {
     pub color_mode: MapColorMode,
     /// automatically attach connections to the facing sides of their boxes (shortest lines)
     pub tidy_lines: bool,
+    /// show Schematic RLT Contour Overlays (result values & colormap tinting) on component boxes
+    pub rlt_overlay: bool,
+    /// active result case index for the RLT overlay
+    pub rlt_case: usize,
+    /// time-series reduction statistic for the RLT overlay
+    pub rlt_stat: RltStat,
+    /// channel-name filter for the RLT overlay (empty = "Auto" matching each component's primary channel)
+    pub rlt_quantity: String,
+    /// cached per-component extracted scalar results keyed by component name
+    rlt_values: HashMap<String, RltCompValue>,
+    /// cached global (min, max) over `rlt_values`
+    rlt_range: Option<(f64, f64)>,
+    /// cache key: (results ptr, results len, case idx, channel/sample signature, stat, quantity)
+    rlt_cache_key: Option<(usize, usize, usize, usize, RltStat, String)>,
+    /// whether the latest `set_rlt_data` call received non-empty results
+    rlt_has_results: bool,
+    /// active case name for legend display
+    rlt_case_name: String,
+    /// whether multiple cases exist in the active results
+    rlt_multi_case: bool,
 }
 
 impl Default for Canvas {
@@ -382,6 +597,8 @@ impl Default for Canvas {
             zoom: 1.0,
             selected: None,
             show_info: true,
+            props_open: false,
+            props_decided: false,
             bend: None,
             ctx_seg: None,
             placing: None,
@@ -402,6 +619,16 @@ impl Default for Canvas {
             last_rect: Rect::NOTHING,
             color_mode: MapColorMode::PartType,
             tidy_lines: true,
+            rlt_overlay: false,
+            rlt_case: 0,
+            rlt_stat: RltStat::Final,
+            rlt_quantity: String::new(),
+            rlt_values: HashMap::new(),
+            rlt_range: None,
+            rlt_cache_key: None,
+            rlt_has_results: false,
+            rlt_case_name: String::new(),
+            rlt_multi_case: false,
         }
     }
 }
@@ -452,6 +679,161 @@ fn dim_color(col: Color32, bg: Color32, t: f32) -> Color32 {
 }
 
 impl Canvas {
+    /// Extracts and caches one scalar `(value, unit, channel)` per component name from `results`
+    /// for the Schematic RLT Contour Overlay. Call right before [`Canvas::show`].
+    pub fn set_rlt_data(&mut self, results: &[omp::run::CaseResult]) {
+        if results.is_empty() {
+            self.rlt_has_results = false;
+            self.rlt_values.clear();
+            self.rlt_range = None;
+            self.rlt_cache_key = None;
+            self.rlt_case_name.clear();
+            self.rlt_multi_case = false;
+            return;
+        }
+        self.rlt_has_results = true;
+        self.rlt_multi_case = results.len() > 1;
+        let ci = self.rlt_case.min(results.len() - 1);
+        self.rlt_case = ci;
+        if !self.rlt_overlay {
+            return;
+        }
+        let r = &results[ci];
+        let sig = r
+            .time
+            .len()
+            .wrapping_mul(31)
+            .wrapping_add(r.channels.len())
+            .wrapping_mul(31)
+            .wrapping_add(r.metrics.len());
+        let key = (results.as_ptr() as usize, results.len(), ci, sig, self.rlt_stat, self.rlt_quantity.clone());
+        if self.rlt_cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.rlt_case_name = r.case_name.clone();
+        self.rlt_values.clear();
+        let q_lc = self.rlt_quantity.trim().to_lowercase();
+        let auto_mode = q_lc.is_empty();
+
+        // Track best (score, RltCompValue) per component name.
+        // Score tuple: (match_quality, is_nonzero, priority)
+        let mut best: HashMap<String, ((u8, u8, u8), RltCompValue)> = HashMap::new();
+        for (k, ch) in r.channels.iter().enumerate() {
+            let Some(vals) = r.data.get(k) else { continue };
+            let match_q = if auto_mode {
+                1
+            } else {
+                let Some(m) = rlt_channel_matches(&ch.name, &ch.unit, &q_lc) else { continue };
+                m
+            };
+            let Some(val) = self.rlt_stat.eval(vals) else { continue };
+            let nonzero = u8::from(val.abs() > super::viewkit::NEAR_ZERO_TOL);
+            let prio = rlt_auto_priority(&ch.name, &ch.unit);
+            let score = (match_q, nonzero, prio);
+            let replace = best.get(&ch.comp).is_none_or(|(s, _)| score > *s);
+            if replace {
+                best.insert(
+                    ch.comp.clone(),
+                    (
+                        score,
+                        RltCompValue {
+                            value: val,
+                            unit: ch.unit.clone(),
+                            channel: ch.name.clone(),
+                        },
+                    ),
+                );
+            }
+        }
+        // Fallback to scalar metrics for components without a matching time-series channel
+        for (comp, name, val, unit) in &r.metrics {
+            if !val.is_finite() || best.contains_key(comp) {
+                continue;
+            }
+            let match_q = if auto_mode {
+                1
+            } else {
+                let Some(m) = rlt_channel_matches(name, unit, &q_lc) else { continue };
+                m
+            };
+            let v = if self.rlt_stat == RltStat::PeakAbs { val.abs() } else { *val };
+            let nonzero = u8::from(v.abs() > super::viewkit::NEAR_ZERO_TOL);
+            let prio = rlt_auto_priority(name, unit);
+            let score = (match_q, nonzero, prio);
+            let replace = best.get(comp).is_none_or(|(s, _)| score > *s);
+            if replace {
+                best.insert(
+                    comp.clone(),
+                    (
+                        score,
+                        RltCompValue {
+                            value: v,
+                            unit: unit.clone(),
+                            channel: name.clone(),
+                        },
+                    ),
+                );
+            }
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (comp, (_, rv)) in best {
+            lo = lo.min(rv.value);
+            hi = hi.max(rv.value);
+            self.rlt_values.insert(comp, rv);
+        }
+        self.rlt_range = if lo.is_finite() && hi.is_finite() { Some((lo, hi)) } else { None };
+        self.rlt_cache_key = Some(key);
+    }
+
+    /// Renders the compact RLT overlay toolbar controls (toggle + quantity / stat / case selectors)
+    /// when simulation `results` are available.
+    pub fn rlt_toolbar(&mut self, ui: &mut egui::Ui, results: &[omp::run::CaseResult]) {
+        if results.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.toggle_value(&mut self.rlt_overlay, "RLT overlay")
+            .on_hover_text("Overlay simulation results as color contours and value badges on component boxes");
+        if self.rlt_overlay {
+            let cur_q: String = RLT_QUANTITY_PRESETS
+                .iter()
+                .find(|(k, _)| *k == self.rlt_quantity.as_str())
+                .map(|(_, l)| (*l).to_string())
+                .unwrap_or_else(|| if self.rlt_quantity.is_empty() { "Auto".into() } else { self.rlt_quantity.clone() });
+            egui::ComboBox::from_id_salt("map_rlt_qty")
+                .selected_text(cur_q)
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    for &(val, lbl) in RLT_QUANTITY_PRESETS {
+                        if ui.selectable_label(self.rlt_quantity == val, lbl).clicked() {
+                            self.rlt_quantity = val.to_string();
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("map_rlt_stat")
+                .selected_text(self.rlt_stat.name())
+                .width(74.0)
+                .show_ui(ui, |ui| {
+                    for st in RltStat::ALL {
+                        ui.selectable_value(&mut self.rlt_stat, st, st.name());
+                    }
+                });
+            if results.len() > 1 {
+                let ci = self.rlt_case.min(results.len() - 1);
+                self.rlt_case = ci;
+                egui::ComboBox::from_id_salt("map_rlt_case")
+                    .selected_text(&results[ci].case_name)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for (i, r) in results.iter().enumerate() {
+                            ui.selectable_value(&mut self.rlt_case, i, &r.case_name);
+                        }
+                    });
+            }
+        }
+    }
+
     /// Forgets what refers to ids and indices of the model state that was replaced (undo / redo): the
     /// drag in progress, the bend point, the first pick of the connect mode and the interface-choice popup.
     pub fn reset_transient(&mut self) {
@@ -461,6 +843,36 @@ impl Canvas {
         self.pick = None;
         self.pending = None;
         self.multi.clear();
+    }
+
+    /// The selection's properties are what the side panel shows.
+    pub fn props_showing(&self) -> bool {
+        self.props_open && self.selected.is_some()
+    }
+
+    /// Selects from the map without opening the properties (a panel that is already showing follows the selection).
+    fn select_quiet(&mut self, s: Selection) {
+        if !self.props_showing() {
+            self.props_open = false;
+        }
+        self.selected = Some(s);
+        self.props_decided = true;
+    }
+
+    /// Selection by a click: opens the properties when `open` (double-click, right-click), else keeps them as they are.
+    fn select_click(&mut self, s: Selection, open: bool) {
+        if open {
+            self.select_open(s);
+        } else {
+            self.select_quiet(s);
+        }
+    }
+
+    /// Selects from the map and opens the properties (double-click, right-click).
+    fn select_open(&mut self, s: Selection) {
+        self.selected = Some(s);
+        self.props_open = true;
+        self.props_decided = true;
     }
 
     /// The level shown changed (a subassembly was entered or left): nothing selected, view fitted.
@@ -647,6 +1059,27 @@ fn paint_signal_link(painter: &egui::Painter, a: Rect, b: Rect, col: Color32, zo
     for sg in [-1.0_f32, 1.0] {
         painter.line_segment([p1, p1 - dir * head + n * (head * 0.45 * sg)], stroke);
     }
+}
+
+/// The components selected when a Shift+drag rectangle is released: the `boxed` ones, or with `additive` (⌘/Ctrl held on
+/// release) those added to the present selection, which is the multi-selection or, when that is empty, the single
+/// selected component `prev_single`. The present selection keeps its order, new ids follow in rectangle order, none twice.
+fn merge_band_selection(prev_multi: &[u32], prev_single: Option<u32>, boxed: Vec<u32>, additive: bool) -> Vec<u32> {
+    if !additive {
+        return boxed;
+    }
+    let mut prev = prev_multi.to_vec();
+    if prev.is_empty()
+        && let Some(first) = prev_single
+    {
+        prev.push(first);
+    }
+    for id in boxed {
+        if !prev.contains(&id) {
+            prev.push(id);
+        }
+    }
+    prev
 }
 
 /// Box of a component on the map (canvas units).
@@ -1624,7 +2057,7 @@ impl Canvas {
             self.focus_if_offscreen = false;
         }
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_rgb(30, 32, 38) } else { Color32::from_rgb(246, 247, 250) };
+        let bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(246, 247, 250) };
         let text_col = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
         painter.rect_filled(rect, 0.0, bg);
         let painter = painter.with_clip_rect(rect);
@@ -1654,6 +2087,8 @@ impl Canvas {
             None
         };
         let shift = ui.input(|i| i.modifiers.shift);
+        // ⌘ on macOS, Ctrl elsewhere: toggles single components and adds a selection rectangle to the selection
+        let toggle_mod = ui.input(|i| i.modifiers.command);
         let mut action: Option<Action> = None;
         if !self.edit_conn {
             self.bend = None;
@@ -1794,14 +2229,14 @@ impl Canvas {
                 if let Some(i) = hit_interface(p) {
                     self.drag = Drag::Wire(interfaces[i].0.clone(), interfaces[i].1);
                 } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
-                    self.selected = Some(Selection::Comp(id));
+                    self.select_quiet(Selection::Comp(id));
                     self.drag = Drag::Resize(id);
                 } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn).or_else(|| hit_edge(p)) {
                     // edit-connections mode: drag from anywhere on a box; otherwise from its border
                     self.drag = Drag::WireComp(id, p);
                 } else if let Some((ci, k)) = hit_ctrl(p) {
                     // edit-connections mode only: grab an existing control point handle
-                    self.selected = Some(Selection::Conn(ci));
+                    self.select_quiet(Selection::Conn(ci));
                     self.bend = Some((ci, k));
                     if let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
                         && k + 2 < cp.canvas.len()
@@ -1811,13 +2246,13 @@ impl Canvas {
                         self.drag = Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: false };
                     }
                 } else if let Some(id) = hit_comp(p) {
-                    self.selected = Some(Selection::Comp(id));
+                    self.select_quiet(Selection::Comp(id));
                     if !self.multi.contains(&id) {
                         self.multi.clear();
                     }
                     self.drag = Drag::Move(id);
                 } else if let Some((ci, seg, _)) = hit_conn(p) {
-                    self.selected = Some(Selection::Conn(ci));
+                    self.select_quiet(Selection::Conn(ci));
                     if self.edit_conn {
                         // edit-connections mode: dragging a segment inserts and pulls a new control point
                         self.drag = Drag::InsertCtrl { ci, seg, start_screen: p, inserted: None };
@@ -1831,7 +2266,7 @@ impl Canvas {
                         self.drag = Drag::Seg { ci, seg, pts_pair: None, horizontal, moved: false };
                     }
                 } else if let Some(i) = hit_note(p) {
-                    self.selected = Some(Selection::Note(i));
+                    self.select_quiet(Selection::Note(i));
                     self.drag = Drag::MoveNote(i);
                 } else if shift {
                     self.drag = Drag::Band(p);
@@ -2045,7 +2480,13 @@ impl Canvas {
                 Drag::Band(s0) => {
                     if let Some(p) = pointer {
                         let band = Rect::from_two_pos(*s0, p);
-                        let ids: Vec<u32> = comp_rects.iter().filter(|(_, r)| band.intersects(*r)).map(|(id, _)| *id).collect();
+                        let boxed: Vec<u32> = comp_rects.iter().filter(|(_, r)| band.intersects(*r)).map(|(id, _)| *id).collect();
+                        // ⌘/Ctrl held on release: the rectangle adds to the present selection
+                        let single = match self.selected {
+                            Some(Selection::Comp(c)) => Some(c),
+                            _ => None,
+                        };
+                        let ids = merge_band_selection(&self.multi, single, boxed, toggle_mod);
                         match ids.len() {
                             0 => {
                                 self.multi.clear();
@@ -2053,14 +2494,15 @@ impl Canvas {
                             }
                             1 => {
                                 self.multi.clear();
-                                self.selected = Some(Selection::Comp(ids[0]));
+                                self.select_quiet(Selection::Comp(ids[0]));
                             }
                             _ => {
                                 self.multi = ids;
                                 self.selected = None;
-                                self.show_info = true;
                             }
                         }
+                        // a rectangle selects quietly: it never opens the properties
+                        self.props_decided = true;
                     }
                 }
                 _ => {}
@@ -2185,6 +2627,8 @@ impl Canvas {
                 changed = true;
             }
         let dnd_hover = resp.dnd_hover_payload::<&'static str>().map(|k| *k);
+        // a plain left-click only selects; a double-click or right-click also opens the properties
+        let open_props = resp.secondary_clicked() || resp.double_clicked();
         if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
@@ -2216,17 +2660,17 @@ impl Canvas {
                         Some(a) if a != id => {
                             changed |= self.request_connection(project, a, None, id, None, None, true);
                             self.pick = None;
-                            self.selected = Some(Selection::Comp(id));
+                            self.select_quiet(Selection::Comp(id));
                         }
                         Some(_) => self.pick = None,
                         None => {
                             self.pick = Some(id);
-                            self.selected = Some(Selection::Comp(id));
+                            self.select_quiet(Selection::Comp(id));
                         }
                     }
                 } else if let Some(id) = hit_comp(p) {
-                    if shift && resp.clicked() {
-                        // shift + click: add the component to (or take it from) the multiple selection
+                    if (shift || toggle_mod) && resp.clicked() {
+                        // shift or ⌘/Ctrl + click: add the component to (or take it from) the multiple selection
                         if self.multi.is_empty()
                             && let Some(Selection::Comp(first)) = self.selected {
                                 self.multi.push(first);
@@ -2240,29 +2684,32 @@ impl Canvas {
                         match self.multi.len() {
                             0 => self.selected = None,
                             1 => {
-                                self.selected = Some(Selection::Comp(self.multi[0]));
+                                let only = self.multi[0];
                                 self.multi.clear();
+                                self.select_quiet(Selection::Comp(only));
                             }
                             _ => {
                                 self.selected = None;
-                                self.show_info = true;
                             }
                         }
+                        // adding to or taking from the selection is quiet too
+                        self.props_decided = true;
                     } else {
                         // right-click inside a multiple selection keeps it (its menu groups the components)
                         if !(resp.secondary_clicked() && self.multi.contains(&id)) {
                             self.multi.clear();
                         }
-                        self.selected = Some(Selection::Comp(id));
+                        let open = open_props && !(resp.secondary_clicked() && self.multi.len() >= 2);
+                        self.select_click(Selection::Comp(id), open);
                     }
                 } else if let Some(i) = hit_note(p) {
-                    self.selected = Some(Selection::Note(i));
+                    self.select_click(Selection::Note(i), open_props);
                 } else if let Some((ci, k)) = hit_ctrl(p) {
-                    self.selected = Some(Selection::Conn(ci));
+                    self.select_click(Selection::Conn(ci), open_props);
                     // a double-click has just removed the point under the pointer
                     self.bend = Some((ci, k)).filter(|_| !resp.double_clicked());
                 } else if let Some((i, seg, t)) = hit_conn(p) {
-                    self.selected = Some(Selection::Conn(i));
+                    self.select_click(Selection::Conn(i), open_props);
                     if resp.secondary_clicked()
                         && let Some(cp) = paths.get(i).and_then(|x| x.as_ref())
                         && seg + 1 < cp.canvas.len()
@@ -2323,6 +2770,11 @@ impl Canvas {
                     }
                     ui.separator();
                 }
+                if ui.button("Properties…").clicked() {
+                    self.props_open = true;
+                    ui.close();
+                }
+                ui.separator();
                 if project.comp(id).is_some_and(|c| c.sub.is_some()) {
                     if ui.button("Enter subassembly").on_hover_text("Edit the inside (double-click the block)").clicked() {
                         action = Some(Action::Enter(id));
@@ -2760,6 +3212,38 @@ impl Canvas {
         // component name labels are collected here and painted AFTER all connection lines and interface dots
         // so component names are never obscured by bottom-edge dots or outgoing wires
         let mut comp_labels: Vec<(Rect, std::sync::Arc<egui::Galley>, Color32)> = Vec::new();
+        // RLT overlay: visible min/max in display units and deferred value badges painted over wires/dots
+        let rlt_active = self.rlt_overlay && self.rlt_has_results;
+        let mut rlt_vis_lo = f64::INFINITY;
+        let mut rlt_vis_hi = f64::NEG_INFINITY;
+        let mut rlt_vis_unit: Option<String> = None;
+        let mut rlt_vis_unit_mixed = false;
+        let mut rlt_matched_count = 0usize;
+        if rlt_active {
+            for c in &project.components {
+                if let Some(rv) = self.rlt_values.get(&c.name) {
+                    let usel = super::viewkit::UnitSel::get(ui.ctx(), &rv.unit);
+                    let v = usel.v(rv.value);
+                    if v.is_finite() {
+                        rlt_vis_lo = rlt_vis_lo.min(v);
+                        rlt_vis_hi = rlt_vis_hi.max(v);
+                        rlt_matched_count += 1;
+                        match &rlt_vis_unit {
+                            None => rlt_vis_unit = Some(usel.shown),
+                            Some(u) if u != &usel.shown => rlt_vis_unit_mixed = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let rlt_scale = if rlt_vis_lo.is_finite() && rlt_vis_hi.is_finite() {
+            Some((rlt_vis_lo, rlt_vis_hi))
+        } else {
+            self.rlt_range
+        };
+        // (anchor pos right-bottom, badge text, badge color, dimmed, hover tooltip text)
+        let mut rlt_badges: Vec<(Pos2, String, Color32, bool, String)> = Vec::new();
         for c in &project.components {
             let def = library::def(&c.kind);
             // a subassembly block has its own colour and band text
@@ -2776,8 +3260,28 @@ impl Canvas {
             let is_match = !search_active || matched_ids.contains(&c.id);
             let dimmed = search_active && !is_match;
             let search_hl = search_active && is_match;
-            let base_fill = if dark { Color32::from_rgb(44, 47, 56) } else { Color32::WHITE };
-            let fill = if dimmed { dim_color(base_fill, bg, 0.74) } else { base_fill };
+            let rlt_hit = if rlt_active {
+                self.rlt_values.get(&c.name).and_then(|rv| {
+                    let usel = super::viewkit::UnitSel::get(ui.ctx(), &rv.unit);
+                    let v = usel.v(rv.value);
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    let t = match rlt_scale {
+                        Some((lo, hi)) if (hi - lo).abs() > 1e-12 => ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32,
+                        _ => 0.5,
+                    };
+                    Some((v, usel.shown, rv.channel.clone(), rlt_colormap(t)))
+                })
+            } else {
+                None
+            };
+            let base_fill = if dark { Color32::from_gray(46) } else { Color32::WHITE };
+            let tinted_fill = match &rlt_hit {
+                Some((_, _, _, rcol)) => super::viewkit::mix(base_fill, *rcol, if dark { 0.22 } else { 0.16 }),
+                None => base_fill,
+            };
+            let fill = if dimmed { dim_color(tinted_fill, bg, 0.74) } else { tinted_fill };
             let dc = if dimmed { dim_color(base_dc, bg, 0.76) } else { base_dc };
             let band_text_col = if dimmed { dim_color(Color32::WHITE, bg, 0.72) } else { Color32::WHITE };
             let label_col = if dimmed { dim_color(text_col, bg, 0.76) } else { text_col };
@@ -2828,6 +3332,9 @@ impl Canvas {
                 (2.5, Color32::from_rgb(255, 210, 60))
             } else if search_hl {
                 (2.4, Color32::from_rgb(56, 152, 255))
+            } else if let Some((_, _, _, rcol)) = &rlt_hit {
+                let rc = if dimmed { dim_color(*rcol, bg, 0.72) } else { *rcol };
+                (2.2, rc)
             } else {
                 (1.0, dc.gamma_multiply(0.8))
             };
@@ -2849,7 +3356,15 @@ impl Canvas {
             comp_labels.push((name_rect, name_galley, label_col));
             // validation badge
             let mine: Vec<&Issue> = issues.iter().filter(|i| i.comp == Some(c.id)).collect();
-            if !mine.is_empty() {
+            let has_issue_badge = !mine.is_empty();
+            if let Some((v, unit, ch_name, rcol)) = rlt_hit {
+                let badge_txt = fmt_rlt_value(v, &unit);
+                let x_shift = if has_issue_badge { -14.0 } else { 2.0 };
+                let anchor = Pos2::new(r.right() + x_shift, r.top() - 3.0);
+                let tip_txt = format!("{}\n{} ({}): {}", c.name, ch_name, self.rlt_stat.name(), super::viewkit::fmt_unit(v, &unit));
+                rlt_badges.push((anchor, badge_txt, rcol, dimmed, tip_txt));
+            }
+            if has_issue_badge {
                 let err = mine.iter().any(|i| i.error);
                 let base_col = if err { Color32::from_rgb(235, 80, 70) } else { Color32::from_rgb(240, 170, 50) };
                 let col = if dimmed { dim_color(base_col, bg, 0.74) } else { base_col };
@@ -2930,6 +3445,27 @@ impl Canvas {
             painter.rect_filled(name_rect.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(3), label_pill_bg);
             painter.galley(name_rect.min, name_galley, label_col);
         }
+        // RLT overlay value pills painted cleanly over boxes/wires
+        let mut rlt_hover_tip: Option<(Pos2, String)> = None;
+        if !rlt_badges.is_empty() {
+            let bfont = FontId::proportional((10.5 * self.zoom.sqrt()).clamp(8.5, 13.0));
+            for (anchor, text, rcol, bdim, tip_txt) in rlt_badges {
+                let col = if bdim { dim_color(rcol, bg, 0.72) } else { rcol };
+                let tcol = if bdim { dim_color(rlt_contrast_text(rcol), bg, 0.65) } else { rlt_contrast_text(rcol) };
+                let g = painter.layout_no_wrap(text, bfont.clone(), tcol);
+                let sz = g.size() + Vec2::new(10.0, 3.0);
+                let pr = Rect::from_min_size(Pos2::new(anchor.x - sz.x, anchor.y - sz.y), sz);
+                painter.rect_filled(pr, CornerRadius::same(4), col);
+                painter.rect_stroke(pr, CornerRadius::same(4), Stroke::new(1.0, bg), StrokeKind::Outside);
+                painter.galley(pr.min + Vec2::new(5.0, 1.5), g, tcol);
+                if let Some(pp) = pointer
+                    && matches!(self.drag, Drag::None)
+                    && pr.contains(pp)
+                {
+                    rlt_hover_tip = Some((pp, tip_txt));
+                }
+            }
+        }
         for (i, n) in project.notes.iter().enumerate() {
             let s = self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1]));
             let sel = self.selected == Some(Selection::Note(i));
@@ -2948,7 +3484,7 @@ impl Canvas {
             && let Some(p) = pointer {
                 let galley = painter.layout_no_wrap(t, FontId::proportional(12.0), text_col);
                 let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::splat(8.0));
-                painter.rect_filled(r, 4.0, if dark { Color32::from_rgb(55, 58, 68) } else { Color32::from_rgb(255, 255, 230) });
+                painter.rect_filled(r, 4.0, if dark { Color32::from_gray(60) } else { Color32::from_rgb(255, 255, 230) });
                 painter.galley(r.min + Vec2::splat(4.0), galley, text_col);
             }
         if let Some(k) = dnd_hover
@@ -3007,7 +3543,7 @@ impl Canvas {
         } else if project.components.is_empty() {
             "Open Component Library (top-left) and drag a component onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
-            "drag: move / pan · drag a connection line up/down or left/right: adjust orthogonal route · shift+click/drag: multi-select · drag interface/border to box: connect · drag box corner: resize · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
+            "drag: move / pan · drag a connection line up/down or left/right: adjust orthogonal route · shift+drag: box select · shift or ⌘/ctrl+click: add to selection · drag interface/border to box: connect · drag box corner: resize · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
         let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
@@ -3015,7 +3551,7 @@ impl Canvas {
         let hg = painter.layout(hint, FontId::proportional(12.0), hc, (rect.width() - 28.0).max(100.0));
         let hr = Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
         let warn = self.message.is_some() && self.placing.is_none();
-        painter.rect_filled(hr, 4.0, if dark { Color32::from_rgba_unmultiplied(30, 32, 38, 235) } else { Color32::from_rgba_unmultiplied(250, 250, 250, 235) });
+        painter.rect_filled(hr, 4.0, if dark { Color32::from_rgba_unmultiplied(33, 33, 33, 235) } else { Color32::from_rgba_unmultiplied(250, 250, 250, 235) });
         if warn {
             painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
         }
@@ -3036,7 +3572,7 @@ impl Canvas {
             if total_w < rect.width() - 40.0 {
                 let lh = 22.0;
                 let lr = Rect::from_min_size(Pos2::new(rect.right() - total_w - 8.0, rect.top() + 8.0), Vec2::new(total_w, lh));
-                let lbg = if dark { Color32::from_rgba_unmultiplied(30, 32, 38, 225) } else { Color32::from_rgba_unmultiplied(250, 250, 252, 230) };
+                let lbg = if dark { Color32::from_rgba_unmultiplied(33, 33, 33, 225) } else { Color32::from_rgba_unmultiplied(250, 250, 252, 230) };
                 let lstroke = if dark { Color32::from_gray(62) } else { Color32::from_gray(205) };
                 painter.rect_filled(lr, CornerRadius::same(6), lbg);
                 painter.rect_stroke(lr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
@@ -3050,6 +3586,79 @@ impl Canvas {
                     x += g.size().x + 10.0;
                 }
             }
+        }
+        // Floating RLT colorbar legend in bottom-right corner of the canvas
+        if rlt_active && rect.width() > 260.0 && rect.height() > 120.0 {
+            let lbg = if dark { Color32::from_rgba_unmultiplied(31, 31, 31, 236) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 240) };
+            let lstroke = if dark { Color32::from_gray(66) } else { Color32::from_gray(198) };
+            let ltc = if dark { Color32::from_gray(225) } else { Color32::from_gray(36) };
+            let lweak = if dark { Color32::from_gray(155) } else { Color32::from_gray(105) };
+            let q_lbl = RLT_QUANTITY_PRESETS
+                .iter()
+                .find(|(k, _)| *k == self.rlt_quantity.as_str())
+                .map(|(_, l)| *l)
+                .unwrap_or_else(|| if self.rlt_quantity.is_empty() { "Auto" } else { self.rlt_quantity.as_str() });
+            let hdr = if self.rlt_multi_case && !self.rlt_case_name.is_empty() {
+                format!("RLT: {q_lbl} · {} ({})", self.rlt_stat.name(), self.rlt_case_name)
+            } else {
+                format!("RLT: {q_lbl} · {}", self.rlt_stat.name())
+            };
+            if let Some((lo, hi)) = rlt_scale && rlt_matched_count > 0 {
+                let unit_str = if rlt_vis_unit_mixed { "" } else { rlt_vis_unit.as_deref().unwrap_or("") };
+                let bar_w = 188.0_f32.min((rect.width() - 40.0).max(110.0));
+                let card_w = (bar_w + 20.0).max(208.0);
+                let card_h = 56.0;
+                let mut y_bot = rect.bottom() - 10.0;
+                // lift above bottom-left hint pill if narrow canvas causes horizontal overlap
+                if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
+                    y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
+                }
+                let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
+                painter.rect_filled(cr, CornerRadius::same(6), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                painter.text(Pos2::new(cr.left() + 10.0, cr.top() + 7.0), Align2::LEFT_TOP, hdr, FontId::proportional(11.0), ltc);
+                let count_txt = format!("{rlt_matched_count}/{}", project.components.len());
+                painter.text(Pos2::new(cr.right() - 10.0, cr.top() + 7.0), Align2::RIGHT_TOP, count_txt, FontId::proportional(10.0), lweak);
+                let bar = Rect::from_min_size(Pos2::new(cr.left() + 10.0, cr.top() + 24.0), Vec2::new(cr.width() - 20.0, 11.0));
+                let n_seg = 48usize;
+                for i in 0..n_seg {
+                    let t0 = i as f32 / n_seg as f32;
+                    let t1 = (i + 1) as f32 / n_seg as f32;
+                    let x0 = bar.left() + t0 * bar.width();
+                    let x1 = bar.left() + t1 * bar.width();
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1, bar.bottom())),
+                        0.0,
+                        rlt_colormap(0.5 * (t0 + t1)),
+                    );
+                }
+                painter.rect_stroke(bar, 1.0, Stroke::new(1.0, lstroke), StrokeKind::Outside);
+                let lo_s = fmt_rlt_value(lo, unit_str);
+                let hi_s = fmt_rlt_value(hi, unit_str);
+                let mid_s = fmt_rlt_value(0.5 * (lo + hi), unit_str);
+                let tick_y = bar.bottom() + 3.0;
+                painter.text(Pos2::new(bar.left(), tick_y), Align2::LEFT_TOP, lo_s, FontId::proportional(10.5), ltc);
+                if bar.width() >= 150.0 {
+                    painter.text(Pos2::new(bar.center().x, tick_y), Align2::CENTER_TOP, mid_s, FontId::proportional(10.0), lweak);
+                }
+                painter.text(Pos2::new(bar.right(), tick_y), Align2::RIGHT_TOP, hi_s, FontId::proportional(10.5), ltc);
+            } else {
+                let msg = format!("{hdr} — no matching component channels");
+                let mg = painter.layout_no_wrap(msg, FontId::proportional(11.0), lweak);
+                let card_w = mg.size().x + 18.0;
+                let card_h = mg.size().y + 12.0;
+                let mut y_bot = rect.bottom() - 10.0;
+                if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
+                    y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
+                }
+                let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
+                painter.rect_filled(cr, CornerRadius::same(6), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                painter.galley(cr.min + Vec2::new(9.0, 6.0), mg, lweak);
+            }
+        }
+        if let Some((pp, tip_txt)) = rlt_hover_tip {
+            super::viewkit::tip(&painter, rect, pp, &tip_txt, dark);
         }
         if (self.placing.is_some() || self.placing_sub.is_some())
             && let Some(p) = pointer
@@ -3149,5 +3758,42 @@ impl Canvas {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_band_selection;
+
+    #[test]
+    fn without_the_modifier_the_rectangle_replaces_the_selection() {
+        assert_eq!(merge_band_selection(&[1, 2], Some(9), vec![5, 6], false), [5, 6]);
+        assert_eq!(merge_band_selection(&[], Some(9), vec![5], false), [5]);
+        assert!(merge_band_selection(&[1, 2], None, vec![], false).is_empty(), "an empty rectangle clears");
+    }
+
+    #[test]
+    fn with_the_modifier_the_rectangle_adds_to_the_multi_selection() {
+        assert_eq!(merge_band_selection(&[1, 2], None, vec![5, 6], true), [1, 2, 5, 6]);
+        // a component both selected and boxed stays once, in its place
+        assert_eq!(merge_band_selection(&[1, 2], None, vec![2, 7, 1, 8], true), [1, 2, 7, 8]);
+        // the multi-selection wins over a stale single selection
+        assert_eq!(merge_band_selection(&[1, 2], Some(9), vec![5], true), [1, 2, 5]);
+    }
+
+    #[test]
+    fn with_the_modifier_a_single_selected_component_is_kept() {
+        assert_eq!(merge_band_selection(&[], Some(9), vec![5, 6], true), [9, 5, 6]);
+        assert_eq!(merge_band_selection(&[], Some(9), vec![9, 6], true), [9, 6], "already selected and boxed");
+        // an empty rectangle keeps the single selection
+        assert_eq!(merge_band_selection(&[], Some(9), vec![], true), [9]);
+    }
+
+    #[test]
+    fn with_the_modifier_and_nothing_selected_it_is_the_rectangle() {
+        assert_eq!(merge_band_selection(&[], None, vec![3, 4], true), [3, 4]);
+        assert!(merge_band_selection(&[], None, vec![], true).is_empty());
+        // a duplicate inside the rectangle list is not repeated either
+        assert_eq!(merge_band_selection(&[], None, vec![3, 3, 4], true), [3, 4]);
     }
 }

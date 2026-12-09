@@ -356,11 +356,6 @@ pub fn resolve(
                 }
                 return Some((format!("single (device #{dev})"), format!("Empty: runs on a single device using 'Compute device' = {dev}.")));
             }
-            "lattice" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
-                let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;
-                let lat = if dim3 { "D3Q19" } else { "D2Q9" };
-                return Some((lat.into(), format!("Automatic: selects {lat} based on domain dimension.")));
-            }
             "precision" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
                 let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;
                 let prec = if dim3 { "FP16S" } else { "FP32" };

@@ -10,6 +10,8 @@
 //!   interface caches of instance blocks are rebuilt, and later upgrades of components also run on the definitions.
 //! * format 2 → 3: shared [`GeometryAsset`]s (`Project::geometries`) replace `Component::legacy_fe`, `ParamKind::Geom2D`,
 //!   legacy `beam` / `cable` / `plate` / `ac_cutout` components, and inline component shape attributes.
+//! * choice labels renamed within format 4 (`renamed_choice_labels`): they are applied to files of every format,
+//!   idempotently, because a label change does not need a format bump.
 
 use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
 use crate::fe::select::DEFAULT_CREASE_ANGLE;
@@ -439,7 +441,24 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         crate::subassembly::sync_instances(p);
         return log;
     }
+    format_independent_upgrades(p, &mut log);
     if p.format == crate::model::FORMAT {
+        if p.physics_flags.baseline_version.is_empty() {
+            p.physics_flags.baseline_version = if p.components.is_empty() {
+                crate::VERSION.to_string()
+            } else {
+                "0.4.0-legacy".to_string()
+            };
+        }
+        crate::geom::sync::sync_geometries(p);
+        crate::subassembly::sync_instances(p);
+        return log;
+    }
+    if p.format == 3 {
+        if p.physics_flags.baseline_version.is_empty() {
+            p.physics_flags.baseline_version = "0.4.0-legacy".to_string();
+        }
+        p.format = crate::model::FORMAT;
         crate::geom::sync::sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
@@ -747,6 +766,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 }
             }
             "cfd_domain" => {
+                // the legacy `lattice` attribute was merged into `dim` by `cfd_domain_lattice`, for every format
                 // the output plane of the field frames is chosen in the CFD result view now
                 let had = take(&mut c, "slice").is_some() | take(&mut c, "slice_pos").is_some();
                 if had {
@@ -1624,6 +1644,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         growth: 1.3,
                         auto_refine: true,
                         crease_angle: DEFAULT_CREASE_ANGLE,
+                        ext: Default::default(),
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
@@ -1695,6 +1716,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         growth: 1.3,
                         auto_refine: true,
                         crease_angle: DEFAULT_CREASE_ANGLE,
+                        ext: Default::default(),
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
@@ -1786,6 +1808,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         growth: 1.3,
                         auto_refine: true,
                         crease_angle: DEFAULT_CREASE_ANGLE,
+                        ext: Default::default(),
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
@@ -1983,6 +2006,9 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     }
     if p.format < crate::model::FORMAT && !p.subs.is_empty() {
         migrate_defs(p, &mut log);
+    }
+    if p.physics_flags.baseline_version.is_empty() {
+        p.physics_flags.baseline_version = "0.4.0-legacy".to_string();
     }
     p.format = crate::model::FORMAT;
     crate::geom::sync::sync_geometries(p);
@@ -2499,8 +2525,24 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
             crate::model::FORMAT
         )];
     }
+    let mut renamed = Vec::new();
+    let mut n = rename_choice_labels_in_defs(&mut f.defs);
+    let targets = case_param_targets(&[], &f.defs);
+    for cp in f.choice_case_params.iter_mut() {
+        if let Some(t) = targets.get(cp.name.trim()) {
+            n += rename_case_labels(t, &mut cp.options, std::slice::from_mut(&mut cp.value));
+        }
+    }
+    let nl: usize = f.defs.iter_mut().map(|d| cfd_domain_lattice(&mut d.components)).sum();
+    if n + nl > 0 {
+        renamed.push(format!("{} choice value(s) renamed to the current labels", n + nl));
+    }
     if f.model_format == crate::model::FORMAT {
-        return Vec::new();
+        return renamed;
+    }
+    if f.model_format == 3 {
+        f.model_format = crate::model::FORMAT;
+        return renamed;
     }
     let cases = crate::model::CaseSetup {
         cases: vec![crate::model::Case { name: "Case 1".into(), active: true }],
@@ -2543,7 +2585,7 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
         next_geom_id,
         ..Project::default()
     };
-    let mut log = Vec::new();
+    let mut log = renamed;
     migrate_defs(&mut tmp, &mut log);
     crate::geom::sync::sync_geometries(&mut tmp);
     crate::subassembly::sync_instances(&mut tmp);
@@ -2551,6 +2593,190 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
     f.geometries = tmp.geometries;
     f.model_format = crate::model::FORMAT;
     log
+}
+
+/// Choice values whose label changed after format 4: (kind, attribute, old label, new label).
+/// * `fvm_flow_2d` `hybrid`: the hybrid RANS-LES choice is named after its shielding function (the earlier
+///   labels carried the name of a commercial product), the earliest one included.
+/// * `fvm_twofluid_2d` `bubble`: the subcooling bubble-diameter law is named after its source paper.
+/// * `mag_core` `material`: the core presets named after a manufacturer's grade or trade name are named by material
+///   class.
+/// * `el_saturable_inductor` / `el_solenoid` `material`: the ferrite preset named after a manufacturer's grade is
+///   "MnZn power ferrite".
+/// * `ctl_life_bearing` `life_mod`: the life-modification factor is the user's `a_life`, no longer named after a standard.
+const RENAMED_CHOICE_LABELS: &[(&str, &str, &str, &str)] = &[
+    ("fvm_flow_2d", "hybrid", "SBES (DDES shielding)", "DDES shielding"),
+    ("fvm_flow_2d", "hybrid", "SBES (hybrid RANS-LES)", "DDES shielding"),
+    ("fvm_twofluid_2d", "bubble", "From the subcooling (Fluent 14-527)", "From the subcooling (Kurul-Podowski)"),
+    ("mag_core", "material", "Silicon steel M19", "Non-oriented electrical steel (M19-class)"),
+    ("mag_core", "material", "M270-35A", "Non-oriented electrical steel (0.35 mm)"),
+    ("mag_core", "material", "Ferrite N87", "MnZn power ferrite"),
+    ("mag_core", "material", "Permendur 49", "Fe-49Co-2V alloy"),
+    ("el_saturable_inductor", "material", "Ferrite N87", "MnZn power ferrite"),
+    ("el_solenoid", "material", "Ferrite N87", "MnZn power ferrite"),
+    ("ctl_life_bearing", "life_mod", "Basic L10 (a_ISO = 1)", "Basic L10"),
+    ("ctl_life_bearing", "life_mod", "Modified L10m (a1 · a_ISO)", "Modified L10m (a1 · a_life)"),
+];
+
+/// The (kind, attribute) pairs that attribute `key` of a component of kind `kind` (an instance of subassembly
+/// definition `sub` when that is set) stands for: the attribute itself, or the attributes inside the definition that
+/// the exposed parameter is bound to (followed through nested instances).
+fn attribute_targets(subs: &[crate::subassembly::SubDef], kind: &str, sub: &Option<crate::subassembly::SubRef>, key: &str) -> Vec<(String, String)> {
+    fn through(subs: &[crate::subassembly::SubDef], def: &str, key: &str, depth: u8, out: &mut Vec<(String, String)>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(d) = subs.iter().find(|d| d.name == def) else { return };
+        let Some(sp) = d.params.iter().find(|sp| sp.name == key) else { return };
+        for t in &sp.targets {
+            let Some(c) = d.components.iter().find(|c| c.id == t.comp) else { continue };
+            match &c.sub {
+                Some(r) => through(subs, &r.def, &t.key, depth + 1, out),
+                None => out.push((c.kind.clone(), t.key.clone())),
+            }
+        }
+    }
+    match sub {
+        Some(r) => {
+            let mut out = vec![];
+            through(subs, &r.def, key, 0, &mut out);
+            out
+        }
+        None => vec![(kind.to_string(), key.to_string())],
+    }
+}
+
+/// The new label of `value` when [`RENAMED_CHOICE_LABELS`] renames it for one of the attributes `targets`.
+fn renamed_label(targets: &[(String, String)], value: &str) -> Option<&'static str> {
+    RENAMED_CHOICE_LABELS
+        .iter()
+        .find(|(kind, key, old, _)| *old == value && targets.iter().any(|(k, a)| k.as_str() == *kind && a.as_str() == *key))
+        .map(|e| e.3)
+}
+
+/// Applies [`RENAMED_CHOICE_LABELS`] to the stored choice values of `comps` (of a subassembly instance: the values of
+/// its exposed parameters). Returns the number of values changed.
+fn rename_choice_labels(comps: &mut [Component], subs: &[crate::subassembly::SubDef]) -> usize {
+    let mut n = 0;
+    for c in comps.iter_mut() {
+        let Component { kind, sub, params, .. } = c;
+        for (key, v) in params.iter_mut() {
+            if let Value::Choice(val) = v
+                && let Some(new) = renamed_label(&attribute_targets(subs, kind, sub, key), val)
+            {
+                *val = new.to_string();
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// For every case parameter name used as `[name]` by a dropdown attribute of `comps` (and of the components of the
+/// definitions `subs`): the (kind, attribute) pairs it drives.
+fn case_param_targets(comps: &[Component], subs: &[crate::subassembly::SubDef]) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    let mut out: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
+    for c in comps.iter().chain(subs.iter().flat_map(|d| d.components.iter())) {
+        for (key, v) in &c.params {
+            if let Value::Param(name) = v {
+                out.entry(name.trim().to_string()).or_default().extend(attribute_targets(subs, &c.kind, &c.sub, key));
+            }
+        }
+    }
+    out
+}
+
+/// Renames the options and values of a dropdown case parameter that drives `targets`; removes the duplicates the
+/// renaming makes in the options. Returns the number of strings changed.
+fn rename_case_labels(targets: &[(String, String)], options: &mut Vec<String>, values: &mut [String]) -> usize {
+    let mut n = 0;
+    for s in options.iter_mut().chain(values.iter_mut()) {
+        if let Some(new) = renamed_label(targets, s) {
+            *s = new.to_string();
+            n += 1;
+        }
+    }
+    let mut seen = HashSet::new();
+    options.retain(|s| seen.insert(s.clone()));
+    n
+}
+
+/// Applies [`RENAMED_CHOICE_LABELS`] to the subassembly definitions: their components and the defaults of their
+/// exposed parameters. Returns the number of values changed.
+fn rename_choice_labels_in_defs(subs: &mut [crate::subassembly::SubDef]) -> usize {
+    let mut n = 0;
+    let snapshot: Vec<crate::subassembly::SubDef> = subs.to_vec();
+    for d in subs.iter_mut() {
+        n += rename_choice_labels(&mut d.components, &snapshot);
+        let name = d.name.clone();
+        for sp in d.params.iter_mut() {
+            let targets: Vec<(String, String)> = sp
+                .targets
+                .iter()
+                .filter_map(|t| {
+                    let c = snapshot.iter().find(|s| s.name == name)?.components.iter().find(|c| c.id == t.comp)?;
+                    Some(attribute_targets(&snapshot, &c.kind, &c.sub, &t.key))
+                })
+                .flatten()
+                .collect();
+            if let Value::Choice(val) = &mut sp.default
+                && let Some(new) = renamed_label(&targets, val)
+            {
+                *val = new.to_string();
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Applies [`RENAMED_CHOICE_LABELS`] to the components, the subassembly definitions (components and parameter
+/// defaults) and the choice case parameters (their options and the value of every case) of the project. A case
+/// parameter is renamed only for the attributes it drives, so that the same label of another kind is left alone.
+fn renamed_choice_labels(p: &mut Project, log: &mut Vec<String>) {
+    let targets = case_param_targets(&p.components, &p.subs);
+    let mut n = rename_choice_labels(&mut p.components, &p.subs);
+    n += rename_choice_labels_in_defs(&mut p.subs);
+    for cp in p.cases.choice_params.iter_mut() {
+        if let Some(t) = targets.get(cp.name.trim()) {
+            n += rename_case_labels(t, &mut cp.options, &mut cp.values);
+        }
+    }
+    if n > 0 {
+        log.push(format!("{n} choice value(s) renamed to the current labels"));
+    }
+}
+
+/// `cfd_domain`: the separate `lattice` attribute became a choice of `dim` ("3D (D3Q27)"). `D3Q27` selects that
+/// choice unless a 2D set was chosen; the attribute is removed. Idempotent, and applied to every format (the
+/// per-component upgrade below only sees files older than format 3). Returns the number of components changed.
+fn cfd_domain_lattice(comps: &mut [Component]) -> usize {
+    let mut n = 0;
+    for c in comps.iter_mut().filter(|c| c.kind == "cfd_domain") {
+        if let Some(lat) = take(c, "lattice") {
+            if s(&Some(lat)) == "D3Q27" {
+                let dim = s(&c.params.get("dim").cloned());
+                if dim.is_empty() || dim == "3D (D3Q19)" {
+                    c.params.insert("dim".into(), Value::Choice("3D (D3Q27)".into()));
+                }
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Upgrades that need no format bump: [`renamed_choice_labels`] and [`cfd_domain_lattice`], for the components and the
+/// subassembly definitions.
+fn format_independent_upgrades(p: &mut Project, log: &mut Vec<String>) {
+    let mut n = cfd_domain_lattice(&mut p.components);
+    for d in p.subs.iter_mut() {
+        n += cfd_domain_lattice(&mut d.components);
+    }
+    if n > 0 {
+        log.push(format!("{n} CFD domain(s): the 'lattice' attribute was merged into the 'dim' choice"));
+    }
+    renamed_choice_labels(p, log);
 }
 
 /// Renames attribute `old` of the components of kind `kind` to `new` and multiplies its value by `scale` (a change

@@ -26,8 +26,7 @@ fn sphere_stokes_drag_d3q27() {
         0.0,
         0.0,
         &[
-            ("dim", ch("3D (D3Q19)")),
-            ("lattice", ch("D3Q27")),
+            ("dim", ch("3D (D3Q27)")),
             ("cells", i((nl * cpd) as i64)),
             ("u_inf", f(FnSpec::Const { v: u })),
             ("u_ref", n(u)),

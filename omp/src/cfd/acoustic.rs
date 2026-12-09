@@ -666,7 +666,7 @@ mod tests {
     }
 
     /// The propeller example: 10 in two-blade propeller at 6000 rpm, thrust and torque of the CFD run,
-    /// twelve annuli with an illustrative load distribution (prototype rotor_noise_proto.py).
+    /// twelve annuli with an illustrative load distribution (checked against an independent Python calculation).
     fn example_rotor() -> (RotorSource, f64) {
         let (r_tip, r_hub, nb) = (0.127, 0.015, 12);
         let w = (r_tip - r_hub) / nb as f64;
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn far_field_matches_gutin_and_thickness() {
-        // compact FW-H in the time domain at 100 m against the closed-form far field (prototype: 9e-6)
+        // compact FW-H in the time domain at 100 m against the closed-form far field (independent Python calculation: 9e-6)
         // loading and thickness separately: their phase difference is 90° only up to O(1/kr) (0.1° here)
         let (rs, w) = example_rotor();
         let (mut lo, mut th) = (rs.clone(), rs.clone());
@@ -714,7 +714,7 @@ mod tests {
             }
         }
         let f = rs.far_field(w, 100.0, 100f64.to_radians(), 4);
-        // prototype values (peak Pa at 100 m): BPF1 loading 2.0103e-4, thickness 9.376e-5
+        // independent Python values (peak Pa at 100 m): BPF1 loading 2.0103e-4, thickness 9.376e-5
         assert!((f[0] - 2.010305e-4f64.hypot(9.375932e-5)).abs() < 1e-8);
     }
 
@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn spectral_convergence_and_near_field() {
         let (rs, w) = example_rotor();
-        // 1 m: near-field terms raise BPF1 by 10 % over the far-field formula (prototype: ratio 1.1043, loading only)
+        // 1 m: near-field terms raise BPF1 by 10 % over the far-field formula (Python calculation: ratio 1.1043, loading only)
         let mut lo = rs.clone();
         for e in &mut lo.elems {
             e.volume = 0.0;
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn equivalent_sources_reproduce_time_domain_field() {
-        // complex field of the monopole rings against the compact FW-H (prototype: 1e-4 at 1 m, 3e-3 at 0.25 m)
+        // complex field of the monopole rings against the compact FW-H (Python calculation: 1e-4 at 1 m, 3e-3 at 0.25 m)
         let (mut rs, w) = example_rotor();
         rs.phase = 0.3;
         for (x, tol) in [(obs(1.0, 100.0), 1e-3), (obs(1.0, 30.0), 1e-3), (obs(0.3, 60.0), 2e-3)] {

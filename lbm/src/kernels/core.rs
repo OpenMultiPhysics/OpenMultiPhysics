@@ -1,14 +1,14 @@
-//! Clean-room CubeCL hydrodynamic LBM kernels (`D2Q9`, `D3Q19`, `D3Q27`) using
+//! CubeCL hydrodynamic LBM kernels (`D2Q9`, `D3Q19`, `D3Q27`) using
 //! in-place Esoteric Pull streaming, `FP32`/`FP16S` storage, Guo forcing,
 //! Ladd moving bounce-back, and optional Smagorinsky–Lilly LES.
 //!
 //! Buffer layout on GPU (`N = nx * ny * nz`, linear cell index `n = (z * ny + y) * nx + x`):
 //! - `fi`: `Q * N` shifted DDF elements (`f32` or native `half::f16`), SoA `slot * N + n`,
 //!   with Esoteric Pull parity `t & 1`.
-//! - `flags`: `N` `u32` cell boundary/type bitmasks (`CELL_FLUID=0`, `TYPE_S=1`, `TYPE_E=2`, `TYPE_MS=3`).
-//! - `rho`: `N` `f32` macroscopic densities (or prescribed `rho_equil` on `TYPE_E`).
+//! - `flags`: `N` `u32` cell boundary/type bitmasks (`CELL_FLUID`, `CELL_SOLID`, `CELL_EQUIL`, `CELL_MOVING`; see `crate::flags`).
+//! - `rho`: `N` `f32` macroscopic densities (or prescribed `rho_equil` on `CELL_EQUIL`).
 //! - `u`: `3 * N` `f32` SoA velocity field (`ux` in `[0..N]`, `uy` in `[N..2N]`, `uz` in `[2N..3N]`;
-//!   `TYPE_S` holds wall velocity `u_w`, `TYPE_E` holds prescribed far-field velocity).
+//!   `CELL_SOLID` holds wall velocity `u_w`, `CELL_EQUIL` holds prescribed far-field velocity).
 //! - `f_field`: `3 * N` `f32` SoA per-cell body force (`fx`, `fy`, `fz`).
 //!
 //! References:
@@ -30,7 +30,10 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, is_fluid_or_ms, is_solid};
+use crate::flags::{
+    CELL_FLUID, POROUS_MASK, POROUS_SHIFT, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID, is_fluid_or_moving,
+    is_solid,
+};
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::les;
@@ -42,6 +45,193 @@ use crate::lattice::{
 pub const LATTICE_D2Q9: u32 = 0;
 pub const LATTICE_D3Q19: u32 = 1;
 pub const LATTICE_D3Q27: u32 = 2;
+
+/// Number of `f32` entries per porous/fan blockage box in the device table
+/// `[c1, c2, fx_fan, fy_fan, fz_fan, kf, fhat_x, fhat_y, fhat_z]`.
+pub const POROUS_STRIDE: usize = 9;
+
+/// Non-Newtonian Carreau–Yasuda rheology configuration in lattice units (`RHEOLOGY` command).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RheologyCfg {
+    pub enabled: bool,
+    /// Zero-shear kinematic viscosity `\nu_0` [cells^2 / step].
+    pub nu0: f32,
+    /// Infinite-shear kinematic viscosity `\nu_\infty` [cells^2 / step].
+    pub nu_inf: f32,
+    /// Characteristic relaxation time `\lambda` [steps].
+    pub lambda: f32,
+    /// Power-law exponent `n` [-].
+    pub n: f32,
+    /// Yasuda transition parameter `a` [-].
+    pub a: f32,
+}
+
+impl Default for RheologyCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nu0: 0.0,
+            nu_inf: 0.0,
+            lambda: 0.0,
+            n: 1.0,
+            a: 2.0,
+        }
+    }
+}
+
+/// Semi-implicit Darcy–Forchheimer + axial fan curve solver coupled cleanly with Guo forcing:
+///
+/// `\mathbf{F}_{\text{porous}}(\mathbf{u}) = -c_1\,\mathbf{u} - c_2\,|\mathbf{u}|\,\mathbf{u} + \mathbf{f}_{\text{fan}} - k_f\,(\mathbf{u}\cdot\hat{\mathbf{f}})\,|\mathbf{u}\cdot\hat{\mathbf{f}}|\,\hat{\mathbf{f}}`.
+///
+/// Substituting into Guo's velocity identity `\rho\,\mathbf{u} = \mathbf{j}^* + \tfrac{1}{2}(\mathbf{F}_0 + \mathbf{F}_{\text{porous}})`
+/// yields unconditional stability for arbitrary drag magnitudes (`c1`, `c2`, `kf >= 0`) and returns
+/// `(ux, uy, uz, fx_tot, fy_tot, fz_tot)` where `fx_tot = 2 * (rho * ux - jx_star)`.
+#[cube]
+pub fn solve_porous_guo(
+    flag: u32,
+    rho: f32,
+    jx_star: f32,
+    jy_star: f32,
+    jz_star: f32,
+    fx0: f32,
+    fy0: f32,
+    fz0: f32,
+    porous_tab: &[f32],
+) -> (f32, f32, f32, f32, f32, f32) {
+    let pid = (flag & comptime!(POROUS_MASK)) >> comptime!(POROUS_SHIFT);
+    if pid == 0u32 {
+        let inv_r = 1.0_f32 / rho;
+        let ux = (jx_star + 0.5_f32 * fx0) * inv_r;
+        let uy = (jy_star + 0.5_f32 * fy0) * inv_r;
+        let uz = (jz_star + 0.5_f32 * fz0) * inv_r;
+        (ux, uy, uz, fx0, fy0, fz0)
+    } else {
+        let base = ((pid - 1u32) as usize) * comptime!(POROUS_STRIDE);
+        let c1 = porous_tab[base];
+        let c2 = porous_tab[base + 1usize];
+        let fx_fan = porous_tab[base + 2usize];
+        let fy_fan = porous_tab[base + 3usize];
+        let fz_fan = porous_tab[base + 4usize];
+        let kf = porous_tab[base + 5usize];
+        let fhx = porous_tab[base + 6usize];
+        let fhy = porous_tab[base + 7usize];
+        let fhz = porous_tab[base + 8usize];
+
+        let mx = jx_star + 0.5_f32 * (fx0 + fx_fan);
+        let my = jy_star + 0.5_f32 * (fy0 + fy_fan);
+        let mz = jz_star + 0.5_f32 * (fz0 + fz_fan);
+        let m_norm = (mx * mx + my * my + mz * mz).sqrt();
+        let b = rho + 0.5_f32 * c1;
+        let a = 0.5_f32 * c2;
+        let mut u_mag = if m_norm > 0.0_f32 {
+            let disc = b * b + 4.0_f32 * a * m_norm;
+            (2.0_f32 * m_norm) / (b + disc.sqrt())
+        } else {
+            0.0_f32
+        };
+
+        let mut ux = 0.0_f32;
+        let mut uy = 0.0_f32;
+        let mut uz = 0.0_f32;
+        if kf > 0.0_f32 {
+            let m_par = mx * fhx + my * fhy + mz * fhz;
+            let px = mx - m_par * fhx;
+            let py = my - m_par * fhy;
+            let pz = mz - m_par * fhz;
+            let m_par_abs = m_par.abs();
+            let par_sgn = if m_par >= 0.0_f32 { 1.0_f32 } else { -1.0_f32 };
+
+            #[unroll]
+            for _it in 0usize..3usize {
+                let s_iso = b + a * u_mag;
+                let upx = px / s_iso;
+                let upy = py / s_iso;
+                let upz = pz / s_iso;
+                let u_par_abs = if m_par_abs > 0.0_f32 {
+                    let disc_p = s_iso * s_iso + 2.0_f32 * kf * m_par_abs;
+                    (2.0_f32 * m_par_abs) / (s_iso + disc_p.sqrt())
+                } else {
+                    0.0_f32
+                };
+                let u_par = par_sgn * u_par_abs;
+                ux = upx + u_par * fhx;
+                uy = upy + u_par * fhy;
+                uz = upz + u_par * fhz;
+                u_mag = (ux * ux + uy * uy + uz * uz).sqrt();
+            }
+        } else {
+            let s_iso = b + a * u_mag;
+            let inv_s = 1.0_f32 / s_iso;
+            ux = mx * inv_s;
+            uy = my * inv_s;
+            uz = mz * inv_s;
+        }
+
+        let fx_tot = 2.0_f32 * (rho * ux - jx_star);
+        let fy_tot = 2.0_f32 * (rho * uy - jy_star);
+        let fz_tot = 2.0_f32 * (rho * uz - jz_star);
+        (ux, uy, uz, fx_tot, fy_tot, fz_tot)
+    }
+}
+
+/// Host reference solver mirroring [`solve_porous_guo`] for verification tests.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_porous_guo_host(
+    rho: f64,
+    j_star: [f64; 3],
+    f0: [f64; 3],
+    c1: f64,
+    c2: f64,
+    f_fan: [f64; 3],
+    kf: f64,
+    f_hat: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let m = [
+        j_star[0] + 0.5 * (f0[0] + f_fan[0]),
+        j_star[1] + 0.5 * (f0[1] + f_fan[1]),
+        j_star[2] + 0.5 * (f0[2] + f_fan[2]),
+    ];
+    let m_norm = f64::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    let b = rho + 0.5 * c1;
+    let a = 0.5 * c2;
+    let mut u_mag = if m_norm > 0.0 {
+        (2.0 * m_norm) / (b + f64::sqrt(b * b + 4.0 * a * m_norm))
+    } else {
+        0.0
+    };
+    let mut u = [0.0; 3];
+    if kf > 0.0 {
+        let m_par = m[0] * f_hat[0] + m[1] * f_hat[1] + m[2] * f_hat[2];
+        let p = [m[0] - m_par * f_hat[0], m[1] - m_par * f_hat[1], m[2] - m_par * f_hat[2]];
+        let m_par_abs = f64::abs(m_par);
+        let par_sgn = if m_par >= 0.0 { 1.0 } else { -1.0 };
+        for _ in 0..8 {
+            let s_iso = b + a * u_mag;
+            let u_par_abs = if m_par_abs > 0.0 {
+                (2.0 * m_par_abs) / (s_iso + f64::sqrt(s_iso * s_iso + 2.0 * kf * m_par_abs))
+            } else {
+                0.0
+            };
+            let u_par = par_sgn * u_par_abs;
+            for k in 0..3 {
+                u[k] = p[k] / s_iso + u_par * f_hat[k];
+            }
+            u_mag = f64::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        }
+    } else {
+        let s_iso = b + a * u_mag;
+        for k in 0..3 {
+            u[k] = m[k] / s_iso;
+        }
+    }
+    let f_tot = [
+        2.0 * (rho * u[0] - j_star[0]),
+        2.0 * (rho * u[1] - j_star[1]),
+        2.0 * (rho * u[2] - j_star[2]),
+    ];
+    (u, f_tot)
+}
 
 const MAX_SPEED_WORKGROUP: u32 = 256;
 const MAX_SPEED_MAX_GROUPS: u32 = 32768;
@@ -183,7 +373,7 @@ pub const fn lattice_w(code: u32, i: usize) -> f32 {
 }
 
 /// Esoteric Pull SoA slot index shared by both `load_ddf(..., t)` and `store_ddf(..., t)`
-/// (`docs/design/lbm_engine.md` §7.1; Lehmann 2022).
+/// (Lehmann 2022).
 #[inline]
 pub const fn esoteric_slot(i: usize, parity: bool) -> usize {
     if i == 0 {
@@ -262,7 +452,7 @@ pub(crate) fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F 
 }
 
 #[cube]
-pub(crate) fn compute_neighbors(
+pub(crate) fn lattice_neighbor_indices(
     x: u32,
     y: u32,
     z: u32,
@@ -314,7 +504,7 @@ pub(crate) fn compute_neighbors(
 }
 
 #[cube]
-pub(crate) fn compute_neighbors_linear(
+pub(crate) fn lattice_neighbor_indices_linear(
     cn: usize,
     nx: u32,
     ny: u32,
@@ -326,7 +516,7 @@ pub(crate) fn compute_neighbors_linear(
     let x = (cn % nx_u) as u32;
     let y = ((cn / nx_u) % ny_u) as u32;
     let z = (cn / (nx_u * ny_u)) as u32;
-    compute_neighbors(x, y, z, nx, ny, nz, lattice)
+    lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice)
 }
 
 #[cube]
@@ -347,10 +537,10 @@ pub(crate) fn calc_feq_shifted(
     w * rhom1 + (w * rho) * p0
 }
 
-/// Initializes all cells (`CELL_FLUID`, `TYPE_S`, `TYPE_E`) at `t = 0` outgoing Esoteric Pull
+/// Initializes all cells (`CELL_FLUID`, `CELL_SOLID`, `CELL_EQUIL`) at `t = 0` outgoing Esoteric Pull
 /// slots (`store_ddf(n, 0)`) so neighboring `load_ddf(m, 0)` recovers adjacent shifted equilibrium `\tilde{f}_i^{eq}`.
 #[cube(launch_unchecked)]
-pub fn init_equilibrium_kernel<F: Float>(
+pub fn seed_equilibrium_kernel<F: Float>(
     fi: &mut [F],
     rho: &[f32],
     u: &[f32],
@@ -373,7 +563,7 @@ pub fn init_equilibrium_kernel<F: Float>(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let r = rho[n];
     let r_m1 = r - 1.0_f32;
     let ux = u[n];
@@ -395,8 +585,8 @@ pub fn init_equilibrium_kernel<F: Float>(
     }
 }
 
-/// Writes `\tilde{f}_i^{eq}(\rho[n], u[n])` via `store_ddf(n, feq, t)` for all `TYPE_E` cells
-/// so neighbors pulling from `TYPE_E` at step `t` see updated prescribed equilibrium values.
+/// Writes `\tilde{f}_i^{eq}(\rho[n], u[n])` via `store_ddf(n, feq, t)` for all `CELL_EQUIL` cells
+/// so neighbors pulling from `CELL_EQUIL` at step `t` see updated prescribed equilibrium values.
 #[cube(launch_unchecked)]
 pub fn apply_boundary_equil_kernel<F: Float>(
     fi: &mut [F],
@@ -423,12 +613,12 @@ pub fn apply_boundary_equil_kernel<F: Float>(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
-    let bo = flags[n] & comptime!(TYPE_BO);
-    if bo != comptime!(TYPE_E) {
+    let bo = flags[n] & comptime!(MASK_BOUNDARY);
+    if bo != comptime!(CELL_EQUIL) {
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let r = rho[n];
     let r_m1 = r - 1.0_f32;
     let ux = u[n];
@@ -451,20 +641,26 @@ pub fn apply_boundary_equil_kernel<F: Float>(
 }
 
 /// Combined single-pass Esoteric Pull streaming + BGK-SRT collision + Guo forcing +
-/// Ladd moving bounce-back + optional Hou (1996) Smagorinsky LES + `TYPE_E` scatter.
+/// Ladd moving bounce-back + optional Hou (1996) Smagorinsky LES + `CELL_EQUIL` scatter.
 #[cube(launch_unchecked)]
-pub fn stream_collide_kernel<F: Float>(
+pub fn collide_and_stream_kernel<F: Float>(
     fi: &mut [F],
     flags: &[u32],
     rho_equil: &[f32],
     u: &[f32],
     f_field: &[f32],
     t_buf: &[f32],
+    porous_tab: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
     beta: f32,
     tau0: f32,
+    rheo_nu0: f32,
+    rheo_nu_inf: f32,
+    rheo_lambda: f32,
+    rheo_n: f32,
+    rheo_a: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -479,6 +675,8 @@ pub fn stream_collide_kernel<F: Float>(
     #[comptime] les: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] non_newtonian: bool,
+    #[comptime] has_porous: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -496,16 +694,17 @@ pub fn stream_collide_kernel<F: Float>(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
-    let bo = flags[n] & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) {
+    let flag = flags[n];
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let next_parity = comptime!(!parity);
 
-    if bo == comptime!(TYPE_E) {
+    if bo == comptime!(CELL_EQUIL) {
         let r_eq = rho_equil[n];
         let r_eq_m1 = r_eq - 1.0_f32;
         let ux = u[n];
@@ -525,8 +724,8 @@ pub fn stream_collide_kernel<F: Float>(
             fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
         }
     } else {
-        // Load shifted incoming populations + Ladd moving-wall bounce-back term gated on `TYPE_MS`
-        // (maintained by `launch_update_moving_flags` after boundary/object updates).
+        // Load shifted incoming populations + Ladd moving-wall bounce-back term gated on `CELL_MOVING`
+        // (maintained by `launch_classify_moving_cells` after boundary/object updates).
         let mut f_in = Sequence::<f32>::new();
         let mut sum_f = 0.0_f32;
         let mut jx_star = 0.0_f32;
@@ -545,9 +744,9 @@ pub fn stream_collide_kernel<F: Float>(
             let w = comptime!(lattice_w(lattice, i));
 
             if comptime!(i > 0) {
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                         let uwx = u[nb_opp];
                         let uwy = u[n_cells + nb_opp];
                         let uwz = u[2usize * n_cells + nb_opp];
@@ -564,24 +763,34 @@ pub fn stream_collide_kernel<F: Float>(
         }
 
         let rho = 1.0_f32 + sum_f;
-        let mut fx_tot = f_field[n];
-        let mut fy_tot = f_field[n_cells + n];
-        let mut fz_tot = f_field[2usize * n_cells + n];
+        let mut fx0 = f_field[n];
+        let mut fy0 = f_field[n_cells + n];
+        let mut fz0 = f_field[2usize * n_cells + n];
         if comptime!(thermal) {
-            // OMP Alteration 2: Boussinesq buoyancy replaces constant f_vol with -f_vol * beta * (T - 1).
+            // Boussinesq buoyancy (Krüger et al. 2017, ch. 8): the constant body force f_vol becomes
+            // -f_vol * beta * (T - 1).
             let dt_b = t_buf[n] - 1.0_f32;
-            fx_tot -= fx_vol * beta * dt_b;
-            fy_tot -= fy_vol * beta * dt_b;
-            fz_tot -= fz_vol * beta * dt_b;
+            fx0 -= fx_vol * beta * dt_b;
+            fy0 -= fy_vol * beta * dt_b;
+            fz0 -= fz_vol * beta * dt_b;
         } else {
-            fx_tot += fx_vol;
-            fy_tot += fy_vol;
-            fz_tot += fz_vol;
+            fx0 += fx_vol;
+            fy0 += fy_vol;
+            fz0 += fz_vol;
         }
-        let inv_rho = 1.0_f32 / rho;
-        let ux = (jx_star + 0.5_f32 * fx_tot) * inv_rho;
-        let uy = (jy_star + 0.5_f32 * fy_tot) * inv_rho;
-        let uz = (jz_star + 0.5_f32 * fz_tot) * inv_rho;
+        let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
+            solve_porous_guo(flag, rho, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
+        } else {
+            let inv_rho = 1.0_f32 / rho;
+            (
+                (jx_star + 0.5_f32 * fx0) * inv_rho,
+                (jy_star + 0.5_f32 * fy0) * inv_rho,
+                (jz_star + 0.5_f32 * fz0) * inv_rho,
+                fx0,
+                fy0,
+                fz0,
+            )
+        };
         let u2 = ux * ux + uy * uy + uz * uz;
 
         let mut feq = Sequence::<f32>::new();
@@ -602,7 +811,7 @@ pub fn stream_collide_kernel<F: Float>(
             let feq_i = calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
             feq.push(feq_i);
 
-            if comptime!(les) {
+            if comptime!(les || non_newtonian) {
                 let fneq = fi_val - feq_i;
                 pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * fneq;
                 pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
@@ -613,7 +822,7 @@ pub fn stream_collide_kernel<F: Float>(
             }
         }
 
-        let omega_eff = if comptime!(les) {
+        let omega_eff = if comptime!(les || non_newtonian) {
             // Guo forcing second-moment correction: +0.5 * (u_a F_b + u_b F_a)
             pi_xx += ux * fx_tot;
             pi_yy += uy * fy_tot;
@@ -621,11 +830,30 @@ pub fn stream_collide_kernel<F: Float>(
             pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
             pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
             pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
-            let pi_norm_sq = pi_xx * pi_xx
+            let pi_norm = (pi_xx * pi_xx
                 + pi_yy * pi_yy
                 + pi_zz * pi_zz
-                + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz);
-            les::omega_smagorinsky(tau0, rho, pi_norm_sq.sqrt())
+                + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
+                .sqrt();
+            let tau_mol = if comptime!(non_newtonian) {
+                les::tau_carreau_yasuda(
+                    rheo_nu0,
+                    rheo_nu_inf,
+                    rheo_lambda,
+                    rheo_n,
+                    rheo_a,
+                    rho,
+                    pi_norm,
+                )
+            } else {
+                tau0
+            };
+            let tau_eff = if comptime!(les) {
+                les::tau_smagorinsky(tau_mol, rho, pi_norm).clamp(0.51_f32, 5.0_f32)
+            } else {
+                tau_mol
+            };
+            1.0_f32 / tau_eff
         } else {
             1.0_f32 / tau0
         };
@@ -654,15 +882,16 @@ pub fn stream_collide_kernel<F: Float>(
 }
 
 /// Recomputes macroscopic `rho[n]` and Guo-corrected `u[n]` at step `t` for fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`), leaving `TYPE_S` wall velocities and `TYPE_E` far-field states untouched.
+/// (`CELL_FLUID` / `CELL_MOVING`), leaving `CELL_SOLID` wall velocities and `CELL_EQUIL` far-field states untouched.
 #[cube(launch_unchecked)]
-pub fn update_fields_kernel<F: Float>(
+pub fn macroscopic_update_kernel<F: Float>(
     fi: &[F],
     flags: &[u32],
     rho: &mut [f32],
     u: &mut [f32],
     f_field: &[f32],
     t_buf: &[f32],
+    porous_tab: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
@@ -680,6 +909,7 @@ pub fn update_fields_kernel<F: Float>(
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] thermal: bool,
+    #[comptime] has_porous: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -697,12 +927,13 @@ pub fn update_fields_kernel<F: Float>(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
-    let bo = flags[n] & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) || bo == comptime!(TYPE_E) {
+    let flag = flags[n];
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) || bo == comptime!(CELL_EQUIL) {
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let mut sum_f = 0.0_f32;
     let mut jx_star = 0.0_f32;
@@ -721,9 +952,9 @@ pub fn update_fields_kernel<F: Float>(
         let w = comptime!(lattice_w(lattice, i));
 
         if comptime!(i > 0) {
-            if bo == comptime!(TYPE_MS) {
+            if bo == comptime!(CELL_MOVING) {
                 let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                     let uwx = u[nb_opp];
                     let uwy = u[n_cells + nb_opp];
                     let uwz = u[2usize * n_cells + nb_opp];
@@ -739,29 +970,41 @@ pub fn update_fields_kernel<F: Float>(
     }
 
     let r = 1.0_f32 + sum_f;
-    let mut fx_tot = f_field[n];
-    let mut fy_tot = f_field[n_cells + n];
-    let mut fz_tot = f_field[2usize * n_cells + n];
+    let mut fx0 = f_field[n];
+    let mut fy0 = f_field[n_cells + n];
+    let mut fz0 = f_field[2usize * n_cells + n];
     if comptime!(thermal) {
         let dt_b = t_buf[n] - 1.0_f32;
-        fx_tot -= fx_vol * beta * dt_b;
-        fy_tot -= fy_vol * beta * dt_b;
-        fz_tot -= fz_vol * beta * dt_b;
+        fx0 -= fx_vol * beta * dt_b;
+        fy0 -= fy_vol * beta * dt_b;
+        fz0 -= fz_vol * beta * dt_b;
     } else {
-        fx_tot += fx_vol;
-        fy_tot += fy_vol;
-        fz_tot += fz_vol;
+        fx0 += fx_vol;
+        fy0 += fy_vol;
+        fz0 += fz_vol;
     }
-    let inv_r = 1.0_f32 / r;
+    let (ux, uy, uz, _, _, _) = if comptime!(has_porous) {
+        solve_porous_guo(flag, r, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
+    } else {
+        let inv_r = 1.0_f32 / r;
+        (
+            (jx_star + 0.5_f32 * fx0) * inv_r,
+            (jy_star + 0.5_f32 * fy0) * inv_r,
+            (jz_star + 0.5_f32 * fz0) * inv_r,
+            fx0,
+            fy0,
+            fz0,
+        )
+    };
 
     rho[n] = r;
-    u[n] = (jx_star + 0.5_f32 * fx_tot) * inv_r;
-    u[n_cells + n] = (jy_star + 0.5_f32 * fy_tot) * inv_r;
-    u[2usize * n_cells + n] = (jz_star + 0.5_f32 * fz_tot) * inv_r;
+    u[n] = ux;
+    u[n_cells + n] = uy;
+    u[2usize * n_cells + n] = uz;
 }
 
 /// Workgroup `u32` IEEE-754 bit-max reduction for `u_sq = ux^2 + uy^2 + uz^2` over fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`). Non-finite or negative patterns map to `0x7FC0_0000` (quiet NaN),
+/// (`CELL_FLUID` / `CELL_MOVING`). Non-finite or negative patterns map to `0x7FC0_0000` (quiet NaN),
 /// which outranks every finite non-negative `f32` under unsigned `u32` ordering.
 #[cube(launch_unchecked)]
 pub fn max_speed_sq_kernel(
@@ -804,8 +1047,8 @@ pub fn max_speed_sq_kernel(
         } else {
             tid
         };
-        let bo = flags[idx] & comptime!(TYPE_BO);
-        if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
+        let bo = flags[idx] & comptime!(MASK_BOUNDARY);
+        if bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING) {
             let ux = u[idx];
             let uy = u[n_cells + idx];
             let uz = u[2usize * n_cells + idx];
@@ -853,7 +1096,7 @@ pub fn max_speed_sq_kernel(
 }
 
 /// Initializes DDF buffer `fi` to shifted equilibrium `\tilde{f}_i^{eq}(\rho, u)` at `t = 0`.
-pub fn launch_init_equilibrium(
+pub fn launch_seed_equilibrium(
     client: &Client,
     cfg: CoreLaunchCfg,
     fi: &Handle,
@@ -870,7 +1113,7 @@ pub fn launch_init_equilibrium(
     let (cube_count, cube_dim) = cell_dispatch(cfg);
     unsafe {
         if cfg.fp16s {
-            init_equilibrium_kernel::launch_unchecked::<f16>(
+            seed_equilibrium_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
@@ -884,7 +1127,7 @@ pub fn launch_init_equilibrium(
                 true,
             );
         } else {
-            init_equilibrium_kernel::launch_unchecked::<f32>(
+            seed_equilibrium_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
@@ -901,7 +1144,7 @@ pub fn launch_init_equilibrium(
     }
 }
 
-/// Re-scatters shifted equilibrium `\tilde{f}_i^{eq}(\rho, u)` from all `TYPE_E` cells at
+/// Re-scatters shifted equilibrium `\tilde{f}_i^{eq}(\rho, u)` from all `CELL_EQUIL` cells at
 /// Esoteric Pull parity `t` so fluid neighbors pulling at step `t` see updated `BOUNDARY`/`FARFIELD`.
 pub fn launch_apply_boundary_equil(
     client: &Client,
@@ -958,10 +1201,9 @@ pub fn launch_apply_boundary_equil(
 }
 
 /// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
-/// (`Esoteric Pull` parity `t & 1`), optionally replacing constant volume force `f_vol` with
-/// Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+/// with optional thermal Boussinesq coupling, Carreau–Yasuda rheology, and porous/fan blockage.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_stream_collide_ext_sub(
+pub fn launch_collide_and_stream_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -971,6 +1213,8 @@ pub fn launch_stream_collide_ext_sub(
     u: &Handle,
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -989,10 +1233,14 @@ pub fn launch_stream_collide_ext_sub(
         Some((t_buf, beta)) => (t_buf, beta, true),
         None => (f_field, 0.0_f32, false),
     };
+    let (porous_handle, porous_len, has_porous) = match porous {
+        Some((h, len)) if len > 0 => (h, len, true),
+        _ => (rho_equil, 1usize, false),
+    };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
-            stream_collide_kernel::launch_unchecked::<f16>(
+            collide_and_stream_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1002,11 +1250,17 @@ pub fn launch_stream_collide_ext_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1021,9 +1275,11 @@ pub fn launch_stream_collide_ext_sub(
                 cfg.les,
                 parity,
                 thermal_on,
+                rheo.enabled,
+                has_porous,
             );
         } else {
-            stream_collide_kernel::launch_unchecked::<f32>(
+            collide_and_stream_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1033,11 +1289,17 @@ pub fn launch_stream_collide_ext_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1052,16 +1314,81 @@ pub fn launch_stream_collide_ext_sub(
                 cfg.les,
                 parity,
                 thermal_on,
+                rheo.enabled,
+                has_porous,
             );
         }
     }
 }
 
+/// Full-grid version of [`launch_collide_and_stream_opts_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_collide_and_stream_opts_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho_equil,
+        u,
+        f_field,
+        thermal,
+        rheo,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
+/// (`Esoteric Pull` parity `t & 1`), optionally replacing constant volume force `f_vol` with
+/// Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_ext_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    ibox: InteriorBox,
+) {
+    launch_collide_and_stream_opts_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho_equil,
+        u,
+        f_field,
+        thermal,
+        RheologyCfg::default(),
+        None,
+        ibox,
+    );
+}
+
 /// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`),
 /// optionally replacing constant volume force `f_vol` with Boussinesq thermal buoyancy
-/// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (OMP Alteration 2).
+/// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (Boussinesq buoyancy, Krüger et al. 2017, ch. 8).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_stream_collide_ext(
+pub fn launch_collide_and_stream_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1072,7 +1399,7 @@ pub fn launch_stream_collide_ext(
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
 ) {
-    launch_stream_collide_ext_sub(
+    launch_collide_and_stream_ext_sub(
         client,
         cfg,
         t,
@@ -1087,7 +1414,7 @@ pub fn launch_stream_collide_ext(
 }
 
 /// Dispatches one non-thermal LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`).
-pub fn launch_stream_collide(
+pub fn launch_collide_and_stream(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1097,13 +1424,12 @@ pub fn launch_stream_collide(
     u: &Handle,
     f_field: &Handle,
 ) {
-    launch_stream_collide_ext(client, cfg, t, fi, flags, rho_equil, u, f_field, None);
+    launch_collide_and_stream_ext(client, cfg, t, fi, flags, rho_equil, u, f_field, None);
 }
 
-/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells inside `ibox` at step `t`,
-/// optionally applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+/// Recomputes macroscopic `rho` and Guo/porous-corrected `u` for fluid cells inside `ibox`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_update_fields_ext_sub(
+pub fn launch_macroscopic_update_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1113,6 +1439,7 @@ pub fn launch_update_fields_ext_sub(
     u: &Handle,
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
+    porous: Option<(&Handle, usize)>,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -1131,10 +1458,14 @@ pub fn launch_update_fields_ext_sub(
         Some((t_buf, beta)) => (t_buf, beta, true),
         None => (f_field, 0.0_f32, false),
     };
+    let (porous_handle, porous_len, has_porous) = match porous {
+        Some((h, len)) if len > 0 => (h, len, true),
+        _ => (rho, 1usize, false),
+    };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
-            update_fields_kernel::launch_unchecked::<f16>(
+            macroscopic_update_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1144,6 +1475,7 @@ pub fn launch_update_fields_ext_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
@@ -1161,9 +1493,10 @@ pub fn launch_update_fields_ext_sub(
                 true,
                 parity,
                 thermal_on,
+                has_porous,
             );
         } else {
-            update_fields_kernel::launch_unchecked::<f32>(
+            macroscopic_update_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1173,6 +1506,7 @@ pub fn launch_update_fields_ext_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
@@ -1190,15 +1524,75 @@ pub fn launch_update_fields_ext_sub(
                 false,
                 parity,
                 thermal_on,
+                has_porous,
             );
         }
     }
 }
 
+/// Full-grid version of [`launch_macroscopic_update_opts_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_macroscopic_update_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_macroscopic_update_opts_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        thermal,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells inside `ibox` at step `t`,
+/// optionally applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_macroscopic_update_ext_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    ibox: InteriorBox,
+) {
+    launch_macroscopic_update_opts_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        thermal,
+        None,
+        ibox,
+    );
+}
+
 /// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`, optionally
 /// applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_update_fields_ext(
+pub fn launch_macroscopic_update_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1209,7 +1603,7 @@ pub fn launch_update_fields_ext(
     f_field: &Handle,
     thermal: Option<(&Handle, f32)>,
 ) {
-    launch_update_fields_ext_sub(
+    launch_macroscopic_update_ext_sub(
         client,
         cfg,
         t,
@@ -1224,7 +1618,7 @@ pub fn launch_update_fields_ext(
 }
 
 /// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`.
-pub fn launch_update_fields(
+pub fn launch_macroscopic_update(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1234,10 +1628,10 @@ pub fn launch_update_fields(
     u: &Handle,
     f_field: &Handle,
 ) {
-    launch_update_fields_ext(client, cfg, t, fi, flags, rho, u, f_field, None);
+    launch_macroscopic_update_ext(client, cfg, t, fi, flags, rho, u, f_field, None);
 }
 
-/// Computes `max |u|` on host over fluid cells (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN`
+/// Computes `max |u|` on host over fluid cells (`CELL_FLUID` / `CELL_MOVING`), returning `f32::NAN`
 /// if any fluid cell's `rho` or `u` is non-finite.
 pub fn compute_max_speed_host(rho: &[f32], u: &[f32], flags: &[u32]) -> f32 {
     let n_cells = flags.len();
@@ -1249,7 +1643,7 @@ pub fn compute_max_speed_host(rho: &[f32], u: &[f32], flags: &[u32]) -> f32 {
 
     let mut max_sq = 0.0_f32;
     for (n, &flag) in flags.iter().enumerate() {
-        if !is_fluid_or_ms(flag) {
+        if !is_fluid_or_moving(flag) {
             continue;
         }
         let r = rho[n];
@@ -1353,7 +1747,7 @@ pub fn decode_max_speed_sq_bits(bits: u32) -> f32 {
 }
 
 /// Runs GPU workgroup bit-max reduction for `max (ux^2 + uy^2 + uz^2)` over fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
+/// (`CELL_FLUID` / `CELL_MOVING`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
 pub fn launch_max_speed_sq(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1555,7 +1949,7 @@ fn decode_fi_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
 /// returns `[fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]`.
 ///
 /// Assumes `rho` and `u` already hold the current Guo-corrected macroscopic fields from
-/// [`launch_update_fields`] at step `t`.
+/// [`launch_macroscopic_update`] at step `t`.
 pub fn host_compute_pool_budget(
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1598,7 +1992,7 @@ pub fn host_compute_pool_budget(
             for x in 0..nx {
                 let n = ((z as usize) * ny_u + (y as usize)) * nx_u + (x as usize);
                 let fc = flags[n];
-                let fluid = is_fluid_or_ms(fc);
+                let fluid = is_fluid_or_moving(fc);
                 let solid = is_solid(fc);
                 if !fluid && !solid {
                     continue;
@@ -1643,7 +2037,7 @@ pub fn host_compute_pool_budget(
                     let uwz = u[2 * n_cells + n] as f64;
                     for i in 1..q {
                         let s = j[opposite(i)];
-                        if !is_fluid_or_ms(flags[s]) {
+                        if !is_fluid_or_moving(flags[s]) {
                             continue;
                         }
                         let src_cell = j[load_neighbor_idx(i)];
@@ -1696,7 +2090,7 @@ mod tests {
 
     #[test]
     fn compute_max_speed_host_skips_solid_and_equil_and_propagates_nan() {
-        let flags = [CELL_FLUID, TYPE_S, TYPE_E, TYPE_MS];
+        let flags = [CELL_FLUID, CELL_SOLID, CELL_EQUIL, CELL_MOVING];
         let rho = [1.0, 1.0, 1.0, 1.0];
         let u = [
             0.03, 0.99, 0.50, 0.00, // ux
@@ -1783,6 +2177,33 @@ mod tests {
                     kind.name()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn porous_guo_solver_matches_implicit_darcy_forchheimer_fan_equation() {
+        let rho = 1.02;
+        let j_star = [0.05, -0.02, 0.01];
+        let f0 = [1e-4, 0.0, 0.0];
+        let c1 = 12.5;
+        let c2 = 4.0;
+        let f_fan = [0.008, 0.002, 0.0];
+        let fnrm = f64::sqrt(f_fan[0] * f_fan[0] + f_fan[1] * f_fan[1]);
+        let f_hat = [f_fan[0] / fnrm, f_fan[1] / fnrm, 0.0];
+        let kf = 2.5;
+        let (u, f_tot) = solve_porous_guo_host(rho, j_star, f0, c1, c2, f_fan, kf, f_hat);
+
+        let umag = f64::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        let upar = u[0] * f_hat[0] + u[1] * f_hat[1] + u[2] * f_hat[2];
+        for k in 0..3 {
+            let expected_f = f0[k]
+                + f_fan[k]
+                - c1 * u[k]
+                - c2 * umag * u[k]
+                - kf * upar * f64::abs(upar) * f_hat[k];
+            let guo_u = (j_star[k] + 0.5 * expected_f) / rho;
+            assert!(f64::abs(u[k] - guo_u) < 1e-10, "axis {k}: {} vs {guo_u}", u[k]);
+            assert!(f64::abs(f_tot[k] - expected_f) < 1e-9);
         }
     }
 }

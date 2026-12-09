@@ -1,4 +1,4 @@
-//! Multi-GPU and intra-GPU `MultiDomainRuntime` orchestration (`docs/design/lbm_engine.md` §11).
+//! Multi-GPU and intra-GPU `MultiDomainRuntime` orchestration.
 //!
 //! Coordinates per-subdomain GPU buffer allocation (`SubDomainGpu`), halo finalization,
 //! sequential `X -> Y -> Z` DDF and slab exchanges (`HaloExchanger`), deterministic `0..S-1`
@@ -12,7 +12,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::domain::decomp::{
-    DomainGrid, MIN_SPLIT_INTERIOR, SubDomainSpec, plan_decomposition_ext,
+    DomainGrid, MIN_SPLIT_INTERIOR, SubDomainSpec, plan_decomposition_weighted_with_min_interior,
 };
 use crate::domain::exchanger::HaloExchanger;
 use crate::domain::halo::HaloPlan;
@@ -20,7 +20,7 @@ use crate::domain::reduce::{
     reduce_budget_vals, reduce_chem, reduce_fs_metrics, reduce_heat, reduce_ibm_enclosed,
     reduce_ibm_force_torque, reduce_max_speed, reduce_obj_forces, reduce_scal, reduce_trange,
 };
-use crate::flags::{FS_GAS, FS_INTERFACE, FS_MASK, TYPE_BO, TYPE_E, TYPE_S, is_fluid_or_ms, is_solid};
+use crate::flags::{FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_SOLID, is_fluid_or_moving, is_solid};
 use crate::fp16s::decode_fp16s_bits;
 use crate::gpu::DeviceCapabilities;
 use crate::gpu::devices::DeviceInfo;
@@ -41,15 +41,16 @@ use crate::host::thermal::{
     ThermalState, compute_heat_and_trange, kahan_fold_pairs, shell_ramp_temperature,
 };
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, decode_max_speed_sq_bits, enqueue_max_speed_sq_sub, esoteric_slot,
-    launch_apply_boundary_equil, launch_init_equilibrium, launch_probe_sample,
-    launch_stream_collide_ext_sub, launch_update_fields_ext_sub, launch_vforce_delta,
-    load_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, RheologyCfg, decode_max_speed_sq_bits, enqueue_max_speed_sq_sub,
+    esoteric_slot, launch_apply_boundary_equil, launch_seed_equilibrium, launch_probe_sample,
+    launch_collide_and_stream_ext_sub, launch_collide_and_stream_opts_sub, launch_macroscopic_update_ext_sub,
+    launch_macroscopic_update_opts_sub, launch_vforce_delta, load_neighbor_idx,
 };
 use crate::kernels::freesurf::{
-    eval_fs_metrics_sub, launch_fs_convert_mark_sub, launch_fs_curvature_sub, launch_fs_finalize_sub,
-    launch_fs_mass_exchange_sub, launch_fs_mass_redist_sub, launch_fs_repair_demote_and_init_sub,
-    launch_fs_repair_flags_sub, launch_fs_stream_collide_sub,
+    eval_fs_metrics_sub, launch_fs_convert_mark_sub, launch_fs_curvature_contact_sub,
+    launch_fs_curvature_sub, launch_fs_finalize_sub, launch_fs_mass_flux_wall_sub,
+    launch_fs_mass_redist_sub, launch_fs_repair_demote_and_init_sub, launch_fs_repair_flags_sub,
+    launch_fs_collide_and_stream_opts_sub, launch_fs_collide_and_stream_sub, launch_fs_wave_bc_sub,
 };
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub,
@@ -67,12 +68,13 @@ use crate::kernels::particles::{
     launch_particles_couple_stokes, launch_particles_remove_forces,
 };
 use crate::kernels::thermal::{
-    ThermalLaunchCfg, launch_stream_collide_thermal_sub, launch_thermal_apply_boundary_equil,
-    launch_thermal_init_equil, launch_thermal_update_t_sub,
+    ThermalLaunchCfg, launch_compute_frozen_omega_t_sub, launch_collide_and_stream_thermal_opts_sub,
+    launch_collide_and_stream_thermal_sub, launch_thermal_apply_boundary_equil,
+    launch_thermal_init_equil, launch_thermal_collide_and_stream_opts_sub, launch_thermal_update_t_sub,
 };
 use crate::kernels::voxel::{
-    launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
-    launch_update_moving_flags_sub, launch_wall_dv,
+    launch_add_mass, launch_force_cells_ext, launch_pool_cells_ext, launch_refill,
+    launch_set_u_cells, launch_classify_moving_cells_sub, launch_wall_dv,
 };
 use crate::lattice::D3Q27_Q;
 
@@ -189,6 +191,9 @@ pub struct SubDomainGpu {
     pub ibms: BTreeMap<(i32, [i32; 3]), SubIbmGpu>,
     pub particles: BTreeMap<u16, SubParticleGpu>,
     pub rest_acc: Option<SubRestAccumulator>,
+    pub porous_tab: Option<Handle>,
+    pub porous_len: usize,
+    pub omega_t_frozen: Option<Handle>,
 }
 
 /// Saved IBM partition metadata and force history for one `(id, ws)` entry (`SAVE`/`RESTORE`).
@@ -256,7 +261,8 @@ pub fn closed_outer_mask_for(
 }
 
 /// Finalizes `grid` at `START` after `SCALARS` and `IBM` setup have determined the required
-/// halo width `h` (`2` default, `ceil(ibm.cfg.h) + 1` for two-sided IBM).
+/// halo width `h` (`2` default, `ceil(ibm.cfg.h) + 1` for two-sided IBM), preserving the
+/// per-device throughput weights and validating each sub-domain against its own device caps.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_grid_for_start(
     initial_grid: &DomainGrid,
@@ -265,6 +271,7 @@ pub fn finalize_grid_for_start(
     device_count: usize,
     explicit_split: Option<[u32; 3]>,
     caps: &[DeviceCapabilities],
+    device_weights: Option<&[f64]>,
     scalars_on: bool,
     ibm: &IbmState,
 ) -> Result<DomainGrid, String> {
@@ -274,6 +281,16 @@ pub fn finalize_grid_for_start(
 
     let thermal_q = thermal.then(|| cfg.lattice.thermal_counterpart().q());
     let h = required_halo_width(scalars_on, ibm);
+    let min_interior = (2 * h).max(MIN_SPLIT_INTERIOR);
+    let weights_opt = device_weights.or_else(|| {
+        (!initial_grid.device_weights.is_empty()).then_some(initial_grid.device_weights.as_slice())
+    });
+    let per_device_caps: Vec<(u64, u64)> = caps
+        .iter()
+        .map(|c| (c.max_storage_buffer_binding_size, c.max_buffer_size))
+        .collect();
+    let per_caps_opt = (per_device_caps.len() == device_count).then_some(per_device_caps.as_slice());
+
     let mut grid = if h == initial_grid.halo_width {
         initial_grid.clone()
     } else {
@@ -284,7 +301,7 @@ pub fn finalize_grid_for_start(
             .unwrap_or(0);
         let min_buffer = caps.iter().map(|c| c.max_buffer_size).min().unwrap_or(0);
         let base_split = explicit_split.or(Some(initial_grid.split));
-        let mut replanned = plan_decomposition_ext(
+        let mut replanned = plan_decomposition_weighted_with_min_interior(
             cfg.nx,
             cfg.ny,
             cfg.nz,
@@ -296,24 +313,20 @@ pub fn finalize_grid_for_start(
             min_binding,
             min_buffer,
             thermal_q,
+            weights_opt,
+            per_caps_opt,
+            min_interior,
         )?;
         if h > 2 {
-            widen_grid_halo(&mut replanned, cfg, thermal, h, min_binding, min_buffer)?;
+            widen_grid_halo(&mut replanned, cfg, thermal, h, caps)?;
         }
         replanned
     };
 
     if h > 2 && grid.halo_width != h {
-        let min_binding = caps
-            .iter()
-            .map(|c| c.max_storage_buffer_binding_size)
-            .min()
-            .unwrap_or(0);
-        let min_buffer = caps.iter().map(|c| c.max_buffer_size).min().unwrap_or(0);
-        widen_grid_halo(&mut grid, cfg, thermal, h, min_binding, min_buffer)?;
+        widen_grid_halo(&mut grid, cfg, thermal, h, caps)?;
     }
 
-    let min_interior = (2 * h).max(MIN_SPLIT_INTERIOR);
     for (ax, name) in [(0_usize, 'X'), (1_usize, 'Y'), (2_usize, 'Z')] {
         if grid.split[ax] > 1 {
             for sub in &grid.subdomains {
@@ -345,17 +358,23 @@ fn widen_grid_halo(
     cfg: CoreLaunchCfg,
     thermal: bool,
     h: u32,
-    min_binding: u64,
-    max_buffer: u64,
+    caps: &[DeviceCapabilities],
 ) -> Result<(), String> {
     grid.halo_width = h;
     let q = cfg.lattice.q() as u64;
     let tq = cfg.lattice.thermal_counterpart().q() as u64;
     let ddf_bytes = if cfg.fp16s { 2_u64 } else { 4_u64 };
-    let cap_raw = match (min_binding > 0, max_buffer > 0) {
-        (true, true) => Some(min_binding.min(max_buffer)),
-        (true, false) => Some(min_binding),
-        (false, true) => Some(max_buffer),
+
+    let min_binding = caps
+        .iter()
+        .map(|c| c.max_storage_buffer_binding_size)
+        .min()
+        .unwrap_or(0);
+    let min_buffer = caps.iter().map(|c| c.max_buffer_size).min().unwrap_or(0);
+    let eff_cap = |bind: u64, buf: u64| match (bind > 0, buf > 0) {
+        (true, true) => Some(bind.min(buf)),
+        (true, false) => Some(bind),
+        (false, true) => Some(buf),
         (false, false) => None,
     };
 
@@ -371,14 +390,17 @@ fn widen_grid_halo(
                 sub.sid
             ));
         }
+        let cap_raw = match caps.get(sub.device_slot) {
+            Some(c) => eff_cap(c.max_storage_buffer_binding_size, c.max_buffer_size),
+            None => eff_cap(min_binding, min_buffer),
+        };
         if let Some(cap) = cap_raw {
             let gi_bytes = if thermal { tq * n_pad * 4 } else { 0 };
             let max_buf = (q * n_pad * ddf_bytes).max(n_pad * 12).max(gi_bytes);
-            let safe_cap = (cap as f64 * 0.9) as u64;
-            if max_buf > safe_cap {
+            if max_buf.saturating_mul(10) > cap.saturating_mul(9) {
                 return Err(format!(
-                    "START: widened halo H={h} sub-domain {} buffer ({max_buf} B) exceeds 90% limit ({safe_cap} B)",
-                    sub.sid
+                    "START: widened halo H={h} sub-domain {} (device slot {}) buffer ({max_buf} B) exceeds 90% limit ({cap} B)",
+                    sub.sid, sub.device_slot
                 ));
             }
         }
@@ -516,6 +538,9 @@ impl MultiDomainRuntime {
                     ibms: BTreeMap::new(),
                     particles: BTreeMap::new(),
                     rest_acc: None,
+                    porous_tab: None,
+                    porous_len: 0,
+                    omega_t_frozen: None,
                 }
             }))
             .map_err(|_| format!("START: GPU allocation panicked on sub-domain {}", spec.sid))?;
@@ -537,7 +562,7 @@ impl MultiDomainRuntime {
             migrated_ibm: BTreeMap::new(),
         };
 
-        // Fill initial halos for macroscopic buffers before init_equilibrium.
+        // Fill initial halos for macroscopic buffers before seed_equilibrium.
         rt.swap_flags_halo(clients, h)?;
         rt.swap_rho_halo(clients, h)?;
         rt.swap_u_halo(clients, h)?;
@@ -553,8 +578,8 @@ impl MultiDomainRuntime {
         for sub in &rt.subs {
             let client = &clients[sub.spec.device_slot];
             let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-            run_kernel("launch_init_equilibrium", || {
-                launch_init_equilibrium(client, sub.ccfg, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+            run_kernel("launch_seed_equilibrium", || {
+                launch_seed_equilibrium(client, sub.ccfg, &sub.fi, &sub.flags, &sub.rho, &sub.u);
             })?;
             run_kernel("launch_apply_boundary_equil", || {
                 launch_apply_boundary_equil(
@@ -591,8 +616,8 @@ impl MultiDomainRuntime {
 
         for sub in &rt.subs {
             let client = &clients[sub.spec.device_slot];
-            run_kernel("launch_update_moving_flags_sub", || {
-                launch_update_moving_flags_sub(client, sub.ccfg, &sub.flags, &sub.u, sub.ibox);
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(client, sub.ccfg, &sub.flags, &sub.u, sub.ibox);
             })?;
         }
         rt.swap_flags_halo(clients, h)?;
@@ -624,8 +649,8 @@ impl MultiDomainRuntime {
                     }
                 }
                 let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
-                run_kernel("launch_update_fields_ext_sub", || {
-                    launch_update_fields_ext_sub(
+                run_kernel("launch_macroscopic_update_ext_sub", || {
+                    launch_macroscopic_update_ext_sub(
                         client,
                         sub.ccfg,
                         0,
@@ -926,9 +951,23 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
-    /// Runs one coupled collision + DDF halo exchange step at `t_cur` across all sub-domains.
+    /// Uploads packed porous/fan coefficients onto all sub-domains (or clears when `tab` is empty).
+    pub fn sync_porous_table(&mut self, clients: &[Client], tab: &[f32]) {
+        for sub in &mut self.subs {
+            if tab.is_empty() {
+                sub.porous_tab = None;
+                sub.porous_len = 0;
+            } else {
+                let client = &clients[sub.spec.device_slot];
+                sub.porous_tab = Some(HostStaging::upload_slice(client, tab));
+                sub.porous_len = tab.len();
+            }
+        }
+    }
+
+    /// Syncs `rho`/`u` at `t_flow` and precomputes frozen LES thermal collision frequencies if needed.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_collide_and_exchange(
+    pub fn enter_frozen_flow(
         &mut self,
         clients: &[Client],
         cfg: CoreLaunchCfg,
@@ -936,12 +975,119 @@ impl MultiDomainRuntime {
         beta: f32,
         thermal: bool,
         has_moving_thermal: bool,
+        t_t: u64,
+        t_flow: u64,
+        rheo: RheologyCfg,
+    ) -> Result<(), String> {
+        self.post_step_update_split(
+            clients,
+            cfg,
+            alpha,
+            beta,
+            thermal,
+            has_moving_thermal,
+            t_t,
+            t_flow,
+            false,
+            true,
+        )?;
+        if thermal && cfg.les {
+            for sub in &mut self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let n_pad = sub.spec.padded_cells() as usize;
+                let h_om = if let Some(ref existing) = sub.omega_t_frozen {
+                    existing.clone()
+                } else {
+                    let h = HostStaging::upload_slice(client, &vec![0.0_f32; n_pad]);
+                    sub.omega_t_frozen = Some(h.clone());
+                    h
+                };
+                let mut sub_cfg = sub.ccfg;
+                sub_cfg.f_vol = cfg.f_vol;
+                let tcfg = ThermalLaunchCfg::from_core(sub_cfg, alpha);
+                run_kernel("launch_compute_frozen_omega_t_sub", || {
+                    launch_compute_frozen_omega_t_sub(
+                        client,
+                        sub_cfg,
+                        tcfg,
+                        t_flow,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.rho,
+                        &sub.u,
+                        &h_om,
+                        rheo,
+                        sub.ibox,
+                    );
+                })?;
+            }
+            self.sync_all_clients(clients)?;
+        }
+        Ok(())
+    }
+
+    /// Advances only thermal populations `gi` across all sub-domains using the frozen `u` field.
+    pub fn step_thermal_only_and_exchange(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        has_moving_thermal: bool,
+        t_cur: u64,
+    ) -> Result<(), String> {
+        for sub in &self.subs {
+            let Some(ref gi) = sub.gi else { continue };
+            let Some(ref th) = sub.t_buf else { continue };
+            let client = &clients[sub.spec.device_slot];
+            let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+            let t_fr = if has_moving_thermal {
+                sub.t_frozen.as_ref()
+            } else {
+                None
+            };
+            run_kernel("launch_thermal_collide_and_stream_opts_sub(frozen)", || {
+                launch_thermal_collide_and_stream_opts_sub(
+                    client,
+                    tcfg,
+                    t_cur,
+                    gi,
+                    &sub.flags,
+                    th,
+                    t_fr,
+                    &sub.u,
+                    sub.omega_t_frozen.as_ref(),
+                    cfg.les,
+                    sub.ibox,
+                );
+            })?;
+        }
+        // Only swap thermal DDF halo (`gi`), keeping momentum DDF (`fi`) untouched.
+        let gi_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.gi.clone()).collect();
+        if gi_hs.len() == self.subs.len() {
+            self.exchanger
+                .exchange_ddf_gi(clients, &self.grid, &gi_hs, !matches!(cfg.lattice, crate::lattice::LatticeKind::D2Q9), t_cur + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one coupled collision + DDF halo exchange step at `t_cur` with optional rheology & porous boxes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_collide_and_exchange_opts(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        has_moving_thermal: bool,
+        rheo: RheologyCfg,
         t_cur: u64,
     ) -> Result<(), String> {
         for sub in &self.subs {
             let client = &clients[sub.spec.device_slot];
             let mut sub_cfg = sub.ccfg;
             sub_cfg.f_vol = cfg.f_vol;
+            let porous = sub.porous_tab.as_ref().map(|h| (h, sub.porous_len));
             if thermal {
                 let tcfg = ThermalLaunchCfg::from_core(sub_cfg, alpha);
                 let gi = sub.gi.as_ref().expect("thermal gi");
@@ -951,8 +1097,8 @@ impl MultiDomainRuntime {
                 } else {
                     None
                 };
-                run_kernel("launch_stream_collide_thermal_sub", || {
-                    launch_stream_collide_thermal_sub(
+                run_kernel("launch_collide_and_stream_thermal_opts_sub", || {
+                    launch_collide_and_stream_thermal_opts_sub(
                         client,
                         sub_cfg,
                         tcfg,
@@ -966,12 +1112,14 @@ impl MultiDomainRuntime {
                         &sub.u,
                         &sub.f_field,
                         beta,
+                        rheo,
+                        porous,
                         sub.ibox,
                     );
                 })?;
             } else {
-                run_kernel("launch_stream_collide_ext_sub", || {
-                    launch_stream_collide_ext_sub(
+                run_kernel("launch_collide_and_stream_opts_sub", || {
+                    launch_collide_and_stream_opts_sub(
                         client,
                         sub_cfg,
                         t_cur,
@@ -981,6 +1129,8 @@ impl MultiDomainRuntime {
                         &sub.u,
                         &sub.f_field,
                         None,
+                        rheo,
+                        porous,
                         sub.ibox,
                     );
                 })?;
@@ -989,41 +1139,125 @@ impl MultiDomainRuntime {
         self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t_cur + 1)
     }
 
-    /// Runs one complete 8-step Volume-of-Fluid free-surface update + halo sweeps at `t_cur`.
+    /// Runs one coupled collision + DDF halo exchange step at `t_cur` across all sub-domains.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_freesurf_and_exchange(
+    pub fn step_collide_and_exchange(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        has_moving_thermal: bool,
+        t_cur: u64,
+    ) -> Result<(), String> {
+        self.step_collide_and_exchange_opts(
+            clients,
+            cfg,
+            alpha,
+            beta,
+            thermal,
+            has_moving_thermal,
+            RheologyCfg::default(),
+            t_cur,
+        )
+    }
+
+    /// Runs one complete 8-step Volume-of-Fluid free-surface update + halo sweeps with optional
+    /// wave-maker boundary profiles, wall contact angle, rheology, and porous boxes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_freesurf_and_exchange_opts(
         &mut self,
         clients: &[Client],
         caps: &[DeviceCapabilities],
         cfg: CoreLaunchCfg,
         sigma: f32,
+        contact_angle_deg: f32,
+        rheo: RheologyCfg,
+        wave_profiles: &[(u32, u32, i32, f32, f32, Vec<f32>)],
         t_cur: u64,
     ) -> Result<(), String> {
         let h = self.grid.halo_width;
+        let g_dims = self.grid.global;
+        if !wave_profiles.is_empty() {
+            for &(face, v_ax, v_sign, z_surf, g_lat, ref prof_uv) in wave_profiles {
+                let n_prof = g_dims[v_ax as usize];
+                for sub in &self.subs {
+                    let client = &clients[sub.spec.device_slot];
+                    let fs = sub.fs.as_ref().expect("fs buffers");
+                    let d_prof = HostStaging::upload_slice(client, prof_uv);
+                    let orig = [
+                        sub.spec.origin[0] as i32 - sub.spec.halo[0] as i32,
+                        sub.spec.origin[1] as i32 - sub.spec.halo[1] as i32,
+                        sub.spec.origin[2] as i32 - sub.spec.halo[2] as i32,
+                    ];
+                    run_kernel("launch_fs_wave_bc_sub", || {
+                        launch_fs_wave_bc_sub(
+                            client,
+                            sub.ccfg,
+                            t_cur,
+                            &sub.fi,
+                            &sub.flags,
+                            &sub.rho,
+                            &sub.u,
+                            &fs.phi,
+                            &fs.mass,
+                            &d_prof,
+                            n_prof,
+                            orig,
+                            g_dims,
+                            face,
+                            v_ax,
+                            v_sign,
+                            z_surf,
+                            g_lat,
+                            sub.ibox,
+                        );
+                    })?;
+                }
+            }
+            self.swap_flags_halo(clients, h)?;
+            self.swap_rho_halo(clients, 1)?;
+            self.swap_u_halo(clients, 1)?;
+            self.swap_fs_phi_halo(clients, h)?;
+            self.swap_fs_mass_halo(clients, 1)?;
+            self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, false, t_cur)?;
+        }
+
         for sub in &self.subs {
             let client = &clients[sub.spec.device_slot];
             let fs = sub.fs.as_ref().expect("fs buffers");
             let mut sub_cfg = sub.ccfg;
             sub_cfg.f_vol = cfg.f_vol;
+            let porous = sub.porous_tab.as_ref().map(|h| (h, sub.porous_len));
             if sigma > 0.0 {
-                run_kernel("launch_fs_curvature_sub", || {
-                    launch_fs_curvature_sub(client, sub_cfg, &sub.flags, &fs.phi, &fs.kappa, sub.ibox);
+                run_kernel("launch_fs_curvature_contact_sub", || {
+                    launch_fs_curvature_contact_sub(
+                        client,
+                        sub_cfg,
+                        &sub.flags,
+                        &fs.phi,
+                        &fs.kappa,
+                        contact_angle_deg,
+                        sub.ibox,
+                    );
                 })?;
             }
-            run_kernel("launch_fs_mass_exchange_sub", || {
-                launch_fs_mass_exchange_sub(
+            run_kernel("launch_fs_mass_flux_sub", || {
+                launch_fs_mass_flux_wall_sub(
                     client,
                     sub_cfg,
                     t_cur,
                     &sub.fi,
                     &sub.flags,
+                    Some(&sub.u),
                     &fs.phi,
                     &fs.mass,
                     sub.ibox,
                 );
             })?;
-            run_kernel("launch_fs_stream_collide_sub", || {
-                launch_fs_stream_collide_sub(
+            run_kernel("launch_fs_collide_and_stream_opts_sub", || {
+                launch_fs_collide_and_stream_opts_sub(
                     client,
                     sub_cfg,
                     t_cur,
@@ -1034,6 +1268,8 @@ impl MultiDomainRuntime {
                     &sub.u,
                     &sub.f_field,
                     &fs.kappa,
+                    rheo,
+                    porous,
                     sub.ibox,
                 );
             })?;
@@ -1159,6 +1395,28 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
+    /// Runs one complete 8-step Volume-of-Fluid free-surface update + halo sweeps at `t_cur`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_freesurf_and_exchange(
+        &mut self,
+        clients: &[Client],
+        caps: &[DeviceCapabilities],
+        cfg: CoreLaunchCfg,
+        sigma: f32,
+        t_cur: u64,
+    ) -> Result<(), String> {
+        self.step_freesurf_and_exchange_opts(
+            clients,
+            caps,
+            cfg,
+            sigma,
+            90.0,
+            RheologyCfg::default(),
+            &[],
+            t_cur,
+        )
+    }
+
     /// Computes global `(liquid_volume, liquid_mass, interface_area)` in deterministic `0..S-1` order.
     pub fn fs_eval_metrics(&self, clients: &[Client]) -> Result<(f64, f64, f64), String> {
         let mut per_dom = Vec::with_capacity(self.subs.len());
@@ -1180,7 +1438,7 @@ impl MultiDomainRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn post_step_update(
+    pub fn post_step_update_split(
         &mut self,
         clients: &[Client],
         cfg: CoreLaunchCfg,
@@ -1188,7 +1446,8 @@ impl MultiDomainRuntime {
         beta: f32,
         thermal: bool,
         has_moving_thermal: bool,
-        t_now: u64,
+        t_t: u64,
+        t_flow: u64,
         need_t: bool,
         need_fields: bool,
     ) -> Result<(), String> {
@@ -1207,7 +1466,7 @@ impl MultiDomainRuntime {
                         launch_thermal_update_t_sub(
                             &clients[sub.spec.device_slot],
                             tcfg,
-                            t_now,
+                            t_t,
                             gi,
                             &sub.flags,
                             th,
@@ -1225,17 +1484,19 @@ impl MultiDomainRuntime {
                 let mut sub_cfg = sub.ccfg;
                 sub_cfg.f_vol = cfg.f_vol;
                 let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
-                run_kernel("launch_update_fields_ext_sub", || {
-                    launch_update_fields_ext_sub(
+                let porous = sub.porous_tab.as_ref().map(|h| (h, sub.porous_len));
+                run_kernel("launch_macroscopic_update_opts_sub", || {
+                    launch_macroscopic_update_opts_sub(
                         &clients[sub.spec.device_slot],
                         sub_cfg,
-                        t_now,
+                        t_flow,
                         &sub.fi,
                         &sub.flags,
                         &sub.rho,
                         &sub.u,
                         &sub.f_field,
                         th_param,
+                        porous,
                         sub.ibox,
                     );
                 })?;
@@ -1244,6 +1505,33 @@ impl MultiDomainRuntime {
             self.swap_u_halo(clients, 1)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_step_update(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        has_moving_thermal: bool,
+        t_now: u64,
+        need_t: bool,
+        need_fields: bool,
+    ) -> Result<(), String> {
+        self.post_step_update_split(
+            clients,
+            cfg,
+            alpha,
+            beta,
+            thermal,
+            has_moving_thermal,
+            t_now,
+            t_now,
+            need_t,
+            need_fields,
+        )
     }
 
     pub fn apply_vforce_delta(
@@ -1401,8 +1689,8 @@ impl MultiDomainRuntime {
         }
         self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t)?;
         for sub in &self.subs {
-            run_kernel("launch_update_moving_flags_sub", || {
-                launch_update_moving_flags_sub(
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
                     &clients[sub.spec.device_slot],
                     sub.ccfg,
                     &sub.flags,
@@ -1428,24 +1716,54 @@ impl MultiDomainRuntime {
         farfield_cells: &[u32],
         u_ff: [f32; 3],
     ) -> Result<(), String> {
+        self.apply_farfield_updates(
+            clients,
+            cfg,
+            alpha,
+            beta,
+            thermal,
+            t,
+            &[(farfield_cells, u_ff)],
+        )
+    }
+
+    /// Like [`Self::apply_farfield_update`] for several groups of far-field cells with their own velocity
+    /// (one field update and one halo swap for all of them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_farfield_updates(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        t: u64,
+        groups: &[(&[u32], [f32; 3])],
+    ) -> Result<(), String> {
         self.post_step_update(clients, cfg, alpha, beta, thermal, false, t, false, true)?;
-        let grouped = group_global_cells_by_sub(&self.grid, farfield_cells);
-        for (sid, entries) in grouped.into_iter().enumerate() {
-            if entries.is_empty() {
+        let n_subs = self.subs.len();
+        let mut lcells: Vec<Vec<u32>> = vec![Vec::new(); n_subs];
+        let mut lvals: Vec<Vec<f32>> = vec![Vec::new(); n_subs];
+        for (cells, u_ff) in groups {
+            let grouped = group_global_cells_by_sub(&self.grid, cells);
+            for (sid, entries) in grouped.into_iter().enumerate() {
+                for (_, _, lc) in entries {
+                    lcells[sid].push(lc);
+                    lvals[sid].extend_from_slice(u_ff);
+                }
+            }
+        }
+        for sid in 0..n_subs {
+            if lcells[sid].is_empty() {
                 continue;
             }
             let sub = &self.subs[sid];
             let client = &clients[sub.spec.device_slot];
-            let mut lcells = Vec::with_capacity(entries.len());
-            let mut lvals = Vec::with_capacity(entries.len() * 3);
-            for (_, _, lc) in entries {
-                lcells.push(lc);
-                lvals.extend_from_slice(&u_ff);
-            }
-            let dc = HostStaging::upload_slice(client, &lcells);
-            let du = HostStaging::upload_slice(client, &lvals);
+            let dc = HostStaging::upload_slice(client, &lcells[sid]);
+            let du = HostStaging::upload_slice(client, &lvals[sid]);
+            let n_listed = lcells[sid].len() as u32;
             run_kernel("launch_set_u_cells", || {
-                launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, lcells.len() as u32);
+                launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, n_listed);
             })?;
         }
         self.swap_u_halo(clients, self.grid.halo_width)?;
@@ -1849,7 +2167,7 @@ impl MultiDomainRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn budget(
+    pub fn budget_split(
         &mut self,
         clients: &[Client],
         cfg: CoreLaunchCfg,
@@ -1858,12 +2176,14 @@ impl MultiDomainRuntime {
         thermal: bool,
         fs: bool,
         has_moving_thermal: bool,
+        frozen_flow: bool,
         thermal_state: &ThermalState,
         scalars: &ScalarsState,
         t: u64,
+        t_flow: u64,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
         if !fs {
-            self.post_step_update(
+            self.post_step_update_split(
                 clients,
                 cfg,
                 alpha,
@@ -1871,8 +2191,9 @@ impl MultiDomainRuntime {
                 thermal,
                 has_moving_thermal,
                 t,
+                t_flow,
                 thermal,
-                true,
+                !frozen_flow,
             )?;
         }
         self.swap_flags_halo(clients, 1)?;
@@ -1903,7 +2224,7 @@ impl MultiDomainRuntime {
             let h = compute_pool_budget_sub(
                 sub.ccfg,
                 sub.ibox,
-                t,
+                t_flow,
                 &raw_fi[sid],
                 u32::from_bytes(&raw_fl[sid]),
                 f32::from_bytes(&raw_rh[sid]),
@@ -1931,8 +2252,8 @@ impl MultiDomainRuntime {
                 let mut th_sum = 0.0_f64;
                 let mut int_cells = Vec::with_capacity(sub.spec.interior_cells() as usize);
                 for_each_interior_local(&sub.spec, |nl| {
-                    let bo = flags_pad[nl] & TYPE_BO;
-                    if bo != TYPE_S && bo != TYPE_E {
+                    let bo = flags_pad[nl] & MASK_BOUNDARY;
+                    if bo != CELL_SOLID && bo != CELL_EQUIL {
                         th_sum += t_pad[nl] as f64;
                     }
                     int_cells.push(nl as u32);
@@ -1987,7 +2308,7 @@ impl MultiDomainRuntime {
                 let sc_pad = f32::from_bytes(&raw_sc[sid]);
                 let mut inv = vec![0.0_f64; nsc];
                 for_each_interior_local(&sub.spec, |nl| {
-                    if is_fluid_or_ms(flags_pad[nl]) {
+                    if is_fluid_or_moving(flags_pad[nl]) {
                         let rf = rho_pad[nl] as f64;
                         for k in 0..nsc {
                             inv[k] += rf * (sc_pad[k * n_pad + nl] as f64);
@@ -2002,6 +2323,36 @@ impl MultiDomainRuntime {
         };
 
         Ok((vals, scal_budget))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn budget(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        alpha: f32,
+        beta: f32,
+        thermal: bool,
+        fs: bool,
+        has_moving_thermal: bool,
+        thermal_state: &ThermalState,
+        scalars: &ScalarsState,
+        t: u64,
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
+        self.budget_split(
+            clients,
+            cfg,
+            alpha,
+            beta,
+            thermal,
+            fs,
+            has_moving_thermal,
+            false,
+            thermal_state,
+            scalars,
+            t,
+            t,
+        )
     }
 
     // ---- Rigid / Resting Objects & Moving-Solid Re-voxelization -------------------------------
@@ -2048,14 +2399,16 @@ impl MultiDomainRuntime {
             let d_fx = HostStaging::upload_slice(client, &zeros);
             let d_fy = HostStaging::upload_slice(client, &zeros);
             let d_fz = HostStaging::upload_slice(client, &zeros);
-            run_kernel("launch_force_cells(moving_sub)", || {
-                launch_force_cells(
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(moving_sub)", || {
+                launch_force_cells_ext(
                     client,
                     sub.ccfg,
                     t_now,
                     &sub.fi,
                     &sub.flags,
                     &sub.u,
+                    fs_phi,
                     &d_cells,
                     n as u32,
                     &d_fx,
@@ -2170,14 +2523,16 @@ impl MultiDomainRuntime {
                 continue;
             }
             let client = &clients[sub.spec.device_slot];
-            run_kernel("launch_force_cells(rest_sub)", || {
-                launch_force_cells(
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(rest_sub)", || {
+                launch_force_cells_ext(
                     client,
                     sub.ccfg,
                     t_now,
                     &sub.fi,
                     &sub.flags,
                     &sub.u,
+                    fs_phi,
                     &acc.cells_handle,
                     acc.total_cells,
                     &acc.fx_handle,
@@ -2383,8 +2738,8 @@ impl MultiDomainRuntime {
         }
 
         for sub in &self.subs {
-            run_kernel("launch_update_moving_flags_sub", || {
-                launch_update_moving_flags_sub(
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
                     &clients[sub.spec.device_slot],
                     sub.ccfg,
                     &sub.flags,
@@ -2432,8 +2787,8 @@ impl MultiDomainRuntime {
         }
 
         for sub in &self.subs {
-            run_kernel("launch_update_moving_flags_sub", || {
-                launch_update_moving_flags_sub(
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
                     &clients[sub.spec.device_slot],
                     sub.ccfg,
                     &sub.flags,
@@ -2477,14 +2832,16 @@ impl MultiDomainRuntime {
             let nl = lcells.len();
             let d_cl = HostStaging::upload_slice(client, &lcells);
             let d_pool = HostStaging::upload_slice(client, &vec![0.0_f32; 4 * nl]);
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
             run_kernel("launch_pool_cells(before_sub)", || {
-                launch_pool_cells(
+                launch_pool_cells_ext(
                     client,
                     sub.ccfg,
                     t,
                     &sub.fi,
                     &sub.flags,
                     &sub.u,
+                    fs_phi,
                     &d_cl,
                     nl as u32,
                     &d_pool,
@@ -2785,8 +3142,8 @@ impl MultiDomainRuntime {
         }
 
         for sub in &self.subs {
-            run_kernel("launch_update_moving_flags_sub", || {
-                launch_update_moving_flags_sub(
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
                     &clients[sub.spec.device_slot],
                     sub.ccfg,
                     &sub.flags,
@@ -2816,14 +3173,16 @@ impl MultiDomainRuntime {
             let d_cl = snap.d_cl_subs[sid].as_ref().unwrap();
             let d_pool = snap.d_pool_subs[sid].as_ref().unwrap();
             let nl = entries.len() as u32;
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
             run_kernel("launch_pool_cells(after_sub)", || {
-                launch_pool_cells(
+                launch_pool_cells_ext(
                     client,
                     sub.ccfg,
                     t,
                     &sub.fi,
                     &sub.flags,
                     &sub.u,
+                    fs_phi,
                     d_cl,
                     nl,
                     d_pool,
@@ -2861,6 +3220,70 @@ impl MultiDomainRuntime {
             }
         }
         Ok((pa, ta))
+    }
+
+    /// Reads global `phi` and `mass` fields across all free-surface subdomains.
+    pub fn read_fs_phi_mass(&self, clients: &[Client]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let g_dims = self.grid.global;
+        let n_global = (g_dims[0] as usize) * (g_dims[1] as usize) * (g_dims[2] as usize);
+        let mut phi_g = vec![0.0_f32; n_global];
+        let mut mass_g = vec![0.0_f32; n_global];
+        let p_hs: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.phi.clone()))
+            .collect();
+        let m_hs: Vec<Handle> = self
+            .subs
+            .iter()
+            .filter_map(|s| s.fs.as_ref().map(|fs| fs.mass.clone()))
+            .collect();
+        if p_hs.len() == self.subs.len() {
+            let raw_p = self.read_handles_batched(clients, &p_hs)?;
+            let raw_m = self.read_handles_batched(clients, &m_hs)?;
+            for (sid, sub) in self.subs.iter().enumerate() {
+                scatter_interior_into(f32::from_bytes(&raw_p[sid]), &sub.spec, &mut phi_g, g_dims, 1);
+                scatter_interior_into(f32::from_bytes(&raw_m[sid]), &sub.spec, &mut mass_g, g_dims, 1);
+            }
+        }
+        Ok((phi_g, mass_g))
+    }
+
+    /// Writes sparse global `(gc, phi, mass)` entries to owning subdomains and refreshes FS halos.
+    pub fn write_fs_phi_mass_entries(
+        &mut self,
+        clients: &[Client],
+        entries: &[(u32, f32, f32)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let g_dims = self.grid.global;
+        let mut by_sub: BTreeMap<usize, Vec<(u32, f32, f32)>> = BTreeMap::new();
+        for &(gc, p, m) in entries {
+            let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+            let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+            let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+            by_sub.entry(sid).or_default().push((lc, p, m));
+        }
+        for (sid, list) in by_sub {
+            let sub = &self.subs[sid];
+            let Some(ref fs) = sub.fs else { continue };
+            let client = &clients[sub.spec.device_slot];
+            let mut phi_pad: Vec<f32> = HostStaging::read_typed(client, fs.phi.clone())?;
+            let mut mass_pad: Vec<f32> = HostStaging::read_typed(client, fs.mass.clone())?;
+            for (lc, p, m) in list {
+                let lu = lc as usize;
+                phi_pad[lu] = p;
+                mass_pad[lu] = m;
+            }
+            HostStaging::write_bytes(client, &fs.phi, bytemuck::cast_slice(&phi_pad));
+            HostStaging::write_bytes(client, &fs.mass, bytemuck::cast_slice(&mass_pad));
+        }
+        let h = self.grid.halo_width;
+        self.swap_fs_phi_halo(clients, h)?;
+        self.swap_fs_mass_halo(clients, 1)?;
+        self.sync_all_clients(clients)
     }
 
     pub fn apply_add_mass_and_heat(
@@ -3408,12 +3831,14 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
-    pub fn sources_step(
+    pub fn sources_step_opts(
         &mut self,
         clients: &[Client],
         alpha: f32,
         thermal: bool,
+        frozen_flow: bool,
         t_now: u64,
+        t_flow: u64,
         scalars: &mut ScalarsState,
     ) -> Result<(), String> {
         let need_sync = {
@@ -3535,18 +3960,20 @@ impl MultiDomainRuntime {
                 if sg.n_cells == 0 {
                     continue;
                 }
-                if let Some(ref dm_h) = sg.dm {
-                    run_kernel("launch_add_mass(source_sub)", || {
-                        launch_add_mass(
-                            client,
-                            sub.ccfg,
-                            t_now,
-                            &sub.fi,
-                            &sg.cells,
-                            dm_h,
-                            sg.n_cells,
-                        );
-                    })?;
+                if !frozen_flow {
+                    if let Some(ref dm_h) = sg.dm {
+                        run_kernel("launch_add_mass(source_sub)", || {
+                            launch_add_mass(
+                                client,
+                                sub.ccfg,
+                                t_flow,
+                                &sub.fi,
+                                &sg.cells,
+                                dm_h,
+                                sg.n_cells,
+                            );
+                        })?;
+                    }
                 }
                 if thermal {
                     if let (Some(dt_h), Some(gi)) = (&sg.d_t, &sub.gi) {
@@ -3569,13 +3996,25 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
+    pub fn sources_step(
+        &mut self,
+        clients: &[Client],
+        alpha: f32,
+        thermal: bool,
+        t_now: u64,
+        scalars: &mut ScalarsState,
+    ) -> Result<(), String> {
+        self.sources_step_opts(clients, alpha, thermal, false, t_now, t_now, scalars)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn sc_update(
+    pub fn sc_update_split(
         &mut self,
         clients: &[Client],
         caps: &[DeviceCapabilities],
         thermal: bool,
         t_now: u64,
+        t_flow: u64,
         scalars: &mut ScalarsState,
         react: &mut ReactState,
     ) -> Result<(), String> {
@@ -3590,7 +4029,7 @@ impl MultiDomainRuntime {
             let c_sub = launch_sc_mass_sub(
                 &clients[sub.spec.device_slot],
                 sub.ccfg,
-                t_now,
+                t_flow,
                 &sub.fi,
                 &sub.flags,
                 &sc.mcell,
@@ -3654,7 +4093,7 @@ impl MultiDomainRuntime {
                                 client,
                                 sub.ccfg,
                                 sc_cfg,
-                                t_now,
+                                t_flow,
                                 dt_sub,
                                 &sub.fi,
                                 &sub.flags,
@@ -3676,7 +4115,7 @@ impl MultiDomainRuntime {
                         client,
                         sub.ccfg,
                         sc_cfg,
-                        t_now,
+                        t_flow,
                         dt_sub,
                         &sub.fi,
                         &sub.flags,
@@ -3735,6 +4174,19 @@ impl MultiDomainRuntime {
             react.ran = true;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sc_update(
+        &mut self,
+        clients: &[Client],
+        caps: &[DeviceCapabilities],
+        thermal: bool,
+        t_now: u64,
+        scalars: &mut ScalarsState,
+        react: &mut ReactState,
+    ) -> Result<(), String> {
+        self.sc_update_split(clients, caps, thermal, t_now, t_now, scalars, react)
     }
 
     pub fn ch_build_gpu(&mut self, clients: &[Client], react: &mut ReactState) {
@@ -5189,7 +5641,7 @@ fn compute_pool_budget_sub(
             for x in (ibox.hx as i32)..((ibox.hx + ibox.inx) as i32) {
                 let n = ((z as usize) * ny_u + (y as usize)) * nx_u + (x as usize);
                 let fc = flags[n];
-                let fluid = is_fluid_or_ms(fc);
+                let fluid = is_fluid_or_moving(fc);
                 let solid = is_solid(fc);
                 if !fluid && !solid {
                     continue;
@@ -5254,7 +5706,7 @@ fn compute_pool_budget_sub(
                     let uwz = u[2 * n_cells + n] as f64;
                     for i in 1..q {
                         let s = j[opposite_dir(i)];
-                        if !is_fluid_or_ms(flags[s]) {
+                        if !is_fluid_or_moving(flags[s]) {
                             continue;
                         }
                         let src_cell = j[load_neighbor_idx(i)];

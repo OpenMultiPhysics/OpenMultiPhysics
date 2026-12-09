@@ -9,7 +9,7 @@
 //! * Free field (a rigid sphere of 0.02 m, far from the rotor, is the smallest obstacle the 3D model takes): the wave
 //!   based level at an observer outside the near field equals the direct Ffowcs Williams–Hawkings level of the rotor
 //!   within 0.5 dB at each of the four tones. The equivalent sources reproduce the compact FW-H field to about 1e-3
-//!   (0.01 dB, prototype and unit test of `equivalent_sources`), and the small sphere scatters about −60 dB below the
+//!   (0.01 dB, Python check and unit test of `equivalent_sources`), and the small sphere scatters about −60 dB below the
 //!   rotor's field (k·a ≤ 0.4); the wave based solution itself is exact for the sources (particular solutions).
 //! * On the rotor axis the steady-loading and thickness tones vanish (J_mB(0) = 0; the ring of sources has no
 //!   azimuthal order 0 component): the level there is more than 40 dB below the level at 100°, limited by the

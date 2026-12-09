@@ -334,17 +334,17 @@ pub fn build_volume_payload_with_phi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::{CELL_FLUID, TYPE_S};
+    use crate::flags::{CELL_FLUID, CELL_SOLID};
 
     #[test]
     fn field_payload_box_filter_handles_mixed_and_all_solid_blocks() {
         let (nx, ny, nz) = (4, 2, 1);
         let n_cells = 8;
         let mut flags = vec![CELL_FLUID; n_cells];
-        flags[0] = TYPE_S;
-        flags[1] = TYPE_S;
-        flags[4] = TYPE_S;
-        flags[5] = TYPE_S; // left 2x2 block is all solid
+        flags[0] = CELL_SOLID;
+        flags[1] = CELL_SOLID;
+        flags[4] = CELL_SOLID;
+        flags[5] = CELL_SOLID; // left 2x2 block is all solid
         let rho = vec![1.05_f32; n_cells];
         let mut u = vec![0.0_f32; 3 * n_cells];
         for i in 0..n_cells {
@@ -372,11 +372,11 @@ mod tests {
         let (nx, ny, nz) = (4, 2, 1);
         let n_cells = 8;
         let mut flags = vec![CELL_FLUID; n_cells];
-        flags[0] = TYPE_S;
-        flags[1] = TYPE_S;
-        flags[4] = TYPE_S;
-        flags[5] = TYPE_S; // left 2x2 block all solid
-        flags[2] = TYPE_S; // mixed right block: one solid, three fluid
+        flags[0] = CELL_SOLID;
+        flags[1] = CELL_SOLID;
+        flags[4] = CELL_SOLID;
+        flags[5] = CELL_SOLID; // left 2x2 block all solid
+        flags[2] = CELL_SOLID; // mixed right block: one solid, three fluid
         let rho = vec![1.0_f32; n_cells];
         let u = vec![0.0_f32; 3 * n_cells];
         let phi = vec![0.9, 0.9, 0.9, 0.8, 0.9, 0.9, 0.4, 0.6];

@@ -1,5 +1,5 @@
 //! Momentum of a free immersed-boundary body and the fluid outside it in a closed box (2D lattice, `omp-lbm` helper
-//! driven directly over its protocol, design note docs/design/cfd_fsi_implicit.md 4.1): a neutrally buoyant cylinder
+//! driven directly over its protocol; enclosed-fluid momentum as Kempe & Fröhlich 2012, JCP 231:3663): a neutrally buoyant cylinder
 //! (R = 6 cells, closed marker set, mode 4) starts at 0.05 cells per LBM step in fluid at rest (ν = 0.02) in a 96 × 96
 //! box that is periodic on all faces, coupled with the loads of the CFD domain: the structure gets the marker force
 //! of the call as an impulse (IBMT × n, spread over the study step) plus the change of the enclosed fluid's momentum

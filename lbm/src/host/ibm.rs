@@ -124,7 +124,7 @@ impl IbmState {
     }
 
     /// Parses/validates `IBM id n cx cy cz vx vy vz wx wy wz mode` + `n * 10 f32` payload
-    /// (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §12).
+    /// (`lbm/PROTOCOL.md`).
     #[allow(clippy::too_many_arguments)]
     pub fn upsert(
         &mut self,

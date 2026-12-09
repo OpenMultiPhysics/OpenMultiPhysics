@@ -1,7 +1,21 @@
 //! CFD (`omp-lbm`) and fluid-structure interaction integration tests.
 
+mod cfd_fwh_probe_quiescent_silent;
+mod cfd_fwh_stream_causal_monopole_dipole;
+mod cfd_spray_droplet_d2_law_in_domain;
+mod cfd_spray_finnie_erosion_in_domain;
+mod cfd_vof_fe_hydrostatic_wall_load;
 #[path = "../common/mod.rs"]
 mod common;
+
+mod cfd_fwh_decay_and_retarded_time;
+mod cfd_fwh_dipole_far_field;
+mod cfd_fwh_monopole_far_field;
+mod cfd_fwh_moving_monopole_doppler;
+mod cfd_spray_d2_law_lifetime;
+mod cfd_spray_finnie_erosion_angle;
+mod cfd_spray_stokes_number_limits;
+mod cfd_vof_fe_wall_pressure_force;
 
 mod cfd_actuator_disk_momentum;
 mod cfd_added_mass_warning;
@@ -14,6 +28,7 @@ mod cfd_cylinder_strouhal_d3q27;
 mod cfd_enclosed_fluid_momentum_conservation;
 mod cfd_enclosed_fluid_neutral_cylinder;
 mod cfd_free_decay_added_mass;
+mod cfd_frozen_flow_thermal;
 mod cfd_fs_capillary_wave;
 mod cfd_fs_dam_break_front;
 mod cfd_fs_hydrostatic_rest;
@@ -30,8 +45,12 @@ mod cfd_natural_convection;
 mod cfd_particles_momentum_balance;
 mod cfd_particles_passive_follow_poiseuille;
 mod cfd_particles_stokes_settling;
+mod cfd_particles_viz_metadata;
+mod cfd_porous_darcy_forchheimer;
+mod cfd_probe_pair_hydrostatic;
 mod cfd_reaction_competing_fuels;
 mod cfd_reaction_plug_flow;
+mod cfd_rheology_contact_and_wave;
 mod cfd_rotor_noise_gutin;
 mod cfd_rotor_shaft_torque_balance;
 mod cfd_rotor_wbm_tones;

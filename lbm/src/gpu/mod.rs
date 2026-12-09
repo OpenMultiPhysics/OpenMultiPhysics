@@ -61,7 +61,7 @@ impl fmt::Display for BackendKind {
     }
 }
 
-/// Selected storage path for `FP16S` (`docs/design/lbm_engine.md` §7.4).
+/// Selected storage path for `FP16S`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fp16sPath {
     /// Native 16-bit `Array<f16>` storage without RMW tearing.

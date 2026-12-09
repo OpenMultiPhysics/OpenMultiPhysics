@@ -11,11 +11,15 @@ pub mod acoustic;
 pub mod coupling;
 pub mod defs;
 pub mod fsi;
+pub mod fwh;
 pub mod geom;
 pub mod helper;
 pub mod link;
+pub mod post;
 pub mod react;
 pub mod scene;
+pub mod spray;
 pub mod viz;
+pub mod vof_fe;
 
 pub use defs::{defs, is_cfd, notes};

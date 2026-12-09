@@ -11,4 +11,5 @@ pub mod probes;
 pub mod react;
 pub mod save;
 pub mod scalars;
+pub mod startup;
 pub mod thermal;

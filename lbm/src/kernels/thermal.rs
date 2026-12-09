@@ -1,40 +1,44 @@
-//! Clean-room CubeCL thermal advection-diffusion LBM kernels (`D2Q5` and `D3Q7`) using
+//! CubeCL thermal advection-diffusion LBM kernels (`D2Q5` and `D3Q7`) using
 //! in-place Esoteric Pull streaming, `FP32` shifted populations (`\tilde{g}_i = g_i - w_i^T`),
 //! Protocol v2/v3 factor-of-2 diffusivity (`\tau_T = 2\,\alpha_{\text{arg}} + 1/2`), fixed-temperature
-//! `TYPE_T` Dirichlet resets, and OMP Alteration 3 moving-wall adiabatic bounce-back.
+//! `CELL_TEMP_FIXED` Dirichlet resets, and moving-wall adiabatic bounce-back (thermal analogue of the Ladd 1994 moving-wall correction).
 //!
 //! Buffer layout on GPU (`N = nx * ny * nz`, linear cell index `n = (z * ny + y) * nx + x`):
 //! - `gi`: `Q_T * N` `f32` shifted thermal populations (`\tilde{g}_i = g_i - w_i^T`), SoA
 //!   `slot * N + n`, with Esoteric Pull parity `t & 1` (`Q_T = 5` for D2Q5, `Q_T = 7` for D3Q7).
-//! - `flags`: `N` `u32` cell bitmasks (`CELL_FLUID=0`, `TYPE_S=1`, `TYPE_E=2`, `TYPE_MS=3`,
-//!   `TYPE_T=4`).
+//! - `flags`: `N` `u32` cell bitmasks (`CELL_FLUID`, `CELL_SOLID`, `CELL_EQUIL`, `CELL_MOVING` and the
+//!   `CELL_TEMP_FIXED` bit; see `crate::flags`).
 //! - `t_buf`: `N` `f32` temperature field (reference `T_0 = 1.0`, `T = 1 + \sum \tilde{g}_i`).
-//!   `TYPE_T` and `TYPE_E` cells hold prescribed target temperatures.
-//! - `t_frozen`: `N` `f32` snapshot temperature field used by OMP Alteration 3 moving-wall
+//!   `CELL_TEMP_FIXED` and `CELL_EQUIL` cells hold prescribed target temperatures.
+//! - `t_frozen`: `N` `f32` snapshot temperature field used by the thermal moving-wall
 //!   bounce-back (`T_w(n) (\mathbf{c}_i^T \cdot \mathbf{u}_w(s))`) so non-uniform wall temperatures
 //!   stay fixed across each moving-object re-voxelization block.
 //! - `u`: `3 * N` `f32` SoA hydrodynamic velocity field (Guo-corrected at fluid cells, wall
-//!   velocity `u_w` at `TYPE_S` cells, prescribed velocity at `TYPE_E` cells).
+//!   velocity `u_w` at `CELL_SOLID` cells, prescribed velocity at `CELL_EQUIL` cells).
 //!
 //! References:
 //! - T. Krüger, H. Kusumaatmaja, A. Kuzmin, O. Shardt, G. Silva, E. M. Viggen,
 //!   "The Lattice Boltzmann Method: Principles and Practice," Springer, 2017 (Ch. 8).
+//! - A. J. C. Ladd, "Numerical simulations of particulate suspensions via a discretized Boltzmann
+//!   equation. Part 1," J. Fluid Mech. 271, 285-309, 1994 (moving-wall bounce-back).
+//! - Z. Guo, C. Zheng, B. Shi, "Discrete lattice effects on the forcing term in the lattice
+//!   Boltzmann method," Phys. Rev. E 65, 046308, 2002.
 //! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes for the
 //!   Lattice Boltzmann Method on GPUs," Computation 10(6), 92, 2022.
-//! - OpenMultiPhysics `lbm/PROTOCOL.md` & `docs/design/lbm_engine.md` §6 (factor-of-2
-//!   diffusivity convention and thermal boundary conventions).
+//! - OpenMultiPhysics `lbm/PROTOCOL.md` (factor-of-2 diffusivity convention and thermal
+//!   boundary conventions).
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S, TYPE_T};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, compute_neighbors, decode_ddf_elem,
-    encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w,
-    launch_init_equilibrium, launch_stream_collide_ext, launch_update_fields_ext,
-    load_neighbor_idx, store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, RheologyCfg, box_dispatch, calc_feq_shifted, lattice_neighbor_indices,
+    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz,
+    lattice_q, lattice_w, launch_seed_equilibrium, launch_collide_and_stream_ext,
+    launch_macroscopic_update_ext, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
 };
 use crate::kernels::les;
 use crate::lattice::{
@@ -105,13 +109,13 @@ impl ThermalLaunchCfg {
 /// Summary scalars extracted from `t_buf` over active cells on the host (`HEAT`, `BUDGET`, `TRANGE`).
 #[derive(Clone, Copy, Debug)]
 pub struct ThermalStats {
-    /// Excess thermal energy `\sum (T - 1)` over fluid + fixed-T fluid cells (`!TYPE_S && !TYPE_E`).
+    /// Excess thermal energy `\sum (T - 1)` over fluid + fixed-T fluid cells (`!CELL_SOLID && !CELL_EQUIL`).
     pub heat_excess: f64,
-    /// Total fluid temperature sum `\sum T` over `!TYPE_S && !TYPE_E`.
+    /// Total fluid temperature sum `\sum T` over `!CELL_SOLID && !CELL_EQUIL`.
     pub total_temp: f64,
-    /// Minimum temperature over all non-solid cells (`!TYPE_S`).
+    /// Minimum temperature over all non-solid cells (`!CELL_SOLID`).
     pub t_min: f32,
-    /// Maximum temperature over all non-solid cells (`!TYPE_S`).
+    /// Maximum temperature over all non-solid cells (`!CELL_SOLID`).
     pub t_max: f32,
     /// True if at least one non-solid cell exists (and all inspected values were finite).
     pub any_valid: bool,
@@ -187,7 +191,7 @@ pub(crate) fn thermal_list_dispatch(n_cells: u32) -> (CubeCount, CubeDim) {
 }
 
 #[cube]
-pub(crate) fn compute_thermal_neighbors(
+pub(crate) fn thermal_neighbor_indices(
     x: u32,
     y: u32,
     z: u32,
@@ -239,7 +243,7 @@ pub(crate) fn compute_thermal_neighbors(
 }
 
 #[cube]
-pub(crate) fn compute_thermal_neighbors_linear(
+pub(crate) fn thermal_neighbor_indices_linear(
     cn: usize,
     nx: u32,
     ny: u32,
@@ -251,7 +255,7 @@ pub(crate) fn compute_thermal_neighbors_linear(
     let x = (cn % nx_u) as u32;
     let y = ((cn / nx_u) % ny_u) as u32;
     let z = (cn / (nx_u * ny_u)) as u32;
-    compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice)
+    thermal_neighbor_indices(x, y, z, nx, ny, nz, lattice)
 }
 
 /// Cancellation-free shifted quadratic thermal equilibrium for excess temperature `\theta = T - 1`:
@@ -313,7 +317,7 @@ pub fn thermal_init_equil_kernel(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
-    let j = compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = thermal_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let temp = t_buf[n];
     let tm1 = temp - 1.0_f32;
     let ux = u[n];
@@ -334,8 +338,8 @@ pub fn thermal_init_equil_kernel(
     }
 }
 
-/// Writes `\tilde{g}_i^{eq}(T[n], u[n])` via `store_g(n, geq, t)` for `TYPE_E` and `TYPE_T`
-/// cells (excluding `TYPE_S`) so neighbors pulling at step `t` see updated prescribed temperatures.
+/// Writes `\tilde{g}_i^{eq}(T[n], u[n])` via `store_g(n, geq, t)` for `CELL_EQUIL` and `CELL_TEMP_FIXED`
+/// cells (excluding `CELL_SOLID`) so neighbors pulling at step `t` see updated prescribed temperatures.
 #[cube(launch_unchecked)]
 pub fn thermal_apply_boundary_equil_kernel(
     gi: &mut [f32],
@@ -362,16 +366,16 @@ pub fn thermal_apply_boundary_equil_kernel(
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
     let flag = flags[n];
-    let bo = flag & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) {
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
         terminate!();
     }
-    let is_fixed_t = (flag & comptime!(TYPE_T)) != 0u32;
-    if bo != comptime!(TYPE_E) && !is_fixed_t {
+    let is_fixed_t = (flag & comptime!(CELL_TEMP_FIXED)) != 0u32;
+    if bo != comptime!(CELL_EQUIL) && !is_fixed_t {
         terminate!();
     }
 
-    let j = compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = thermal_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let temp = t_buf[n];
     let tm1 = temp - 1.0_f32;
     let ux = u[n];
@@ -392,15 +396,252 @@ pub fn thermal_apply_boundary_equil_kernel(
     }
 }
 
-/// Combined single-pass thermal Esoteric Pull streaming + BGK-SRT collision + `TYPE_T` Dirichlet
-/// reset + `TYPE_E` scatter + OMP Alteration 3 moving-wall bounce-back (`T_frozen[n] (c_T · u_w)`).
+/// Local Discrete Maximum Principle (DMP) limiter for high-Peclet 3D LES (`om_t > 1.0`):
+/// keeps every post-collision effective population temperature inside
+/// `[min_j theta_j^{in}, max_j theta_j^{in}]` while conserving `\sum g_i = tm1`.
+#[cube]
+fn dmp_limit_omega_t(
+    om_t_in: f32,
+    tm1: f32,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    g_in: &Sequence<f32>,
+    #[comptime] tlattice: u32,
+) -> f32 {
+    let qt = comptime!(thermal_q(tlattice));
+    let mut om_t = om_t_in;
+    if om_t > 1.0_f32 {
+        let u2_t = if comptime!(tlattice == THERMAL_D3Q7) {
+            ux * ux + uy * uy + uz * uz
+        } else {
+            ux * ux + uy * uy
+        };
+        let mut th_in = Sequence::<f32>::new();
+        let mut th_min = 0.0_f32;
+        let mut th_max = 0.0_f32;
+        #[unroll]
+        for i in 0usize..qt {
+            let w = comptime!(thermal_w(tlattice, i));
+            let p_i = if comptime!(i == 0) {
+                w - u2_t
+            } else {
+                let cx = comptime!(thermal_cx(tlattice, i) as f32);
+                let cy = comptime!(thermal_cy(tlattice, i) as f32);
+                let cz = comptime!(thermal_cz(tlattice, i) as f32);
+                let q_u = 1.0_f32 + 2.0_f32 * (cx * ux + cy * uy + cz * uz);
+                w * (q_u * q_u)
+            };
+            let gi_val = *Sequence::<f32>::index(g_in, i);
+            let ti = if p_i > 1.0e-6_f32 {
+                gi_val / p_i
+            } else {
+                om_t = 1.0_f32;
+                tm1
+            };
+            if comptime!(i == 0) {
+                th_min = ti;
+                th_max = ti;
+            } else {
+                if ti < th_min {
+                    th_min = ti;
+                }
+                if ti > th_max {
+                    th_max = ti;
+                }
+            }
+            th_in.push(ti);
+        }
+        if om_t > 1.0_f32 {
+            #[unroll]
+            for i in 0usize..qt {
+                let ti = *Sequence::<f32>::index(&th_in, i);
+                let d = ti - tm1;
+                if d > 1.0e-12_f32 {
+                    let cap = (ti - th_min) / d;
+                    if cap < om_t {
+                        om_t = cap;
+                    }
+                } else if d < -1.0e-12_f32 {
+                    let cap = (th_max - ti) / (-d);
+                    if cap < om_t {
+                        om_t = cap;
+                    }
+                }
+            }
+            if om_t < 1.0_f32 {
+                om_t = 1.0_f32;
+            }
+        }
+    }
+    om_t
+}
+
+/// Computes frozen effective thermal collision frequency `\omega_{T,\text{eff}} = 1 / \tau_{T,\text{eff}}`
+/// per cell from the steady hydrodynamic populations `fi` (using `rho` and Guo-corrected `u`, so
+/// `F_{\text{tot}} = 2 (\rho \mathbf{u} - \mathbf{j}^*)` automatically includes Boussinesq + porous forces).
 #[cube(launch_unchecked)]
-pub fn thermal_stream_collide_kernel(
+pub fn compute_frozen_omega_t_kernel<F: Float>(
+    fi: &[F],
+    flags: &[u32],
+    rho_buf: &[f32],
+    u: &[f32],
+    omega_t_out: &mut [f32],
+    tau0: f32,
+    tau_t0: f32,
+    rheo_nu0: f32,
+    rheo_nu_inf: f32,
+    rheo_lambda: f32,
+    rheo_n: f32,
+    rheo_a: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+    #[comptime] les_on: bool,
+    #[comptime] non_newtonian: bool,
+) {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
+        terminate!();
+    }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    let n_cells = nx_u * ny_u * nz_u;
+    let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
+
+    let bo = flags[n] & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) || bo == comptime!(CELL_EQUIL) {
+        omega_t_out[n] = 1.0_f32 / tau_t0;
+        terminate!();
+    }
+
+    if comptime!(!les_on) {
+        omega_t_out[n] = 1.0_f32 / tau_t0;
+        terminate!();
+    }
+
+    let hj = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    let mut sum_f = 0.0_f32;
+    let mut jx_star = 0.0_f32;
+    let mut jy_star = 0.0_f32;
+    let mut jz_star = 0.0_f32;
+    let mut f_in = Sequence::<f32>::new();
+
+    #[unroll]
+    for i in 0usize..q {
+        let src_cell = *Sequence::<usize>::index(&hj, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity));
+        let mut fi_val = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+        if comptime!(i > 0) {
+            if bo == comptime!(CELL_MOVING) {
+                let nb_opp = *Sequence::<usize>::index(&hj, comptime!(opposite(i)));
+                if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+                    let uwx = u[nb_opp];
+                    let uwy = u[n_cells + nb_opp];
+                    let uwz = u[2usize * n_cells + nb_opp];
+                    fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                }
+            }
+        }
+        f_in.push(fi_val);
+        sum_f += fi_val;
+        jx_star += cx * fi_val;
+        jy_star += cy * fi_val;
+        jz_star += cz * fi_val;
+    }
+
+    let rho = 1.0_f32 + sum_f;
+    let ux = u[n];
+    let uy = u[n_cells + n];
+    let uz = u[2usize * n_cells + n];
+    let _r_buf = rho_buf[n];
+    let fx_tot = 2.0_f32 * (rho * ux - jx_star);
+    let fy_tot = 2.0_f32 * (rho * uy - jy_star);
+    let fz_tot = 2.0_f32 * (rho * uz - jz_star);
+    let u2 = ux * ux + uy * uy + uz * uz;
+
+    let mut pi_xx = 0.0_f32;
+    let mut pi_yy = 0.0_f32;
+    let mut pi_zz = 0.0_f32;
+    let mut pi_xy = 0.0_f32;
+    let mut pi_xz = 0.0_f32;
+    let mut pi_yz = 0.0_f32;
+    #[unroll]
+    for i in 0usize..q {
+        let fi_val = *Sequence::<f32>::index(&f_in, i);
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+        let feq_i = calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
+        let fneq = fi_val - feq_i;
+        pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * fneq;
+        pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
+        pi_zz += comptime!((lattice_cz(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+        pi_xy += comptime!((lattice_cx(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
+        pi_xz += comptime!((lattice_cx(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+        pi_yz += comptime!((lattice_cy(lattice, i) * lattice_cz(lattice, i)) as f32) * fneq;
+    }
+    pi_xx += ux * fx_tot;
+    pi_yy += uy * fy_tot;
+    pi_zz += uz * fz_tot;
+    pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
+    pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
+    pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
+    let pi_norm = (pi_xx * pi_xx
+        + pi_yy * pi_yy
+        + pi_zz * pi_zz
+        + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
+        .sqrt();
+    let tau_mol = if comptime!(non_newtonian) {
+        les::tau_carreau_yasuda(
+            rheo_nu0,
+            rheo_nu_inf,
+            rheo_lambda,
+            rheo_n,
+            rheo_a,
+            rho,
+            pi_norm,
+        )
+    } else {
+        tau0
+    };
+    let tau_eff = les::tau_smagorinsky(tau_mol, rho, pi_norm).clamp(0.51_f32, 5.0_f32);
+    let tau_t_eff = tau_t0 + comptime!(les::SMAGORINSKY_TAU_T_SCALE) * (tau_eff - tau_mol);
+    omega_t_out[n] = 1.0_f32 / tau_t_eff;
+}
+
+/// Combined single-pass thermal Esoteric Pull streaming + BGK-SRT collision + `CELL_TEMP_FIXED` Dirichlet
+/// reset + `CELL_EQUIL` scatter + thermal moving-wall bounce-back (`T_frozen[n] (c_T · u_w)`),
+/// with optional per-cell frozen LES collision frequency (`omega_t_buf`) and DMP limiting.
+#[cube(launch_unchecked)]
+pub fn thermal_collide_and_stream_kernel(
     gi: &mut [f32],
     flags: &[u32],
     t_buf: &[f32],
     t_frozen: &[f32],
     u: &[f32],
+    omega_t_buf: &[f32],
     omega_t: f32,
     nx: u32,
     ny: u32,
@@ -413,6 +654,8 @@ pub fn thermal_stream_collide_kernel(
     inz: u32,
     #[comptime] lattice: u32,
     #[comptime] parity: bool,
+    #[comptime] use_omega_t_buf: bool,
+    #[comptime] les_dmp: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -431,16 +674,16 @@ pub fn thermal_stream_collide_kernel(
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
     let flag = flags[n];
-    let bo = flag & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) {
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
         terminate!();
     }
 
-    let j = compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = thermal_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(thermal_q(lattice));
     let next_parity = comptime!(!parity);
 
-    if bo == comptime!(TYPE_E) {
+    if bo == comptime!(CELL_EQUIL) {
         let temp = t_buf[n];
         let tm1 = temp - 1.0_f32;
         let ux = u[n];
@@ -469,10 +712,10 @@ pub fn thermal_stream_collide_kernel(
             let mut gi_val = gi[src_cell + slot * n_cells];
 
             if comptime!(i > 0) {
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
-                        // OMP Alteration 3 (excess-temperature form): 2 * w_T / c_{s,T}^2 = 1.0 exact.
+                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+                        // Thermal moving-wall bounce-back in excess-temperature form (Ladd 1994): 2 * w_T / c_{s,T}^2 = 1.0 exact.
                         let cx = comptime!(thermal_cx(lattice, i) as f32);
                         let cy = comptime!(thermal_cy(lattice, i) as f32);
                         let cz = comptime!(thermal_cz(lattice, i) as f32);
@@ -493,9 +736,9 @@ pub fn thermal_stream_collide_kernel(
         let uy = u[n_cells + n];
         let uz = u[2usize * n_cells + n];
 
-        if (flag & comptime!(TYPE_T)) != 0u32 {
-            // Fixed-temperature Dirichlet cell (`TYPE_T` shell or wall layer): reset post-collision
-            // outgoing populations to equilibrium at `t_buf[n]` (`docs/design/lbm_engine.md` §6.3).
+        if (flag & comptime!(CELL_TEMP_FIXED)) != 0u32 {
+            // Fixed-temperature Dirichlet cell (`CELL_TEMP_FIXED` shell or wall layer): reset post-collision
+            // outgoing populations to equilibrium at `t_buf[n]`.
             let t_target = t_buf[n];
             let tm1_target = t_target - 1.0_f32;
             #[unroll]
@@ -511,6 +754,14 @@ pub fn thermal_stream_collide_kernel(
             }
         } else {
             let tm1 = sum_g;
+            let mut om_t = if comptime!(use_omega_t_buf) {
+                omega_t_buf[n]
+            } else {
+                omega_t
+            };
+            if comptime!(les_dmp) {
+                om_t = dmp_limit_omega_t(om_t, tm1, ux, uy, uz, &g_in, lattice);
+            }
             #[unroll]
             for i in 0usize..q {
                 let gi_val = *Sequence::<f32>::index(&g_in, i);
@@ -519,7 +770,7 @@ pub fn thermal_stream_collide_kernel(
                 let cz = comptime!(thermal_cz(lattice, i) as f32);
                 let w = comptime!(thermal_w(lattice, i));
                 let geq_i = calc_geq_shifted(tm1, ux, uy, uz, i, lattice, w, cx, cy, cz);
-                let g_out_i = gi_val - omega_t * (gi_val - geq_i);
+                let g_out_i = gi_val - om_t * (gi_val - geq_i);
                 let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, next_parity));
                 gi[dst_cell + slot * n_cells] = g_out_i;
@@ -529,8 +780,8 @@ pub fn thermal_stream_collide_kernel(
 }
 
 /// Recomputes macroscopic temperature `t_buf[n] = 1 + \sum \tilde{g}_i` at step `t` for free
-/// fluid cells (`CELL_FLUID` / `TYPE_MS` without `TYPE_T`), preserving `TYPE_S`, `TYPE_E`, and
-/// fixed-temperature `TYPE_T` entries.
+/// fluid cells (`CELL_FLUID` / `CELL_MOVING` without `CELL_TEMP_FIXED`), preserving `CELL_SOLID`, `CELL_EQUIL`, and
+/// fixed-temperature `CELL_TEMP_FIXED` entries.
 #[cube(launch_unchecked)]
 pub fn thermal_update_t_kernel(
     gi: &[f32],
@@ -568,12 +819,12 @@ pub fn thermal_update_t_kernel(
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
     let flag = flags[n];
-    let bo = flag & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) || bo == comptime!(TYPE_E) || (flag & comptime!(TYPE_T)) != 0u32 {
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) || bo == comptime!(CELL_EQUIL) || (flag & comptime!(CELL_TEMP_FIXED)) != 0u32 {
         terminate!();
     }
 
-    let j = compute_thermal_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = thermal_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(thermal_q(lattice));
     let mut sum_g = 0.0_f32;
 
@@ -585,9 +836,9 @@ pub fn thermal_update_t_kernel(
 
         if comptime!(has_frozen) {
             if comptime!(i > 0) {
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                         let cx = comptime!(thermal_cx(lattice, i) as f32);
                         let cy = comptime!(thermal_cy(lattice, i) as f32);
                         let cz = comptime!(thermal_cz(lattice, i) as f32);
@@ -608,11 +859,11 @@ pub fn thermal_update_t_kernel(
 }
 
 /// Fused single-pass hydrodynamic (`D2Q9`/`D3Q19`/`D3Q27`) and thermal (`D2Q5`/`D3Q7`) Esoteric Pull
-/// streaming, collision, Guo + OMP Alteration 2 Boussinesq buoyancy, optional Smagorinsky LES,
-/// Ladd hydrodynamic & OMP Alteration 3 thermal moving bounce-back, `TYPE_T` reset, and `TYPE_E`
+/// streaming, collision, Guo + Boussinesq buoyancy, optional Smagorinsky LES,
+/// Ladd hydrodynamic & thermal moving bounce-back, `CELL_TEMP_FIXED` reset, and `CELL_EQUIL`
 /// scatter. Writes only `fi` and `gi` at `!parity`, keeping `t_buf` and `u` read-only.
 #[cube(launch_unchecked)]
-pub fn stream_collide_thermal_kernel<F: Float>(
+pub fn collide_and_stream_thermal_kernel<F: Float>(
     fi: &mut [F],
     gi: &mut [f32],
     flags: &[u32],
@@ -621,12 +872,18 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     t_frozen: &[f32],
     u: &[f32],
     f_field: &[f32],
+    porous_tab: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
     beta: f32,
     tau0: f32,
     tau_t0: f32,
+    rheo_nu0: f32,
+    rheo_nu_inf: f32,
+    rheo_lambda: f32,
+    rheo_n: f32,
+    rheo_a: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -642,6 +899,8 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     #[comptime] les: bool,
     #[comptime] parity: bool,
     #[comptime] has_frozen: bool,
+    #[comptime] non_newtonian: bool,
+    #[comptime] has_porous: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -660,19 +919,19 @@ pub fn stream_collide_thermal_kernel<F: Float>(
     let n = (z as usize * ny_u + y as usize) * nx_u + x as usize;
 
     let flag = flags[n];
-    let bo = flag & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) {
+    let bo = flag & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
         terminate!();
     }
 
     // D2Q5 (0..5) and D3Q7 (0..7) share the exact first `qt` direction offsets of their
     // corresponding hydrodynamic lattice (`D2Q9`, `D3Q19`, `D3Q27`).
-    let hj = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let hj = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let qt = comptime!(thermal_q(tlattice));
     let next_parity = comptime!(!parity);
 
-    if bo == comptime!(TYPE_E) {
+    if bo == comptime!(CELL_EQUIL) {
         let r_eq = rho_equil[n];
         let r_eq_m1 = r_eq - 1.0_f32;
         let temp = t_buf[n];
@@ -706,7 +965,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             gi[dst_cell + slot * n_cells] = geq_i;
         }
     } else {
-        // 1. Gather thermal DDFs (`g_in`) + OMP Alteration 3 moving bounce-back -> live `T`.
+        // 1. Gather thermal DDFs (`g_in`) + thermal moving bounce-back -> live `T`.
         let mut g_in = Sequence::<f32>::new();
         let mut sum_g = 0.0_f32;
 
@@ -718,9 +977,9 @@ pub fn stream_collide_thermal_kernel<F: Float>(
 
             if comptime!(has_frozen) {
                 if comptime!(i > 0) {
-                    if bo == comptime!(TYPE_MS) {
+                    if bo == comptime!(CELL_MOVING) {
                         let nb_opp = *Sequence::<usize>::index(&hj, comptime!(opposite(i)));
-                        if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                        if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                             let cx = comptime!(thermal_cx(tlattice, i) as f32);
                             let cy = comptime!(thermal_cy(tlattice, i) as f32);
                             let cz = comptime!(thermal_cz(tlattice, i) as f32);
@@ -739,7 +998,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
         }
 
         let mut tm1 = sum_g;
-        if (flag & comptime!(TYPE_T)) != 0u32 {
+        if (flag & comptime!(CELL_TEMP_FIXED)) != 0u32 {
             tm1 = t_buf[n] - 1.0_f32;
         }
 
@@ -762,9 +1021,9 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             let w = comptime!(lattice_w(lattice, i));
 
             if comptime!(i > 0) {
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let nb_opp = *Sequence::<usize>::index(&hj, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                         let uwx = u[nb_opp];
                         let uwy = u[n_cells + nb_opp];
                         let uwz = u[2usize * n_cells + nb_opp];
@@ -781,13 +1040,22 @@ pub fn stream_collide_thermal_kernel<F: Float>(
         }
 
         let rho = 1.0_f32 + sum_f;
-        let fx_tot = f_field[n] - fx_vol * beta * tm1;
-        let fy_tot = f_field[n_cells + n] - fy_vol * beta * tm1;
-        let fz_tot = f_field[2usize * n_cells + n] - fz_vol * beta * tm1;
-        let inv_rho = 1.0_f32 / rho;
-        let ux = (jx_star + 0.5_f32 * fx_tot) * inv_rho;
-        let uy = (jy_star + 0.5_f32 * fy_tot) * inv_rho;
-        let uz = (jz_star + 0.5_f32 * fz_tot) * inv_rho;
+        let fx0 = f_field[n] - fx_vol * beta * tm1;
+        let fy0 = f_field[n_cells + n] - fy_vol * beta * tm1;
+        let fz0 = f_field[2usize * n_cells + n] - fz_vol * beta * tm1;
+        let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
+            solve_porous_guo(flag, rho, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
+        } else {
+            let inv_rho = 1.0_f32 / rho;
+            (
+                (jx_star + 0.5_f32 * fx0) * inv_rho,
+                (jy_star + 0.5_f32 * fy0) * inv_rho,
+                (jz_star + 0.5_f32 * fz0) * inv_rho,
+                fx0,
+                fy0,
+                fz0,
+            )
+        };
         let u2 = ux * ux + uy * uy + uz * uz;
 
         let mut feq = Sequence::<f32>::new();
@@ -808,7 +1076,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             let feq_i = calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
             feq.push(feq_i);
 
-            if comptime!(les) {
+            if comptime!(les || non_newtonian) {
                 let fneq = fi_val - feq_i;
                 pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * fneq;
                 pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
@@ -819,20 +1087,38 @@ pub fn stream_collide_thermal_kernel<F: Float>(
             }
         }
 
-        let (omega_eff, omega_t_eff) = if comptime!(les) {
+        let (omega_eff, omega_t_eff) = if comptime!(les || non_newtonian) {
             pi_xx += ux * fx_tot;
             pi_yy += uy * fy_tot;
             pi_zz += uz * fz_tot;
             pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
             pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
             pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
-            let pi_norm_sq = pi_xx * pi_xx
+            let pi_norm = (pi_xx * pi_xx
                 + pi_yy * pi_yy
                 + pi_zz * pi_zz
-                + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz);
-            let tau_eff = les::tau_smagorinsky(tau0, rho, pi_norm_sq.sqrt());
-            let tau_t_eff = tau_t0 + comptime!(les::SMAGORINSKY_TAU_T_SCALE) * (tau_eff - tau0);
-            (1.0_f32 / tau_eff, 1.0_f32 / tau_t_eff)
+                + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
+                .sqrt();
+            let tau_mol = if comptime!(non_newtonian) {
+                les::tau_carreau_yasuda(
+                    rheo_nu0,
+                    rheo_nu_inf,
+                    rheo_lambda,
+                    rheo_n,
+                    rheo_a,
+                    rho,
+                    pi_norm,
+                )
+            } else {
+                tau0
+            };
+            if comptime!(les) {
+                let tau_eff = les::tau_smagorinsky(tau_mol, rho, pi_norm).clamp(0.51_f32, 5.0_f32);
+                let tau_t_eff = tau_t0 + comptime!(les::SMAGORINSKY_TAU_T_SCALE) * (tau_eff - tau_mol);
+                (1.0_f32 / tau_eff, 1.0_f32 / tau_t_eff)
+            } else {
+                (1.0_f32 / tau_mol, 1.0_f32 / tau_t0)
+            }
         } else {
             (1.0_f32 / tau0, 1.0_f32 / tau_t0)
         };
@@ -859,7 +1145,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
         }
 
         // 3. Collide & scatter thermal DDFs (`g_out`) using live Guo-corrected `(ux, uy, uz)`.
-        if (flag & comptime!(TYPE_T)) != 0u32 {
+        if (flag & comptime!(CELL_TEMP_FIXED)) != 0u32 {
             #[unroll]
             for i in 0usize..qt {
                 let cx = comptime!(thermal_cx(tlattice, i) as f32);
@@ -874,75 +1160,7 @@ pub fn stream_collide_thermal_kernel<F: Float>(
         } else {
             let mut om_t = omega_t_eff;
             if comptime!(les) {
-                if om_t > 1.0_f32 {
-                    // Local Discrete Maximum Principle (DMP) limiter for high-Peclet 3D LES:
-                    // keeps every post-collision effective population temperature
-                    // `theta_i^* = theta_i^{in} - om_t * (theta_i^{in} - tm1)` inside
-                    // `[min_j theta_j^{in}, max_j theta_j^{in}]` while conserving `\sum g_i = tm1`
-                    // exactly (single scalar `om_t` per cell). Inactive on smooth linear profiles
-                    // (`cap = 2.0 > om_t`) and prevents dispersive Gibbs overshoots/undershoots.
-                    let u2_t = if comptime!(tlattice == THERMAL_D3Q7) {
-                        ux * ux + uy * uy + uz * uz
-                    } else {
-                        ux * ux + uy * uy
-                    };
-                    let mut th_in = Sequence::<f32>::new();
-                    let mut th_min = 0.0_f32;
-                    let mut th_max = 0.0_f32;
-                    #[unroll]
-                    for i in 0usize..qt {
-                        let w = comptime!(thermal_w(tlattice, i));
-                        let p_i = if comptime!(i == 0) {
-                            w - u2_t
-                        } else {
-                            let cx = comptime!(thermal_cx(tlattice, i) as f32);
-                            let cy = comptime!(thermal_cy(tlattice, i) as f32);
-                            let cz = comptime!(thermal_cz(tlattice, i) as f32);
-                            let q_u = 1.0_f32 + 2.0_f32 * (cx * ux + cy * uy + cz * uz);
-                            w * (q_u * q_u)
-                        };
-                        let gi_val = *Sequence::<f32>::index(&g_in, i);
-                        let ti = if p_i > 1.0e-6_f32 {
-                            gi_val / p_i
-                        } else {
-                            om_t = 1.0_f32;
-                            tm1
-                        };
-                        if comptime!(i == 0) {
-                            th_min = ti;
-                            th_max = ti;
-                        } else {
-                            if ti < th_min {
-                                th_min = ti;
-                            }
-                            if ti > th_max {
-                                th_max = ti;
-                            }
-                        }
-                        th_in.push(ti);
-                    }
-                    if om_t > 1.0_f32 {
-                        #[unroll]
-                        for i in 0usize..qt {
-                            let ti = *Sequence::<f32>::index(&th_in, i);
-                            let d = ti - tm1;
-                            if d > 1.0e-12_f32 {
-                                let cap = (ti - th_min) / d;
-                                if cap < om_t {
-                                    om_t = cap;
-                                }
-                            } else if d < -1.0e-12_f32 {
-                                let cap = (th_max - ti) / (-d);
-                                if cap < om_t {
-                                    om_t = cap;
-                                }
-                            }
-                        }
-                        if om_t < 1.0_f32 {
-                            om_t = 1.0_f32;
-                        }
-                    }
-                }
+                om_t = dmp_limit_omega_t(om_t, tm1, ux, uy, uz, &g_in, tlattice);
             }
             #[unroll]
             for i in 0usize..qt {
@@ -996,7 +1214,7 @@ pub fn launch_thermal_init_equil(
     }
 }
 
-/// Refreshes outgoing step-`t` thermal equilibrium slots on `TYPE_E` and `TYPE_T` cells (`!TYPE_S`).
+/// Refreshes outgoing step-`t` thermal equilibrium slots on `CELL_EQUIL` and `CELL_TEMP_FIXED` cells (`!CELL_SOLID`).
 pub fn launch_thermal_apply_boundary_equil(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -1032,10 +1250,130 @@ pub fn launch_thermal_apply_boundary_equil(
     }
 }
 
-/// Dispatches one thermal Esoteric Pull stream-and-collide step over interior sub-box `ibox`
-/// at step `t`.
+/// Precomputes per-cell frozen LES effective thermal collision frequency `omega_t_out` over `ibox`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_thermal_stream_collide_sub(
+pub fn launch_compute_frozen_omega_t_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t_flow: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    omega_t_out: &Handle,
+    rheo: RheologyCfg,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || ibox.cells() == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t_flow & 1) != 0;
+    let (cube_count, cube_dim) = box_dispatch(ibox);
+    unsafe {
+        if cfg.fp16s {
+            compute_frozen_omega_t_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(omega_t_out.clone(), n_cells),
+                cfg.tau0,
+                tcfg.tau_t(),
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
+                lattice,
+                true,
+                parity,
+                cfg.les,
+                rheo.enabled,
+            );
+        } else {
+            compute_frozen_omega_t_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(omega_t_out.clone(), n_cells),
+                cfg.tau0,
+                tcfg.tau_t(),
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                ibox.hx,
+                ibox.hy,
+                ibox.hz,
+                ibox.inx,
+                ibox.iny,
+                ibox.inz,
+                lattice,
+                false,
+                parity,
+                cfg.les,
+                rheo.enabled,
+            );
+        }
+    }
+}
+
+/// Full-grid version of [`launch_compute_frozen_omega_t_sub`].
+pub fn launch_compute_frozen_omega_t(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t_flow: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    omega_t_out: &Handle,
+    rheo: RheologyCfg,
+) {
+    launch_compute_frozen_omega_t_sub(
+        client,
+        cfg,
+        tcfg,
+        t_flow,
+        fi,
+        flags,
+        rho,
+        u,
+        omega_t_out,
+        rheo,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Dispatches one thermal Esoteric Pull stream-and-collide step over interior sub-box `ibox`
+/// at step `t`, with optional frozen LES effective `omega_t_buf` and DMP limiter.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thermal_collide_and_stream_opts_sub(
     client: &Client,
     cfg: ThermalLaunchCfg,
     t: u64,
@@ -1044,6 +1382,8 @@ pub fn launch_thermal_stream_collide_sub(
     t_buf: &Handle,
     t_frozen: Option<&Handle>,
     u: &Handle,
+    omega_t_buf: Option<&Handle>,
+    les_dmp: bool,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -1059,9 +1399,13 @@ pub fn launch_thermal_stream_collide_sub(
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
     let frozen_handle = t_frozen.unwrap_or(t_buf);
+    let (omega_t_handle, use_omega_t_buf) = match omega_t_buf {
+        Some(h) => (h, true),
+        None => (t_buf, false),
+    };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        thermal_stream_collide_kernel::launch_unchecked(
+        thermal_collide_and_stream_kernel::launch_unchecked(
             client,
             cube_count,
             cube_dim,
@@ -1070,6 +1414,7 @@ pub fn launch_thermal_stream_collide_sub(
             BufferArg::from_raw_parts(t_buf.clone(), n_cells),
             BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(omega_t_handle.clone(), n_cells),
             cfg.omega_t(),
             cfg.nx,
             cfg.ny,
@@ -1082,16 +1427,66 @@ pub fn launch_thermal_stream_collide_sub(
             ibox.inz,
             lattice,
             parity,
+            use_omega_t_buf,
+            les_dmp,
         );
     }
+}
+
+/// Full-grid version of [`launch_thermal_collide_and_stream_opts_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thermal_collide_and_stream_opts(
+    client: &Client,
+    cfg: ThermalLaunchCfg,
+    t: u64,
+    gi: &Handle,
+    flags: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    omega_t_buf: Option<&Handle>,
+    les_dmp: bool,
+) {
+    launch_thermal_collide_and_stream_opts_sub(
+        client,
+        cfg,
+        t,
+        gi,
+        flags,
+        t_buf,
+        t_frozen,
+        u,
+        omega_t_buf,
+        les_dmp,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Dispatches one thermal Esoteric Pull stream-and-collide step over interior sub-box `ibox`
+/// at step `t`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thermal_collide_and_stream_sub(
+    client: &Client,
+    cfg: ThermalLaunchCfg,
+    t: u64,
+    gi: &Handle,
+    flags: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    ibox: InteriorBox,
+) {
+    launch_thermal_collide_and_stream_opts_sub(
+        client, cfg, t, gi, flags, t_buf, t_frozen, u, None, false, ibox,
+    );
 }
 
 /// Dispatches one thermal Esoteric Pull stream-and-collide step at step `t`.
 ///
 /// When `t_frozen` is `None`, `t_buf` is passed as the read-only moving-wall reference `T_w`
-/// (legal because `thermal_stream_collide_kernel` treats both `t_buf` and `t_frozen` as read-only).
+/// (legal because `thermal_collide_and_stream_kernel` treats both `t_buf` and `t_frozen` as read-only).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_thermal_stream_collide(
+pub fn launch_thermal_collide_and_stream(
     client: &Client,
     cfg: ThermalLaunchCfg,
     t: u64,
@@ -1101,7 +1496,7 @@ pub fn launch_thermal_stream_collide(
     t_frozen: Option<&Handle>,
     u: &Handle,
 ) {
-    launch_thermal_stream_collide_sub(
+    launch_thermal_collide_and_stream_sub(
         client,
         cfg,
         t,
@@ -1172,7 +1567,7 @@ pub fn launch_thermal_update_t_sub(
 
 /// Recomputes macroscopic temperature `t_buf` at step `t` for non-fixed fluid cells.
 ///
-/// Pass `t_frozen = Some(snapshot)` when moving solids (`TYPE_MS`) are active so OMP Alteration 3
+/// Pass `t_frozen = Some(snapshot)` when moving solids (`CELL_MOVING`) are active so the thermal moving-wall term
 /// uses the frozen block temperature without aliasing `&mut t_buf`. When `t_frozen` is `None`, the
 /// moving-wall term is omitted in this gather pass and `u` is bound as a read-only placeholder.
 #[allow(clippy::too_many_arguments)]
@@ -1199,9 +1594,10 @@ pub fn launch_thermal_update_t(
     );
 }
 
-/// Fused coupled hydro + thermal stream-collide step over interior sub-box `ibox`.
+/// Fused coupled hydro + thermal stream-collide step over interior sub-box `ibox` with optional
+/// Carreau–Yasuda rheology and porous/fan blockage.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_stream_collide_thermal_sub(
+pub fn launch_collide_and_stream_thermal_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     tcfg: ThermalLaunchCfg,
@@ -1215,6 +1611,8 @@ pub fn launch_stream_collide_thermal_sub(
     u: &Handle,
     f_field: &Handle,
     beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
     ibox: InteriorBox,
 ) {
     assert_eq!(
@@ -1242,10 +1640,14 @@ pub fn launch_stream_collide_thermal_sub(
     let parity = (t & 1) != 0;
     let frozen_handle = t_frozen.unwrap_or(t_buf);
     let has_frozen = true;
+    let (porous_handle, porous_len, has_porous) = match porous {
+        Some((h, len)) if len > 0 => (h, len, true),
+        _ => (rho_equil, 1usize, false),
+    };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
-            stream_collide_thermal_kernel::launch_unchecked::<f16>(
+            collide_and_stream_thermal_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1257,12 +1659,18 @@ pub fn launch_stream_collide_thermal_sub(
                 BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
                 tcfg.tau_t(),
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1278,9 +1686,11 @@ pub fn launch_stream_collide_thermal_sub(
                 cfg.les,
                 parity,
                 has_frozen,
+                rheo.enabled,
+                has_porous,
             );
         } else {
-            stream_collide_thermal_kernel::launch_unchecked::<f32>(
+            collide_and_stream_thermal_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1292,12 +1702,18 @@ pub fn launch_stream_collide_thermal_sub(
                 BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
                 tcfg.tau_t(),
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1313,17 +1729,96 @@ pub fn launch_stream_collide_thermal_sub(
                 cfg.les,
                 parity,
                 has_frozen,
+                rheo.enabled,
+                has_porous,
             );
         }
     }
 }
 
-/// Fused coupled hydro + thermal stream-collide step (`D2Q9+D2Q5` or `D3Q19`/`D3Q27+D3Q7`),
-/// replacing separate hydro/thermal `stream_collide` and intermediate `update_t`/`update_fields`
-/// passes inside `STEP` loops. `t_buf` and `u` remain read-only; callers run
-/// [`launch_thermal_update_t`] and [`launch_update_fields_ext`] once macroscopic outputs are needed.
+/// Full-grid version of [`launch_collide_and_stream_thermal_opts_sub`].
 #[allow(clippy::too_many_arguments)]
-pub fn launch_stream_collide_thermal(
+pub fn launch_collide_and_stream_thermal_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_collide_and_stream_thermal_opts_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        rheo,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Fused coupled hydro + thermal stream-collide step over interior sub-box `ibox`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_thermal_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+    ibox: InteriorBox,
+) {
+    launch_collide_and_stream_thermal_opts_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        RheologyCfg::default(),
+        None,
+        ibox,
+    );
+}
+
+/// Fused coupled hydro + thermal stream-collide step (`D2Q9+D2Q5` or `D3Q19`/`D3Q27+D3Q7`),
+/// replacing separate hydro/thermal `collide_and_stream` and intermediate `update_t`/`macroscopic_update`
+/// passes inside `STEP` loops. `t_buf` and `u` remain read-only; callers run
+/// [`launch_thermal_update_t`] and [`launch_macroscopic_update_ext`] once macroscopic outputs are needed.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_thermal(
     client: &Client,
     cfg: CoreLaunchCfg,
     tcfg: ThermalLaunchCfg,
@@ -1338,7 +1833,7 @@ pub fn launch_stream_collide_thermal(
     f_field: &Handle,
     beta: f32,
 ) {
-    launch_stream_collide_thermal_sub(
+    launch_collide_and_stream_thermal_sub(
         client,
         cfg,
         tcfg,
@@ -1366,8 +1861,8 @@ pub fn compute_heat_and_trange_host(t_buf: &[f32], flags: &[u32]) -> ThermalStat
     let mut any_valid = false;
 
     for n in 0..n_cells {
-        let bo = flags[n] & TYPE_BO;
-        if bo == TYPE_S {
+        let bo = flags[n] & MASK_BOUNDARY;
+        if bo == CELL_SOLID {
             continue;
         }
         let ti = t_buf[n];
@@ -1392,7 +1887,7 @@ pub fn compute_heat_and_trange_host(t_buf: &[f32], flags: &[u32]) -> ThermalStat
                 t_max = ti;
             }
         }
-        if bo != TYPE_E {
+        if bo != CELL_EQUIL {
             let td = ti as f64;
             heat_excess += td - 1.0_f64;
             total_temp += td;
@@ -1415,9 +1910,9 @@ pub fn compute_heat_and_trange_host(t_buf: &[f32], flags: &[u32]) -> ThermalStat
 /// Verifies Phase 5 thermal kernels on `client`:
 /// 1. `D2Q5` periodic sinusoidal diffusion decay matching `\alpha_{\text{lat}} = \alpha_{\text{arg}}/2`
 ///    and conserving `\sum (T - 1)`.
-/// 2. `D2Q5` steady Dirichlet `TYPE_T` conduction against the exact linear profile.
-/// 3. `D3Q7` + `stream_collide_ext` Boussinesq buoyancy (hot cell rises with `u_y > 0` while `T = 1`
-///    neutral fluid remains at zero vertical velocity per OMP Alteration 2).
+/// 2. `D2Q5` steady Dirichlet `CELL_TEMP_FIXED` conduction against the exact linear profile.
+/// 3. `D3Q7` + `collide_and_stream_ext` Boussinesq buoyancy (hot cell rises with `u_y > 0` while `T = 1`
+///    neutral fluid remains at zero vertical velocity in the Boussinesq model).
 pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
     // 1. D2Q5 periodic sinusoidal diffusion check.
     {
@@ -1455,7 +1950,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         launch_thermal_init_equil(client, tcfg, &gi, &t_buf, &u);
         let steps = 80u64;
         for step in 0..steps {
-            launch_thermal_stream_collide(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
+            launch_thermal_collide_and_stream(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
         }
         launch_thermal_update_t(client, tcfg, steps, &gi, &flags, &t_buf, None, &u);
         HostStaging::sync(client)?;
@@ -1487,7 +1982,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         }
     }
 
-    // 2. D2Q5 steady Dirichlet TYPE_T conduction profile.
+    // 2. D2Q5 steady Dirichlet CELL_TEMP_FIXED conduction profile.
     {
         let nx = 18u32;
         let ny = 4u32;
@@ -1505,11 +2000,11 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let u_host = vec![0.0_f32; 3 * n_cells];
         for y in 0..ny as usize {
             let row = y * (nx as usize);
-            flags_host[row] = TYPE_S;
-            flags_host[row + (nx as usize - 1)] = TYPE_S;
-            flags_host[row + 1] = CELL_FLUID | TYPE_T;
+            flags_host[row] = CELL_SOLID;
+            flags_host[row + (nx as usize - 1)] = CELL_SOLID;
+            flags_host[row + 1] = CELL_FLUID | CELL_TEMP_FIXED;
             t_init[row + 1] = 2.0_f32;
-            flags_host[row + (nx as usize - 2)] = CELL_FLUID | TYPE_T;
+            flags_host[row + (nx as usize - 2)] = CELL_FLUID | CELL_TEMP_FIXED;
             t_init[row + (nx as usize - 2)] = 1.0_f32;
         }
 
@@ -1521,7 +2016,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         launch_thermal_init_equil(client, tcfg, &gi, &t_buf, &u);
         let steps = 1500u64;
         for step in 0..steps {
-            launch_thermal_stream_collide(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
+            launch_thermal_collide_and_stream(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
         }
         launch_thermal_update_t(client, tcfg, steps, &gi, &flags, &t_buf, None, &u);
         HostStaging::sync(client)?;
@@ -1538,12 +2033,12 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         }
         if max_err > 5e-4 {
             return Err(format!(
-                "D2Q5 steady TYPE_T linear conduction mismatch: max_err={max_err:.6e}"
+                "D2Q5 steady CELL_TEMP_FIXED linear conduction mismatch: max_err={max_err:.6e}"
             ));
         }
     }
 
-    // 3. D3Q7 + D3Q19 coupled Boussinesq buoyancy (OMP Alteration 2 sign & neutral-T check).
+    // 3. D3Q7 + D3Q19 coupled Boussinesq buoyancy (Boussinesq sign & neutral-T check).
     {
         let nx = 12u32;
         let ny = 12u32;
@@ -1579,12 +2074,12 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let f_field = HostStaging::upload_slice(client, &f_host);
         let t_buf = HostStaging::upload_slice(client, &t_init);
 
-        launch_init_equilibrium(client, ccfg, &fi, &flags, &rho, &u);
+        launch_seed_equilibrium(client, ccfg, &fi, &flags, &rho, &u);
         launch_thermal_init_equil(client, tcfg, &gi, &t_buf, &u);
 
         let steps = 6u64;
         for step in 0..steps {
-            launch_stream_collide_ext(
+            launch_collide_and_stream_ext(
                 client,
                 ccfg,
                 step,
@@ -1595,10 +2090,10 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
                 &f_field,
                 Some((&t_buf, beta)),
             );
-            launch_thermal_stream_collide(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
+            launch_thermal_collide_and_stream(client, tcfg, step, &gi, &flags, &t_buf, None, &u);
             let next_t = step + 1;
             launch_thermal_update_t(client, tcfg, next_t, &gi, &flags, &t_buf, None, &u);
-            launch_update_fields_ext(
+            launch_macroscopic_update_ext(
                 client,
                 ccfg,
                 next_t,
@@ -1628,7 +2123,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
 
     // 4. Fused vs. split parity for D2Q9+D2Q5 and D3Q19+D3Q7 (`< 1e-6` across T, rho, u).
     {
-        // Case A: 2D D2Q9 + D2Q5 cavity with TYPE_S walls, TYPE_T top/bottom plates, and Boussinesq.
+        // Case A: 2D D2Q9 + D2Q5 cavity with CELL_SOLID walls, CELL_TEMP_FIXED top/bottom plates, and Boussinesq.
         let nx = 16u32;
         let ny = 10u32;
         let nz = 1u32;
@@ -1648,11 +2143,11 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let mut t_init = vec![1.05_f32; n_cells];
         let mut u_init = vec![0.0_f32; 3 * n_cells];
         for x in 0..nx as usize {
-            flags_host[x] = TYPE_S;
-            flags_host[(ny as usize - 1) * nx as usize + x] = TYPE_S;
-            flags_host[nx as usize + x] = CELL_FLUID | TYPE_T;
+            flags_host[x] = CELL_SOLID;
+            flags_host[(ny as usize - 1) * nx as usize + x] = CELL_SOLID;
+            flags_host[nx as usize + x] = CELL_FLUID | CELL_TEMP_FIXED;
             t_init[nx as usize + x] = 1.3_f32;
-            flags_host[(ny as usize - 2) * nx as usize + x] = CELL_FLUID | TYPE_T;
+            flags_host[(ny as usize - 2) * nx as usize + x] = CELL_FLUID | CELL_TEMP_FIXED;
             t_init[(ny as usize - 2) * nx as usize + x] = 0.9_f32;
         }
         let seed = 4usize * (nx as usize) + 8usize;
@@ -1675,7 +2170,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
     }
 
     {
-        // Case B: 3D D3Q19 + D3Q7 with TYPE_E farfield, moving TYPE_S/TYPE_MS voxel, and TYPE_T cell.
+        // Case B: 3D D3Q19 + D3Q7 with CELL_EQUIL farfield, moving CELL_SOLID/CELL_MOVING voxel, and CELL_TEMP_FIXED cell.
         let nx = 10u32;
         let ny = 10u32;
         let nz = 10u32;
@@ -1698,15 +2193,15 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         for z in 0..nz {
             for y in 0..ny {
                 let x0 = idx(0, y, z);
-                flags_host[x0] = TYPE_E | TYPE_T;
+                flags_host[x0] = CELL_EQUIL | CELL_TEMP_FIXED;
                 u_init[x0] = 0.01_f32;
                 let x1 = idx(nx - 1, y, z);
-                flags_host[x1] = TYPE_E;
+                flags_host[x1] = CELL_EQUIL;
                 u_init[x1] = 0.01_f32;
             }
         }
         let solid = idx(4, 4, 4);
-        flags_host[solid] = TYPE_S;
+        flags_host[solid] = CELL_SOLID;
         u_init[solid] = 0.02_f32;
         u_init[n_cells + solid] = -0.015_f32;
         u_init[2 * n_cells + solid] = 0.01_f32;
@@ -1716,12 +2211,12 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
                 (4i32 + d[1]) as u32,
                 (4i32 + d[2]) as u32,
             );
-            if (flags_host[nb] & TYPE_BO) == CELL_FLUID {
-                flags_host[nb] = TYPE_MS;
+            if (flags_host[nb] & MASK_BOUNDARY) == CELL_FLUID {
+                flags_host[nb] = CELL_MOVING;
             }
         }
         let hot = idx(6, 5, 5);
-        flags_host[hot] = CELL_FLUID | TYPE_T;
+        flags_host[hot] = CELL_FLUID | CELL_TEMP_FIXED;
         t_init[hot] = 1.25_f32;
         t_init[idx(5, 6, 5)] = 1.18_f32;
 
@@ -1773,7 +2268,7 @@ fn verify_fused_matches_split(
         None
     };
 
-    launch_init_equilibrium(client, ccfg, &fi_s, &flags_s, &rho_s, &u_s);
+    launch_seed_equilibrium(client, ccfg, &fi_s, &flags_s, &rho_s, &u_s);
     launch_thermal_init_equil(client, tcfg, &gi_s, &t_s, &u_s);
     launch_thermal_update_t(
         client,
@@ -1785,7 +2280,7 @@ fn verify_fused_matches_split(
         tf_s.as_ref(),
         &u_s,
     );
-    launch_update_fields_ext(
+    launch_macroscopic_update_ext(
         client,
         ccfg,
         0,
@@ -1797,7 +2292,7 @@ fn verify_fused_matches_split(
         Some((&t_s, beta)),
     );
     for step in 0..steps {
-        launch_stream_collide_ext(
+        launch_collide_and_stream_ext(
             client,
             ccfg,
             step,
@@ -1808,7 +2303,7 @@ fn verify_fused_matches_split(
             &f_s,
             Some((&t_s, beta)),
         );
-        launch_thermal_stream_collide(
+        launch_thermal_collide_and_stream(
             client,
             tcfg,
             step,
@@ -1829,7 +2324,7 @@ fn verify_fused_matches_split(
             tf_s.as_ref(),
             &u_s,
         );
-        launch_update_fields_ext(
+        launch_macroscopic_update_ext(
             client,
             ccfg,
             next_t,
@@ -1855,10 +2350,10 @@ fn verify_fused_matches_split(
         None
     };
 
-    launch_init_equilibrium(client, ccfg, &fi_f, &flags_f, &rho_f, &u_f);
+    launch_seed_equilibrium(client, ccfg, &fi_f, &flags_f, &rho_f, &u_f);
     launch_thermal_init_equil(client, tcfg, &gi_f, &t_f, &u_f);
     for step in 0..steps {
-        launch_stream_collide_thermal(
+        launch_collide_and_stream_thermal(
             client,
             ccfg,
             tcfg,
@@ -1884,7 +2379,7 @@ fn verify_fused_matches_split(
         tf_f.as_ref(),
         &u_f,
     );
-    launch_update_fields_ext(
+    launch_macroscopic_update_ext(
         client,
         ccfg,
         steps,
@@ -1909,7 +2404,7 @@ fn verify_fused_matches_split(
     let mut worst_cell = 0usize;
     let mut worst_pair = (0.0_f32, 0.0_f32);
     for n in 0..n_cells {
-        if (flags_host[n] & TYPE_BO) == TYPE_S {
+        if (flags_host[n] & MASK_BOUNDARY) == CELL_SOLID {
             continue;
         }
         for &(tag, a, b) in &[
@@ -1990,7 +2485,7 @@ mod tests {
     #[test]
     fn heat_and_trange_host_excludes_solid_and_farfield_appropriately() {
         let t = [2.0_f32, 1.5, 0.8, 9.9];
-        let f = [CELL_FLUID, CELL_FLUID | TYPE_T, TYPE_E, TYPE_S];
+        let f = [CELL_FLUID, CELL_FLUID | CELL_TEMP_FIXED, CELL_EQUIL, CELL_SOLID];
         let st = compute_heat_and_trange_host(&t, &f);
         assert!(st.any_valid);
         assert!((st.heat_excess - 1.5).abs() < 1e-7);

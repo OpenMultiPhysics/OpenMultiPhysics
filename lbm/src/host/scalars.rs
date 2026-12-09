@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::flags::{TYPE_BO, TYPE_E, TYPE_S, is_fluid_or_ms};
+use crate::flags::{MASK_BOUNDARY, CELL_EQUIL, CELL_SOLID, is_fluid_or_moving};
 use crate::host::engine::{FACE_NAMES, FaceConfig, FaceType};
 use crate::host::objects::{LbmObject, coords};
 use crate::host::probes::nearest_cell;
@@ -112,8 +112,7 @@ impl ScalarsState {
         }
     }
 
-    /// Applies `SCALARS ns nt Dy Dt` (`lbm/PROTOCOL.md`,
-    /// `docs/design/lbm_engine.md` §12). Returns reported `device bytes per cell`.
+    /// Applies `SCALARS ns nt Dy Dt` (`lbm/PROTOCOL.md`). Returns reported `device bytes per cell`.
     pub fn configure(
         &mut self,
         ns: i64,
@@ -417,7 +416,7 @@ impl ScalarsState {
             let yf = self.face_composition(f_idx);
             let th = face.temp - 1.0;
             for_face_layer_indices(f_idx, nx, ny, nz, |n| {
-                if (flags[n] & TYPE_BO) != TYPE_E {
+                if (flags[n] & MASK_BOUNDARY) != CELL_EQUIL {
                     return;
                 }
                 for k in 0..self.ns as usize {
@@ -431,7 +430,7 @@ impl ScalarsState {
         y
     }
 
-    /// Finds fluid cells adjacent to `TYPE_E` far-field cells across periodic/domain neighbors
+    /// Finds fluid cells adjacent to `CELL_EQUIL` far-field cells across periodic/domain neighbors
     /// for boundary flux accounting.
     pub fn rebuild_boundary_cells(&mut self, nx: u32, ny: u32, nz: u32, flags: &[u32]) {
         self.bcells.clear();
@@ -445,7 +444,7 @@ impl ScalarsState {
             [0, 0, 1],
         ];
         for (nu, &fl) in flags.iter().enumerate() {
-            if !is_fluid_or_ms(fl) {
+            if !is_fluid_or_moving(fl) {
                 continue;
             }
             let (x, y, z) = coords(nu as u32, nx, ny);
@@ -455,7 +454,7 @@ impl ScalarsState {
                 let wy = (y as i64 + oy).rem_euclid(ny as i64) as usize;
                 let wz = (z as i64 + oz).rem_euclid(nz as i64) as usize;
                 let nb = (wz * (ny as usize) + wy) * (nx as usize) + wx;
-                if (flags[nb] & TYPE_BO) == TYPE_E {
+                if (flags[nb] & MASK_BOUNDARY) == CELL_EQUIL {
                     touches_far = true;
                     break;
                 }
@@ -525,7 +524,7 @@ impl ScalarsState {
         let nsc = self.total_scalars() as usize;
         let mut out = vec![0.0_f64; nsc];
         for (n, (&fl, &r)) in flags.iter().zip(rho.iter()).enumerate() {
-            if !is_fluid_or_ms(fl) {
+            if !is_fluid_or_moving(fl) {
                 continue;
             }
             let rf = r as f64;
@@ -590,7 +589,7 @@ fn resolve_source_cells(
     }
     s.cells.clear();
     for n in uniq {
-        if !started || is_fluid_or_ms(flags[n as usize]) {
+        if !started || is_fluid_or_moving(flags[n as usize]) {
             s.cells.push(n);
         }
     }
@@ -638,10 +637,10 @@ pub fn resolve_all_non_qwall_sources(
     state.sid_dirty = true;
 }
 
-/// Checks whether a scalar cell is solid (`TYPE_S`) for consistency in host helpers.
+/// Checks whether a scalar cell is solid (`CELL_SOLID`) for consistency in host helpers.
 #[inline]
 pub fn is_solid_cell(flag: u32) -> bool {
-    (flag & TYPE_BO) == TYPE_S
+    (flag & MASK_BOUNDARY) == CELL_SOLID
 }
 
 #[cfg(test)]

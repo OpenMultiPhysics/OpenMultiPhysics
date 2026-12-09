@@ -26,8 +26,7 @@ fn cylinder_strouhal_d3q27() {
         0.0,
         0.0,
         &[
-            ("dim", ch("3D (D3Q19)")),
-            ("lattice", ch("D3Q27")),
+            ("dim", ch("3D (D3Q27)")),
             ("cells", i(288)),
             ("u_inf", f(FnSpec::Const { v: u_inf })),
             ("dir", v3(1.0, 0.0, 0.0)),

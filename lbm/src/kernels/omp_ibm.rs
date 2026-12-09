@@ -1,8 +1,8 @@
-//! Clean-room CubeCL Immersed Boundary Method (IBM) kernels: direct forcing (`ibm_force`),
+//! CubeCL Immersed Boundary Method (IBM) kernels: direct forcing (`ibm_force`),
 //! atomic Peskin force spreading (`ibm_spread`), and regularized generalized winding number
 //! enclosed-fluid integration (`ibm_enclosed`).
 //!
-//! Buffer layouts (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §§4, 13.1):
+//! Buffer layouts (`lbm/PROTOCOL.md`):
 //! - `mk`: `10 * nm` `f32` marker descriptors `[X0.xyz, V0.xyz, area, n0.xyz]`.
 //! - `mfn`: `8 * nm` `f32` scratch forcing output `[f.xyz, X.xyz, pp, pm]`.
 //! - `mf`: `6 * nm` `f32` persistent previous forcing `[f_old.xyz, p_old.xyz]`.
@@ -24,9 +24,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, compute_neighbors_linear, decode_ddf_elem, esoteric_slot,
+    CoreLaunchCfg, InteriorBox, lattice_neighbor_indices_linear, decode_ddf_elem, esoteric_slot,
     lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx,
 };
 use crate::lattice::opposite;
@@ -169,8 +169,8 @@ fn ibm_kinematics(
 
 #[cube]
 fn ibm_is_fluid_flag(f: u32) -> bool {
-    let bo = f & comptime!(TYPE_BO);
-    bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS)
+    let bo = f & comptime!(MASK_BOUNDARY);
+    bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING)
 }
 
 #[cube]
@@ -286,12 +286,12 @@ pub(crate) fn ibm_cell_masked(
     if ok && wx {
         let f0 = (cz_u * ny_u + cy_u) * nx_u;
         let f1 = f0 + (nx_u - 1usize);
-        let b0 = flags[f0] & comptime!(TYPE_BO);
-        let b1 = flags[f1] & comptime!(TYPE_BO);
-        if b0 == comptime!(TYPE_S)
-            || b0 == comptime!(TYPE_E)
-            || b1 == comptime!(TYPE_S)
-            || b1 == comptime!(TYPE_E)
+        let b0 = flags[f0] & comptime!(MASK_BOUNDARY);
+        let b1 = flags[f1] & comptime!(MASK_BOUNDARY);
+        if b0 == comptime!(CELL_SOLID)
+            || b0 == comptime!(CELL_EQUIL)
+            || b1 == comptime!(CELL_SOLID)
+            || b1 == comptime!(CELL_EQUIL)
         {
             ok = false;
         }
@@ -300,12 +300,12 @@ pub(crate) fn ibm_cell_masked(
         let base = cz_u * ny_u * nx_u + cx_u;
         let f0 = base;
         let f1 = base + (ny_u - 1usize) * nx_u;
-        let b0 = flags[f0] & comptime!(TYPE_BO);
-        let b1 = flags[f1] & comptime!(TYPE_BO);
-        if b0 == comptime!(TYPE_S)
-            || b0 == comptime!(TYPE_E)
-            || b1 == comptime!(TYPE_S)
-            || b1 == comptime!(TYPE_E)
+        let b0 = flags[f0] & comptime!(MASK_BOUNDARY);
+        let b1 = flags[f1] & comptime!(MASK_BOUNDARY);
+        if b0 == comptime!(CELL_SOLID)
+            || b0 == comptime!(CELL_EQUIL)
+            || b1 == comptime!(CELL_SOLID)
+            || b1 == comptime!(CELL_EQUIL)
         {
             ok = false;
         }
@@ -314,12 +314,12 @@ pub(crate) fn ibm_cell_masked(
         let base = cy_u * nx_u + cx_u;
         let f0 = base;
         let f1 = base + (nz_u - 1usize) * ny_u * nx_u;
-        let b0 = flags[f0] & comptime!(TYPE_BO);
-        let b1 = flags[f1] & comptime!(TYPE_BO);
-        if b0 == comptime!(TYPE_S)
-            || b0 == comptime!(TYPE_E)
-            || b1 == comptime!(TYPE_S)
-            || b1 == comptime!(TYPE_E)
+        let b0 = flags[f0] & comptime!(MASK_BOUNDARY);
+        let b1 = flags[f1] & comptime!(MASK_BOUNDARY);
+        if b0 == comptime!(CELL_SOLID)
+            || b0 == comptime!(CELL_EQUIL)
+            || b1 == comptime!(CELL_SOLID)
+            || b1 == comptime!(CELL_EQUIL)
         {
             ok = false;
         }
@@ -328,7 +328,7 @@ pub(crate) fn ibm_cell_masked(
 }
 
 /// Maps `(x, y, z)` into linear cell index with periodic wrapping across open faces,
-/// returning `(false, 0)` if wrapping crossed a `TYPE_S` or `TYPE_E` face layer.
+/// returning `(false, 0)` if wrapping crossed a `CELL_SOLID` or `CELL_EQUIL` face layer.
 #[cube]
 pub(crate) fn ibm_cell(
     x: i32,
@@ -425,29 +425,29 @@ fn ibm_cell_rho_u<F: Float>(
     #[comptime] use_cached_fields: bool,
 ) -> (f32, f32, f32, f32) {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
-    let bo = flags[n] & comptime!(TYPE_BO);
+    let bo = flags[n] & comptime!(MASK_BOUNDARY);
     let mut rn_out = 1.0_f32;
     let ux_out: f32;
     let uy_out: f32;
     let uz_out: f32;
     if comptime!(use_cached_fields) {
-        if bo != comptime!(TYPE_S) {
+        if bo != comptime!(CELL_SOLID) {
             rn_out = rho[n];
         }
         ux_out = u[n];
         uy_out = u[n_cells + n];
         uz_out = u[2usize * n_cells + n];
-    } else if bo == comptime!(TYPE_S) {
+    } else if bo == comptime!(CELL_SOLID) {
         ux_out = u[n];
         uy_out = u[n_cells + n];
         uz_out = u[2usize * n_cells + n];
-    } else if bo == comptime!(TYPE_E) {
+    } else if bo == comptime!(CELL_EQUIL) {
         rn_out = rho[n];
         ux_out = u[n];
         uy_out = u[n_cells + n];
         uz_out = u[2usize * n_cells + n];
     } else {
-        let j = compute_neighbors_linear(n, nx, ny, nz, lattice);
+        let j = lattice_neighbor_indices_linear(n, nx, ny, nz, lattice);
         let q = comptime!(lattice_q(lattice));
         let mut sum_f = 0.0_f32;
         let mut jx_star = 0.0_f32;
@@ -466,9 +466,9 @@ fn ibm_cell_rho_u<F: Float>(
             let w = comptime!(lattice_w(lattice, i));
 
             if comptime!(i > 0) {
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                         let uwx = u[nb_opp];
                         let uwy = u[n_cells + nb_opp];
                         let uwz = u[2usize * n_cells + nb_opp];
@@ -748,6 +748,7 @@ pub fn ibm_force_kernel<F: Float>(
         }
 
         if (mode & 1u32) != 0u32 {
+            // Smooth-wall logarithmic law of the wall (kappa = 0.41, B = 5.2; Pope, Turbulent Flows, 2000, Ch. 7)
             let urx = upx - vel_x;
             let ury = upy - vel_y;
             let urz = upz - vel_z;
@@ -1614,7 +1615,7 @@ pub fn launch_ibm_force_sub(
 }
 
 /// Dispatches `ibm_force_kernel` for `kin.nm` markers at step `t`, optionally applying
-/// OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`) when `thermal` is `Some`.
+/// Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`) when `thermal` is `Some`.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_ibm_force_ext(
     client: &Client,
@@ -1801,7 +1802,7 @@ pub fn launch_ibm_spread(
 
 /// Dispatches `ibm_enclosed_kernel` clipped to interior box `ibox` on split axes (`split_mask`),
 /// with non-periodic outer-face rejection (`closed_outer_mask`, `halo_w`), optionally reading
-/// cached `(rho, u)` and applying OMP Alteration 2 Boussinesq buoyancy.
+/// cached `(rho, u)` and applying Boussinesq buoyancy.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_ibm_enclosed_sub(
     client: &Client,
@@ -1949,7 +1950,7 @@ pub fn launch_ibm_enclosed_sub(
 }
 
 /// Dispatches `ibm_enclosed_kernel` over box `[b0, b0 + bn)` and returns `n_groups` written to `out_red`,
-/// optionally applying OMP Alteration 2 Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`).
+/// optionally applying Boussinesq thermal buoyancy (`-f_vol * beta * (T - 1)`).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_ibm_enclosed_ext(
     client: &Client,

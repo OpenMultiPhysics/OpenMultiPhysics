@@ -134,7 +134,7 @@ impl Helper {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::mcp::config::CREATE_NO_WINDOW);
+            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
         let stdin = std::io::BufWriter::new(child.stdin.take().ok_or("helper stdin")?);

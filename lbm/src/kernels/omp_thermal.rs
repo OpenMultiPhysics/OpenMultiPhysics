@@ -1,18 +1,18 @@
-//! CubeCL implementations of the six thermal OpenMultiPhysics moving-body and thermal-shell kernels
-//! moving-body and thermal-shell kernels for both `D2Q5` and `D3Q7` lattices:
+//! CubeCL implementations of the six thermal moving-body and thermal-shell kernels
+//! for both `D2Q5` and `D3Q7` lattices:
 //!
-//! 1. [`launch_shell_step`] (`omp_shell_step`): Kahan-compensated per-step heat flux accumulator and
-//!    wall temperature assignment `T[c] = Tw` on `TYPE_T` object thermal shell cells.
-//! 2. [`launch_pool_thermal`] (`omp_tpool`): conservative thermal pool (fluid incoming temperatures
+//! 1. [`launch_shell_step`]: Kahan-compensated per-step heat flux accumulator and
+//!    wall temperature assignment `T[c] = Tw` on `CELL_TEMP_FIXED` object thermal shell cells.
+//! 2. [`launch_pool_thermal`]: conservative thermal pool (fluid incoming temperatures
 //!    with `T = 1` moving-wall bounce-back + reflected solid-transit thermal DDFs).
-//! 3. [`launch_moving_heat`] (`omp_moving_heat`): per-step excess moving-wall heat `(T - 1) (c_T · u_s)`
-//!    accumulated beyond the `T_0 = 1` reference baseline per re-voxelization block (OMP Alteration 3).
-//! 4. [`launch_wall_dv_thermal`] (`omp_wall_dv_g`): continuity adjustment of solid-transit thermal DDFs
-//!    under persistent `TYPE_S` wall velocity step `\Delta u_w = u_{\text{new}} - u_{\text{old}}`.
-//! 5. [`launch_trefill`] (`omp_trefill`): equilibrium refill of newly uncovered fluid cells at
+//! 3. [`launch_moving_heat`]: per-step excess moving-wall heat `(T - 1) (c_T · u_s)`
+//!    accumulated beyond the `T_0 = 1` reference baseline per re-voxelization block (thermal moving-wall bounce-back, Ladd 1994).
+//! 4. [`launch_wall_dv_thermal`]: continuity adjustment of solid-transit thermal DDFs
+//!    under persistent `CELL_SOLID` wall velocity step `\Delta u_w = u_{\text{new}} - u_{\text{old}}`.
+//! 5. [`launch_trefill`]: equilibrium refill of newly uncovered fluid cells at
 //!    supplied neighbor-averaged temperature `T_refill` and `u_old`.
-//! 6. [`launch_add_heat`] (`omp_add_heat`): conservative rest-equilibrium heat injection `dT[k]` into
-//!    active fluid cells (`CELL_FLUID` / `TYPE_MS`).
+//! 6. [`launch_add_heat`]: conservative rest-equilibrium heat injection `dT[k]` into
+//!    active fluid cells (`CELL_FLUID` / `CELL_MOVING`).
 //!
 //! All six kernels reuse the Esoteric Pull slot bijection (`esoteric_slot`, `load_neighbor_idx`,
 //! `store_neighbor_idx`) and thermal equilibrium helpers from `crate::kernels::thermal` cleanly for
@@ -22,11 +22,11 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_S, TYPE_T};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{esoteric_slot, load_neighbor_idx, store_neighbor_idx};
 use crate::kernels::thermal::{
-    THERMAL_CELL_WORKGROUP, ThermalLaunchCfg, calc_geq_shifted, compute_thermal_neighbors_linear,
+    THERMAL_CELL_WORKGROUP, ThermalLaunchCfg, calc_geq_shifted, thermal_neighbor_indices_linear,
     launch_thermal_init_equil, thermal_cx, thermal_cy, thermal_cz, thermal_list_dispatch, thermal_q,
     thermal_w,
 };
@@ -55,7 +55,7 @@ pub fn shell_step_kernel(
     let mut k = ABSOLUTE_POS;
     while k < n_listed {
         let cn = cells[k] as usize;
-        let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
+        let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
 
         let mut t_in_m1 = 0.0_f32;
         #[unroll]
@@ -102,23 +102,23 @@ pub fn pool_thermal_kernel(
     let mut k = ABSOLUTE_POS;
     while k < n_listed {
         let cn = cells[k] as usize;
-        let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
-        let bo = flags[cn] & comptime!(TYPE_BO);
+        let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
+        let bo = flags[cn] & comptime!(MASK_BOUNDARY);
 
         let mut e = 0.0_f32;
-        if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
+        if bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING) {
             #[unroll]
             for i in 0usize..q {
                 let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, parity));
                 e += gi[src_cell + slot * n_cells_tot];
             }
-        } else if bo == comptime!(TYPE_S) {
+        } else if bo == comptime!(CELL_SOLID) {
             #[unroll]
             for i in 1usize..q {
                 let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                let s_bo = flags[s] & comptime!(TYPE_BO);
-                if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(TYPE_MS) {
+                let s_bo = flags[s] & comptime!(MASK_BOUNDARY);
+                if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(CELL_MOVING) {
                     let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     let slot = comptime!(esoteric_slot(i, parity));
                     e += gi[src_cell + slot * n_cells_tot];
@@ -154,17 +154,17 @@ pub fn moving_heat_kernel(
     while k < n_listed {
         let cn = cells[k] as usize;
         let flag = flags[cn];
-        let bo = flag & comptime!(TYPE_BO);
+        let bo = flag & comptime!(MASK_BOUNDARY);
         let mut e = 0.0_f32;
 
-        if (bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS))
-            && (flag & comptime!(TYPE_T)) == 0u32
+        if (bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING))
+            && (flag & comptime!(CELL_TEMP_FIXED)) == 0u32
         {
-            let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
+            let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
             #[unroll]
             for i in 1usize..q {
                 let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                if (flags[s] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                if (flags[s] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                     let cx = comptime!(thermal_cx(lattice, i) as f32);
                     let cy = comptime!(thermal_cy(lattice, i) as f32);
                     let cz = comptime!(thermal_cz(lattice, i) as f32);
@@ -181,7 +181,7 @@ pub fn moving_heat_kernel(
     }
 }
 
-/// Adjusts incoming/outgoing thermal DDFs crossing persistent `TYPE_S` cells after wall velocity
+/// Adjusts incoming/outgoing thermal DDFs crossing persistent `CELL_SOLID` cells after wall velocity
 /// step `du_xyz = u_new - u_old` (`omp_wall_dv_g`).
 #[cube(launch_unchecked)]
 pub fn wall_dv_thermal_kernel(
@@ -208,7 +208,7 @@ pub fn wall_dv_thermal_kernel(
 
         if dux != 0.0_f32 || duy != 0.0_f32 || duz != 0.0_f32 {
             let cn = cells[k] as usize;
-            let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
+            let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
 
             #[unroll]
             for i in 1usize..q {
@@ -223,8 +223,8 @@ pub fn wall_dv_thermal_kernel(
 
                     // Gen A: DDF entering solid `cn` along `c_i^T` from fluid neighbor `s = cn - c_i^T`.
                     let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    let s_bo = flags[s] & comptime!(TYPE_BO);
-                    if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(TYPE_MS) {
+                    let s_bo = flags[s] & comptime!(MASK_BOUNDARY);
+                    if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(CELL_MOVING) {
                         let cell_a =
                             *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                         let idx_a = cell_a + slot * n_cells_tot;
@@ -233,8 +233,8 @@ pub fn wall_dv_thermal_kernel(
 
                     // Gen B: DDF entering fluid neighbor `x = cn + c_i^T` along `c_i^T` from `cn`.
                     let x = *Sequence::<usize>::index(&j, i);
-                    let x_bo = flags[x] & comptime!(TYPE_BO);
-                    if x_bo == comptime!(CELL_FLUID) || x_bo == comptime!(TYPE_MS) {
+                    let x_bo = flags[x] & comptime!(MASK_BOUNDARY);
+                    if x_bo == comptime!(CELL_FLUID) || x_bo == comptime!(CELL_MOVING) {
                         // Since `x - c_i^T = cn`, even `i` maps `x + c_{i-1}^T = cn`.
                         let cell_b = if comptime!(i % 2 == 1) { x } else { cn };
                         let idx_b = cell_b + slot * n_cells_tot;
@@ -273,7 +273,7 @@ pub fn trefill_kernel(
     let mut k = ABSOLUTE_POS;
     while k < n_listed {
         let cn = cells[k] as usize;
-        let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
+        let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
         let t_bar = refill_t[k];
         let t_bar_m1 = t_bar - 1.0_f32;
         let ux = u[cn];
@@ -295,10 +295,10 @@ pub fn trefill_kernel(
             let dst_out = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
             gi[dst_out + slot * n_cells_tot] = geq_i;
 
-            // Incoming DDF from still-solid `TYPE_S` neighbors.
+            // Incoming DDF from still-solid `CELL_SOLID` neighbors.
             if comptime!(i > 0) {
                 let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                if (flags[s] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                if (flags[s] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                     let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     gi[dst_in + slot * n_cells_tot] = geq_i;
                 }
@@ -310,7 +310,7 @@ pub fn trefill_kernel(
 }
 
 /// Adds rest-equilibrium heat `dt[k]` into incoming thermal DDF slots of fluid cells
-/// (`CELL_FLUID` / `TYPE_MS`, skipping solids/far-field; `omp_add_heat`).
+/// (`CELL_FLUID` / `CELL_MOVING`, skipping solids/far-field; `omp_add_heat`).
 #[cube(launch_unchecked)]
 pub fn add_heat_kernel(
     gi: &mut [f32],
@@ -333,9 +333,9 @@ pub fn add_heat_kernel(
         let d = dt[k];
         if d != 0.0_f32 {
             let cn = cells[k] as usize;
-            let bo = flags[cn] & comptime!(TYPE_BO);
-            if bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS) {
-                let j = compute_thermal_neighbors_linear(cn, nx, ny, nz, lattice);
+            let bo = flags[cn] & comptime!(MASK_BOUNDARY);
+            if bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING) {
+                let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
                 #[unroll]
                 for i in 0usize..q {
                     let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
@@ -611,7 +611,7 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
         for y in 3..5u32 {
             for x in 4..6u32 {
                 let n = idx(x, y, z);
-                flags_host[n] = TYPE_S;
+                flags_host[n] = CELL_SOLID;
                 u_host[n] = u_old[0];
                 u_host[n_cells + n] = u_old[1];
                 u_host[2 * n_cells + n] = u_old[2];
@@ -620,7 +620,7 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
             }
         }
     }
-    // Mark direct D3Q7 neighbors of solid block as `TYPE_MS`.
+    // Mark direct D3Q7 neighbors of solid block as `CELL_MOVING`.
     for &sc in &solid_cells {
         let sx = sc % nx;
         let sy = (sc / nx) % ny;
@@ -630,8 +630,8 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
             let ny_i = (sy as i32 + dy) as u32;
             let nz_i = (sz as i32 + dz) as u32;
             let nb = idx(nx_i, ny_i, nz_i);
-            if (flags_host[nb] & TYPE_BO) == CELL_FLUID {
-                flags_host[nb] = TYPE_MS;
+            if (flags_host[nb] & MASK_BOUNDARY) == CELL_FLUID {
+                flags_host[nb] = CELL_MOVING;
             }
         }
     }
@@ -706,7 +706,7 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
         ));
     }
 
-    // 2. `add_heat`: inject 0.5 per cell into 4 fluid cells (and verify `TYPE_S` cells are skipped).
+    // 2. `add_heat`: inject 0.5 per cell into 4 fluid cells (and verify `CELL_SOLID` cells are skipped).
     let add_cells = vec![idx(1, 1, 1) as u32, idx(2, 1, 1) as u32, solid_cells[0]];
     let add_dt = vec![0.5_f32, 0.25_f32, 10.0_f32];
     let d_add_c = HostStaging::upload_slice(client, &add_cells);
@@ -743,7 +743,7 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
         ));
     }
 
-    // 3. `moving_heat` on one adjacent cell `(3, 3, 3)` whose +x neighbor `(4, 3, 3)` is `TYPE_S`
+    // 3. `moving_heat` on one adjacent cell `(3, 3, 3)` whose +x neighbor `(4, 3, 3)` is `CELL_SOLID`
     // (`c_2 = (-1, 0, 0)` enters from +x solid `(4, 3, 3)`, so `c_2 · u_s = -(u_new_x)`).
     let mv_cells = vec![idx(3, 3, 3) as u32];
     let d_mv_c = HostStaging::upload_slice(client, &mv_cells);

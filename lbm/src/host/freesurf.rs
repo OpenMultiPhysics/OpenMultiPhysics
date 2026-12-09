@@ -1,6 +1,6 @@
 //! Host free-surface Volume-of-Fluid (VOF) state, `FILL` (`clear`/`box`/`poly`/`mesh`)
 //! & `SURFTENS` handlers, initial 1-cell `FS_INTERFACE` barrier finalization, `@@OMP FS` report
-//! types, and §12 feature compatibility errors (`docs/design/lbm_engine.md` §§9, 12; `lbm/PROTOCOL.md`).
+//! types, and feature compatibility errors (`lbm/PROTOCOL.md`).
 //!
 //! References:
 //! - C. Körner, M. Thies, T. Hofmann, N. Thürey, U. Rüde, "Lattice Boltzmann model for free
@@ -8,7 +8,7 @@
 //! - M. Schwarz, H.-P. Seidel, "Fast parallel surface and solid voxelization on GPUs,"
 //!   ACM Trans. Graph. 29(6), 179, 2010 (top-left CCW edge inclusion for watertight ray parity).
 
-use crate::flags::{FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, is_fluid_or_ms};
+use crate::flags::{FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, is_fluid_or_moving};
 use crate::lattice::LatticeKind;
 
 /// Tiny fixed sub-cell jitter avoiding co-planar triangle/polygon edge alignment with
@@ -38,12 +38,40 @@ pub enum FillRegion {
     Mesh { tris: Vec<f32> },
 }
 
-/// Host-side Free Surface VOF state (`fs=0|1`, `FILL`, `SURFTENS`).
+/// Host-side Free Surface VOF state (`fs=0|1`, `FILL`, `SURFTENS`, `CONTACT_ANGLE`, `WAVE`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FreeSurfState {
     pub enabled: bool,
     pub sigma: f32,
+    pub contact_angle_deg: f32,
     pub regions: Vec<FillRegion>,
+    pub wave_makers: Vec<WaveMaker>,
+}
+
+/// One discrete harmonic component of a regular Airy or JONSWAP ocean-wave spectrum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveComponent {
+    pub amp: f64,
+    pub omega: f64,
+    pub k: f64,
+    pub phase: f64,
+}
+
+/// Active wave-maker boundary condition (`WAVE <face> <amp> <period> <depth> <jonswap_gamma> <n_comp>`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaveMaker {
+    pub face: u32,
+    pub amp: f64,
+    pub period: f64,
+    pub depth: f64,
+    pub jonswap_gamma: f64,
+    pub n_comp: u32,
+    pub v_ax: u32,
+    pub v_sign: i32,
+    pub z_swl: f64,
+    pub g_lat: f64,
+    pub inward_sign: f64,
+    pub comps: Vec<WaveComponent>,
 }
 
 impl Default for FreeSurfState {
@@ -53,12 +81,14 @@ impl Default for FreeSurfState {
 }
 
 impl FreeSurfState {
-    /// Creates free-surface host state (`sigma = 0.0`, empty fill list).
+    /// Creates free-surface host state (`sigma = 0.0`, `contact_angle = 90.0` deg, empty fill/wave lists).
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
             sigma: 0.0,
+            contact_angle_deg: 90.0,
             regions: Vec::new(),
+            wave_makers: Vec::new(),
         }
     }
 
@@ -162,8 +192,62 @@ impl FreeSurfState {
         Ok(())
     }
 
+    /// Sets Young wetting wall contact angle `\theta_w` [deg] (`0..=180`, default `90.0` = neutral).
+    pub fn set_contact_angle(&mut self, deg: f32) -> Result<(), String> {
+        if !self.enabled {
+            return Err(err_disabled("CONTACT_ANGLE"));
+        }
+        if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+            return Err("CONTACT_ANGLE: angle must be finite in [0, 180] degrees".to_string());
+        }
+        self.contact_angle_deg = deg;
+        Ok(())
+    }
+
+    /// Configures or clears (`amp == 0 || n_comp == 0`) a regular/JONSWAP wave-maker BC on `face`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_wave(
+        &mut self,
+        face: u32,
+        amp: f64,
+        period: f64,
+        depth: f64,
+        jonswap_gamma: f64,
+        n_comp: u32,
+        f_vol: [f32; 3],
+        dims: [u32; 3],
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Err(err_disabled("WAVE"));
+        }
+        if face >= 6 {
+            return Err(format!("WAVE: invalid face index {face}"));
+        }
+        if dims[2] == 1 && face >= 4 {
+            return Err("WAVE: face z0/z1 is not valid in 2D".to_string());
+        }
+        if !amp.is_finite()
+            || !period.is_finite()
+            || !depth.is_finite()
+            || !jonswap_gamma.is_finite()
+            || amp < 0.0
+            || period <= 0.0
+            || depth <= 0.0
+            || jonswap_gamma < 0.0
+        {
+            return Err("WAVE: invalid wave parameters".to_string());
+        }
+        self.wave_makers.retain(|w| w.face != face);
+        if amp == 0.0 || n_comp == 0 {
+            return Ok(());
+        }
+        let wm = WaveMaker::new(face, amp, period, depth, jonswap_gamma, n_comp, f_vol, dims);
+        self.wave_makers.push(wm);
+        Ok(())
+    }
+
     /// Evaluates initial liquid fill fractions `\varphi in [0, 1]` across all `FILL` regions
-    /// using `max` composition, leaving `TYPE_S` and `TYPE_E` cells at `0.0`.
+    /// using `max` composition, leaving `CELL_SOLID` and `CELL_EQUIL` cells at `0.0`.
     pub fn fill_phi_host(&self, nx: u32, ny: u32, nz: u32, flags: &[u32]) -> Vec<f32> {
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
         assert_eq!(flags.len(), n_cells, "flags length mismatch");
@@ -191,7 +275,7 @@ impl FreeSurfState {
         }
 
         for (n, p) in phi.iter_mut().enumerate() {
-            if !is_fluid_or_ms(flags[n]) {
+            if !is_fluid_or_moving(flags[n]) {
                 *p = 0.0;
             } else {
                 *p = p.clamp(0.0, 1.0);
@@ -206,7 +290,7 @@ impl FreeSurfState {
     /// - Enforces the continuous 1-cell `FS_INTERFACE` barrier separating `FS_FLUID` from `FS_GAS`
     ///   across all `Q - 1` periodic lattice directions (promoting barrier-adjacent `FS_FLUID`
     ///   cells to `FS_INTERFACE` with `\varphi = 1, m = \rho`).
-    /// - Sets `\varphi = 0, m = 0` on `TYPE_S` / `TYPE_E` cells and resets `FS_GAS` cells to
+    /// - Sets `\varphi = 0, m = 0` on `CELL_SOLID` / `CELL_EQUIL` cells and resets `FS_GAS` cells to
     ///   `\rho = 1, u = 0, \varphi = 0, m = 0`.
     pub fn finalize_initial_fields(
         &self,
@@ -231,7 +315,7 @@ impl FreeSurfState {
 
         for n in 0..n_cells {
             flags[n] &= !FS_MASK;
-            if !is_fluid_or_ms(flags[n]) {
+            if !is_fluid_or_moving(flags[n]) {
                 phi[n] = 0.0;
                 continue;
             }
@@ -257,7 +341,7 @@ impl FreeSurfState {
             for y in 0..ny_i {
                 for x in 0..nx_i {
                     let n = ((z * ny_i + y) * nx_i + x) as usize;
-                    if !is_fluid_or_ms(flags[n]) || (flags[n] & FS_MASK) != FS_FLUID {
+                    if !is_fluid_or_moving(flags[n]) || (flags[n] & FS_MASK) != FS_FLUID {
                         continue;
                     }
                     let mut touches_gas = false;
@@ -266,7 +350,7 @@ impl FreeSurfState {
                         let gy = (y + c[1] as i64).rem_euclid(ny_i) as usize;
                         let gz = (z + c[2] as i64).rem_euclid(nz_i) as usize;
                         let nb = (gz * (ny as usize) + gy) * (nx as usize) + gx;
-                        if is_fluid_or_ms(flags[nb]) && (flags[nb] & FS_MASK) == FS_GAS {
+                        if is_fluid_or_moving(flags[nb]) && (flags[nb] & FS_MASK) == FS_GAS {
                             touches_gas = true;
                             break;
                         }
@@ -283,7 +367,7 @@ impl FreeSurfState {
         }
 
         for n in 0..n_cells {
-            if !is_fluid_or_ms(flags[n]) {
+            if !is_fluid_or_moving(flags[n]) {
                 phi[n] = 0.0;
                 mass[n] = 0.0;
                 continue;
@@ -362,7 +446,7 @@ fn apply_box_fill(
             }
             for x in ix_start..ix_end {
                 let n = ((z as usize * ny as usize) + y as usize) * nx as usize + x as usize;
-                if !is_fluid_or_ms(flags[n]) {
+                if !is_fluid_or_moving(flags[n]) {
                     continue;
                 }
                 let fx = (x1.min(x as f64 + 1.0) - x0.max(x as f64)).clamp(0.0, 1.0);
@@ -415,7 +499,7 @@ fn apply_poly_fill(nx: u32, ny: u32, verts: &[f32], flags: &[u32], phi: &mut [f3
     for y in y0..y1 {
         for x in x0..x1 {
             let n = (y as usize) * (nx as usize) + (x as usize);
-            if !is_fluid_or_ms(flags[n]) {
+            if !is_fluid_or_moving(flags[n]) {
                 continue;
             }
             let mut hits = 0_u32;
@@ -612,7 +696,7 @@ fn apply_mesh_fill(nx: u32, ny: u32, nz: u32, tris: &[f32], flags: &[u32], phi: 
                     continue;
                 }
                 let n = ((zz as usize * ny as usize) + yy as usize) * nx as usize + xx as usize;
-                if is_fluid_or_ms(flags[n]) && ray_parity_below(zz as f64 + 0.5, &hits) {
+                if is_fluid_or_moving(flags[n]) && ray_parity_below(zz as f64 + 0.5, &hits) {
                     phi[n] = 1.0;
                 }
             }
@@ -654,7 +738,7 @@ fn apply_mesh_fill(nx: u32, ny: u32, nz: u32, tris: &[f32], flags: &[u32], phi: 
                     continue;
                 }
                 let n = ((zz as usize * ny as usize) + yy as usize) * nx as usize + xx as usize;
-                if !is_fluid_or_ms(flags[n]) {
+                if !is_fluid_or_moving(flags[n]) {
                     continue;
                 }
                 let frac = (sub_counts[dz] as f32) * inv_vol;
@@ -746,6 +830,228 @@ pub fn format_omp_err(msg: &str) -> String {
     format!("@@OMP ERR {msg}")
 }
 
+/// Solves linear Airy dispersion `\omega^2 = g k \tanh(k d)` for wave number `k > 0`.
+pub fn solve_airy_dispersion(omega: f64, depth: f64, g: f64) -> f64 {
+    if omega <= 0.0 || depth <= 0.0 || g <= 0.0 {
+        return 0.0;
+    }
+    let w2 = omega * omega;
+    let k_deep = w2 / g;
+    let k_shallow = omega / (g * depth).sqrt();
+    let mut k = k_deep.max(k_shallow).max(1e-8);
+    for _ in 0..20 {
+        let kd = k * depth;
+        let th = if kd > 20.0 { 1.0 } else { kd.tanh() };
+        let sech2 = if kd > 20.0 {
+            0.0
+        } else {
+            let c = kd.cosh();
+            1.0 / (c * c)
+        };
+        let f = g * k * th - w2;
+        let df = g * (th + kd * sech2);
+        if df.abs() < 1e-18 {
+            break;
+        }
+        let k_next = (k - f / df).max(1e-10);
+        if (k_next - k).abs() <= 1e-13 * k {
+            k = k_next;
+            break;
+        }
+        k = k_next;
+    }
+    k
+}
+
+/// Infers vertical axis (`0..3`), upward direction (`+1` / `-1`), and gravity magnitude from `f_vol`.
+pub fn gravity_vertical_axis(f_vol: [f32; 3], nz: u32) -> (u32, i32, f64) {
+    let gx = f_vol[0] as f64;
+    let gy = f_vol[1] as f64;
+    let gz = f_vol[2] as f64;
+    let g_mag = (gx * gx + gy * gy + gz * gz).sqrt();
+    if g_mag <= 1e-12 {
+        return if nz == 1 { (1, 1, 0.0) } else { (2, 1, 0.0) };
+    }
+    if gy.abs() >= gx.abs() && (nz == 1 || gy.abs() >= gz.abs()) {
+        (1, if gy <= 0.0 { 1 } else { -1 }, g_mag)
+    } else if nz > 1 && gz.abs() >= gx.abs() {
+        (2, if gz <= 0.0 { 1 } else { -1 }, g_mag)
+    } else {
+        (0, if gx <= 0.0 { 1 } else { -1 }, g_mag)
+    }
+}
+
+impl WaveMaker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        face: u32,
+        amp: f64,
+        period: f64,
+        depth: f64,
+        jonswap_gamma: f64,
+        n_comp: u32,
+        f_vol: [f32; 3],
+        dims: [u32; 3],
+    ) -> Self {
+        let (v_ax, v_sign, g_mag_raw) = gravity_vertical_axis(f_vol, dims[2]);
+        let g_lat = if g_mag_raw > 1e-12 { g_mag_raw } else { 1.0e-4 };
+        let inward_sign = if (face & 1) == 0 { 1.0 } else { -1.0 };
+        let n_v = dims[v_ax as usize] as f64;
+        let z_swl = if v_sign > 0 { depth } else { (n_v - depth).max(0.0) };
+
+        let mut comps = Vec::new();
+        if n_comp <= 1 || jonswap_gamma <= 0.0 {
+            let omega = 2.0 * std::f64::consts::PI / period;
+            let k = solve_airy_dispersion(omega, depth, g_lat);
+            comps.push(WaveComponent {
+                amp,
+                omega,
+                k,
+                phase: 0.0,
+            });
+        } else {
+            let m = n_comp as usize;
+            let fp = 1.0 / period;
+            let f_lo = 0.5 * fp;
+            let f_hi = 2.5 * fp;
+            let df = (f_hi - f_lo) / (m as f64);
+            let mut weights = Vec::with_capacity(m);
+            let mut freqs = Vec::with_capacity(m);
+            let mut sum_w = 0.0_f64;
+            for idx in 0..m {
+                let f = f_lo + (idx as f64 + 0.5) * df;
+                let ratio = f / fp;
+                let sigma = if f <= fp { 0.07 } else { 0.09 };
+                let r_exp = (-0.5 * ((ratio - 1.0) / sigma).powi(2)).exp();
+                let s_val = f.powi(-5)
+                    * (-1.25 * (fp / f).powi(4)).exp()
+                    * jonswap_gamma.powf(r_exp);
+                let w = s_val * df;
+                weights.push(w);
+                freqs.push(f);
+                sum_w += w;
+            }
+            let sum_safe = sum_w.max(1e-30);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ ((face as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            for (f, w) in freqs.into_iter().zip(weights.into_iter()) {
+                rng ^= rng >> 30;
+                rng = rng.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                rng ^= rng >> 27;
+                rng = rng.wrapping_mul(0x94D0_49BB_1331_11EB);
+                rng ^= rng >> 31;
+                let u01 = ((rng >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+                let phase = 2.0 * std::f64::consts::PI * u01;
+                let omega = 2.0 * std::f64::consts::PI * f;
+                let k = solve_airy_dispersion(omega, depth, g_lat);
+                let a_m = amp * (w / sum_safe).sqrt();
+                comps.push(WaveComponent {
+                    amp: a_m,
+                    omega,
+                    k,
+                    phase,
+                });
+            }
+        }
+
+        Self {
+            face,
+            amp,
+            period,
+            depth,
+            jonswap_gamma,
+            n_comp,
+            v_ax,
+            v_sign,
+            z_swl,
+            g_lat,
+            inward_sign,
+            comps,
+        }
+    }
+
+    /// Updates `z_swl` from initial filled liquid column on `face` (if water touches `face` at `START`).
+    pub fn refine_swl_from_phi(&mut self, dims: [u32; 3], flags: &[u32], phi: &[f32]) {
+        let ax = (self.face / 2) as usize;
+        let hi_side = (self.face & 1) == 1;
+        let g_a = if hi_side { dims[ax].saturating_sub(2) } else { 1 };
+        let nv = dims[self.v_ax as usize];
+        if nv == 0 || dims[ax] < 3 {
+            return;
+        }
+        let other = (0..3).find(|&i| i != ax && i != self.v_ax as usize).unwrap_or(2);
+        let g_o = dims[other] / 2;
+        let mut h_sum = 0.0_f64;
+        let mut lo_fluid: Option<usize> = None;
+        let mut hi_fluid: Option<usize> = None;
+        for kv in 0..(nv as usize) {
+            let mut p = [0usize; 3];
+            p[ax] = g_a as usize;
+            p[self.v_ax as usize] = kv;
+            p[other] = g_o as usize;
+            let idx = (p[2] * (dims[1] as usize) + p[1]) * (dims[0] as usize) + p[0];
+            if is_fluid_or_moving(flags[idx]) {
+                lo_fluid.get_or_insert(kv);
+                hi_fluid = Some(kv + 1);
+                h_sum += phi[idx] as f64;
+            }
+        }
+        if h_sum > 0.5 {
+            if self.v_sign > 0 {
+                if let Some(lo_f) = lo_fluid {
+                    self.z_swl = lo_f as f64 + h_sum;
+                }
+            } else if let Some(hi_f) = hi_fluid {
+                self.z_swl = hi_f as f64 - h_sum;
+            }
+        }
+    }
+
+    /// Evaluates `(z_surf, prof_uv)` (`2 * n_prof` floats: `u_n(k)` followed by `u_v(k)`) at `t`.
+    pub fn eval_profile(&self, t: u64, n_prof: u32) -> (f32, Vec<f32>) {
+        let tf = t as f64;
+        let tau_r = (tf / self.period).clamp(0.0, 1.0);
+        let ramp = 0.5 * (1.0 - (std::f64::consts::PI * tau_r).cos());
+        let mut eta = 0.0_f64;
+        for c in &self.comps {
+            eta += c.amp * (c.omega * tf + c.phase).sin();
+        }
+        eta *= ramp;
+        let z_surf = self.z_swl + (self.v_sign as f64) * eta;
+
+        let np = n_prof as usize;
+        let mut prof = vec![0.0_f32; 2 * np];
+        let d = self.depth.max(1e-6);
+        let stretch_den = (d + eta).max(0.1 * d);
+        for kv in 0..np {
+            let z_rel = ((kv as f64 + 0.5) - self.z_swl) * (self.v_sign as f64);
+            if z_rel < -d || z_rel > eta + 0.5 {
+                continue;
+            }
+            let zp = (d * (z_rel + d) / stretch_den).clamp(0.0, d);
+            let zw = zp - d;
+            let mut u_n = 0.0_f64;
+            let mut u_v = 0.0_f64;
+            for c in &self.comps {
+                let kd = c.k * d;
+                let (fac_h, fac_v) = if kd > 20.0 {
+                    let e = (c.k * zw).exp();
+                    (e, e)
+                } else {
+                    let sh = kd.sinh().max(1e-12);
+                    ((c.k * zp).cosh() / sh, (c.k * zp).sinh() / sh)
+                };
+                let arg = c.omega * tf + c.phase;
+                let aw = c.amp * c.omega;
+                u_n += aw * fac_h * arg.sin();
+                u_v += aw * fac_v * arg.cos();
+            }
+            prof[kv] = (self.inward_sign * ramp * u_n) as f32;
+            prof[np + kv] = ((self.v_sign as f64) * ramp * u_v) as f32;
+        }
+        (z_surf as f32, prof)
+    }
+}
+
 // ============================================================================
 // CPU Unit Tests (`FILL`, Barrier Invariant, `SURFTENS`, §12 Compatibility)
 // ============================================================================
@@ -753,7 +1059,7 @@ pub fn format_omp_err(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::{CELL_FLUID, TYPE_E, TYPE_S};
+    use crate::flags::{CELL_FLUID, CELL_EQUIL, CELL_SOLID};
 
     fn make_cube_mesh(bmin: [f32; 3], bmax: [f32; 3]) -> Vec<f32> {
         let [x0, y0, z0] = bmin;
@@ -913,8 +1219,8 @@ mod tests {
             // Solid floor & farfield ceiling
             for z in 0..nz {
                 for x in 0..nx {
-                    flags[((z * ny) * nx + x) as usize] = TYPE_S;
-                    flags[((z * ny + (ny - 1)) * nx + x) as usize] = TYPE_E;
+                    flags[((z * ny) * nx + x) as usize] = CELL_SOLID;
+                    flags[((z * ny + (ny - 1)) * nx + x) as usize] = CELL_EQUIL;
                 }
             }
             let mut rho = vec![1.02_f32; n_cells];
@@ -928,7 +1234,7 @@ mod tests {
                 for y in 0..(ny as i64) {
                     for x in 0..(nx as i64) {
                         let n = ((z * ny as i64 + y) * nx as i64 + x) as usize;
-                        if !is_fluid_or_ms(flags[n]) {
+                        if !is_fluid_or_moving(flags[n]) {
                             assert_eq!(phi[n], 0.0);
                             assert_eq!(mass[n], 0.0);
                             continue;
@@ -942,7 +1248,7 @@ mod tests {
                                 let gy = (y + c[1] as i64).rem_euclid(ny as i64) as usize;
                                 let gz = (z + c[2] as i64).rem_euclid(nz as i64) as usize;
                                 let nb = (gz * ny as usize + gy) * nx as usize + gx;
-                                if is_fluid_or_ms(flags[nb]) {
+                                if is_fluid_or_moving(flags[nb]) {
                                     assert_ne!(
                                         flags[nb] & FS_MASK,
                                         FS_GAS,
@@ -1025,5 +1331,28 @@ mod tests {
         assert!(validate_init(true, true).is_err());
         assert!(validate_init(true, false).is_ok());
         assert!(validate_init(false, true).is_ok());
+    }
+
+    #[test]
+    fn contact_angle_and_wave_dispersion_jonswap_checks() {
+        let mut fs = FreeSurfState::new(true);
+        assert!(fs.set_contact_angle(35.0).is_ok());
+        assert!((fs.contact_angle_deg - 35.0).abs() < 1e-6);
+        assert!(fs.set_contact_angle(-5.0).is_err());
+        assert!(fs.set_contact_angle(185.0).is_err());
+
+        // Airy dispersion check: omega^2 == g * k * tanh(k * d)
+        let g = 1.0e-4;
+        let d = 32.0;
+        let period = 400.0;
+        let omega = 2.0 * std::f64::consts::PI / period;
+        let k = solve_airy_dispersion(omega, d, g);
+        assert!((g * k * (k * d).tanh() - omega * omega).abs() < 1e-14);
+
+        // JONSWAP spectral energy normalization preserves total variance sum a_m^2 == amp^2.
+        let wm = WaveMaker::new(0, 2.5, period, d, 3.3, 16, [0.0, -1.0e-4, 0.0], [128, 64, 1]);
+        assert_eq!(wm.comps.len(), 16);
+        let energy: f64 = wm.comps.iter().map(|c| c.amp * c.amp).sum();
+        assert!((energy - 2.5 * 2.5).abs() < 1e-10);
     }
 }

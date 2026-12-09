@@ -1,4 +1,4 @@
-//! Model check of the staggered fluid–structure coupling (docs/design/cfd_fsi_implicit.md 4.2): the run log estimates
+//! Model check of the staggered fluid–structure coupling (added-mass instability of staggered schemes, Causin, Gerbeau & Nobile 2005, CMAME 194:4506): the run log estimates
 //! the added mass of every coupled body (equivalent ellipse: ρπR² per unit span for a cylinder) and warns when the
 //! lattice's feedback within one exchange, k₀ = 0.7·ρ·(β·Δx·A_w + min(c_s·Δt·A_p, 2·m_a) + A_w·√(ν·Δt)), makes
 //! ω·(1 + k₀/m_s) ≥ 1.6. A spring-mounted cylinder of D = 10 mm in air (Δx = 1.25 mm, Δt = 4 ms, k_imp ≈ 7.7e-5 kg per

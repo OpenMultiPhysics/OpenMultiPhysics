@@ -1,7 +1,7 @@
-//! Clean-room CubeCL Volume-of-Fluid (VOF) free-surface LBM kernels (`D2Q9`, `D3Q19`, `D3Q27`)
+//! CubeCL Volume-of-Fluid (VOF) free-surface LBM kernels (`D2Q9`, `D3Q19`, `D3Q27`)
 //! using in-place Esoteric Pull streaming, `FP32`/`FP16S` storage, Guo forcing, Smagorinsky LES,
 //! Parker–Youngs normals, Height-Function / Scardovelli–Zaleski PLIC curvature, and conservative
-//! cell-conversion mass redistribution (`docs/design/lbm_engine.md` §9).
+//! cell-conversion mass redistribution (Körner et al., J. Stat. Phys. 121, 2005).
 //!
 //! References:
 //! - C. Körner, M. Thies, T. Hofmann, N. Thürey, U. Rüde, "Lattice Boltzmann model for free
@@ -20,15 +20,15 @@ use cubecl::server::Handle;
 use half::f16;
 
 use crate::flags::{
-    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S,
+    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID,
 };
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, box_dispatch, calc_feq_shifted, compute_neighbors,
-    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz,
-    lattice_q, lattice_w, load_neighbor_idx, store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, RheologyCfg, box_dispatch, calc_feq_shifted,
+    lattice_neighbor_indices, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy,
+    lattice_cz, lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
 };
-use crate::kernels::les::tau_smagorinsky;
+use crate::kernels::les::{tau_carreau_yasuda, tau_smagorinsky};
 use crate::lattice::opposite;
 
 pub const FS_MARK_NONE: u32 = 0;
@@ -64,8 +64,8 @@ fn fs_atomic_add_f32_cas(target: &[Atomic<u32>], idx: usize, delta: f32) {
 
 #[cube]
 fn fs_is_non_solid_active(f: u32) -> bool {
-    let bo = f & comptime!(TYPE_BO);
-    bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS)
+    let bo = f & comptime!(MASK_BOUNDARY);
+    bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING)
 }
 
 #[cube]
@@ -147,7 +147,7 @@ fn fs_mirror_axis_probe(
 }
 
 /// Samples effective fill fraction `\varphi` at `(cx, cy, cz)`, mirroring adjacent non-solid
-/// cells across `TYPE_S` wall faces (`\nabla \varphi \cdot n_wall = 0`, neutral 90-deg wetting).
+/// cells across `CELL_SOLID` wall faces (`\nabla \varphi \cdot n_wall = 0`, neutral 90-deg wetting).
 #[cube]
 fn fs_eff_phi(
     cx: i32,
@@ -167,8 +167,8 @@ fn fs_eff_phi(
     let mut res = 0.0_f32;
     if ok {
         let idx = fs_lin_idx(vx, vy, vz, nx, ny);
-        let bo = flags[idx] & comptime!(TYPE_BO);
-        if bo != comptime!(TYPE_S) {
+        let bo = flags[idx] & comptime!(MASK_BOUNDARY);
+        if bo != comptime!(CELL_SOLID) {
             res = phi[idx];
         } else {
             let mx = vx as i32;
@@ -361,8 +361,283 @@ fn fs_parker_youngs_normal(
     (nxh, nyh, nzh, mag_out)
 }
 
+/// Computes unit inward solid-to-fluid wall normal `(wx, wy, wz, has_wall)` from 1-ring `CELL_SOLID` neighbors.
+#[cube]
+fn fs_wall_inward_normal(
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: &[u32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    sx: bool,
+    sy: bool,
+    sz: bool,
+    #[comptime] dim2: bool,
+) -> (f32, f32, f32, bool) {
+    let mut wx = 0.0_f32;
+    let mut wy = 0.0_f32;
+    let mut wz = 0.0_f32;
+    let mut has_s = false;
+    if comptime!(dim2) {
+        let mut ky = 0u32;
+        while ky < 3u32 {
+            let oy = (ky as i32) - 1_i32;
+            let mut kx = 0u32;
+            while kx < 3u32 {
+                let ox = (kx as i32) - 1_i32;
+                if ox != 0_i32 || oy != 0_i32 {
+                    let (ok, vx, vy, vz) = fs_cell_coords(x + ox, y + oy, 0_i32, nx, ny, nz, sx, sy, sz, true);
+                    if ok {
+                        let idx = fs_lin_idx(vx, vy, vz, nx, ny);
+                        if (flags[idx] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+                            has_s = true;
+                            let r = (((ox * ox + oy * oy) as f32)).sqrt();
+                            wx -= (ox as f32) / r;
+                            wy -= (oy as f32) / r;
+                        }
+                    }
+                }
+                kx += 1u32;
+            }
+            ky += 1u32;
+        }
+    } else {
+        let mut kz = 0u32;
+        while kz < 3u32 {
+            let oz = (kz as i32) - 1_i32;
+            let mut ky = 0u32;
+            while ky < 3u32 {
+                let oy = (ky as i32) - 1_i32;
+                let mut kx = 0u32;
+                while kx < 3u32 {
+                    let ox = (kx as i32) - 1_i32;
+                    if ox != 0_i32 || oy != 0_i32 || oz != 0_i32 {
+                        let (ok, vx, vy, vz) = fs_cell_coords(x + ox, y + oy, z + oz, nx, ny, nz, sx, sy, sz, false);
+                        if ok {
+                            let idx = fs_lin_idx(vx, vy, vz, nx, ny);
+                            if (flags[idx] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+                                has_s = true;
+                                let r = (((ox * ox + oy * oy + oz * oz) as f32)).sqrt();
+                                wx -= (ox as f32) / r;
+                                wy -= (oy as f32) / r;
+                                wz -= (oz as f32) / r;
+                            }
+                        }
+                    }
+                    kx += 1u32;
+                }
+                ky += 1u32;
+            }
+            kz += 1u32;
+        }
+    }
+    let wmag = (wx * wx + wy * wy + wz * wz).sqrt();
+    if has_s && wmag >= 1.0e-6_f32 {
+        let inv = 1.0_f32 / wmag;
+        (wx * inv, wy * inv, wz * inv, true)
+    } else {
+        (0.0_f32, 0.0_f32, 0.0_f32, false)
+    }
+}
+
+/// Applies Young contact angle `\theta_w` (`\mathbf{n}_I \cdot \mathbf{n}_w = \cos\theta_w`) to a
+/// Parker–Youngs normal given a unit inward wall normal `(wx, wy, wz)`.
+#[cube]
+fn fs_rotate_normal_contact(
+    nx_f: f32,
+    ny_f: f32,
+    nz_f: f32,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    cos_theta: f32,
+    sin_theta: f32,
+) -> (f32, f32, f32) {
+    let dot_w = nx_f * wx + ny_f * wy + nz_f * wz;
+    let tx = nx_f - dot_w * wx;
+    let ty = ny_f - dot_w * wy;
+    let tz = nz_f - dot_w * wz;
+    let t_mag = (tx * tx + ty * ty + tz * tz).sqrt();
+    if t_mag >= 1.0e-6_f32 {
+        let inv_t = 1.0_f32 / t_mag;
+        (
+            cos_theta * wx + sin_theta * tx * inv_t,
+            cos_theta * wy + sin_theta * ty * inv_t,
+            cos_theta * wz + sin_theta * tz * inv_t,
+        )
+    } else {
+        (nx_f, ny_f, nz_f)
+    }
+}
+
+/// Computes wall-contact-adjusted interface normal `(nx, ny, nz, mag)` at `(x, y, z)`.
+#[cube]
+fn fs_contact_adjusted_normal(
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: &[u32],
+    phi: &[f32],
+    cos_theta: f32,
+    sin_theta: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    sx: bool,
+    sy: bool,
+    sz: bool,
+    #[comptime] dim2: bool,
+) -> (f32, f32, f32, f32) {
+    let (nx_f, ny_f, nz_f, mag) =
+        fs_parker_youngs_normal(x, y, z, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
+    let mut rx = 0.0_f32;
+    let mut ry = 0.0_f32;
+    let mut rz = 0.0_f32;
+    let mut rmag = 0.0_f32;
+    if mag >= 1.0e-6_f32 {
+        let (wx, wy, wz, has_w) =
+            fs_wall_inward_normal(x, y, z, flags, nx, ny, nz, sx, sy, sz, dim2);
+        if has_w {
+            let (ax, ay, az) =
+                fs_rotate_normal_contact(nx_f, ny_f, nz_f, wx, wy, wz, cos_theta, sin_theta);
+            rx = ax;
+            ry = ay;
+            rz = az;
+        } else {
+            rx = nx_f;
+            ry = ny_f;
+            rz = nz_f;
+        }
+        rmag = mag;
+    }
+    (rx, ry, rz, rmag)
+}
+
+/// Evaluates finite-volume normal component along face `(dx, dy, dz)` for
+/// wall-adjacent curvature `\kappa = +\nabla \cdot \hat{\mathbf{n}}_I` with contact-angle BC.
+#[cube]
+fn fs_face_normal_component(
+    x: i32,
+    y: i32,
+    z: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    np_x: f32,
+    np_y: f32,
+    np_z: f32,
+    cos_theta: f32,
+    sin_theta: f32,
+    flags: &[u32],
+    phi: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    sx: bool,
+    sy: bool,
+    sz: bool,
+    #[comptime] dim2: bool,
+) -> f32 {
+    let (ok, vx, vy, vz) = fs_cell_coords(x + dx, y + dy, z + dz, nx, ny, nz, sx, sy, sz, dim2);
+    let sel_x = dx as f32;
+    let sel_y = dy as f32;
+    let sel_z = dz as f32;
+    let mut comp = np_x * sel_x + np_y * sel_y + np_z * sel_z;
+    if ok {
+        let nb = fs_lin_idx(vx, vy, vz, nx, ny);
+        if (flags[nb] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+            // Wall face inward normal pointing from solid neighbor back into fluid is `(-dx, -dy, -dz)`.
+            let wx = -sel_x;
+            let wy = -sel_y;
+            let wz = -sel_z;
+            let (nx_f, ny_f, nz_f) =
+                fs_rotate_normal_contact(np_x, np_y, np_z, wx, wy, wz, cos_theta, sin_theta);
+            comp = nx_f * sel_x + ny_f * sel_y + nz_f * sel_z;
+        } else {
+            let (nb_x, nb_y, nb_z, nb_mag) = fs_contact_adjusted_normal(
+                vx as i32, vy as i32, vz as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx,
+                sy, sz, dim2,
+            );
+            if nb_mag >= 1.0e-6_f32 {
+                let nfx = 0.5_f32 * (np_x + nb_x);
+                let nfy = 0.5_f32 * (np_y + nb_y);
+                let nfz = 0.5_f32 * (np_z + nb_z);
+                comp = nfx * sel_x + nfy * sel_y + nfz * sel_z;
+            }
+        }
+    }
+    comp
+}
+
+/// Computes Young-wetting-adjusted curvature `\kappa = +\nabla \cdot \hat{\mathbf{n}}_I` on a
+/// wall-adjacent `FS_INTERFACE` cell.
+#[cube]
+fn fs_contact_curvature_cell(
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: &[u32],
+    phi: &[f32],
+    cos_theta: f32,
+    sin_theta: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    sx: bool,
+    sy: bool,
+    sz: bool,
+    #[comptime] dim2: bool,
+) -> f32 {
+    let (np_x, np_y, np_z, mag) = fs_contact_adjusted_normal(
+        x, y, z, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, dim2,
+    );
+    let mut kap = 0.0_f32;
+    if mag >= 1.0e-6_f32 {
+        // `fs_face_normal_component` multiplies by `(dx, dy, dz)`, so negative face gives `-n_face`.
+        let n_faces = if comptime!(dim2) { 4u32 } else { 6u32 };
+        let mut div_n = 0.0_f32;
+        let mut f = 0u32;
+        while f < n_faces {
+            let fx = if f == 0u32 {
+                1_i32
+            } else if f == 1u32 {
+                -1_i32
+            } else {
+                0_i32
+            };
+            let fy = if f == 2u32 {
+                1_i32
+            } else if f == 3u32 {
+                -1_i32
+            } else {
+                0_i32
+            };
+            let fz = if f == 4u32 {
+                1_i32
+            } else if f == 5u32 {
+                -1_i32
+            } else {
+                0_i32
+            };
+            div_n += fs_face_normal_component(
+                x, y, z, fx, fy, fz, np_x, np_y, np_z, cos_theta, sin_theta, flags, phi, nx, ny,
+                nz, sx, sy, sz, dim2,
+            );
+            f += 1u32;
+        }
+        kap = if comptime!(dim2) {
+            div_n.clamp(-1.0_f32, 1.0_f32)
+        } else {
+            div_n.clamp(-2.0_f32, 2.0_f32)
+        };
+    }
+    kap
+}
+
 /// 5-cell local Height Function column along dominant axis step `(dx_d, dy_d, dz_d)`, stopping
-/// Neumann extension across `TYPE_S` walls to prevent periodic wrap-through across domain walls.
+/// Neumann extension across `CELL_SOLID` walls to prevent periodic wrap-through across domain walls.
 /// Returns `(H, is_monotonic, is_bracketed)` where `is_bracketed` requires liquid at `-2` and gas at `+2`.
 #[cube]
 fn fs_hf_column(
@@ -409,7 +684,7 @@ fn fs_hf_column(
                     } else {
                         val = fs_eff_phi(sx_i, sy_i, sz_i, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
                         let idx1 = fs_lin_idx(vx1, vy1, vz1, nx, ny);
-                        if (flags[idx1] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+                        if (flags[idx1] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                             blocked = true;
                         }
                     }
@@ -811,13 +1086,54 @@ fn fs_plic_quad_curvature_2d(
     let mut b1 = 0.0_f32;
     let mut b2 = 0.0_f32;
 
+    // The parabola has three unknowns. With fewer than four interface fragments in the 3x3 block
+    // the least-squares fit is (nearly) exactly determined and returns a spurious extreme
+    // curvature for a freshly converted cell; widen the stencil to 5x5 then so the fit stays
+    // overdetermined (Popinet, J. Comput. Phys. 228 (2009) 5838: height/parabola fitting needs more
+    // independent positions than unknowns, hence an enlarged stencil).
+    let mut n_near = 0u32;
+    let mut cy0 = 0u32;
+    while cy0 < 3u32 {
+        let mut cx0 = 0u32;
+        while cx0 < 3u32 {
+            let (ok0, vx0, vy0, vz0) = fs_cell_coords(
+                x + (cx0 as i32) - 1_i32,
+                y + (cy0 as i32) - 1_i32,
+                0_i32,
+                nx,
+                ny,
+                nz,
+                sx,
+                sy,
+                sz,
+                true,
+            );
+            if ok0 {
+                let nb0 = fs_lin_idx(vx0, vy0, vz0, nx, ny);
+                if fs_is_non_solid_active(flags[nb0]) {
+                    let pv0 = phi[nb0];
+                    if pv0 > 1.0e-4_f32 && pv0 < 1.0_f32 - 1.0e-4_f32 {
+                        n_near += 1u32;
+                    }
+                }
+            }
+            cx0 += 1u32;
+        }
+        cy0 += 1u32;
+    }
+    let mut hw = 1_i32;
+    if n_near < 4u32 {
+        hw = 2_i32;
+    }
+    let span = (2_i32 * hw + 1_i32) as u32;
+
     let mut cnt = 0u32;
     let mut koy = 0u32;
-    while koy < 3u32 {
-        let oy = (koy as i32) - 1_i32;
+    while koy < span {
+        let oy = (koy as i32) - hw;
         let mut kox = 0u32;
-        while kox < 3u32 {
-            let ox = (kox as i32) - 1_i32;
+        while kox < span {
+            let ox = (kox as i32) - hw;
             let (ok, vx, vy, vz) = fs_cell_coords(x + ox, y + oy, 0_i32, nx, ny, nz, sx, sy, sz, true);
             if ok {
                 let nb = fs_lin_idx(vx, vy, vz, nx, ny);
@@ -949,16 +1265,59 @@ fn fs_plic_quad_curvature_3d(
             k2 += 1usize;
         }
 
+        // The paraboloid has six unknowns. With fewer than seven interface fragments in the 3x3x3
+        // block the fit is (nearly) exactly determined; widen to 5x5x5 so it stays overdetermined
+        // (Popinet, J. Comput. Phys. 228 (2009) 5838).
+        let mut n_near = 0u32;
+        let mut cz0 = 0u32;
+        while cz0 < 3u32 {
+            let mut cy0 = 0u32;
+            while cy0 < 3u32 {
+                let mut cx0 = 0u32;
+                while cx0 < 3u32 {
+                    let (ok0, vx0, vy0, vz0) = fs_cell_coords(
+                        x + (cx0 as i32) - 1_i32,
+                        y + (cy0 as i32) - 1_i32,
+                        z + (cz0 as i32) - 1_i32,
+                        nx,
+                        ny,
+                        nz,
+                        sx,
+                        sy,
+                        sz,
+                        false,
+                    );
+                    if ok0 {
+                        let nb0 = fs_lin_idx(vx0, vy0, vz0, nx, ny);
+                        if fs_is_non_solid_active(flags[nb0]) {
+                            let pv0 = phi[nb0];
+                            if pv0 > 1.0e-4_f32 && pv0 < 1.0_f32 - 1.0e-4_f32 {
+                                n_near += 1u32;
+                            }
+                        }
+                    }
+                    cx0 += 1u32;
+                }
+                cy0 += 1u32;
+            }
+            cz0 += 1u32;
+        }
+        let mut hw = 1_i32;
+        if n_near < 7u32 {
+            hw = 2_i32;
+        }
+        let span = (2_i32 * hw + 1_i32) as u32;
+
         let mut cnt = 0u32;
         let mut koz = 0u32;
-        while koz < 3u32 {
-            let oz = (koz as i32) - 1_i32;
+        while koz < span {
+            let oz = (koz as i32) - hw;
             let mut koy = 0u32;
-            while koy < 3u32 {
-                let oy = (koy as i32) - 1_i32;
+            while koy < span {
+                let oy = (koy as i32) - hw;
                 let mut kox = 0u32;
-                while kox < 3u32 {
-                    let ox = (kox as i32) - 1_i32;
+                while kox < span {
+                    let ox = (kox as i32) - hw;
                     let (ok, vx, vy, vz) =
                         fs_cell_coords(x + ox, y + oy, z + oz, nx, ny, nz, sx, sy, sz, false);
                     if ok {
@@ -1235,6 +1594,8 @@ pub fn fs_curvature_kernel(
     flags: &[u32],
     phi: &[f32],
     kappa: &mut [f32],
+    cos_theta: f32,
+    sin_theta: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -1245,6 +1606,7 @@ pub fn fs_curvature_kernel(
     iny: u32,
     inz: u32,
     #[comptime] dim2: bool,
+    #[comptime] has_contact: bool,
 ) {
     if comptime!(dim2) {
         let lx = ABSOLUTE_POS_X;
@@ -1266,19 +1628,26 @@ pub fn fs_curvature_kernel(
         let sx = hx > 0u32;
         let sy = hy > 0u32;
         let sz = hz > 0u32;
-        kappa[n] = fs_curvature_2d_cell(
-            x as i32,
-            y as i32,
-            phi[n],
-            flags,
-            phi,
-            nx,
-            ny,
-            nz,
-            sx,
-            sy,
-            sz,
-        );
+        let mut kap = 0.0_f32;
+        if comptime!(has_contact) {
+            let (_, _, _, has_w) =
+                fs_wall_inward_normal(x as i32, y as i32, 0_i32, flags, nx, ny, nz, sx, sy, sz, true);
+            if has_w {
+                kap = fs_contact_curvature_cell(
+                    x as i32, y as i32, 0_i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy,
+                    sz, true,
+                );
+            } else {
+                kap = fs_curvature_2d_cell(
+                    x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
+                );
+            }
+        } else {
+            kap = fs_curvature_2d_cell(
+                x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
+            );
+        }
+        kappa[n] = kap;
     } else {
         let mut ata = Array::<f32>::new(36usize);
         let mut atb = Array::<f32>::new(6usize);
@@ -1303,32 +1672,45 @@ pub fn fs_curvature_kernel(
         let sx = hx > 0u32;
         let sy = hy > 0u32;
         let sz = hz > 0u32;
-        kappa[n] = fs_curvature_3d_cell(
-            x as i32,
-            y as i32,
-            z as i32,
-            phi[n],
-            flags,
-            phi,
-            nx,
-            ny,
-            nz,
-            sx,
-            sy,
-            sz,
-            &mut ata,
-            &mut atb,
-            &mut basis,
-        );
+        let mut kap = 0.0_f32;
+        if comptime!(has_contact) {
+            let (_, _, _, has_w) = fs_wall_inward_normal(
+                x as i32, y as i32, z as i32, flags, nx, ny, nz, sx, sy, sz, false,
+            );
+            if has_w {
+                kap = fs_contact_curvature_cell(
+                    x as i32, y as i32, z as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx,
+                    sy, sz, false,
+                );
+            } else {
+                kap = fs_curvature_3d_cell(
+                    x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
+                    &mut ata, &mut atb, &mut basis,
+                );
+            }
+        } else {
+            kap = fs_curvature_3d_cell(
+                x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
+                &mut ata, &mut atb, &mut basis,
+            );
+        }
+        kappa[n] = kap;
     }
 }
 
 /// Sub-step 2: Read-only DDF antisymmetric VOF mass exchange (`mass[n] += dm`) on `FS_INTERFACE`
-/// cells prior to `fs_stream_collide_kernel` (Körner et al. 2005 Eq. 7–9).
+/// cells prior to `fs_collide_and_stream_kernel` (Körner et al. 2005 Eq. 7–9).
+///
+/// With `wall_flux`, an interface cell flagged `CELL_MOVING` also gets the net mass the moving-wall
+/// bounce-back term of `fs_collide_and_stream_kernel` injects through each `CELL_SOLID` link
+/// (`-6 w_i (c_i . u_w)` for a wall in direction `i`). Fluid cells take this flux through their
+/// density; without it an interface cell next to a moving wall (e.g. the waterline contact of a
+/// body moving through the surface) would leave it out of the liquid mass.
 #[cube(launch_unchecked)]
-pub fn fs_mass_exchange_kernel<F: Float>(
+pub fn fs_mass_flux_kernel<F: Float>(
     fi: &[F],
     flags: &[u32],
+    u: &[f32],
     phi: &[f32],
     mass: &mut [f32],
     nx: u32,
@@ -1343,6 +1725,7 @@ pub fn fs_mass_exchange_kernel<F: Float>(
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
+    #[comptime] wall_flux: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1360,7 +1743,7 @@ pub fn fs_mass_exchange_kernel<F: Float>(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let phi_n = phi[n];
     let mut dm = 0.0_f32;
@@ -1388,6 +1771,21 @@ pub fn fs_mass_exchange_kernel<F: Float>(
 
                 dm += s_i * (f_in_bar - f_out_i);
             }
+        } else {
+            if comptime!(wall_flux) {
+                if (fc & comptime!(MASK_BOUNDARY)) == comptime!(CELL_MOVING)
+                    && (f_nb & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID)
+                {
+                    let cx = comptime!(lattice_cx(lattice, i) as f32);
+                    let cy = comptime!(lattice_cy(lattice, i) as f32);
+                    let cz = comptime!(lattice_cz(lattice, i) as f32);
+                    let w = comptime!(lattice_w(lattice, i));
+                    let uwx = u[nb];
+                    let uwy = u[n_cells + nb];
+                    let uwz = u[2usize * n_cells + nb];
+                    dm -= comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
+                }
+            }
         }
     }
 
@@ -1397,18 +1795,24 @@ pub fn fs_mass_exchange_kernel<F: Float>(
 /// Sub-step 3: Esoteric Pull free-surface stream-and-collide with Laplace gas-link
 /// reconstruction (Körner et al. 2005 Eq. 6), Guo forcing, halfway bounce-back, and optional LES.
 #[cube(launch_unchecked)]
-pub fn fs_stream_collide_kernel<F: Float>(
+pub fn fs_collide_and_stream_kernel<F: Float>(
     fi: &mut [F],
     flags: &[u32],
     rho: &mut [f32],
     u: &mut [f32],
     f_field: &[f32],
     kappa: &[f32],
+    porous_tab: &[f32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
     tau0: f32,
     sigma: f32,
+    rheo_nu0: f32,
+    rheo_nu_inf: f32,
+    rheo_lambda: f32,
+    rheo_n: f32,
+    rheo_a: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -1422,6 +1826,8 @@ pub fn fs_stream_collide_kernel<F: Float>(
     #[comptime] fp16s: bool,
     #[comptime] les_on: bool,
     #[comptime] parity: bool,
+    #[comptime] non_newtonian: bool,
+    #[comptime] has_porous: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1436,16 +1842,16 @@ pub fn fs_stream_collide_kernel<F: Float>(
     let n = fs_lin_idx(x, y, z, nx, ny);
 
     let fc = flags[n];
-    let bo = fc & comptime!(TYPE_BO);
-    if bo == comptime!(TYPE_S) {
+    let bo = fc & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let next_parity = comptime!(!parity);
 
-    if bo == comptime!(TYPE_E) {
+    if bo == comptime!(CELL_EQUIL) {
         let r_eq = rho[n];
         let r_eq_m1 = r_eq - 1.0_f32;
         let ux = u[n];
@@ -1503,12 +1909,12 @@ pub fn fs_stream_collide_kernel<F: Float>(
         if comptime!(i > 0) {
             let g = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
             let fg = flags[g];
-            if (fg & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+            if (fg & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                 let opp = comptime!(opposite(i));
                 let g_out_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(opp)));
                 let g_out_slot = comptime!(esoteric_slot(opp, parity));
                 fi_val = decode_ddf_elem::<F>(fi[g_out_cell + g_out_slot * n_cells], fp16s);
-                if bo == comptime!(TYPE_MS) {
+                if bo == comptime!(CELL_MOVING) {
                     let uwx = u[g];
                     let uwy = u[n_cells + g];
                     let uwz = u[2usize * n_cells + g];
@@ -1544,13 +1950,22 @@ pub fn fs_stream_collide_kernel<F: Float>(
     }
 
     let r_new = 1.0_f32 + sum_f;
-    let fx_tot = fx_vol + f_field[n];
-    let fy_tot = fy_vol + f_field[n_cells + n];
-    let fz_tot = fz_vol + f_field[2usize * n_cells + n];
-    let inv_r = 1.0_f32 / r_new;
-    let ux = (jx_star + 0.5_f32 * fx_tot) * inv_r;
-    let uy = (jy_star + 0.5_f32 * fy_tot) * inv_r;
-    let uz = (jz_star + 0.5_f32 * fz_tot) * inv_r;
+    let fx0 = fx_vol + f_field[n];
+    let fy0 = fy_vol + f_field[n_cells + n];
+    let fz0 = fz_vol + f_field[2usize * n_cells + n];
+    let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
+        solve_porous_guo(fc, r_new, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
+    } else {
+        let inv_r = 1.0_f32 / r_new;
+        (
+            (jx_star + 0.5_f32 * fx0) * inv_r,
+            (jy_star + 0.5_f32 * fy0) * inv_r,
+            (jz_star + 0.5_f32 * fz0) * inv_r,
+            fx0,
+            fy0,
+            fz0,
+        )
+    };
     let u2 = ux * ux + uy * uy + uz * uz;
 
     let mut feq = Sequence::<f32>::new();
@@ -1571,7 +1986,7 @@ pub fn fs_stream_collide_kernel<F: Float>(
         let feq_i = calc_feq_shifted(sum_f, r_new, ux, uy, uz, u2, w, cx, cy, cz);
         feq.push(feq_i);
 
-        if comptime!(les_on) {
+        if comptime!(les_on || non_newtonian) {
             let fneq = fi_val - feq_i;
             pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * fneq;
             pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * fneq;
@@ -1582,18 +1997,37 @@ pub fn fs_stream_collide_kernel<F: Float>(
         }
     }
 
-    let omega_eff = if comptime!(les_on) {
+    let omega_eff = if comptime!(les_on || non_newtonian) {
         pi_xx += ux * fx_tot;
         pi_yy += uy * fy_tot;
         pi_zz += uz * fz_tot;
         pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
         pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
         pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
-        let pi_norm_sq = pi_xx * pi_xx
+        let pi_norm = (pi_xx * pi_xx
             + pi_yy * pi_yy
             + pi_zz * pi_zz
-            + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz);
-        1.0_f32 / tau_smagorinsky(tau0, r_new, pi_norm_sq.sqrt())
+            + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
+            .sqrt();
+        let tau_mol = if comptime!(non_newtonian) {
+            tau_carreau_yasuda(
+                rheo_nu0,
+                rheo_nu_inf,
+                rheo_lambda,
+                rheo_n,
+                rheo_a,
+                r_new,
+                pi_norm,
+            )
+        } else {
+            tau0
+        };
+        let tau_eff = if comptime!(les_on) {
+            tau_smagorinsky(tau_mol, r_new, pi_norm).clamp(0.51_f32, 5.0_f32)
+        } else {
+            tau_mol
+        };
+        1.0_f32 / tau_eff
     } else {
         1.0_f32 / tau0
     };
@@ -1659,7 +2093,7 @@ pub fn fs_convert_mark_kernel(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let mut has_gas = false;
     let mut has_fluid_or_iface = false;
@@ -1730,7 +2164,7 @@ pub fn fs_repair_flags_kernel(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let mut has_to_fluid = false;
 
@@ -1796,7 +2230,7 @@ pub fn fs_repair_demote_and_init_kernel<F: Float>(
 
     let phase = fc & comptime!(FS_MASK);
     let cur_mark = fs_mark[n];
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
 
     if phase == comptime!(FS_FLUID) {
@@ -1875,9 +2309,9 @@ pub fn fs_repair_demote_and_init_kernel<F: Float>(
             if comptime!(i > 0) {
                 let g = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
                 let fg = flags[g];
-                let gbo = fg & comptime!(TYPE_BO);
+                let gbo = fg & comptime!(MASK_BOUNDARY);
                 let gph = fg & comptime!(FS_MASK);
-                if gbo == comptime!(TYPE_S)
+                if gbo == comptime!(CELL_SOLID)
                     || (fs_is_non_solid_active(fg) && gph == comptime!(FS_GAS))
                 {
                     let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
@@ -2069,7 +2503,7 @@ pub fn fs_mass_redist_native_kernel(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let sx = hx > 0u32;
     let sy = hy > 0u32;
     let sz = hz > 0u32;
@@ -2226,7 +2660,7 @@ pub fn fs_mass_redist_cas_kernel(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
     let sx = hx > 0u32;
     let sy = hy > 0u32;
     let sz = hz > 0u32;
@@ -2523,6 +2957,205 @@ pub fn fs_metrics_kernel(
     }
 }
 
+/// Applies Airy/JONSWAP wave-maker elevation and orbital velocity boundary conditions on `face`
+/// (`0..6 = x0,x1,y0,y1,z0,z1`):
+/// - `pass == 0`: updates boundary layer `dist_in == 0` (`CELL_EQUIL`) with hydrostatic density, Airy
+///   orbital velocities `(u_n, u_v)`, fill fraction `phi`, and equilibrium `fi` slots at `parity`.
+/// - `pass == 1`: updates adjacent active layer `dist_in == 1` `phi`, `mass`, and `FS_MASK`,
+///   initializing `fi` when cells promote out of `FS_GAS` (guaranteeing race-free DDF slots).
+#[cube(launch_unchecked)]
+pub fn fs_wave_bc_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &mut [u32],
+    rho: &mut [f32],
+    u: &mut [f32],
+    phi: &mut [f32],
+    mass: &mut [f32],
+    prof_uv: &[f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+    origin_gx: i32,
+    origin_gy: i32,
+    origin_gz: i32,
+    nx_glob: u32,
+    ny_glob: u32,
+    nz_glob: u32,
+    face: u32,
+    v_ax: u32,
+    v_sign: i32,
+    z_surf: f32,
+    g_lat: f32,
+    n_prof: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+    #[comptime] pass: u32,
+) {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
+        terminate!();
+    }
+    let x = hx + lx;
+    let y = hy + ly;
+    let z = hz + lz;
+    let gx = origin_gx + (x as i32);
+    let gy = origin_gy + (y as i32);
+    let gz = origin_gz + (z as i32);
+
+    let ax = face / 2u32;
+    let hi_side = (face & 1u32) == 1u32;
+    let g_a = if ax == 0u32 { gx } else if ax == 1u32 { gy } else { gz };
+    let n_a = if ax == 0u32 {
+        nx_glob as i32
+    } else if ax == 1u32 {
+        ny_glob as i32
+    } else {
+        nz_glob as i32
+    };
+    let dist_in = if hi_side { (n_a - 1_i32) - g_a } else { g_a };
+    if comptime!(pass == 0u32) {
+        if dist_in != 0_i32 {
+            terminate!();
+        }
+    } else if dist_in != 1_i32 {
+        terminate!();
+    }
+
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let n = fs_lin_idx(x, y, z, nx, ny);
+    let fc = flags[n];
+    let bo = fc & comptime!(MASK_BOUNDARY);
+    if bo == comptime!(CELL_SOLID) {
+        terminate!();
+    }
+    if comptime!(pass == 1u32) && bo == comptime!(CELL_EQUIL) {
+        terminate!();
+    }
+
+    let gv = if v_ax == 0u32 { gx } else if v_ax == 1u32 { gy } else { gz };
+    let kv = gv.clamp(0_i32, (n_prof as i32) - 1_i32) as usize;
+    let np_u = n_prof as usize;
+
+    let (phi_t, phi_above, subm) = if v_sign > 0_i32 {
+        let kf = kv as f32;
+        (
+            (z_surf - kf).clamp(0.0_f32, 1.0_f32),
+            (z_surf - (kf + 1.0_f32)).clamp(0.0_f32, 1.0_f32),
+            (z_surf - (kf + 0.5_f32)).max(0.0_f32),
+        )
+    } else {
+        let kf = kv as f32;
+        (
+            ((kf + 1.0_f32) - z_surf).clamp(0.0_f32, 1.0_f32),
+            (kf - z_surf).clamp(0.0_f32, 1.0_f32),
+            ((kf + 0.5_f32) - z_surf).max(0.0_f32),
+        )
+    };
+
+    let wetted = phi_t > 0.0_f32;
+    let (ux, uy, uz, r_w) = if wetted {
+        let u_in_n = prof_uv[kv];
+        let u_in_v = prof_uv[np_u + kv];
+        let vx_u = if ax == 0u32 {
+            u_in_n
+        } else if v_ax == 0u32 {
+            u_in_v
+        } else {
+            0.0_f32
+        };
+        let vy_u = if ax == 1u32 {
+            u_in_n
+        } else if v_ax == 1u32 {
+            u_in_v
+        } else {
+            0.0_f32
+        };
+        let vz_u = if ax == 2u32 {
+            u_in_n
+        } else if v_ax == 2u32 {
+            u_in_v
+        } else {
+            0.0_f32
+        };
+        (vx_u, vy_u, vz_u, 1.0_f32 + 3.0_f32 * g_lat * subm)
+    } else {
+        (0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+    };
+
+    let phase = if !wetted {
+        comptime!(FS_GAS)
+    } else if phi_t < 1.0_f32 || phi_above <= 0.0_f32 {
+        comptime!(FS_INTERFACE)
+    } else {
+        comptime!(FS_FLUID)
+    };
+
+    let was_gas = (fc & comptime!(FS_MASK)) == comptime!(FS_GAS);
+    phi[n] = phi_t;
+    mass[n] = phi_t * r_w;
+
+    if comptime!(pass == 0u32) {
+        flags[n] = (fc & comptime!(!(FS_MASK | MASK_BOUNDARY))) | comptime!(CELL_EQUIL) | phase;
+        rho[n] = r_w;
+        u[n] = ux;
+        u[n_cells + n] = uy;
+        u[2usize * n_cells + n] = uz;
+
+        let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+        let q = comptime!(lattice_q(lattice));
+        let rm1 = r_w - 1.0_f32;
+        let u2 = ux * ux + uy * uy + uz * uz;
+        #[unroll]
+        for i in 0usize..q {
+            let cx = comptime!(lattice_cx(lattice, i) as f32);
+            let cy = comptime!(lattice_cy(lattice, i) as f32);
+            let cz = comptime!(lattice_cz(lattice, i) as f32);
+            let w = comptime!(lattice_w(lattice, i));
+            let feq_i = calc_feq_shifted(rm1, r_w, ux, uy, uz, u2, w, cx, cy, cz);
+            let enc = encode_ddf_elem::<F>(feq_i, fp16s);
+            let slot = comptime!(esoteric_slot(i, parity));
+            let dst_out = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+            fi[dst_out + slot * n_cells] = enc;
+        }
+    } else {
+        flags[n] = (fc & comptime!(!FS_MASK)) | phase;
+        if was_gas && wetted {
+            rho[n] = r_w;
+            u[n] = ux;
+            u[n_cells + n] = uy;
+            u[2usize * n_cells + n] = uz;
+
+            let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+            let q = comptime!(lattice_q(lattice));
+            let rm1 = r_w - 1.0_f32;
+            let u2 = ux * ux + uy * uy + uz * uz;
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let feq_i = calc_feq_shifted(rm1, r_w, ux, uy, uz, u2, w, cx, cy, cz);
+                let enc = encode_ddf_elem::<F>(feq_i, fp16s);
+                let slot = comptime!(esoteric_slot(i, parity));
+                let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                fi[dst_in + slot * n_cells] = enc;
+                let dst_out = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+                fi[dst_out + slot * n_cells] = enc;
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Public Host Launch Wrappers
 // ============================================================================
@@ -2536,13 +3169,16 @@ fn validate_ibox(cfg: CoreLaunchCfg, ibox: InteriorBox) {
     );
 }
 
-/// Sub-step 1: Computes Height-Function / PLIC interface curvature over `ibox`.
-pub fn launch_fs_curvature_sub(
+/// Sub-step 1: Computes Height-Function / PLIC interface curvature over `ibox` with optional wall
+/// contact-angle adjustment (`theta_deg` != 90.0 deg).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_curvature_contact_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     flags: &Handle,
     phi: &Handle,
     kappa: &Handle,
+    contact_angle_deg: f32,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -2551,6 +3187,10 @@ pub fn launch_fs_curvature_sub(
     }
     validate_ibox(cfg, ibox);
     let dim2 = cfg.lattice_code() == LATTICE_D2Q9;
+    let has_contact = (contact_angle_deg - 90.0_f32).abs() > 1.0e-3_f32;
+    let rad = contact_angle_deg.to_radians();
+    let cos_theta = rad.cos();
+    let sin_theta = rad.sin().max(0.0);
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         fs_curvature_kernel::launch_unchecked(
@@ -2560,6 +3200,8 @@ pub fn launch_fs_curvature_sub(
             BufferArg::from_raw_parts(flags.clone(), n_cells),
             BufferArg::from_raw_parts(phi.clone(), n_cells),
             BufferArg::from_raw_parts(kappa.clone(), n_cells),
+            cos_theta,
+            sin_theta,
             cfg.nx,
             cfg.ny,
             cfg.nz,
@@ -2570,8 +3212,41 @@ pub fn launch_fs_curvature_sub(
             ibox.iny,
             ibox.inz,
             dim2,
+            has_contact,
         );
     }
+}
+
+/// Sub-step 1 (full grid) with wall contact angle adjustment.
+pub fn launch_fs_curvature_contact(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    phi: &Handle,
+    kappa: &Handle,
+    contact_angle_deg: f32,
+) {
+    launch_fs_curvature_contact_sub(
+        client,
+        cfg,
+        flags,
+        phi,
+        kappa,
+        contact_angle_deg,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Sub-step 1: Computes Height-Function / PLIC interface curvature over `ibox`.
+pub fn launch_fs_curvature_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    phi: &Handle,
+    kappa: &Handle,
+    ibox: InteriorBox,
+) {
+    launch_fs_curvature_contact_sub(client, cfg, flags, phi, kappa, 90.0, ibox);
 }
 
 /// Sub-step 1 (full grid): Computes Height-Function / PLIC interface curvature.
@@ -2594,12 +3269,29 @@ pub fn launch_fs_curvature(
 
 /// Sub-step 2: Accumulates read-only Körner Eq. 7–9 mass exchange over `ibox` at step `t`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_fs_mass_exchange_sub(
+pub fn launch_fs_mass_flux_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
     fi: &Handle,
     flags: &Handle,
+    phi: &Handle,
+    mass: &Handle,
+    ibox: InteriorBox,
+) {
+    launch_fs_mass_flux_wall_sub(client, cfg, t, fi, flags, None, phi, mass, ibox);
+}
+
+/// Like [`launch_fs_mass_flux_sub`]; with `u` set, interface cells next to moving `CELL_SOLID`
+/// walls also take the mass flux of the moving-wall bounce-back term.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_mass_flux_wall_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: Option<&Handle>,
     phi: &Handle,
     mass: &Handle,
     ibox: InteriorBox,
@@ -2612,15 +3304,21 @@ pub fn launch_fs_mass_exchange_sub(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
+    let (u_handle, wall_flux) = match u {
+        Some(h) => (h, true),
+        None => (phi, false),
+    };
+    let u_len = if wall_flux { 3 * n_cells } else { n_cells };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
-            fs_mass_exchange_kernel::launch_unchecked::<f16>(
+            fs_mass_flux_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
                 BufferArg::from_raw_parts(fi.clone(), q * n_cells),
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(u_handle.clone(), u_len),
                 BufferArg::from_raw_parts(phi.clone(), n_cells),
                 BufferArg::from_raw_parts(mass.clone(), n_cells),
                 cfg.nx,
@@ -2635,14 +3333,16 @@ pub fn launch_fs_mass_exchange_sub(
                 lattice,
                 true,
                 parity,
+                wall_flux,
             );
         } else {
-            fs_mass_exchange_kernel::launch_unchecked::<f32>(
+            fs_mass_flux_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
                 BufferArg::from_raw_parts(fi.clone(), q * n_cells),
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(u_handle.clone(), u_len),
                 BufferArg::from_raw_parts(phi.clone(), n_cells),
                 BufferArg::from_raw_parts(mass.clone(), n_cells),
                 cfg.nx,
@@ -2657,13 +3357,39 @@ pub fn launch_fs_mass_exchange_sub(
                 lattice,
                 false,
                 parity,
+                wall_flux,
             );
         }
     }
 }
 
+/// Sub-step 2 (full grid) with moving-wall mass flux; see [`launch_fs_mass_flux_wall_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_mass_flux_wall(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    phi: &Handle,
+    mass: &Handle,
+) {
+    launch_fs_mass_flux_wall_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        Some(u),
+        phi,
+        mass,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
 /// Sub-step 2 (full grid): Accumulates Körner Eq. 7–9 mass exchange at step `t`.
-pub fn launch_fs_mass_exchange(
+pub fn launch_fs_mass_flux(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -2672,7 +3398,7 @@ pub fn launch_fs_mass_exchange(
     phi: &Handle,
     mass: &Handle,
 ) {
-    launch_fs_mass_exchange_sub(
+    launch_fs_mass_flux_sub(
         client,
         cfg,
         t,
@@ -2684,9 +3410,10 @@ pub fn launch_fs_mass_exchange(
     );
 }
 
-/// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t`.
+/// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t` with
+/// optional Carreau–Yasuda rheology and porous/fan blockage.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_fs_stream_collide_sub(
+pub fn launch_fs_collide_and_stream_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -2697,6 +3424,8 @@ pub fn launch_fs_stream_collide_sub(
     u: &Handle,
     f_field: &Handle,
     kappa: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -2707,10 +3436,14 @@ pub fn launch_fs_stream_collide_sub(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
+    let (porous_handle, porous_len, has_porous) = match porous {
+        Some((h, len)) if len > 0 => (h, len, true),
+        _ => (kappa, 1usize, false),
+    };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
-            fs_stream_collide_kernel::launch_unchecked::<f16>(
+            fs_collide_and_stream_kernel::launch_unchecked::<f16>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2720,11 +3453,17 @@ pub fn launch_fs_stream_collide_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 cfg.tau0,
                 sigma,
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -2738,9 +3477,11 @@ pub fn launch_fs_stream_collide_sub(
                 true,
                 cfg.les,
                 parity,
+                rheo.enabled,
+                has_porous,
             );
         } else {
-            fs_stream_collide_kernel::launch_unchecked::<f32>(
+            fs_collide_and_stream_kernel::launch_unchecked::<f32>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2750,11 +3491,17 @@ pub fn launch_fs_stream_collide_sub(
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
+                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 cfg.tau0,
                 sigma,
+                rheo.nu0,
+                rheo.nu_inf,
+                rheo.lambda,
+                rheo.n,
+                rheo.a,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -2768,14 +3515,240 @@ pub fn launch_fs_stream_collide_sub(
                 false,
                 cfg.les,
                 parity,
+                rheo.enabled,
+                has_porous,
             );
         }
     }
 }
 
+/// Full-grid version of [`launch_fs_collide_and_stream_opts_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_collide_and_stream_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_fs_collide_and_stream_opts_sub(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        kappa,
+        rheo,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Dispatches wave-maker boundary updates over `ibox` at step `t` in two race-free passes.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_wave_bc_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    phi: &Handle,
+    mass: &Handle,
+    prof_uv: &Handle,
+    n_prof: u32,
+    origin_global: [i32; 3],
+    global_dims: [u32; 3],
+    face: u32,
+    v_ax: u32,
+    v_sign: i32,
+    z_surf: f32,
+    g_lat: f32,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || ibox.cells() == 0 || n_prof == 0 {
+        return;
+    }
+    validate_ibox(cfg, ibox);
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let prof_len = 2 * (n_prof as usize);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
+    for pass in [0u32, 1u32] {
+        unsafe {
+            if cfg.fp16s {
+                fs_wave_bc_kernel::launch_unchecked::<f16>(
+                    client,
+                    cube_count.clone(),
+                    cube_dim,
+                    BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                    BufferArg::from_raw_parts(flags.clone(), n_cells),
+                    BufferArg::from_raw_parts(rho.clone(), n_cells),
+                    BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                    BufferArg::from_raw_parts(phi.clone(), n_cells),
+                    BufferArg::from_raw_parts(mass.clone(), n_cells),
+                    BufferArg::from_raw_parts(prof_uv.clone(), prof_len),
+                    cfg.nx,
+                    cfg.ny,
+                    cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
+                    origin_global[0],
+                    origin_global[1],
+                    origin_global[2],
+                    global_dims[0],
+                    global_dims[1],
+                    global_dims[2],
+                    face,
+                    v_ax,
+                    v_sign,
+                    z_surf,
+                    g_lat,
+                    n_prof,
+                    lattice,
+                    true,
+                    parity,
+                    pass,
+                );
+            } else {
+                fs_wave_bc_kernel::launch_unchecked::<f32>(
+                    client,
+                    cube_count.clone(),
+                    cube_dim,
+                    BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                    BufferArg::from_raw_parts(flags.clone(), n_cells),
+                    BufferArg::from_raw_parts(rho.clone(), n_cells),
+                    BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                    BufferArg::from_raw_parts(phi.clone(), n_cells),
+                    BufferArg::from_raw_parts(mass.clone(), n_cells),
+                    BufferArg::from_raw_parts(prof_uv.clone(), prof_len),
+                    cfg.nx,
+                    cfg.ny,
+                    cfg.nz,
+                    ibox.hx,
+                    ibox.hy,
+                    ibox.hz,
+                    ibox.inx,
+                    ibox.iny,
+                    ibox.inz,
+                    origin_global[0],
+                    origin_global[1],
+                    origin_global[2],
+                    global_dims[0],
+                    global_dims[1],
+                    global_dims[2],
+                    face,
+                    v_ax,
+                    v_sign,
+                    z_surf,
+                    g_lat,
+                    n_prof,
+                    lattice,
+                    false,
+                    parity,
+                    pass,
+                );
+            }
+        }
+    }
+}
+
+/// Full-grid version of [`launch_fs_wave_bc_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_wave_bc(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    phi: &Handle,
+    mass: &Handle,
+    prof_uv: &Handle,
+    n_prof: u32,
+    face: u32,
+    v_ax: u32,
+    v_sign: i32,
+    z_surf: f32,
+    g_lat: f32,
+) {
+    launch_fs_wave_bc_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        phi,
+        mass,
+        prof_uv,
+        n_prof,
+        [0, 0, 0],
+        [cfg.nx, cfg.ny, cfg.nz],
+        face,
+        v_ax,
+        v_sign,
+        z_surf,
+        g_lat,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_collide_and_stream_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    ibox: InteriorBox,
+) {
+    launch_fs_collide_and_stream_opts_sub(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        kappa,
+        RheologyCfg::default(),
+        None,
+        ibox,
+    );
+}
+
 /// Sub-step 3 (full grid): Dispatches one free-surface stream-and-collide step at step `t`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_fs_stream_collide(
+pub fn launch_fs_collide_and_stream(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -2787,7 +3760,7 @@ pub fn launch_fs_stream_collide(
     f_field: &Handle,
     kappa: &Handle,
 ) {
-    launch_fs_stream_collide_sub(
+    launch_fs_collide_and_stream_sub(
         client,
         cfg,
         t,
@@ -3356,8 +4329,8 @@ pub fn eval_fs_metrics(
 
 #[inline]
 fn host_is_active(f: u32) -> bool {
-    let bo = f & TYPE_BO;
-    bo == CELL_FLUID || bo == TYPE_MS
+    let bo = f & MASK_BOUNDARY;
+    bo == CELL_FLUID || bo == CELL_MOVING
 }
 
 #[inline]
@@ -3401,7 +4374,7 @@ fn host_eff_phi(
     };
 
     let idx = ((vz as usize * ny as usize) + vy as usize) * nx as usize + vx as usize;
-    if (flags[idx] & TYPE_BO) != TYPE_S {
+    if (flags[idx] & MASK_BOUNDARY) != CELL_SOLID {
         return phi[idx] as f64;
     }
 
@@ -3878,7 +4851,7 @@ fn host_hf_column(
         };
         if let Some(pz) = pz {
             let idx = ((pz as usize * ny as usize) + py as usize) * nx as usize + px as usize;
-            p1_wall = (flags[idx] & TYPE_BO) == TYPE_S;
+            p1_wall = (flags[idx] & MASK_BOUNDARY) == CELL_SOLID;
         } else {
             v3 = v2;
         }
@@ -3914,7 +4887,7 @@ fn host_hf_column(
         };
         if let Some(pz) = pz {
             let idx = ((pz as usize * ny as usize) + py as usize) * nx as usize + px as usize;
-            m1_wall = (flags[idx] & TYPE_BO) == TYPE_S;
+            m1_wall = (flags[idx] & MASK_BOUNDARY) == CELL_SOLID;
         } else {
             v1 = v2;
         }
@@ -3943,7 +4916,7 @@ fn host_hf_column(
     (v0 + v1 + v2 + v3 + v4, mono, bracketed)
 }
 
-/// Host reference 2D curvature (`Height Function` `3x5` + Scardovelli–Zaleski PLIC `3x3` fallback).
+/// Host reference 2D curvature (`Height Function` `3x5` + Scardovelli–Zaleski PLIC `3x3` fallback, widened to `5x5` when under-determined).
 pub fn curvature_2d_host(
     nx: u32,
     ny: u32,
@@ -4007,9 +4980,27 @@ pub fn curvature_2d_host(
     let p0 = plic_center_2d_host(n_hat[0], n_hat[1], phi[n] as f64);
     let mut ata = [0.0_f64; 9];
     let mut atb = [0.0_f64; 3];
-    let mut cnt = 0;
+    // Mirror of the device kernel: widen to 5x5 when the 3x3 block has fewer than 4 interface
+    // fragments, so the three-parameter parabola fit stays overdetermined (Popinet, J. Comput.
+    // Phys. 228 (2009) 5838).
+    let mut n_near = 0;
     for oy in -1..=1 {
         for ox in -1..=1 {
+            let xx = ((x as i32) + ox).rem_euclid(nx as i32);
+            let yy = ((y as i32) + oy).rem_euclid(ny as i32);
+            let nb = (yy as usize) * (nx as usize) + (xx as usize);
+            if host_is_active(flags[nb]) {
+                let pv = phi[nb] as f64;
+                if pv > 1.0e-4 && pv < 1.0 - 1.0e-4 {
+                    n_near += 1;
+                }
+            }
+        }
+    }
+    let hw: i32 = if n_near < 4 { 2 } else { 1 };
+    let mut cnt = 0;
+    for oy in -hw..=hw {
+        for ox in -hw..=hw {
             let xx = ((x as i32) + ox).rem_euclid(nx as i32);
             let yy = ((y as i32) + oy).rem_euclid(ny as i32);
             let nb = (yy as usize) * (nx as usize) + (xx as usize);
@@ -4150,10 +5141,30 @@ pub fn curvature_3d_host(
 
     let mut ata = [0.0_f64; 36];
     let mut atb = [0.0_f64; 6];
-    let mut cnt = 0;
+    // Mirror of the device kernel: widen to 5x5x5 when the 3x3x3 block has fewer than 7 interface
+    // fragments, so the six-parameter paraboloid fit stays overdetermined (Popinet 2009).
+    let mut n_near = 0;
     for oz in -1..=1 {
         for oy in -1..=1 {
             for ox in -1..=1 {
+                let xx = ((x as i32) + ox).rem_euclid(nx as i32);
+                let yy = ((y as i32) + oy).rem_euclid(ny as i32);
+                let zz = ((z as i32) + oz).rem_euclid(nz as i32);
+                let nb = ((zz as usize * ny as usize) + yy as usize) * nx as usize + xx as usize;
+                if host_is_active(flags[nb]) {
+                    let pv = phi[nb] as f64;
+                    if pv > 1.0e-4 && pv < 1.0 - 1.0e-4 {
+                        n_near += 1;
+                    }
+                }
+            }
+        }
+    }
+    let hw: i32 = if n_near < 7 { 2 } else { 1 };
+    let mut cnt = 0;
+    for oz in -hw..=hw {
+        for oy in -hw..=hw {
+            for ox in -hw..=hw {
                 let xx = ((x as i32) + ox).rem_euclid(nx as i32);
                 let yy = ((y as i32) + oy).rem_euclid(ny as i32);
                 let zz = ((z as i32) + oz).rem_euclid(nz as i32);
@@ -4349,7 +5360,7 @@ mod tests {
             for x in 0..nx {
                 let n = (y * nx + x) as usize;
                 if y == 0 || y == ny - 1 {
-                    flags_w[n] = TYPE_S;
+                    flags_w[n] = CELL_SOLID;
                     phi_w[n] = 0.0;
                 } else {
                     let p = phi_w[n];
@@ -4455,7 +5466,7 @@ mod tests {
     }
 
     #[test]
-    fn esoteric_pull_gas_reconstruction_and_mass_exchange_slot_safety() {
+    fn esoteric_pull_gas_reconstruction_and_mass_flux_slot_safety() {
         for kind in [LatticeKind::D2Q9, LatticeKind::D3Q19, LatticeKind::D3Q27] {
             let q = kind.q();
             assert!(q <= D3Q27_Q);
@@ -4487,7 +5498,7 @@ mod tests {
     }
 
     #[test]
-    fn mass_exchange_antisymmetry_and_laplace_rest_invariance() {
+    fn mass_flux_antisymmetry_and_laplace_rest_invariance() {
         // Verify Körner Eq. 6 shifted reconstruction recovers exact static equilibrium at rho_B = 1 + 3*sigma*kappa
         // and that antisymmetric mass exchange preserves sum(FLUID rho) + sum(INTERFACE m).
         let (nx, ny) = (8_u32, 8_u32);
@@ -4532,5 +5543,28 @@ mod tests {
         assert_eq!(FS_FLUID, 0 << FS_SHIFT);
         assert_eq!(FS_INTERFACE, 1 << FS_SHIFT);
         assert_eq!(FS_GAS, 2 << FS_SHIFT);
+    }
+
+    #[test]
+    fn contact_angle_normal_rotation_matches_young_condition() {
+        // Horizontal droplet right-hand contact line on y=0 floor (inward wall normal = +y),
+        // flat initial normal tilting up/right: check Young condition n_adj . w == cos(theta_w).
+        let w = [0.0_f64, 1.0_f64, 0.0_f64];
+        let n_py = [std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0];
+        let dot_w = n_py[0] * w[0] + n_py[1] * w[1] + n_py[2] * w[2];
+        let t = [n_py[0] - dot_w * w[0], n_py[1] - dot_w * w[1], n_py[2] - dot_w * w[2]];
+        let t_mag = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+        let t_hat = [t[0] / t_mag, t[1] / t_mag, t[2] / t_mag];
+
+        for theta_deg in [30.0_f64, 90.0, 145.0] {
+            let rad = theta_deg.to_radians();
+            let c = rad.cos();
+            let s = rad.sin();
+            let n_adj = [c * w[0] + s * t_hat[0], c * w[1] + s * t_hat[1], c * w[2] + s * t_hat[2]];
+            let n_norm = (n_adj[0] * n_adj[0] + n_adj[1] * n_adj[1] + n_adj[2] * n_adj[2]).sqrt();
+            assert!((n_norm - 1.0).abs() < 1e-12);
+            let n_dot_w = n_adj[0] * w[0] + n_adj[1] * w[1] + n_adj[2] * w[2];
+            assert!((n_dot_w - c).abs() < 1e-12);
+        }
     }
 }

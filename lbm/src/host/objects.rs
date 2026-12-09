@@ -1,5 +1,5 @@
 //! Host object state, quaternion kinematics, periodic image shifts, and GPU voxelization helpers
-//! (`OBJECT`, `POSE`, `F`, `docs/design/lbm_engine.md` §8).
+//! (`OBJECT`, `POSE`, `F`).
 
 use std::collections::HashSet;
 
@@ -7,10 +7,10 @@ use cubecl::prelude::*;
 
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, FaceType};
-use crate::kernels::voxel::{launch_voxelize_mesh_box, launch_voxelize_poly_box};
+use crate::kernels::voxel::{launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells};
 
 /// Tiny fixed vertex jitter preventing co-planar mesh/polygon faces and edges from aligning
-/// with half-integer cell-center rays (`docs/design/lbm_engine.md` §8.1).
+/// with half-integer cell-center rays.
 const JITTER: [f32; 3] = [0.00314159_f32, 0.00271828_f32, 0.00141421_f32];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -452,7 +452,7 @@ pub fn image_box_cells(
 
 /// Runs the GPU voxelizer across every periodic image shift and returns the deduplicated set of
 /// global cell indices inside the object.
-pub fn voxelize_inside_cells(
+pub fn rasterize_inside_cells(
     client: &Client,
     faces: &[FaceConfig; 6],
     nx: u32,
@@ -491,7 +491,7 @@ pub fn voxelize_inside_cells(
                 }
                 let n_tris = (shifted.len() / 9) as u32;
                 let tri_handle = HostStaging::upload_slice(client, &shifted);
-                launch_voxelize_mesh_box(
+                launch_rasterize_mesh_to_cells(
                     client,
                     nx,
                     ny,
@@ -511,7 +511,7 @@ pub fn voxelize_inside_cells(
                 }
                 let n_verts = (shifted.len() / 2) as u32;
                 let vert_handle = HostStaging::upload_slice(client, &shifted);
-                launch_voxelize_poly_box(
+                launch_rasterize_poly_to_cells(
                     client,
                     nx,
                     ny,

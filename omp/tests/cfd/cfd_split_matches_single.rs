@@ -1,6 +1,6 @@
 //! Multi-subdomain decomposition parity check: identical 2D FP32 flow past a cylinder run on a
 //! single domain (`devices = ""`) and split across two intra-GPU sub-domains (`devices = "0,0"`).
-//! Sequential axis-by-axis crossing halo exchange (`docs/design/lbm_engine.md` §11.3) keeps body
+//! Sequential axis-by-axis crossing halo exchange (edge and corner crossings follow from the order of the axes) keeps body
 //! drag, lift, wake probe velocity/pressure, and domain max speed identical to round-off (< 1e-5).
 
 use crate::common::*;

@@ -1,4 +1,4 @@
-//! Clean-room GPU kernel self-tests (`--selftest`) verifying `f32`, `f16` (`FP16S`),
+//! GPU kernel self-tests (`--selftest`) verifying `f32`, `f16` (`FP16S`),
 //! `Atomic<u32>` CAS float reduction, and native `Atomic<f32>::fetch_add` across
 //! all enumerated `cuda` and `wgpu` devices.
 //!
@@ -16,8 +16,8 @@ use cubecl::prelude::*;
 use half::f16;
 
 use crate::flags::{
-    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S,
-    is_fluid_or_ms,
+    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID,
+    is_fluid_or_moving,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
@@ -28,12 +28,12 @@ use crate::host::freesurf::FreeSurfState;
 use crate::host::react::{CH_NT, cpu_react_cell};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, compute_max_speed_host, host_compute_pool_budget,
-    launch_init_equilibrium, launch_max_speed_sq, launch_stream_collide, launch_update_fields,
+    launch_seed_equilibrium, launch_max_speed_sq, launch_collide_and_stream, launch_macroscopic_update,
 };
 use crate::kernels::freesurf::{
     eval_fs_metrics, launch_fs_convert_mark, launch_fs_curvature, launch_fs_finalize,
-    launch_fs_mass_exchange, launch_fs_mass_redist, launch_fs_repair_demote_and_init,
-    launch_fs_repair_flags, launch_fs_stream_collide,
+    launch_fs_mass_flux, launch_fs_mass_redist, launch_fs_repair_demote_and_init,
+    launch_fs_repair_flags, launch_fs_collide_and_stream,
 };
 use crate::kernels::halo::check_halo_phase6;
 use crate::kernels::omp_ibm::{
@@ -50,7 +50,7 @@ use crate::kernels::particles::{
 use crate::kernels::thermal::{ThermalLaunchCfg, check_thermal_phase5, launch_thermal_init_equil};
 use crate::kernels::voxel::{
     launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
-    launch_update_moving_flags, launch_voxelize_mesh_box, launch_voxelize_poly_box, launch_wall_dv,
+    launch_classify_moving_cells, launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells, launch_wall_dv,
 };
 use crate::lattice::{LatticeKind, ThermalLatticeKind};
 
@@ -212,7 +212,7 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
         println!("  [SKIP] selftest_atomic_f32_add: SHADER_FLOAT32_ATOMIC unsupported (u32 CAS fallback active)");
     }
 
-    // Core LBM stream_collide + update_fields + max_speed_sq checks across D2Q9 / D3Q19 / D3Q27
+    // Core LBM collide_and_stream + macroscopic_update + max_speed_sq checks across D2Q9 / D3Q19 / D3Q27
     check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, false)?;
     check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, true)?;
     check_lbm_core(&client, dev, LatticeKind::D3Q19, 8, 8, 8, false, false)?;
@@ -226,7 +226,7 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
         println!("  [SKIP] lbm_core FP16S checks: SHADER_F16 unsupported (FP32 fallback active)");
     }
 
-    // Phase 3 voxelizer, TYPE_MS, Wen (2014) momentum exchange, pool, wall_dv, refill, add_mass
+    // Phase 3 voxelizer, CELL_MOVING, Wen (2014) momentum exchange, pool, wall_dv, refill, add_mass
     check_voxel_phase3(&client, dev, caps.shader_f16)?;
 
     // Phase 5 thermal, omp_thermal, omp_ibm, omp_scalars, and omp_react kernel checks
@@ -511,11 +511,11 @@ fn check_lbm_core(
 
     let t0 = Instant::now();
     let launch_res = catch_unwind(AssertUnwindSafe(|| {
-        launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+        launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
         for t in 0..n_steps {
-            launch_stream_collide(client, cfg, t, &fi, &flags, &rho, &u, &f_field);
+            launch_collide_and_stream(client, cfg, t, &fi, &flags, &rho, &u, &f_field);
         }
-        launch_update_fields(client, cfg, n_steps, &fi, &flags, &rho, &u, &f_field);
+        launch_macroscopic_update(client, cfg, n_steps, &fi, &flags, &rho, &u, &f_field);
         HostStaging::sync(client)
     }));
     match launch_res {
@@ -674,7 +674,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     let cube_tris = build_cube_tris(4.0, 12.0);
     let cube_tris_gpu = HostStaging::upload_slice(client, &cube_tris);
     let cube_mask_gpu = HostStaging::upload_slice(client, &vec![0_u32; n_tot]);
-    launch_voxelize_mesh_box(
+    launch_rasterize_mesh_to_cells(
         client,
         nx,
         ny,
@@ -716,7 +716,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     let sphere_tris = build_sphere_tris([8.0, 8.0, 8.0], 4.5);
     let sphere_tris_gpu = HostStaging::upload_slice(client, &sphere_tris);
     let sphere_mask_gpu = HostStaging::upload_slice(client, &vec![0_u32; n_tot]);
-    launch_voxelize_mesh_box(
+    launch_rasterize_mesh_to_cells(
         client,
         nx,
         ny,
@@ -748,7 +748,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     }
     let poly_gpu = HostStaging::upload_slice(client, &poly_verts);
     let poly_mask_gpu = HostStaging::upload_slice(client, &vec![0_u32; (nx * ny) as usize]);
-    launch_voxelize_poly_box(
+    launch_rasterize_poly_to_cells(
         client,
         nx,
         ny,
@@ -862,7 +862,7 @@ fn check_moving_solid_kernels(
     let q = cfg.q();
     let mut flags_host = vec![CELL_FLUID; n_tot];
     for &c in solid_cells {
-        flags_host[c as usize] = TYPE_S;
+        flags_host[c as usize] = CELL_SOLID;
     }
     let n_solid = solid_cells.len() as u32;
     let mut u_solid = Vec::with_capacity(solid_cells.len() * 3);
@@ -888,24 +888,24 @@ fn check_moving_solid_kernels(
     let pool_out_gpu = client.empty(4 * n_tot * std::mem::size_of::<f32>());
 
     launch_set_u_cells(client, cfg, &u, &solid_cells_gpu, &u_solid_gpu, n_solid);
-    launch_update_moving_flags(client, cfg, &flags, &u);
+    launch_classify_moving_cells(client, cfg, &flags, &u);
     HostStaging::sync(client)?;
     let flags_ms: Vec<u32> = HostStaging::read_typed(client, flags.clone())?;
     let ms_cnt = flags_ms
         .iter()
-        .filter(|&&f| (f & TYPE_BO) == TYPE_MS)
+        .filter(|&&f| (f & MASK_BOUNDARY) == CELL_MOVING)
         .count();
     if ms_cnt != expected_ms {
         return Err(format!(
-            "device {} update_moving_flags({lattice:?}) count {ms_cnt} != {expected_ms}",
+            "device {} classify_moving_cells({lattice:?}) count {ms_cnt} != {expected_ms}",
             dev.id
         ));
     }
 
-    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
-    launch_stream_collide(client, cfg, 0, &fi, &flags, &rho, &u, &f_field);
-    launch_stream_collide(client, cfg, 1, &fi, &flags, &rho, &u, &f_field);
-    launch_update_fields(client, cfg, 2, &fi, &flags, &rho, &u, &f_field);
+    launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+    launch_collide_and_stream(client, cfg, 0, &fi, &flags, &rho, &u, &f_field);
+    launch_collide_and_stream(client, cfg, 1, &fi, &flags, &rho, &u, &f_field);
+    launch_macroscopic_update(client, cfg, 2, &fi, &flags, &rho, &u, &f_field);
     launch_pool_cells(
         client,
         cfg,
@@ -1049,7 +1049,7 @@ fn check_moving_solid_kernels(
             let ny_nb = (y + c_vels[a][1]).rem_euclid(ny as i32) as usize;
             let nz_nb = (z + c_vels[a][2]).rem_euclid(nz as i32) as usize;
             let nb = (nz_nb * (ny as usize) + ny_nb) * (nx as usize) + nx_nb;
-            if is_fluid_or_ms(flags_ms[nb]) {
+            if is_fluid_or_moving(flags_ms[nb]) {
                 r_sum += rho_cur[nb] as f64;
                 r_cnt += 1.0;
             }
@@ -1066,7 +1066,7 @@ fn check_moving_solid_kernels(
     let uncov_gpu = HostStaging::upload_slice(client, uncovered);
     let refill_rho_gpu = HostStaging::upload_slice(client, &refill_rhos);
     let uncov_u_gpu = HostStaging::upload_slice(client, &uncovered_u_old);
-    launch_update_moving_flags(client, cfg, &flags_refill_gpu, &u);
+    launch_classify_moving_cells(client, cfg, &flags_refill_gpu, &u);
     launch_refill(
         client,
         cfg,
@@ -1159,7 +1159,7 @@ fn check_ibm_phase5(
     let u = HostStaging::upload_slice(client, &u_host);
     let f_field = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
 
-    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+    launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
 
     // Closed 2D circle of 16 outward markers around (8.0, 8.0) of radius R = 3.0.
     let nm = 16_u32;
@@ -1286,7 +1286,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     let mut flags_host = vec![CELL_FLUID; n_cells];
     let mut bcells_host = Vec::new();
     for y in 0..ny as usize {
-        flags_host[y * (nx as usize)] = TYPE_E;
+        flags_host[y * (nx as usize)] = CELL_EQUIL;
         bcells_host.push((y * (nx as usize) + 1) as u32);
     }
 
@@ -1296,7 +1296,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     let mut u_host = vec![0.0_f32; 3 * n_cells];
     u_host[0..n_cells].fill(0.05_f32);
     let u = HostStaging::upload_slice(client, &u_host);
-    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+    launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
 
     let mut y0_host = vec![0.0_f32; 2 * n_cells];
     for y in 0..ny as usize {
@@ -1545,14 +1545,14 @@ fn check_freesurf_phase7(
     let fs_mark = HostStaging::upload_slice(client, &vec![0_u32; n_cells]);
     let dm_redist = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
 
-    launch_init_equilibrium(client, cfg, &fi, &flags, &rho, &u);
+    launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
     HostStaging::sync(client)?;
     let (_vol0, mass0, _area0) = eval_fs_metrics(client, cfg, &flags, &phi, &rho, &mass)?;
 
     for t in 0_u64..120_u64 {
         launch_fs_curvature(client, cfg, &flags, &phi, &kappa);
-        launch_fs_mass_exchange(client, cfg, t, &fi, &flags, &phi, &mass);
-        launch_fs_stream_collide(client, cfg, t, sigma, &fi, &flags, &rho, &u, &f_field, &kappa);
+        launch_fs_mass_flux(client, cfg, t, &fi, &flags, &phi, &mass);
+        launch_fs_collide_and_stream(client, cfg, t, sigma, &fi, &flags, &rho, &u, &f_field, &kappa);
         launch_fs_convert_mark(client, cfg, &flags, &mass, &rho, &fs_mark);
         launch_fs_repair_flags(client, cfg, &flags, &mass, &phi, &fs_mark);
         launch_fs_repair_demote_and_init(client, cfg, t, &fi, &flags, &rho, &u, &mass, &phi, &fs_mark);
@@ -1702,13 +1702,13 @@ fn check_freesurf_phase7(
     let kappa3 = HostStaging::upload_slice(client, &vec![0.0_f32; n3]);
     let mark3 = HostStaging::upload_slice(client, &vec![0_u32; n3]);
     let dm3 = HostStaging::upload_slice(client, &vec![0.0_f32; n3]);
-    launch_init_equilibrium(client, cfg3, &fi3, &flags3, &rho3, &u3);
+    launch_seed_equilibrium(client, cfg3, &fi3, &flags3, &rho3, &u3);
     HostStaging::sync(client)?;
     let (_v3_0, m3_0, _) = eval_fs_metrics(client, cfg3, &flags3, &phi3, &rho3, &mass3)?;
     for t in 0_u64..8_u64 {
         launch_fs_curvature(client, cfg3, &flags3, &phi3, &kappa3);
-        launch_fs_mass_exchange(client, cfg3, t, &fi3, &flags3, &phi3, &mass3);
-        launch_fs_stream_collide(client, cfg3, t, sigma, &fi3, &flags3, &rho3, &u3, &f3, &kappa3);
+        launch_fs_mass_flux(client, cfg3, t, &fi3, &flags3, &phi3, &mass3);
+        launch_fs_collide_and_stream(client, cfg3, t, sigma, &fi3, &flags3, &rho3, &u3, &f3, &kappa3);
         launch_fs_convert_mark(client, cfg3, &flags3, &mass3, &rho3, &mark3);
         launch_fs_repair_flags(client, cfg3, &flags3, &mass3, &phi3, &mark3);
         launch_fs_repair_demote_and_init(client, cfg3, t, &fi3, &flags3, &rho3, &u3, &mass3, &phi3, &mark3);

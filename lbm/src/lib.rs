@@ -1,4 +1,5 @@
-//! Clean-room MIT-licensed Lattice Boltzmann engine (`omp-lbm`) built on CubeCL `0.11.4`.
+//! Lattice Boltzmann engine (`omp-lbm`) built on CubeCL `0.11.4`, an independent implementation
+//! written from the published lattice Boltzmann literature listed below.
 //!
 //! References:
 //! - T. Krüger et al., "The Lattice Boltzmann Method: Principles and Practice,"

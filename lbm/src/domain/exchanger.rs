@@ -1,5 +1,4 @@
-//! Multi-GPU and intra-GPU sequential `X -> Y -> Z` halo exchange orchestrator
-//! (`docs/design/lbm_engine.md` §11.2–§11.3).
+//! Multi-GPU and intra-GPU sequential `X -> Y -> Z` halo exchange orchestrator.
 
 use std::collections::BTreeMap;
 

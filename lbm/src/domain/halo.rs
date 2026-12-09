@@ -1,5 +1,4 @@
-//! Sequential axis-by-axis Esoteric Pull halo exchange schedule metadata
-//! (`docs/design/lbm_engine.md` §11.3).
+//! Sequential axis-by-axis Esoteric Pull halo exchange schedule metadata.
 
 use crate::domain::decomp::DomainGrid;
 

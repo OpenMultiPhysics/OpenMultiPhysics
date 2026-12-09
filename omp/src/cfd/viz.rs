@@ -82,6 +82,12 @@ pub struct PartSetViz {
     pub comp: String,
     pub id: u16,
     pub coupled: bool,
+    /// particle diameter [m] (0: not recorded, results from before it was stored)
+    #[serde(default)]
+    pub diameter: f64,
+    /// particle density [kg/m³]
+    #[serde(default)]
+    pub density: f64,
 }
 
 /// Active particle positions [m, world] and velocities [m/s, world] of one set at a [`FieldFrame`].

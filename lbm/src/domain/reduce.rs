@@ -1,4 +1,4 @@
-//! Deterministic `0..S-1` `f64` cross-subdomain reductions (`docs/design/lbm_engine.md` §11.3).
+//! Deterministic `0..S-1` `f64` cross-subdomain reductions.
 
 /// Reduces per-subdomain `max |u|` in deterministic `0..S-1` order, propagating `NaN` immediately.
 pub fn reduce_max_speed(per_domain: &[f32]) -> f32 {

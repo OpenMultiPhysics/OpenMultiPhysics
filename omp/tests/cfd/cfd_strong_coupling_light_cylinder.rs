@@ -1,7 +1,7 @@
-//! Strong fluid–structure coupling (docs/design/cfd_fsi_implicit.md 4.6): a spring-mounted cylinder (D = 10 mm = 16
+//! Strong fluid–structure coupling (Aitken relaxation, Küttler & Wall 2008, Comput. Mech. 43:61): a spring-mounted cylinder (D = 10 mm = 16
 //! cells) three times lighter than the air it displaces (m_s = 0.3·ρπR² per unit span) oscillates across still air in
 //! the 2D lattice with the detailed coupling. The fluid's impulse within one exchange is k_imp ≈ 6.4e-5 kg per metre
-//! (forcing band, acoustic and viscous parts, design note 4.2), 2.3 × the cylinder's mass, so the staggered scheme is
+//! (forcing band, acoustic and viscous parts), 2.3 × the cylinder's mass, so the staggered scheme is
 //! unstable (ω·(1 + 0.7·k_imp/m_s) ≈ 2.6 > 2); the sub-iterations converge it. Expected frequency: Stokes's solution
 //! for an oscillating cylinder (1851) at the Stokes number β = D²f/ν ≈ 6 gives C_m = 1.91 and a damping coefficient
 //! 1.09 (force −ρπR²·(C_m·a + 1.09·ω·v)): f = 2.5·√(0.3/(0.3 + C_m)) = 0.92 Hz, ζ ≈ 1.09/(2·2.21) = 0.25, damped

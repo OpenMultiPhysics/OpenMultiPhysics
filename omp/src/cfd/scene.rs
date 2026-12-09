@@ -2,7 +2,7 @@
 //! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
 //! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
 
-use super::defs::{BCS, BODY_SOURCES, FSI_MODES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
+use super::defs::{BCS, BODY_SOURCES, FSI_MODES, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
 use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions, InletOpening};
 use super::viz::{weld, ObjKind};
@@ -255,7 +255,7 @@ fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose
 
 fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
     let dp = P { comp: d, project, case };
-    let dim3 = dp.choice("dim") == super::defs::DIMS[1];
+    let dim3 = super::defs::is_dim3(&dp.choice("dim"));
     let (mut center, size) = domain_bounds(project, case, d, dim3)?;
     if size[0] <= 0.0 || size[1] <= 0.0 || (dim3 && size[2] <= 0.0) {
         return Ok(());
@@ -321,6 +321,26 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
             "cfd_probe" => {
                 if let Ok(pos) = mp.vec3("pos") {
                     out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind: ObjKind::Body, surf: None, reach: 0.0, pose: [pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0], probe: true });
+                    // FW-H surface: three great circles of the sphere
+                    if dim3 && mp.choice("mode") == super::defs::PROBE_MODES[1] {
+                        let r = mp.num("fwh_radius").unwrap_or(0.0);
+                        if r > 0.0 {
+                            let col = [250, 200, 70, 200];
+                            let k = 48;
+                            for ax in 0..3 {
+                                let pt = |i: usize| {
+                                    let a = 2.0 * std::f64::consts::PI * i as f64 / k as f64;
+                                    let mut q = pos;
+                                    q[(ax + 1) % 3] += r * a.cos();
+                                    q[(ax + 2) % 3] += r * a.sin();
+                                    q
+                                };
+                                for i in 0..k {
+                                    out.lines.push((pt(i), pt(i + 1), col));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             super::defs::INLET => {
@@ -336,7 +356,7 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 };
                 let face_coord = if spec.fi % 2 == 1 { hi[a] } else { lo[a] };
                 let z_mid = if dim3 { 0.0 } else { center[2] };
-                let col = [235, 140, 60, 230];
+                let col = if mp.choice("mode") == INLET_MODES[1] { [65, 195, 250, 235] } else { [235, 140, 60, 230] };
                 let to_3d = |u: f64, v: f64| {
                     let mut p = [0.0; 3];
                     p[a] = face_coord;
@@ -457,6 +477,34 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                         geom::propeller(blades, dia, hubd, cr, ct, pitch, tc.clamp(0.04, 0.3), ccw, 0.0)
                     };
                     (Some(weld(&drawn(m3))), kind, q_off, 0.5 * dia)
+                } else if mp.choice("source") == BODY_SOURCES[2] {
+                    let (Ok(c), Ok(sz)) = (mp.vec3("porous_center"), mp.vec3("porous_size")) else { continue };
+                    if sz[0] <= 0.0 || sz[1] <= 0.0 || (dim3 && sz[2] <= 0.0) {
+                        continue;
+                    }
+                    let c = if dim3 { c } else { [c[0], c[1], lo[2] + 0.5 * dx] };
+                    let sz = if dim3 { sz } else { [sz[0], sz[1], 0.08 * size[0].min(size[1])] };
+                    let m3: Vec<Tri> = geom::box_mesh(sz).into_iter().map(|t| t.map(|p| add(p, c))).collect();
+                    let (blo, bhi) = geom::bounds(&m3);
+                    for (a, b) in box_edges(blo, sub(bhi, blo)) {
+                        out.lines.push((a, b, [185, 145, 240, 210]));
+                    }
+                    if let Ok(dp0) = mp.num("fan_dp0")
+                        && dp0.abs() > 1e-12
+                        && let Ok(fdir) = mp.vec3("fan_dir")
+                    {
+                        let mut d3 = if dim3 { fdir } else { [fdir[0], fdir[1], 0.0] };
+                        if norm(d3) > 1e-9 {
+                            d3 = scale(unit(d3), if dp0 >= 0.0 { 1.0 } else { -1.0 });
+                            let span_l = 0.35 * sz[0].min(sz[1]).min(if dim3 { sz[2] } else { sz[0] }).max(0.05 * longest);
+                            out.lines.push((sub(c, scale(d3, span_l)), add(c, scale(d3, span_l)), [235, 185, 90, 240]));
+                        }
+                    }
+                    let surf = weld(&drawn(m3));
+                    let verts: Vec<V3> = surf.verts.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+                    let cols = vec![[175, 130, 235, 60]; verts.len()];
+                    out.faces.push((verts, surf.tris, cols));
+                    continue;
                 } else {
                     let use_own_geom = mp.choice("source") == BODY_SOURCES[1]
                         || (!m.params.contains_key("source") && m.geom.is_some());

@@ -13,6 +13,9 @@
 //! 10. `lbm_fp16s_vs_fp32_cylinder`: 3D sphere drag & peak speed agreement between `FP16S` and `FP32`.
 //! 11. `lbm_runtime_agreement`: `wgpu` vs `cuda` agreement when both runtimes are present (skips cleanly if no CUDA).
 //! 12. `protocol_v3_compatibility_matrix`: All §12 `@@OMP ERR` rules and non-fatal process recovery.
+//! 13. `startup_ramp_removes_impulsive_pressure_wave`: `STARTUP ramp=` removes the impulsive start pulse.
+//! 14. `startup_hydrostatic_free_surface_starts_at_rest`: `STARTUP hydro=1` starts a liquid in equilibrium.
+//! 15. `startup_laplace_droplet_starts_in_equilibrium`: `STARTUP laplace=1` starts drops at `sigma * kappa`.
 
 use std::f64::consts::PI;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -844,6 +847,52 @@ fn fs_mass_conservation() {
     );
 }
 
+/// Reference: a re-voxelized resting-or-moving body must not create or destroy liquid. A pose update
+/// without cell events (tiny velocity, then back to rest) rewrites the cell phases of the body's
+/// neighbourhood; they must be read back from the device first, because the free-surface kernels
+/// convert interface cells every step. Total liquid mass is constant within `1e-3` lattice units
+/// (about `3e-7` of the total).
+#[test]
+fn fs_moving_body_mass_conservation() {
+    if discover_devices().is_empty() {
+        eprintln!("skipping fs_moving_body_mass_conservation: no compute device");
+        return;
+    }
+
+    let (nx, ny) = (80_u32, 64_u32);
+    let nu = (0.659018_f64 - 0.5) / 3.0;
+    let g_lat = 1.53125e-5_f64;
+    let mut cli = LbmClient::spawn(&[]);
+    cli.send_ok(&format!("INIT {nx} {ny} 1 {nu} 0 {} 0 0 0 -1 fs=1", -g_lat));
+    for face in ["x0", "x1", "y0", "y1"] {
+        cli.send_ok(&format!("BOUNDARY {face} wall 0 0 0 1 1"));
+    }
+    cli.send_ok("STARTUP hydro=1");
+    cli.send_ok("SURFTENS 0");
+    cli.send_ok(&format!("FILL box 0 0 0 {nx} 37 1"));
+    cli.send_ok("FILL box 0 0 0 20 45 1");
+    let body = circle_poly(0.0, 0.0, 2.0, 12);
+    let b_obj = cli.send_with_f32_payload("OBJECT 0 poly 0", Some("POLY 12"), &body);
+    assert!(!b_obj.is_err, "OBJECT failed: {}", b_obj.first_line());
+    cli.send_ok("POSE 0 70 6 0.5 1 0 0 0 0 0 0 0 0 0");
+    cli.send_ok("START");
+
+    let mass = |cli: &mut LbmClient| -> f64 { parse_fs_line(&cli.send_ok("STEP 0 1 0")).1 };
+    for cycle in 0..3 {
+        cli.send_ok("STEP 300 1 0");
+        let m0 = mass(&mut cli);
+        cli.send_ok("POSE 0 70 6 0.5 1 0 0 0 0 0.0000001 0 0 0 0");
+        let m1 = mass(&mut cli);
+        cli.send_ok("POSE 0 70 6 0.5 1 0 0 0 0 0 0 0 0 0");
+        let m2 = mass(&mut cli);
+        assert!(
+            (m1 - m0).abs() < 1.0e-3 && (m2 - m1).abs() < 1.0e-3,
+            "cycle {cycle}: liquid mass changed by pose updates: {m0} -> {m1} -> {m2}"
+        );
+    }
+    cli.quit();
+}
+
 // ============================================================================
 // 5. Free-Surface 2D Capillary Standing Wave Dispersion
 // ============================================================================
@@ -1379,7 +1428,7 @@ fn particles_momentum_balance() {
 // 9. Bitwise `FP32` Split Parity Across `D2Q9`, `D3Q19`, `D3Q27`
 // ============================================================================
 
-/// Reference: Sequential axis-by-axis Esoteric Pull crossing halo exchange (`docs/design/lbm_engine.md` §11.3)
+/// Reference: Sequential axis-by-axis Esoteric Pull crossing halo exchange
 /// produces exact bitwise (`max_abs_diff == 0.0`) equivalence across sub-domain splits.
 #[test]
 fn lbm_split_bitwise_fp32() {
@@ -1623,7 +1672,7 @@ fn lbm_fp16s_vs_fp32_cylinder() {
 // 11. `wgpu` vs `cuda` Runtime Agreement (Skips Cleanly if CUDA Unavailable)
 // ============================================================================
 
-/// Reference: `docs/design/lbm_engine.md` §11.1 — same `FP32` simulation executed on `runtime=wgpu`
+/// Reference: the same `FP32` simulation executed on `runtime=wgpu`
 /// and `runtime=cuda` must agree within 0.5% on obstacle force and peak speed.
 #[test]
 fn lbm_runtime_agreement() {
@@ -1685,7 +1734,7 @@ fn lbm_runtime_agreement() {
 // 12. Protocol v3 §12 Feature Compatibility Matrix & Non-Fatal Error Recovery
 // ============================================================================
 
-/// Reference: `docs/design/lbm_engine.md` §12 and `lbm/PROTOCOL.md`:
+/// Reference: the feature compatibility matrix of `lbm/PROTOCOL.md`:
 /// verifies every forbidden feature combination emits `@@OMP ERR ...` without terminating
 /// `omp-lbm`, leaving the helper responsive to subsequent `HELLO` and valid simulation commands.
 #[test]
@@ -1745,17 +1794,10 @@ fn protocol_v3_compatibility_matrix() {
     );
     check_alive(&mut cli);
 
-    // Moving POSE before START (v != 0 and w != 0)
-    assert_eq!(
-        cli.send_err("POSE 0 8 8 0.5 1 0 0 0 0.01 0 0 0 0 0"),
-        "ERR POSE: moving voxelized solids are not supported with free surface (fs=1)"
-    );
-    check_alive(&mut cli);
-    assert_eq!(
-        cli.send_err("POSE 0 8 8 0.5 1 0 0 0 0 0 0 0 0 0.01"),
-        "ERR POSE: moving voxelized solids are not supported with free surface (fs=1)"
-    );
-    check_alive(&mut cli);
+    // Moving POSE before START (v != 0 and w != 0) is now supported with free surface (fs=1)
+    cli.send_ok("POSE 0 8 8 0.5 1 0 0 0 0.01 0 0 0 0 0");
+    cli.send_ok("POSE 0 8 8 0.5 1 0 0 0 0 0 0 0 0 0.01");
+    cli.send_ok("POSE 0 8 8 0.5 1 0 0 0 0 0 0 0 0 0");
 
     let b_ibm = cli.send_with_f32_payload(
         "IBM 0 1 8 8 0.5 0 0 0 0 0 0 0",
@@ -1796,18 +1838,23 @@ fn protocol_v3_compatibility_matrix() {
     assert!(!b_ppass.is_err, "passive particle with fs=1 must succeed");
     cli.send_ok("START");
 
-    // Moving POSE, relocating static POSE, OBJECT modification, and SAVE after START while fs=1
-    assert_eq!(
-        cli.send_err("POSE 0 13 13 0.5 1 0 0 0 0.01 0 0 0 0 0"),
-        "ERR POSE: moving voxelized solids are not supported with free surface (fs=1)"
+    // Moving/relocating POSE after START while fs=1 succeeds and preserves finite wetted forces
+    cli.send_ok("POSE 0 13 13 0.5 1 0 0 0 0.005 0 0 0 0 0");
+    cli.send_ok("POSE 0 12 13 0.5 1 0 0 0 0 0 0 0 0 0");
+    let step_mv = cli.send_ok("STEP 2 1 0");
+    let force_line = step_mv
+        .find_prefix("F 0 ")
+        .expect("F 0 report after fs=1 POSE move");
+    assert!(
+        force_line
+            .body
+            .split_whitespace()
+            .skip(2)
+            .all(|s| s.parse::<f64>().is_ok_and(|v| v.is_finite())),
+        "non-finite fs=1 moving F 0: {}",
+        force_line.body
     );
-    check_alive(&mut cli);
-
-    assert_eq!(
-        cli.send_err("POSE 0 12 13 0.5 1 0 0 0 0 0 0 0 0 0"),
-        "ERR POSE: relocating voxelized objects after START is not supported with free surface (fs=1)"
-    );
-    check_alive(&mut cli);
+    cli.send_ok("POSE 0 13 13 0.5 1 0 0 0 0 0 0 0 0 0");
 
     let b_obj_post = cli.send_with_f32_payload("OBJECT 0 poly 0", Some("POLY 4"), &sq);
     assert!(b_obj_post.is_err);
@@ -1828,7 +1875,7 @@ fn protocol_v3_compatibility_matrix() {
     check_alive(&mut cli);
 
     let s = cli.send_ok("STEP 2 1 0");
-    assert_eq!(parse_step_line(&s).0, 2);
+    assert_eq!(parse_step_line(&s).0, 4);
     cli.quit();
 
     // --- Session 2: thermal=1 + GFORCE and fs=0 + FILL/SURFTENS ---
@@ -1859,4 +1906,264 @@ fn protocol_v3_compatibility_matrix() {
     let st = cli_th.send_ok("STEP 2 1 0");
     assert_eq!(parse_step_line(&st).0, 2);
     cli_th.quit();
+}
+
+// ============================================================================
+// 13. Startup ramp and hydrostatic initial state (`STARTUP`)
+// ============================================================================
+
+/// Reference: Joukowsky pressure pulse `Delta rho = U / c_s` of an impulsive start. A cylinder (`D = 20` cells) in a `240 × 120` box with
+/// far-field faces at `U = 0.1`, `nu = 0.02` (`Re = 100`). The impulsive start (`INITFLOW` at `U`) sends the
+/// Joukowsky pulse `Delta rho = U / c_s = 0.17` off the cylinder; in a D2Q9 test run the probe two diameters
+/// upstream peaks at 12× its later stagnation value. With `STARTUP ramp=416` (one acoustic transit `sqrt(3) · 240`)
+/// it rises to that value without overshoot (test run: 1.02×). Required: ramped peak below 35 % of the impulsive
+/// peak, and both runs agree at the probe 784 steps after the ramp (wake development delayed by about `ramp / 2`).
+#[test]
+fn startup_ramp_removes_impulsive_pressure_wave() {
+    if discover_devices().is_empty() {
+        eprintln!("skipping startup_ramp_removes_impulsive_pressure_wave: no compute device");
+        return;
+    }
+    let poly = circle_poly(0.0, 0.0, 10.0, 64);
+    let run = |ramp: u64| -> (f64, f64) {
+        let mut cli = LbmClient::spawn(&[]);
+        cli.send_ok("INIT 240 120 1 0.02 0 0 0 0 0 0");
+        for face in ["x0", "x1", "y0", "y1"] {
+            cli.send_ok(&format!("BOUNDARY {face} farfield 0.1 0 0 1 1"));
+        }
+        cli.send_ok("INITFLOW 0.1 0 0 1");
+        if ramp > 0 {
+            cli.send_ok(&format!("STARTUP ramp={ramp}"));
+        }
+        cli.send_with_f32_payload(
+            "OBJECT 0 poly 0",
+            Some(&format!("POLY {}", poly.len() / 2)),
+            &poly,
+        );
+        cli.send_ok("POSE 0 80 60 0.5 1 0 0 0 0 0 0 0 0 0");
+        cli.send_with_f32_payload("PROBES 1", None, &[40.5_f32, 60.5, 0.5]);
+        cli.send_ok("START");
+        let mut peak = 0.0_f64;
+        let mut last = 0.0_f64;
+        for _ in 0..300 {
+            let s = cli.send_ok("STEP 4 1 0");
+            let p = parse_probe_line(&s, 0);
+            peak = peak.max((p[0] - 1.0).abs());
+            last = p[0] - 1.0;
+        }
+        cli.quit();
+        (peak, last)
+    };
+    let (peak_imp, last_imp) = run(0);
+    let (peak_ramp, last_ramp) = run(416);
+    assert!(
+        peak_imp > 3.0 * last_imp.abs(),
+        "impulsive start: expected a startup pulse above the stagnation value (peak {peak_imp:.3e}, final {last_imp:.3e})"
+    );
+    assert!(
+        peak_ramp < 0.35 * peak_imp,
+        "startup ramp: probe peak {peak_ramp:.3e} not below 35 % of the impulsive peak {peak_imp:.3e}"
+    );
+    assert!(
+        (last_ramp - last_imp).abs() < 0.2 * last_imp.abs() + 2.0e-4,
+        "startup ramp changes the flow after the ramp: probe {last_ramp:.4e} vs impulsive {last_imp:.4e}"
+    );
+}
+
+/// Reference: hydrostatic balance of the lattice with Guo forcing, `c_s^2 d rho / dy = g_y` (the setup of
+/// `fs_hydrostatic_rest`, `g_y = -1e-4`, liquid 17 cells deep). With `STARTUP hydro=1` the liquid starts in
+/// equilibrium: the probe pressure difference is exact from the first step and the liquid stays at rest (largest
+/// speed over 300 steps, sampled every 20 steps, below 0.2× that of the uniform start). From a
+/// uniform density the column falls onto its floor and rings at `rho g H` (a test run keeps 26 % of `rho g H`
+/// after 200 steps), which is why `fs_hydrostatic_rest` needs 4500 steps to settle.
+#[test]
+fn startup_hydrostatic_free_surface_starts_at_rest() {
+    if discover_devices().is_empty() {
+        eprintln!("skipping startup_hydrostatic_free_surface_starts_at_rest: no compute device");
+        return;
+    }
+    let gy = -1.0e-4_f64;
+    let run = |hydro: bool| -> (f64, f64, f64, f64) {
+        let mut cli = LbmClient::spawn(&[]);
+        cli.send_ok(&format!("INIT 24 32 1 0.1 0 {gy} 0 0 0 0 fs=1"));
+        cli.send_ok("BOUNDARY x0 periodic 0 0 0 1 1");
+        cli.send_ok("BOUNDARY x1 periodic 0 0 0 1 1");
+        cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
+        cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
+        cli.send_ok("SURFTENS 0");
+        if hydro {
+            cli.send_ok("STARTUP hydro=1");
+        }
+        cli.send_ok("FILL box 0 0 0 24 17 1");
+        cli.send_with_f32_payload("PROBES 2", None, &[12.5_f32, 2.5, 0.5, 12.5, 13.5, 0.5]);
+        cli.send_ok("START");
+        let s0 = cli.send_ok("STEP 0 1 0");
+        let (_, mass0, _) = parse_fs_line(&s0);
+        let dp0 = (parse_probe_line(&s0, 0)[0] - parse_probe_line(&s0, 1)[0]) / 3.0;
+        // the largest speed over the run (STEP reports the speed at the end of the call)
+        let mut max_u = 0.0_f64;
+        let mut s1 = cli.send_ok("STEP 20 1 0");
+        max_u = max_u.max(parse_step_line(&s1).1);
+        for _ in 1..15 {
+            s1 = cli.send_ok("STEP 20 1 0");
+            max_u = max_u.max(parse_step_line(&s1).1);
+        }
+        let (_, mass1, _) = parse_fs_line(&s1);
+        let dp1 = (parse_probe_line(&s1, 0)[0] - parse_probe_line(&s1, 1)[0]) / 3.0;
+        cli.quit();
+        (dp0, dp1, max_u, (mass1 - mass0).abs() / mass0)
+    };
+    let dp_exact = -gy * (13.5 - 2.5);
+    let (dp0_h, dp1_h, umax_h, mass_err_h) = run(true);
+    let (_, _, umax_u, _) = run(false);
+    assert!(
+        (dp0_h - dp_exact).abs() < 0.05 * dp_exact,
+        "hydrostatic start: initial dp {dp0_h:.4e} vs exact {dp_exact:.4e}"
+    );
+    assert!(
+        (dp1_h - dp_exact).abs() < 0.05 * dp_exact,
+        "hydrostatic start: dp after 300 steps {dp1_h:.4e} vs exact {dp_exact:.4e}"
+    );
+    assert!(
+        mass_err_h < 1.0e-5,
+        "hydrostatic start: mass error {mass_err_h:.3e}"
+    );
+    assert!(
+        umax_h < 0.2 * umax_u,
+        "hydrostatic start: max|u| {umax_h:.3e} not well below the uniform start's {umax_u:.3e}"
+    );
+}
+
+// ============================================================================
+// 15. Young–Laplace start of a static droplet (`STARTUP laplace=1`)
+// ============================================================================
+
+/// Reference: Young–Laplace law `Delta p = sigma * kappa`, `kappa = 1/R` (2D) and `2/R` (3D); the setups of
+/// `fs_laplace_droplet`. From a uniform density the free-surface step imposes `rho = 1 + 3 sigma kappa` at the
+/// interface of a drop that is still at `rho = 1` inside: the drop is squeezed to its pressure and rings at
+/// `sigma kappa` (the full jump) with acoustic velocities of order `3 sigma kappa c_s`. With `STARTUP laplace=1`
+/// the drop starts at `1 + 3 sigma kappa` (`kappa` from the volume of the circle / sphere): the initial pressure
+/// jump is within 3 % of `sigma kappa` (the 64-gon / level-2 icosphere fills have 0.16 % / 3.4 % less volume
+/// than the circle / sphere, so `kappa` reads 0.08 % / 1.2 % high), the probe
+/// pressure over the first 400 steps stays within a third of the uniform start's excursion, and the start-up
+/// wave inside the drop is damped: the rms velocity of the liquid cells (`phi == 1`, read from a 1:1 `FIELD`
+/// slice every 5 steps over the first 50 steps) stays below half of the uniform start's, and the mean radial
+/// velocity of the liquid (the drop's breathing) below a fifth of it. The domain-wide max|u| is only bounded by
+/// the uniform start's: it is set by the interface currents of the voxelized polygon's local curvature
+/// (7-12e-4 in both runs), which the Laplace start cannot remove.
+#[test]
+fn startup_laplace_droplet_starts_in_equilibrium() {
+    if discover_devices().is_empty() {
+        eprintln!("skipping startup_laplace_droplet_starts_in_equilibrium: no compute device");
+        return;
+    }
+    let sigma2 = 0.005_f64;
+    let r2 = 14.0_f32;
+    let dp2_exact = sigma2 / r2 as f64;
+    // returns (initial dp, largest |dp - exact| over 400 steps, largest max|u| over the first 50 steps,
+    // mass error, largest liquid u_rms, largest |mean radial velocity of the liquid|)
+    let run2 = |laplace: bool| -> (f64, f64, f64, f64, f64, f64) {
+        let mut cli = LbmClient::spawn(&[]);
+        cli.send_ok("INIT 56 56 1 0.1 0 0 0 0 0 0 fs=1");
+        cli.send_ok(&format!("SURFTENS {sigma2}"));
+        if laplace {
+            cli.send_ok("STARTUP laplace=1");
+        }
+        let poly = circle_poly(28.0, 28.0, r2, 64);
+        let b_poly = cli.send_with_f32_payload("FILL poly", Some(&format!("POLY {}", poly.len() / 2)), &poly);
+        assert!(!b_poly.is_err, "FILL poly failed: {}", b_poly.first_line());
+        cli.send_with_f32_payload("PROBES 1", None, &[28.5_f32, 28.5, 0.5]);
+        cli.send_ok("SLICE z 0 56 56");
+        cli.send_ok("START");
+        let s0 = cli.send_ok("STEP 0 1 0");
+        let (_, mass0, _) = parse_fs_line(&s0);
+        let dp0 = (parse_probe_line(&s0, 0)[0] - 1.0) / 3.0;
+        let mut dev = 0.0_f64;
+        let mut umax = 0.0_f64;
+        let mut urms = 0.0_f64;
+        let mut ur_mean = 0.0_f64;
+        let mut mass1 = mass0;
+        // the first 50 steps every 5 steps (the start-up wave crosses the drop in R / c_s = 24 steps; later the
+        // parasitic currents of the interface, ~1e-3, would mask the difference), then every 25 steps to 400
+        for k in 0..24 {
+            let n = if k < 10 { 5 } else { 25 };
+            let want_field = if k < 10 { 1 } else { 0 };
+            let s = cli.send_ok(&format!("STEP {n} 1 {want_field}"));
+            let dp = (parse_probe_line(&s, 0)[0] - 1.0) / 3.0;
+            dev = dev.max((dp - dp2_exact).abs());
+            if k < 10 {
+                umax = umax.max(parse_step_line(&s).1);
+                // liquid cells (phi == 1) only: planes are u_a, u_b, u_n, rho, T, solid, phi
+                let field = s.find_prefix("FIELD ").expect("missing FIELD");
+                let vals = bytes_to_f32(&field.payload);
+                let plane = 56 * 56;
+                assert_eq!(vals.len(), 7 * plane, "expected 7 FIELD planes with fs=1");
+                let (mut sum2, mut sum_r, mut n_liq) = (0.0_f64, 0.0_f64, 0_usize);
+                for y in 0..56 {
+                    for x in 0..56 {
+                        let i = y * 56 + x;
+                        if vals[6 * plane + i] >= 1.0 - 1.0e-6 {
+                            let (ux, uy) = (vals[i] as f64, vals[plane + i] as f64);
+                            let (dx, dy) = (x as f64 + 0.5 - 28.0, y as f64 + 0.5 - 28.0);
+                            let rr = (dx * dx + dy * dy).sqrt().max(1.0e-9);
+                            sum2 += ux * ux + uy * uy;
+                            sum_r += (ux * dx + uy * dy) / rr;
+                            n_liq += 1;
+                        }
+                    }
+                }
+                assert!(n_liq > 100, "too few liquid cells: {n_liq}");
+                urms = urms.max((sum2 / n_liq as f64).sqrt());
+                ur_mean = ur_mean.max((sum_r / n_liq as f64).abs());
+            }
+            mass1 = parse_fs_line(&s).1;
+        }
+        cli.quit();
+        (dp0, dev, umax, (mass1 - mass0).abs() / mass0, urms, ur_mean)
+    };
+    let (dp0_l, dev_l, umax_l, mass_err_l, urms_l, ur_l) = run2(true);
+    let (dp0_u, dev_u, umax_u, _, urms_u, ur_u) = run2(false);
+    assert!(
+        (dp0_l - dp2_exact).abs() < 0.03 * dp2_exact,
+        "2D Laplace start: initial dp {dp0_l:.4e} vs sigma/R {dp2_exact:.4e}"
+    );
+    assert!(dp0_u.abs() < 0.01 * dp2_exact, "uniform start: initial dp {dp0_u:.4e} should be 0");
+    assert!(
+        dev_l < dev_u / 3.0,
+        "Laplace start: pressure excursion {dev_l:.3e} not well below the uniform start's {dev_u:.3e}"
+    );
+    assert!(
+        urms_l < 0.5 * urms_u,
+        "Laplace start: liquid u_rms {urms_l:.3e} not well below the uniform start's {urms_u:.3e}"
+    );
+    assert!(
+        ur_l < 0.2 * ur_u,
+        "Laplace start: mean radial velocity {ur_l:.3e} not well below the uniform start's {ur_u:.3e}"
+    );
+    assert!(
+        umax_l < umax_u,
+        "Laplace start: max|u| {umax_l:.3e} above the uniform start's {umax_u:.3e}"
+    );
+    assert!(mass_err_l < 1.0e-5, "Laplace start: mass error {mass_err_l:.3e}");
+
+    // 3D sphere: the initial jump only
+    let sigma3 = 0.004_f64;
+    let r3 = 8.0_f32;
+    let mut cli3 = LbmClient::spawn(&[]);
+    cli3.send_ok("INIT 32 32 32 0.1 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=0 fs=1");
+    cli3.send_ok(&format!("SURFTENS {sigma3}"));
+    cli3.send_ok("STARTUP laplace=1");
+    let sphere = icosphere_mesh(16.0, 16.0, 16.0, r3, 2);
+    let b_mesh = cli3.send_with_f32_payload("FILL mesh", Some(&format!("MESH {}", sphere.len() / 9)), &sphere);
+    assert!(!b_mesh.is_err, "FILL mesh failed: {}", b_mesh.first_line());
+    cli3.send_with_f32_payload("PROBES 1", None, &[16.5_f32, 16.5, 16.5]);
+    cli3.send_ok("START");
+    let s3 = cli3.send_ok("STEP 0 1 0");
+    let dp3 = (parse_probe_line(&s3, 0)[0] - 1.0) / 3.0;
+    cli3.quit();
+    let dp3_exact = 2.0 * sigma3 / r3 as f64;
+    assert!(
+        (dp3 - dp3_exact).abs() < 0.03 * dp3_exact,
+        "3D Laplace start: initial dp {dp3:.4e} vs 2 sigma/R {dp3_exact:.4e}"
+    );
 }

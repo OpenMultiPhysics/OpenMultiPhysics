@@ -1,12 +1,11 @@
-//! Clean-room CubeCL Lagrangian particle kernels: passive RK2 midpoint tracer advection
+//! CubeCL Lagrangian particle kernels: passive RK2 midpoint tracer advection
 //! and two-way Schiller–Naumann / Stokes drag coupling with Peskin trilinear (2D: bilinear)
-//! force spreading into the shared body-force field `f_field`
-//! (`docs/design/lbm_engine.md` §§10, 11.2, 12).
+//! force spreading into the shared body-force field `f_field`.
 //!
 //! Buffer layouts (`N_p` particles on host or per Cartesian sub-domain):
 //! - `pv`: `6 * N_p` `f32` positions and velocities `[x, y, z, vx, vy, vz]` in local coordinates.
 //! - `old_fj`: `6 * N_p` `f32` previously applied fluid impulse and position `[jx, jy, jz, ox, oy, oz]`.
-//! - `active`: `N_p` `u32` status flags (`1` = active, `0` = exited at `TYPE_E`).
+//! - `active`: `N_p` `u32` status flags (`1` = active, `0` = exited at `CELL_EQUIL`).
 //! - `migrated_flag`: `1` `Atomic<u32>` sentinel set to `1` whenever any particle exits the
 //!   sub-domain interior box `[hx..hx+inx) x [hy..hy+iny) x [hz..hz+inz)` along a split axis.
 //!
@@ -18,7 +17,7 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::flags::{CELL_FLUID, FS_GAS, FS_MASK, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S};
+use crate::flags::{CELL_FLUID, FS_GAS, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::InteriorBox;
 use crate::kernels::omp_ibm::ibm_cell_masked;
@@ -183,8 +182,8 @@ fn part_weight(
 
 #[cube]
 fn part_is_valid_fluid(f: u32, #[comptime] fs_enabled: bool) -> bool {
-    let bo = f & comptime!(TYPE_BO);
-    let mut ok = bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS);
+    let bo = f & comptime!(MASK_BOUNDARY);
+    let mut ok = bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING);
     if comptime!(fs_enabled) {
         if (f & comptime!(FS_MASK)) == comptime!(FS_GAS) {
             ok = false;
@@ -497,8 +496,8 @@ fn part_clamp_axis_coord(
     c.clamp(lo, hi) as usize
 }
 
-/// Returns `0` = valid fluid/gas/interface cell, `1` = `TYPE_S` solid or out-of-bounds wall,
-/// `2` = `TYPE_E` far-field exit cell.
+/// Returns `0` = valid fluid/gas/interface cell, `1` = `CELL_SOLID` solid or out-of-bounds wall,
+/// `2` = `CELL_EQUIL` far-field exit cell.
 #[cube]
 fn part_classify_pos(
     px: f32,
@@ -529,15 +528,15 @@ fn part_classify_pos(
     );
     let mut state = 0u32;
     if ok {
-        let bo = flags[n] & comptime!(TYPE_BO);
-        if bo == comptime!(TYPE_E) {
+        let bo = flags[n] & comptime!(MASK_BOUNDARY);
+        if bo == comptime!(CELL_EQUIL) {
             state = 2u32;
-        } else if bo == comptime!(TYPE_S) {
+        } else if bo == comptime!(CELL_SOLID) {
             state = 1u32;
         }
     } else {
         // Out of bounds across a non-periodic or closed outer boundary: inspect nearest clamped
-        // boundary cell to distinguish `TYPE_E` exit vs `TYPE_S` solid reflection.
+        // boundary cell to distinguish `CELL_EQUIL` exit vs `CELL_SOLID` solid reflection.
         let cx = part_clamp_axis_coord(
             ix,
             nx,
@@ -567,8 +566,8 @@ fn part_classify_pos(
             )
         };
         let cn = (cz * (ny as usize) + cy) * (nx as usize) + cx;
-        let bo = flags[cn] & comptime!(TYPE_BO);
-        if bo == comptime!(TYPE_E) {
+        let bo = flags[cn] & comptime!(MASK_BOUNDARY);
+        if bo == comptime!(CELL_EQUIL) {
             state = 2u32;
         } else {
             state = 1u32;
@@ -601,7 +600,7 @@ fn part_reflect_one_axis(p1: f32, v1: f32, face: f32, dir: i32, e_p: f32) -> (f3
     (r, -e_p * v1)
 }
 
-/// Applies `TYPE_E` deactivation, `TYPE_S` face reflection with restitution `e_p` (and fallback
+/// Applies `CELL_EQUIL` deactivation, `CELL_SOLID` face reflection with restitution `e_p` (and fallback
 /// clamp to `X^n`), unsplit periodic wrap, and split-axis migration flag detection.
 /// Returns `(x_new, y_new, z_new, vx_new, vy_new, vz_new, active_new)`.
 #[cube]

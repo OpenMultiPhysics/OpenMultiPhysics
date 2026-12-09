@@ -1,5 +1,5 @@
-//! Clean-room GPU halo exchange kernels for Cartesian multi-GPU / intra-GPU sub-domain
-//! decomposition (`docs/design/lbm_engine.md` §11.2–§11.3).
+//! GPU halo exchange kernels for Cartesian multi-GPU / intra-GPU sub-domain
+//! decomposition.
 //!
 //! Supported transfers:
 //! - Bitwise-exact Esoteric Pull crossing DDF face transfers (`FP32` and `FP16S` via `<F: Float>`
@@ -30,15 +30,15 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_S, TYPE_T};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_SOLID, CELL_TEMP_FIXED};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, enqueue_max_speed_sq_sub, esoteric_slot, launch_init_equilibrium,
-    launch_stream_collide_ext, launch_stream_collide_ext_sub, launch_update_fields_ext,
-    launch_update_fields_ext_sub,
+    CoreLaunchCfg, InteriorBox, enqueue_max_speed_sq_sub, esoteric_slot, launch_seed_equilibrium,
+    launch_collide_and_stream_ext, launch_collide_and_stream_ext_sub, launch_macroscopic_update_ext,
+    launch_macroscopic_update_ext_sub,
 };
 use crate::kernels::thermal::{
-    ThermalLaunchCfg, launch_stream_collide_thermal, launch_stream_collide_thermal_sub,
+    ThermalLaunchCfg, launch_collide_and_stream_thermal, launch_collide_and_stream_thermal_sub,
     launch_thermal_init_equil, launch_thermal_update_t, launch_thermal_update_t_sub,
 };
 use crate::lattice::{LatticeKind, ThermalLatticeKind};
@@ -1581,13 +1581,13 @@ fn verify_split_bitwise(
         let sy = gy_n / 2 - 1;
         let sz = gz_n / 2;
         let s_idx = idx_g(sx, sy, sz);
-        flags_g[s_idx] = TYPE_S;
+        flags_g[s_idx] = CELL_SOLID;
         u_g[s_idx] = 0.0;
         u_g[n_glob + s_idx] = 0.0;
         u_g[2 * n_glob + s_idx] = 0.0;
         if thermal {
             let t_idx = idx_g(sx + 1, sy, sz);
-            flags_g[t_idx] = CELL_FLUID | TYPE_T;
+            flags_g[t_idx] = CELL_FLUID | CELL_TEMP_FIXED;
             t_g[t_idx] = 1.25_f32;
         }
     }
@@ -1621,17 +1621,17 @@ fn verify_split_bitwise(
         None
     };
 
-    launch_init_equilibrium(client, ref_cfg, &fi_ref, &flags_ref, &rho_ref, &u_ref);
+    launch_seed_equilibrium(client, ref_cfg, &fi_ref, &flags_ref, &rho_ref, &u_ref);
     if let (Some(gi), Some(tb)) = (&gi_ref, &t_ref) {
         launch_thermal_init_equil(client, ref_tcfg, gi, tb, &u_ref);
         for step in 0..steps {
-            launch_stream_collide_thermal(
+            launch_collide_and_stream_thermal(
                 client, ref_cfg, ref_tcfg, step, &fi_ref, gi, &flags_ref, &rho_ref, tb, None,
                 &u_ref, &f_ref, beta,
             );
         }
         launch_thermal_update_t(client, ref_tcfg, steps, gi, &flags_ref, tb, None, &u_ref);
-        launch_update_fields_ext(
+        launch_macroscopic_update_ext(
             client,
             ref_cfg,
             steps,
@@ -1644,11 +1644,11 @@ fn verify_split_bitwise(
         );
     } else {
         for step in 0..steps {
-            launch_stream_collide_ext(
+            launch_collide_and_stream_ext(
                 client, ref_cfg, step, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None,
             );
         }
-        launch_update_fields_ext(
+        launch_macroscopic_update_ext(
             client, ref_cfg, steps, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None,
         );
     }
@@ -1737,7 +1737,7 @@ fn verify_split_bitwise(
                 } else {
                     None
                 };
-                launch_init_equilibrium(client, ccfg, &fi, &flags, &rho, &u);
+                launch_seed_equilibrium(client, ccfg, &fi, &flags, &rho, &u);
                 if let (Some(gh), Some(th)) = (&gi, &t_buf) {
                     launch_thermal_init_equil(client, tcfg, gh, th, &u);
                 }
@@ -1765,7 +1765,7 @@ fn verify_split_bitwise(
     for step in 0..steps {
         for d in &doms {
             if thermal {
-                launch_stream_collide_thermal_sub(
+                launch_collide_and_stream_thermal_sub(
                     client,
                     d.ccfg,
                     d.tcfg,
@@ -1782,7 +1782,7 @@ fn verify_split_bitwise(
                     d.ibox,
                 );
             } else {
-                launch_stream_collide_ext_sub(
+                launch_collide_and_stream_ext_sub(
                     client, d.ccfg, step, &d.fi, &d.flags, &d.rho, &d.u, &d.f_field, None, d.ibox,
                 );
             }
@@ -1803,7 +1803,7 @@ fn verify_split_bitwise(
                 &d.u,
                 d.ibox,
             );
-            launch_update_fields_ext_sub(
+            launch_macroscopic_update_ext_sub(
                 client,
                 d.ccfg,
                 steps,
@@ -1816,7 +1816,7 @@ fn verify_split_bitwise(
                 d.ibox,
             );
         } else {
-            launch_update_fields_ext_sub(
+            launch_macroscopic_update_ext_sub(
                 client, d.ccfg, steps, &d.fi, &d.flags, &d.rho, &d.u, &d.f_field, None, d.ibox,
             );
         }
@@ -1879,7 +1879,7 @@ fn verify_split_bitwise(
                     let px = d.halo[0] + lx;
                     let nl = ((pz * d.dims[1] + py) * d.dims[0] + px) as usize;
                     let ng = idx_g(gx_i, gy_i, gz_i);
-                    if (flags_g[ng] & TYPE_BO) == TYPE_S {
+                    if (flags_g[ng] & MASK_BOUNDARY) == CELL_SOLID {
                         continue;
                     }
                     if r_h[nl].to_bits() != rho_ref_h[ng].to_bits() {

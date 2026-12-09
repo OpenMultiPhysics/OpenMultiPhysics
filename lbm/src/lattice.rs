@@ -1,8 +1,7 @@
-//! Clean-room comptime velocity tables for hydrodynamic (`D2Q9`, `D3Q19`, `D3Q27`)
+//! Comptime velocity tables for hydrodynamic (`D2Q9`, `D3Q19`, `D3Q27`)
 //! and thermal advection-diffusion (`D2Q5`, `D3Q7`) lattices.
 //!
-//! All velocity sets use the unified axis-first, opposite-paired index convention
-//! (`docs/design/lbm_engine.md` §2):
+//! All velocity sets use the unified axis-first, opposite-paired index convention:
 //! - Index `0` is the rest velocity `(0, 0, 0)`.
 //! - Non-rest directions `1..Q` appear in consecutive opposite pairs `(2k-1, 2k)`
 //!   with `c[2k] = -c[2k-1]` and `w[2k] = w[2k-1]`, giving `opposite(i)` branch-free.

@@ -154,6 +154,13 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "STARTUP" => match engine.as_mut() {
+            None => write_err(writer, "STARTUP needs INIT first")?,
+            Some(eng) => match eng.set_startup(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "OBJECT" => {
             if tokens.len() < 3 {
                 return Err(FrameErr::Framing(
@@ -641,6 +648,41 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "CONTACT_ANGLE" => match engine.as_mut() {
+            None => write_err(writer, "CONTACT_ANGLE needs INIT first")?,
+            Some(eng) => match eng.set_contact_angle(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "WAVE" => match engine.as_mut() {
+            None => write_err(writer, "WAVE needs INIT first")?,
+            Some(eng) => match eng.set_wave(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "RHEOLOGY" => match engine.as_mut() {
+            None => write_err(writer, "RHEOLOGY needs INIT first")?,
+            Some(eng) => match eng.set_rheology(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "FROZEN_FLOW" => match engine.as_mut() {
+            None => write_err(writer, "FROZEN_FLOW needs INIT first")?,
+            Some(eng) => match eng.set_frozen_flow(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "POROUS" => match engine.as_mut() {
+            None => write_err(writer, "POROUS needs INIT first")?,
+            Some(eng) => match eng.set_porous(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "PSEED" => {
             if tokens.len() < 3 {
                 return Err(FrameErr::Framing(
@@ -775,7 +817,8 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
     format!(
         "@@OMP HELLO proto=3 engine=omp-lbm/{version} runtimes={runtimes} \
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
-         volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1"
+         volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
+         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1"
     )
 }
 
@@ -824,7 +867,12 @@ mod tests {
         for v in [1.0_f32, 2.0, 0.5] {
             input.extend_from_slice(&v.to_le_bytes());
         }
-        input.extend_from_slice(b"PREMOVE 0\nOBJECT 0 mesh 0\nMESH 0\nBOGUS 1 2\nQUIT\n");
+        input.extend_from_slice(
+            b"PREMOVE 0\nOBJECT 0 mesh 0\nMESH 0\n\
+              FROZEN_FLOW 1\nPOROUS 0 0 0 0 1 1 1 0.1 0 0 0 0 0\n\
+              RHEOLOGY 0.1 0.01 1.0 0.5 2.0\nCONTACT_ANGLE 60\nWAVE x0 0.5 20 8 0 1\n\
+              STARTUP ramp=100 hydro=1\nBOGUS 1 2\nQUIT\n",
+        );
 
         let mut out = Vec::new();
         run_loop(Cursor::new(&input[..]), &mut out).unwrap();
@@ -835,7 +883,8 @@ mod tests {
         assert!(lines[0].contains("runtimes=wgpu"));
         assert!(lines[0].contains(
             "lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
-             volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1"
+             volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
+             frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1"
         ));
         assert_eq!(lines[1], "@@OMP END");
         assert_eq!(lines[2], "@@OMP ERR TWALL needs INIT first");
@@ -844,8 +893,14 @@ mod tests {
         assert_eq!(lines[5], "@@OMP ERR PSEED needs INIT first");
         assert_eq!(lines[6], "@@OMP ERR PREMOVE needs INIT first");
         assert_eq!(lines[7], "@@OMP ERR OBJECT needs INIT first");
-        assert_eq!(lines[8], "@@OMP ERR unknown command BOGUS");
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[8], "@@OMP ERR FROZEN_FLOW needs INIT first");
+        assert_eq!(lines[9], "@@OMP ERR POROUS needs INIT first");
+        assert_eq!(lines[10], "@@OMP ERR RHEOLOGY needs INIT first");
+        assert_eq!(lines[11], "@@OMP ERR CONTACT_ANGLE needs INIT first");
+        assert_eq!(lines[12], "@@OMP ERR WAVE needs INIT first");
+        assert_eq!(lines[13], "@@OMP ERR STARTUP needs INIT first");
+        assert_eq!(lines[14], "@@OMP ERR unknown command BOGUS");
+        assert_eq!(lines.len(), 15);
     }
 
     #[test]

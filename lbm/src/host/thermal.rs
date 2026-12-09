@@ -1,9 +1,9 @@
 //! Host thermal orchestration (`TWALL`, `HEAT`, `TRANGE`, moving-wall thermal reconciliation,
-//! and object shell discovery) (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §6.3).
+//! and object shell discovery) (`lbm/PROTOCOL.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::flags::{TYPE_BO, TYPE_E, TYPE_S, TYPE_T, is_fluid_or_ms};
+use crate::flags::{MASK_BOUNDARY, CELL_EQUIL, CELL_SOLID, CELL_TEMP_FIXED, is_fluid_or_moving};
 use crate::host::engine::FaceConfig;
 use crate::host::objects::{cell_at, coords};
 
@@ -175,8 +175,8 @@ pub fn kahan_fold_pairs(acc_pairs: &[f32]) -> f64 {
     total
 }
 
-/// Finds all unique fluid cells in the 6-neighborhood of `obj_cells` (`is_fluid_or_ms` and not
-/// already `TYPE_T`), wrapping across periodic boundaries. Used both for `TWALL` shells and
+/// Finds all unique fluid cells in the 6-neighborhood of `obj_cells` (`is_fluid_or_moving` and not
+/// already `CELL_TEMP_FIXED`), wrapping across periodic boundaries. Used both for `TWALL` shells and
 /// `QWALL` adjacent heat cells.
 pub fn find_object_shell_cells(
     faces: &[FaceConfig; 6],
@@ -209,7 +209,7 @@ pub fn find_object_shell_cells(
                 z as i64 + oz,
             ) {
                 let f = flags[nb as usize];
-                if is_fluid_or_ms(f) && (f & TYPE_T) == 0 {
+                if is_fluid_or_moving(f) && (f & CELL_TEMP_FIXED) == 0 {
                     seen.insert(nb);
                 }
             }
@@ -218,23 +218,23 @@ pub fn find_object_shell_cells(
     seen.into_iter().collect()
 }
 
-/// Marks `shell_cells` as `TYPE_T` in host `flags` and sets `temp[j] = twall` (`make_shell`).
+/// Marks `shell_cells` as `CELL_TEMP_FIXED` in host `flags` and sets `temp[j] = twall` (`make_shell`).
 pub fn apply_shell_to_host(shell_cells: &[u32], twall: f32, flags: &mut [u32], temp: &mut [f32]) {
     for &j in shell_cells {
         let ju = j as usize;
-        flags[ju] |= TYPE_T;
+        flags[ju] |= CELL_TEMP_FIXED;
         temp[ju] = twall;
     }
 }
 
-/// Clears `TYPE_T` on `shell_cells` (`release_shell`, preserving `temp`).
+/// Clears `CELL_TEMP_FIXED` on `shell_cells` (`release_shell`, preserving `temp`).
 pub fn clear_shell_on_host(shell_cells: &[u32], flags: &mut [u32]) {
     for &j in shell_cells {
-        flags[j as usize] &= !TYPE_T;
+        flags[j as usize] &= !CELL_TEMP_FIXED;
     }
 }
 
-/// Computes `HEAT` ($\sum (T - 1)$ over fluid / non-`TYPE_S`, non-`TYPE_E` cells) and `TRANGE`
+/// Computes `HEAT` ($\sum (T - 1)$ over fluid / non-`CELL_SOLID`, non-`CELL_EQUIL` cells) and `TRANGE`
 /// (`min(T)`, `max(T)` over all non-solid cells).
 pub fn compute_heat_and_trange(
     flags: &[u32],
@@ -251,8 +251,8 @@ pub fn compute_heat_and_trange(
     let mut any_t = false;
 
     for (&fl, &t_val) in flags.iter().zip(temp.iter()) {
-        let bo = fl & TYPE_BO;
-        if bo == TYPE_S {
+        let bo = fl & MASK_BOUNDARY;
+        if bo == CELL_SOLID {
             continue;
         }
         let ti = t_val as f64;
@@ -275,7 +275,7 @@ pub fn compute_heat_and_trange(
                 tmax = ti;
             }
         }
-        if bo != TYPE_E {
+        if bo != CELL_EQUIL {
             th += ti - 1.0;
         }
     }
@@ -387,12 +387,12 @@ mod tests {
 
     #[test]
     fn heat_and_trange_skip_solids_and_farfield_for_heat() {
-        let flags = [0, TYPE_S, TYPE_E | TYPE_T, TYPE_T];
+        let flags = [0, CELL_SOLID, CELL_EQUIL | CELL_TEMP_FIXED, CELL_TEMP_FIXED];
         let temp = [1.5, 99.0, 2.5, 0.75];
         let (heat, trange) = compute_heat_and_trange(&flags, &temp, true, true);
-        // HEAT excludes TYPE_S (idx 1) and TYPE_E (idx 2): (1.5-1) + (0.75-1) = 0.25.
+        // HEAT excludes CELL_SOLID (idx 1) and CELL_EQUIL (idx 2): (1.5-1) + (0.75-1) = 0.25.
         assert!((heat.unwrap() - 0.25).abs() < 1e-12);
-        // TRANGE excludes TYPE_S only: min 0.75, max 2.5.
+        // TRANGE excludes CELL_SOLID only: min 0.75, max 2.5.
         assert_eq!(trange, Some((0.75, 2.5)));
     }
 }

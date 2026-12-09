@@ -1,4 +1,4 @@
-//! Strong-coupling state checkpointing (`SAVE`, `RESTORE`, `docs/design/lbm_engine.md` §12).
+//! Strong-coupling state checkpointing (`SAVE`, `RESTORE`).
 //!
 //! Protocol v3 `SAVE` and `RESTORE` take zero arguments (`lbm/PROTOCOL.md`):
 //! `SAVE` snapshots the live lattice buffers, time step `t`, `t_eval`,
@@ -20,14 +20,14 @@ use crate::host::probes::VForceSet;
 use crate::lattice::LatticeKind;
 
 const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
-const SAVE_FORMAT_VERSION: u32 = 1;
+const SAVE_FORMAT_VERSION: u32 = 2;
 
 /// Validates whether strong-coupling `SAVE` / `RESTORE` is permitted for the active simulation
-/// configuration (`lbm/PROTOCOL.md`, `docs/design/lbm_engine.md` §12).
+/// configuration (`lbm/PROTOCOL.md`).
 ///
 /// Returns `Some(reason)` when refused, where callers format:
 /// - on `SAVE`: `"SAVE: {reason}: the strong coupling supports immersed boundaries and resting objects only"`
-///   (or `docs/design/lbm_engine.md` §12 phrasing),
+///   (or the equivalent phrasing for the feature combination),
 /// - on `RESTORE`: `"RESTORE: {reason} since the SAVE"`.
 pub fn save_refusal(
     fs: bool,
@@ -186,6 +186,8 @@ pub struct SavedState {
     pub thermal: bool,
     pub fp16s: bool,
     pub t: u64,
+    pub t_flow: u64,
+    pub frozen_flow: bool,
     pub t_eval: u64,
     pub buffers: SavedDeviceSnapshot,
     pub host_flags: Vec<u32>,
@@ -277,6 +279,8 @@ impl SavedState {
         out.push(u8::from(self.thermal));
         out.push(u8::from(self.fp16s));
         push_u64(&mut out, self.t);
+        push_u64(&mut out, self.t_flow);
+        out.push(u8::from(self.frozen_flow));
         push_u64(&mut out, self.t_eval);
 
         push_bytes(&mut out, &self.buffers.fi);
@@ -362,6 +366,8 @@ impl SavedState {
         let thermal = cur.u8()? != 0;
         let fp16s = cur.u8()? != 0;
         let t = cur.u64()?;
+        let t_flow = cur.u64()?;
+        let frozen_flow = cur.u8()? != 0;
         let t_eval = cur.u64()?;
 
         let buffers = SavedDeviceSnapshot {
@@ -470,6 +476,8 @@ impl SavedState {
             thermal,
             fp16s,
             t,
+            t_flow,
+            frozen_flow,
             t_eval,
             buffers,
             host_flags,
@@ -680,6 +688,8 @@ mod tests {
             thermal: false,
             fp16s: false,
             t: 42,
+            t_flow: 42,
+            frozen_flow: false,
             t_eval: 40,
             buffers: SavedDeviceSnapshot {
                 fi: vec![1, 2, 3, 4],

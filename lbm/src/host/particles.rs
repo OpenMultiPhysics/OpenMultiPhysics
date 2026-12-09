@@ -1,7 +1,6 @@
 //! Lagrangian particle (`PSEED`, `PREMOVE`, `PART`, `SAVE`/`RESTORE`) host state,
 //! command parsing, binary checkpoint serialization, and deterministic Cartesian
-//! sub-domain partitioning/re-binning (`docs/design/lbm_engine.md` §§10, 11.2, 12;
-//! `lbm/PROTOCOL.md`).
+//! sub-domain partitioning/re-binning (`lbm/PROTOCOL.md`).
 
 use std::collections::BTreeMap;
 

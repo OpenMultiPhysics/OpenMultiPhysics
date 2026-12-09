@@ -1,26 +1,44 @@
-//! Cell boundary flags, free-surface phase bits, and object ownership sentinels
-//! (`docs/design/lbm_engine.md` §§4, 8.2, 9.1).
+//! Per-cell flag word: boundary kind, fixed-temperature bit, free-surface (VOF) phase, porous-zone
+//! index, and the object-ownership sentinels of the `owner` array.
+//!
+//! Layout of the `u32` flag word (internal to the engine; it never crosses the wire protocol):
+//!
+//! | bits    | field                                                                     |
+//! |---------|---------------------------------------------------------------------------|
+//! | `0`     | `CELL_TEMP_FIXED`: Dirichlet temperature cell                             |
+//! | `1..=2` | free-surface phase (`FS_FLUID`, `FS_INTERFACE`, `FS_GAS`)                 |
+//! | `3..=4` | boundary kind (`CELL_FLUID`, `CELL_EQUIL`, `CELL_MOVING`, `CELL_SOLID`)   |
+//! | `16..=23` | porous / fan box table index (`0` = none, `1..=255` = entry `idx - 1`)  |
+//!
+//! The boundary kinds follow the usual lattice Boltzmann cell classes: fluid, bounce-back solid
+//! (Ladd, *J. Fluid Mech.* 271, 1994), equilibrium inlet/outlet (Krueger et al., *The Lattice
+//! Boltzmann Method*, Springer 2017, ch. 5), and fluid cells adjacent to moving walls (Bouzidi
+//! et al., *Phys. Fluids* 13, 2001). The free-surface phases follow the volume-of-fluid scheme of
+//! Koerner et al., *J. Stat. Phys.* 121, 2005.
 
-/// Plain fluid cell (`flags & TYPE_BO == CELL_FLUID`).
+/// Bit shift of the 2-bit boundary-kind field inside `flags`.
+pub const BOUNDARY_SHIFT: u32 = 3;
+
+/// 2-bit boundary-kind mask in `flags: Array<u32>`.
+pub const MASK_BOUNDARY: u32 = 0x03 << BOUNDARY_SHIFT;
+
+/// Plain fluid cell (`flags & MASK_BOUNDARY == CELL_FLUID`).
 pub const CELL_FLUID: u32 = 0;
 
-/// Solid no-slip boundary cell (`flags & TYPE_BO == TYPE_S`), excluded from collision.
-pub const TYPE_S: u32 = 1;
+/// Equilibrium boundary cell (`flags & MASK_BOUNDARY == CELL_EQUIL`), scattering `f_eq(rho_E, u_E)`.
+pub const CELL_EQUIL: u32 = 1 << BOUNDARY_SHIFT;
 
-/// Equilibrium boundary cell (`flags & TYPE_BO == TYPE_E`), scattering `f_eq(rho_E, u_E)`.
-pub const TYPE_E: u32 = 2;
+/// Fluid cell adjacent to at least one moving solid neighbor (`flags & MASK_BOUNDARY == CELL_MOVING`).
+pub const CELL_MOVING: u32 = 2 << BOUNDARY_SHIFT;
 
-/// Fluid cell adjacent to at least one moving solid neighbor (`flags & TYPE_BO == TYPE_MS`).
-pub const TYPE_MS: u32 = 3;
+/// Solid no-slip boundary cell (`flags & MASK_BOUNDARY == CELL_SOLID`), excluded from collision.
+pub const CELL_SOLID: u32 = 3 << BOUNDARY_SHIFT;
 
-/// 2-bit boundary-type mask in `flags: Array<u32>`.
-pub const TYPE_BO: u32 = 0x03;
-
-/// Fixed-temperature Dirichlet thermal cell (`TYPE_E|TYPE_T`, `twall` layer, or `TWALL` shell).
-pub const TYPE_T: u32 = 1 << 2;
+/// Fixed-temperature Dirichlet thermal cell (`CELL_EQUIL|CELL_TEMP_FIXED`, `twall` layer, or `TWALL` shell).
+pub const CELL_TEMP_FIXED: u32 = 1 << 0;
 
 /// Bit shift of the 2-bit free-surface VOF phase field inside `flags`.
-pub const FS_SHIFT: u32 = 3;
+pub const FS_SHIFT: u32 = 1;
 
 /// 2-bit free-surface phase mask (`FS_FLUID`, `FS_INTERFACE`, `FS_GAS`).
 pub const FS_MASK: u32 = 0x03 << FS_SHIFT;
@@ -34,13 +52,19 @@ pub const FS_INTERFACE: u32 = 1 << FS_SHIFT;
 /// Free-surface gas/void cell (`phi = 0`, `m = 0`, excluded from collision).
 pub const FS_GAS: u32 = 2 << FS_SHIFT;
 
+/// Bit shift of the 8-bit porous/fan box table index inside `flags` (`0` = none, `1..=255` = entry `idx - 1`).
+pub const POROUS_SHIFT: u32 = 16;
+
+/// 8-bit porous/fan blockage index mask inside `flags`.
+pub const POROUS_MASK: u32 = 0xFF << POROUS_SHIFT;
+
 /// `owner: Array<u16>` sentinel for unowned fluid or free-surface gas cells.
 pub const OWNER_NONE: u16 = 0xFFFF;
 
 /// `owner: Array<u16>` sentinel for domain `wall` / `twall` face layers (never overwritten by objects).
 pub const OWNER_WALL_FACE: u16 = 0xFFFE;
 
-/// `owner: Array<u16>` sentinel for domain `farfield` (`TYPE_E`) face layers.
+/// `owner: Array<u16>` sentinel for domain `farfield` (`CELL_EQUIL`) face layers.
 pub const OWNER_FARFIELD_FACE: u16 = 0xFFFD;
 
 /// Maximum valid object id (`0..=255`).
@@ -48,31 +72,36 @@ pub const OWNER_MAX_OBJECT_ID: u16 = 255;
 
 #[inline]
 pub const fn boundary_type(flags: u32) -> u32 {
-    flags & TYPE_BO
+    flags & MASK_BOUNDARY
 }
 
 #[inline]
 pub const fn is_solid(flags: u32) -> bool {
-    (flags & TYPE_BO) == TYPE_S
+    (flags & MASK_BOUNDARY) == CELL_SOLID
 }
 
 #[inline]
 pub const fn is_equil(flags: u32) -> bool {
-    (flags & TYPE_BO) == TYPE_E
+    (flags & MASK_BOUNDARY) == CELL_EQUIL
 }
 
 #[inline]
-pub const fn is_fluid_or_ms(flags: u32) -> bool {
-    let bo = flags & TYPE_BO;
-    bo == CELL_FLUID || bo == TYPE_MS
+pub const fn is_fluid_or_moving(flags: u32) -> bool {
+    let bo = flags & MASK_BOUNDARY;
+    bo == CELL_FLUID || bo == CELL_MOVING
 }
 
 #[inline]
 pub const fn is_fixed_temp(flags: u32) -> bool {
-    (flags & TYPE_T) != 0
+    (flags & CELL_TEMP_FIXED) != 0
 }
 
 #[inline]
 pub const fn fs_phase(flags: u32) -> u32 {
     flags & FS_MASK
+}
+
+#[inline]
+pub const fn porous_index(flags: u32) -> u32 {
+    (flags & POROUS_MASK) >> POROUS_SHIFT
 }

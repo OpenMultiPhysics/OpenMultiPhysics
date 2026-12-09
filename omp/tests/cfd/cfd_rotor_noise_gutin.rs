@@ -1,7 +1,7 @@
 //! Tonal rotor noise of the propeller example (10 × 4.5 in, two blades, 6000 rpm, actuator disk). The rotor's own
 //! Gutin channel must equal Gutin's formula evaluated with the thrust and torque the run reports; the blade-element
 //! FW-H model (loading + thickness, near field, rigid floor) must stay within a few dB of it at the first blade passing
-//! harmonic (prototype: +0.7 dB free field, +0.9 dB with the floor 1 m below), fall steeply with the harmonic number
+//! harmonic (independent Python calculation: +0.7 dB free field, +0.9 dB with the floor 1 m below), fall steeply with the harmonic number
 //! (tip Mach 0.23) and the static measures must be consistent: propulsive efficiency 0 at J = 0, power loading T/P.
 //! Skipped without `omp-lbm` or a compute device.
 

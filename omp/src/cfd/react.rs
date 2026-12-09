@@ -3,7 +3,9 @@
 //! evaluated in every fluid cell by the `omp-lbm` helper (kernel `omp_ch_react`, command `REACT`, see
 //! `lbm/PROTOCOL.md`) after each transport update of the scalars, over the same LBM steps (operator splitting).
 //!
-//! Model (design note `docs/design/cfd_reactions.md`):
+//! Model (rate law: Westbrook & Dryer 1981, Combust. Sci. Technol. 27:31–43; one-step chemistry with equal heat
+//! capacities: Poinsot & Veynante 2005, Theoretical and Numerical Combustion, 2nd ed., ch. 1; operator splitting:
+//! Strang 1968, SIAM J. Numer. Anal. 5:506–517):
 //! * rates ω = A·exp(−Ta/T)·c_F^m·c_O^n [kmol/(m³·s)] with the concentrations c = ρ_g·Y/W of the ideal gas at the
 //!   pressure of the Gas Setup and the temperature of the cell: the composition of a parcel follows the constant-pressure
 //!   reactor of its own temperature, also where the lattice (constant density) does not expand it;
@@ -381,8 +383,8 @@ mod tests {
         assert!((tab.dt_ad(&y) - 77.1).abs() < 0.5, "{}", tab.dt_ad(&y));
     }
 
-    /// 0D adiabatic batch: the burned fraction at 12 ms against a fine RK4 integration of the same rate law (prototype:
-    /// 0.9453), second order in the substep cap, and the exact energy closure θ = dθ·burned.
+    /// 0D adiabatic batch: the burned fraction at 12 ms against a fine RK4 integration of the same rate law (independent
+    /// Python integration: 0.9453), second order in the substep cap, and the exact energy closure θ = dθ·burned.
     #[test]
     fn batch_second_order() {
         let (tab, y0) = h2_table(true);
@@ -419,7 +421,7 @@ mod tests {
             assert!((th - tab.steps[0].dth * b[0]).abs() < 1e-9);
             errs.push((y[0] - rk4).abs() / y0[0]);
         }
-        // order ≈ 2 (prototype: 4.7e-3, 9.6e-4, 2.0e-4)
+        // order ≈ 2 (Python replica: 4.7e-3, 9.6e-4, 2.0e-4)
         assert!(errs[0] / errs[1] > 3.0 && errs[1] / errs[2] > 3.0, "{errs:?}");
         assert!(errs[1] < 2e-3, "{errs:?}");
     }
@@ -438,7 +440,7 @@ mod tests {
     /// Two fuels (CH4, H2) competing for too little O2 (stoichiometric need 0.159 against Y_O2 = 0.05): the reactions
     /// share the O2 in proportion to their demand within a substep, so the result does not depend on the order of the
     /// fuels (bit for bit with two reactions), no species goes negative, the elements and the energy θ = Σ dθ·b close.
-    /// Prototype (float32 kernel replica): the sequential update burned 9× more CH4 with CH4 listed first.
+    /// Float32 replica of the kernel: the sequential update burned 9× more CH4 with CH4 listed first.
     #[test]
     fn competing_fuels_share_o2_independent_of_order() {
         let m = load("gri30.yaml", "").unwrap();

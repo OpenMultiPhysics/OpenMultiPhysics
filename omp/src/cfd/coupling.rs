@@ -1,8 +1,10 @@
-//! Fluid–structure coupling of the CFD domains with Chrono (docs/design/cfd_fsi_implicit.md): the added-mass
+//! Fluid–structure coupling of the CFD domains with Chrono (added-mass instability of staggered schemes: Causin, Gerbeau & Nobile 2005, CMAME 194:4506; Aitken
+//! relaxation: Küttler & Wall 2008, Comput. Mech. 43:61; IQN-ILS: Degroote, Bathe & Vierendeels 2009, Comput.
+//! Struct. 87:793): the added-mass
 //! estimates of the stability check of the staggered scheme, and the interface updates of the strongly coupled step
 //! (Aitken relaxation for rigid objects, IQN-ILS for FE parts).
 //!
-//! Stability of the staggered scheme on the lattice (design note eq. 4.2): with the load relaxation ω the coupling
+//! Stability of the staggered scheme on the lattice (derived for the lattice kernel): with the load relaxation ω the coupling
 //! is stable when ω·(1 + k₀/m_s) < 2, k₀ = κ·k_imp. k_imp is the impulse per unit velocity jump the fluid gives the
 //! structure within one exchange of length Δt (a call of the lattice): the fluid the immersed-boundary forcing band
 //! carries at once, the acoustic (piston) response of the weakly compressible lattice up to the time the wave has
@@ -10,13 +12,13 @@
 //!   k_imp = ρ·(β·Δx·A_w + min(c_s·Δt·A_p, C·m_a/ρ) + A_w·√(ν·Δt)),
 //! with A_w the wetted area (sheets and lines: both faces), A_p = ∮(n·e)² dA the projected wetted area along the motion
 //! e, c_s = Δx/(√3·Δt_LBM), m_a the added mass along e. κ is the part of that impulse that acts as the one-exchange
-//! feedback of the scheme. β, C and κ are calibrated against the LBM helper (`omp-lbm`, design note 4.2, `k0_impulse.py`).
+//! feedback of the scheme. β, C and κ are calibrated against the LBM helper (`omp-lbm`; sudden start of a sphere and of a circular cylinder).
 
 use super::geom::{add, cross, dot, norm, scale, sub, Tri, V3};
 use std::f64::consts::PI;
 
 /// Fluid the immersed-boundary forcing band (trilinear kernel, 2 forcing passes) carries at once, per unit wetted
-/// area, in cells: 3D and 2D lattices (sudden start of a sphere / circular cylinder on the helper, design note 4.2:
+/// area, in cells: 3D and 2D lattices (sudden start of a sphere / circular cylinder on the helper:
 /// 0.6–0.85 and 0.45–0.5 after the acoustic part of the first LBM step).
 pub const BAND_3D: f64 = 0.75;
 pub const BAND_2D: f64 = 0.5;
@@ -27,6 +29,13 @@ const CAP_2D: f64 = 2.0;
 /// Part of the one-exchange impulse that acts as the feedback of the staggered scheme (light sphere on the helper:
 /// unstable at k_imp/m_s ≈ 1.3–1.5 with relaxation 1, where the one-degree-of-freedom model has 1).
 pub const KAPPA: f64 = 0.7;
+/// Largest feedback ratio r₀ = κ·k_imp/m_s a free-surface (VOF) tank tolerates when a rigid body is re-voxelized at
+/// every exchange (simplified coupling), whatever the load relaxation. The tank's walls and its free surface send the
+/// pressure waves back to the body, and a lagged load (ω < 1) feeds them: the one-degree-of-freedom bound
+/// ω·(1 + r₀) < 2 does not hold there. Floating cylinder (R = 35 mm, m_a/m = 1.33, 80 × 64 cells) and its 48 × 48 variant
+/// (R = 30 mm): stable at r₀ = 1.1 and 1.2 (relaxation 0.4–0.7), unstable at r₀ = 2.0 (relaxation 0.15–1) and 4.2
+/// (relaxation 0.4); there the loads grow as a sawtooth within a few tenths of a second.
+pub const R0_VOF_BODY: f64 = 1.4;
 /// Bound of the added-mass ratio of the first wet mode of an FE part over that of its rigid translation
 /// (`flag_lowrank.py`).
 const FE_MODE_FACTOR: f64 = 1.1;
@@ -238,7 +247,8 @@ fn wetted(elems: &[V3]) -> f64 {
 }
 
 /// Translational added mass of the equivalent ellipsoid (3D) or ellipse (2D) of a shape in a fluid of density
-/// `rho`, along its principal axes (design note 4.5). `elems`: oriented area elements of the wetted surface (area ×
+/// `rho`, along its principal axes (potential-flow added mass of an ellipsoid: Lamb 1932, Hydrodynamics §114–115; Newman
+/// 1977, Marine Hydrodynamics §4.13). `elems`: oriented area elements of the wetted surface (area ×
 /// outward normal, 2D: length × normal × span) for the projected areas; sheets and 2D lines count both faces.
 pub fn estimate(shape: &Shape, rho: f64, elems: &[V3]) -> AddedMass {
     let z = [0.0, 0.0, 1.0];
@@ -321,6 +331,26 @@ pub fn stability(am: &AddedMass, m_s: f64, fe: bool, ibm: bool, dim3: bool, rho:
     let r_imp = f * k.iter().copied().fold(0.0, f64::max) / m_s;
     let r0 = KAPPA * r_imp;
     Stability { m_a: am.max(), r, r_imp, r0, omega_max: (2.0 / (1.0 + r0)).min(1.0), warn: omega * (1.0 + r0) >= 1.6 }
+}
+
+/// Largest study step [s], a whole number of LBM steps (at least one), at which the feedback ratio r₀ of the object stays
+/// within `r0_max` (r₀ grows with the step, so this is a bisection), searched up to `dt_max`; the arguments are those of
+/// [`stability`]. `None` when one LBM step already exceeds `r0_max`.
+#[allow(clippy::too_many_arguments)]
+pub fn max_step(am: &AddedMass, m_s: f64, fe: bool, ibm: bool, dim3: bool, rho: f64, nu: f64, dx: f64, dt_lbm: f64, dt_max: f64, r0_max: f64) -> Option<f64> {
+    let r0 = |n: u64| stability(am, m_s, fe, ibm, dim3, rho, nu, dx, dt_lbm, n as f64 * dt_lbm, 1.0).r0;
+    if r0(1) > r0_max {
+        return None;
+    }
+    let (mut lo, mut hi) = (1u64, ((dt_max / dt_lbm).ceil() as u64).max(1));
+    if r0(hi) <= r0_max {
+        return Some(hi as f64 * dt_lbm);
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if r0(mid) <= r0_max { lo = mid } else { hi = mid }
+    }
+    Some(lo as f64 * dt_lbm)
 }
 
 // ----------------------------------------------------------------------------------------- interface updates
@@ -407,7 +437,8 @@ impl Update {
 }
 
 /// Momentum and angular-momentum impulse that the fluid enclosed by a closed immersed-boundary surface gives the
-/// structure in one call of the lattice (design note cfd_fsi_implicit 4.1), lattice units in the box frame.
+/// structure in one call of the lattice (momentum of the enclosed fluid measured on the lattice, as Kempe & Fröhlich 2012, JCP 231:3663 and Breugem 2012,
+/// JCP 231:4469), lattice units in the box frame.
 ///
 /// `ibmp`: the helper's `IBMP` values `[V, P₀, L₀, P₁, L₁]`, the enclosed volume and the momentum and angular momentum
 /// of the enclosed fluid at the start and the end of the call (L about the moving reference point c₀ + v·k, k the LBM
@@ -545,6 +576,23 @@ mod tests {
         let st = |ms: f64| stability(&am, ms * v, false, true, true, 1.0, 0.01, 1.0, 1.0, 1.0, 1.0);
         assert!((st(1.0).r0 - 0.364).abs() < 0.01, "{}", st(1.0).r0);
         assert!(st(0.2).warn && !st(1.0).warn);
+    }
+
+    #[test]
+    fn floating_cylinder_step_limit() {
+        // R = 35 mm cylinder (ρ_b = 750) in water on 5 mm cells, 8.834e-5 s per LBM step (cfd_floating_buoy_2d): r₀ is
+        // 1.1 at 1 ms (stable on the helper) and 2.0 at 2 ms (unstable at every load relaxation)
+        let (r, rho, nu, dx, dtl) = (0.035, 1000.0, 0.015, 0.005, 8.834e-5);
+        let poly: Vec<[f64; 2]> = (0..64).map(|i| { let a = 2.0 * PI * i as f64 / 64.0; [r * a.cos(), r * a.sin()] }).collect();
+        let (a, m2) = poly_moments(&poly);
+        let elems: Vec<V3> = (0..poly.len()).map(|i| { let (p, q) = (poly[i], poly[(i + 1) % poly.len()]); [q[1] - p[1], -(q[0] - p[0]), 0.0] }).collect();
+        let am = estimate(&Shape::Section { a, m2, span: 1.0 }, rho, &elems);
+        let ms = 750.0 * a;
+        let r0 = |dt: f64| stability(&am, ms, false, false, false, rho, nu, dx, dtl, dt, 0.4).r0;
+        assert!((r0(1e-3) - 1.1).abs() < 0.1 && (r0(2e-3) - 2.0).abs() < 0.15, "{} {}", r0(1e-3), r0(2e-3));
+        let dt = max_step(&am, ms, false, false, false, rho, nu, dx, dtl, 0.01, R0_VOF_BODY).unwrap();
+        assert!(dt > 1e-3 && dt < 2e-3 && r0(dt) <= R0_VOF_BODY && r0(dt + dtl) > R0_VOF_BODY, "{dt}");
+        assert!(max_step(&am, ms, false, false, false, rho, nu, dx, dtl, 0.01, 0.0).is_none());
     }
 
     #[test]

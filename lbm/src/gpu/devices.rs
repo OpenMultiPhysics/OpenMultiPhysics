@@ -20,6 +20,9 @@ pub struct DeviceInfo {
     /// Number of SMs / compute units (`0` when backend does not expose a CU count).
     pub compute_units: u32,
     pub is_gpu: bool,
+    /// `true` for discrete GPUs (all CUDA devices and `wgpu::DeviceType::DiscreteGpu`),
+    /// `false` for integrated/virtual GPUs, CPUs, or other adapters.
+    pub is_discrete: bool,
     pub name: String,
     pub capabilities: DeviceCapabilities,
     /// Exact CubeCL wgpu selector `(kind, backend)` for `init_client`.
@@ -113,6 +116,7 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
                 memory_mb: mem_bytes / (1024 * 1024),
                 compute_units: sm_count,
                 is_gpu: true,
+                is_discrete: true,
                 name,
                 capabilities: DeviceCapabilities {
                     shader_f16: true,
@@ -173,6 +177,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                     | wgpu::DeviceType::IntegratedGpu
                     | wgpu::DeviceType::VirtualGpu
             );
+            let is_discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
 
             let backend = if info.device_type == wgpu::DeviceType::Cpu {
                 BackendKind::Cpu
@@ -201,6 +206,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 memory_mb,
                 compute_units: 0,
                 is_gpu,
+                is_discrete,
                 name,
                 capabilities: DeviceCapabilities {
                     shader_f16: features.contains(wgpu::Features::SHADER_F16),

@@ -11,6 +11,8 @@
 //!   experiment," Monthly Weather Review 91(3), 99–164, 1963.
 //! - T. Krüger, H. Kusumaatmaja, A. Kuzmin, O. Shardt, G. Silva, E. M. Viggen,
 //!   "The Lattice Boltzmann Method: Principles and Practice," Springer, 2017 (§10.4.2).
+//! - P. J. Carreau, "Rheological equations from molecular network theories," Trans. Soc. Rheol.
+//!   16(1), 99–127, 1972; K. Yasuda, R. C. Armstrong, R. E. Cohen, Rheol. Acta 20, 163–178, 1981.
 
 use cubecl::prelude::*;
 
@@ -54,6 +56,90 @@ pub fn tau_smagorinsky_host(tau0: f64, rho: f64, pi_norm_f: f64) -> f64 {
     0.5 * (tau0 + (tau0 * tau0 + (PREFACTOR * pi_norm_f) / rho).sqrt())
 }
 
+/// Computes local Carreau–Yasuda molecular relaxation time `\tau_{\text{mol}}(\dot{\gamma})`
+/// on device from the non-equilibrium momentum flux tensor norm `||\Pi^{\text{neq}}||_F`:
+///
+/// `\nu(\dot{\gamma}) = \nu_\infty + (\nu_0 - \nu_\infty)\,[1 + (\lambda \dot{\gamma})^a]^{(n-1)/a}`,
+/// `\dot{\gamma} = \sqrt{2 S_{ij} S_{ij}} = \frac{3}{\sqrt{2}\,\rho\,\tau}\,\|\Pi^{\text{neq}}\|_F`,
+/// `\tau = \operatorname{clamp}(3 \nu + 0.5, 0.51, 5.0)`.
+///
+/// Uses 10 steps of monotone 1D bisection over `[\min(\tau_0, \tau_\infty), \max(\tau_0, \tau_\infty)]`
+/// so both shear-thinning (`n < 1`) and shear-thickening (`n > 1`) regimes converge unconditionally.
+#[cube]
+pub fn tau_carreau_yasuda(
+    nu0: f32,
+    nu_inf: f32,
+    lambda: f32,
+    cy_n: f32,
+    cy_a: f32,
+    rho: f32,
+    pi_norm_f: f32,
+) -> f32 {
+    let t_a = (3.0_f32 * nu0 + 0.5_f32).clamp(0.51_f32, 5.0_f32);
+    let t_b = (3.0_f32 * nu_inf + 0.5_f32).clamp(0.51_f32, 5.0_f32);
+    let mut lo = if t_a < t_b { t_a } else { t_b };
+    let mut hi = if t_a > t_b { t_a } else { t_b };
+    let a_safe = if cy_a > 1.0e-6_f32 { cy_a } else { 1.0e-6_f32 };
+    let exp_p = (cy_n - 1.0_f32) / a_safe;
+    let c_strain = comptime!(3.0_f32 / std::f32::consts::SQRT_2) * pi_norm_f / rho;
+
+    #[unroll]
+    for _it in 0usize..10usize {
+        let mid = 0.5_f32 * (lo + hi);
+        let ld = lambda * (c_strain / mid);
+        let term_a = if ld > 1.0e-12_f32 {
+            (a_safe * ld.ln()).clamp(-40.0_f32, 40.0_f32).exp()
+        } else {
+            0.0_f32
+        };
+        let base = 1.0_f32 + term_a;
+        let fac = (exp_p * base.ln()).clamp(-40.0_f32, 40.0_f32).exp();
+        let nu_cy = nu_inf + (nu0 - nu_inf) * fac;
+        let t_target = (3.0_f32 * nu_cy + 0.5_f32).clamp(0.51_f32, 5.0_f32);
+        if mid < t_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5_f32 * (lo + hi)).clamp(0.51_f32, 5.0_f32)
+}
+
+/// Host `f64` reference Carreau–Yasuda molecular relaxation time solver matching the GPU kernel.
+#[inline]
+pub fn tau_carreau_yasuda_host(
+    nu0: f64,
+    nu_inf: f64,
+    lambda: f64,
+    cy_n: f64,
+    cy_a: f64,
+    rho: f64,
+    pi_norm_f: f64,
+) -> f64 {
+    let t_a = (3.0 * nu0 + 0.5).clamp(0.51, 5.0);
+    let t_b = (3.0 * nu_inf + 0.5).clamp(0.51, 5.0);
+    if pi_norm_f <= 0.0 || lambda <= 0.0 {
+        return t_a;
+    }
+    let (mut lo, mut hi) = if t_a < t_b { (t_a, t_b) } else { (t_b, t_a) };
+    let a_safe = cy_a.max(1.0e-12);
+    let exp_p = (cy_n - 1.0) / a_safe;
+    let c_strain = (3.0 / std::f64::consts::SQRT_2) * pi_norm_f / rho;
+    for _ in 0..54 {
+        let mid = 0.5 * (lo + hi);
+        let ld = lambda * (c_strain / mid);
+        let term_a = if ld > 1.0e-18 { ld.powf(a_safe) } else { 0.0 };
+        let nu_cy = nu_inf + (nu0 - nu_inf) * (1.0 + term_a).powf(exp_p);
+        let t_target = (3.0 * nu_cy + 0.5).clamp(0.51, 5.0);
+        if mid < t_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5 * (lo + hi)).clamp(0.51, 5.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +165,25 @@ mod tests {
         let s_mag = (3.0 / (std::f64::consts::SQRT_2 * rho * tau_eff)) * pi_norm;
         let expected_nu = nu0 + cs * cs * s_mag;
         assert!((nu_eff - expected_nu).abs() < 1e-15);
+    }
+
+    #[test]
+    fn carreau_yasuda_asymptotes_and_clamping() {
+        let nu0 = 0.2;
+        let nu_inf = 0.01;
+        let lambda = 50.0;
+        let n = 0.4;
+        let a = 2.0;
+        // Zero shear recovers zero-shear viscosity nu0.
+        let t_zero = tau_carreau_yasuda_host(nu0, nu_inf, lambda, n, a, 1.0, 0.0);
+        assert!((t_zero - (3.0 * nu0 + 0.5)).abs() < 1e-9);
+        // High shear approaches nu_inf while remaining monotonically thinner than nu0.
+        let t_high = tau_carreau_yasuda_host(nu0, nu_inf, lambda, n, a, 1.0, 1.0);
+        assert!(t_high < t_zero && t_high >= (3.0 * nu_inf + 0.5));
+        // Stability clamp [0.51, 5.0] strictly enforced.
+        let t_low_clamp = tau_carreau_yasuda_host(0.0001, 0.0001, 1.0, 0.5, 2.0, 1.0, 0.01);
+        assert!((t_low_clamp - 0.51).abs() < 1e-12);
+        let t_high_clamp = tau_carreau_yasuda_host(2.0, 0.01, 1.0, 0.5, 2.0, 1.0, 0.0);
+        assert!((t_high_clamp - 5.0).abs() < 1e-12);
     }
 }

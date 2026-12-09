@@ -1,4 +1,5 @@
-//! Fluid enclosed by a closed immersed-boundary surface (docs/design/cfd_fsi_implicit.md 4.1): the markers of a
+//! Fluid enclosed by a closed immersed-boundary surface (momentum of the enclosed fluid measured on the lattice, cf. Kempe & Fröhlich 2012, JCP 231:3663; Breugem
+//! 2012, JCP 231:4469): the markers of a
 //! neutrally buoyant cylinder (m_s = ρπR² per unit span, D = 10 mm = 16 cells, spring f_n = 2.5 Hz, still air, 2D
 //! lattice, detailed coupling, staggered with load relaxation 1) also accelerate the air inside it, whose momentum
 //! change the helper measures (IBMP) and adds to the load. Without it the body carries the enclosed air as extra mass;

@@ -1,4 +1,4 @@
-//! Clean-room CubeCL transported-scalar and passive-enthalpy finite-volume kernels
+//! CubeCL transported-scalar and passive-enthalpy finite-volume kernels
 //! (`sc_step`, `sc_bflux`, `sc_mass`, `sc_set`) coupled conservatively to Esoteric Pull LBM
 //! mass fluxes.
 //!
@@ -7,9 +7,9 @@
 //!   optional passive temperature deviation `theta = T - 1` at plane `ns` when `nt == 1`).
 //! - `sid`: `N` `u32` per-cell 1-based source row index (`0` = no source).
 //! - `tab`: `n_rows * (3 + ns)` `f32` source table `[S, H, T_src_m1, Y_src_0..Y_src_{ns-1}]`.
-//! - `mcell`: `N` `f32` cell lattice mass (`1.0` on `TYPE_S`).
+//! - `mcell`: `N` `f32` cell lattice mass (`1.0` on `CELL_SOLID`).
 //! - `cmax_bits`: `1` `Atomic<u32>` holding max non-negative `f32` positivity rate as `u32` bits.
-//! - `bcells`: `nb` `u32` linear indices of fluid cells adjacent to `TYPE_E` farfield cells.
+//! - `bcells`: `nb` `u32` linear indices of fluid cells adjacent to `CELL_EQUIL` farfield cells.
 //! - `bacc`: `nb * 2 * (ns + nt)` `f32` net boundary flux and inflow-only accumulators.
 //!
 //! References:
@@ -22,10 +22,10 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_E, TYPE_MS, TYPE_S};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, box_dispatch, compute_neighbors, compute_neighbors_linear,
+    CoreLaunchCfg, InteriorBox, box_dispatch, lattice_neighbor_indices, lattice_neighbor_indices_linear,
     decode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q, lattice_w,
     load_neighbor_idx, store_neighbor_idx,
 };
@@ -61,8 +61,8 @@ fn list_dispatch(n_items: u32) -> (CubeCount, CubeDim) {
 
 #[cube]
 fn sc_is_fluid_flag(f: u32) -> bool {
-    let bo = f & comptime!(TYPE_BO);
-    bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS)
+    let bo = f & comptime!(MASK_BOUNDARY);
+    bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING)
 }
 
 #[cube]
@@ -124,7 +124,7 @@ fn sc_cell_fluxes<F: Float>(
     #[comptime] parity: bool,
 ) -> f32 {
     let q = comptime!(lattice_q(lattice));
-    let mut fhn = Array::<f32>::new(27usize);
+    let mut f_in = Array::<f32>::new(27usize);
     let mut m = 0.0_f32;
 
     #[unroll]
@@ -132,7 +132,7 @@ fn sc_cell_fluxes<F: Float>(
         let src_cell = *Sequence::<usize>::index(j, comptime!(load_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, parity));
         let v = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
-        fhn[i] = v;
+        f_in[i] = v;
         m += v + comptime!(lattice_w(lattice, i));
     }
 
@@ -142,13 +142,13 @@ fn sc_cell_fluxes<F: Float>(
     #[unroll]
     for i in 1usize..q {
         let q_cell = *Sequence::<usize>::index(j, i);
-        if (flags[q_cell] & comptime!(TYPE_BO)) == comptime!(TYPE_S) {
+        if (flags[q_cell] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
             j_flux[i] = 0.0_f32;
         } else {
             let out_cell = *Sequence::<usize>::index(j, comptime!(store_neighbor_idx(i)));
             let out_slot = comptime!(esoteric_slot(i, parity));
             let f_out = decode_ddf_elem::<F>(fi[out_cell + out_slot * n_cells], fp16s);
-            let f_opp = fhn[comptime!(opposite(i))];
+            let f_opp = f_in[comptime!(opposite(i))];
             let sq = sc_src(q_cell, sid, tab, ns);
             j_flux[i] = f_out - f_opp - (sq - sn) * comptime!(lattice_w(lattice, i));
         }
@@ -185,8 +185,8 @@ fn sc_link_limiters(
     } else {
         sc_at(px, py, pz, 2_i32 * cx, 2_i32 * cy, 2_i32 * cz, nx, ny, nz)
     };
-    let ok = (flags[uu] & comptime!(TYPE_BO)) != comptime!(TYPE_S)
-        && (flags[q_cell] & comptime!(TYPE_BO)) != comptime!(TYPE_E);
+    let ok = (flags[uu] & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID)
+        && (flags[q_cell] & comptime!(MASK_BOUNDARY)) != comptime!(CELL_EQUIL);
     let i_u = if out { n } else { q_cell };
     let i_d = if out { q_cell } else { n };
     let lw = (1.0_f32 - j_l.abs() * dt / m_u.max(1.0e-6_f32)).max(0.0_f32);
@@ -265,9 +265,9 @@ pub fn sc_step_kernel<F: Float>(
     let n_cells = nx_u * ny_u * nz_u;
     let n = (z as usize * ny_u + y_coord as usize) * nx_u + x as usize;
     let nsc = (ns + nt) as usize;
-    let bo = flags[n] & comptime!(TYPE_BO);
+    let bo = flags[n] & comptime!(MASK_BOUNDARY);
 
-    if bo == comptime!(TYPE_E) {
+    if bo == comptime!(CELL_EQUIL) {
         let mut k = 0usize;
         while k < nsc {
             let idx = k * n_cells + n;
@@ -277,10 +277,10 @@ pub fn sc_step_kernel<F: Float>(
         terminate!();
     }
 
-    let j = compute_neighbors(x, y_coord, z, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(x, y_coord, z, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
 
-    if bo == comptime!(TYPE_S) {
+    if bo == comptime!(CELL_SOLID) {
         let mut acc = Array::<f32>::new(SC_MAX_PLANES);
         let mut k = 0usize;
         while k < nsc {
@@ -343,8 +343,8 @@ pub fn sc_step_kernel<F: Float>(
     #[unroll]
     for i in 1usize..q {
         let q_cell = *Sequence::<usize>::index(&j, i);
-        let bq = flags[q_cell] & comptime!(TYPE_BO);
-        if bq != comptime!(TYPE_S) {
+        let bq = flags[q_cell] & comptime!(MASK_BOUNDARY);
+        if bq != comptime!(CELL_SOLID) {
             let j_l = j_flux[i];
             let out = j_l > 0.0_f32;
             let m_u = if out { mn } else { mcell[q_cell] };
@@ -356,7 +356,7 @@ pub fn sc_step_kernel<F: Float>(
                 n_cells,
             );
             let axis = i <= naxes;
-            let no_d = !axis || bq == comptime!(TYPE_E);
+            let no_d = !axis || bq == comptime!(CELL_EQUIL);
             let gy = if no_d { 0.0_f32 } else { d_y };
             let gt = if no_d { 0.0_f32 } else { d_t };
 
@@ -453,7 +453,7 @@ pub fn sc_bflux_kernel<F: Float>(
         terminate!();
     }
 
-    let j = compute_neighbors(px, py, pz, nx, ny, nz, lattice);
+    let j = lattice_neighbor_indices(px, py, pz, nx, ny, nz, lattice);
     let q = comptime!(lattice_q(lattice));
     let mut j_flux = Array::<f32>::new(27usize);
     let mn = sc_cell_fluxes::<F>(
@@ -478,7 +478,7 @@ pub fn sc_bflux_kernel<F: Float>(
     #[unroll]
     for i in 1usize..q {
         let q_cell = *Sequence::<usize>::index(&j, i);
-        if (flags[q_cell] & comptime!(TYPE_BO)) == comptime!(TYPE_E) {
+        if (flags[q_cell] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_EQUIL) {
             let j_l = j_flux[i];
             let out = j_l > 0.0_f32;
             let m_u = if out { mn } else { mcell[q_cell] };
@@ -564,11 +564,11 @@ pub fn sc_mass_kernel<F: Float>(
         } else {
             tid
         };
-        let bo = flags[n] & comptime!(TYPE_BO);
-        if bo == comptime!(TYPE_S) {
+        let bo = flags[n] & comptime!(MASK_BOUNDARY);
+        if bo == comptime!(CELL_SOLID) {
             mcell[n] = 1.0_f32;
         } else {
-            let j = compute_neighbors_linear(n, nx, ny, nz, lattice);
+            let j = lattice_neighbor_indices_linear(n, nx, ny, nz, lattice);
             let m = sc_cell_fluxes::<F>(
                 n,
                 &j,
@@ -585,13 +585,13 @@ pub fn sc_mass_kernel<F: Float>(
             );
             mcell[n] = m;
 
-            if bo != comptime!(TYPE_E) {
+            if bo != comptime!(CELL_EQUIL) {
                 let mut so = 0.0_f32;
                 let mut sg = 0.0_f32;
                 #[unroll]
                 for i in 1usize..q {
                     let q_cell = *Sequence::<usize>::index(&j, i);
-                    if (flags[q_cell] & comptime!(TYPE_BO)) != comptime!(TYPE_S) {
+                    if (flags[q_cell] & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID) {
                         so += j_flux[i].max(0.0_f32);
                         if i <= naxes {
                             sg += d_max;
@@ -891,7 +891,7 @@ pub fn launch_sc_bflux_sub(
     }
 }
 
-/// Dispatches `sc_bflux_kernel` over `nb` fluid cells adjacent to `TYPE_E` farfield boundaries.
+/// Dispatches `sc_bflux_kernel` over `nb` fluid cells adjacent to `CELL_EQUIL` farfield boundaries.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_sc_bflux(
     client: &Client,

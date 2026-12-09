@@ -1,4 +1,4 @@
-//! Clean-room CubeCL Westbrook–Dryer Arrhenius chemistry kernels (`ch_react`) unified over
+//! CubeCL Westbrook–Dryer Arrhenius chemistry kernels (`ch_react`) unified over
 //! non-thermal (`thermal = false`, isothermal or passive scalar `theta`) and active thermal
 //! lattice (`thermal = true`, `D2Q5`/`D3Q7` `gi`) modes via `#[comptime] thermal: bool`.
 //!
@@ -22,9 +22,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, TYPE_BO, TYPE_MS, TYPE_T};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_MOVING, CELL_TEMP_FIXED};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, compute_neighbors_linear, decode_ddf_elem, encode_ddf_elem,
+    CoreLaunchCfg, InteriorBox, lattice_neighbor_indices_linear, decode_ddf_elem, encode_ddf_elem,
     esoteric_slot, load_neighbor_idx,
 };
 
@@ -58,8 +58,8 @@ fn ch_atomic_add_f32_cas(target: &[Atomic<u32>], idx: usize, delta: f32) {
 
 #[cube]
 fn ch_is_fluid_flag(f: u32) -> bool {
-    let bo = f & comptime!(TYPE_BO);
-    bo == comptime!(CELL_FLUID) || bo == comptime!(TYPE_MS)
+    let bo = f & comptime!(MASK_BOUNDARY);
+    bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING)
 }
 
 #[cube]
@@ -341,7 +341,7 @@ fn ch_cell_react<F: Float>(
             tid
         };
         active = if comptime!(thermal) {
-            ch_is_fluid_flag(flags[n]) && (flags[n] & comptime!(TYPE_T)) == 0u32
+            ch_is_fluid_flag(flags[n]) && (flags[n] & comptime!(CELL_TEMP_FIXED)) == 0u32
         } else {
             ch_is_fluid_flag(flags[n])
         };
@@ -357,15 +357,15 @@ fn ch_cell_react<F: Float>(
         }
 
         if comptime!(thermal) {
-            let j = compute_neighbors_linear(n, nx, ny, nz, lattice);
-            let mut ghn = Array::<f32>::new(7usize);
+            let j = lattice_neighbor_indices_linear(n, nx, ny, nz, lattice);
+            let mut g_in = Array::<f32>::new(7usize);
             let mut th0 = 0.0_f32;
             #[unroll]
             for i in 0usize..q_t {
                 let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                 let slot = comptime!(esoteric_slot(i, parity));
                 let g_val = decode_ddf_elem::<F>(gi[src_cell + slot * n_cells], fp16s);
-                ghn[i] = g_val;
+                g_in[i] = g_val;
                 th0 += g_val;
             }
 
@@ -383,7 +383,7 @@ fn ch_cell_react<F: Float>(
                 for i in 0usize..q_t {
                     let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     let slot = comptime!(esoteric_slot(i, parity));
-                    let updated = ghn[i] + dt_lat * thermal_w(q_t, i);
+                    let updated = g_in[i] + dt_lat * thermal_w(q_t, i);
                     gi[src_cell + slot * n_cells] = encode_ddf_elem::<F>(updated, fp16s);
                 }
             }

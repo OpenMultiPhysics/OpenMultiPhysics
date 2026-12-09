@@ -1,5 +1,5 @@
 //! Shifted 16-bit floating-point storage (`FP16S`) constants and host helpers
-//! (`docs/design/lbm_engine.md` §7.2).
+//! (Lehmann et al., Phys. Rev. E 106, 015308, 2022).
 //!
 //! Reference:
 //! - M. Lehmann, M. J. Krause, G. Amati, M. Sega, J. Harting, S. Gekle,

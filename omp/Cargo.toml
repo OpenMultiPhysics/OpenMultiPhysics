@@ -1,10 +1,13 @@
 [package]
 name = "omp"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "OpenMultiPhysics: multiphysics system builder and post-processor"
 build = "build.rs"
+autobins = false
+# lets the FMU runtime (omp-fmu) and the Python SDK (pyomp) find the bridge / Chrono libraries through DEP_OMP_BRIDGE_* variables
+links = "omp_bridge"
 
 [dependencies]
 eframe = { version = "0.37", features = ["glow"] }
@@ -13,19 +16,50 @@ rfd = "0.18"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 flate2 = "1.1"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# hdr: Radiance .hdr environment maps of the renderer (omp::render)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 num-complex = "0.4"
 rayon = "1"
 wbm = { path = "../wbm" }
+omp-cad = { path = "../cad" }
+solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 ureq = { version = "3", features = ["json"] }
 serde_yaml = "0.9"
 faer = "0.24"
 rand = "0.9"
 rand_chacha = "0.9"
 rand_distr = "0.5"
+# FMI: runtime loading of FMU shared libraries (import) and modelDescription.xml parsing
+libloading = "0.8"
+roxmltree = "0.21"
+# E8a user code: sandboxed WebAssembly plugins (ctl_wasm, material laws, correlations, sources, KPIs). Pure-Rust interpreter
+# with fuel metering and memory limits (MIT OR Apache-2.0); the default features add the WAT text parser (`wat`)
+wasmi = "2.0.5"
+# live streaming (omp-stream): WebSocket server and MQTT client, both sync and without TLS
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rumqttc = { version = "0.25", default-features = false }
+bytes = "1"
+# platform: model / package hashes, Ed25519-signed evidence packs, package version resolution
+sha2 = "0.10"
+ed25519-dalek = "2"
+semver = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# GPU sparse linear algebra (omp::pde::gpu). wgpu 30 is already in Cargo.lock (CubeCL / omp-lbm); pollster blocks on
+# device init, no async runtime
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "30"
+pollster = "0.4"
+# GPU result rendering (omp::render): BVH construction for the path tracer, Pod buffers for the shaders
+obvhs = { version = "0.4", features = ["parallel"] }
+# OpenEXR stills with AOV layers (albedo, normal, depth, field value) of the offline renderer
+exr = "1"
+# colors and 2D points of the headless scene / raster (the egui types, without the windowing; same version as egui)
+ecolor = "0.37"
+emath = "0.37"
+bytemuck = { version = "1", features = ["derive"] }
 
 # Windows: embeds omp/assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
@@ -42,3 +76,20 @@ path = "src/bin/omp-cli.rs"
 [[bin]]
 name = "omp-mcp"
 path = "src/bin/omp-mcp.rs"
+
+[[bin]]
+name = "omp-stream"
+path = "src/bin/omp-stream.rs"
+
+[[bin]]
+name = "omp-worker"
+path = "src/bin/omp-worker.rs"
+
+[[bin]]
+name = "omp-server"
+path = "src/bin/omp-server.rs"
+
+# omp-stream's Zenoh transport (`stream::zenoh_tx`) is written behind `cfg(feature = "zenoh")` but the optional dependency
+# is not declared yet (about 300 crates in Cargo.lock): declare the name so the cfg does not warn
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zenoh"))'] }

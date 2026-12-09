@@ -1,8 +1,36 @@
 [workspace]
 resolver = "3"
-members = ["wbm", "omp", "lbm"]
+members = ["wbm", "omp", "lbm", "cad", "omp-fmu", "pyomp", "web"]
 default-members = ["omp"]
+exclude = ["solidcraft"]
 
-# thin LTO: cross-crate inlining (egui, rayon, the 3D viewer's inner loops) for a modest link-time cost
+# `--release` is the local development profile: incremental, no LTO and many codegen units, so an edit of a workspace
+# crate recompiles only what changed. Dependencies (and the numerics crates wbm / omp-cad, rarely edited) keep
+# opt-level 3. Packages and CI use the `dist` profile below (scripts/package.sh, .github/workflows/build.yml).
 [profile.release]
+opt-level = 1
+lto = false
+incremental = true
+codegen-units = 256
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.release.package.wbm]
+opt-level = 3
+
+[profile.release.package.omp-cad]
+opt-level = 3
+
+# the web portal (wasm) is only built for packages
+[profile.release.package.omp-web]
+opt-level = 3
+
+# Full optimization for packages, CI artifacts and run-time benchmarks (output in target/dist). Thin LTO: cross-crate
+# inlining (egui, rayon, the 3D viewer's inner loops) for a modest link-time cost.
+[profile.dist]
+inherits = "release"
+opt-level = 3
 lto = "thin"
+incremental = false
+codegen-units = 16

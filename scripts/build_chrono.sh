@@ -6,8 +6,14 @@
 #
 # Requirements: cmake, a C++17 compiler with OpenMP, Eigen3, git (for Spectra), curl (for the
 # Thrust headers), optionally ninja.
-#   macOS:  brew install cmake ninja eigen libomp
-#   Debian: sudo apt install cmake ninja-build libeigen3-dev
+#   macOS:  brew install cmake ninja eigen libomp hdf5
+#   Debian: sudo apt install cmake ninja-build libeigen3-dev libhdf5-dev
+#
+# Chrono::FSI-TDPF (wave hydrodynamics, the hydro_body component) is built when HDF5 with its C++ library and the SEA-Stack
+# submodule (chrono/src/chrono_thirdparty/SEA-Stack, initialised with `git submodule update --init`) are present; set
+# OMP_HDF5_DIR to the HDF5 install prefix when CMake does not find it (Homebrew is found automatically), OMP_NO_FSI_TDPF=1
+# to leave the module out. The prebuilt packages (chrono/.github/workflows/build-releases.yml) use the conda-forge HDF5 on
+# Linux / Windows, the build that Cantera brings along, because two HDF5 libraries in one Linux process share their symbols.
 #
 # Chrono::Multicore needs OpenMP and the (header-only) Thrust library. Thrust 1.17.2 is fetched
 # here (as in chrono/contrib/build-scripts/macos/buildThrust.sh) and used with its OpenMP back
@@ -72,11 +78,54 @@ if [ -n "${MUMPS_DIR:-}" ]; then
   echo "== MUMPS_DIR=$MUMPS_DIR: building Chrono::MUMPS"
 fi
 
+# C1 optional modules: FSI-TDPF (requires HDF5 + SEA-Stack submodule), Sensor (Metal on macOS / Vulkan elsewhere), FMI (import)
+C1_MODS=()
+if [ -z "${OMP_NO_FSI_TDPF:-}" ] && [ -f "$ROOT/chrono/src/chrono_thirdparty/SEA-Stack/libs/hydro/CMakeLists.txt" ]; then
+  C1_MODS+=(-DCH_ENABLE_HDF5=ON -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON -DCH_ENABLE_MODULE_FSI_SPH=OFF)
+  # where the HDF5 CMake package is: an explicit prefix, else Homebrew's
+  HDF5_PREFIX="${OMP_HDF5_DIR:-}"
+  if [ -z "$HDF5_PREFIX" ] && [ "$(uname -s)" = "Darwin" ]; then HDF5_PREFIX="$(brew --prefix hdf5 2>/dev/null || true)"; fi
+  if [ -n "$HDF5_PREFIX" ] && [ -d "$HDF5_PREFIX" ]; then
+    HDF5_CFG="$(find -L "$HDF5_PREFIX" -maxdepth 5 -iname 'hdf5-config.cmake' 2>/dev/null | head -1 || true)"
+    if [ -n "$HDF5_CFG" ]; then
+      HDF5_CFG="$(dirname "$HDF5_CFG")"
+      if command -v cygpath >/dev/null; then HDF5_CFG="$(cygpath -m "$HDF5_CFG")"; fi
+      C1_MODS+=(-DHDF5_DIR="$HDF5_CFG")
+    fi
+  fi
+  echo "== enabling Chrono::FSI-TDPF (if HDF5 is found)"
+elif [ -z "${OMP_NO_FSI_TDPF:-}" ]; then
+  echo "== Chrono::FSI-TDPF skipped: the SEA-Stack submodule is not checked out (chrono/src/chrono_thirdparty/SEA-Stack)"
+fi
+if [ -z "${OMP_NO_SENSOR:-}" ]; then
+  C1_MODS+=(-DCH_ENABLE_MODULE_SENSOR=ON)
+  echo "== enabling Chrono::Sensor"
+fi
+if [ -z "${OMP_NO_FMI:-}" ]; then
+  C1_MODS+=(-DCH_ENABLE_MODULE_FMI=ON -DCH_ENABLE_FMU_EXPORT=OFF)
+  echo "== enabling Chrono::FMI (import)"
+fi
+
+# Eigen: EIGEN_MPL2_ONLY keeps the few non-MPL2 parts of older Eigen releases (3.4 and before) out of every translation unit,
+# so that the Chrono libraries stay MPL-2.0 clean. Chrono uses SparseLU / SparseQR with COLAMDOrdering only. It is set as a
+# compile definition by a CMake file that every project() call includes (CMAKE_PROJECT_INCLUDE), so that CMAKE_CXX_FLAGS and
+# the generator's own flags stay untouched. The file is rewritten only when its content changes (incremental builds).
+EIGEN_INC="$BUILD/deps/eigen_mpl2_only.cmake"
+EIGEN_INC_TEXT='add_compile_definitions(EIGEN_MPL2_ONLY)'
+if [ "$(cat "$EIGEN_INC" 2>/dev/null)" != "$EIGEN_INC_TEXT" ]; then
+  mkdir -p "$BUILD/deps"
+  printf '%s\n' "$EIGEN_INC_TEXT" > "$EIGEN_INC"
+fi
+NEIGEN_INC="$EIGEN_INC"
+if command -v cygpath >/dev/null; then NEIGEN_INC="$(cygpath -m "$EIGEN_INC")"; fi
+
 echo "== configuring Chrono"
 # double-precision Bullet: the single-precision GJK narrowphase loses accuracy on elongated or metre-sized curved shapes
-cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} ${MC[@]+"${MC[@]}"} \
+cmake -S "$NROOT/chrono" -B "$NBUILD/chrono" "${GEN[@]}" ${OPT[@]+"${OPT[@]}"} ${MC[@]+"${MC[@]}"} ${C1_MODS[@]+"${C1_MODS[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DCH_USE_BULLET_DOUBLE=ON \
+  -DCMAKE_PROJECT_INCLUDE="$NEIGEN_INC" \
+  -DSEASTACK_ENABLE_MOORING=OFF \
   -DBUILD_DEMOS=OFF -DBUILD_TESTING="${OMP_CHRONO_TESTS:-ON}" -DBUILD_BENCHMARKING=OFF \
   -DCH_ENABLE_MODULE_MODAL=ON \
   -DCH_ENABLE_MODULE_VEHICLE=ON -DCH_ENABLE_MODULE_VEHICLE_MODELS=ON \

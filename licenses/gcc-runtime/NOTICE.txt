@@ -2,7 +2,13 @@ GCC runtime libraries
 
 libstdc++, libgcc_s, libgomp, libgfortran, libatomic: GNU General Public License version 3 with the
 GCC Runtime Library Exception 3.1 (https://www.gnu.org/licenses/gcc-exception-3.1.html), which allows
-distributing them with programs under other licenses. libquadmath: GNU Lesser General Public License.
+distributing them with programs under other licenses. libquadmath: GNU Lesser General Public License 2.1 or later.
 
 Source code: https://gcc.gnu.org, or the source package of the distribution and version listed in
 ../INVENTORY.txt of a package. The license files of the shipped builds are in ../bundled/.
+
+Texts in this folder: GPL-3.0.txt (GNU General Public License version 3), GCC-exception-3.1.txt (GCC Runtime
+Library Exception, version 3.1) and LGPL-2.1.txt (GNU Lesser General Public License version 2.1). The libraries
+are dynamically linked, unmodified and replaceable. scripts/collect_licenses.py accepts these library names only
+while the three texts are present: this is the documented exception to the "no GPL" rule of the packages
+(see THIRD_PARTY_NOTICES.md).

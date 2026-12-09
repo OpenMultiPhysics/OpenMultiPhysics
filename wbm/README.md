@@ -3,9 +3,10 @@
 
 A Rust application for steady-state 2D and 3D acoustics problems using the **wave based method**
 (WBM), as described in B. Pluymers, *Wave based modelling methods for steady-state
-vibro-acoustics*, PhD thesis, KU Leuven, 2006 (`_references/thesis_libridoc.pdf`), extended with the
+vibro-acoustics*, PhD thesis, Katholieke Universiteit Leuven, 2006 (cited as Pluymers 2006), extended with the
 unbounded-problem techniques of B. Bergen, *Wave based modelling techniques for unbounded
-acoustic problems*, PhD thesis, KU Leuven, 2010 (`_references/PhDbbergen_final.pdf`).
+acoustic problems*, PhD thesis, Katholieke Universiteit Leuven, 2010 (cited as Bergen 2010). Section, equation and figure numbers
+below refer to these two works.
 
 ## Running
 
@@ -30,7 +31,7 @@ model of this crate, or an acoustic model built on the model map, as an addition
 | §4.2.2 frequency dependent truncation | `Settings::n_trunc` (plus a geometric resolution rule, see below) |
 | §3.2.3 Galerkin weighted residuals, eq. 3.21–3.44 | `solver::solve` (velocity, impedance, pressure BCs; point/line sources and incident plane waves as particular solutions) |
 | ch. 5 impedance coupling, eq. 5.10–5.18 | interface rows in `solver::face_contribution`, coupling factor `Z_int` (default ρc) |
-| ch. 6 unbounded problems, eq. 6.4–6.8 | 2D Hankel set on a truncation circle; 3D outgoing spherical wave functions on a truncation sphere (the 3D extension the thesis lists as future work) |
+| ch. 6 unbounded problems, eq. 6.4–6.8 | 2D Hankel set on a truncation circle; 3D outgoing spherical wave functions on a truncation sphere (the 3D extension Pluymers 2006 lists as future work) |
 | §3.2.5 post-processing | pressure, velocity, intensity, far-field pattern, scattering cross-section, radiated power, boundary-residual error indicator |
 
 ### Extensions from Bergen (2010)
@@ -52,7 +53,7 @@ staircase, so use an element size `h` small compared with the wavelength (≈ 8 
 In the GUI, *File → Import surface mesh* builds such a model from any closed mesh. The Model tab lets you
 set the boundary condition of every patch (rigid, velocity magnitude/phase, impedance, absorbing).
 
-**Geometric truncation rule (addition).** The thesis notes that at low frequency the N·k rule gives
+**Geometric truncation rule (addition).** Pluymers (2006) notes that at low frequency the N·k rule gives
 too few wave functions (§4.2.2). Each bounded subdomain therefore uses a truncation wave number of at
 least `f_geo·π/h`, where `h` is its smallest opening, excited face or interface. Without this, the
 Helmholtz resonator example has no resonance peak at all; with it (f_geo = 2) the peak lies within
@@ -103,10 +104,10 @@ Bergen extensions at their default settings:
 ## Examples
 
 2D scattering: rigid and soft cylinders, rigid square cylinder, two cylinders, Helmholtz resonator,
-3×3 sonic crystal. 2D radiation: noise barrier, bass-reflex loudspeaker (thesis §6.4), pulsating
-cylinder. 2D interior: car-like cavity (thesis §4.3), anechoic duct. 3D: rigid and soft sphere, rigid
+3×3 sonic crystal. 2D radiation: noise barrier, bass-reflex loudspeaker (Pluymers 2006, §6.4), pulsating
+cylinder. 2D interior: car-like cavity (Pluymers 2006, §4.3), anechoic duct. 3D: rigid and soft sphere, rigid
 cube, monopole next to a cube, pulsating sphere, room with absorbing wall, two rooms coupled by a
-doorway, and the non-convex 3D cavity of thesis §5.3.
+doorway, and the non-convex 3D cavity of Pluymers 2006, §5.3.
 
 Bergen extensions: C-shaped scatterer, impedance sphere; multi-level models (cylinder plus a
 transparent level, a 5×5 sonic crystal with one level per cylinder, two square cylinders, three
@@ -133,7 +134,7 @@ their neighbours automatically. Complex numbers are written `[re, im]`. See [`mo
 ## Known limitations
 
 - Convergence is slow near re-entrant corners: the singular corner fields limit the accuracy of
-  Cartesian wave functions (thesis §6.3.5). Use the Convergence tab to check a result.
+  Cartesian wave functions (Pluymers 2006, §6.3.5). Use the Convergence tab to check a result.
 - Fluid damping (complex sound speed) is supported only in bounded problems.
 - Structural (plate) coupling from appendix A is not implemented. Membranes are prescribed-velocity pistons.
 - The hybrid FE region is 3D-only and cannot be combined with a baffle. Imported meshes must be closed
@@ -143,6 +144,6 @@ their neighbours automatically. Complex numbers are written `[re, im]`. See [`mo
 
 ## License
 
-MIT, as the rest of OpenMultiPhysics ([LICENSE](../LICENSE)). Third-party software (Intel oneMKL, Apple
+MIT OR Apache-2.0, as the rest of OpenMultiPhysics ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)). Third-party software (Intel oneMKL, Apple
 Accelerate, Rust crates): [third-party notices](../THIRD_PARTY_NOTICES.md).
 

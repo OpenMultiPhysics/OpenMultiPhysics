@@ -1,0 +1,7 @@
+Viridis and Plasma colormaps (omp/src/gltf_export.rs, wbm/src/render.rs)
+Stefan van der Walt and Nathaniel Smith (matplotlib, 2015).
+Released under CC0 1.0 Universal (public domain dedication):
+https://creativecommons.org/publicdomain/zero/1.0/legalcode
+
+The Cool-Warm diverging map follows K. Moreland, "Diverging Color Maps for Scientific Visualization",
+Proc. 5th International Symposium on Visual Computing (ISVC), 2009.

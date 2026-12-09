@@ -7,7 +7,14 @@ name: Build portable packages
 # The omp-lbm CFD helper (lbm/, CubeCL on wgpu + optional CUDA) is required too; on Linux and Windows it runs
 # --selftest on software Vulkan (lavapipe) / DirectX 12 (WARP), and on macOS when a Metal adapter is exposed.
 # The prebuilt Chrono package must have been built with the options of scripts/build_chrono.sh (Multicore, PardisoMKL on
-# Linux / Windows, double-precision Bullet CH_USE_BULLET_DOUBLE); the "Fetch prebuilt Chrono package" step checks them.
+# Linux / Windows, FSI-TDPF wave hydrodynamics with HDF5, double-precision Bullet CH_USE_BULLET_DOUBLE); the "Fetch
+# prebuilt Chrono package" step checks them. The HDF5 libraries of Chrono::FSI-TDPF are those of the Cantera conda
+# environment (Linux, Windows; "Verify HDF5 runtime of Chrono::FSI-TDPF") or Homebrew's hdf5 (macOS).
+# The Python SDK (pyomp, maturin, abi3) is built as a self-contained wheel from the package libraries
+# (scripts/repair_pyomp_wheel.py), smoke-tested in a clean environment and uploaded as pyomp-wheel-<platform>; the FMU
+# runtime (omp-fmu, lib/fmu) is exported into FMI 2.0 / 3.0 FMUs that fmpy validates and simulates without any library
+# search path (scripts/ci_pyomp_check.py). PyPI upload: job `publish-pypi`, off unless the repository variable
+# PYPI_PUBLISH is 'true' (trusted publishing, environment `pypi`).
 # Four direct-solver tests run after the build ("Direct solver tests"); no other tests run in CI.
 # Runs only when a tag named v* is pushed (which also publishes the archives as a GitHub Release),
 # when the rolling tag `rolling` is pushed (publishes/replaces the "rolling" pre-release with the newest build;
@@ -33,10 +40,17 @@ env:
   OMP_REQUIRE_CANTERA: "1"
   # the omp-lbm CFD helper (lib/lbm) must be in every package (scripts/package.sh)
   OMP_REQUIRE_LBM: "1"
+  # the FMU runtime library (lib/fmu, crate omp-fmu) must be in every package (scripts/package.sh)
+  OMP_REQUIRE_FMU: "1"
   # the MP4 export needs lib/ffmpeg in every package (scripts/fetch_ffmpeg.sh, scripts/package.sh)
   OMP_REQUIRE_FFMPEG: "1"
+  # the package must contain Chrono::FSI-TDPF (hydro_body) with its HDF5 libraries and data, and run the example hydro_sphere_regular_waves
+  OMP_REQUIRE_TDPF: "1"
   # every bundled library must come with its license text (scripts/collect_licenses.py, run by package.sh)
   OMP_REQUIRE_LICENSES: "1"
+  # packages are built with the `dist` cargo profile (opt-level 3, thin LTO; output in target/dist). The `release`
+  # profile is the incremental local iteration profile (Cargo.toml). scripts/package.sh and scripts/bridge_dir.sh read this.
+  OMP_PROFILE: dist
 
 jobs:
   package:
@@ -106,7 +120,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           # libomp: OpenMP runtime of the prebuilt Chrono (Chrono::Multicore), bundled into the package
-          brew install cmake ninja eigen opencascade libomp
+          # hdf5: C++ library of Chrono::FSI-TDPF, bundled into the package
+          brew install cmake ninja eigen opencascade libomp hdf5
           echo "OMP_OCC_DIR=$(brew --prefix opencascade)/lib/cmake/opencascade" >> "$GITHUB_ENV"
 
       - name: Dependencies (Windows)
@@ -190,6 +205,9 @@ jobs:
             [ -n "$CFG" ] && grep -Eqi 'Chrono_PARDISOMKL_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
               || { echo "::error::prebuilt Chrono package was built without PardisoMKL"; exit 1; }
           fi
+          # every package must contain Chrono::FSI-TDPF (wave hydrodynamics of hydro_body; HDF5 + SEA-Stack, scripts/build_chrono.sh)
+          [ -n "$CFG" ] && grep -Eqi 'Chrono_FSI_TDPF_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
+            || { echo "::error::prebuilt Chrono package was built without Chrono::FSI-TDPF: push the chrono submodule commit and wait for its release build, then update the submodule pointer"; exit 1; }
           # every package must use double-precision Bullet collision (-DCH_USE_BULLET_DOUBLE=ON, scripts/build_chrono.sh).
           # ChronoConfig.cmake / ChConfig.h do not record it (the define is private to Chrono_core), so the package
           # workflow (chrono/.github/workflows/build-releases.yml) writes share/chrono/build_options.txt; an older package
@@ -217,9 +235,83 @@ jobs:
             exit 1
           fi
 
+      # Chrono::FSI-TDPF links the HDF5 C++ library. The bridge link, the tests and the package find it in the Cantera conda
+      # environment (Linux, Windows: scripts/package.sh and omp/build.rs search it), which must therefore hold the very
+      # library the prebuilt Chrono was linked against (soname on Linux; the DLL names do not change with the version).
+      # Two HDF5 versions in one Linux process would share their symbols, so no other copy is used there.
+      - name: Verify HDF5 runtime of Chrono::FSI-TDPF
+        run: |
+          CHRONO="${OMP_CHRONO_DIR:-$PWD/build/chrono}"
+          CANTERA="${OMP_CANTERA_DIR:-$PWD/build/cantera}"
+          case "$RUNNER_OS" in
+            Linux)
+              LIB="$CHRONO/lib/libChrono_fsitdpf.so"
+              [ -f "$LIB" ] || { echo "::error::$LIB not found"; exit 1; }
+              NEEDED="$(readelf -d "$LIB" | sed -n 's/.*Shared library: \[\(libhdf5[^]]*\)\].*/\1/p')"
+              [ -n "$NEEDED" ] || { echo "::error::Chrono_fsitdpf does not link HDF5"; exit 1; }
+              for n in $NEEDED; do
+                [ -e "$CANTERA/lib/$n" ] \
+                  || { echo "::error::Chrono::FSI-TDPF needs $n, which the Cantera environment ($CANTERA/lib) does not have; rebuild the Chrono package against the HDF5 that conda-forge installs with libcantera-devel"; ls "$CANTERA/lib" | grep -i hdf5 || true; exit 1; }
+                echo "Chrono_fsitdpf: $n found in the Cantera environment"
+              done ;;
+            Windows)
+              for n in hdf5.dll hdf5_cpp.dll; do
+                [ -f "$CANTERA/Library/bin/$n" ] \
+                  || { echo "::error::Chrono::FSI-TDPF needs $n, which the Cantera environment ($CANTERA/Library/bin) does not have"; ls "$CANTERA/Library/bin" | grep -i hdf5 || true; exit 1; }
+              done
+              echo "hdf5.dll and hdf5_cpp.dll found in the Cantera environment" ;;
+            macOS)
+              LIB="$(ls build/chrono/lib/libChrono_fsitdpf*.dylib 2>/dev/null | head -1)"
+              [ -n "$LIB" ] || { echo "::error::libChrono_fsitdpf.dylib not found"; exit 1; }
+              otool -L "$LIB" | tail -n +2 | awk '{print $1}' | grep -i hdf5 | while read -r dep; do
+                [ -e "$dep" ] || { echo "::error::Chrono_fsitdpf needs $dep (Homebrew hdf5): the installed hdf5 formula is a different version than the one the Chrono package was built with"; exit 1; }
+                echo "Chrono_fsitdpf: $dep found"
+              done ;;
+          esac
+
       # ---- OpenMultiPhysics --------------------------------------------------------------------------
-      - name: Build omp (release)
-        run: cargo build --release -p omp --bins --locked
+      - name: Build omp (dist)
+        run: cargo build --profile dist -p omp --bins --locked
+
+      # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
+      # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.
+      - name: Build web portal (wasm32)
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -f web/Cargo.toml ]; then echo "no web/ crate yet: skipped"; exit 0; fi
+          rustup target add wasm32-unknown-unknown
+          WEB_PKG="$(sed -n 's/^name *= *"\(.*\)"/\1/p' web/Cargo.toml | head -1)"
+          cargo build --release -p "$WEB_PKG" --target wasm32-unknown-unknown --locked
+          ls -la target/wasm32-unknown-unknown/release/*.wasm
+
+      - name: Install trunk (web portal)
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Bundle web portal (trunk)
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        working-directory: web
+        run: trunk build --release --dist ../dist/omp-web
+
+      # The .wasm bundles the egui fonts (SIL OFL 1.1, Ubuntu Font Licence) and many crates: ship their notices with it
+      - name: Add licenses to the web portal
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        run: |
+          scripts/web_licenses.sh dist/omp-web
+          for f in LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md RUST_CRATES.txt licenses/fonts/OFL.txt licenses/fonts/UFL.txt; do
+            [ -s "dist/omp-web/$f" ] || { echo "::error::dist/omp-web/$f missing"; exit 1; }
+          done
+
+      - name: Upload web portal
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: omp-web
+          path: dist/omp-web
+          if-no-files-found: error
+          retention-days: 30
 
       # The bridge directory of THIS build: a restored build cache can hold older omp-<hash> build directories whose
       # CMakeCache.txt / libraries would give a wrong answer (scripts/bridge_dir.sh asks cargo which one is current).
@@ -230,10 +322,11 @@ jobs:
           has() { grep -rqs "$1" "$BRIDGE" --include=build.ninja --include=flags.make; }
           has OMP_HAVE_OCC || { echo "::error::bridge built without OpenCASCADE: CAD import disabled"; exit 1; }
           has OMP_HAVE_MULTICORE || { echo "::error::bridge built without Chrono::Multicore"; exit 1; }
+          has OMP_HAVE_FSI_TDPF || { echo "::error::bridge built without Chrono::FSI-TDPF: hydro_body would not run"; exit 1; }
           if [ "$RUNNER_OS" != "macOS" ]; then   # macOS uses Apple Accelerate instead of oneMKL
             has OMP_HAVE_PARDISOMKL || { echo "::error::bridge built without Chrono::PardisoMKL"; exit 1; }
           fi
-          echo "CAD import, Chrono::Multicore and sparse direct solver enabled"
+          echo "CAD import, Chrono::Multicore, Chrono::FSI-TDPF and sparse direct solver enabled"
 
       # The default static / direct solver of the release packages (oneMKL Pardiso on Linux / Windows, Apple Accelerate
       # on macOS) is used by almost every FE model, so these four tests run in CI; each needs no GPU and takes seconds to
@@ -249,9 +342,9 @@ jobs:
       - name: Direct solver tests
         timeout-minutes: 45   # a regressed solver (rank-revealing QR on the 55k-unknown models) would otherwise run for hours
         run: |
-          cargo test --release -p omp --locked --test solver --no-run
-          # the bridge directory of the build that produced this test executable (see "Build omp (release)" above)
-          BRIDGE="$(OMP_BRIDGE_CARGO_ARGS="test --release -p omp --locked --test solver --no-run" scripts/bridge_dir.sh)"
+          cargo test --profile dist -p omp --locked --test solver --no-run
+          # the bridge directory of the build that produced this test executable (see "Build omp (dist)" above)
+          BRIDGE="$(OMP_BRIDGE_CARGO_ARGS="test --profile dist -p omp --locked --test solver --no-run" scripts/bridge_dir.sh)"
           CHRONO="${OMP_CHRONO_DIR:-$PWD/build/chrono}"
           CANTERA="${OMP_CANTERA_DIR:-$PWD/build/cantera}"
           if command -v cygpath >/dev/null; then CHRONO="$(cygpath -u "$CHRONO")"; CANTERA="$(cygpath -u "$CANTERA")"; fi
@@ -271,7 +364,7 @@ jobs:
             Windows) export PATH="$LIBS:$PATH" ;;
             Linux)   export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
           esac
-          cargo test --release -p omp --locked --test solver -- static_solver_large_model parallel_static_solves sparse_solvers_agree frequency_redundant_constraints
+          cargo test --profile dist -p omp --locked --test solver -- static_solver_large_model parallel_static_solves sparse_solvers_agree frequency_redundant_constraints
 
       - name: Verify Cantera is linked into the bridge
         run: |
@@ -290,17 +383,17 @@ jobs:
       # Windows: cubecl-cuda -> cubecl-llvm links prebuilt /MD LLVM static libraries, which conflict with
       # the workspace's +crt-static (.cargo/config.toml). Build omp-lbm with the dynamic CRT (/MD); the
       # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
-      - name: Build omp-lbm (release)
+      - name: Build omp-lbm (dist)
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release -p lbm --bin omp-lbm --locked
+            RUSTFLAGS="-C target-feature=-crt-static" cargo build --profile dist -p lbm --bin omp-lbm --locked
           else
-            cargo build --release -p lbm --bin omp-lbm --locked
+            cargo build --profile dist -p lbm --bin omp-lbm --locked
           fi
 
       - name: Verify omp-lbm --selftest
         run: |
-          BIN=./target/release/omp-lbm
+          BIN=./target/dist/omp-lbm
           [ -f "${BIN}.exe" ] && BIN="${BIN}.exe"
           if [ "$RUNNER_OS" = "Linux" ]; then
             vulkaninfo --summary | grep -qiE 'llvmpipe|lvp' || { echo "::error::lavapipe Vulkan ICD not found"; exit 1; }
@@ -318,6 +411,12 @@ jobs:
             echo "::notice::No Metal GPU adapter exposed on headless macOS runner (DEVICES 0); running --selftest without --require-device"
             "$BIN" --selftest
           fi
+
+      # ---- FMU runtime (FMI 2 / 3 Co-Simulation library inside exported FMUs) -------------------------------------
+      # Same environment as the omp build, so cargo reuses the omp library and the bridge. The package script bundles it
+      # into lib/fmu (OMP_REQUIRE_FMU). Windows: static C runtime like the executables, the bridge DLLs are delay-loaded.
+      - name: Build omp-fmu (dist)
+        run: cargo build --profile dist -p omp-fmu --locked
 
       # ---- ffmpeg for the MP4 export of the animations -----------------------------------------------
       # LGPL build of the stand-alone program (Linux / Windows: BtbN static build; macOS: built from source, VideoToolbox
@@ -342,6 +441,122 @@ jobs:
           done
           cat "$PKG/licenses/INVENTORY.txt"
 
+      # the service executables and the FMU runtime are packaged when their sources exist
+      - name: Verify packaged executables and FMU runtime
+        run: |
+          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          for b in omp-worker omp-server omp-stream; do
+            if [ -f "omp/src/bin/$b.rs" ] || [ -f "$b/Cargo.toml" ]; then
+              [ -f "$PKG/$b$EXE" ] || { echo "::error::$b is built from the repository but not in the package"; exit 1; }
+            fi
+          done
+          ls "$PKG"/lib/fmu/ | grep -Eq '^(lib)?omp_fmu\.(so|dylib|dll)$' || { echo "::error::lib/fmu has no omp-fmu library"; ls -la "$PKG/lib/fmu"; exit 1; }
+          echo "packaged: $(ls "$PKG" | tr '\n' ' ')"
+
+      # ---- pyomp: self-contained abi3 wheel ------------------------------------------------------------------------
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ---- 3D renderer smoke test (omp::render) ----------------------------------------------------------------------
+      # The packaged omp-cli (only the bundled libraries) writes a raster still of csg_bracket, which must exit 0 and
+      # not be blank (CPU rasterizer fallback: no GPU needed anywhere), then, on a graphics adapter, a path-traced still
+      # and render-check --quick for furnace / colormap / materials / export (scripts/ci_render_smoke.sh). Adapters:
+      #   Linux    Mesa lavapipe (installed above for omp-lbm); OMP_RENDERER=vulkan restricts wgpu to Vulkan
+      #            (omp/src/render/device.rs; WGPU_BACKEND=vulkan does the same, wgpu-types backend.rs
+      #            Backends::from_env) and VK_DRIVER_FILES / VK_ICD_FILENAMES (Vulkan loader) pin the lavapipe ICD
+      #   Windows  WARP (the "Microsoft Basic Render Driver" of DirectX 12); wgpu 30 has no environment variable that
+      #            forces it (WGPU_ADAPTER_NAME only filters by name, init.rs), it is the only DX12 adapter of the runner;
+      #            OMP_RENDERER=dx12
+      #   macOS    Metal; the runner may expose no usable adapter, then the GPU part is skipped with a notice
+      # A software adapter (device type Cpu) is refused unless OMP_RENDER_ALLOW_CPU_ADAPTER=1 (device.rs DeviceOptions).
+      # Linux and Windows must have an adapter (OMP_REQUIRE_RENDER_GPU), like the omp-lbm selftest.
+      - name: Render smoke test
+        timeout-minutes: 15
+        run: |
+          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          [ -n "$PKG" ] || { echo "::error::no package folder in dist/"; exit 1; }
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          export OMP_RENDER_ALLOW_CPU_ADAPTER=1
+          case "$RUNNER_OS" in
+            Linux)
+              ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)"
+              [ -n "$ICD" ] || { echo "::error::lavapipe ICD (lvp_icd*.json) not found"; ls /usr/share/vulkan/icd.d/ || true; exit 1; }
+              echo "lavapipe ICD: $ICD"
+              export VK_DRIVER_FILES="$ICD" VK_ICD_FILENAMES="$ICD"
+              export OMP_RENDERER=vulkan OMP_REQUIRE_RENDER_GPU=1 ;;
+            Windows)
+              export OMP_RENDERER=dx12 OMP_REQUIRE_RENDER_GPU=1 ;;
+            macOS)
+              export OMP_RENDERER=metal ;;
+          esac
+          bash scripts/ci_render_smoke.sh "$PKG/omp-cli$EXE" render-smoke
+
+      - name: Upload render smoke images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-smoke-${{ matrix.name }}
+          path: render-smoke
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # maturin builds pyomp/_native against the same bridge and Chrono as the executables (the build script reads
+      # DEP_OMP_BRIDGE_*); scripts/repair_pyomp_wheel.py then adds the libraries and data of the package that was just
+      # assembled and replaces the build tree rpaths. Not auditwheel / delocate / delvewheel: they cannot repair Chrono +
+      # oneMKL + OpenCASCADE (oneMKL and Cantera dlopen libraries by name).
+      - name: Build pyomp wheel
+        run: |
+          python -m pip install --upgrade pip maturin
+          # Linux: no manylinux audit here (the libraries come from the package; the tag is set by the repair script)
+          COMPAT=(); [ "$RUNNER_OS" = "Linux" ] && COMPAT=(--compatibility linux --auditwheel skip)
+          maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels ${COMPAT[@]+"${COMPAT[@]}"}
+          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          python scripts/repair_pyomp_wheel.py --wheel "$(ls target/wheels/pyomp-*.whl | head -1)" --package "$PKG" --out dist/wheels --plat-tag auto
+          ls -la dist/wheels
+
+      # install into a fresh virtual environment and run everything with no library search path: the libraries can only
+      # come from the wheel
+      - name: Test pyomp wheel (clean environment)
+        timeout-minutes: 30
+        run: |
+          python -m venv "$RUNNER_TEMP/pyvenv"
+          if [ "$RUNNER_OS" = "Windows" ]; then VBIN="$(cygpath -u "$RUNNER_TEMP")/pyvenv/Scripts"; else VBIN="$RUNNER_TEMP/pyvenv/bin"; fi
+          "$VBIN/python" -m pip install --upgrade pip
+          "$VBIN/python" -m pip install "$(ls dist/wheels/pyomp-*.whl | head -1)" pytest pandas fmpy
+          REPO="$PWD"
+          mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
+          export CLEAN_RUN_PATH="$VBIN"
+          "$REPO/scripts/clean_run.sh" "$VBIN/python" -c "import pyomp; print('pyomp', pyomp.__version__, pyomp.__file__)"
+          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" wheel
+          "$REPO/scripts/clean_run.sh" "$VBIN/python" -m pytest "$REPO/pyomp/tests" -q -p no:cacheprovider
+          echo "VBIN=$VBIN" >> "$GITHUB_ENV"
+
+      # FMUs: exported with the library of the wheel (FMI 2.0 and 3.0) and with the library of the package (lib/fmu,
+      # FMI 2.0): layout of binaries/<platform>/, `fmpy validate`, then `fmpy simulate` in a process with a clean
+      # environment against the analytic RC response
+      - name: Export and validate FMUs (fmpy)
+        timeout-minutes: 30
+        run: |
+          REPO="$PWD"
+          PKG="$(find "$REPO/dist" -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          FMULIB="$(ls "$PKG"/lib/fmu/libomp_fmu.* "$PKG"/lib/fmu/omp_fmu.dll 2>/dev/null | head -1)"
+          mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
+          export CLEAN_RUN_PATH="$VBIN"
+          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-wheel"
+          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-package" --fmu-lib "$FMULIB" --versions 2.0
+          ls -la "$RUNNER_TEMP"/fmu-wheel "$RUNNER_TEMP"/fmu-package
+
+      - name: Upload pyomp wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyomp-wheel-${{ matrix.name }}
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
@@ -364,6 +579,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: OpenMultiPhysics-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pyomp-wheel-*
           path: dist
           merge-multiple: true
       # Rolling release: archive names contain the commit, so drop the previous release (and its tag) first,
@@ -390,3 +610,25 @@ jobs:
           make_latest: false   # keep "Latest" on the rolling release
           files: dist/*
           generate_release_notes: true
+
+  # PyPI upload of the wheels with trusted publishing (no token). Off by default: set the repository variable
+  # PYPI_PUBLISH to 'true', create the environment `pypi` and register this workflow as a trusted publisher of the
+  # project `pyomp` on pypi.org first. Only numbered releases (v* tags). Note that PyPI limits a file to 100 MB unless the
+  # project asks for more: the wheels carry Chrono, Cantera, oneMKL and OpenCASCADE and are several hundred MB.
+  publish-pypi:
+    name: Publish pyomp to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'
+    needs: package
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pyomp-wheel-*
+          path: wheels
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels

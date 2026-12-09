@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Convert a locally exported transistordatabase JSON file into OpenMultiPhysics's open
-MIT-licensed DeviceJson schema (omp-device/v1).
+open DeviceJson schema (omp-device/v1).
 
 This is an unbundled standalone developer CLI tool using only the Python standard library.
 It does not import transistordatabase or include any GPL code; users supply their own

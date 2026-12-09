@@ -1,0 +1,17 @@
+Colormap data under the Apache License, Version 2.0
+
+The full text of the Apache License, Version 2.0 is in LICENSE-APACHE at the repository root and in
+licenses/spdx/Apache-2.0.txt. The licensed material is used here as follows.
+
+1. Turbo colormap (omp/src/render/geom/mod.rs, omp/src/gltf_export.rs, wbm/src/render.rs)
+   Polynomial approximation and sample colors by Anton Mikhailov, "Turbo, An Improved Rainbow Colormap
+   for Visualization", Google AI Blog, 2019.
+   Copyright 2019 Google LLC.
+   Licensed under the Apache License, Version 2.0.
+
+2. ColorBrewer RdBu diverging ramp (wbm/src/render.rs)
+   Cynthia A. Brewer and Mark Harrower, The Pennsylvania State University, https://colorbrewer2.org.
+   Licensed under the Apache License, Version 2.0.
+
+Unless required by applicable law or agreed to in writing, the licensed material is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.

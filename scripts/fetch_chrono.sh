@@ -130,7 +130,7 @@ else
 fi
 
 # Ensure critical include directories exist so CMake imported target validation succeeds
-for d in chrono chrono_modal chrono_vehicle chrono_models/vehicle chrono_peridynamics chrono_pardisomkl chrono_multicore; do
+for d in chrono chrono_modal chrono_vehicle chrono_models/vehicle chrono_peridynamics chrono_pardisomkl chrono_multicore chrono_fsi; do
   mkdir -p "$DEST/include/$d"
 done
 

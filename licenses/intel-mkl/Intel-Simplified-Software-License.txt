@@ -1,5 +1,7 @@
 Intel Simplified Software License (Version October 2022)
 
+Copyright (c) Intel Corporation
+
 Use and Redistribution.  You may use and redistribute the software, which is provided in binary form only, (the “Software”), without modification, provided the following conditions are met:
 
 * Redistributions must reproduce the above copyright notice and these terms of use in the Software and in the documentation and/or other materials provided with the distribution.

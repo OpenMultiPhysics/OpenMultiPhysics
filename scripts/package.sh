@@ -5,6 +5,9 @@
 #     omp, omp-cli, omp-mcp   executables (.exe on Windows). macOS: OpenMultiPhysics.app (the GUI, so Finder does not
 #                             open a Terminal; Contents/MacOS/omp) next to omp-cli and omp-mcp. Linux: also
 #                             OpenMultiPhysics.desktop (launcher; data/linux/install-desktop.sh adds it to the menu)
+#     omp-worker, omp-server, omp-stream
+#                             the batch worker, the REST / WebSocket server and the streaming helper, next to omp-cli
+#                             (packaged when cargo built them: cargo build --profile dist -p omp --bins)
 #     lib/                    every bundled shared library, one folder per library / function:
 #       omp/                    the C bridges (libomp_chrono, libomp_cantera)
 #       chrono/                 Project Chrono
@@ -12,11 +15,14 @@
 #       mkl/                    Intel oneMKL (Linux / Windows) with its Intel runtime libraries
 #       occt/                   OpenCASCADE (CAD import) and its third-party libraries
 #       runtime/                C++ / OpenMP runtimes and everything else
-#       lbm/                    the omp-lbm helper executable (CFD, lbm/PROTOCOL.md; cargo build --release -p lbm)
+#       lbm/                    the omp-lbm helper executable (CFD, lbm/PROTOCOL.md; cargo build --profile dist -p lbm)
+#       fmu/                    the omp-fmu library (libomp_fmu, FMI 2 / 3 runtime inside exported FMUs;
+#                               cargo build --profile dist -p omp-fmu). `omp-cli export-fmu` finds it here and packs the
+#                               libraries of every other group next to it, so an FMU runs without this package.
 #     data/                   Chrono data needed at run time (vehicle/, colormaps/), cantera/ (mechanisms),
 #                             icon.png
 #     models/, README.md, README-*.md, RUN.txt
-#     LICENSE (OpenMultiPhysics, MIT), THIRD_PARTY_NOTICES.md, LICENSE-chrono
+#     LICENSE-MIT, LICENSE-APACHE (OpenMultiPhysics, MIT OR Apache-2.0), THIRD_PARTY_NOTICES.md, LICENSE-chrono
 #     licenses/               license texts of every bundled component, library and Rust crate, INVENTORY.txt
 #                             (scripts/collect_licenses.py; needs python and cargo)
 #
@@ -37,10 +43,11 @@
 #            vcruntime/msvcp DLLs from lib/runtime via omp::platform::init() PATH) and Windows system DLLs.
 #            GPU drivers (Vulkan, Metal, DirectX 12, CUDA) are never bundled.
 #
-# Run after `scripts/fetch_chrono.sh` (or build_chrono.sh), `cargo build --release -p omp --bins` and
-# `cargo build --release -p lbm --bin omp-lbm` (same environment variables as the build, because the build output
+# Run after `scripts/fetch_chrono.sh` (or build_chrono.sh), `cargo build --profile dist -p omp --bins` and
+# `cargo build --profile dist -p lbm --bin omp-lbm` (same environment variables as the build, because the build output
 # of the right omp build is looked up with scripts/bridge_dir.sh).
 # Optional environment:
+#   OMP_PROFILE          cargo profile of the build: dist (default) or release (see Cargo.toml)
 #   OMP_VERSION          version string (default: as the app shows it, see omp/build.rs; rolling builds add the short commit)
 #   OMP_EXTRA_LIB_DIRS   ':'-separated extra directories searched for DLLs / shared libraries
 #                        (Windows: oneMKL and OpenCASCADE bin dirs; Linux: oneMKL lib dir)
@@ -49,22 +56,37 @@
 #                        which are bundled from there (Linux: ldd, macOS: otool, Windows: dumpbin).
 #   OMP_REQUIRE_CANTERA  1 (release builds): the package must contain a working Cantera; without it (stub bridge library,
 #                        missing dependency, `omp-cli info --require-cantera` failing) the script stops with an error
-#   OMP_LBM_BIN          path to the omp-lbm helper binary (default target/release/omp-lbm)
+#   OMP_LBM_BIN          path to the omp-lbm helper binary (default target/<profile>/omp-lbm)
+#   OMP_PACKAGE_OIDN     1: also bundle Intel Open Image Denoise (CPU device, ~50 MB; needs network): lib/oidn/lib/ and
+#                        licenses/oidn/, found by `omp-cli render --oidn`. Off by default (opt-in download, `omp-cli oidn-install`)
+#   OMP_REQUIRE_FMU      1 (release builds): the package must contain the omp-fmu library (lib/fmu); without it a
+#                        missing library only gives a warning (`omp-cli export-fmu` then writes FMUs that cannot run)
 #   OMP_REQUIRE_LBM      1 (release builds): the package must contain omp-lbm; without it a missing helper only gives
 #                        a warning (the package then has no CFD)
+#   OMP_REQUIRE_TDPF     1 (release builds): the Chrono package must contain Chrono::FSI-TDPF (wave hydrodynamics, hydro_body)
+#                        with its HDF5 runtime libraries and the data/fsi-tdpf/sphere_5.0 example data; the smoke test then
+#                        runs the example hydro_sphere_regular_waves from the package. Without it a missing module is a warning.
 #   OMP_REQUIRE_LICENSES 1 (release builds): every bundled library must come with a license text; without it a missing
 #                        text only gives a warning. GPL libraries are always an error.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/release"
+# cargo profile of the build to package: dist (default; opt-level 3, thin LTO) or release (the incremental local
+# iteration profile, for a quick test package). bridge_dir.sh reads the same variable.
+PROFILE="${OMP_PROFILE:-dist}"
+export OMP_PROFILE="$PROFILE"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
 CHRONO="${OMP_CHRONO_DIR:-$ROOT/build/chrono}"
 CT_DIR="${OMP_CANTERA_DIR:-$ROOT/build/cantera}"
 REQUIRE_CT=0
 case "${OMP_REQUIRE_CANTERA:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_CT=1 ;; esac
+REQUIRE_FMU=0
+case "${OMP_REQUIRE_FMU:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_FMU=1 ;; esac
 REQUIRE_LBM=0
 case "${OMP_REQUIRE_LBM:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_LBM=1 ;; esac
+REQUIRE_TDPF=0
+case "${OMP_REQUIRE_TDPF:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_TDPF=1 ;; esac
 
 case "$(uname -s)" in
   Linux*)  OS=linux;   EXE="";     LIBEXT=so ;;
@@ -114,11 +136,19 @@ APP="$PKG/OpenMultiPhysics.app"
 if [ "$OS" = macos ]; then GUI="$APP/Contents/MacOS/omp"; else GUI="$PKG/omp$EXE"; fi
 mkdir -p "$(dirname "$GUI")"
 for b in omp omp-cli omp-mcp; do
-  [ -f "$TARGET/$b$EXE" ] || die "missing $TARGET/$b$EXE (cargo build --release -p omp --bins)"
+  [ -f "$TARGET/$b$EXE" ] || die "missing $TARGET/$b$EXE (cargo build --profile $PROFILE -p omp --bins)"
 done
 cp "$TARGET/omp$EXE" "$GUI"
 cp "$TARGET/omp-cli$EXE" "$TARGET/omp-mcp$EXE" "$PKG/"
 CLI_EXES=("$PKG/omp-cli$EXE" "$PKG/omp-mcp$EXE")
+# the service executables of the omp package: copied when cargo built them (they delay-load and get rpaths like omp-cli)
+for b in omp-worker omp-server omp-stream; do
+  if [ -f "$TARGET/$b$EXE" ]; then
+    cp "$TARGET/$b$EXE" "$PKG/"
+    CLI_EXES+=("$PKG/$b$EXE")
+    echo "== $b"
+  fi
+done
 ALL_EXES=("$GUI" "${CLI_EXES[@]}")
 
 # ---- omp-lbm helper (CFD) ------------------------------------------------------------------
@@ -131,9 +161,9 @@ if [ -f "$LBM_BIN" ]; then
   LBM_EXES+=("$LIBDIR/lbm/omp-lbm$EXE")
   echo "== omp-lbm helper: $LBM_BIN"
 elif [ "$REQUIRE_LBM" = 1 ]; then
-  die "omp-lbm helper missing at $LBM_BIN (cargo build --release -p lbm --bin omp-lbm), but OMP_REQUIRE_LBM is set"
+  die "omp-lbm helper missing at $LBM_BIN (cargo build --profile $PROFILE -p lbm --bin omp-lbm), but OMP_REQUIRE_LBM is set"
 else
-  echo "warning: omp-lbm helper missing at $LBM_BIN (cargo build --release -p lbm --bin omp-lbm): the package has no CFD" >&2
+  echo "warning: omp-lbm helper missing at $LBM_BIN (cargo build --profile $PROFILE -p lbm --bin omp-lbm): the package has no CFD" >&2
 fi
 
 # ---- which library goes where ----------------------------------------------------------------
@@ -143,6 +173,7 @@ sub_for() {
   n="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "$n" in
     libomp_chrono*|libomp_cantera*|omp_chrono.*|omp_cantera.*) echo omp; return ;;
+    libomp_fmu*|omp_fmu.*) echo fmu; return ;;
     vcruntime*|msvcp*|concrt*|vcomp*|libstdc++*|libgcc_s*|libgomp*|libatomic*|libc++*|libomp.*|libomp-*|libwinpthread*) echo runtime; return ;;
   esac
   case "$2" in chrono) echo chrono; return ;; cantera) echo cantera; return ;; esac
@@ -159,16 +190,34 @@ origin_of() {
   if [ -n "$CT_CONDA_LIB" ]; then case "$1" in "$CT_CONDA_LIB"/*) echo cantera; return ;; esac; fi
   echo other
 }
-# place_lib <source file> [origin]: copy a library into the right folder; prints the destination
+# real_file <path>: the file a chain of symbolic links ends at (readlink without -f, which macOS lacks)
+real_file() {
+  local p="$1" l
+  while [ -L "$p" ]; do
+    l="$(readlink "$p")"
+    case "$l" in /*) p="$l" ;; *) p="$(dirname "$p")/$l" ;; esac
+  done
+  printf '%s' "$p"
+}
+# place_lib <source file> [origin]: copy a library into the right folder; prints the destination.
+# A library known by several names (libyaml-cpp.dylib -> libyaml-cpp.0.8.dylib -> libyaml-cpp.0.8.0.dylib) is copied once,
+# as the file the links end at; the names that were asked for are recreated as symbolic links next to it. What is printed
+# (and recorded in $MANIFEST) is that real file, so the rpath / install-name steps handle each library once.
 place_lib() {
-  local base sub
+  local base real rbase sub
   base="$(basename "$1")"
+  real="$(real_file "$1")"
+  rbase="$(basename "$real")"
   sub="$(sub_for "$base" "${2:-$(origin_of "$1")}")"
   mkdir -p "$LIBDIR/$sub"
-  cp -L "$1" "$LIBDIR/$sub/$base"
-  chmod u+w "$LIBDIR/$sub/$base"
-  printf '%s\t%s\n' "$LIBDIR/$sub/$base" "$1" >> "$MANIFEST"
-  printf '%s' "$LIBDIR/$sub/$base"
+  if [ ! -f "$LIBDIR/$sub/$rbase" ] || [ -L "$LIBDIR/$sub/$rbase" ]; then
+    rm -f "$LIBDIR/$sub/$rbase"
+    cp -L "$real" "$LIBDIR/$sub/$rbase"
+    chmod u+w "$LIBDIR/$sub/$rbase"
+    printf '%s\t%s\n' "$LIBDIR/$sub/$rbase" "$real" >> "$MANIFEST"
+  fi
+  if [ "$base" != "$rbase" ]; then ln -sfn "$rbase" "$LIBDIR/$sub/$base"; fi
+  printf '%s' "$LIBDIR/$sub/$rbase"
 }
 # have_lib <file name>: a library of that name is already somewhere below lib/
 have_lib() {
@@ -176,14 +225,20 @@ have_lib() {
   for d in "$LIBDIR"/*/; do [ -e "${d}$1" ] && return 0; done
   return 1
 }
-# list_libs: every real (non-symlink) library file below lib/
+# list_libs: every real (non-symlink) library file below lib/, except lib/oidn (Intel Open Image Denoise, optional, see
+# OMP_PACKAGE_OIDN): the application opens it by path, nothing links against it, and the Intel files must stay unmodified
+# (no new install names, rpaths or signature), which they would not after the steps that go through this list
 list_libs() {
-  find "$LIBDIR" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.dll' \) | sort
+  find "$LIBDIR" -path "$LIBDIR/oidn" -prune -o -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.dll' \) -print | sort
 }
-# lib_folders: the folders below lib/ that exist and hold libraries (not lib/lbm or lib/ffmpeg, which hold executables)
+# lib_folders: the folders below lib/ that exist and hold libraries (not lib/lbm or lib/ffmpeg, which hold executables,
+# not lib/fmu, the FMU runtime that nothing links against: it is a library with the rpaths of one, but no group, and
+# not lib/oidn, a runtime-loaded library of its own: it is no group of LIB_SUBDIRS and must not get into any rpath)
 lib_folders() {
   local d
-  for d in "$LIBDIR"/*/; do if [ -d "$d" ] && [ "$(basename "$d")" != lbm ] && [ "$(basename "$d")" != ffmpeg ]; then basename "$d"; fi; done
+  for d in "$LIBDIR"/*/; do
+    if [ -d "$d" ] && [ "$(basename "$d")" != lbm ] && [ "$(basename "$d")" != ffmpeg ] && [ "$(basename "$d")" != fmu ] && [ "$(basename "$d")" != oidn ]; then basename "$d"; fi
+  done
 }
 is_elf() { [ "$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
 
@@ -207,14 +262,66 @@ esac
 place_lib "$BRIDGE_LIB" omp >/dev/null
 place_lib "$CT_LIB" omp >/dev/null
 
+# ---- the FMU runtime (crate omp-fmu): lib/fmu/libomp_fmu ------------------------------------------------------------
+# A cdylib of the workspace (cargo build --profile dist -p omp-fmu), linked against the bridges above; it is bundled like any
+# other library (dependencies followed, rpaths rewritten). Exported FMUs carry it together with the libraries of the
+# other groups (omp/src/fmu_export.rs, bundle_libraries).
+FMU_LIB="${OMP_FMU_LIB:-}"
+[ -n "$FMU_LIB" ] || FMU_LIB="$(find "$TARGET" -maxdepth 1 \( -name "libomp_fmu.$LIBEXT" -o -name "omp_fmu.dll" \) -print 2>/dev/null | head -1)"
+if [ -n "$FMU_LIB" ] && [ -f "$FMU_LIB" ]; then
+  place_lib "$FMU_LIB" omp >/dev/null
+  echo "== FMU runtime: $FMU_LIB"
+elif [ "$REQUIRE_FMU" = 1 ]; then
+  die "omp-fmu library missing in $TARGET (cargo build --profile $PROFILE -p omp-fmu), but OMP_REQUIRE_FMU is set"
+else
+  echo "warning: omp-fmu library missing in $TARGET (cargo build --profile $PROFILE -p omp-fmu): exported FMUs cannot be simulated" >&2
+fi
+
 # ---- Chrono shared libraries -----------------------------------------------------------------------
+# Every library goes through place_lib, so that it is in $MANIFEST for scripts/collect_licenses.py (which has one audited
+# entry per Chrono module and fails on an unknown libChrono*). A library known by several names is copied once, the other
+# names become symbolic links to it (place_lib). The GoogleTest libraries of the Chrono tests are left out.
 mkdir -p "$LIBDIR/chrono"
 if [ "$OS" = windows ]; then
-  cp "$CHRONO"/bin/*.dll "$LIBDIR/chrono/" 2>/dev/null || cp "$CHRONO"/bin/Release/*.dll "$LIBDIR/chrono/" || die "no Chrono DLLs in $CHRONO/bin"
+  CHRONO_LIBS=("$CHRONO"/bin/*.dll)
+  [ -f "${CHRONO_LIBS[0]}" ] || CHRONO_LIBS=("$CHRONO"/bin/Release/*.dll)
+  [ -f "${CHRONO_LIBS[0]}" ] || die "no Chrono DLLs in $CHRONO/bin"
 else
-  cp -a "$CHRONO"/lib/*."$LIBEXT"* "$LIBDIR/chrono/" 2>/dev/null || true
-  cp -a "$CHRONO"/lib/*.$LIBEXT.* "$LIBDIR/chrono/" 2>/dev/null || true
+  CHRONO_LIBS=("$CHRONO"/lib/*."$LIBEXT"*)
 fi
+N_CHRONO=0
+for f in "${CHRONO_LIBS[@]}"; do
+  [ -f "$f" ] || continue
+  case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in *gtest*|*gmock*) continue ;; esac
+  place_lib "$f" chrono >/dev/null
+  N_CHRONO=$((N_CHRONO+1))
+done
+[ "$N_CHRONO" -gt 0 ] || die "no Chrono libraries in $CHRONO/lib"
+
+# ---- GPL gates ---------------------------------------------------------------------------------------------
+# scripts/collect_licenses.py refuses GPL libraries (FORBIDDEN), GPL / nonfree FFmpeg builds and Rust crates whose SPDX
+# expression is not on its allowlist. The one documented exception is the GCC runtime of Linux packages (libstdc++, libgcc_s,
+# libgomp, libgfortran, libatomic: GPL-3.0 with the GCC Runtime Library Exception 3.1; libquadmath: LGPL-2.1+): it is
+# accepted by name there, only with the three texts of licenses/gcc-runtime, and noted in THIRD_PARTY_NOTICES.md.
+# ---- GPL gate: MoorDyn ---------------------------------------------------------------------------------------
+# SEA-Stack's mooring module links MoorDyn, which is GPLv3. Chrono::FSI-TDPF builds only SEA-Stack's core, infrastructure,
+# hydro and hydro_io libraries, and the Chrono build scripts pass -DSEASTACK_ENABLE_MOORING=OFF as well. Refuse a package in
+# which MoorDyn could have got in anyway: a CMake cache that enables it, a MoorDyn library, or its C API in a library.
+if [ -f "$CHRONO/CMakeCache.txt" ] && grep -Eqi '^SEASTACK_ENABLE_MOORING(:[A-Z]+)?=(ON|TRUE|YES|Y|1)$' "$CHRONO/CMakeCache.txt"; then
+  die "SEASTACK_ENABLE_MOORING is ON in $CHRONO/CMakeCache.txt: MoorDyn is GPLv3 and must not be shipped"
+elif [ ! -f "$CHRONO/CMakeCache.txt" ]; then
+  echo "== MoorDyn gate: $CHRONO has no CMakeCache.txt (fetched / installed Chrono): checking file names and symbols only"
+fi
+for f in "$LIBDIR"/*/*; do
+  [ -f "$f" ] || continue
+  case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+    *moordyn*) die "$f: MoorDyn is GPLv3 and must not be shipped" ;;
+  esac
+done
+for f in "$LIBDIR"/chrono/*; do
+  [ -f "$f" ] || continue
+  if grep -aqE 'MoorDyn_(Create|Init)' "$f"; then die "$f contains MoorDyn (GPLv3): build Chrono with SEASTACK_ENABLE_MOORING=OFF"; fi
+done
 
 # ---- non-system dependencies ------------------------------------------------------------------------
 
@@ -532,6 +639,8 @@ verify_windows() {
       ls "$LIBDIR"/mkl/$dep >/dev/null 2>&1 || { echo "   lib/mkl has mkl_rt but no $dep (loaded by mkl_rt at run time)" >&2; bad=1; }
     done
     for f in "${ALL_EXES[@]}"; do
+      # an executable that does not link the bridge (no delay-loaded DLL at all) has nothing to check
+      dll_imports "$f" delay | grep -q . || continue
       dll_imports "$f" delay | grep -q '^mkl_rt' || { echo "   $(basename "$f") does not delay-load mkl_rt*.dll (omp/build.rs /DELAYLOAD)" >&2; bad=1; }
     done
   fi
@@ -549,6 +658,14 @@ verify_windows() {
       echo "   $(basename "$f") delay-loads $dep (none expected)" >&2; bad=1
     done < <(dll_imports "$f" delay)
   done
+  # 1d. the FMU runtime: an importing tool loads it with the default DLL search order, so the bridge DLLs must be
+  #     delay-loaded (omp-fmu/build.rs, omp-fmu/src/winload.rs puts the folder of the library on PATH first)
+  if [ -f "$LIBDIR/fmu/omp_fmu.dll" ]; then
+    dll_imports "$LIBDIR/fmu/omp_fmu.dll" delay | grep -q '^omp_chrono' \
+      || { echo "   omp_fmu.dll does not delay-load omp_chrono.dll (omp-fmu/build.rs /DELAYLOAD): an FMU could not find it next to the library" >&2; bad=1; }
+    dll_imports "$LIBDIR/fmu/omp_fmu.dll" regular | grep -q '^omp_chrono' \
+      && { echo "   omp_fmu.dll imports omp_chrono.dll at load time (must be delay-loaded)" >&2; bad=1; }
+  fi
   # 2. every bundled DLL: each import is a system DLL or in lib/ (which the PATH of omp::platform::init() covers)
   while read -r f; do
     while read -r dep; do
@@ -586,6 +703,20 @@ if [ -n "$DATA_SRC" ]; then
   rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
   [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
 fi
+# Chrono::FSI-TDPF: the hydrodynamic data file of the example hydro_sphere_regular_waves (a hydro_body resolves relative
+# .h5 paths in the Chrono data folder); the other data sets of data/fsi-tdpf (100 MB) are not shipped
+TDPF_DATA=""
+for d in "$CHRONO/data" "$CHRONO/share/chrono/data" "$ROOT/chrono/data"; do
+  if [ -f "$d/fsi-tdpf/sphere_5.0/sphere.h5" ]; then TDPF_DATA="$d/fsi-tdpf/sphere_5.0"; break; fi
+done
+if [ -n "$TDPF_DATA" ]; then
+  mkdir -p "$PKG/data/fsi-tdpf"
+  rm -rf "$PKG/data/fsi-tdpf/sphere_5.0"
+  cp -R "$TDPF_DATA" "$PKG/data/fsi-tdpf/sphere_5.0"
+  echo "== data/fsi-tdpf/sphere_5.0 from $TDPF_DATA"
+elif [ "$REQUIRE_TDPF" = 1 ]; then
+  die "no fsi-tdpf/sphere_5.0/sphere.h5 in the Chrono data folders, but OMP_REQUIRE_TDPF is set"
+fi
 # ffmpeg for the MP4 export of the animations: an LGPL build of the stand-alone program (see
 # scripts/fetch_ffmpeg.sh), run as a separate process and found by the app in lib/ffmpeg. It has no shared libraries.
 # Without it the GUI asks the user to install ffmpeg.
@@ -602,6 +733,26 @@ elif [ -n "${OMP_REQUIRE_FFMPEG:-}" ] && [ "${OMP_REQUIRE_FFMPEG}" != 0 ]; then
 else
   echo "warning: no ffmpeg in $FF_DIR: MP4 export needs ffmpeg installed on the user's machine" >&2
 fi
+# Intel Open Image Denoise (optional offline denoiser of `omp-cli render --oidn`). Not part of the default package: users
+# download it with `omp-cli oidn-install` (an opt-in download of the user). OMP_PACKAGE_OIDN=1 makes an "extras"
+# package that carries it: the built omp-cli installs the pinned, SHA-256 checked release into a temporary settings folder
+# (OMP_CONFIG_DIR) and the kept files are copied as lib/oidn/lib/ (the libraries find each other through ../lib) with the
+# Apache-2.0 text and the notices of oneDNN / oneTBB as licenses/oidn/. lib/oidn is left alone by list_libs / lib_folders.
+case "${OMP_PACKAGE_OIDN:-}" in
+  ""|0|false|FALSE|off|OFF|no|NO) ;;
+  *)
+    OIDN_CFG="$(mktemp -d)"
+    echo "== Intel Open Image Denoise (OMP_PACKAGE_OIDN)"
+    OMP_CONFIG_DIR="$OIDN_CFG" "$TARGET/omp-cli$EXE" oidn-install || die "omp-cli oidn-install failed (OMP_PACKAGE_OIDN is set)"
+    OIDN_SRC="$(find "$OIDN_CFG/oidn" -mindepth 1 -maxdepth 1 -type d | head -1)"
+    [ -n "$OIDN_SRC" ] && [ -d "$OIDN_SRC/lib" ] && [ -d "$OIDN_SRC/licenses" ] || die "oidn-install left no lib/ and licenses/ folder in $OIDN_CFG"
+    mkdir -p "$LIBDIR/oidn" "$PKG/licenses/oidn"
+    cp -R "$OIDN_SRC/lib" "$LIBDIR/oidn/lib"
+    cp -R "$OIDN_SRC/licenses/." "$PKG/licenses/oidn/"
+    [ -n "$(ls "$PKG/licenses/oidn" 2>/dev/null)" ] || die "no OIDN license text was installed"
+    rm -rf "$OIDN_CFG"
+    ;;
+esac
 # Cantera mechanism files (top-level *.yaml only), found by the app as <exe dir>/data/cantera
 CT_DATA=""
 for d in "$CT_DIR/share/cantera/data" "$CT_DIR/../share/cantera/data" "$ROOT/cantera/data"; do
@@ -623,14 +774,15 @@ copy_doc() { # <source> <name in the package>
   sed -e 's#](\(\.\./\)*omp/README\.md#](README-omp.md#g' -e 's#](\(\.\./\)*wbm/README\.md#](README-wbm.md#g' \
       -e 's#](\(\.\./\)*lbm/PROTOCOL\.md#](README-cfd-protocol.md#g' \
       -e 's#](\.\./README\.md#](README.md#g' -e 's#](omp/)#](README-omp.md)#g' -e 's#](wbm/)#](README-wbm.md)#g' \
-      -e 's#](\.\./LICENSE)#](LICENSE)#g' -e 's#](\.\./THIRD_PARTY_NOTICES\.md#](THIRD_PARTY_NOTICES.md#g' \
+      -e 's#](\.\./LICENSE-MIT)#](LICENSE-MIT)#g' \
+      -e 's#](\.\./LICENSE-APACHE)#](LICENSE-APACHE)#g' -e 's#](\.\./THIRD_PARTY_NOTICES\.md#](THIRD_PARTY_NOTICES.md#g' \
       -e 's#](\.\./licenses#](licenses#g' "$1" > "$PKG/$2"
 }
 copy_doc README.md README.md
 copy_doc omp/README.md README-omp.md
 copy_doc wbm/README.md README-wbm.md
 copy_doc lbm/PROTOCOL.md README-cfd-protocol.md
-cp LICENSE THIRD_PARTY_NOTICES.md "$PKG/"
+cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md "$PKG/"
 if [ -f "$CHRONO/LICENSE-chrono" ]; then
   cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
 elif [ -f "$CHRONO/LICENSE" ]; then
@@ -651,7 +803,7 @@ case "${OMP_REQUIRE_LICENSES:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) LIC_AR
 rm -f "$MANIFEST"
 if [ "$OS" = macos ]; then
   # the app bundle carries the notices too (it is signed again because its contents changed)
-  cp -R "$PKG/LICENSE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
+  cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
   codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
 fi
 
@@ -713,7 +865,8 @@ Nothing needs to be installed. Keep the folders next to the programs:
 
 Documentation: README.md, README-omp.md (user manual), README-wbm.md; in the application: ? > Documentation.
 
-Licenses: OpenMultiPhysics is under the MIT License (LICENSE). The bundled libraries keep their own licenses
+Licenses: OpenMultiPhysics is under the MIT License (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE),
+at your option. The bundled libraries keep their own licenses
 (THIRD_PARTY_NOTICES.md, licenses/). Keep these files with any copy you pass on.
 EOF
 
@@ -753,6 +906,19 @@ printf '%s\n' "$SMOKE_OUT"
 [ "$SMOKE_RC" -eq 0 ] || smoke_fail "${INFO_ARGS[*]}" "$SMOKE_RC"
 if [ "$REQUIRE_CT" = 1 ]; then
   printf '%s\n' "$SMOKE_OUT" | grep -q '^Cantera [0-9]' || die "omp-cli info does not report a Cantera version"
+fi
+# Chrono::FSI-TDPF with its HDF5 libraries: the hydro_body example runs from the package alone (the Chrono data folder and
+# the HDF5 runtime come from the package; a bridge without the module reports that a Chrono build with FSI-TDPF is needed)
+if ls "$LIBDIR"/chrono/*fsitdpf* >/dev/null 2>&1; then
+  SMOKE_RC=0
+  SMOKE_OUT=$(smoke run hydro_sphere_regular_waves) || SMOKE_RC=$?
+  printf '%s\n' "$SMOKE_OUT" | tail -8
+  [ "$SMOKE_RC" -eq 0 ] || smoke_fail "run hydro_sphere_regular_waves" "$SMOKE_RC"
+  printf '%s\n' "$SMOKE_OUT" | grep -q 'ERROR:' && die "the example hydro_sphere_regular_waves failed in the package (Chrono::FSI-TDPF / HDF5)"
+elif [ "$REQUIRE_TDPF" = 1 ]; then
+  die "the package has no Chrono_fsitdpf library (lib/chrono), but OMP_REQUIRE_TDPF is set: the prebuilt Chrono package was built without Chrono::FSI-TDPF"
+else
+  echo "warning: the package has no Chrono::FSI-TDPF: hydro_body components cannot run" >&2
 fi
 # the omp-lbm helper starts with only the bundled libraries and answers HELLO proto=3 / DEVICES (DEVICES 0 without
 # a GPU / software adapter is valid here; CI runs --selftest separately)

@@ -2,7 +2,8 @@
 """Puts the license files of everything a portable package ships into <package>/licenses (scripts/package.sh).
 
   python3 collect_licenses.py --pkg <package dir> --manifest <file> --os linux|macos|windows [--strict]
-  python3 collect_licenses.py --rust-only --out <dir>      only the Rust crate licenses, all platforms
+  python3 collect_licenses.py --rust-only --out <dir> [--roots omp-web --target wasm32-unknown-unknown]
+                                                           only the Rust crate licenses, all platforms (or one root crate / target)
 
 1. copies the repository's licenses/ folder (the license texts of the known components);
 2. for every library below <package>/lib, finds where it came from (the manifest lines "<copy>\t<source>") and copies
@@ -26,12 +27,35 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 STATIC = os.path.join(ROOT, "licenses")
 
+# a Project Chrono module library (libChrono_core.so, Chrono_core.dll, libChronoModels_vehicle.dylib, ...), with or without
+# version suffix: the file name must end here so that chrono_fsi does not match chrono_fsitdpf
+CHRONO_END = r"([._-]|$)"
+# any Project Chrono library: one that matches no entry of KNOWN is an error in every mode, whatever its origin
+CHRONO_ANY = r"(lib)?chrono"
+
 # lower-case file name -> folders of licenses/ that cover it (first match wins)
 KNOWN = [
-    (r"(lib)?omp_(chrono|cantera)\.", []),  # OpenMultiPhysics itself
+    (r"(lib)?omp_(chrono|cantera|fmu)\.", []),  # OpenMultiPhysics itself
     (r"omp-lbm(\.exe)?$", []),  # OpenMultiPhysics itself (Rust crates in licenses/rust/)
     (r"ffmpeg(\.exe)?$", ["ffmpeg"]),  # stand-alone LGPL ffmpeg of lib/ffmpeg (MP4 export)
-    (r"(lib)?chrono", ["chrono", "chrono-third-party", "eigen", "spectra", "thrust", "yaml-cpp"]),
+    # Project Chrono: one entry per audited module. An unknown libChrono* / libChronoModels* file is an error (see
+    # CHRONO_ANY below), so a new module is added here only after its dependencies have been checked.
+    # chrono-third-party holds the notices of the third-party sources compiled into the modules (Bullet, stb, RapidJSON,
+    # the FMI headers, miniz-cpp, fast_matrix_market, FlatBuffers, ...)
+    (r"(lib)?chrono_core" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "spectra", "thrust", "yaml-cpp"]),
+    (r"(lib)?chrono_modal" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "spectra"]),
+    (r"(lib)?chrono_multicore" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "thrust"]),
+    (r"(lib)?chrono_vehicle" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "yaml-cpp"]),  # also vehicle_cosim
+    (r"(lib)?chronomodels_(vehicle|robot)" + CHRONO_END, ["chrono", "chrono-third-party", "eigen"]),
+    (r"(lib)?chrono_peridynamics" + CHRONO_END, ["chrono", "chrono-third-party", "eigen"]),
+    (r"(lib)?chrono_fsi(\.|$)", ["chrono", "chrono-third-party", "eigen"]),  # FSI base (the SPH module is not built)
+    (r"(lib)?chrono_fsitdpf" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "seastack", "yaml-cpp"]),  # SEA-Stack linked in
+    (r"(lib)?chrono_fmi" + CHRONO_END, ["chrono", "chrono-third-party", "eigen"]),  # FMI import: fmu-forge, miniz-cpp, FMI headers
+    # Chrono::Sensor: stb is in chrono-third-party; the Metal / Vulkan backends use system frameworks and the system Vulkan
+    # loader. GLFW / GLEW (optional visualisation, USE_SENSOR_GLFW) and the OptiX / CUDA / OpenVDB backends are not audited:
+    # a package that ships their libraries fails --strict until their texts are added
+    (r"(lib)?chrono_sensor" + CHRONO_END, ["chrono", "chrono-third-party", "eigen"]),
+    (r"(lib)?chrono_pardisomkl" + CHRONO_END, ["chrono", "chrono-third-party", "eigen", "intel-mkl"]),
     (r"(lib)?yaml-cpp", ["yaml-cpp"]),
     (r"(lib)?cantera", ["cantera", "eigen", "highfive", "fmt", "sundials", "yaml-cpp"]),
     (r"(lib)?fmt[.-]", ["fmt"]),
@@ -40,6 +64,7 @@ KNOWN = [
     (r"(lib)?(openblas|blas|lapack|cblas)", ["openblas"]),
     (r"(lib)?(mkl_|iomp5|svml|imf|irc|irng|intlc|mmd)", ["intel-mkl"]),
     (r"(lib)?tk[a-z0-9]+\.", ["opencascade"]),
+    (r"(lib)?openimagedenoise", ["oidn"]),  # optional lib/oidn (OMP_PACKAGE_OIDN=1); licenses/oidn is written by package.sh
     (r"(lib)?tbb", ["onetbb"]),
     (r"(lib)?jemalloc", ["jemalloc"]),
     (r"(lib)?freetype", ["freetype"]),
@@ -52,6 +77,12 @@ KNOWN = [
     (r"libomp[.-]", ["llvm-openmp"]),
     (r"lib(stdc\+\+|gcc_s|gomp|gfortran|quadmath|atomic)", ["gcc-runtime"]),
 ]
+
+# The one documented exception to the "no GPL" rule: the GCC runtime libraries of Linux packages are GPL-3.0 with the GCC
+# Runtime Library Exception 3.1 (libstdc++, libgcc_s, libgomp, libgfortran, libatomic) or LGPL-2.1+ (libquadmath). They are
+# accepted by name only, and only when licenses/gcc-runtime carries the three texts (see THIRD_PARTY_NOTICES.md).
+GCC_RUNTIME = r"lib(stdc\+\+|gcc_s|gomp|gfortran|quadmath|atomic)"
+GCC_RUNTIME_TEXTS = ("GPL-3.0.txt", "GCC-exception-3.1.txt", "LGPL-2.1.txt")
 
 # GPL libraries that distributions pull in through image / video libraries: they must not be in a package
 FORBIDDEN = r"(lib)?(jbig|x264|x265|xvidcore|readline|gsl|gslcblas|fftw3|postproc)([.-]|\d|$)"
@@ -203,6 +234,10 @@ def collect_libraries(pkg, manifest, os_name):
                 if bad:
                     forbidden.append(f"{name}: {bad.group(0).decode(errors='replace')}")
             folders = next((c for pattern, c in KNOWN if re.match(pattern, low)), None)
+            if re.match(GCC_RUNTIME, low):
+                absent = [t for t in GCC_RUNTIME_TEXTS if not os.path.isfile(os.path.join(pkg, "licenses", "gcc-runtime", t))]
+                if absent:
+                    uncovered.append(f"{name}: GCC runtime exception needs licenses/gcc-runtime/{', '.join(absent)}")
             found = None
             src = sources.get(name)
             if src and os.path.exists(src):
@@ -210,12 +245,17 @@ def collect_libraries(pkg, manifest, os_name):
                 if not found and os_name == "linux":
                     found = from_dpkg(src, out)
             missing = [c for c in folders or [] if not glob.glob(os.path.join(pkg, "licenses", c, "*"))]
-            if missing:
+            if folders is None and re.match(CHRONO_ANY, low):
+                # a Chrono module nobody audited: its third-party dependencies are unknown, whatever package it came from
+                uncovered.append(f"{name}: Project Chrono library without an audited entry in KNOWN (source: {src or 'unknown'})")
+            elif missing:
                 uncovered.append(f"{name}: licenses/{', '.join(missing)} is empty")
             elif folders is None and not (found and found[3] > 0):
                 uncovered.append(f"{name}: no license text (source: {src or 'unknown'})")
             rel = os.path.relpath(path, pkg).replace(os.sep, "/")
             origin = f"{found[0]} {found[1]} [{found[2]}]" if found else "see THIRD_PARTY_NOTICES.md"
+            if re.match(GCC_RUNTIME, low):
+                origin += " [GPL-3.0 WITH GCC-exception-3.1 / LGPL-2.1+: documented exception, THIRD_PARTY_NOTICES.md]"
             texts = ", ".join(f"licenses/{c}" for c in folders or [])
             inventory.append(f"{rel}\n    from: {origin}" + (f"\n    texts: {texts}" if texts else ""))
     return inventory, uncovered, forbidden
@@ -223,9 +263,107 @@ def collect_libraries(pkg, manifest, os_name):
 
 # ---- Rust crates ------------------------------------------------------------------------------------------------
 
-def rust_licenses(out, all_platforms):
+# SPDX license expressions of crates are checked against an explicit allowlist. An OR is fine when one alternative is
+# allowed, an AND needs all of its operands, WITH needs an allowed license and an allowed exception. Anything that is not on
+# the list (GPL / AGPL / LGPL-only, SSPL, CC-BY-NC, UNLICENSED, LicenseRef-*, CDDL, EPL, ...) fails.
+ALLOWED_LICENSES = {
+    "MIT", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "BSL-1.0", "0BSD", "Unlicense",
+    "Unicode-3.0", "Unicode-DFS-2016", "CC0-1.0", "CDLA-Permissive-2.0", "OFL-1.1", "Ubuntu-font-1.0",
+    "MPL-2.0",  # file-level copyleft: allowed unmodified, with its notice and a link to the source (THIRD_PARTY_NOTICES.md)
+}
+ALLOWED_EXCEPTIONS = {"LLVM-exception"}
+# crates without an SPDX `license` field (only a license-file): the license a reviewer read in the file
+REVIEWED_LICENSE_FILE = {"cfg_block": "Apache-2.0"}
+
+
+def spdx_tokens(expr):
+    toks = re.findall(r"\(|\)|/|[A-Za-z0-9][A-Za-z0-9.+-]*", expr)
+    if "".join(toks).replace("/", "") != re.sub(r"\s+", "", expr).replace("/", ""):
+        raise ValueError("unexpected characters")
+    return ["OR" if t == "/" else t for t in toks]  # the legacy "MIT/Apache-2.0" form means OR
+
+
+def spdx_allowed(expr):
+    """True when the SPDX expression may be shipped. Raises ValueError for an expression that cannot be parsed."""
+    toks, pos = spdx_tokens(expr), [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take():
+        pos[0] += 1
+        return toks[pos[0] - 1]
+
+    def simple():
+        t = peek()
+        if t is None:
+            raise ValueError("unexpected end")
+        if t == "(":
+            take()
+            v = alt()
+            if peek() != ")":
+                raise ValueError("missing )")
+            take()
+            return v
+        if t in (")", "AND", "OR", "WITH"):
+            raise ValueError(f"unexpected {t}")
+        take()
+        ident = t[:-1] if t.endswith("+") else t  # "MPL-2.0+" = that version or later
+        ok = ident in ALLOWED_LICENSES
+        if peek() == "WITH":
+            take()
+            exc = take()  # always consumed, whatever ok is
+            ok = ok and exc in ALLOWED_EXCEPTIONS
+        return ok
+
+    def conj():
+        v = simple()
+        while peek() == "AND":
+            take()
+            v = simple() and v  # evaluate both operands
+        return v
+
+    def alt():
+        v = conj()
+        while peek() == "OR":
+            take()
+            v = conj() or v
+        return v
+
+    v = alt()
+    if peek() is not None:
+        raise ValueError(f"unexpected {peek()}")
+    return v
+
+
+def vendored_license_files(crate_dir):
+    """License and notice files that belong to a path crate of a vendored project without a license file of its own.
+
+    The crates of the solidcraft/ submodule (the embedded CAD engine) carry no license file in their folders: their
+    copyright line is in the project's NOTICE. The crates of its solidcore kernel (a port of NVIDIA's USD BRep, Apache-2.0
+    only) fall under solidcore/LICENSE and solidcore/NOTICE, which Apache-2.0 section 4 requires to stay with copies."""
+    d = crate_dir.replace(os.sep, "/")
+    if "/solidcraft/solidcore/" in d:
+        folder, names = "solidcore", ("LICENSE", "NOTICE")
+    elif "/solidcraft/" in d:
+        folder, names = "solidcraft", ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE")
+    else:
+        return []
+    return [os.path.join(STATIC, folder, n) for n in names if os.path.isfile(os.path.join(STATIC, folder, n))]
+
+
+# workspace crates whose normal dependencies end up in what a package ships: the executables (omp, lbm), the FMU runtime
+# library (omp-fmu, lib/fmu) and the Python extension (pyomp, the wheel)
+SHIPPED_ROOTS = ("omp", "lbm", "omp-fmu", "pyomp")
+# every root there is, for the license gate of --rust-only: also the browser portal omp-web (CI artifact, not in packages)
+ALL_ROOTS = SHIPPED_ROOTS + ("omp-web",)
+
+
+def rust_licenses(out, all_platforms, roots=SHIPPED_ROOTS, target=None):
     cmd = ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", os.path.join(ROOT, "Cargo.toml")]
-    if not all_platforms:
+    if target:
+        cmd += ["--filter-platform", target]
+    elif not all_platforms:
         host = re.search(r"^host: (\S+)", run("rustc", "-vV") or "", re.M)
         if host:
             cmd += ["--filter-platform", host.group(1)]
@@ -235,8 +373,10 @@ def rust_licenses(out, all_platforms):
     meta = json.loads(text)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    # normal dependencies of the omp and lbm crates: what ends up in the executables
-    todo = [i for i, p in packages.items() if p["name"] in ("omp", "lbm") and i in meta["workspace_members"]]
+    # normal dependencies of the root crates: what ends up in the shipped binaries
+    todo = [i for i, p in packages.items() if p["name"] in roots and i in meta["workspace_members"]]
+    if not todo:
+        die(f"none of the root crates {', '.join(roots)} is in the workspace")
     seen = set()
     while todo:
         i = todo.pop()
@@ -246,12 +386,19 @@ def rust_licenses(out, all_platforms):
         todo += [d["pkg"] for d in nodes[i]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
     crates = sorted((packages[i] for i in seen if i not in meta["workspace_members"]), key=lambda p: (p["name"], p["version"]))
 
-    texts, listing, used_ids = {}, [], set()
+    texts, listing, used_ids, bad = {}, [], set(), []
     for p in crates:
         expr = p.get("license") or ""
-        alternatives = re.split(r"\s+OR\s+|/", expr)
-        if "GPL" in expr and all("GPL" in a for a in alternatives):
-            die(f"crate {p['name']} {p['version']} is only available under a copyleft license: {expr}")
+        if not expr:
+            expr = REVIEWED_LICENSE_FILE.get(p["name"], "")
+            if not expr:
+                bad.append(f"{p['name']} {p['version']}: no SPDX license field (license-file only): read the file and add the "
+                           "crate to REVIEWED_LICENSE_FILE in scripts/collect_licenses.py")
+        try:
+            if expr and not spdx_allowed(expr):
+                bad.append(f"{p['name']} {p['version']}: license `{expr}` is not allowed (allowlist ALLOWED_LICENSES)")
+        except ValueError as e:
+            bad.append(f"{p['name']} {p['version']}: cannot parse license `{expr}` ({e})")
         crate_dir = os.path.dirname(p["manifest_path"])
         files = []
         for base, dirs, names in os.walk(crate_dir):
@@ -259,6 +406,7 @@ def rust_licenses(out, all_platforms):
             files += [os.path.join(base, n) for n in names
                       if re.match(r"(?i)(licen[sc]e|copying|copyright|notice|unlicense|ofl|ufl)", n)
                       and not n.endswith((".rs", ".toml"))]
+        files += vendored_license_files(crate_dir)
         label = f"{p['name']} {p['version']}"
         authors = ", ".join(p.get("authors") or [])
         listing.append(f"{label}  [{expr or 'see license file'}]  {p.get('repository') or ''}"
@@ -272,9 +420,11 @@ def rust_licenses(out, all_platforms):
         if not files:
             used_ids.update(re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]+", expr))
 
+    if bad:
+        die("Rust crates that may not be shipped:\n   " + "\n   ".join(bad))
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "RUST_CRATES.txt"), "w", encoding="utf-8") as fh:
-        fh.write(f"Rust crates in the OpenMultiPhysics executables ({len(crates)})\n\n" + "\n".join(listing) + "\n")
+        fh.write(f"Rust crates in {', '.join(roots)} ({len(crates)})\n\n" + "\n".join(listing) + "\n")
         fh.write("\n\n" + "=" * 100 + "\nLICENSE AND NOTICE FILES OF THE CRATES\n")
         for body, owners in texts.values():
             fh.write("\n" + "=" * 100 + "\n" + "\n".join(sorted(set(owners))) + "\n" + "-" * 100 + "\n" + body + "\n")
@@ -295,12 +445,15 @@ def main():
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--rust-only", action="store_true")
     ap.add_argument("--out")
+    ap.add_argument("--roots", help="--rust-only: comma-separated workspace crates to start from (default: all of them)")
+    ap.add_argument("--target", help="--rust-only: only the dependencies for this target triple (e.g. wasm32-unknown-unknown)")
     a = ap.parse_args()
     if a.rust_only:
         if not a.out:
             ap.error("--rust-only needs --out")
-        n = rust_licenses(a.out, all_platforms=True)
-        print(f"== licenses of {n} Rust crates in {a.out}")
+        roots = tuple(r for r in (a.roots or "").split(",") if r) or ALL_ROOTS
+        n = rust_licenses(a.out, all_platforms=True, roots=roots, target=a.target)
+        print(f"== licenses of {n} Rust crates ({', '.join(roots)}) in {a.out}")
         return
     if not (a.pkg and a.manifest and a.os):
         ap.error("--pkg, --manifest and --os are required")

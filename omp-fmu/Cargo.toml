@@ -1,0 +1,15 @@
+[package]
+name = "omp-fmu"
+version = "0.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "OpenMultiPhysics FMI 2.0 / 3.0 Co-Simulation runtime: the shared library inside exported .fmu files"
+build = "build.rs"
+
+[lib]
+name = "omp_fmu"
+# cdylib: the FMU binary (fmi2* / fmi3* C API); rlib: so that tests can call the same code
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+omp = { path = "../omp" }

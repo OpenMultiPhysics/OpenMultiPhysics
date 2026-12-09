@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openmultiphysics.org/schemas/requirements-1.json",
+  "title": "OpenMultiPhysics requirements spec (requirements.json), schema version 1",
+  "description": "What a model must achieve: targets with units and tolerances, constraints, design variables with bounds, physics scope and verification criteria. Read by the MCP tools validate_spec and synthesize_from_spec (omp/src/mcp/spec.rs); the Rust validator also checks units, measurement expressions and bounds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "physics_scope", "targets"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "schema_version": {"const": 1},
+    "name": {"type": "string", "minLength": 1, "description": "short title of the design problem"},
+    "description": {"type": "string", "description": "the requirement in words, for the model builder"},
+    "physics_scope": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "examples": ["mechanics", "multibody", "structural", "thermal", "electrical", "circuit", "magnetics", "gas", "refrigeration", "cfd", "acoustics", "chemistry", "control", "vehicle", "hydraulics", "fatigue", "cad"]},
+      "description": "physics areas the model covers; unknown names are accepted with a warning"
+    },
+    "study": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["transient", "static", "modal", "frequency", "dc_sweep"]},
+        "t_end": {"type": "number", "exclusiveMinimum": 0, "description": "end time [s]"},
+        "dt": {"type": "number", "exclusiveMinimum": 0, "description": "time step [s], not above t_end"},
+        "out_dt": {"type": "number", "exclusiveMinimum": 0, "description": "output interval [s]"}
+      }
+    },
+    "design_variables": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/design_variable"},
+      "description": "what the optimizer may change; each becomes a case parameter referenced as \"[name]\""
+    },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/criterion"},
+      "description": "what the design must achieve or optimize; every target is evaluated on the verification run"
+    },
+    "constraints": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/criterion"},
+      "description": "limits the design must respect (goals equal, at_most, at_least, within); ids are unique across targets and constraints"
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "method": {"enum": ["auto", "bayesian_opt", "cma_es", "nsga2", "bobyqa", "nelder_mead", "lbfgsb", "multi_fidelity"]},
+        "max_evals": {"type": "integer", "minimum": 1, "maximum": 2000},
+        "max_wall_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "wall-time cap of the optimizer [s]"},
+        "doe_samples": {"type": "integer", "minimum": 1, "maximum": 500},
+        "seed": {"type": "integer", "minimum": 0}
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "audit_max_status": {"enum": ["pass", "warn"], "default": "warn", "description": "worst conservation-audit status (omp/src/audit.rs) that still passes; FAIL never passes"},
+        "attest": {"type": "boolean", "default": false, "description": "bundle model, results and manifest into a hash-signed evidence pack when everything passed (verification & validation benchmark report; not a regulatory certification)"},
+        "certify": {"type": "boolean", "deprecated": true, "description": "former name of attest"},
+        "check_set": {"type": "string", "default": "basic", "description": "check set(s) of the evidence pack: an id listed by `omp-cli attest list`, several separated by commas, or all"}
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "needs_cad": {"type": "boolean", "description": "the design needs authored geometry (cad_* tools); add \"cad\" to physics_scope"},
+        "notes": {"type": "string"}
+      }
+    },
+    "build_hints": {"type": "array", "items": {"type": "string"}, "description": "free-text hints for the model builder: components, topology, starting values"}
+  },
+  "$defs": {
+    "tolerance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "abs": {"type": "number", "minimum": 0, "description": "absolute tolerance, in the unit of the criterion"},
+        "rel": {"type": "number", "minimum": 0, "description": "relative tolerance (fraction of the value); the accepted band is the larger of abs and rel*|value|"}
+      }
+    },
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "expr", "goal"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "description": {"type": "string"},
+        "expr": {"type": "string", "description": "measurement expression of the optimization tools, e.g. final(\"Mass | temperature\"), max(\"Motor | speed\"), mean(\"Load | power\"), metric(\"Part\", \"stress\")"},
+        "unit": {"type": "string", "description": "unit of value, lower, upper and tolerance (SI unit of the expression when empty); e.g. K, degC, W, mm, N/m^2"},
+        "goal": {"enum": ["minimize", "maximize", "equal", "at_most", "at_least", "within"], "description": "constraints may not use minimize / maximize"},
+        "value": {"type": "number", "description": "required for equal, at_most, at_least"},
+        "lower": {"type": "number", "description": "within: lower bound"},
+        "upper": {"type": "number", "description": "within: upper bound, above lower"},
+        "tolerance": {"$ref": "#/$defs/tolerance"},
+        "weight": {"type": "number", "minimum": 0, "description": "objective weight (default 1)"}
+      },
+      "allOf": [
+        {"if": {"properties": {"goal": {"enum": ["equal", "at_most", "at_least"]}}}, "then": {"required": ["value"]}},
+        {"if": {"properties": {"goal": {"const": "within"}}}, "then": {"required": ["lower", "upper"]}}
+      ]
+    },
+    "design_variable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "description": "case parameter name"},
+        "description": {"type": "string"},
+        "component": {"type": "string", "description": "name of the component the variable drives (with attribute)"},
+        "attribute": {"type": "string", "description": "attribute key of that component; bound as \"[name]\" when the spec is applied"},
+        "unit": {"type": "string"},
+        "kind": {"enum": ["continuous", "integer", "discrete"], "default": "continuous"},
+        "min": {"type": "number", "description": "lower bound (continuous / integer, required)"},
+        "max": {"type": "number", "description": "upper bound, above min (continuous / integer, required)"},
+        "initial": {"type": "number", "description": "starting value within the bounds"},
+        "values": {"type": "array", "minItems": 1, "items": {"type": "number"}, "description": "allowed values of a discrete variable"},
+        "log_scale": {"type": "boolean", "default": false, "description": "search on a log scale (needs min > 0)"}
+      }
+    }
+  }
+}

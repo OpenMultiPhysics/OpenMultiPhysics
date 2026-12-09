@@ -1,0 +1,17 @@
+[package]
+name = "pyomp"
+version = "0.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "pyomp: Python SDK of OpenMultiPhysics (PyO3 extension module pyomp._native)"
+build = "build.rs"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+omp = { path = "../omp" }
+# abi3: one wheel per platform for Python 3.9 and later
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"] }
+serde_json = "1"

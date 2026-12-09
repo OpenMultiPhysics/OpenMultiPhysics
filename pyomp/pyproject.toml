@@ -1,0 +1,40 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pyomp"
+dynamic = ["version"]
+description = "Python SDK of OpenMultiPhysics: build, run and step multiphysics models from Python"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = ["numpy>=1.22"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.5"]
+hdf5 = ["h5py>=3.8"]
+fmi = ["fmpy>=0.3.20"]
+test = ["pytest>=7", "pandas>=1.5", "fmpy>=0.3.20"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "pyomp._native"
+manifest-path = "Cargo.toml"
+strip = true
+# the wheel built by `maturin build` holds only pyomp/_native; scripts/repair_pyomp_wheel.py adds the native libraries
+# (pyomp/libs), the data files (pyomp/data) and the FMU runtime from an OpenMultiPhysics package (see pyomp/README.md)
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

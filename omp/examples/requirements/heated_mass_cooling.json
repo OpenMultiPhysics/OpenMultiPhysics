@@ -1,0 +1,24 @@
+{
+  "$schema": "./requirements_schema.json",
+  "schema_version": 1,
+  "name": "Heated mass cooling",
+  "description": "A 50 W heat source warms a 0.5 kg aluminium block that loses heat to 25 degC ambient air through a convective surface. Choose the convective conductance so the block stays below 80 degC after 1 h while using as little fin area as possible.",
+  "physics_scope": ["thermal"],
+  "study": {"kind": "transient", "t_end": 3600, "dt": 1.0, "out_dt": 10},
+  "design_variables": [
+    {"name": "hA", "description": "convective conductance h*A of the surface", "component": "Convection", "attribute": "conductance", "unit": "W/K", "min": 0.2, "max": 5.0, "initial": 1.0}
+  ],
+  "targets": [
+    {"id": "min_hA", "description": "smallest surface that still meets the limit", "expr": "[hA]", "goal": "minimize", "unit": "W/K"},
+    {"id": "t_final", "description": "block temperature after 1 h", "expr": "final(\"Block | temperature\")", "goal": "at_most", "unit": "degC", "value": 80, "tolerance": {"abs": 0.5}}
+  ],
+  "constraints": [
+    {"id": "t_peak", "description": "never above the hard limit", "expr": "max(\"Block | temperature\")", "goal": "at_most", "unit": "degC", "value": 85}
+  ],
+  "budget": {"method": "auto", "max_evals": 60, "max_wall_s": 120, "seed": 1},
+  "verification": {"audit_max_status": "warn", "attest": false, "check_set": "basic"},
+  "build_hints": [
+    "thermal network: a heat source and a thermal mass named 'Block' (0.5 kg, aluminium, 25 degC start) joined to an ambient temperature boundary by a convection component named 'Convection'",
+    "describe_component on the thermal kinds gives the real attribute keys: use them in the design variable's 'attribute' field"
+  ]
+}

@@ -1,0 +1,11 @@
+[build]
+target = "index.html"
+dist = "dist"
+# The server serves dist/ from the page's origin; relative URLs keep it mountable under a prefix.
+public_url = "./"
+
+[serve]
+port = 8081
+# trunk serve proxies the API to a local omp-server, so the page and the API share an origin
+[[proxy]]
+backend = "http://127.0.0.1:8080/api/"

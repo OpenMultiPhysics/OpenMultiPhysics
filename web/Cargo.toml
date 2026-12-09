@@ -1,0 +1,31 @@
+[package]
+name = "omp-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "OpenMultiPhysics single-user browser front end for a local omp-server (egui, WASM, with a native build for CI and development)"
+
+# Deliberately no dependency on the `omp` crate: it links Chrono and the C++ bridge. All data comes from
+# omp-server over its REST API (`/api/v1`; see omp/src/cloud/portal.rs for the routes).
+
+[dependencies]
+egui_plot = "0.38"
+serde_json = "1"
+
+# native build (development / CI): same eframe backend as the desktop app
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.37", features = ["glow"] }
+ureq = "3"
+rfd = "0.18"
+
+# browser build: WebGL2 through glow, no winit / wgpu / system fonts
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.18"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Window", "Document", "Element", "HtmlElement", "HtmlAnchorElement", "HtmlCanvasElement", "Location",
+    "Request", "RequestInit", "Response", "Blob", "BlobPropertyBag", "Url",
+] }

@@ -1,8 +1,15 @@
-//! Headless runner: `omp-cli list`, `omp-cli run <demo number | demo id | model.json> [--case N]`,
+//! Headless runner: `omp-cli list [physics] [--complexity c] [--dim d]`, `omp-cli run <demo number | demo id | model.json> [--case N] [--restart state.omps] [--checkpoint state.omps]`,
 //! `omp-cli doe <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli opt <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli mc <model.json|demo_id> [--out <file.ompr>] [--json]`,
-//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model.json|results.ompr|demo> --output <path> [--case N]`.
+//! `omp-cli diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [--md] [--json] [--kpi-tol 1e-3] [--fail-on-regression] [--out <path>]`,
+//! `omp-cli scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]`,
+//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model.json|results.ompr|demo> --output <path> [--case N]`.
+//! `omp-cli post [file.ompr] --mode <mac|clt|expr> [options]`, `omp-cli psycho <file.ompr> [--channel <comp|name>] [--field free|diffuse]`, `omp-cli cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>]`.
+//! `omp-cli export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs a;b] [--outputs a;b] [--params a;b] [--id name] [--binary lib] [--require-binary]` writes the model as a Co-Simulation FMU.
+//! `omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <json>] [--camera-path orbit|keyframes.json|follow:<body>] [--format png|png16|exr] [--aovs albedo,normal,depth,value] [--video mp4|gif] [--oidn] [--baseline-cam 0|1] [--mag3d <layers|json|none>] [--env <spec>] [--run]` writes stills (PNG, 16-bit PNG or OpenEXR), image sequences and videos of the 3D scene without a window, with a JSON sidecar per image.
+//! `omp-cli post3d <map|calc|vortex|probe|diff|demo> key=value ...` (field mapping, field calculator, vortex cores, probes, case diff of 3D results),
+//! `omp-cli daq|calibrate|efficiency-map|drive-cycle|report ...` (measurement import, calibration, PM machine efficiency maps and drive cycles, report templates).
 //! `run … --save out.ompr [--export out.csv]` writes the model/results and optionally runs scientific/EDA export; `omp-cli show out.ompr`
 //! summarizes a saved model with results.
 //! `omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S]
@@ -98,22 +105,131 @@ fn run_cases_collect(p: &Project, cases: &[usize], mut log: impl FnMut(usize, &s
 const USAGE: &str = "\
 usage: omp-cli <command> [arguments]
 
-  list [physics]                         the built-in examples (physics: %PHYSICS%)
+  list [physics] [--complexity simple|intermediate|advanced] [--dim 0D|1D|2D|3D]
+                                         the built-in examples (physics: %PHYSICS%)
   info [--require-cantera] [--require-lbm]   versions and data folders of the loaded libraries
   licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
+  oidn-install                           download Intel Open Image Denoise (opt-in, ~50 MB)
   cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)
+  render-caps                            graphics adapters as the renderer sees them (JSON): geometry path (mesh shaders / compute / CPU),
+                                         tracing tier (ray queries / compute BVH), mesh and storage limits, and the adapter that would be used
+  geom-check [<out_dir>]                 check of the GPU geometry: mesh shaders vs compute vs CPU frame times and images,
+                                         GPU isosurface against the CPU one (JSON; exit 1 unless it passes)
+  render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]
+                                         Phase 0 geometry spike (CPU / compute / mesh-shader frame times); the path tracer spike was
+                                         replaced by `render --preset pt`
+  export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]
+                                         OpenUSD (.usda) export of the 3D scene: meshes with time-sampled points and vertex colors, spheres, lines,
+                                         UsdPreviewSurface materials (+ textures copied to textures/), camera and lights; for Omniverse, Blender, Houdini
+  render-check [--out <dir>] [--only furnace|lambert|bvh|crack|determinism|colormap|hdri|g3|volume|denoise|refit|export|materials|usd|all] [--quick]
+                                         checks of the path tracer (white furnace, Lambert plane under a sun, BVH traversal against
+                                         brute force, watertightness, determinism, colormap fidelity, environment-map sampling) and the
+                                         volume checks (Gaussian blob, slab, color ramp, single scattering against analytic values); materials:
+                                         glass furnace, an IOR 1 sphere is invisible, texture lookup, emission, the default environment is the
+                                         key light bit for bit, an unshadowed shadow catcher equals the background; JSON on stdout, exit
+                                         code 3 unless every selected check passes (all: every check except g3 and usd; needs a GPU
+                                         adapter with compute shaders, usd needs none)
+  render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline]
+      [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--baseline-cam 0|1] [--mag3d <layers | json | none>] [--run]
+      [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--oidn] [--repeat-frame N]
+      [--camera-path orbit[:turns[:elevation]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--video mp4|gif] [--fps N] [--crf N]
+      [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>]
+      [--volume auto|none|speed|vorticity|qcrit|temperature|pressure|<extra>|bmag|hmag|jmag|<json>] [--volume-opacity k]
+      [--env default|studio|hdri:<studio|overcast|sunny|industrial|file.hdr|file.exr>[,intensity=k][,rot=deg][,sun=on|off][,ground=none|plane|catcher]]
+                                         headless still of the 3D scene (no window): the initial state of a model (no simulation), the stored
+                                         frames of a results file (last frame unless --frame N; --all-frames writes <out>_0000.png ...), or the
+                                         frames of a fresh run (--run runs case 0 first when the model has no results). Presets: raster (software
+                                         z-buffer, needs no GPU); pt (progressive compute-shader path tracer, 6 path vertices, --spp default 64),
+                                         offline (16 path vertices, --spp default 256) and enhanced (the path tracer of the live view with 2 path
+                                         vertices and the a-trous denoiser, --spp default 16). --time-budget <s> stops pt and offline from adding
+                                         samples after that many seconds (--spp is still the upper limit; enhanced ignores it).
+                                         --max-depth N sets the path vertices and --seed N the random seed. The path
+                                         tracer colors fields per hit from the colormap (--color-mode data, the default for fields: Lambert
+                                         shading normalized to 1, identity tone curve; flat: the legend color on every face; cinematic: AgX
+                                         with --exposure EV, the default without a field). --size defaults to 1280x720; --spp does not
+                                         affect raster. --camera is JSON with eye / target / up [m], fov [deg], ortho (true | visible height
+                                         [m]) or the orbit yaw / pitch [deg], dist [m] (default: the thumbnail view of the whole model). --baseline-cam
+                                         takes the fixed camera 0 (thumbnail) or 1 (orthographic, every scene generator exercised) of the scene
+                                         check, as the viewer draws it. --mag3d sets the display of the 3D magnetics domains of a results file
+                                         (drawn by default: surface, slice and vectors): a comma list of surface, slice, vectors, streamlines,
+                                         isosurface, or JSON of the magnetics panel options (field bmag|bx|by|bz|hmag|hx|hy|hz|jmag|loss|energy|phi,
+                                         slice_axis, slice_pos, vector_h, n_streamlines, iso_frac, animate_harmonic, phase [rad], ...), or none.
+                                         --volume (path tracer presets): the scalar of the CFD domains (or the 3D magnetics) drawn as an
+                                         emitting and absorbing medium with the colormap of the legend (auto: |vorticity| of the flow
+                                         domains, and the water surface of free-surface domains; none: only the box outlines), or JSON
+                                         with the keys field, opacity, tf ({colormap, range, opacity: [[u, alpha], ...], unit_distance,
+                                         density_scale, albedo, emission, anisotropy}), liquid, liquid_absorption and shadows;
+                                         --volume-opacity scales its extinction. Flow-only CFD results render their boxes and volume.
+                                         --env (path tracer presets; the raster ignores it with a warning): the lighting environment.
+                                         default is the key light and sky of the viewer; studio a soft studio map with a soft key from the
+                                         viewer's light direction; hdri:<id or file> one of the bundled CC0 maps or an equirectangular .hdr /
+                                         .exr (z up, relative to the model file), shown as the background. intensity scales the light at the
+                                         exposure of intensity 1, rot turns the map about z [deg], sun=off clips the sun peak of a map (or
+                                         removes the key light), ground adds a gray plane under the model or a shadow catcher (only the
+                                         shadows, over the background; their opacity in the alpha of an EXR). Also JSON
+                                         ({preset, intensity, rotation_deg, sun, ground}). Materials of the model (transmission, IOR,
+                                         emission, texture maps) are used by the path tracer.
+                                         Writes the PNG and <png>.json (preset, backend, size, spp, times,
+                                         adapter, triangle / sphere / segment counts, camera).
+                                         Export: --format png (default), png16 (16-bit PNG of the display image) or exr (32-bit float linear
+                                         RGBA; with pt / offline the scene-referred radiance before the tone curve, the background transparent);
+                                         --aovs adds the layers albedo (albedo.R/G/B), normal (normal.X/Y/Z, world), depth (depth.Z, camera
+                                         distance in m, inf where nothing is hit) and value (value.V, the field in the units of the legend, NaN
+                                         where none) to an EXR of a path tracer preset. --frames first:last[:step] (or --all-frames) writes
+                                         <out>_0000.<ext>, ...; --camera-path orbit[:turns[:elevation deg]] (turntable around the model, whole
+                                         turns loop), keyframes (JSON list of {t: simulation seconds, cam: {eye, target, up, fov, yaw,
+                                         pitch, dist}}, a spline through the keys) or follow:<body name>[:dx,dy,dz] (body, mesh or particle cloud,
+                                         offset in m) moves the camera over the frames. --video mp4 | gif (a sequence; the images are kept; mp4
+                                         needs ffmpeg, gif does not and is scaled to at most 960 px wide; --fps default 30, --crf default 18,
+                                         mp4 only) writes <out stem>.mp4 / .gif. --oidn denoises pt / offline images with Intel OIDN
+                                         (guided by albedo and normal) when it is installed (omp-cli oidn-install), else it warns and does
+                                         not denoise. --repeat-frame N repeats the one frame
+                                         of a model without results N times: a turntable of a static model (--camera-path orbit --all-frames).
   check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
   run <example | model.json> [--case N] [--save out.ompr] [--export <path>] [--export-format <fmt>]
-                                         run the active cases, print results, and optionally save / export
+      [--restart state.omps] [--checkpoint state.omps]
+                                         run the active cases, print results, and optionally save / export;
+                                         start from / write a state checkpoint (with several cases each
+                                         case writes the same checkpoint: pick one with --case N)
   doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling
   opt <model.json|demo_id> [--out <file.ompr>] [--json]     run parametric optimization
   mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification
   show <saved.ompr>                      summarize a saved model with results
+  diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [--md] [--json] [--kpi-tol 1e-3] [--fail-on-regression] [--out <path>]
+                                         git-native semantic model and KPI regression diff (exit code 2 on regression)
+  scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]
+                                         public open V&V accuracy scorecard across 12 built-in analytic benchmarks
   export <example | model.json> <file.json>                 write a model as JSON (legacy shorthand)
-  export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model|results.ompr> --output <path> [--case N] [options]
-                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir)
+  export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model|results.ompr> --output <path> [--case N] [options]
+                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir, glTF .glb, offline WebGL2 .html)
+  export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs ..] [--outputs ..] [--params ..] [--id <name>] [--binary <lib>] [--require-binary]
+                                         FMI 2.0 / 3.0 Co-Simulation FMU of a transient model (live controls = inputs, result channels = outputs, case parameters = parameters)
+  post [file.ompr] --mode <mac|clt|expr> [options] [--json]
+                                         structural post-processing (MAC modal correlation, CLT laminate ABD/FPF, FE mesh field expressions)
+  psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]
+                                         ISO 532-1 Zwicker loudness, sharpness, roughness, fluctuation, tonality & A/C/Z SPL
+  cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--json]
+                                         CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion
+  daq <file.tdms|mf4|h5|csv>             list the channels of a measurement file (format detected from the content)
+  rom train|info|export ...              train a field / dynamic ROM from a saved .ompr, show an .omprom, export it to C99 or ONNX (omp-cli rom -h)
+  calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--apply <out.ompr>] [--json]
+                                         fit case parameters to measured channels (95 % confidence intervals)
+  efficiency-map <model> [--speed-max-rpm N] [--n-speed N] [--n-torque N] [--out dir] [--json]
+                                         PMSM torque-speed-efficiency map (MTPA / field weakening / MTPV)
+  drive-cycle <model> [--cycle wltp|ftp75|us06|nedc] [--vehicle key=value,...] [--json]
+                                         energy on a drive cycle with the machine efficiency map
+  report <template.md> [--model <model|results>] [--case N] [--cycle wltp|...] [--out dir] [--name base] [--strict]
+                                         render a pointer template into Markdown, HTML and PNG / SVG plots
+  post3d <map|calc|vortex|probe|diff|demo> key=value ...
+                                         3D field post-processing: non-conformal mapping, field calculator, Q / lambda2 vortex cores, probes, case diff
+  life <saved.ompr> '<json>'             fatigue / damage of a result channel (arguments of the fatigue_analysis tool)
   visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
   audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)
+  attest <list|keygen|run|check> ...     hash-signed evidence packs (UL 9540A, IPC-2152, EN 14825, IEEE 1547 check sets); `attest --help`; `certify` is a deprecated alias
+  pkg <init|publish|install|search|info|list|remove|verify|import> ...   package registry (folder, Git, OCI) for subassemblies, materials, models; `pkg --help`
+  cluster <slurm|endpoints> ...  Slurm launcher for a personal omp-worker pool; `cluster --help`
+  worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout s]   run the cases on omp-worker daemons
+  stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr]   stream a real-time run (WebSocket / MQTT / Zenoh)
 
 An example is its number or id from `omp-cli list`. -h / --help prints this text.";
 
@@ -156,24 +272,26 @@ struct ExportCliArgs {
 }
 
 fn export_usage() -> &'static str {
-    "usage: omp-cli export [--format csv|vtu|hdf5|touchstone|spice|json] --input <model.json|results.ompr|demo> --output <path> [--case N] [options]\n\
+    "usage: omp-cli export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model.json|results.ompr|demo> --output <path> [--case N] [options]\n\
      \n\
      Positional shorthand: omp-cli export <input> <output> [--format <fmt>] [options]\n\
      \n\
      Common options:\n\
-       --format <csv|vtu|hdf5|touchstone|spice|json>  export format (inferred from --output extension when omitted)\n\
+       --format <csv|vtu|hdf5|touchstone|spice|glb|html3d|json>  export format (inferred from --output extension when omitted)\n\
        --input <path|demo>                        model .json, saved .ompr, or example id/number\n\
        --output <path>                            destination file path\n\
-       --case <N>                                 case index (CSV default: all cases; VTU/HDF5/Touchstone/SPICE default: 0)\n\
+       --case <N>                                 case index (CSV default: all cases; VTU/HDF5/Touchstone/SPICE/GLB/HTML3D default: 0)\n\
        --run / --no-run                           force running study / forbid auto-run when input has no stored results\n\
      CSV options:\n\
        --channels <a,b,...>                       comma-separated channel/curve/spectrum filter (repeatable)\n\
        --no-metrics --no-modes --no-curves --no-spectra --no-comments\n\
      VTK (.vtu) / VTKHDF (.vtkhdf, .h5, .hdf5) options:\n\
-       --source <auto|fe|mag3d|mag2d|cfd|field>   spatial field source (default: auto)\n\
+       --source <auto|fe|mag3d|mag2d|cfd|field|pde>   spatial field source (default: auto)\n\
        --frame <N>                                frame / frequency index (default: last frame for .vtu, or all frames for .vtkhdf)\n\
        --domain <name>                            filter by component/domain name\n\
        --all-frames                               export all frames (.vtu + ParaView .pvd collection; .vtkhdf embeds /VTKHDF/Steps)\n\
+     glTF 2.0 (.glb) / Offline WebGL2 3D Viewer (.html):\n\
+       --format glb | html3d                      exports deformed 3D meshes and rigid bodies with vertex colormap\n\
      Touchstone (.s1p/.s2p) options:\n\
        --z0 <ohms>                                reference impedance Z0 [Ohm] (default: 50)\n\
        --param <S|Z|Y>                            network parameter type (default: S)\n\
@@ -251,7 +369,7 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
             "--source" => {
                 let v = need_val(args, i, a);
                 vtk.source = VtkSource::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field)");
+                    eprintln!("error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field, pde)");
                     std::process::exit(1);
                 });
                 i += 1;
@@ -383,7 +501,9 @@ fn run_export_dispatch(
     vtk: &VtkOptions,
     touchstone: &TouchstoneOptions,
     spice: &SpiceOptions,
+    model_dir: Option<&Path>,
 ) -> Result<export::ExportSummary, String> {
+    let glb = || omp::gltf_export::GlbOptions { appearances: omp::materials::component_appearances(project), texture_dir: model_dir.map(|d| d.to_path_buf()), ..Default::default() };
     match fmt {
         ExportFormat::Csv => export::export_csv(out_path, results, case, csv),
         ExportFormat::Vtu => {
@@ -399,6 +519,8 @@ fn run_export_dispatch(
             export::export_touchstone(out_path, r, touchstone)
         }
         ExportFormat::Spice => export::export_spice(out_path, project, spice),
+        ExportFormat::Glb => export::export_glb(out_path, results, case, &glb()),
+        ExportFormat::Html3d => export::export_html3d(out_path, &project.name, results, case, &glb()),
     }
 }
 
@@ -622,6 +744,397 @@ fn print_mc_summary(title: &str, res: &MonteCarloResult) {
     }
 }
 
+struct DiffCliArgs {
+    left: String,
+    right: String,
+    md: bool,
+    json: bool,
+    rel_tol: f64,
+    abs_tol: f64,
+    fail_on_regression: bool,
+    out_path: Option<String>,
+}
+
+fn diff_usage() -> &'static str {
+    "usage: omp-cli diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [options]\n\
+     \n\
+     Compares two OpenMultiPhysics models (and their stored simulation results, when both files\n\
+     contain them) semantically: project metadata, study settings, components (matched by name\n\
+     then id), normalized connections, geometry assets, case setup, and KPI deltas.\n\
+     \n\
+     Options:\n\
+       --md                    render GitHub-flavored Markdown tables (for PR reviews)\n\
+       --json                  render structured JSON (`ModelDiff`)\n\
+       --kpi-tol <float>       relative KPI regression tolerance (default: 1e-3)\n\
+       --abs-tol <float>       absolute KPI tolerance near zero (default: 1e-9)\n\
+       --fail-on-regression    exit with code 2 if any KPI regression exceeds tolerance\n\
+       --out, -o <path>        write the diff report to a file"
+}
+
+fn parse_diff_args(args: &[String]) -> DiffCliArgs {
+    let mut left: Option<String> = None;
+    let mut right: Option<String> = None;
+    let mut md = false;
+    let mut json = false;
+    let mut rel_tol = omp::diff::DiffOptions::default().rel_tol;
+    let mut abs_tol = omp::diff::DiffOptions::default().abs_tol;
+    let mut fail_on_regression = false;
+    let mut out_path: Option<String> = None;
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--md" | "--markdown" => md = true,
+            "--json" => json = true,
+            "--fail-on-regression" => fail_on_regression = true,
+            "--kpi-tol" => {
+                let v = need_val(args, i, a);
+                rel_tol = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or_else(|| {
+                    eprintln!("error: --kpi-tol expects a non-negative finite number (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--abs-tol" => {
+                let v = need_val(args, i, a);
+                abs_tol = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or_else(|| {
+                    eprintln!("error: --abs-tol expects a non-negative finite number (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--out" | "-o" => {
+                out_path = Some(need_val(args, i, a));
+                i += 1;
+            }
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `diff`\n\n{}", diff_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if left.is_none() {
+                    left = Some(pos.to_string());
+                } else if right.is_none() {
+                    right = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", diff_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(left), Some(right)) = (left, right) else {
+        eprintln!("{}", diff_usage());
+        std::process::exit(1);
+    };
+
+    DiffCliArgs { left, right, md, json, rel_tol, abs_tol, fail_on_regression, out_path }
+}
+
+struct ScorecardCliArgs {
+    list: bool,
+    domains: Vec<String>,
+    md: bool,
+    json: bool,
+    timeout_s: f64,
+    out_path: Option<String>,
+}
+
+fn scorecard_usage() -> &'static str {
+    "usage: omp-cli scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]\n\
+     \n\
+     Runs the public Open V&V Accuracy Scorecard (12 fast built-in analytic/reference benchmarks\n\
+     across FEA, modal, multibody, electrical, magnetics, thermal, gas, WBM acoustics, and\n\
+     refrigeration) and reports measured vs. analytic error. Exits with code 2 on any failure.\n\
+     \n\
+     Options:\n\
+       --list                  list the benchmarks without running simulations\n\
+       --domain <filter>       filter by domain, benchmark id, or demo id (comma-separated or repeatable)\n\
+       --md                    render GitHub-flavored Markdown scorecard\n\
+       --json                  render structured JSON report\n\
+       --timeout <sec>         per-benchmark wall-time limit in seconds (default: 60)\n\
+       --out, -o <path>        write the scorecard report to a file"
+}
+
+fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
+    let mut list = false;
+    let mut domains = Vec::new();
+    let mut md = false;
+    let mut json = false;
+    let mut timeout_s = omp::scorecard::ScorecardOptions::default().timeout_s;
+    let mut out_path: Option<String> = None;
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--list" => list = true,
+            "--md" | "--markdown" => md = true,
+            "--json" => json = true,
+            "--domain" | "-d" => {
+                let v = need_val(args, i, a);
+                for part in v.split(',') {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        domains.push(s.to_string());
+                    }
+                }
+                i += 1;
+            }
+            "--timeout" => {
+                let v = need_val(args, i, a);
+                timeout_s = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).unwrap_or_else(|| {
+                    eprintln!("error: --timeout expects a positive number of seconds (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--out" | "-o" => {
+                out_path = Some(need_val(args, i, a));
+                i += 1;
+            }
+            x => {
+                eprintln!("error: unknown option '{x}' for `scorecard`\n\n{}", scorecard_usage());
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    ScorecardCliArgs { list, domains, md, json, timeout_s, out_path }
+}
+
+/// `WxH` of `--size`.
+fn parse_size(s: &str) -> Option<(usize, usize)> {
+    let (w, h) = s.split_once(['x', 'X'])?;
+    let (w, h) = (w.parse::<usize>().ok()?, h.parse::<usize>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// `omp-cli render`: stills of the 3D scene (see `omp::render::export`).
+fn render_command(args: &[String]) {
+    use omp::render::export::{Aovs, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, MagSetting, Preset, StillRequest, StillSource, VideoFormat, VolumeSetting, render_mag_case, render_still, select_backend, run_export, write_still};
+    const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--env default|studio|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
+    fn die(msg: &str) -> ! {
+        eprintln!("error: {msg}");
+        std::process::exit(1)
+    }
+    let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    let has = |n: &str| args.iter().any(|a| a == n);
+    let num = |n: &str| flag(n).map(|v| v.parse::<usize>().unwrap_or_else(|_| die(&format!("{n} expects a non-negative integer (got '{v}')"))));
+    let Some(out) = flag("--out") else {
+        eprintln!("{USAGE}");
+        std::process::exit(1);
+    };
+    let preset = flag("--preset").map(|p| Preset::parse(&p).unwrap_or_else(|e| die(&e))).unwrap_or(Preset::Raster);
+    if let Err(e) = select_backend(preset) {
+        die(&e);
+    }
+    let (width, height) = match flag("--size") {
+        Some(sz) => parse_size(&sz).unwrap_or_else(|| die(&format!("--size expects WxH, e.g. 1920x1080 (got '{sz}')"))),
+        None => (1280, 720),
+    };
+    let spp = num("--spp").map_or(StillRequest::default_spp(preset), |v| v.max(1) as u32);
+    let color_mode = flag("--color-mode").map(|m| omp::render::pt::ColorMode::parse(&m).unwrap_or_else(|e| die(&e)));
+    let max_depth = num("--max-depth").map(|v| v.max(1) as u32);
+    let seed = num("--seed").map_or(1, |v| v as u32);
+    let time_budget_ms = flag("--time-budget").map(|v| v.parse::<f64>().ok().filter(|t| *t > 0.0).unwrap_or_else(|| die(&format!("--time-budget expects seconds > 0 (got '{v}')"))) * 1e3);
+    let env = flag("--env").map(|e| omp::render::env::parse_env(&e).unwrap_or_else(|e| die(&format!("--env: {e}")))).unwrap_or_default();
+    let exposure_ev = flag("--exposure").map_or(0.0, |v| v.parse::<f32>().unwrap_or_else(|_| die(&format!("--exposure expects EV as a number (got '{v}')"))));
+    if has("--camera") && has("--baseline-cam") {
+        die("--camera and --baseline-cam exclude each other");
+    }
+    if [has("--frame"), has("--all-frames"), has("--frames")].iter().filter(|b| **b).count() > 1 {
+        die("--frame, --all-frames and --frames exclude each other");
+    }
+    if has("--camera-path") && (has("--camera") || has("--baseline-cam")) {
+        die("--camera-path and --camera / --baseline-cam exclude each other");
+    }
+    let cams: Vec<CameraSpec> = if let Some(b) = flag("--baseline-cam") {
+        // `--examples-from` also takes 0,1 (both cameras of every example)
+        b.split(',').map(|c| match c.trim().parse::<u8>() {
+            Ok(v) if v < omp::render::baseline::VARIANTS => CameraSpec::Baseline(v),
+            _ => die(&format!("--baseline-cam expects 0 or 1 (got '{b}')")),
+        }).collect()
+    } else if let Some(c) = flag("--camera") {
+        vec![CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e)))]
+    } else {
+        vec![CameraSpec::Fit]
+    };
+    let baseline_cam = has("--baseline-cam");
+    let mag3d = flag("--mag3d").map(|m| MagSetting::parse(&m).unwrap_or_else(|e| die(&e))).unwrap_or_default();
+    let mut volume = flag("--volume").map(|v| VolumeSetting::parse(&v).unwrap_or_else(|e| die(&e))).unwrap_or_default();
+    if let Some(k) = flag("--volume-opacity") {
+        volume.opacity *= k.parse::<f32>().ok().filter(|k| *k >= 0.0 && k.is_finite()).unwrap_or_else(|| die(&format!("--volume-opacity expects a factor >= 0 (got '{k}')")));
+    }
+    let request = |camera: CameraSpec, frame: Option<usize>| StillRequest { frame, preset, width, height, spp, camera, mag3d: mag3d.clone(), color_mode, max_depth, seed, time_budget_ms, exposure_ev, volume: volume.clone(), env: env.clone() };
+    // hidden: the 3D magnetics cases (every display variant of the Helmholtz coil result and of the scratch models in the
+    // folder, both baseline cameras): <out>/<kind>_<case>_cam<k>.png; the argument is the folder with the cached runs
+    if let Some(cache) = flag("--mag-baseline") {
+        let scenarios = omp::render::baseline::mag_scenarios(Path::new(&cache)).unwrap_or_else(|e| die(&e));
+        let dir = Path::new(&out);
+        let mut count = 0;
+        for sc in &scenarios {
+            let Some(viz) = sc.result.mag_3d.as_ref() else { continue };
+            for case in omp::render::baseline::mag_cases(sc.kind, viz) {
+                for k in 0..omp::render::baseline::VARIANTS {
+                    let name = format!("{}_{}_cam{k}.png", sc.kind.id(), case.name);
+                    match render_mag_case(sc, &case, k, &request(CameraSpec::Baseline(k), None)).and_then(|st| write_still(&dir.join(&name), &st).map(|_| st)) {
+                        Ok(st) => println!("wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)", st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms),
+                        Err(e) => eprintln!("render: {name}: {e}"),
+                    }
+                    count += 1;
+                }
+            }
+        }
+        println!("{count} image(s) written into {out}");
+        return;
+    }
+    // batch mode for the raster sweeps: one process, every example of a list, <out>/<id>[_cam<k>].png
+    if let Some(list) = flag("--examples-from") {
+        let text = std::fs::read_to_string(&list).unwrap_or_else(|e| die(&format!("cannot read {list}: {e}")));
+        let all = demos();
+        let dir = Path::new(&out);
+        let mut count = 0;
+        for id in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let Some(d) = all.iter().find(|d| d.id == id) else {
+                eprintln!("render: unknown example '{id}'");
+                continue;
+            };
+            let t0 = std::time::Instant::now();
+            let src = StillSource::from_preview(id, &(d.build)());
+            if src.visuals.is_empty() {
+                continue;
+            }
+            for cam in &cams {
+                let name = match cam {
+                    CameraSpec::Baseline(k) if baseline_cam => format!("{id}_cam{k}.png"),
+                    _ => format!("{id}.png"),
+                };
+                match render_still(&src, &request(cam.clone(), None)).and_then(|st| write_still(&dir.join(&name), &st).map(|_| st)) {
+                    Ok(st) => println!("wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)", st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms),
+                    Err(e) => eprintln!("render: {id}: {e}"),
+                }
+            }
+            count += 1;
+            eprintln!("render: {id} ({:.1} s)", t0.elapsed().as_secs_f64());
+        }
+        println!("{count} example(s) rendered into {out}");
+        return;
+    }
+    if cams.len() != 1 {
+        die("--baseline-cam takes one camera here (0 or 1)");
+    }
+    let Some(name) = args.get(2).filter(|a| !a.starts_with("--")).cloned() else {
+        eprintln!("{USAGE}");
+        std::process::exit(1);
+    };
+    let loaded = load_full_or_exit(Some(&name));
+    let mut results = loaded.results;
+    if results.is_empty() && has("--run") {
+        results = run_cases_collect(&loaded.project, &[0], |_, _| {});
+        if let Some(e) = results.first().and_then(|r| r.error.as_ref()) {
+            eprintln!("warning: the run reported an error: {e}");
+        }
+    }
+    let mut src = match results.iter().find(|r| !r.frames.is_empty() || omp::mag::viz::has_mag3d_frames(&r.mag_3d) || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())) {
+        Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
+        None => StillSource::from_preview(&name, &loaded.project),
+    }
+    .with_materials(&loaded.project, omp::render::export::model_dir(Path::new(&name)).as_deref());
+    for w in &src.warnings {
+        eprintln!("warning: {w}");
+    }
+    if src.visuals.is_empty() && !omp::mag::viz::has_mag3d_frames(&src.mag_3d) && !src.has_cfd() {
+        die("the model has no 3D visuals to render");
+    }
+    // a turntable of a static model: the one frame of a model preview repeated for the frames of the orbit
+    if let Some(n) = num("--repeat-frame") {
+        if src.frames.len() != 1 || n == 0 {
+            die("--repeat-frame N needs a source with one frame (a model without results) and N >= 1");
+        }
+        let f = src.frames[0].clone();
+        src.frames = vec![f; n];
+    }
+    let format = flag("--format").map_or(ImageFormat::Png8, |f| ImageFormat::parse(&f).unwrap_or_else(|e| die(&e)));
+    let aovs = flag("--aovs").map_or(Aovs::default(), |a| Aovs::parse(&a).unwrap_or_else(|e| die(&e)));
+    let frame_sel = if has("--all-frames") {
+        FrameSel::All
+    } else if let Some(f) = flag("--frames") {
+        FrameSel::parse(&f).unwrap_or_else(|e| die(&e))
+    } else {
+        num("--frame").map_or(FrameSel::Last, FrameSel::One)
+    };
+    let camera_path = match flag("--camera-path") {
+        Some(c) => CameraPath::parse(&c).unwrap_or_else(|e| die(&e)),
+        None => CameraPath::Fixed(cams[0].clone()),
+    };
+    let fps = flag("--fps").map_or(30.0, |v| v.parse::<f64>().ok().filter(|f| *f > 0.0 && f.is_finite()).unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')"))));
+    let crf = num("--crf").map_or(18, |v| v.min(51) as u8);
+    let video = match flag("--video").as_deref() {
+        None => VideoFormat::None,
+        Some("mp4") => VideoFormat::Mp4 { fps, crf },
+        Some("gif") => VideoFormat::Gif { fps },
+        Some(v) => die(&format!("--video expects mp4 or gif (got '{v}')")),
+    };
+    if video != VideoFormat::None && !frame_sel.is_sequence() {
+        die("--video needs a sequence: add --all-frames or --frames first:last[:step]");
+    }
+    let job = ExportJob { frames: frame_sel, request: request(cams[0].clone(), None), format, aovs, camera_path, out: Path::new(&out).to_path_buf(), video, oidn: has("--oidn") };
+    let mut last_reported: Option<std::path::PathBuf> = None;
+    let mut encoding_said = false;
+    let report = run_export(&src, &job, &mut |p: &ExportProgress| {
+        if p.last_file != last_reported {
+            if let Some(f) = &p.last_file {
+                let eta = p.eta_s.map_or(String::new(), |e| format!(", about {e:.0} s left"));
+                eprintln!("render: [{}/{}] {}{eta}", p.done, p.total, f.display());
+            }
+            last_reported = p.last_file.clone();
+        }
+        if p.stage.starts_with("encoding") && !encoding_said {
+            eprintln!("render: {}", p.stage);
+            encoding_said = true;
+        }
+        true
+    })
+    .unwrap_or_else(|e| die(&e));
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    for f in &report.files {
+        let mut side = f.as_os_str().to_owned();
+        side.push(".json");
+        let sc: Option<serde_json::Value> = std::fs::read_to_string(&side).ok().and_then(|t| serde_json::from_str(&t).ok());
+        match sc {
+            Some(sc) => println!(
+                "wrote {} ({}x{}, {}, frame {} of {}, t = {:.4} s): {} triangles, {} spheres, {} segments, {:.0} ms; sidecar {}",
+                f.display(), sc["width"], sc["height"], sc["backend"].as_str().unwrap_or("?"), sc["frame"], sc["frames"], sc["t"].as_f64().unwrap_or(0.0), sc["tris"], sc["spheres"], sc["segs"], sc["time_ms"].as_f64().unwrap_or(0.0), Path::new(&side).display()
+            ),
+            None => println!("wrote {}", f.display()),
+        }
+    }
+    if let Some(v) = &report.video {
+        println!("wrote {} ({} frames, {:.1} s)", v.display(), report.files.len(), report.seconds);
+    }
+}
+
 fn main() {
     omp::platform::init();   // first: bundled libraries on the search path (Windows)
     wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
@@ -629,6 +1142,40 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "export") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         println!("{}", export_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "diff") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", diff_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "scorecard") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", scorecard_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "post") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", post_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "psycho") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", psycho_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "cad") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", cad_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "export-fmu") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", export_fmu_usage());
+        return;
+    }
+    if args.get(1).is_some_and(|a| matches!(a.as_str(), "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report")) && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", e5_usage());
+        return;
+    }
+    if let Some(c @ ("attest" | "certify" | "pkg" | "cluster")) = args.get(1).map(|a| a.as_str())
+        && args.iter().skip(2).any(|a| a == "--help" || a == "-h")
+    {
+        println!("{}", match c { "attest" | "certify" => omp::attest::usage(), "pkg" => omp::pkg::usage(), _ => omp::cloud::cluster::usage() });
         return;
     }
     // `help` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
@@ -640,16 +1187,35 @@ fn main() {
         Some("list") | None => {
             println!("Chrono {}", omp::chrono::chrono_version());
             // `list [physics]`: physics groups (see omp::library::Physics) per example
-            let want = args.get(2).map(|w| omp::library::Physics::parse(w).unwrap_or_else(|| {
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).map(|s| s.as_str());
+            let want_phys = args.iter().enumerate().skip(2).find(|(i, a)| !a.starts_with("--") && !matches!(args[i - 1].as_str(), "--complexity" | "--dim")).map(|(_, a)| a);
+            let want = want_phys.map(|w| omp::library::Physics::parse(w).unwrap_or_else(|| {
                     eprintln!("unknown physics '{w}': use {}", omp::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "));
                     std::process::exit(2)
                 }));
+            let want_cx = flag("--complexity").map(|c| {
+                omp::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).unwrap_or_else(|| {
+                    eprintln!("unknown complexity '{c}': use simple, intermediate or advanced");
+                    std::process::exit(2)
+                })
+            });
+            let want_dim = flag("--dim").map(|d| {
+                let d = d.to_uppercase();
+                if !["0D", "1D", "2D", "3D"].contains(&d.as_str()) {
+                    eprintln!("unknown dimension '{d}': use 0D, 1D, 2D or 3D");
+                    std::process::exit(2);
+                }
+                d
+            });
             let all = demos();
             let phys = omp::demos::demo_physics();
             let w_topic = all.iter().map(|d| d.topic.chars().count()).max().unwrap_or(0);
             let w_id = all.iter().map(|d| d.id.len()).max().unwrap_or(0);
             for (i, d) in all.iter().enumerate() {
                 if want.is_some_and(|w| !phys[i].contains(&w)) {
+                    continue;
+                }
+                if want_cx.is_some_and(|c| d.complexity != c) || want_dim.as_deref().is_some_and(|x| !d.has_dim(x)) {
                     continue;
                 }
                 let names: Vec<&str> = phys[i].iter().map(|p| p.name()).collect();
@@ -662,6 +1228,13 @@ fn main() {
                 println!("{} {}: {n} examples; problem types: {}", ph.icon(), ph.name(), t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", "));
             }
         }
+        Some("oidn-install") => match omp::render::oidn::install(|m| eprintln!("{m}")) {
+            Ok(dir) => println!("Open Image Denoise installed: {}", dir.display()),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            }
+        },
         Some("licenses") => {
             // ignore a closed pipe (`omp-cli licenses | head`)
             let _ = std::io::Write::write_all(&mut std::io::stdout(), omp::docs::LICENSES.as_bytes());
@@ -681,6 +1254,33 @@ fn main() {
             match &lbm {
                 None => println!("omp-lbm CFD helper: not found (cargo build --release -p lbm --bin omp-lbm)"),
                 Some(path) => println!("omp-lbm CFD helper: {}", path.display()),
+            }
+            match omp::fmu_export::locate_fmu_library() {
+                None => println!("omp-fmu FMU library: not found (cargo build --release -p omp-fmu)"),
+                Some(path) => println!("omp-fmu FMU library: {}", path.display()),
+            }
+            match (omp::render::oidn::version(), omp::render::oidn::library_path()) {
+                (Some(v), Some(p)) => println!("Open Image Denoise: {v} ({})", p.display()),
+                _ => println!("Open Image Denoise: not installed (omp-cli oidn-install)"),
+            }
+            println!("PDE matrix engine: {}", omp::pde::accel::backend_name());
+            let npu = omp::opt::probe_npu_runtime();
+            if npu.available {
+                let ver = npu.runtime_version.as_deref().unwrap_or("?");
+                let eps = if npu.available_providers.is_empty() {
+                    "none".to_string()
+                } else {
+                    npu.available_providers.join(", ")
+                };
+                println!(
+                    "NPU / ONNX Runtime: v{ver} (selected={}, providers=[{eps}])",
+                    npu.selected_provider
+                );
+            } else {
+                println!(
+                    "NPU / ONNX Runtime: not loaded (selected={}, set OMP_ONNXRUNTIME_LIB to enable)",
+                    npu.selected_provider
+                );
             }
             if args.iter().any(|a| a == "--require-cantera") && !ct {
                 eprintln!("error: --require-cantera: the Cantera library is not available in this build");
@@ -723,6 +1323,232 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        Some("render-caps") => {
+            let selected = omp::render::device::RenderDevice::create(&omp::render::device::DeviceOptions { allow_software: true, ..Default::default() });
+            match omp::render::device::enumerate() {
+                Ok(list) => {
+                    let sel = selected.as_ref().ok().map(|d| d.adapter.get_info());
+                    let adapters: Vec<serde_json::Value> = list
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (a, caps))| {
+                            let info = a.get_info();
+                            let is_selected = sel.as_ref().is_some_and(|s| s.name == info.name && s.backend == info.backend && s.device == info.device && s.vendor == info.vendor);
+                            serde_json::json!({ "index": i, "selected": is_selected, "caps": caps })
+                        })
+                        .collect();
+                    let sel_json = match &selected {
+                        Ok(d) => serde_json::json!({ "adapter": d.caps.adapter, "summary": d.caps.summary_line(), "request": d.request }),
+                        Err(e) => serde_json::json!({ "error": e.to_string() }),
+                    };
+                    let out = serde_json::json!({
+                        "renderer_env": omp::render::device::requested_renderer(),
+                        "overrides": omp::render::gpu_caps::Overrides::from_env(),
+                        "adapters": adapters,
+                        "selected": sel_json,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("render") => render_command(&args),
+        Some("export-usd") => {
+            use omp::render::export::{CameraParams, CameraSpec, FrameSel, StillRequest, StillSource};
+            const USAGE: &str = "usage: omp-cli export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]";
+            fn die(msg: &str) -> ! {
+                eprintln!("error: {msg}");
+                std::process::exit(1)
+            }
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let has = |n: &str| args.iter().any(|a| a == n);
+            let (Some(out), Some(name)) = (flag("--out"), args.get(2).filter(|a| !a.starts_with("--")).cloned()) else {
+                eprintln!("{USAGE}");
+                std::process::exit(1);
+            };
+            let (width, height) = match flag("--size") {
+                Some(sz) => parse_size(&sz).unwrap_or_else(|| die(&format!("--size expects WxH, e.g. 1920x1080 (got '{sz}')"))),
+                None => (1280, 720),
+            };
+            let camera = flag("--camera").map_or(CameraSpec::Fit, |c| CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e))));
+            let fps = flag("--fps").map(|v| v.parse::<f64>().ok().filter(|f| *f > 0.0 && f.is_finite()).unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')"))));
+            let loaded = load_full_or_exit(Some(&name));
+            let mut results = loaded.results;
+            if results.is_empty() && has("--run") {
+                results = run_cases_collect(&loaded.project, &[0], |_, _| {});
+                if let Some(e) = results.first().and_then(|r| r.error.as_ref()) {
+                    eprintln!("warning: the run reported an error: {e}");
+                }
+            }
+            let src = match results.iter().find(|r| !r.frames.is_empty() || omp::mag::viz::has_mag3d_frames(&r.mag_3d) || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())) {
+                Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
+                None => StillSource::from_preview(&name, &loaded.project),
+            };
+            if src.visuals.is_empty() && !omp::mag::viz::has_mag3d_frames(&src.mag_3d) && !src.has_cfd() {
+                die("the model has no 3D visuals to export");
+            }
+            let frames = match flag("--frames") {
+                Some(f) => FrameSel::parse(&f).unwrap_or_else(|e| die(&e)),
+                None => FrameSel::All,
+            };
+            let opts = omp::usd_export::UsdOptions {
+                fps,
+                appearances: omp::materials::component_appearances(&loaded.project),
+                texture_dir: omp::render::export::model_dir(Path::new(&name)),
+                lights: !has("--no-lights"),
+                ..Default::default()
+            };
+            let req = StillRequest { width, height, camera, ..Default::default() };
+            let mut last = 0usize;
+            let report = omp::usd_export::export_usda_with(&src, &frames, &req, Path::new(&out), &opts, &mut |done, total| {
+                if done != last && (done % 10 == 0 || done == total) {
+                    eprintln!("export-usd: [{done}/{total}]");
+                    last = done;
+                }
+                true
+            })
+            .unwrap_or_else(|e| die(&e));
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!("wrote {} ({} prims, {} time samples){}", out, report.prims, report.time_samples, if report.files.len() > 1 { format!(" + {} texture file(s)", report.files.len() - 1) } else { String::new() });
+        }
+        Some("render-check") => {
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let out = flag("--out").unwrap_or_else(|| "render_check".to_string());
+            let only = flag("--only").unwrap_or_else(|| "all".to_string());
+            let quick = args.iter().any(|a| a == "--quick");
+            let report = if only == "g3" {
+                Ok(omp::render::pt_rq::check_g3(Path::new(&out), quick))
+            } else if only == "usd" {
+                let mut r = omp::usd_export::check(&Path::new(&out).join("usd"));
+                r["pass"] = r["ok"].clone();
+                Ok(r)
+            } else { omp::render::pt_check::run(&only, quick, Path::new(&out)) };
+            match report {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                    if !report["pass"].as_bool().unwrap_or(false) {
+                        std::process::exit(3);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("geom-check") => {
+            let out = args.get(2).cloned().unwrap_or_else(|| "g3m_out".to_string());
+            let r = omp::render::geom::check::check_g3m(Path::new(&out));
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            std::process::exit(if r["pass"].as_bool() == Some(true) { 0 } else { 1 });
+        }
+        Some("render-spike") => {
+            // the Phase 0 geometry benchmark; the path tracer spike became `render --preset pt`
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let Some(out) = flag("--out").filter(|_| args.iter().any(|a| a == "--geom-bench")) else {
+                eprintln!("usage: omp-cli render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]");
+                eprintln!("(the path tracer spike was replaced by: omp-cli render <example> --preset pt --out <png>)");
+                std::process::exit(1);
+            };
+            let (mut width, mut height) = (1280u32, 720u32);
+            if let Some(sz) = flag("--size") {
+                let parsed = sz.split_once(['x', 'X']).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+                match parsed {
+                    Some((w, h)) if w > 0 && h > 0 => (width, height) = (w, h),
+                    _ => {
+                        eprintln!("error: --size expects WxH, e.g. 1920x1080 (got '{sz}')");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let num = |n: &str| flag(n).map(|v| v.parse::<u32>().unwrap_or_else(|_| {
+                eprintln!("error: {n} expects a non-negative integer (got '{v}')");
+                std::process::exit(1)
+            }));
+            let loaded = load_full_or_exit(args.get(2));
+            let mut results = loaded.results;
+            if results.is_empty() && args.iter().any(|a| a == "--run") {
+                results = run_cases_collect(&loaded.project, &[0], |_, _| {});
+                if let Some(e) = results.first().and_then(|r| r.error.as_ref()) {
+                    eprintln!("warning: the run reported an error: {e}");
+                }
+            }
+            let name = args.get(2).cloned().unwrap_or_default();
+            let scene = match results.first().filter(|r| !r.frames.is_empty()) {
+                Some(r) => omp::render::spike::SpikeScene::from_visuals(&name, &r.visuals, r.frames.last().unwrap(), &r.field_name),
+                None => {
+                    let pv = omp::run::preview(&loaded.project);
+                    if let Some(e) = &pv.error {
+                        eprintln!("warning: the preview reported an error: {e}");
+                    }
+                    omp::render::spike::SpikeScene::from_visuals(&name, &pv.visuals, &pv.snap, "")
+                }
+            };
+            let scene = match num("--subdivide") {
+                Some(l) if l > 0 => scene.subdivided(l),
+                _ => scene,
+            };
+            eprintln!("scene: {} vertices, {} triangles, scalar: {}", scene.positions.len(), scene.triangles.len(), scene.scalar_source);
+            let rd = match omp::render::device::RenderDevice::create(&Default::default()) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            eprintln!("adapter: {}", rd.caps.summary_line());
+            if args.iter().any(|a| a == "--geom-bench") {
+                let gopts = omp::render::geom::bench::GeoBenchOptions { width, height, ..Default::default() };
+                match omp::render::geom::bench::run_geom_bench(&rd, &scene, &gopts) {
+                    Ok((report, images)) => {
+                        let stem = out.strip_suffix(".png").unwrap_or(&out).to_string();
+                        if let Some(dir) = Path::new(&out).parent().filter(|d| !d.as_os_str().is_empty()) {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        for (name, rgba) in &images {
+                            let file = format!("{stem}_{name}.png");
+                            if let Err(e) = omp::render::export::write_png(Path::new(&file), report.width, report.height, rgba) {
+                                eprintln!("error: {e}");
+                            }
+                        }
+                        let side = format!("{stem}_geom.json");
+                        let _ = std::fs::write(&side, serde_json::to_string_pretty(&report).unwrap_or_default());
+                        println!(
+                            "geometry: {} vertices, {} triangles, {} meshlets (max {}v/{}t, mean fill {:.1}v/{:.1}t, build {:.1} ms)",
+                            report.vertices, report.triangles, report.meshlets, report.meshlet_max_vertices, report.meshlet_max_triangles,
+                            report.mean_meshlet_fill_vertices, report.mean_meshlet_fill_triangles, report.meshlet_build_ms
+                        );
+                        for p in &report.paths {
+                            match &p.error {
+                                Some(e) => println!("  {:8} unavailable: {e}", p.path),
+                                None => println!(
+                                    "  {:8} frame {:.3} ms (p90 {:.3}), pipelined {:.3} ms, visible meshlets {:?}, triangles {:?}, max diff vs cpu {:?}, pixels>2 {:?}, setup {:.1} ms",
+                                    p.path, p.frame_ms_median, p.frame_ms_p90, p.pipelined_ms_median, p.visible_meshlets, p.visible_triangles, p.max_channel_diff, p.pixels_over_2, p.setup_ms
+                                ),
+                            }
+                        }
+                        if let Some(m) = &report.msl_passthrough {
+                            println!("  MSL passthrough mesh probe: {m}");
+                        }
+                        for e in &report.device_errors {
+                            eprintln!("device error: {e}");
+                        }
+                        println!("sidecar {side}");
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            unreachable!("--geom-bench returned above");
+        }
         Some("visuals") => {
             // assembly diagnostics: visual entities and resolved connector locations
             let p = load_or_exit(args.get(2));
@@ -760,12 +1586,12 @@ fn main() {
             }
             let fmt = match cli.format.as_deref() {
                 Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
-                    eprintln!("error: unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, or json)");
+                    eprintln!("error: unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, html3d, or json)");
                     std::process::exit(1);
                 }),
                 None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
                     eprintln!(
-                        "error: cannot infer export format from '{}'; pass --format csv|vtu|hdf5|touchstone|spice|json",
+                        "error: cannot infer export format from '{}'; pass --format csv|vtu|hdf5|touchstone|spice|glb|html3d|json",
                         out_path.display()
                     );
                     std::process::exit(1);
@@ -810,6 +1636,7 @@ fn main() {
                 &cli.vtk,
                 &cli.touchstone,
                 &cli.spice,
+                omp::render::export::model_dir(Path::new(&cli.input)).as_deref(),
             ) {
                 Ok(sum) => {
                     println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
@@ -831,7 +1658,26 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let p = loaded.project;
+            let mut p = loaded.project;
+            let flag_val = |name: &str| -> Option<String> {
+                args.iter().position(|a| a == name).map(|i| match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => v.clone(),
+                    _ => {
+                        eprintln!("error: {name} needs a file path");
+                        std::process::exit(1)
+                    }
+                })
+            };
+            if let Some(f) = flag_val("--restart") {
+                if !Path::new(&f).is_file() {
+                    eprintln!("error: --restart file '{f}' does not exist");
+                    std::process::exit(1);
+                }
+                p.study.restart_file = f;
+            }
+            if let Some(f) = flag_val("--checkpoint") {
+                p.study.save_checkpoint_file = f;
+            }
             let cases: Vec<usize> = if let Some(i) = args.iter().position(|a| a == "--case") {
                 match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
                     Some(c) if c < p.cases.cases.len() => vec![c],
@@ -916,12 +1762,12 @@ fn main() {
                     let out_path = Path::new(file);
                     let fmt = match explicit_export_fmt.as_deref() {
                         Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
-                            eprintln!("error: unknown --export-format '{f}' (use csv, vtu, hdf5, touchstone, or spice)");
+                            eprintln!("error: unknown --export-format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, or html3d)");
                             std::process::exit(1);
                         }),
                         None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
                             eprintln!(
-                                "error: cannot infer export format from '{}'; pass --export-format csv|vtu|hdf5|touchstone|spice",
+                                "error: cannot infer export format from '{}'; pass --export-format csv|vtu|hdf5|touchstone|spice|glb|html3d",
                                 out_path.display()
                             );
                             std::process::exit(1);
@@ -938,6 +1784,7 @@ fn main() {
                         &VtkOptions::default(),
                         &TouchstoneOptions::default(),
                         &spice_opts,
+                        omp::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0"))).as_deref(),
                     ) {
                         Ok(sum) => println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note),
                         Err(e) => {
@@ -1131,6 +1978,13 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        Some("rom") => match omp::rom::cli::cli(&args[2..]) {
+            Ok(t) => println!("{t}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
         Some("show") => match omp::run::load_file_full(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
             Ok((p, r, opt_res, mc_res)) => {
                 println!("{}: {} components, {} result case(s)", p.name, p.components.len(), r.len());
@@ -1149,9 +2003,1402 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("diff") => {
+            let cli = parse_diff_args(&args);
+            let left = omp::diff::load_target(&cli.left).unwrap_or_else(|e| {
+                eprintln!("error: cannot load '{}': {e}", cli.left);
+                std::process::exit(1);
+            });
+            let right = omp::diff::load_target(&cli.right).unwrap_or_else(|e| {
+                eprintln!("error: cannot load '{}': {e}", cli.right);
+                std::process::exit(1);
+            });
+            let opts = omp::diff::DiffOptions { rel_tol: cli.rel_tol, abs_tol: cli.abs_tol };
+            let diff = omp::diff::diff_targets(&left, &right, opts);
+            let rendered = if cli.json {
+                serde_json::to_string_pretty(&diff).unwrap_or_else(|e| {
+                    eprintln!("error: cannot serialize diff: {e}");
+                    std::process::exit(1);
+                })
+            } else if cli.md {
+                omp::diff::format_markdown(&diff)
+            } else {
+                omp::diff::format_text(&diff)
+            };
+            if let Some(out) = &cli.out_path {
+                if let Err(e) = std::fs::write(out, &rendered) {
+                    eprintln!("error: cannot write '{out}': {e}");
+                    std::process::exit(1);
+                }
+                if !cli.json {
+                    eprintln!("wrote diff report to {out} ({} bytes)", rendered.len());
+                }
+            } else {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+            }
+            if cli.fail_on_regression && diff.has_regressions() {
+                eprintln!(
+                    "diff failed: {} KPI regression(s) exceeded tolerance (rel_tol = {:.2e}, abs_tol = {:.2e})",
+                    diff.regression_count(),
+                    opts.rel_tol,
+                    opts.abs_tol
+                );
+                std::process::exit(2);
+            }
+        }
+        Some("scorecard") => {
+            let cli = parse_scorecard_args(&args);
+            if cli.list {
+                let specs = omp::scorecard::select_benchmarks(&cli.domains);
+                let rendered = if cli.json {
+                    let infos: Vec<omp::scorecard::BenchmarkInfo> =
+                        specs.iter().map(|s| omp::scorecard::BenchmarkInfo::from(*s)).collect();
+                    serde_json::to_string_pretty(&infos).unwrap_or_else(|e| {
+                        eprintln!("error: cannot serialize benchmark list: {e}");
+                        std::process::exit(1);
+                    })
+                } else if cli.md {
+                    omp::scorecard::format_list_markdown(&specs)
+                } else {
+                    omp::scorecard::format_list_text(&specs)
+                };
+                if let Some(out) = &cli.out_path {
+                    if let Err(e) = std::fs::write(out, &rendered) {
+                        eprintln!("error: cannot write '{out}': {e}");
+                        std::process::exit(1);
+                    }
+                    if !cli.json {
+                        eprintln!("wrote benchmark list to {out} ({} bytes)", rendered.len());
+                    }
+                } else {
+                    print!("{rendered}");
+                    if !rendered.ends_with('\n') {
+                        println!();
+                    }
+                }
+                return;
+            }
+            let selected = omp::scorecard::select_benchmarks(&cli.domains);
+            if selected.is_empty() {
+                eprintln!("error: no benchmarks matched --domain {:?}", cli.domains);
+                std::process::exit(1);
+            }
+            let total = selected.len();
+            let opts = omp::scorecard::ScorecardOptions {
+                domains: cli.domains,
+                timeout_s: cli.timeout_s,
+            };
+            let mut idx = 0usize;
+            let report = omp::scorecard::run_scorecard(&opts, |o| {
+                idx += 1;
+                if !cli.json {
+                    let err_s = o
+                        .rel_error_pct
+                        .map(|e| format!("err={e:.4}% (tol {:.2}%)", o.tol_pct))
+                        .or_else(|| o.detail.clone())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "[{idx:>2}/{total}] {:<7} {:<24} {:>5.2}s  {err_s}",
+                        o.status.label(),
+                        o.id,
+                        o.wall_time_s
+                    );
+                }
+            });
+            let rendered = if cli.json {
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                    eprintln!("error: cannot serialize scorecard report: {e}");
+                    std::process::exit(1);
+                })
+            } else if cli.md {
+                omp::scorecard::format_markdown(&report)
+            } else {
+                omp::scorecard::format_text(&report)
+            };
+            if let Some(out) = &cli.out_path {
+                if let Err(e) = std::fs::write(out, &rendered) {
+                    eprintln!("error: cannot write '{out}': {e}");
+                    std::process::exit(1);
+                }
+                if !cli.json {
+                    eprintln!("wrote scorecard report to {out} ({} bytes)", rendered.len());
+                }
+            } else {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+            }
+            if !report.all_passed() {
+                std::process::exit(2);
+            }
+        }
+        Some(c @ ("attest" | "certify")) => {
+            // `certify` is the old name of `attest` (and `certify verify` of `attest check`); kept for one release
+            let mut rest: Vec<String> = args[2..].to_vec();
+            if c == "certify" {
+                eprintln!("note: `omp-cli certify` is deprecated: use `omp-cli attest` (`certify verify` is now `attest check`)");
+                if rest.first().is_some_and(|a| a == "verify") {
+                    rest[0] = "check".into();
+                }
+            }
+            match omp::attest::cli(&rest) {
+                Ok(o) => {
+                    print!("{}", o.text);
+                    if o.code != 0 {
+                        std::process::exit(o.code);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("pkg") => match omp::pkg::cli(&args[2..]) {
+            Ok(t) => print!("{t}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("cluster") => match omp::cloud::cluster::cli(&args[2..]) {
+            Ok(t) => print!("{t}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("stream") => {
+            // `omp-cli stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr] ...` is `omp-stream <model> ...`
+            let exe = std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "omp-stream.exe" } else { "omp-stream" })).unwrap_or_else(|_| "omp-stream".into());
+            match std::process::Command::new(&exe).args(&args[2..]).status() {
+                Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("cannot run {}: {e} (cargo build --release -p omp --bins)", exe.display());
+                    std::process::exit(2)
+                }
+            }
+        }
+        Some("worker-run") => match omp::cloud::run_cli(&args[2..]) {
+            Ok(t) => print!("{t}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("post") => run_post_cli(&args),
+        Some("psycho") => run_psycho_cli(&args),
+        Some("cad") => run_cad_cli(&args),
+        Some("export-fmu") => run_export_fmu_cli(&args),
+        Some("daq") | Some("calibrate") | Some("efficiency-map") | Some("drive-cycle") | Some("report") => run_e5_cli(&args),
+        Some("post3d") => match omp::post3d::tools::cli(&args[2..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2)
+            }
+        },
+        Some("life") => {
+            let path = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let spec = args.get(3).map(|s| s.as_str()).unwrap_or("{}");
+            let a: serde_json::Value = serde_json::from_str(spec).unwrap_or_else(|e| {
+                eprintln!("error: arguments are not JSON: {e}\nusage: omp-cli life <saved.ompr> '{{\"channel\":\"Component | channel\",\"scale\":1.0,...}}'");
+                std::process::exit(1);
+            });
+            match omp::run::load_file_full(Path::new(path)) {
+                Ok((_, results, _, _)) => {
+                    let case = a.get("case").and_then(|v| v.as_u64()).map(|v| v as usize);
+                    let hit = results.iter().find(|r| case.is_none_or(|i| r.case == i));
+                    match hit.ok_or_else(|| "no result case".to_string()).and_then(|r| omp::life::fatigue_tool(r, &a)) {
+                        Ok(s) => print!("{s}"),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}\nusage: omp-cli life <saved.ompr> '<json>'");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(x) => {
             eprintln!("unknown command '{x}'\n{}", usage_text());
             std::process::exit(2);
+        }
+    }
+}
+
+fn post_usage() -> &'static str {
+    "usage: omp-cli post [file.ompr] --mode <mac|clt|expr> [options] [--json]\n\
+     \n\
+     Modes:\n\
+       --mode mac     Modal Assurance Criterion matrix between modal cases\n\
+         --case-a <N>            first case index (default: 0)\n\
+         --case-b <N>            second case index (default: case-a for auto-MAC)\n\
+         --other <file2.ompr>    optional second .ompr file for cross-model MAC\n\
+       --mode clt     Classical Laminate Theory (ABD stiffness + first-ply failure; no file required)\n\
+         --stackup <str>         layup notation (default: '[0/45/-45/90]s')\n\
+         --ply-t <m>             single ply thickness [m] (default: 0.000125)\n\
+         --material <preset>     carbon_epoxy | e_glass | nafems_r0031 (default: carbon_epoxy)\n\
+         --nx/--ny/--nxy <N/m>   in-plane force resultants (default: 0)\n\
+         --mx/--my/--mxy <N*m/m> bending/twisting moments (default: 0)\n\
+         --criterion <name>      tsai_wu | hashin | puck | max_stress | max_strain (default: tsai_wu)\n\
+       --mode expr    Evaluate derived expression over FE mesh fields (x, y, z, ux, uy, uz, umag, field, vm_stress)\n\
+         --expr <expression>     expression to evaluate (required)\n\
+         --case <N>              case index (default: 0)\n\
+         --frame <N>             snapshot frame index (default: last frame)\n\
+     Common:\n\
+       --json                    emit structured JSON output"
+}
+
+fn run_post_cli(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut other_file: Option<String> = None;
+    let mut mode: Option<String> = None;
+    let mut case_a: usize = 0;
+    let mut case_b: Option<usize> = None;
+    let mut frame: Option<usize> = None;
+    let mut expr_str: Option<String> = None;
+    let mut stackup = "[0/45/-45/90]s".to_string();
+    let mut ply_t: f64 = 0.125e-3;
+    let mut material = "carbon_epoxy".to_string();
+    let mut criterion = "tsai_wu".to_string();
+    let mut n_force = [0.0f64; 3];
+    let mut m_moment = [0.0f64; 3];
+    let mut json_out = false;
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+    let parse_f64 = |v: &str, flag: &str| -> f64 {
+        v.parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or_else(|| {
+            eprintln!("error: {flag} expects a finite number (got '{v}')");
+            std::process::exit(1);
+        })
+    };
+    let parse_usize = |v: &str, flag: &str| -> usize {
+        v.parse::<usize>().unwrap_or_else(|_| {
+            eprintln!("error: {flag} expects a non-negative integer (got '{v}')");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--mode" | "-m" => { mode = Some(need_val(args, i, a)); i += 1; }
+            "--other" => { other_file = Some(need_val(args, i, a)); i += 1; }
+            "--case" | "--case-a" => { case_a = parse_usize(&need_val(args, i, a), a); i += 1; }
+            "--case-b" => { case_b = Some(parse_usize(&need_val(args, i, a), a)); i += 1; }
+            "--frame" => { frame = Some(parse_usize(&need_val(args, i, a), a)); i += 1; }
+            "--expr" => { expr_str = Some(need_val(args, i, a)); i += 1; }
+            "--stackup" => { stackup = need_val(args, i, a); i += 1; }
+            "--ply-t" => { ply_t = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--material" => { material = need_val(args, i, a); i += 1; }
+            "--criterion" => { criterion = need_val(args, i, a); i += 1; }
+            "--nx" => { n_force[0] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--ny" => { n_force[1] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--nxy" => { n_force[2] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--mx" => { m_moment[0] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--my" => { m_moment[1] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--mxy" => { m_moment[2] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--json" => json_out = true,
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `post`\n\n{}", post_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", post_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mode_s = mode.unwrap_or_else(|| {
+        eprintln!("error: --mode <mac|clt|expr> is required\n\n{}", post_usage());
+        std::process::exit(1);
+    });
+
+    match mode_s.to_ascii_lowercase().as_str() {
+        "mac" => {
+            let inp = input.unwrap_or_else(|| {
+                eprintln!("error: `post --mode mac` requires an input <file.ompr>");
+                std::process::exit(1);
+            });
+            let loaded_a = load_full_or_exit(Some(&inp));
+            let ra = export::select_case(&loaded_a.results, Some(case_a)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let loaded_b_opt = other_file.as_ref().map(|p| load_full_or_exit(Some(p)));
+            let rb = if let Some(ref lb) = loaded_b_opt {
+                export::select_case(&lb.results, Some(case_b.unwrap_or(0)))
+            } else {
+                export::select_case(&loaded_a.results, Some(case_b.unwrap_or(case_a)))
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let ma = omp::post::extract_mode_vectors(&ra.modes);
+            let mb = omp::post::extract_mode_vectors(&rb.modes);
+            if ma.is_empty() || mb.is_empty() {
+                eprintln!("error: no modal mode shapes found in selected case(s)");
+                std::process::exit(1);
+            }
+            let mac = omp::post::mac_matrix(&ma, &mb);
+            if json_out {
+                let out = serde_json::json!({
+                    "mode": "mac",
+                    "frequencies_a_hz": ra.modes.iter().map(|m| m.freq).collect::<Vec<_>>(),
+                    "frequencies_b_hz": rb.modes.iter().map(|m| m.freq).collect::<Vec<_>>(),
+                    "mac": mac,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!("MAC matrix ({} x {}):", ma.len(), mb.len());
+                for (r_i, row) in mac.iter().enumerate() {
+                    let f_a = ra.modes.get(r_i).map(|m| m.freq).unwrap_or(0.0);
+                    let vals: Vec<String> = row.iter().map(|v| format!("{v:6.3}")).collect();
+                    println!("  M{:>2} ({:8.2} Hz): {}", r_i + 1, f_a, vals.join(" "));
+                }
+            }
+        }
+        "clt" => {
+            let mat = match material.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+                "carbon_epoxy" | "carbon" | "cfrp" | "as4_3501_6" => omp::comp::PlyMaterial::carbon_epoxy_as4_3501_6(),
+                "e_glass" | "eglass" | "glass" | "gfrp" => omp::comp::PlyMaterial::e_glass_epoxy(),
+                "nafems_r0031" | "nafems" => omp::comp::PlyMaterial::nafems_r0031(),
+                other => {
+                    eprintln!("error: unknown --material '{other}' (use carbon_epoxy, e_glass, or nafems_r0031)");
+                    std::process::exit(1);
+                }
+            };
+            let crit = match criterion.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+                "tsai_wu" | "tsaiwu" => omp::comp::FailureCriterion::TsaiWu,
+                "hashin" => omp::comp::FailureCriterion::Hashin,
+                "puck" => omp::comp::FailureCriterion::Puck,
+                "max_stress" | "maxstress" => omp::comp::FailureCriterion::MaxStress,
+                "max_strain" | "maxstrain" => omp::comp::FailureCriterion::MaxStrain,
+                other => {
+                    eprintln!("error: unknown --criterion '{other}' (use tsai_wu, hashin, puck, max_stress, or max_strain)");
+                    std::process::exit(1);
+                }
+            };
+            let layup = omp::comp::parse_stackup_notation(&stackup, ply_t, &mat).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let abd = omp::comp::compute_abd(&layup).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let resp = omp::comp::solve_clt(&abd, n_force, m_moment).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let fpf = omp::comp::first_ply_failure(&resp, &abd, crit).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if json_out {
+                let out = serde_json::json!({
+                    "mode": "clt",
+                    "stackup": stackup,
+                    "material": mat.name,
+                    "ply_count": abd.plies.len(),
+                    "total_thickness_m": abd.total_thickness,
+                    "areal_mass_kg_m2": abd.areal_mass,
+                    "Ex_pa": abd.ex,
+                    "Ey_pa": abd.ey,
+                    "Gxy_pa": abd.gxy,
+                    "nuxy": abd.nuxy,
+                    "Ex_flex_pa": abd.ex_flex,
+                    "Ey_flex_pa": abd.ey_flex,
+                    "A": abd.a,
+                    "B": abd.b,
+                    "D": abd.d,
+                    "midplane_strain": resp.midplane_strain,
+                    "curvature": resp.curvature,
+                    "fpf_criterion": fpf.criterion,
+                    "fpf_load_factor": fpf.load_factor,
+                    "fpf_critical_ply": fpf.critical_ply,
+                    "fpf_mode": fpf.mode,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!(
+                    "CLT Laminate {} ({}, {} plies, t = {:.3} mm, areal mass = {:.3} kg/m²):",
+                    stackup,
+                    mat.name,
+                    abd.plies.len(),
+                    abd.total_thickness * 1e3,
+                    abd.areal_mass
+                );
+                println!(
+                    "  Effective moduli: Ex = {:.3} GPa, Ey = {:.3} GPa, Gxy = {:.3} GPa, nuxy = {:.4}",
+                    abd.ex * 1e-9,
+                    abd.ey * 1e-9,
+                    abd.gxy * 1e-9,
+                    abd.nuxy
+                );
+                println!(
+                    "  Flexural moduli:  Ex_flex = {:.3} GPa, Ey_flex = {:.3} GPa, Gxy_flex = {:.3} GPa",
+                    abd.ex_flex * 1e-9,
+                    abd.ey_flex * 1e-9,
+                    abd.gxy_flex * 1e-9
+                );
+                println!(
+                    "  First-ply failure ({:?}): load factor = {:.4}, critical ply = {}, mode = {}",
+                    fpf.criterion, fpf.load_factor, fpf.critical_ply, fpf.mode
+                );
+            }
+        }
+        "expr" => {
+            let inp = input.unwrap_or_else(|| {
+                eprintln!("error: `post --mode expr` requires an input <file.ompr>");
+                std::process::exit(1);
+            });
+            let ex = expr_str.unwrap_or_else(|| {
+                eprintln!("error: `post --mode expr` requires --expr <expression>");
+                std::process::exit(1);
+            });
+            let loaded = load_full_or_exit(Some(&inp));
+            let r = export::select_case(&loaded.results, Some(case_a)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let frames = if !r.frames.is_empty() {
+                &r.frames
+            } else if let Some(m) = r.modes.first() {
+                &m.frames
+            } else {
+                eprintln!("error: case {} contains no mesh frames", r.case);
+                std::process::exit(1);
+            };
+            let fi = frame.unwrap_or(frames.len() - 1).min(frames.len() - 1);
+            let snap = &frames[fi];
+            let ref_snap = &frames[0];
+            let mut fields = std::collections::BTreeMap::<String, Vec<f64>>::new();
+            let n = snap.nodes.len();
+            if n > 0 {
+                let (mut xs, mut ys, mut zs) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                let (mut ux, mut uy, mut uz, mut umag) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                for k in 0..n {
+                    let pt = snap.nodes[k];
+                    let p0 = ref_snap.nodes.get(k).copied().unwrap_or(pt);
+                    let (dx, dy, dz) = (pt[0] as f64 - p0[0] as f64, pt[1] as f64 - p0[1] as f64, pt[2] as f64 - p0[2] as f64);
+                    xs.push(pt[0] as f64);
+                    ys.push(pt[1] as f64);
+                    zs.push(pt[2] as f64);
+                    ux.push(dx);
+                    uy.push(dy);
+                    uz.push(dz);
+                    umag.push((dx * dx + dy * dy + dz * dz).sqrt());
+                }
+                fields.insert("x".into(), xs);
+                fields.insert("y".into(), ys);
+                fields.insert("z".into(), zs);
+                fields.insert("ux".into(), ux);
+                fields.insert("uy".into(), uy);
+                fields.insert("uz".into(), uz);
+                fields.insert("umag".into(), umag);
+                if snap.field.len() == n {
+                    fields.insert("field".into(), snap.field.iter().map(|&v| v as f64).collect());
+                }
+            } else if let Some(st0) = snap.stress.first()
+                && !st0.is_empty()
+            {
+                fields.insert("vm_stress".into(), st0.iter().map(|&v| v as f64).collect());
+            } else {
+                eprintln!("error: frame {fi} has neither FE nodes nor elemental stress values");
+                std::process::exit(1);
+            }
+            let res = omp::post::eval_mesh_field_expr(&ex, &fields).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if json_out {
+                let out = serde_json::json!({
+                    "mode": "expr",
+                    "expression": res.expression,
+                    "frame": fi,
+                    "count": res.count,
+                    "min": res.min,
+                    "max": res.max,
+                    "mean": res.mean,
+                    "rms": res.rms,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!(
+                    "Mesh expression '{}' (frame {}, {} entities): min = {:.6e}, max = {:.6e}, mean = {:.6e}, rms = {:.6e}",
+                    res.expression, fi, res.count, res.min, res.max, res.mean, res.rms
+                );
+            }
+        }
+        other => {
+            eprintln!("error: unknown --mode '{other}' (use mac, clt, or expr)\n\n{}", post_usage());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn psycho_usage() -> &'static str {
+    "usage: omp-cli psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]\n\
+     \n\
+     Computes ISO 532-1 Zwicker loudness (sone/phon), DIN 45692 sharpness (acum), Daniel & Weber\n\
+     roughness (asper), Fastl & Zwicker fluctuation strength (vacil), ECMA-74 / tonal audibility / Aures\n\
+     tonality, and A/C/Z-weighted equivalent SPL on an acoustic channel.\n\
+     \n\
+     Options:\n\
+       --case <N>                case index (default: 0)\n\
+       --channel <comp|name>     audio track or channel substring selector (default: first acoustic track/Pa channel)\n\
+       --field <free|diffuse>    ISO 532-1 acoustic field incidence (default: free)\n\
+       --tv                      also compute time-varying loudness (N5, N50, N_max)\n\
+       --epnl                    also compute ICAO Annex 16 / FAR 36 EPNL [EPNdB]\n\
+       --json                    emit structured JSON output"
+}
+
+fn run_psycho_cli(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut case_idx: Option<usize> = None;
+    let mut channel: Option<String> = None;
+    let mut field_s = "free".to_string();
+    let mut tv = false;
+    let mut epnl = false;
+    let mut json_out = false;
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--case" => {
+                let v = need_val(args, i, a);
+                case_idx = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
+                    std::process::exit(1);
+                }));
+                i += 1;
+            }
+            "--channel" => { channel = Some(need_val(args, i, a)); i += 1; }
+            "--field" => { field_s = need_val(args, i, a); i += 1; }
+            "--tv" => tv = true,
+            "--epnl" => epnl = true,
+            "--json" => json_out = true,
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `psycho`\n\n{}", psycho_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", psycho_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let inp = input.unwrap_or_else(|| {
+        eprintln!("{}", psycho_usage());
+        std::process::exit(1);
+    });
+    let field = match field_s.to_ascii_lowercase().as_str() {
+        "free" => omp::psychoacoustics::FieldType::Free,
+        "diffuse" => omp::psychoacoustics::FieldType::Diffuse,
+        other => {
+            eprintln!("error: unknown --field '{other}' (use free or diffuse)");
+            std::process::exit(1);
+        }
+    };
+
+    let loaded = load_full_or_exit(Some(&inp));
+    let mut results = loaded.results;
+    if results.is_empty() {
+        let p = &loaded.project;
+        let cases: Vec<usize> = match case_idx {
+            Some(c) if c < p.cases.cases.len() => vec![c],
+            _ => (0..p.cases.cases.len()).filter(|k| p.cases.cases[*k].active).collect(),
+        };
+        if !json_out {
+            eprintln!("no stored results in '{inp}'; running study ({} case(s))...", cases.len());
+        }
+        results = run_cases_collect(p, &cases, |_, _| {});
+    }
+
+    let r = export::select_case(&results, case_idx).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+
+    let q = channel.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let (samples, fs, label) = if let Some(tr) = r.audio.iter().find(|tr| {
+        !tr.data.is_empty()
+            && tr.dt > 0.0
+            && match &q {
+                None => true,
+                Some(f) => {
+                    let full = format!("{} | {}", tr.comp, tr.name).to_lowercase();
+                    full.contains(f) || tr.comp.to_lowercase().contains(f) || tr.name.to_lowercase().contains(f)
+                }
+            }
+    }) {
+        (
+            tr.data.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            1.0 / tr.dt,
+            format!("{} | {} (audio track)", tr.comp, tr.name),
+        )
+    } else {
+        if r.time.len() < 4 {
+            eprintln!("error: case {} has no audio tracks and fewer than 4 time samples", r.case);
+            std::process::exit(1);
+        }
+        let dt_avg = (r.time[r.time.len() - 1] - r.time[0]) / (r.time.len() - 1) as f64;
+        if !(dt_avg > 0.0 && dt_avg.is_finite()) {
+            eprintln!("error: non-positive time step in case {}", r.case);
+            std::process::exit(1);
+        }
+        let pick = if let Some(ref f) = q {
+            r.channels.iter().enumerate().find_map(|(idx, ch)| {
+                let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
+                (r.data.get(idx).is_some_and(|d| d.len() >= 4)
+                    && (full.contains(f) || ch.comp.to_lowercase().contains(f) || ch.name.to_lowercase().contains(f)))
+                    .then_some(idx)
+            })
+        } else {
+            r.channels
+                .iter()
+                .enumerate()
+                .find_map(|(idx, ch)| {
+                    let nl = ch.name.to_lowercase();
+                    (r.data.get(idx).is_some_and(|d| d.len() >= 4)
+                        && (ch.unit == "Pa" || nl.contains("pressure") || nl.contains("sound") || nl.contains("mic")))
+                        .then_some(idx)
+                })
+                .or_else(|| r.channels.iter().enumerate().find_map(|(idx, _)| r.data.get(idx).is_some_and(|d| d.len() >= 4).then_some(idx)))
+        };
+        let Some(ci) = pick else {
+            eprintln!("error: no matching acoustic channel in case {}", r.case);
+            std::process::exit(1);
+        };
+        let raw = &r.data[ci];
+        let mean = raw.iter().sum::<f64>() / raw.len() as f64;
+        let ch = &r.channels[ci];
+        (
+            raw.iter().map(|&v| v - mean).collect::<Vec<_>>(),
+            1.0 / dt_avg,
+            format!("{} | {} [{}]", ch.comp, ch.name, ch.unit),
+        )
+    };
+
+    let laeq = omp::psychoacoustics::equivalent_level(&samples, fs, omp::psychoacoustics::Weighting::A);
+    let lceq = omp::psychoacoustics::equivalent_level(&samples, fs, omp::psychoacoustics::Weighting::C);
+    let lzeq = omp::psychoacoustics::equivalent_level(&samples, fs, omp::psychoacoustics::Weighting::Z);
+    let loud = omp::psychoacoustics::zwicker_loudness(&samples, fs, field);
+    let sharp = omp::psychoacoustics::sharpness_from_specific(&loud.specific_loudness);
+    let rough = omp::psychoacoustics::roughness(&samples, fs);
+    let fluc = omp::psychoacoustics::fluctuation_strength(&samples, fs);
+    let ton = omp::psychoacoustics::analyze_tonality(&samples, fs);
+    let tv_res = tv.then(|| omp::psychoacoustics::loudness_time_varying(&samples, fs, field));
+    let ep_res = epnl.then(|| omp::psychoacoustics::compute_epnl(&samples, fs, 0.5));
+
+    if json_out {
+        let mut map = serde_json::Map::new();
+        map.insert("case".into(), serde_json::json!(r.case));
+        map.insert("channel".into(), serde_json::json!(label));
+        map.insert("sample_rate_hz".into(), serde_json::json!(fs));
+        map.insert("samples".into(), serde_json::json!(samples.len()));
+        map.insert("field".into(), serde_json::json!(field));
+        map.insert("laeq_dba".into(), serde_json::json!(laeq));
+        map.insert("lceq_dbc".into(), serde_json::json!(lceq));
+        map.insert("lzeq_db_spl".into(), serde_json::json!(lzeq));
+        map.insert("loudness_sone".into(), serde_json::json!(loud.loudness_sone));
+        map.insert("loudness_phon".into(), serde_json::json!(loud.loudness_phon));
+        map.insert("sharpness_acum".into(), serde_json::json!(sharp));
+        map.insert("roughness_asper".into(), serde_json::json!(rough));
+        map.insert("fluctuation_vacil".into(), serde_json::json!(fluc));
+        map.insert("tnr_db".into(), serde_json::json!(ton.tnr_db));
+        map.insert("pr_db".into(), serde_json::json!(ton.pr_db));
+        map.insert("prominent_tone".into(), serde_json::json!(ton.prominent));
+        map.insert("tone_freq_hz".into(), serde_json::json!(ton.tone_freq_hz));
+        map.insert("din_kt_db".into(), serde_json::json!(ton.din_kt_db));
+        map.insert("aures_tu".into(), serde_json::json!(ton.aures_tu));
+        if let Some(ref t) = tv_res {
+            map.insert("time_varying".into(), serde_json::json!({"n5_sone": t.n5, "n50_sone": t.n50, "n_max_sone": t.n_max}));
+        }
+        if let Some(ref e) = ep_res {
+            map.insert("epnl_epndb".into(), serde_json::json!(e.epnl_epndb));
+        }
+        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap());
+    } else {
+        println!(
+            "Psychoacoustics — {} (case {}, {:.1} Hz, {} samples, {:?} field):",
+            label, r.case, fs, samples.len(), field
+        );
+        println!("  SPL:         LAeq = {:.2} dBA, LCeq = {:.2} dBC, LZeq = {:.2} dB", laeq, lceq, lzeq);
+        println!("  Loudness:    {:.2} sone ({:.2} phon)", loud.loudness_sone, loud.loudness_phon);
+        println!("  Sharpness:   {:.3} acum", sharp);
+        println!("  Roughness:   {:.3} asper", rough);
+        println!("  Fluctuation: {:.3} vacil", fluc);
+        println!(
+            "  Tonality:    TNR = {:.2} dB, PR = {:.2} dB (prominent={}, f = {:.1} Hz), DIN K_T = {:.2} dB, Aures = {:.3} tu",
+            ton.tnr_db, ton.pr_db, ton.prominent, ton.tone_freq_hz, ton.din_kt_db, ton.aures_tu
+        );
+        if let Some(ref t) = tv_res {
+            println!("  Time-varying loudness: N5 = {:.2} sone, N50 = {:.2} sone, N_max = {:.2} sone", t.n5, t.n50, t.n_max);
+        }
+        if let Some(ref e) = ep_res {
+            println!("  EPNL:        {:.2} EPNdB (PNLTM = {:.2} PNdB, D = {:.2} dB)", e.epnl_epndb, e.pnltm, e.duration_corr_d);
+        }
+    }
+}
+
+fn export_fmu_usage() -> &'static str {
+    "usage: omp-cli export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [options]\n\
+     \n\
+     Writes a transient model as a Co-Simulation FMU (FMI 2.0 or 3.0). The live controls of the model\n\
+     (actuators, sources, set-points: the inputs of the real-time mode) become input variables, its\n\
+     result channels ('Component | channel') outputs and its case parameters parameters; the FMU\n\
+     advances the model by its study step per internal step.\n\
+     \n\
+     Options:\n\
+       --output <out.fmu>, -o      destination (default: <model identifier>.fmu in the current folder)\n\
+       --fmi <2|3>                 FMI version (default: 2)\n\
+       --case <N>                  case of the model to export (default: 0)\n\
+       --inputs <a;b;...>          live controls to expose as inputs (default: all); repeatable, ';' separates names\n\
+       --outputs <a;b;...>         result channels to expose as outputs (default: all, at most 1000)\n\
+       --params <a;b;...>          case parameters to expose (default: all)\n\
+       --id <name>                 modelIdentifier = file name of the FMU's library (default: the model name)\n\
+       --binary <lib>              the omp-fmu shared library to pack (default: OMP_FMU_LIB, then next to omp-cli / in lib/fmu)\n\
+       --bundle <lib>              a further shared library to copy next to it; repeatable\n\
+       --require-binary            fail instead of writing an FMU without a library (exit code 3)\n\
+       --author <text>             author in modelDescription.xml\n\
+     \n\
+     Build the library with `cargo build --release -p omp-fmu`. Without it the FMU holds the description and\n\
+     resources only and an importer cannot simulate it."
+}
+
+fn run_export_fmu_cli(args: &[String]) {
+    use omp::fmu_export::{FmiVersion, FmuOptions};
+
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut opts = FmuOptions::default();
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+    // `a;b` or one name per repeated flag; the names of live controls and channels contain spaces and `|`, never `;`
+    let add_names = |slot: &mut Option<Vec<String>>, v: &str| {
+        slot.get_or_insert_with(Vec::new).extend(omp::fmu_import::split_names(v));
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--output" | "-o" => {
+                output = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--fmi" | "--version" => {
+                let v = need_val(args, i, a);
+                opts.version = FmiVersion::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: {a} expects 2 or 3 (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--case" => {
+                let v = need_val(args, i, a);
+                opts.case = v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--inputs" => {
+                let v = need_val(args, i, a);
+                add_names(&mut opts.inputs, &v);
+                i += 1;
+            }
+            "--outputs" => {
+                let v = need_val(args, i, a);
+                add_names(&mut opts.outputs, &v);
+                i += 1;
+            }
+            "--params" => {
+                let v = need_val(args, i, a);
+                add_names(&mut opts.params, &v);
+                i += 1;
+            }
+            "--id" => {
+                opts.model_identifier = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--binary" => {
+                opts.binary = Some(std::path::PathBuf::from(need_val(args, i, a)));
+                i += 1;
+            }
+            "--bundle" => {
+                opts.bundle.push(std::path::PathBuf::from(need_val(args, i, a)));
+                i += 1;
+            }
+            "--author" => {
+                opts.author = need_val(args, i, a);
+                i += 1;
+            }
+            "--require-binary" => opts.require_binary = true,
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `export-fmu`\n\n{}", export_fmu_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_string());
+                } else if output.is_none() {
+                    output = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", export_fmu_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(inp) = input else {
+        eprintln!("{}", export_fmu_usage());
+        std::process::exit(1);
+    };
+    let project = load_or_exit(Some(&inp));
+    let out_path = output.unwrap_or_else(|| format!("{}.fmu", opts.model_identifier.clone().map(|s| omp::fmu_export::sanitize_identifier(&s)).unwrap_or_else(|| omp::fmu_export::sanitize_identifier(&project.name))));
+    match omp::fmu_export::write_fmu(&project, &opts, Path::new(&out_path)) {
+        Ok(out) => {
+            println!(
+                "wrote {out_path}: FMI {} Co-Simulation, {} inputs, {} outputs, {} parameters, step {} s, end {} s, platform {}{}",
+                out.version.text(),
+                out.spec.inputs.len(),
+                out.spec.outputs.len(),
+                out.spec.params.len(),
+                out.spec.dt,
+                out.spec.t_end,
+                out.platform,
+                if out.has_binary { "" } else { " (no library inside)" }
+            );
+            for n in &out.notes {
+                eprintln!("note: {n}");
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            // a missing library is the one failure a build script can test for
+            std::process::exit(if opts.require_binary && e.contains("omp-fmu") { 3 } else { 1 });
+        }
+    }
+}
+
+fn e5_usage() -> &'static str {
+    "usage:\n\
+     \x20 omp-cli daq <file.tdms|mf4|h5|csv>\n\
+     \x20 omp-cli calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--max-time-shift S] [--apply <out.ompr>] [--json]\n\
+     \x20 omp-cli efficiency-map <model> [--speed-max-rpm N] [--n-speed N] [--n-torque N] [--out dir] [--json]\n\
+     \x20 omp-cli drive-cycle <model> [--cycle wltp|ftp75|us06|nedc] [--vehicle key=value,...] [--json]\n\
+     \x20 omp-cli report <template.md> [--model <model|results>] [--case N] [--cycle wltp|...] [--out dir] [--name base] [--strict]\n\
+     \n\
+     daq: reads NI TDMS, ASAM MDF4, HDF5 and oscilloscope / generic CSV and prints channels, units, sample counts and ranges.\n\
+     calibrate: without --setup the measured channels are mapped to model result channels of the same name and every positive case\n\
+     parameter is fitted within a factor --span (default 10); --data project uses the 1-D project tables meas_<channel>.\n\
+     --apply writes the calibrated model (with a run of case 0) to the given .ompr file.\n\
+     efficiency-map / drive-cycle: use the first el_pmsm of the model (dc link from the inverter, current limit from the FOC); --out writes the\n\
+     map as CSV files. Vehicle keys: mass_kg, cd_a_m2, c_rr, rho_air, wheel_radius_m, gear_ratio, gear_eff, rotating_mass_kg, motor_inertia,\n\
+     n_motors, aux_power_w, battery_eff_discharge, battery_eff_charge, regen_share.\n\
+     report: pointers {{kpi: ...}} {{channel: ...}} {{metric: ...}} {{param: ...}} {{value: ...}} {{plot: ...}} {{table: ...}} {{check: ...}}; results come from --model\n\
+     (stored results, else the study is run) or from --cycle (drive-cycle simulation of the machine in --model). Exit code 2 when a check fails."
+}
+
+fn run_e5_cli(args: &[String]) {
+    use omp::opt::calibrate as cal;
+    use omp::studies::{drive_cycle as dcy, effmap as eff};
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let die = |msg: String| -> ! {
+        eprintln!("error: {msg}");
+        std::process::exit(1)
+    };
+    // `--flag value` options, `--json` / `--strict` switches, positionals
+    let mut pos: Vec<String> = Vec::new();
+    let mut opts: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" || a == "--strict" {
+            opts.insert(a.trim_start_matches("--").to_string(), String::new());
+        } else if let Some(k) = a.strip_prefix("--") {
+            i += 1;
+            let v = args.get(i).cloned().unwrap_or_else(|| die(format!("--{k} requires a value")));
+            opts.insert(k.to_string(), v);
+        } else {
+            pos.push(a.to_string());
+        }
+        i += 1;
+    }
+    let json_out = opts.contains_key("json");
+    let num = |k: &str| -> Option<f64> { opts.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(format!("--{k} expects a number (got '{v}')")))) };
+    let first = pos.first().cloned().unwrap_or_else(|| die(format!("`{cmd}` needs an argument\n\n{}", e5_usage())));
+    match cmd {
+        "daq" => {
+            let d = omp::daq::read_daq_file(Path::new(&first)).unwrap_or_else(|e| die(e));
+            print!("{}", d.summary());
+        }
+        "calibrate" => {
+            let loaded = load_full_or_exit(Some(&first));
+            let mut project = loaded.project;
+            let cancel = AtomicBool::new(false);
+            let data = match opts.get("data").map(|s| s.as_str()).unwrap_or("project") {
+                "project" => cal::daq_from_tables(&project, cal::MEASURED_TABLE_PREFIX).unwrap_or_else(|e| die(e)),
+                path => omp::daq::read_daq_file(Path::new(path)).unwrap_or_else(|e| die(e)),
+            };
+            let mut setup: cal::CalSetup = if let Some(p) = opts.get("setup") {
+                let text = std::fs::read_to_string(p).unwrap_or_else(|e| die(format!("cannot read '{p}': {e}")));
+                serde_json::from_str(&text).unwrap_or_else(|e| die(format!("'{p}': {e}")))
+            } else {
+                let first_run = omp::run::run_case(&project, 0, &cancel, &mut |_| {});
+                if let Some(e) = &first_run.error {
+                    die(format!("the model does not run: {e}"));
+                }
+                let (s, log) = cal::guide_setup(&project, &data, &first_run, num("span").unwrap_or(10.0)).unwrap_or_else(|e| die(e));
+                for l in log {
+                    eprintln!("{l}");
+                }
+                s
+            };
+            if let Some(m) = opts.get("method") {
+                setup.method = cal::CalMethod::parse(m).unwrap_or_else(|| die(format!("unknown --method '{m}'")));
+            }
+            if let Some(n) = num("max-evals") {
+                setup.max_evals = n.max(1.0) as usize;
+            }
+            if let Some(v) = num("max-time-shift") {
+                setup.max_time_shift = Some(v);
+            }
+            let res = cal::calibrate_project(&project, &data, &setup, &cancel).unwrap_or_else(|e| die(e));
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                print!("{}", res.summary());
+            }
+            if !setup.luts.is_empty() {
+                let tables = cal::export_luts(&setup, &res).unwrap_or_else(|e| die(e));
+                eprintln!("exported {} lookup table(s): {}", tables.len(), tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", "));
+                cal::install_tables(&mut project, tables);
+            }
+            if let Some(out) = opts.get("apply") {
+                res.apply_to_project(&mut project);
+                let r = run_cases_collect(&project, &[0], |_, _| {});
+                omp::run::save_file(Path::new(out), &project, Some(r.as_slice())).unwrap_or_else(|e| die(e));
+                eprintln!("wrote the calibrated model to {out}");
+            }
+        }
+        "efficiency-map" | "drive-cycle" => {
+            let p = load_or_exit(Some(&first));
+            let (name, spec, lim) = eff::drive_from_project(&p).unwrap_or_else(|e| die(e));
+            let dflt = if cmd == "drive-cycle" { (33, 31) } else { (49, 41) };
+            let st = eff::EffMapSettings {
+                speed_max_rpm: num("speed-max-rpm").unwrap_or(12000.0),
+                n_speed: num("n-speed").map(|v| v as usize).unwrap_or(dflt.0),
+                n_torque: num("n-torque").map(|v| v as usize).unwrap_or(dflt.1),
+            };
+            let map = eff::compute_map(&eff::MotorDrive::new(spec, lim), &st).unwrap_or_else(|e| die(e));
+            if cmd == "efficiency-map" {
+                println!("{name}: {}", map.summary());
+                if let Some(dir) = opts.get("out") {
+                    std::fs::create_dir_all(dir).unwrap_or_else(|e| die(format!("cannot create '{dir}': {e}")));
+                    let tables = map.to_tables(&name.replace(' ', "_")).unwrap_or_else(|e| die(e));
+                    for t in &tables {
+                        let mut csv = String::new();
+                        if t.axes.len() == 1 {
+                            csv.push_str(&format!("{} [{}],{} [{}]\n", t.axes[0].name, t.axes[0].unit, t.name, t.value_unit));
+                            for (x, v) in t.axes[0].coords.iter().zip(&t.values) {
+                                csv.push_str(&format!("{x},{v}\n"));
+                            }
+                        } else {
+                            csv.push_str(&format!("{} [{}] \\ {} [{}]", t.axes[0].name, t.axes[0].unit, t.axes[1].name, t.axes[1].unit));
+                            for y in &t.axes[1].coords {
+                                csv.push_str(&format!(",{y}"));
+                            }
+                            csv.push('\n');
+                            let ny = t.axes[1].coords.len();
+                            for (i, x) in t.axes[0].coords.iter().enumerate() {
+                                csv.push_str(&format!("{x}"));
+                                for j in 0..ny {
+                                    csv.push_str(&format!(",{}", t.values[i * ny + j]));
+                                }
+                                csv.push('\n');
+                            }
+                        }
+                        let path = Path::new(dir).join(format!("{}.csv", t.name));
+                        std::fs::write(&path, csv).unwrap_or_else(|e| die(format!("cannot write '{}': {e}", path.display())));
+                    }
+                    eprintln!("wrote {} CSV file(s) to {dir}", tables.len());
+                }
+            } else {
+                let cname = opts.get("cycle").map(|s| s.as_str()).unwrap_or("wltp");
+                let cycle = dcy::DriveCycle::by_name(cname).unwrap_or_else(|| die(format!("unknown --cycle '{cname}' (wltp, ftp75, us06, nedc)")));
+                let mut car = dcy::VehicleSpec::default();
+                if let Some(kv) = opts.get("vehicle") {
+                    for item in kv.split(',').filter(|s| !s.trim().is_empty()) {
+                        let (k, v) = item.split_once('=').unwrap_or_else(|| die(format!("--vehicle expects key=value pairs (got '{item}')")));
+                        let v: f64 = v.trim().parse().unwrap_or_else(|_| die(format!("--vehicle {k}: '{v}' is not a number")));
+                        car.set(k.trim(), v).unwrap_or_else(|e| die(e));
+                    }
+                }
+                let r = dcy::simulate_drive_cycle(&cycle, &car, &map).unwrap_or_else(|e| die(e));
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&r.scalars()).unwrap_or_default());
+                } else {
+                    println!("{}", map.summary());
+                    println!("{}", r.summary());
+                }
+            }
+        }
+        "report" => {
+            let template = std::fs::read_to_string(&first).unwrap_or_else(|e| die(format!("cannot read '{first}': {e}")));
+            let mut scalars = std::collections::BTreeMap::new();
+            let (project, result) = if let Some(cname) = opts.get("cycle") {
+                let m = opts.get("model").cloned().unwrap_or_else(|| die("--cycle needs --model (the model with the el_pmsm)".into()));
+                let p = load_or_exit(Some(&m));
+                let (_, spec, lim) = eff::drive_from_project(&p).unwrap_or_else(|e| die(e));
+                let map = eff::compute_map(&eff::MotorDrive::new(spec, lim), &eff::EffMapSettings { speed_max_rpm: 12000.0, n_speed: 33, n_torque: 31 }).unwrap_or_else(|e| die(e));
+                let cycle = dcy::DriveCycle::by_name(cname).unwrap_or_else(|| die(format!("unknown --cycle '{cname}'")));
+                let r = dcy::simulate_drive_cycle(&cycle, &dcy::VehicleSpec::default(), &map).unwrap_or_else(|e| die(e));
+                scalars = r.scalars();
+                (p, r.to_case_result())
+            } else {
+                let m = opts.get("model").cloned().unwrap_or_else(|| die("give --model <model|results> (or --cycle)".into()));
+                let loaded = load_full_or_exit(Some(&m));
+                let case = num("case").map(|v| v as usize);
+                let mut results = loaded.results;
+                if results.is_empty() {
+                    let p = &loaded.project;
+                    let cases: Vec<usize> = match case {
+                        Some(c) if c < p.cases.cases.len() => vec![c],
+                        _ => (0..p.cases.cases.len()).filter(|k| p.cases.cases[*k].active).collect(),
+                    };
+                    eprintln!("no stored results in '{m}'; running study ({} case(s))...", cases.len());
+                    results = run_cases_collect(p, &cases, |_, _| {});
+                }
+                let r = export::select_case(&results, case).unwrap_or_else(|e| die(e)).clone();
+                (loaded.project, r)
+            };
+            let ctx = omp::report::ReportContext { project: Some(&project), result: Some(&result), named: Vec::new(), scalars };
+            let rep = omp::report::render_report_opts(&template, &ctx, opts.contains_key("strict")).unwrap_or_else(|e| die(e));
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
+            let base = opts.get("name").cloned().unwrap_or_else(|| "report".into());
+            match opts.get("out") {
+                Some(dir) => {
+                    let files = rep.write_to_dir(Path::new(dir), &base).unwrap_or_else(|e| die(e));
+                    eprintln!("wrote {} file(s) to {dir}", files.len());
+                }
+                None => print!("{}", rep.markdown),
+            }
+            if !rep.all_checks_passed() {
+                eprintln!("report checks FAILED");
+                std::process::exit(2);
+            }
+        }
+        _ => die(format!("unknown command '{cmd}'")),
+    }
+}
+
+fn cad_usage() -> &'static str {
+    "usage: omp-cli cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--density <kg/m3>] [--json]\n\
+     \n\
+     Imports a CAD/robotics assembly (URDF, 3MF, STL, OBJ), prints part/instance/joint counts and\n\
+     bounding box, and optionally runs Mate-to-Chrono migration, exact triangle-triangle\n\
+     interference detection, and conversion to an OpenMultiPhysics project file.\n\
+     \n\
+     Options:\n\
+       --migrate                    run Mate-to-Chrono Migration Wizard (OMP kinds, Grübler DOF M, warnings)\n\
+       --interference               run AABB + Möller triangle-triangle interference & clearance check\n\
+       --convert-out <out.omp.json> convert assembly to live OMP bodies/joints/motors and write JSON\n\
+       --density <kg/m3>            fallback density when converting parts without assigned material (default: 7850)\n\
+       --json                       emit structured JSON output"
+}
+
+fn run_cad_cli(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut do_migrate = false;
+    let mut do_interference = false;
+    let mut convert_out: Option<String> = None;
+    let mut density: f64 = 7850.0;
+    let mut json_out = false;
+
+    let need_val = |args: &[String], i: usize, flag: &str| -> String {
+        args.get(i + 1).cloned().unwrap_or_else(|| {
+            eprintln!("error: {flag} requires a value");
+            std::process::exit(1);
+        })
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--migrate" => do_migrate = true,
+            "--interference" => do_interference = true,
+            "--convert-out" | "-o" => { convert_out = Some(need_val(args, i, a)); i += 1; }
+            "--density" => {
+                let v = need_val(args, i, a);
+                density = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).unwrap_or_else(|| {
+                    eprintln!("error: --density expects a positive finite number (got '{v}')");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
+            "--json" => json_out = true,
+            x if x.starts_with('-') => {
+                eprintln!("error: unknown option '{x}' for `cad`\n\n{}", cad_usage());
+                std::process::exit(1);
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument '{pos}'\n\n{}", cad_usage());
+                    std::process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let inp = input.unwrap_or_else(|| {
+        eprintln!("{}", cad_usage());
+        std::process::exit(1);
+    });
+    let path = Path::new(&inp);
+    if !path.is_file() {
+        eprintln!("error: file not found: {}", path.display());
+        std::process::exit(1);
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let wrap_solid = |solid: omp_cad::EvaluatedSolid, tag: &str| -> omp_cad::AssemblyAsset {
+        let mut asm = omp_cad::AssemblyAsset::new(stem);
+        let mut part = omp_cad::CadPart::new(stem, stem);
+        part.add_feature(
+            tag,
+            omp_cad::CadFeatureKind::ImportedMesh {
+                verts: solid.verts,
+                tris: solid.tris,
+                tag: tag.to_string(),
+            },
+        );
+        asm.parts.push(part);
+        asm.instances.push(omp_cad::PartInstance {
+            id: stem.to_string(),
+            name: stem.to_string(),
+            part_id: stem.to_string(),
+            transform: omp_cad::Transform3D::identity(),
+            fixed: false,
+            material_override: None,
+            physics_role: omp_cad::PhysicsRole::RigidBody,
+        });
+        asm
+    };
+
+    let asm = match ext.as_str() {
+        "urdf" | "xml" => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            omp_cad::import_urdf(&text)
+        }
+        "3mf" => {
+            let bytes = std::fs::read(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            omp_cad::import_3mf(&bytes)
+        }
+        "stl" => {
+            let bytes = std::fs::read(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            omp_cad::import_stl(&bytes).map(|s| wrap_solid(s, "stl_mesh"))
+        }
+        "obj" => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            omp_cad::import_obj(&text).map(|s| wrap_solid(s, "obj_mesh"))
+        }
+        other => {
+            eprintln!("error: unsupported CAD format '{other}'; supported: urdf, 3mf, stl, obj");
+            std::process::exit(1);
+        }
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("error: failed to import '{}': {e}", path.display());
+        std::process::exit(1);
+    });
+
+    let mut solids = std::collections::BTreeMap::<String, omp_cad::EvaluatedSolid>::new();
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut any_v = false;
+    for pt in &asm.parts {
+        if let Ok(s) = omp_cad::evaluate_part(pt, &std::collections::BTreeMap::new()) {
+            solids.insert(pt.id.clone(), s);
+        }
+    }
+    for inst in &asm.instances {
+        if let Some(s) = solids.get(&inst.part_id) {
+            for &v in &s.verts {
+                let w = inst.transform.transform_point(v);
+                any_v = true;
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(w[k]);
+                    bmax[k] = bmax[k].max(w[k]);
+                }
+            }
+        }
+    }
+    if !any_v {
+        bmin = [0.0; 3];
+        bmax = [0.0; 3];
+    }
+
+    let mig_opt = do_migrate.then(|| omp_cad::migrate_joints(&asm));
+    let int_opt = do_interference.then(|| omp_cad::measure_interference(&asm, &solids));
+    let conv_opt = convert_out.as_ref().map(|out_path| {
+        let mut proj = Project::default();
+        proj.name = asm.name.clone();
+        proj.assemblies.push(asm.clone());
+        let summary = omp::mcp::tools::convert_assembly_to_project(&asm, &mut proj, density, false, true)
+            .unwrap_or_else(|e| {
+                eprintln!("error: conversion failed: {e}");
+                std::process::exit(1);
+            });
+        let text = serde_json::to_string_pretty(&proj).unwrap_or_else(|e| {
+            eprintln!("error: cannot serialize project: {e}");
+            std::process::exit(1);
+        });
+        if let Err(e) = std::fs::write(out_path, &text) {
+            eprintln!("error: cannot write '{out_path}': {e}");
+            std::process::exit(1);
+        }
+        (out_path.clone(), summary)
+    });
+
+    if json_out {
+        let mut map = serde_json::Map::new();
+        map.insert("assembly".into(), serde_json::json!(asm.name));
+        map.insert("parts".into(), serde_json::json!(asm.parts.len()));
+        map.insert("instances".into(), serde_json::json!(asm.instances.len()));
+        map.insert("joints".into(), serde_json::json!(asm.joints.len()));
+        map.insert("bbox".into(), serde_json::json!({"min": bmin, "max": bmax}));
+        if let Some(ref m) = mig_opt {
+            map.insert("migration".into(), serde_json::to_value(m).unwrap());
+        }
+        if let Some(ref pairs) = int_opt {
+            map.insert("interference".into(), serde_json::to_value(pairs).unwrap());
+        }
+        if let Some((ref path_s, ref sum)) = conv_opt {
+            map.insert("converted_file".into(), serde_json::json!(path_s));
+            map.insert("conversion".into(), sum.clone());
+        }
+        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap());
+    } else {
+        println!(
+            "CAD Assembly '{}' ({}): {} part(s), {} instance(s), {} joint(s)",
+            asm.name,
+            ext,
+            asm.parts.len(),
+            asm.instances.len(),
+            asm.joints.len()
+        );
+        println!(
+            "  BBox [m]: min=[{:.4}, {:.4}, {:.4}], max=[{:.4}, {:.4}, {:.4}]",
+            bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+        );
+        if let Some(ref m) = mig_opt {
+            println!(
+                "  Mate migration: Grübler DOF M = {}, over_constrained = {}, mappings = {}, warnings = {}",
+                m.grubler_dof,
+                m.over_constrained,
+                m.mappings.len(),
+                m.warnings.len()
+            );
+            for w in &m.warnings {
+                println!("    warning: {w}");
+            }
+            for s in &m.suggestions {
+                println!("    suggestion: {} -> {}", s.issue, s.suggestion);
+            }
+        }
+        if let Some(ref pairs) = int_opt {
+            let hits: Vec<_> = pairs.iter().filter(|pr| pr.intersects).collect();
+            println!(
+                "  Interference: {} pair(s) checked, {} intersecting",
+                pairs.len(),
+                hits.len()
+            );
+            for pr in hits {
+                println!(
+                    "    CLASH {} <-> {}: penetration = {:.4e} m, intersecting_tri_pairs = {}",
+                    pr.instance_a, pr.instance_b, pr.penetration_depth, pr.intersecting_tri_pairs
+                );
+            }
+        }
+        if let Some((ref path_s, ref sum)) = conv_opt {
+            println!(
+                "  Converted model written to {}: {} bodies, {} joints, {} motors, {} connections (validation_errors={})",
+                path_s,
+                sum["bodies_created"],
+                sum["joints_created"],
+                sum["motors_created"],
+                sum["connections_created"],
+                sum["validation_errors"]
+            );
         }
     }
 }

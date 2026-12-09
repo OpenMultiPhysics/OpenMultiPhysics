@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenMultiPhysics Web</title>
+  <!-- Trunk builds the crate and injects the loader here (see README.md). -->
+  <link data-trunk rel="rust" href="Cargo.toml" data-bin="omp-web" data-wasm-opt="z" />
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1b1b; color: #ccc; font-family: sans-serif; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+    @media (prefers-color-scheme: light) { html, body { background: #f2f2f2; color: #333; } }
+  </style>
+</head>
+<body>
+  <canvas id="omp_canvas"></canvas>
+  <div id="loading">Loading OpenMultiPhysics ...</div>
+  <noscript>This page needs JavaScript and WebGL2.</noscript>
+</body>
+</html>

@@ -5,3 +5,7 @@
 [submodule "cantera"]
 	path = cantera
 	url = https://github.com/Cantera/cantera.git
+[submodule "solidcraft"]
+	path = solidcraft
+	url = https://github.com/keonjoe/solidcraft-embedded.git
+	branch = omp-embed

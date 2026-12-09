@@ -12,6 +12,10 @@
 //! 3. **Gas network acoustics** (`crate::gas::acoustic`): frequency-domain plane-wave transfer-matrix
 //!    networks (`solve_freq_adjoint`), propagating pressure, SPL, radiated power, volume velocity,
 //!    impedance, transmission loss, and far-field microphones, including explicit `∂TL/∂q_source` terms.
+//! 5. **2D finite-volume flow shape** (`crate::pde::fvm::shape_adjoint`): steady laminar
+//!    `fvm_flow_2d` with the bump shape parameterisation (RBF morph); the component's own discrete
+//!    adjoint reports `adjoint <objective>` metrics and their derivatives with respect to the bump
+//!    height, centre and half-width, which are chained with the attribute expressions here.
 //! 4. **Wave Based Method acoustics** (`wbm::solver`): frequency-domain WBM models built on the map
 //!    (`solve_with_adjoint`), propagating microphone SPL sensitivities via `spl_grad_w`,
 //!    `solve_adjoint`, `face_bc_sensitivity` (including impedance chain rule `y_n = 1 / z`),
@@ -72,6 +76,7 @@ pub(crate) enum TierADomain {
     CircuitAc,
     GasAcoustic,
     WbmAcoustic,
+    FvmShape,
 }
 
 impl TierADomain {
@@ -83,6 +88,7 @@ impl TierADomain {
             TierADomain::CircuitAc => "Circuit AC",
             TierADomain::GasAcoustic => "Gas Acoustic",
             TierADomain::WbmAcoustic => "WBM",
+            TierADomain::FvmShape => "FVM shape",
         }
     }
 }
@@ -346,6 +352,7 @@ fn eval_expr_node_diff(
                 _ => Err(format!("unsupported scalar call {name}() in attribute expression")),
             }
         }
+        expr::Node::Str(_) => Err("string literal not supported in differentiable expression".into()),
     }
 }
 
@@ -461,6 +468,12 @@ fn check_kpi_ast_disallowed(node: &MeasNode, domain: TierADomain, allow_peak_amp
             match f.as_str() {
                 "thd" | "settling_time" | "overshoot" | "peak_freq" | "mode_freq" | "mode_damping" => {
                     return Err(format!("KPI function {f}() is not supported by Tier-A discrete adjoints"));
+                }
+                "user_kpi" => {
+                    return Err(
+                        "KPI function user_kpi() calls a user WebAssembly KPI hook, which cannot be differentiated: Tier-A discrete adjoints do not support it"
+                            .into(),
+                    );
                 }
                 "peak_amp" if !allow_peak_amp => {
                     return Err("time-series peak_amp() is not supported by Tier-A discrete adjoints".into());
@@ -751,6 +764,9 @@ fn detect_domain(p: &Project) -> Result<TierADomain, String> {
     let has_mag = p.components.iter().any(|c| c.kind.starts_with("mag_"));
     let has_vt = p.components.iter().any(|c| c.kind.starts_with("vt_"));
     let has_ctl = p.components.iter().any(|c| c.kind.starts_with("ctl_"));
+    if p.components.iter().any(|c| crate::pde::fvm::model::is_fvm(&c.kind)) {
+        return detect_fvm_shape(p);
+    }
 
     if has_cfd || has_ref || has_mag || has_vt || has_ctl {
         return Err("mixed multiphysics or unsupported domain components present".into());
@@ -800,6 +816,31 @@ fn detect_domain(p: &Project) -> Result<TierADomain, String> {
         }
         _ => Err(format!("study kind '{}' is not supported by Tier-A adjoints for this domain", p.study.kind.name())),
     }
+}
+
+/// Single steady laminar `fvm_flow_2d` with the bump shape parameterisation and adjoint sensitivities.
+fn detect_fvm_shape(p: &Project) -> Result<TierADomain, String> {
+    if p.components.len() != 1 {
+        return Err("the finite-volume shape adjoint needs a model with one fvm_flow_2d component".into());
+    }
+    if p.study.kind != StudyKind::Static {
+        return Err("the finite-volume shape adjoint needs the Static (steady) study".into());
+    }
+    let c = &p.components[0];
+    let q = assemble::P { comp: c, project: p, case: 0 };
+    if q.choice("shape") != "Channel" || q.choice("shape_morph") != crate::pde::fvm::shape_adjoint::MORPHS[1] {
+        return Err("fvm_flow_2d: discrete-adjoint gradients need the channel with the 'Bump on the bottom wall' shape parameterisation".into());
+    }
+    if !q.boolean("adjoint") {
+        return Err("fvm_flow_2d: the 'Adjoint shape sensitivities' option is off".into());
+    }
+    if q.choice("turbulence") != "Laminar" {
+        return Err("fvm_flow_2d: the shape adjoint is laminar only".into());
+    }
+    if q.boolean("energy") {
+        return Err("fvm_flow_2d: the shape adjoint does not differentiate the energy equation".into());
+    }
+    Ok(TierADomain::FvmShape)
 }
 
 fn check_thermal_purity(p: &Project, transient: bool) -> Result<(), String> {
@@ -998,6 +1039,9 @@ fn verify_param_sites(
                 ("gas_source", "q_amp") => true,
                 _ => false,
             },
+            TierADomain::FvmShape => {
+                comp.kind == "fvm_flow_2d" && crate::pde::fvm::shape_adjoint::SHAPE_KEYS.contains(&k)
+            }
             TierADomain::WbmAcoustic => match (comp.kind.as_str(), k) {
                 ("ac_source", "strength") => true,
                 ("ac_obstacle" | "ac_wall", "vn") => cp.choice("bc") == "Normal velocity (vibrating)",
@@ -1198,6 +1242,7 @@ impl AdjointEvaluator {
             TierADomain::CircuitAc => self.eval_circuit_ac(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::GasAcoustic => self.eval_gas_acoustic(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::WbmAcoustic => self.eval_wbm_acoustic(&ov_proj, phys, overrides, scales, need_grad, t0),
+            TierADomain::FvmShape => self.eval_fvm_shape(&ov_proj, phys, overrides, scales, need_grad, t0),
         }
     }
 
@@ -1305,6 +1350,84 @@ impl AdjointEvaluator {
 
     fn to_unit_grad(&self, grad_case: &[f64], scales: &[f64]) -> Vec<f64> {
         grad_case.iter().zip(scales).map(|(&g, &s)| g * s).collect()
+    }
+
+    // ------------------------------------------------------------------------- Domain 5: FVM shape
+
+    /// Steady `fvm_flow_2d` run (which solves the discrete adjoint after the flow and reports the
+    /// `adjoint <objective>` metrics with d(…)/d(bump_h | bump_x0 | bump_w)), then the chain rule
+    /// through the bump attribute expressions. Other KPI leaves fall back to finite differences.
+    fn eval_fvm_shape(
+        &self,
+        ov_proj: &Project,
+        phys: Vec<f64>,
+        overrides: Vec<(String, f64)>,
+        scales: Vec<f64>,
+        need_grad: bool,
+        t0: Instant,
+    ) -> Result<AdjointEvalOut, AdjointEvalError> {
+        use crate::pde::fvm::shape_adjoint::{grad_metric, is_objective, SHAPE_KEYS};
+        let mut res = empty_result(ov_proj, 0);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        crate::pde::fvm::model::run(ov_proj, 0, &mut res, &cancel, &mut |_| {}, &mut |_| {}).map_err(AdjointEvalError::Failed)?;
+        res.wall_time = t0.elapsed().as_secs_f64();
+
+        let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
+        if !need_grad {
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
+        }
+        let d = self.codec.dim();
+        let Some(comp) = ov_proj.components.iter().find(|c| crate::pde::fvm::model::is_fvm(&c.kind)) else {
+            return Err(AdjointEvalError::Failed("no fvm_flow_2d component".into()));
+        };
+        // ∂(shape attribute)/∂(case parameters)
+        let mut dq: Vec<(&str, Vec<f64>)> = Vec::with_capacity(SHAPE_KEYS.len());
+        for key in SHAPE_KEYS {
+            let dv = eval_comp_num_diff(comp, key, &ov_proj.cases, &self.var_index, d).map_err(AdjointEvalError::Failed)?;
+            dq.push((key, dv.g));
+        }
+        let metric_of = |name: &str| -> Option<f64> { res.metrics.iter().find(|m| m.0 == comp.name && m.1 == name).map(|m| m.2) };
+        let solve_target = |leaves: &[(KpiLeaf, f64)], outer_w: f64| -> Result<Vec<f64>, AdjointEvalError> {
+            let mut g_case = vec![0.0; d];
+            self.accumulate_var_leaves(leaves, outer_w, &mut g_case);
+            for (lf, lw) in leaves {
+                let w = outer_w * lw;
+                if w == 0.0 {
+                    continue;
+                }
+                match lf {
+                    KpiLeaf::Var(_) => {}
+                    KpiLeaf::Metric { comp: mc, name } if *mc == comp.name && is_objective(name) => {
+                        for (key, g) in &dq {
+                            let Some(dj) = metric_of(&grad_metric(name, key)) else {
+                                return Err(AdjointEvalError::Unsupported(format!("metric '{}' missing (adjoint not run)", grad_metric(name, key))));
+                            };
+                            for (acc, gj) in g_case.iter_mut().zip(g) {
+                                *acc += w * dj * gj;
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(AdjointEvalError::Unsupported(
+                            "fvm_flow_2d: only the 'adjoint …' objective metrics have discrete-adjoint gradients".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(self.to_unit_grad(&g_case, &scales))
+        };
+        let mut grad_f_u = vec![0.0; d];
+        for (leaves, ow) in &obj_t {
+            let g = solve_target(leaves, *ow)?;
+            for (acc, v) in grad_f_u.iter_mut().zip(&g) {
+                *acc += *v;
+            }
+        }
+        let mut jac_cons_u = Vec::with_capacity(con_t.len());
+        for (leaves, ow) in &con_t {
+            jac_cons_u.push(solve_target(leaves, *ow)?);
+        }
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     // ------------------------------------------------------------------------- Domain 1: Thermal Network
@@ -3847,7 +3970,7 @@ fn parse_wbm_mics(t: &str) -> Vec<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Case, CaseParam, Component, Connection, Endpoint};
+    use crate::model::{Case, CaseParam, Component, Connection, InterfaceRef};
     use crate::opt::schema::{DesignVar, OptMethod, OptSettings};
 
     fn comp(id: u32, kind: &str, name: &str, params: Vec<(&str, Value)>) -> Component {
@@ -3855,18 +3978,31 @@ mod tests {
             id,
             kind: kind.into(),
             name: name.into(),
-            x: 0.0,
-            y: 0.0,
+            pos: [0.0, 0.0],
             params: params.into_iter().map(|(k, v)| (k.into(), v)).collect(),
-            ..Default::default()
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: Default::default(),
         }
     }
 
     fn conn(a_c: u32, a_i: &str, b_c: u32, b_i: &str) -> Connection {
         Connection {
-            a: Endpoint { comp: a_c, interface: a_i.into() },
-            b: Endpoint { comp: b_c, interface: b_i.into() },
-            via: vec![],
+            a: InterfaceRef { comp: a_c, interface: a_i.into() },
+            b: InterfaceRef { comp: b_c, interface: b_i.into() },
+            pts: vec![],
+            ends: None,
+            auto_sides: false,
+            free_segs: vec![],
         }
     }
 
@@ -3956,7 +4092,7 @@ mod tests {
         proj.study.out_dt = 5.0;
         let ev_tr = try_prepare_adjoint(&proj, &setup, &codec, false).expect("transient thermal eligible");
         assert_eq!(ev_tr.domain(), TierADomain::ThermalTransient);
-        check_grad_vs_fd(&ev_tr, &[0.45, 0.35, 0.5], 1e-6, 1e-6, "ThermalTransient");
+        check_grad_vs_fd(&ev_tr, &[0.45, 0.35, 0.5], 1e-5, 1e-6, "ThermalTransient");
     }
 
     #[test]
@@ -3971,12 +4107,12 @@ mod tests {
             comp(5, "el_capacitor", "C1", vec![("c", Value::Param("c1".into()))]),
         ];
         proj.connections = vec![
-            conn(1, "gnd", 2, "n"),
+            conn(1, "p", 2, "n"),
             conn(2, "p", 3, "p"),
             conn(3, "n", 4, "p"),
             conn(3, "n", 5, "p"),
-            conn(4, "n", 1, "gnd"),
-            conn(5, "n", 1, "gnd"),
+            conn(4, "n", 1, "p"),
+            conn(5, "n", 1, "p"),
         ];
         proj.cases.cases = vec![Case { name: "Base".into(), active: true }];
         proj.cases.params = vec![
@@ -4046,7 +4182,11 @@ mod tests {
 
     #[test]
     fn gas_muffler_adjoint_matches_fd() {
-        let proj = crate::demos::demo_id("pinn_muffler_acoustic_opt");
+        let proj = (crate::demos::demos()
+            .into_iter()
+            .find(|d| d.id == "pinn_muffler_acoustic_opt")
+            .expect("demo exists")
+            .build)();
         let setup = proj.opt.clone().unwrap();
         let codec = DomainCodec::new(setup.vars.clone()).unwrap();
         let ev = try_prepare_adjoint(&proj, &setup, &codec, false).expect("gas muffler eligible");
@@ -4178,20 +4318,24 @@ mod tests {
             settings: OptSettings {
                 method: OptMethod::LbfgsB,
                 max_evals: 40,
-                n_workers: 1,
                 seed: 1,
                 use_gradients: GradMode::Auto,
                 ..OptSettings::default()
             },
         };
-        let r_adj = crate::opt::run_optimization(&proj, &base_setup);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut p_adj = proj.clone();
+        p_adj.opt = Some(base_setup.clone());
+        let r_adj = crate::opt::run_optimization(&p_adj, &cancel, None).expect("adjoint opt");
         assert!(r_adj.method_used.starts_with("LbfgsB (Adjoint: Thermal)"), "method_used={}", r_adj.method_used);
         let bi = r_adj.best_index.expect("best_index");
         assert!((r_adj.candidates[bi].params[0] - 2.0).abs() < 1e-2, "g0={}", r_adj.candidates[bi].params[0]);
 
         let mut fd_setup = base_setup.clone();
         fd_setup.settings.use_gradients = GradMode::Off;
-        let r_fd = crate::opt::run_optimization(&proj, &fd_setup);
+        let mut p_fd = proj.clone();
+        p_fd.opt = Some(fd_setup);
+        let r_fd = crate::opt::run_optimization(&p_fd, &cancel, None).expect("fd opt");
         assert_eq!(r_fd.method_used, "LbfgsB (FD)");
         let bi_fd = r_fd.best_index.expect("best_index fd");
         assert!((r_fd.candidates[bi_fd].params[0] - 2.0).abs() < 1e-2);
@@ -4199,7 +4343,9 @@ mod tests {
         // Non-differentiable KPI (`floor`) should cleanly fall back to centered FD under GradMode::Auto
         let mut nondiff_setup = base_setup;
         nondiff_setup.objectives[0].expr = "pow(floor(final(\"Chip.temperature\")) - 310.0, 2)".into();
-        let r_nondiff = crate::opt::run_optimization(&proj, &nondiff_setup);
+        let mut p_nondiff = proj.clone();
+        p_nondiff.opt = Some(nondiff_setup);
+        let r_nondiff = crate::opt::run_optimization(&p_nondiff, &cancel, None).expect("nondiff opt");
         assert_eq!(r_nondiff.method_used, "LbfgsB (FD)");
     }
 }

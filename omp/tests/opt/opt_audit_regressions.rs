@@ -1,5 +1,6 @@
 //! Regression tests covering the P0/P1/P2 optimization, UQ, surrogate, PINN, and AD
-//! audit fixes (`todo_optimization_audit_claude.md`).
+//! audit fixes: sequence generators, derivative-free optimizers, result serialization, Bayesian optimization,
+//! co-kriging, design of experiments, PINN training and Gaussian-process numerics.
 
 use omp::model::Project;
 use omp::opt::ad::Dual64;

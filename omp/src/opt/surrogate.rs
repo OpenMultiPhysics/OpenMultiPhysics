@@ -1260,7 +1260,9 @@ impl SurrogateModel {
                     seed,
                     ..PinnConfig::default()
                 };
-                Ok(Self::Pinn(MlpPinn::fit_data(x_unit, y, &pcfg)?))
+                let mut pinn = MlpPinn::fit_data(x_unit, y, &pcfg)?;
+                pinn.set_inference_backend(cfg.inference_backend);
+                Ok(Self::Pinn(pinn))
             }
         }
     }
@@ -1305,6 +1307,35 @@ impl SurrogateModel {
             Self::Rbf(rbf) => (rbf.predict(x), 0.0),
             Self::Pinn(pinn) => (pinn.predict(x), 0.0),
             Self::CoKriging(ck) => ck.predict(x),
+        }
+    }
+
+    /// Predicts `(mean, std)` for a batch of input points `xs`.
+    ///
+    /// For [`SurrogateModel::Pinn`], dispatches through the compiled NPU / ONNX Runtime /
+    /// `faer::Mat` batched inference handle; other surrogate families evaluate in parallel
+    /// via `rayon` for batches of 32 or more points.
+    pub fn predict_batch(&self, xs: &[Vec<f64>]) -> Vec<(f64, f64)> {
+        if xs.is_empty() {
+            return Vec::new();
+        }
+        match self {
+            Self::Pinn(pinn) => {
+                let compiled = pinn.compiled_inference();
+                let ys = compiled
+                    .predict_batch(xs)
+                    .unwrap_or_else(|_| pinn.predict_batch(xs));
+                ys.into_iter().map(|y| (y, 0.0)).collect()
+            }
+            _ => {
+                if xs.len() >= 32 {
+                    crate::opt::opt_par_install(|| {
+                        xs.par_iter().map(|x| self.predict(x)).collect()
+                    })
+                } else {
+                    xs.iter().map(|x| self.predict(x)).collect()
+                }
+            }
         }
     }
 
@@ -1453,10 +1484,43 @@ pub fn screen_surrogate(
         make_rec(u, raw_objs, min_objs, cons, stds)
     };
 
-    // Single parallel evaluation pass over the initial QMC pool
-    let mut recs: Vec<ScreenRec> = crate::opt::opt_par_install(|| {
-        pool_u.into_par_iter().filter_map(|u| build_rec(u)).collect()
-    });
+    let eval_batch = |pts: &[Vec<f64>]| -> Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let n = pts.len();
+        let obj_preds: Vec<Vec<(f64, f64)>> = (0..k_obj)
+            .map(|m| obj_surrogates[m].predict_batch(pts))
+            .collect();
+        let con_preds: Vec<Vec<(f64, f64)>> = (0..k_con)
+            .map(|m| con_surrogates[m].predict_batch(pts))
+            .collect();
+        (0..n)
+            .map(|i| {
+                let mut raw_objs = Vec::with_capacity(k_obj);
+                let mut min_objs = Vec::with_capacity(k_obj);
+                let mut stds = Vec::with_capacity(k_obj);
+                for m in 0..k_obj {
+                    let (mu, std) = obj_preds[m][i];
+                    raw_objs.push(mu);
+                    min_objs.push(objective_to_min(objectives[m].goal, mu));
+                    stds.push(std.max(0.0));
+                }
+                let mut cons = Vec::with_capacity(k_con);
+                for m in 0..k_con {
+                    cons.push(con_preds[m][i].0);
+                }
+                (raw_objs, min_objs, cons, stds)
+            })
+            .collect()
+    };
+
+    // Batched evaluation pass over the initial QMC pool (leverages NPU/ORT or faer GEMM for PINNs)
+    let qmc_evals = eval_batch(&pool_u);
+    let mut recs: Vec<ScreenRec> = pool_u
+        .into_iter()
+        .zip(qmc_evals)
+        .filter_map(|(u, (raw_objs, min_objs, cons, stds))| {
+            make_rec(u, raw_objs, min_objs, cons, stds)
+        })
+        .collect();
 
     if k_obj == 1 {
         let mut order: Vec<usize> = (0..recs.len()).collect();
@@ -1559,29 +1623,21 @@ pub fn screen_surrogate(
     } else {
         let pop_size = (6 * d).clamp(24, 64);
         let mut solver = Nsga2Solver::new(d, pop_size, seed ^ 0x4e53_4741);
-        crate::opt::opt_par_install(|| {
-            for _ in 0..20 {
-                let batch = solver.ask();
-                let batch_evals: Vec<(Vec<f64>, Vec<f64>, Option<ScreenRec>)> = batch
-                    .into_par_iter()
-                    .map(|u| {
-                        let (raw_objs, min_objs, cons, stds) = eval_point(&u);
-                        let rec = make_rec(u, raw_objs, min_objs.clone(), cons.clone(), stds);
-                        (min_objs, cons, rec)
-                    })
-                    .collect();
-                let mut objs = Vec::with_capacity(batch_evals.len());
-                let mut cons = Vec::with_capacity(batch_evals.len());
-                for (min_o, con_v, rec) in batch_evals {
-                    objs.push(min_o);
-                    cons.push(con_v);
-                    if let Some(r) = rec {
-                        recs.push(r);
-                    }
+        for _ in 0..20 {
+            let batch = solver.ask();
+            let batch_evals = eval_batch(&batch);
+            let mut objs = Vec::with_capacity(batch.len());
+            let mut cons = Vec::with_capacity(batch.len());
+            for (u, (raw_objs, min_objs, con_v, stds)) in batch.into_iter().zip(batch_evals) {
+                let rec = make_rec(u, raw_objs, min_objs.clone(), con_v.clone(), stds);
+                objs.push(min_objs);
+                cons.push(con_v);
+                if let Some(r) = rec {
+                    recs.push(r);
                 }
-                solver.tell(objs, cons);
             }
-        });
+            solver.tell(objs, cons);
+        }
     }
 
     if recs.is_empty() {

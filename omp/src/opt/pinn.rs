@@ -1,15 +1,23 @@
 //! Pure-Rust Physics-Informed Neural Network (`MlpPinn`) with `Tanh` / `Silu` activations,
 //! input/output normalization, exact forward 2-jet 1st/2nd input derivatives, exact
 //! reverse-over-2-jet parameter gradients, and hybrid AdamW + L-BFGS-B training.
+//!
+//! References: the physics-informed loss (PDE residual and boundary terms at collocation points) follows M. Raissi,
+//! P. Perdikaris, G. E. Karniadakis, "Physics-informed neural networks: A deep learning framework for solving forward
+//! and inverse problems involving nonlinear partial differential equations", J. Comput. Phys. 378 (2019) 686-707;
+//! Adam: D. P. Kingma, J. Ba, "Adam: A method for stochastic optimization", ICLR 2015; decoupled weight decay (AdamW):
+//! I. Loshchilov, F. Hutter, "Decoupled weight decay regularization", ICLR 2019.
 
 use crate::opt::lbfgsb::{minimize_box, LbfgsbConfig};
+use crate::opt::onnx_npu::{CompiledPinnInference, InferenceBackend};
 use crate::opt::schema::{SurrogateDiagnostics, SurrogateKind};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 use rayon::prelude::*;
 use std::fmt;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// Smooth activation function for [`MlpPinn`] hidden layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -146,6 +154,8 @@ pub struct MlpPinn {
     pub cv_folds: usize,
     pub nan_grad_epochs: usize,
     n_data: usize,
+    inference_backend: InferenceBackend,
+    compiled_cache: Arc<OnceLock<CompiledPinnInference>>,
 }
 
 #[inline]
@@ -1440,6 +1450,8 @@ impl MlpPinn {
             cv_folds: 0,
             nan_grad_epochs,
             n_data: x_data.len(),
+            inference_backend: InferenceBackend::Auto,
+            compiled_cache: Arc::new(OnceLock::new()),
         };
 
         let compute_data_metrics = |preds: &[f64]| -> (f64, f64) {
@@ -1611,6 +1623,96 @@ impl MlpPinn {
             let mut buf_b = vec![0.0; self.max_w];
             self.predict_bufs(x, &mut buf_a, &mut buf_b)
         }
+    }
+
+    /// Returns the flattened parameter vector (weights + biases across all layers).
+    #[allow(dead_code)]
+    pub(crate) fn theta(&self) -> &[f64] {
+        &self.theta
+    }
+
+    /// Returns the starting offset of each layer inside [`Self::theta`].
+    #[allow(dead_code)]
+    pub(crate) fn layer_offsets(&self) -> &[usize] {
+        &self.layer_offsets
+    }
+
+    /// Number of affine layers in this MLP (`dims.len() - 1`).
+    pub fn num_layers(&self) -> usize {
+        self.dims.len().saturating_sub(1)
+    }
+
+    /// Returns `(fin, fout, weights_row_major, bias)` for layer index `layer`.
+    ///
+    /// `weights_row_major` has length `fout * fin` (`W[r, c] = weights[r * fin + c]`) and
+    /// `bias` has length `fout`.
+    pub fn layer_weights_bias(&self, layer: usize) -> (usize, usize, &[f64], &[f64]) {
+        let n_layers = self.num_layers();
+        assert!(
+            layer < n_layers,
+            "MlpPinn layer index {layer} out of bounds (num_layers = {n_layers})"
+        );
+        let fin = self.dims[layer];
+        let fout = self.dims[layer + 1];
+        let w_off = self.layer_offsets[layer];
+        let b_off = w_off + fout * fin;
+        (
+            fin,
+            fout,
+            &self.theta[w_off..b_off],
+            &self.theta[b_off..b_off + fout],
+        )
+    }
+
+    /// Preferred inference backend used by [`SurrogateModel::predict_batch`](crate::opt::surrogate::SurrogateModel::predict_batch).
+    pub fn inference_backend(&self) -> InferenceBackend {
+        self.inference_backend
+    }
+
+    /// Updates the preferred inference backend and invalidates any cached compiled session.
+    pub fn set_inference_backend(&mut self, backend: InferenceBackend) {
+        if self.inference_backend != backend {
+            self.inference_backend = backend;
+            self.compiled_cache = Arc::new(OnceLock::new());
+        }
+    }
+
+    /// Builder-style setter for the preferred inference backend.
+    pub fn with_inference_backend(mut self, backend: InferenceBackend) -> Self {
+        self.set_inference_backend(backend);
+        self
+    }
+
+    /// Evaluates a batch of inputs in physical units using pure-Rust `faer::Mat<f64>` GEMM
+    /// (parallelized with `rayon` for large batches), matching [`Self::predict`] to machine
+    /// precision.
+    pub fn predict_batch(&self, xs: &[Vec<f64>]) -> Vec<f64> {
+        crate::opt::onnx_npu::rust_predict_batch(self, xs)
+    }
+
+    /// Serializes this network to ONNX `ModelProto` bytes (IR version 8, opset 17, float32).
+    pub fn to_onnx_bytes(&self) -> Vec<u8> {
+        crate::opt::onnx_npu::encode_mlp_pinn_onnx(self)
+    }
+
+    /// Exports this network to an `.onnx` file on disk (IR version 8, opset 17, float32).
+    pub fn export_onnx(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.to_onnx_bytes();
+        std::fs::write(path, bytes)
+            .map_err(|e| format!("failed to write ONNX model to '{}': {e}", path.display()))
+    }
+
+    /// Compiles a batched inference handle targeting `backend` (ONNX Runtime NPU/CPU when
+    /// available, or pure-Rust `faer` fallback).
+    pub fn compile_inference(&self, backend: InferenceBackend) -> CompiledPinnInference {
+        CompiledPinnInference::compile(self, backend)
+    }
+
+    /// Returns a lazily compiled, cached [`CompiledPinnInference`] handle for this model's
+    /// configured [`InferenceBackend`].
+    pub(crate) fn compiled_inference(&self) -> &CompiledPinnInference {
+        self.compiled_cache
+            .get_or_init(|| self.compile_inference(self.inference_backend))
     }
 
     fn predict_with_grad_bufs(

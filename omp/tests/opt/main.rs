@@ -3,8 +3,12 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod cal_lut_export_tables;
+mod cal_rc_recovers_parameters;
+mod cal_thermal_demo_project;
 mod mc_copula_and_surrogate_uq;
 mod mc_ishigami_sobol;
+mod mop_tournament_cop;
 mod opt_analytic_benchmarks;
 mod opt_audit_regressions;
 mod opt_circuit_dc_ac_ad;
@@ -16,3 +20,12 @@ mod opt_pinn_and_surrogates;
 mod opt_pinn_examples;
 mod opt_thermal_net_ad;
 mod opt_wbm_adjoint_grad;
+mod rel_cantilever_demo_form_sorm;
+mod rel_form_linear_nataf;
+mod rel_sampling_methods;
+mod rel_sorm_parabolic_vs_mc;
+mod rf_beam_random_modulus_response;
+mod rf_cantilever_demo_fe_vs_closed_form;
+mod rf_field_covariance_marginals_mesh;
+mod rf_kl_exponential_eigenvalues;
+mod user_kpi_matches_rms;

@@ -62,8 +62,10 @@ fn harmonic_case_result() -> CaseResult {
         vehicles: vec![],
         cfd: None,
         nozzle_fields: vec![],
+        pde_fields: vec![],
         mag: None,
         mag_3d: None,
+        audit: None,
     }
 }
 

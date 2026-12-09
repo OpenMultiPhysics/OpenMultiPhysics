@@ -250,7 +250,7 @@ fn design_overrides(project: &Project, codec: &DomainCodec, phys: &[f64]) -> Vec
         .collect()
 }
 
-fn uncertain_overrides(
+pub(crate) fn uncertain_overrides(
     project: &Project,
     vars: &[UncertainVar],
     phys: &[f64],
@@ -587,6 +587,20 @@ fn finalize_opt_result(
     };
     rebuild_opt_summary(&mut res, setup);
     res
+}
+
+/// Result of a study still running, from the candidates evaluated so far (for live views): names,
+/// units, best candidate, Pareto front and convergence trace as the finished result has them. The
+/// candidates are ordered by id, since parallel evaluations finish out of order.
+pub fn partial_opt_result(
+    setup: &OptSetup,
+    method: &str,
+    mut candidates: Vec<Candidate>,
+    wall_time: f64,
+) -> Result<OptimizationResult, String> {
+    let codec = DomainCodec::new(setup.vars.clone())?;
+    candidates.sort_by_key(|c| c.id);
+    Ok(finalize_opt_result(&codec, setup, method.into(), candidates, Vec::new(), wall_time, None, Vec::new()))
 }
 
 /// Runs a Design of Experiments (DOE) study reading `project.opt`.

@@ -15,6 +15,9 @@
 //! - `at_time(ch, t)` (linear interpolation over `res.time`)
 //! - `mode_freq(idx)`, `mode_damping(idx)` (1-based index into `res.modes`)
 //! - `spectrum_max(ch)`, `spectrum_min(ch)`, `spectrum_at(ch, freq)` (lookup in `res.spectra`)
+//! - `user_kpi(ch, "module", p1, p2, ...)` (the `omp_kpi` entry of a user-code module, see [`crate::usercode`],
+//!   applied to the time series of `ch`; the numbers `p1, ...` go to the module's `omp_init`). The result has no
+//!   unit. It cannot be differentiated: use it with derivative-free or finite-difference methods.
 //!
 //! Scalar arithmetic (`+ - * / ^`, `**`, unary `-`, parentheses), `[unit]` annotations via
 //! [`crate::units::parse_unit`], `pi`, bare parameter identifiers, and scalar math functions from
@@ -101,6 +104,7 @@ const FUNCS: &[(&str, usize, usize)] = &[
     ("spectrum_max", 1, 1),
     ("spectrum_min", 1, 1),
     ("spectrum_at", 2, 2),
+    ("user_kpi", 2, 18),
 ];
 
 // ----------------------------------------------------------------------------------------- parser
@@ -431,6 +435,14 @@ fn check_node(n: &MeasNode) -> Result<(), String> {
                     check_str(&args[0], "spectrum")?;
                     check_node(&args[1])
                 }
+                "user_kpi" => {
+                    check_str(&args[0], "channel")?;
+                    check_str(&args[1], "user-code module")?;
+                    for a in &args[2..] {
+                        check_node(a)?;
+                    }
+                    Ok(())
+                }
                 _ => {
                     for a in args {
                         check_node(a)?;
@@ -717,6 +729,7 @@ fn const_eval(n: &MeasNode) -> Option<f64> {
                     | "spectrum_max"
                     | "spectrum_min"
                     | "spectrum_at"
+                    | "user_kpi"
             ) {
                 return None;
             }
@@ -2032,6 +2045,23 @@ impl Ev<'_> {
                 };
                 let os = peak / denom;
                 Ok(q_plain(os, Some(os), DimInfo::Known(Dim::NONE), Some(si_unit(Dim::NONE))))
+            }
+            "user_kpi" => {
+                if self.tape.is_some() {
+                    return Err("user_kpi() is not supported by analytical adjoint".into());
+                }
+                let ch = Self::str_arg(args, 0, f)?;
+                let spec = Self::str_arg(args, 1, f)?;
+                let mut params = Vec::with_capacity(args.len().saturating_sub(2));
+                for a in &args[2..] {
+                    params.push(self.ev(a)?.v);
+                }
+                let (_, _, vals) = resolve_channel(self.res, ch)?;
+                let fv = finite_values(vals, ch)?;
+                let t: Vec<f64> = if self.res.time.len() == fv.len() { self.res.time.clone() } else { (0..fv.len()).map(|i| i as f64).collect() };
+                let hook = crate::usercode::KpiHook::new(spec, &params).map_err(|e| e.to_string())?;
+                let v = hook.eval(&t, &fv).map_err(|e| e.to_string())?;
+                Ok(from_unit(v, "", self.strict))
             }
             "peak_freq" | "peak_amp" => {
                 if f == "peak_freq" && self.tape.is_some() {

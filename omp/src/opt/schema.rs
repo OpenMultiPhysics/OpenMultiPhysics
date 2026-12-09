@@ -1,6 +1,7 @@
 //! Serde data schema for parametric optimization, uncertainty quantification (Monte Carlo),
 //! surrogates, and design-space archives.
 
+use crate::opt::onnx_npu::InferenceBackend;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -185,6 +186,8 @@ pub struct SurrogateConfig {
     pub onnx_path: Option<PathBuf>,
     #[serde(default = "default_verify_top_k")]
     pub verify_top_k: usize,
+    #[serde(default)]
+    pub inference_backend: InferenceBackend,
 }
 
 impl Default for SurrogateConfig {
@@ -196,6 +199,7 @@ impl Default for SurrogateConfig {
             pinn_bc_weight: 1.0,
             onnx_path: None,
             verify_top_k: default_verify_top_k(),
+            inference_backend: InferenceBackend::Auto,
         }
     }
 }
@@ -555,6 +559,94 @@ pub struct MonteCarloResult {
     pub wall_time: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_reason: Option<String>,
+}
+
+/// Structural-reliability algorithm selected by [`ReliabilitySettings::method`]. The FORM design
+/// point is always searched first (cheap, and the sampling methods need it); `Sorm` adds the
+/// second-order corrections, the other kinds add a sampling stage that refines `P_f`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReliabilityMethod {
+    /// First-order reliability only (iHL-RF design point, `P_f = Phi(-beta)`).
+    Form,
+    /// FORM followed by SORM (Breitung, Hohenbichler-Rackwitz, Tvedt) from the limit-state curvatures.
+    #[default]
+    Sorm,
+    /// Design-point line sampling along the FORM direction (Harbitz 1986 ISPUD).
+    Ispud,
+    /// Importance sampling with a Gaussian density centered at the design point.
+    ImportanceSampling,
+    /// Directional simulation (Ditlevsen & Bjerager 1988).
+    Directional,
+    /// Subset simulation (Au & Beck 2001) with modified Metropolis chains.
+    Subset,
+    /// Crude Monte Carlo reference with a Clopper-Pearson confidence interval.
+    MonteCarlo,
+}
+
+/// Settings of a structural-reliability analysis (`run_reliability`). The uncertain inputs,
+/// correlations and limit states come from [`McSetup`]: limit state `k` is `G(x) = -margin_k(x)`
+/// where `margin_k` is the constraint margin of `McSetup::constraints[k]` (`> 0` violated), so
+/// failure is `G <= 0` and `P_f = P(margin_k >= 0)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReliabilitySettings {
+    /// Index into `McSetup::constraints` of the limit state.
+    #[serde(default)]
+    pub constraint: usize,
+    #[serde(default)]
+    pub method: ReliabilityMethod,
+    /// Treat `McSetup::correlations` as physical Pearson correlations and solve the Nataf
+    /// integral equation (`true`), or as normal-score (Gaussian copula) correlations (`false`).
+    #[serde(default = "default_true")]
+    pub nataf: bool,
+    /// Samples (or lines / directions / samples per level) of the sampling methods.
+    #[serde(default = "default_rel_samples")]
+    pub n_samples: usize,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    /// Central-difference step of the limit-state gradient in standard-normal space.
+    #[serde(default = "default_rel_fd_step")]
+    pub fd_step: f64,
+    /// Central-difference step of the limit-state Hessian (SORM) in standard-normal space.
+    #[serde(default = "default_rel_hess_step")]
+    pub hessian_step: f64,
+    #[serde(default = "default_rel_max_iter")]
+    pub max_iter: usize,
+    /// Use the improved HL-RF line search (Zhang & Der Kiureghian 1995) instead of plain HL-RF.
+    #[serde(default = "default_true")]
+    pub improved_hlrf: bool,
+    #[serde(default = "default_max_wall_s")]
+    pub max_wall_s: f64,
+}
+
+impl Default for ReliabilitySettings {
+    fn default() -> Self {
+        ReliabilitySettings {
+            constraint: 0,
+            method: ReliabilityMethod::Sorm,
+            nataf: true,
+            n_samples: default_rel_samples(),
+            seed: default_seed(),
+            fd_step: default_rel_fd_step(),
+            hessian_step: default_rel_hess_step(),
+            max_iter: default_rel_max_iter(),
+            improved_hlrf: true,
+            max_wall_s: default_max_wall_s(),
+        }
+    }
+}
+
+fn default_rel_samples() -> usize {
+    1000
+}
+fn default_rel_fd_step() -> f64 {
+    1e-3
+}
+fn default_rel_hess_step() -> f64 {
+    2e-2
+}
+fn default_rel_max_iter() -> usize {
+    50
 }
 
 fn default_one() -> f64 {

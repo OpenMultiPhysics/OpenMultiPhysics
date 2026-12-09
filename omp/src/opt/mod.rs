@@ -4,8 +4,10 @@
 //! This module operates directly on OpenMultiPhysics [`Project`](crate::model::Project) setups via
 //! [`Project::opt`](crate::model::Project::opt) ([`OptSetup`]) and
 //! [`Project::mc`](crate::model::Project::mc) ([`McSetup`]), as well as standalone pure-function and
-//! physics-informed PDE/ODE entry points. Detailed architecture notes and equations live in
-//! `docs/design/optimization_module.md` and `docs/design/opt_phase2_ad_pinn_surrogates.md`.
+//! physics-informed PDE/ODE entry points. Methods and sources: Gaussian-process regression (Rasmussen & Williams 2006), CMA-ES (Hansen 2016, arXiv:1604.00772),
+//! NSGA-II (Deb et al. 2002, IEEE TEVC 6:182), Sobol / Saltelli sensitivity indices (Saltelli et al. 2010, Comput.
+//! Phys. Commun. 181:259), polynomial chaos (Sudret 2008, Reliab. Eng. Syst. Saf. 93:964), forward-mode automatic
+//! differentiation with dual numbers, and PINNs (Raissi, Perdikaris & Karniadakis 2019, J. Comput. Phys. 378:686).
 //!
 //! # Architecture & Submodules
 //!
@@ -23,8 +25,12 @@
 //! | [`pce`] | Orthonormal Hermite/Legendre/Jacobi Polynomial Chaos Expansion (PCE) with hyperbolic truncation, hat-matrix LOO Q², and exact Sudret Sobol indices. |
 //! | [`copula`] | Eight marginal `Distribution` families and Nataf / `GaussianCopula` correlated transform with eigenvalue-clipping PSD repair. |
 //! | [`mc`] | Centered Saltelli/Jansen Sobol indices, Pearson/Spearman/PRCC sensitivities, Clopper–Pearson P_f CI, C_p / C_pk, streaming `PercentileBandAccumulator`, and RDO scoring. |
+//! | [`reliability`] | Structural reliability: Nataf-transformed FORM (improved HL-RF), SORM (Breitung, Hohenbichler–Rackwitz, Tvedt), ISPUD line sampling, design-point importance sampling, directional and subset simulation, crude MC reference (`run_reliability_with_setup`). |
+//! | [`mop`] | Surrogate tournament (Most & Will 2008, 2011): cross-validated tournament of polynomial / MLS / Kriging / GP / PCE / RBF surrogates scored by the cross-validated R² (CV R²), with CV R² input filtering (`Mop`, `run_mop_with_setup`). |
+//! | [`random_field`] | Karhunen–Loève expansion (Nyström) of Gaussian random fields on FE meshes (exponential / squared-exponential / Matérn), translated non-Gaussian marginals, per-case field sampling and field statistics / sensitivity post-processing. |
 //! | [`ad`] | Stack-allocated real `Dual64<N>` and complex `DualC64<N>` forward-mode AD and the `GradProvider` trait. |
 //! | [`pinn`] | Pure-Rust `MlpPinn` (`Tanh`/`Silu`), exact forward 2-jet input derivatives, reverse-over-2-jet parameter gradients, hybrid AdamW + L-BFGS-B training, `PdeResidual`, and `ConservationSpec`. |
+//! | [`onnx_npu`] | Pure-Rust ONNX protobuf exporter (IR v8, opset 17), runtime-loaded ONNX Runtime NPU execution providers (CoreML/ANE, OpenVINO NPU, DirectML, QNN), and `faer` batched fallback. |
 //! | [`surrogate`] | Unified `SurrogateModel` enum (`Gp`, `Pce`, `Rbf`, `Pinn`, `CoKriging`), Rippa LOO `RbfSurrogate`, Kennedy & O'Hagan `CoKriging`, and QMC `screen_surrogate`. |
 //! | [`engine`] | High-level orchestration (`run_doe`, `run_optimization`, `run_monte_carlo`, `optimize_fn_grad`, `optimize_fn_multifidelity`, progress channels). |
 //!
@@ -108,6 +114,7 @@
 pub mod ad;
 pub(crate) mod adjoint_dispatch;
 pub mod bo;
+pub mod calibrate;
 pub mod cmaes;
 pub mod copula;
 pub mod engine;
@@ -116,34 +123,45 @@ pub mod kpi;
 pub mod lbfgsb;
 pub mod local;
 pub mod mc;
+pub mod mop;
 pub mod nsga2;
+pub mod onnx_npu;
 pub mod pce;
 pub mod pinn;
+pub mod random_field;
+pub mod reliability;
 pub mod samplers;
 pub mod schema;
 pub mod surrogate;
 
 pub use engine::{
-    optimize_fn, optimize_fn_grad, optimize_fn_multifidelity, optimize_grad_provider, run_doe,
+    optimize_fn, optimize_fn_grad, optimize_fn_multifidelity, optimize_grad_provider, partial_opt_result, run_doe,
     run_monte_carlo, run_optimization, screen_from_result, train_surrogates_from_result, McMsg,
     OptMsg,
+};
+pub use onnx_npu::{
+    probe_npu_runtime, CompiledPinnInference, InferenceBackend, NpuRuntimeInfo,
 };
 pub use schema::*;
 
 /// Runs `f` on a shared bounded rayon thread pool (up to 4 threads, or half the host cores)
 /// to parallelize surrogate fits, restarts, acquisition optimization, and PINN collocation loops
-/// without oversubscribing simulation workers.
+/// without oversubscribing simulation workers. The cap is not a licensing limit: the optimizer's own
+/// parallel work runs next to the threads of the inner solvers (Chrono, linear algebra, the CFD helper) that
+/// evaluate the candidates, and a pool as wide as the host would oversubscribe the cores and slow both down;
+/// `RAYON_NUM_THREADS` lowers it further. `OMP_OPT_THREADS=N` (any N >= 1, at most the host's hardware
+/// threads) sets the pool size explicitly and can raise it above the default, for hosts where the evaluations
+/// are not the bottleneck; with it set, `RAYON_NUM_THREADS` is ignored.
 pub(crate) fn opt_par_install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     use std::sync::OnceLock;
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let host = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let env_cap = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(usize::MAX);
-        let threads = (host / 2).clamp(1, 4).min(env_cap);
+        let env_n = |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+        let threads = match env_n("OMP_OPT_THREADS") {
+            Some(n) => n.min(host),
+            None => (host / 2).clamp(1, 4).min(env_n("RAYON_NUM_THREADS").unwrap_or(usize::MAX)),
+        };
         if threads <= 1 {
             None
         } else {

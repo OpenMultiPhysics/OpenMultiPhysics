@@ -1562,13 +1562,23 @@ impl Circuit {
                 }
             }
             if is_dc {
+                // the ADCs quantize the current iterate, so that a DAC wired to their sig_out follows it
+                for e in self.elems.iter_mut() {
+                    if let Kind::Adc(a) = &mut e.kind {
+                        let (code, norm) = a.quantize(Self::volt(&xk, a.in_pin), Self::volt(&xk, a.vref_n));
+                        a.code = code;
+                        a.sig_out = norm;
+                    }
+                }
+                let adc_sig = self.adc_signals();
                 for e in self.elems.iter_mut() {
                     if let Kind::Dac(d) = &mut e.kind {
                         let mut bv = [0.0; 12];
                         for k in 0..d.bits as usize {
                             bv[k] = Self::volt(&xk, d.bit_pins[k]);
                         }
-                        d.decode(None, &bv[..d.bits as usize], Self::volt(&xk, d.vref_n));
+                        let sig = d.sig_src.and_then(|i| adc_sig.get(i).copied().flatten());
+                        d.decode(sig, &bv[..d.bits as usize], Self::volt(&xk, d.vref_n));
                     }
                 }
             }
@@ -1994,10 +2004,20 @@ impl Circuit {
         }
     }
 
+    /// Normalized word `sig_out` of every ADC by element index (`None` for other elements), read by DACs
+    /// whose `sig_in` is wired to an ADC. Empty when no DAC uses the signal path.
+    fn adc_signals(&self) -> Vec<Option<f64>> {
+        if !self.elems.iter().any(|e| matches!(&e.kind, Kind::Dac(d) if d.sig_src.is_some())) {
+            return vec![];
+        }
+        self.elems.iter().map(|e| if let Kind::Adc(a) = &e.kind { Some(a.sig_out) } else { None }).collect()
+    }
+
     /// Source values of a stage ending at `t_src` (edges: the value just before the end), machine companions,
     /// behavioral logic delays, and solenoid stroke predictions.
     fn prepare_stage(&mut self, t0: f64, h: f64, t_src: f64, cf: Coef) {
         let edge = self.opts.locate_events;
+        let adc_sig = self.adc_signals();
         let x = &self.x;
         for e in self.elems.iter_mut() {
             match &mut e.kind {
@@ -2042,7 +2062,8 @@ impl Circuit {
                     for k in 0..d.bits as usize {
                         bv[k] = Self::volt(x, d.bit_pins[k]);
                     }
-                    d.decode(None, &bv[..d.bits as usize], Self::volt(x, d.vref_n));
+                    let sig = d.sig_src.and_then(|i| adc_sig.get(i).copied().flatten());
+                    d.decode(sig, &bv[..d.bits as usize], Self::volt(x, d.vref_n));
                     d.prepare_step(h);
                 }
                 _ => {}
@@ -4726,6 +4747,9 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
         }
         Kind::C { a, b, c, i, .. } => {
             let v = vol(*a) - vol(*b);
+            if super::piezo::emit(&e.tag, *c, v, *i, f) {
+                return;
+            }
             f("voltage", "V", v);
             f("current", "A", *i);
             f("energy", "J", 0.5 * c * v * v);
@@ -4890,7 +4914,10 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("cooling power Q_c", "W", m.q_c);
             f("heat rejected Q_h", "W", m.q_h);
             let pe = m.v * m.i;
-            f("COP", "-", if pe > 1e-12 { m.q_c / pe } else { 0.0 });
+            // COP only while the module is driven: an electrical power below 1e-3 of the heat flows is
+            // the leakage of a switched-off module, where Q_c / P is meaningless (it would reach 1e8)
+            let driven = pe > 1e-12 && pe > 1e-3 * (m.q_c.abs() + m.q_h.abs());
+            f("COP", "-", if driven { m.q_c / pe } else { 0.0 });
             f("generated power", "W", (-pe).max(0.0));
             f("generator efficiency", "-", if pe < -1e-12 && m.q_h < 0.0 { pe / m.q_h } else { 0.0 });
             f("hot side temperature", "K", m.t_h);

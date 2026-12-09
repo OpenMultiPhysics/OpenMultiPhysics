@@ -1951,6 +1951,9 @@ pub struct DacModel {
     pub bit_pins: [Node; 12],
     pub out: Node,
     pub vref_n: Node,
+    /// Element index of the ADC whose `sig_out` is wired to this DAC's `sig_in` (the normalized word then
+    /// drives the code and the bit pins are ignored); `None` decodes the bit pins.
+    pub sig_src: Option<usize>,
     pub code: u16,
     pub v_target: f64,
     pub v_drive: f64,
@@ -1972,6 +1975,7 @@ impl DacModel {
             bit_pins,
             out,
             vref_n,
+            sig_src: None,
             code: 0,
             v_target: 0.0,
             v_drive: 0.0,

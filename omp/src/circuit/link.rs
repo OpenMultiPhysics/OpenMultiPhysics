@@ -51,6 +51,8 @@ pub struct Runtime {
     pub(crate) conv_legs: HashMap<String, Vec<usize>>,
     /// Thevenin companion ports for `mag_mmf` / `mag_winding` components wired to `Domain::Electric`
     pub mag_ports: Vec<crate::mag::link::MagCircuitPort>,
+    /// Bouc–Wen hysteresis states of piezo stacks (`el_piezo` with hysteresis), advanced after every circuit step
+    pub piezo: Vec<super::piezo::Hyst>,
     saved_waves: HashMap<String, Waveform>,
     saved_ctrl: HashMap<(String, String), Option<FnSpec>>,
     saved_legs: HashMap<(String, String), Vec<Option<FnSpec>>>,
@@ -601,6 +603,23 @@ impl Built {
             }
             let r = rt.circuit.advance(dt);
             if r.is_ok() {
+                // a solenoid plunger that is well outside the stroke range of its 2D flux table (more than 5 % of the
+                // stroke beyond an edge, so the small penetration of a soft stop at the edge is not reported): the table
+                // is continued linearly with its edge slope and the force is held at its edge value, say so once
+                for e in rt.circuit.elems.iter_mut() {
+                    if let Kind::Solenoid(s) = &mut e.kind
+                        && !s.x_out_warned
+                        && let Some((lo, hi)) = s.table_range()
+                        && (s.mech.theta < lo - 0.05 * (hi - lo) || s.mech.theta > hi + 0.05 * (hi - lo))
+                    {
+                        s.x_out_warned = true;
+                        self.log.push(format!(
+                            "{}: the plunger position {:.4e} m is outside the stroke range [{:.4e}, {:.4e}] m of the 2D flux table: beyond the table the flux linkage is continued linearly with its edge slope and the electromagnetic force is held at its edge value; extend the table or restrict the stops",
+                            e.comp, s.mech.theta, lo, hi
+                        ));
+                    }
+                }
+                super::piezo::hysteresis_step(&mut rt.piezo, &mut rt.circuit.elems);
                 push_electrodes(&mut self.sim, &rt);
                 for (l, wb) in rt.links.iter().zip(w_bar) {
                     if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
@@ -629,13 +648,17 @@ impl Built {
             self.cfd_step(t0, dt)?;
         }
         self.refrig_step(t0, dt)?;
+        self.hyd_step(t0, dt)?;
+        if let Some(rom) = self.rom.as_mut() {
+            rom.before(&mut self.sim, self.thermal.as_mut(), dt)?;
+        }
         if let Some(th) = self.thermal.as_mut() {
             th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
         }
         if strong {
             self.cfd_coupled_step(t0, dt)?;
         } else {
-            self.sim.step(dt)?;
+            self.chrono_step(dt)?;
         }
         if let Some(th) = self.thermal.as_mut() {
             th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt)?;
@@ -648,6 +671,9 @@ impl Built {
                 rt.circuit.collect();
             }
         }
+        if let Some(rom) = self.rom.as_mut() {
+            rom.after(&mut self.sim, self.thermal.as_ref(), dt)?;
+        }
         Ok(())
     }
 
@@ -655,7 +681,13 @@ impl Built {
     /// heat of the operating point → steady temperatures → temperature-dependent resistances → operating point),
     /// then the static equilibrium of the Chrono system.
     pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
+        if let Some(rom) = self.rom.as_mut() {
+            rom.prepare_static(&mut self.sim, self.thermal.as_mut())?;
+        }
         self.static_fields()?;
+        if let Some(rom) = self.rom.as_mut() {
+            rom.finish_static(&mut self.sim, self.thermal.as_ref());
+        }
         if let Some(rt) = self.circuit.as_ref() {
             push_electrodes(&mut self.sim, rt);
         }
@@ -689,6 +721,7 @@ impl Built {
         }
         if self.thermal.as_ref().is_some_and(|t| t.pure)
             || self.refrig.as_ref().is_some_and(|r| r.pure)
+            || self.hyd.as_ref().is_some_and(|h| h.pure)
             || self.mag.as_ref().is_some_and(|m| m.pure)
         {
             return Ok(());
@@ -727,6 +760,7 @@ impl Built {
         let coupled = self.circuit.as_ref().is_some_and(|rt| {
             self.thermal.is_some()
                 || self.refrig.is_some()
+                || self.hyd.is_some()
                 || rt.circuit.elems.iter().any(|e| {
                     heat_of(&e.kind).is_some()
                         || matches!(
@@ -739,9 +773,15 @@ impl Built {
             if let Some(rt) = self.circuit.as_mut() {
                 rt.circuit.dc_op()?;
             }
+            // the liquid lines iterate with the thermal network themselves (hydraulics, then wall temperatures)
+            let mut thermal_done = false;
+            if let Some(h) = self.hyd.as_mut() {
+                h.steady(&mut self.sim, self.thermal.as_mut())?;
+                thermal_done = true;
+            }
             if let Some(r) = self.refrig.as_mut() {
                 r.steady(&mut self.sim, self.thermal.as_mut())?;
-            } else if let Some(th) = self.thermal.as_mut() {
+            } else if let (false, Some(th)) = (thermal_done, self.thermal.as_mut()) {
                 th.steady()?;
             }
             return Ok(());
@@ -784,8 +824,14 @@ impl Built {
                     r.steady(&mut self.sim, Some(&mut *th))?;
                     th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
                 }
+                if let Some(h) = self.hyd.as_mut() {
+                    h.steady(&mut self.sim, Some(&mut *th))?;
+                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                }
             } else if let Some(r) = self.refrig.as_mut() {
                 r.steady(&mut self.sim, None)?;
+            } else if let Some(h) = self.hyd.as_mut() {
+                h.steady(&mut self.sim, None)?;
             }
             // steady junction temperatures for switches wired to a thermal network (r_jc > 0):
             // t_case was just updated by steady_coupled, now update tj = t_case + p_cond * r_jc
@@ -1128,7 +1174,7 @@ fn mech_of_params(p: &P, inertia: &str) -> Result<Mech, String> {
 /// No Chrono components besides the circuit, the heat network, refrigerant loops and control blocks (one definition for
 /// the model check and the build, so that both agree on what a pure circuit model is).
 fn is_pure(project: &Project) -> bool {
-    project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind) || crate::mag::is_magnetic(&c.kind))
+    project.components.iter().all(|c| super::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::hyd::is_hyd(&c.kind) || crate::control::is_control(&c.kind) || crate::mag::is_magnetic(&c.kind))
 }
 
 struct ConvInfo {
@@ -1181,6 +1227,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     let mut links_wanted: Vec<(usize, u32)> = vec![];
     let mut zprobes = vec![];
     let mut extra_nodes = 0usize;
+    let mut piezo_hyst: Vec<super::piezo::Hyst> = vec![];
     let t_amb = opts.t_amb;
 
     macro_rules! push {
@@ -1307,6 +1354,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 "el_ideal_transformer" => {
                     push!(c, "", Kind::Xfmr { p1: n("p1"), n1: n("n1"), p2: n("p2"), n2: n("n2"), ratio: p.num("ratio")? });
+                }
+                "el_piezo" => {
+                    // equivalent circuit: clamped capacitance, transformer, mechanical loop on internal nodes
+                    let par = super::piezo::Params::read(&p).map_err(|e| format!("{name}: {e}"))?;
+                    let (els, used) = super::piezo::elements(&c.name, &par, p.func("f_ext"), n("p"), n("n"), nets.n_nodes + extra_nodes);
+                    elems.extend(els);
+                    extra_nodes += used;
+                    piezo_hyst.extend(super::piezo::Hyst::new(&c.name, &par));
                 }
                 "el_vsource" | "el_isource" => {
                     let wave = waveform(&p)?;
@@ -1962,9 +2017,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     let (model, vol) = match p.choice("model").as_str() {
                         "Core B-H" => {
                             let bh = match p.choice("material").as_str() {
-                                "Ferrite N87" => SemiBhCurve::ferrite_n87(),
+                                "MnZn power ferrite" => SemiBhCurve::mnzn_ferrite(),
                                 "Custom B-H" => SemiBhCurve::from_bh_table(&table_points(&p.func("bh_table")))?,
-                                _ => SemiBhCurve::m19(),
+                                _ => SemiBhCurve::silicon_steel(),
                             };
                             let (a_c, l_c) = (p.num("a_c")?, p.num("l_c")?);
                             (SatIndModel::CoreBH { bh, n_turns: p.num("n_turns")?, a_c, l_c, gap: p.num("gap")?, k_stack: p.num("k_stack")? }, a_c * l_c)
@@ -2004,9 +2059,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         SolenoidMag::Lut { psi, force }
                     } else {
                         let bh = match p.choice("material").as_str() {
-                            "Ferrite N87" => SemiBhCurve::ferrite_n87(),
+                            "MnZn power ferrite" => SemiBhCurve::mnzn_ferrite(),
                             "Custom B-H" => SemiBhCurve::from_bh_table(&table_points(&p.func("bh_table")))?,
-                            _ => SemiBhCurve::m19(),
+                            _ => SemiBhCurve::silicon_steel(),
                         };
                         SolenoidMag::Analytic {
                             bh,
@@ -2048,6 +2103,22 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             Ok(())
         })()
         .map_err(ctx)?;
+    }
+
+    // DAC sig_in wired to an ADC sig_out: the DAC reads the ADC's normalized word instead of its bit pins
+    for c in comps.iter().filter(|c| c.kind == "el_dac") {
+        let src = nets.partners(c.id, "sig_in").into_iter().find_map(|(id, pt)| {
+            let adc = project.comp(id).filter(|x| x.kind == "el_adc" && pt == "sig_out")?;
+            elems.iter().position(|e| e.comp == adc.name && matches!(e.kind, Kind::Adc(_)))
+        });
+        if src.is_some()
+            && let Some(d) = elems.iter_mut().find_map(|e| match &mut e.kind {
+                Kind::Dac(d) if e.comp == c.name => Some(d),
+                _ => None,
+            })
+        {
+            d.sig_src = src;
+        }
     }
 
     // ------------------------------------------------------------------ pass 2: controllers
@@ -2449,6 +2520,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         electrodes: el_links,
         conv_legs,
         mag_ports,
+        piezo: piezo_hyst,
         saved_waves: HashMap::new(),
         saved_ctrl: HashMap::new(),
         saved_legs: HashMap::new(),
@@ -2781,6 +2853,26 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         err(out, id, "the coupling factor must be in [0, 1)".into());
                     }
             }
+            "el_solenoid" if matches!(c.params.get("mag_mode"), Some(Value::Choice(m)) if m == "2D LUT") => {
+                // beyond the stroke range of the flux table the flux linkage is held at its edge value (no force)
+                if let Some(Value::Text(raw)) = c.params.get("psi_lut")
+                    && let Ok(lut) = lut2d_from_json(raw, true)
+                {
+                    let (lo, hi) = lut.x_range();
+                    let outside = ["x_min", "x_max", "x0"].iter().filter_map(|k| attr_num(c, k)).any(|x| x < lo - 1e-12 || x > hi + 1e-12);
+                    if outside {
+                        warn(
+                            out,
+                            id,
+                            format!(
+                                "the stops or the initial stroke lie outside the stroke range [{}, {}] m of the 2D flux table: beyond the table the flux linkage is continued linearly with its edge slope and the electromagnetic force is held at its edge value; extend the table or keep x_min, x_max and the initial stroke inside it",
+                                crate::model::fmt_sci(lo),
+                                crate::model::fmt_sci(hi)
+                            ),
+                        );
+                    }
+                }
+            }
             "el_foc" | "el_vhz" | "el_dc_ctrl" => {
                 let want_conv = if c.kind == "el_dc_ctrl" { "el_hbridge" } else { "el_inverter3" };
                 let want_motor = match c.kind.as_str() {
@@ -2938,6 +3030,7 @@ fn branches(c: &crate::model::Component, nets: &Nets) -> Option<Vec<(usize, usiz
         "el_vcvs" => vec![(n("p"), n("n"), Tie::Dc)],
         "el_ccvs" => vec![(n("p"), n("n"), Tie::Dc), (n("cp"), n("cn"), Tie::Dc)],
         "el_capacitor" => vec![(n("p"), n("n"), Tie::Tran)],
+        "el_piezo" => vec![(n("p"), n("n"), Tie::Tran)],
         "el_pmsm" | "el_induction" => vec![(n("a"), n("b"), Tie::Tran), (n("b"), n("c"), Tie::Tran)],
         "el_coupled_inductors" | "el_transformer" | "el_ideal_transformer" => vec![(n("p1"), n("n1"), Tie::Dc), (n("p2"), n("n2"), Tie::Dc)],
         "el_switch" | "el_mosfet" => vec![(n("d"), n("s"), Tie::Dc)],
@@ -3101,6 +3194,20 @@ fn param_checks(p: &Project, comps: &[&crate::model::Component], out: &mut Vec<I
         let mut msgs: Vec<String> = vec![];
         let nonpos = |k: &str| num(k).is_some_and(|v| !(v > 0.0));
         match c.kind.as_str() {
+            "el_piezo" => {
+                // case parameters (None) are checked when the circuit is built
+                if let (Some(v), Some(x), Some(f), Some(cf), Some(m), Some(z), Some(kl)) = (num("v_nom"), num("x_free"), num("f_block"), num("c"), num("m_eff"), num("zeta"), num("k_load"))
+                    && let Err(e) = super::piezo::Params::from_data(v, x * 1e-6, f, cf * 1e-6, m * 1e-3, z, kl)
+                {
+                    msgs.push(e);
+                }
+                if matches!(c.params.get("hyst"), Some(Value::Bool(true)))
+                    && let (Some(a), Some(b), Some(g)) = (num("bw_alpha"), num("bw_beta"), num("bw_gamma"))
+                    && let Err(e) = super::piezo::BoucWen::new(a, b, g)
+                {
+                    msgs.push(e);
+                }
+            }
             "el_battery" => {
                 if nonpos("capacity") || num("r0").is_some_and(|v| v < 0.0) {
                     msgs.push("the capacity must be positive and the series resistance not negative".into());

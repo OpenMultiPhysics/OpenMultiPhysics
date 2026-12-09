@@ -548,7 +548,7 @@ impl EkvmosParams {
         }
     }
 
-    /// Built-in MIT-clean presets matching `todo_transistors.md` §4.1.2.
+    /// Built-in generic presets (order-of-magnitude textbook parameters, not datasheet values).
     pub fn preset(name: &str) -> Option<Self> {
         Some(match name {
             "Generic 180 nm NMOS" => Self::nmos_180nm(),
@@ -1994,13 +1994,13 @@ pub enum BhCurve {
 }
 
 impl BhCurve {
-    /// M19 silicon steel representative Fröhlich-Kennelly curve (`B_sat ≈ 1.8 T`, `μ_r,init ≈ 5000`).
-    pub fn m19() -> Self {
+    /// Representative non-oriented silicon steel Fröhlich-Kennelly curve (`B_sat ≈ 1.85 T`, maximum `μ_r ≈ 5000`, the order of the maximum permeability of the class; the material preset uses a low-field `μ_r` of 4000).
+    pub fn silicon_steel() -> Self {
         BhCurve::FrohlichKennelly { js: 1.85, h0: 280.0 }
     }
 
-    /// Ferrite N87 representative Fröhlich-Kennelly curve (`B_sat ≈ 0.49 T`, `μ_r,init ≈ 2200`).
-    pub fn ferrite_n87() -> Self {
+    /// Representative MnZn power ferrite Fröhlich-Kennelly curve (`B_sat ≈ 0.49 T`, initial `μ_r = J_s/(H_0 μ0) ≈ 2230`, matching the `μ_r` = 2200 of the ferrite material preset and the `MnZn power ferrite` B-H curve).
+    pub fn mnzn_ferrite() -> Self {
         BhCurve::FrohlichKennelly { js: 0.49, h0: 175.0 }
     }
 
@@ -2468,6 +2468,11 @@ impl Lut2d {
         (val, der)
     }
 
+    /// Range `[x_grid[0], x_grid[last]]` covered by the table.
+    pub fn x_range(&self) -> (f64, f64) {
+        (self.x_grid[0], self.x_grid[self.x_grid.len() - 1])
+    }
+
     /// Evaluates `(f(i, x), ∂f/∂i, ∂f/∂x)`.
     pub fn eval(&self, i_raw: f64, x: f64) -> (f64, f64, f64) {
         let (sgn, i) = if self.odd_in_i && i_raw < 0.0 && self.i_grid[0] >= 0.0 {
@@ -2610,7 +2615,7 @@ impl Default for SolenoidParams {
     fn default() -> Self {
         Self {
             mag: SolenoidMag::Analytic {
-                bh: BhCurve::m19(),
+                bh: BhCurve::silicon_steel(),
                 n_turns: 300.0,
                 a_c: 2.0e-4,
                 l_c: 0.10,
@@ -2690,9 +2695,34 @@ impl SolenoidParams {
                 SolenoidEval { psi, ld, dpsi_dx, f_em, b_core: b }
             }
             SolenoidMag::Lut { psi: psi_lut, force } => {
+                // Outside the stroke range of the table ψ(i, x) is continued linearly in x with the slope at the edge,
+                // ψ = ψ(i, x_e) + g(i)·(x − x_e), g = ∂ψ/∂x(i, x_e). The coenergy W' = ∫ψ di is then linear in x and
+                // F_em = ∂W'/∂x = ∫g di is held at its edge value, so that the flux linkage and the force stay energy
+                // consistent and the force is continuous at the edge (no chatter at a stop placed at the table edge).
+                let (x_lo, x_hi) = psi_lut.x_range();
+                if x < x_lo || x > x_hi {
+                    let xe = x.clamp(x_lo, x_hi);
+                    let dx = x - xe;
+                    let (psi_e, ld_e, g) = psi_lut.eval(i, xe);
+                    // ∂g/∂i for the differential inductance: central difference of the edge slope
+                    let di = 1.0e-6 * (1.0 + i.abs());
+                    let dg_di = (psi_lut.eval(i + di, xe).2 - psi_lut.eval(i - di, xe).2) / (2.0 * di);
+                    let psi = psi_e + g * dx;
+                    let f_em = match force {
+                        Some(f_lut) => {
+                            let (f_lo, f_hi) = f_lut.x_range();
+                            f_lut.eval(i, xe.clamp(f_lo, f_hi)).0
+                        }
+                        None => psi_lut.coenergy_force(i, xe),
+                    };
+                    return SolenoidEval { psi, ld: (ld_e + dg_di * dx).max(1e-12), dpsi_dx: g, f_em, b_core: psi };
+                }
                 let (psi, ld, dpsi_dx) = psi_lut.eval(i, x);
                 let f_em = match force {
-                    Some(f_lut) => f_lut.eval(i, x).0,
+                    Some(f_lut) => {
+                        let (f_lo, f_hi) = f_lut.x_range();
+                        f_lut.eval(i, x.clamp(f_lo, f_hi)).0
+                    }
                     None => psi_lut.coenergy_force(i, x),
                 };
                 SolenoidEval { psi, ld: ld.max(1e-12), dpsi_dx, f_em, b_core: psi }
@@ -2762,9 +2792,19 @@ pub struct SolenoidState {
     pub f_em0: f64,
     pub p_cu: f64,
     pub e_cu: f64,
+    /// The plunger position left the range of the 2D LUT and the run warning was given.
+    pub x_out_warned: bool,
 }
 
 impl SolenoidState {
+    /// Stroke range of the 2D flux table (`None` for the analytic reluctance model).
+    pub fn table_range(&self) -> Option<(f64, f64)> {
+        match &self.params.mag {
+            SolenoidMag::Lut { psi, .. } => Some(psi.x_range()),
+            SolenoidMag::Analytic { .. } => None,
+        }
+    }
+
     pub fn new(params: SolenoidParams, p: Node, n: Node, x_init: f64, v_init: f64, t_amb: f64) -> Self {
         let r = (params.r0 * (1.0 + params.tc_r * (t_amb - params.t_ref))).max(R_MIN);
         let eval = params.eval(0.0, x_init);
@@ -2786,6 +2826,7 @@ impl SolenoidState {
             f_em0: eval.f_em,
             p_cu: 0.0,
             e_cu: 0.0,
+            x_out_warned: false,
         }
     }
 

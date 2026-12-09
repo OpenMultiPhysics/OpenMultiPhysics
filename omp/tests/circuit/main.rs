@@ -5,6 +5,7 @@ mod common;
 
 mod circuit_ac_badly_scaled_matrix;
 mod circuit_ac_outputs_dependent_sources_devices;
+mod circuit_adc_dac_signal_round_trip;
 mod circuit_afe_voltage_limit_step;
 mod circuit_battery_ecm;
 mod circuit_boost_converter;
@@ -54,6 +55,7 @@ mod circuit_pmsm_back_emf;
 mod circuit_pmsm_foc_speed;
 mod circuit_pmsm_generator_power_balance;
 mod circuit_pmsm_load_step;
+mod circuit_pmsm_machine_lut;
 mod circuit_pmsm_torque_mode;
 mod circuit_pv_iv_curve;
 mod circuit_pv_static_and_ac_operating_point;

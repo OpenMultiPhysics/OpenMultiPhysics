@@ -139,6 +139,18 @@ int omp_rsda_add(OmpSys* s, int ia, int ib, const double pos[3], const double ax
 // k = [kx ky kz krx kry krz], c likewise, frame at pos with Z = axis.
 int omp_bushing_add(OmpSys* s, int type, int ia, int ib, const double pos[3], const double axis[3],
                     const double k[6], const double c[6]);
+// Body-body load whose force law is evaluated by a callback (ChLoadBodyBody, numerical Jacobian), for force
+// elements computed outside Chrono (bearings). The load frame is at pos with Z = axis on both bodies (ia / ib < 0:
+// ground). law(ctx, mode, in, out, nout): in[13] = position, rotation (tilt of the Z axis of A about X and Y, angle of
+// the X axis of A about Z), velocity and angular velocity of the frame on A relative to the frame on B (expressed in
+// B), then the time; mode 0: out[0..6] = force and torque on A (in frame B, about the origin of frame A; the opposite
+// wrench acts on B); mode 1: out[0..ndiag] = diagnostic values; mode 2: commit the state at the start of a time step
+// (out unused). The bridge owns ctx and calls free_fn(ctx) when the load is destroyed, or at once when the call fails.
+// Item outputs: the ndiag values.
+typedef int (*omp_bodybody_law_fn)(void* ctx, int mode, const double* in, double* out, int nout);
+typedef void (*omp_bodybody_free_fn)(void* ctx);
+int omp_bodybody_law_add(OmpSys* s, int ia, int ib, const double pos[3], const double axis[3],
+                         omp_bodybody_law_fn law, omp_bodybody_free_fn free_fn, void* ctx, int ndiag);
 // 3D couplings between bodies: type 0 gear (ChLinkLockGear) p = [ra, rb, epicyclic, alpha, beta],
 //      1 pulley (ChLinkLockPulley) p = [ra, rb], 2 screw (ChLinkLockScrew) p = [pitch],
 //      3 rack-pinion (ChLinkMateRackPinion) p = [radius, alpha, rack dir x, y, z]
@@ -350,7 +362,39 @@ int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase);
 // effective modal masses after omp_modal_solve: out[0..3] translating mass x y z, then 3 per mode; returns the
 // number of modes (0: not available)
 int omp_modal_effective_mass(OmpSys* s, double* out, int max);
+// generalized masses of the modes of the last modal solution for the shapes of omp_modal_show [kg]
+int omp_modal_generalized_mass(OmpSys* s, double* out, int max);
 void omp_modal_restore(OmpSys* s);
+
+// ---- Buckling and arc-length statics ---------------------------------------------
+// Linear buckling analysis (ChBucklingAnalysis) under the applied loads as reference loads: up to nmodes load factors
+// (smallest magnitude first, negative = reversed loads) in load_factors; the buckling modes are shown with
+// omp_modal_show / omp_modal_restore about the pre-buckling state. Returns the number found, or -1.
+int omp_buckling_solve(OmpSys* s, int nmodes, double* load_factors);
+// Arc-length static analysis (ChStaticArcLengthAnalysis): the loads of the load functions and gravity scaled by the
+// load factor, from the equilibrium at 0 until the load factor reaches lambda_end (or max_steps steps); the first
+// step increments the load factor by dlambda0. Writes the load factors of the converged points of the path (the
+// start included) and returns their number, or -1.
+int omp_arclength_solve(OmpSys* s, int max_steps, double dlambda0, double lambda_end, double* lambdas, int max_points);
+// Sets the system to converged point k of the last arc-length path (state, reactions, loads). 0, or -1.
+int omp_arclength_show(OmpSys* s, int k);
+
+// ---- FE solid extensions (omp_fea_ext.cpp) ---------------------------------------
+// Material of a multiphysics deformation part (omp_mp_part_add mode 1-3), set before the first step: kind 0 J2
+// plasticity p = [rho, E, nu, sigma_y, H_iso, sigma_inf, delta, H_kin] (also thermo-elastic parts), 1 Mooney-Rivlin
+// p = [rho, C10, C01, kappa], 2 Ogden p = [rho, kappa, mu1, alpha1, mu2, alpha2..]
+int omp_mp_material_set(OmpSys* s, int solid, int kind, const double* p, int np);
+// mean equivalent plastic strain per element; returns the count
+int omp_mp_plastic_strain(OmpSys* s, int solid, double* out, int max);
+// distributing (RBE3) coupling of xyz nodes to a body; weights null = equal. Item NodeLink/3
+int omp_rbe3_add(OmpSys* s, const int* nodes, int n, const double* weights, int body);
+// rigid (RBE2) coupling of FE nodes (xyz: position; xyzrot: position and rotation) to a body; mask = 6 flags
+// x, y, z, rx, ry, rz in the body axes (nonzero = constrained), null = all. Item NodeLink/3
+int omp_rbe2_add(OmpSys* s, const int* nodes, int n, const int* mask, int body);
+// pretension section between the node sets of a cut (a on -axis side); item MotorLin/10:
+// [section closure, rate, bolt force (tension > 0), power, acc]
+int omp_bolt_pretension_add(OmpSys* s, const int* nodes_a, int na, const int* nodes_b, int nb, const double axis[3],
+                            double force, int fn, double t_lock, double ref_mass);
 
 // ---- Chrono::Vehicle (see omp_vehicle.cpp) --------------------------------------
 // Wheeled vehicle. model: 0..N predefined (see omp_vehicle_models), or -1 = JSON file `json`.
@@ -495,6 +539,85 @@ int omp_node_face_tie(OmpSys* s, int node, int n1, int n2, int n3);
 int omp_beam_sleeve_add(OmpSys* s, const int* nodes, int n, int body, const double pos[3]);
 
 int omp_body_visual(OmpSys* s, int body, double* verts, int maxv, int* tris, int maxt, float rgb[3], int* nv, int* nt);
+
+// ---- Chrono composite shell and plasticity wirings (see omp_chrono_c1.cpp) ---
+int omp_fe_shell_laminate_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes, const double* dirs,
+                              const int* boundary, const int* conn, int nelem, int npe, const double* plies,
+                              int nplies, int stride, int z_ref_mode, double z_ref_val, int* first_node, int* part_id);
+int omp_fe_shell_num_layers(OmpSys* s, int part);
+int omp_fe_shell_plasticity_eval(int kind, double E, double nu, double sigma_y, double H, double thickness,
+                                 double theta_deg, const double strain[6], double out_stress[6], double* out_eq_pstrain);
+int omp_set_explicit_integrator(OmpSys* s, int type, int diagonal_lumping, double ck, double cr);
+
+// HydroChrono ChFsiSystemTDPF (time-domain potential-flow FSI)
+int omp_tdpf_available(void);
+int omp_tdpf_create(OmpSys* s, const char* hydro_h5_file, double step_size);
+int omp_tdpf_add_body(OmpSys* s, int body_id, const char* hydro_body_name, const double ref_pt[3]);
+int omp_tdpf_set_waves(OmpSys* s, int wave_type, double amp_or_hs, double period_or_tp, double dir_deg,
+                       double gamma, double depth, double ramp_s, int n_omega, int seed);
+int omp_tdpf_set_radiation(OmpSys* s, int method, double trunc_s);
+int omp_tdpf_initialize(OmpSys* s);
+int omp_tdpf_step(OmpSys* s, double dt);
+int omp_tdpf_body_force(OmpSys* s, int tdpf_body_idx, double out[6]);
+double omp_tdpf_wave_elevation(OmpSys* s, double x, double y);
+int omp_tdpf_wave_velocity(OmpSys* s, double x, double y, double z, double out[3]);
+
+// Chrono::Sensor (0 = unavailable, 1 = dynamic IMU/GPS only, 2 = render backend active)
+int omp_sensor_available(void);
+int omp_sensor_manager_init(OmpSys* s, int max_engines, int verbose);
+int omp_sensor_add_point_light(OmpSys* s, const double pos[3], const double color[3], double max_range);
+int omp_sensor_add_camera(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
+                          const double offset_quat[4], int width, int height, float hfov_rad, int depth_mode);
+int omp_sensor_add_lidar(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
+                         const double offset_quat[4], int h_samples, int v_channels, float hfov_rad,
+                         float max_vert_rad, float min_vert_rad, float max_dist);
+int omp_sensor_add_radar(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
+                         const double offset_quat[4], int h_samples, int v_samples, float hfov_rad,
+                         float vfov_rad, float max_dist);
+int omp_sensor_add_imu(OmpSys* s, int kind, int body_id, float update_rate, const double offset_pos[3],
+                       const double offset_quat[4], const double noise_stdev[3], const double gps_ref[3]);
+int omp_sensor_add_gps(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
+                       const double offset_quat[4], const double gps_ref[3], const double noise_stdev[3]);
+int omp_sensor_update(OmpSys* s);
+int omp_sensor_get_camera_summary(OmpSys* s, int sid, double out[8]);
+int omp_sensor_get_lidar(OmpSys* s, int sid, float* xyzi_out, int max_pts, double* timestamp);
+int omp_sensor_get_radar(OmpSys* s, int sid, float* targets_out, int max_targets, double* timestamp);
+int omp_sensor_get_imu(OmpSys* s, int sid, double out[4]);
+int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]);
+
+// Chrono::FMI (ChExternalFmu model-exchange FMU 2.0 / 3.0 import)
+int omp_fmi_available(void);
+int omp_fmi_create(OmpSys* s, const char* instance_name, const char* fmu_path, const char* unpack_dir,
+                   char* err, int errlen);
+int omp_fmi_set_param_real(int handle, const char* name, double value, char* err, int errlen);
+int omp_fmi_set_initial_state(int handle, const char* name, double value, char* err, int errlen);
+int omp_fmi_initialize(int handle, char* err, int errlen);
+int omp_fmi_set_real(int handle, const char* name, double value, char* err, int errlen);
+int omp_fmi_get_real(int handle, const char* name, double* value, char* err, int errlen);
+int omp_fmi_step(int handle, double dt, char* err, int errlen);
+int omp_fmi_num_states(int handle);
+int omp_fmi_get_states(int handle, double* out, int max_n);
+void omp_fmi_free(int handle);
+
+// ---- PDE CPU matrix-engine kernels (see omp_accel.cpp) ----------------------
+// Returns 1 on Apple Accelerate (AMX/SME), 2 on Intel oneMKL, 0 otherwise (faer fallback).
+int omp_pde_matrix_backend(void);
+// Sparse direct factorization of an n x n 0-based CSC matrix.
+// kind: 0 = SPD Cholesky (lower triangle only), 1 = symmetric indefinite LDL^T (lower triangle only),
+//       2 = unsymmetric LU (or QR fallback on older macOS).
+// Sets *out_actual_kind to 0 (Cholesky), 1 (LDLT), 2 (LU), or 3 (QR) on success; returns NULL on failure.
+void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
+                            int32_t kind, int32_t* out_actual_kind);
+// Multi-RHS solve A * X = B for column-major B and X of shape (n x nrhs). Returns 0 on success.
+int32_t omp_pde_sparse_solve(void* handle, int32_t n, int32_t nrhs, const double* rhs_col_major,
+                             double* sol_col_major);
+void omp_pde_sparse_free(void* handle);
+// Dense column-major BLAS-3 GEMM: C = alpha * A * B + beta * C. Returns 0 on success.
+int32_t omp_pde_dense_dgemm(int32_t m, int32_t n, int32_t k, double alpha, const double* a_col, int32_t lda,
+                            const double* b_col, int32_t ldb, double beta, double* c_col, int32_t ldc);
+// Dense column-major linear solve A * X = B in place (overwrites A with factors and B with X).
+// When spd != 0, tries Cholesky (dposv) first and falls back to LU (dgesv). Returns 0 on success.
+int32_t omp_pde_dense_solve(int32_t n, int32_t nrhs, double* a_col_inout, double* b_col_inout, int32_t spd);
 
 #ifdef __cplusplus
 }

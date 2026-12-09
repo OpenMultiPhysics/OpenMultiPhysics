@@ -5,13 +5,28 @@
 // oneMKL Pardiso, which does not exist for Apple Silicon.
 #include "omp_internal.h"
 
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <vector>
+
 #ifdef __APPLE__
 #include "chrono/solver/ChDirectSolverLS.h"
 
+#include <Availability.h>
+#if defined(__MAC_13_3) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_13_3
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK
+#endif
+#endif
 #include <Accelerate/Accelerate.h>
 
-#include <mutex>
-#include <vector>
+#ifdef ACCELERATE_NEW_LAPACK
+using AccelLapackInt = __LAPACK_int;
+#else
+using AccelLapackInt = __CLPK_integer;
+#endif
 
 namespace {
 
@@ -189,4 +204,513 @@ std::unique_ptr<OmpSparseFactor> MakeAccelerateFactor(int) {
 bool AccelerateHasLU() {
     return false;
 }
+#endif
+
+// =============================================================================
+// PDE CPU matrix-engine kernels (Apple Accelerate AMX/SME or Intel oneMKL)
+// =============================================================================
+
+#if defined(__APPLE__) || defined(OMP_HAVE_PARDISOMKL)
+
+namespace {
+
+// Validates 0-based CSC structure before indexing into row_idx/vals or invoking native solvers:
+// monotonic col_ptr starting at 0, nnz > 0, row indices strictly increasing within each column and
+// in [0, n), and row >= col when sym_lower is true.
+bool ValidateCsc(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals, bool sym_lower,
+                 int64_t& out_nnz) {
+    if (n <= 0 || !col_ptr || col_ptr[0] != 0)
+        return false;
+    for (int32_t j = 0; j < n; ++j) {
+        if (col_ptr[j + 1] < col_ptr[j])
+            return false;
+    }
+    const int64_t nnz = col_ptr[n];
+    if (nnz <= 0 || !row_idx || !vals)
+        return false;
+    for (int32_t j = 0; j < n; ++j) {
+        int32_t prev_row = -1;
+        for (int64_t k = col_ptr[j]; k < col_ptr[j + 1]; ++k) {
+            const int32_t r = row_idx[k];
+            if (r < 0 || r >= n || r <= prev_row)
+                return false;
+            if (sym_lower && r < j)
+                return false;
+            prev_row = r;
+        }
+    }
+    out_nnz = nnz;
+    return true;
+}
+
+}  // namespace
+
+#endif
+
+#ifdef __APPLE__
+
+namespace {
+
+struct OmpPdeAccelHandle {
+    int32_t n = 0;
+    std::vector<long> starts;
+    std::vector<int> rows;
+    std::vector<double> vals;
+    SparseOpaqueSymbolicFactorization sym{};
+    SparseOpaqueFactorization_Double num{};
+    bool have_sym = false;
+    bool have_num = false;
+
+    ~OmpPdeAccelHandle() {
+        if (have_num) {
+            SparseCleanup(num);
+            have_num = false;
+        }
+        if (have_sym) {
+            SparseCleanup(sym);
+            have_sym = false;
+        }
+    }
+};
+
+}  // namespace
+
+extern "C" int omp_pde_matrix_backend(void) {
+    return 1;
+}
+
+extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
+                                       int32_t kind, int32_t* out_actual_kind) {
+    try {
+        SparseFactorization_t ftype;
+        bool sym_lower = false;
+        int32_t actual = 0;
+        switch (kind) {
+            case 0:
+                ftype = SparseFactorizationCholesky;
+                sym_lower = true;
+                actual = 0;
+                break;
+            case 1:
+                ftype = SparseFactorizationLDLTTPP;
+                sym_lower = true;
+                actual = 1;
+                break;
+            case 2:
+                if (HaveLU()) {
+                    ftype = kLU;
+                    actual = 2;
+                } else {
+                    ftype = SparseFactorizationQR;
+                    actual = 3;
+                }
+                sym_lower = false;
+                break;
+            default:
+                return nullptr;
+        }
+
+        int64_t nnz = 0;
+        if (!ValidateCsc(n, col_ptr, row_idx, vals, sym_lower, nnz))
+            return nullptr;
+
+        auto h = std::make_unique<OmpPdeAccelHandle>();
+        h->n = n;
+        h->starts.resize(static_cast<size_t>(n) + 1);
+        for (int32_t j = 0; j <= n; ++j)
+            h->starts[static_cast<size_t>(j)] = static_cast<long>(col_ptr[j]);
+        h->rows.assign(row_idx, row_idx + nnz);
+        h->vals.assign(vals, vals + nnz);
+
+        SparseAttributes_t att{};
+        att.kind = sym_lower ? SparseSymmetric : SparseOrdinary;
+        att.triangle = SparseLowerTriangle;
+
+        SparseMatrixStructure st{};
+        st.rowCount = n;
+        st.columnCount = n;
+        st.columnStarts = h->starts.data();
+        st.rowIndices = h->rows.data();
+        st.attributes = att;
+        st.blockSize = 1;
+
+        SparseMatrix_Double A{};
+        A.structure = st;
+        A.data = h->vals.data();
+
+        if (ftype == kLU && ftype != SparseFactorizationQR) {
+            std::lock_guard<std::mutex> lock(g_lu_symbolic);
+            h->sym = SparseFactor(ftype, A.structure);
+        } else {
+            h->sym = SparseFactor(ftype, A.structure);
+        }
+        h->have_sym = (h->sym.status == SparseStatusOK);
+        if (!h->have_sym)
+            return nullptr;
+
+        h->num = SparseFactor(h->sym, A);
+        h->have_num = true;
+        if (h->num.status != SparseStatusOK)
+            return nullptr;
+
+        if (out_actual_kind)
+            *out_actual_kind = actual;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" int32_t omp_pde_sparse_solve(void* handle, int32_t n, int32_t nrhs, const double* rhs_col_major,
+                                        double* sol_col_major) {
+    try {
+        if (!handle || n <= 0 || nrhs <= 0 || !rhs_col_major || !sol_col_major)
+            return -1;
+        auto* h = static_cast<OmpPdeAccelHandle*>(handle);
+        if (n != h->n)
+            return -2;
+
+        const size_t total = static_cast<size_t>(n) * static_cast<size_t>(nrhs);
+        std::vector<double> b_copy(rhs_col_major, rhs_col_major + total);
+
+        DenseMatrix_Double B{};
+        B.rowCount = n;
+        B.columnCount = nrhs;
+        B.columnStride = n;
+        B.attributes = SparseAttributes_t{};
+        B.data = b_copy.data();
+
+        DenseMatrix_Double X{};
+        X.rowCount = n;
+        X.columnCount = nrhs;
+        X.columnStride = n;
+        X.attributes = SparseAttributes_t{};
+        X.data = sol_col_major;
+
+        SparseSolve(h->num, B, X);
+        return 0;
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" void omp_pde_sparse_free(void* handle) {
+    delete static_cast<OmpPdeAccelHandle*>(handle);
+}
+
+extern "C" int32_t omp_pde_dense_dgemm(int32_t m, int32_t n, int32_t k, double alpha, const double* a_col, int32_t lda,
+                                       const double* b_col, int32_t ldb, double beta, double* c_col, int32_t ldc) {
+    try {
+        if (m < 0 || n < 0 || k < 0)
+            return -1;
+        if (m == 0 || n == 0)
+            return 0;
+        if (!c_col || lda < m || ldc < m || (k > 0 && (ldb < k || !a_col || !b_col)))
+            return -1;
+        if (k == 0) {
+            for (int32_t j = 0; j < n; ++j) {
+                double* col = c_col + static_cast<size_t>(j) * static_cast<size_t>(ldc);
+                if (beta == 0.0) {
+                    std::memset(col, 0, static_cast<size_t>(m) * sizeof(double));
+                } else if (beta != 1.0) {
+                    for (int32_t i = 0; i < m; ++i)
+                        col[i] *= beta;
+                }
+            }
+            return 0;
+        }
+        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, n, k, alpha, a_col, lda, b_col, ldb, beta, c_col,
+                    ldc);
+        return 0;
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" int32_t omp_pde_dense_solve(int32_t n, int32_t nrhs, double* a_col_inout, double* b_col_inout,
+                                       int32_t spd) {
+    try {
+        if (n <= 0 || nrhs <= 0 || !a_col_inout || !b_col_inout)
+            return -1;
+        AccelLapackInt nn = static_cast<AccelLapackInt>(n);
+        AccelLapackInt nnrhs = static_cast<AccelLapackInt>(nrhs);
+        AccelLapackInt lda = nn;
+        AccelLapackInt ldb = nn;
+        AccelLapackInt info = 0;
+
+        if (spd != 0) {
+            const size_t mat_len = static_cast<size_t>(n) * static_cast<size_t>(n);
+            std::vector<double> a_backup(a_col_inout, a_col_inout + mat_len);
+            char uplo = 'L';
+            dposv_(&uplo, &nn, &nnrhs, a_col_inout, &lda, b_col_inout, &ldb, &info);
+            if (info == 0)
+                return 0;
+            std::memcpy(a_col_inout, a_backup.data(), mat_len * sizeof(double));
+        }
+
+        std::vector<AccelLapackInt> ipiv(static_cast<size_t>(n));
+        info = 0;
+        dgesv_(&nn, &nnrhs, a_col_inout, &lda, ipiv.data(), b_col_inout, &ldb, &info);
+        return static_cast<int32_t>(info);
+    } catch (...) {
+        return -3;
+    }
+}
+
+#elif defined(OMP_HAVE_PARDISOMKL)
+
+#include <mkl.h>
+
+namespace {
+
+struct OmpPdeMklHandle {
+    MKL_INT n = 0;
+    MKL_INT mtype = 11;
+    void* pt[64]{};
+    MKL_INT iparm[64]{};
+    std::vector<MKL_INT> ia;
+    std::vector<MKL_INT> ja;
+    std::vector<double> a;
+    std::vector<MKL_INT> perm;
+    bool initialized = false;
+    std::mutex solve_mu;
+
+    ~OmpPdeMklHandle() {
+        if (initialized) {
+            MKL_INT maxfct = 1, mnum = 1, phase = -1, nrhs = 0, msglvl = 0, error = 0;
+            pardiso(pt, &maxfct, &mnum, &mtype, &phase, &n, nullptr, ia.data(), ja.data(), perm.data(), &nrhs, iparm,
+                    &msglvl, nullptr, nullptr, &error);
+            initialized = false;
+        }
+    }
+};
+
+}  // namespace
+
+extern "C" int omp_pde_matrix_backend(void) {
+    return 2;
+}
+
+extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
+                                       int32_t kind, int32_t* out_actual_kind) {
+    try {
+        MKL_INT mtype = 11;
+        bool sym = false;
+        switch (kind) {
+            case 0:
+                mtype = 2;   // real symmetric positive definite
+                sym = true;
+                break;
+            case 1:
+                mtype = -2;  // real symmetric indefinite
+                sym = true;
+                break;
+            case 2:
+                mtype = 11;  // real unsymmetric
+                sym = false;
+                break;
+            default:
+                return nullptr;
+        }
+
+        int64_t nnz = 0;
+        if (!ValidateCsc(n, col_ptr, row_idx, vals, sym, nnz))
+            return nullptr;
+        if (nnz > std::numeric_limits<MKL_INT>::max())
+            return nullptr;
+
+        auto h = std::make_unique<OmpPdeMklHandle>();
+        h->n = static_cast<MKL_INT>(n);
+        h->mtype = mtype;
+        h->perm.assign(static_cast<size_t>(n), 0);
+
+        if (sym) {
+            // Lower-triangle CSC (row >= col, strictly sorted by row) of a symmetric matrix is
+            // identically the upper-triangle CSR (col >= row, strictly sorted by col) expected by
+            // MKL Pardiso. Pardiso requires an explicit diagonal entry (even 0.0) at the start of
+            // every row for symmetric modes (mtype = 2 / -2), e.g. saddle-point blocks [M, B^T; B, 0].
+            int64_t extra_diags = 0;
+            for (int32_t j = 0; j < n; ++j) {
+                const int64_t s = col_ptr[j];
+                const int64_t e = col_ptr[j + 1];
+                if (s == e || row_idx[s] > j)
+                    ++extra_diags;
+            }
+            if (nnz + extra_diags > std::numeric_limits<MKL_INT>::max())
+                return nullptr;
+            const size_t total_nnz = static_cast<size_t>(nnz + extra_diags);
+            h->ia.resize(static_cast<size_t>(n) + 1);
+            h->ja.reserve(total_nnz);
+            h->a.reserve(total_nnz);
+            h->ia[0] = 0;
+            for (int32_t j = 0; j < n; ++j) {
+                const int64_t s = col_ptr[j];
+                const int64_t e = col_ptr[j + 1];
+                if (s == e || row_idx[s] > j) {
+                    h->ja.push_back(static_cast<MKL_INT>(j));
+                    h->a.push_back(0.0);
+                }
+                for (int64_t k = s; k < e; ++k) {
+                    h->ja.push_back(static_cast<MKL_INT>(row_idx[k]));
+                    h->a.push_back(vals[k]);
+                }
+                h->ia[static_cast<size_t>(j) + 1] = static_cast<MKL_INT>(h->ja.size());
+            }
+        } else {
+            // Convert full CSC to CSR (columns in each row come out strictly sorted).
+            h->ia.assign(static_cast<size_t>(n) + 1, 0);
+            for (int64_t k = 0; k < nnz; ++k)
+                h->ia[static_cast<size_t>(row_idx[k]) + 1] += 1;
+            for (int32_t i = 0; i < n; ++i)
+                h->ia[static_cast<size_t>(i) + 1] += h->ia[static_cast<size_t>(i)];
+            std::vector<MKL_INT> next = h->ia;
+            h->ja.resize(static_cast<size_t>(nnz));
+            h->a.resize(static_cast<size_t>(nnz));
+            for (int32_t j = 0; j < n; ++j) {
+                for (int64_t k = col_ptr[j]; k < col_ptr[j + 1]; ++k) {
+                    const int32_t r = row_idx[k];
+                    const MKL_INT dst = next[static_cast<size_t>(r)]++;
+                    h->ja[static_cast<size_t>(dst)] = static_cast<MKL_INT>(j);
+                    h->a[static_cast<size_t>(dst)] = vals[k];
+                }
+            }
+        }
+
+        std::memset(h->pt, 0, sizeof(h->pt));
+        std::memset(h->iparm, 0, sizeof(h->iparm));
+        h->iparm[0] = 1;                         // non-default parameters
+        h->iparm[1] = 2;                         // METIS fill-in reducing ordering
+        h->iparm[5] = 0;                         // write solution into X, leave B unchanged
+        h->iparm[7] = 2;                         // up to 2 steps of iterative refinement
+        h->iparm[9] = (mtype == 2) ? 0 : 13;     // pivot perturbation 1e-13 for indefinite / unsymmetric
+        h->iparm[10] = (mtype == 2) ? 0 : 1;     // scaling
+        h->iparm[12] = (mtype == 2) ? 0 : 1;     // maximum weighted matching
+        h->iparm[17] = -1;                       // suppress nnz reporting
+        h->iparm[18] = -1;                       // suppress Mflops reporting
+        h->iparm[20] = (mtype == -2) ? 1 : 0;    // 1x1 and 2x2 Bunch-Kaufman pivoting for sym indefinite
+        h->iparm[26] = 0;                        // no matrix checker
+        h->iparm[27] = 0;                        // double precision
+        h->iparm[34] = 1;                        // 0-based C indexing
+        h->iparm[36] = 0;                        // CSR format
+        h->iparm[59] = 0;                        // in-core
+
+        MKL_INT maxfct = 1, mnum = 1, phase = 12, nrhs = 0, msglvl = 0, error = 0;
+        h->initialized = true;
+        pardiso(h->pt, &maxfct, &mnum, &h->mtype, &phase, &h->n, h->a.data(), h->ia.data(), h->ja.data(),
+                h->perm.data(), &nrhs, h->iparm, &msglvl, nullptr, nullptr, &error);
+        if (error != 0)
+            return nullptr;
+
+        if (out_actual_kind)
+            *out_actual_kind = kind;
+        return h.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" int32_t omp_pde_sparse_solve(void* handle, int32_t n, int32_t nrhs, const double* rhs_col_major,
+                                        double* sol_col_major) {
+    try {
+        if (!handle || n <= 0 || nrhs <= 0 || !rhs_col_major || !sol_col_major)
+            return -1;
+        auto* h = static_cast<OmpPdeMklHandle*>(handle);
+        if (static_cast<MKL_INT>(n) != h->n)
+            return -2;
+
+        const size_t total = static_cast<size_t>(n) * static_cast<size_t>(nrhs);
+        std::vector<double> b_copy(rhs_col_major, rhs_col_major + total);
+
+        std::lock_guard<std::mutex> lock(h->solve_mu);
+        MKL_INT maxfct = 1, mnum = 1, phase = 33, nrhs_mkl = static_cast<MKL_INT>(nrhs), msglvl = 0, error = 0;
+        pardiso(h->pt, &maxfct, &mnum, &h->mtype, &phase, &h->n, h->a.data(), h->ia.data(), h->ja.data(),
+                h->perm.data(), &nrhs_mkl, h->iparm, &msglvl, b_copy.data(), sol_col_major, &error);
+        return static_cast<int32_t>(error);
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" void omp_pde_sparse_free(void* handle) {
+    delete static_cast<OmpPdeMklHandle*>(handle);
+}
+
+extern "C" int32_t omp_pde_dense_dgemm(int32_t m, int32_t n, int32_t k, double alpha, const double* a_col, int32_t lda,
+                                       const double* b_col, int32_t ldb, double beta, double* c_col, int32_t ldc) {
+    try {
+        if (m < 0 || n < 0 || k < 0)
+            return -1;
+        if (m == 0 || n == 0)
+            return 0;
+        if (!c_col || lda < m || ldc < m || (k > 0 && (ldb < k || !a_col || !b_col)))
+            return -1;
+        if (k == 0) {
+            for (int32_t j = 0; j < n; ++j) {
+                double* col = c_col + static_cast<size_t>(j) * static_cast<size_t>(ldc);
+                if (beta == 0.0) {
+                    std::memset(col, 0, static_cast<size_t>(m) * sizeof(double));
+                } else if (beta != 1.0) {
+                    for (int32_t i = 0; i < m; ++i)
+                        col[i] *= beta;
+                }
+            }
+            return 0;
+        }
+        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, static_cast<MKL_INT>(m), static_cast<MKL_INT>(n),
+                    static_cast<MKL_INT>(k), alpha, a_col, static_cast<MKL_INT>(lda), b_col, static_cast<MKL_INT>(ldb),
+                    beta, c_col, static_cast<MKL_INT>(ldc));
+        return 0;
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" int32_t omp_pde_dense_solve(int32_t n, int32_t nrhs, double* a_col_inout, double* b_col_inout,
+                                       int32_t spd) {
+    try {
+        if (n <= 0 || nrhs <= 0 || !a_col_inout || !b_col_inout)
+            return -1;
+        const lapack_int nn = static_cast<lapack_int>(n);
+        const lapack_int nnrhs = static_cast<lapack_int>(nrhs);
+        if (spd != 0) {
+            const size_t mat_len = static_cast<size_t>(n) * static_cast<size_t>(n);
+            std::vector<double> a_backup(a_col_inout, a_col_inout + mat_len);
+            const lapack_int info = LAPACKE_dposv(LAPACK_COL_MAJOR, 'L', nn, nnrhs, a_col_inout, nn, b_col_inout, nn);
+            if (info == 0)
+                return 0;
+            std::memcpy(a_col_inout, a_backup.data(), mat_len * sizeof(double));
+        }
+        std::vector<lapack_int> ipiv(static_cast<size_t>(n));
+        const lapack_int info = LAPACKE_dgesv(LAPACK_COL_MAJOR, nn, nnrhs, a_col_inout, nn, ipiv.data(), b_col_inout, nn);
+        return static_cast<int32_t>(info);
+    } catch (...) {
+        return -3;
+    }
+}
+
+#else
+
+extern "C" int omp_pde_matrix_backend(void) {
+    return 0;
+}
+
+extern "C" void* omp_pde_sparse_factor(int32_t, const int64_t*, const int32_t*, const double*, int32_t, int32_t*) {
+    return nullptr;
+}
+
+extern "C" int32_t omp_pde_sparse_solve(void*, int32_t, int32_t, const double*, double*) {
+    return -1;
+}
+
+extern "C" void omp_pde_sparse_free(void*) {}
+
+extern "C" int32_t omp_pde_dense_dgemm(int32_t, int32_t, int32_t, double, const double*, int32_t, const double*,
+                                       int32_t, double, double*, int32_t) {
+    return -1;
+}
+
+extern "C" int32_t omp_pde_dense_solve(int32_t, int32_t, double*, double*, int32_t) {
+    return -1;
+}
+
 #endif

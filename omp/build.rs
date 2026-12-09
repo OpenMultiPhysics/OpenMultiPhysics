@@ -110,6 +110,25 @@ fn header_define(file: &Path, name: &str) -> Option<String> {
     })
 }
 
+/// Resolved version of a crate from the workspace `Cargo.lock` (exact `X.Y.Z`).
+fn lockfile_version(root: &Path, pkg: &str) -> Option<String> {
+    let path = root.join("Cargo.lock");
+    let text = std::fs::read_to_string(path).ok()?;
+    let target = format!("name = \"{pkg}\"");
+    let mut in_pkg = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            in_pkg = false;
+        } else if line == target {
+            in_pkg = true;
+        } else if in_pkg && let Some(rest) = line.strip_prefix("version = \"") {
+            return rest.strip_suffix('"').filter(|v| !v.is_empty()).map(str::to_string);
+        }
+    }
+    None
+}
+
 /// Versions of `lbm` (`[package].version`) and `cubecl` (`[dependencies].cubecl`) from `lbm/Cargo.toml`.
 fn lbm_versions(root: &Path) -> (Option<String>, Option<String>) {
     let path = root.join("lbm/Cargo.toml");
@@ -247,18 +266,28 @@ fn main() {
     println!("cargo:rustc-env=OMP_VERSION={version}");
     println!("cargo:rustc-env=OMP_CHRONO_REF={}", chrono_ref(&root).unwrap_or_default());
     // versions of the other bundled libraries (empty when the build does not use them), see omp::versions
+    println!("cargo:rerun-if-changed=../Cargo.lock");
     let (lbm_ver, cubecl_ver) = lbm_versions(&root);
-    for (name, v) in [("OMP_LBM_VERSION", lbm_ver), ("OMP_CUBECL_VERSION", cubecl_ver), ("OMP_MKL_VERSION", mkl_version()), ("OMP_OCCT_VERSION", occt_version())] {
+    let cubecl_ver = lockfile_version(&root, "cubecl").or(cubecl_ver);
+    let wgpu_ver = lockfile_version(&root, "wgpu");
+    for (name, v) in [
+        ("OMP_LBM_VERSION", lbm_ver),
+        ("OMP_CUBECL_VERSION", cubecl_ver),
+        ("OMP_WGPU_VERSION", wgpu_ver),
+        ("OMP_MKL_VERSION", mkl_version()),
+        ("OMP_OCCT_VERSION", occt_version()),
+    ] {
         println!("cargo:rustc-env={name}={}", v.unwrap_or_default());
     }
     println!("cargo:rerun-if-env-changed=OMP_CHRONO_DIR");
     println!("cargo:rerun-if-env-changed=OMP_OCC_DIR");
     println!("cargo:rerun-if-env-changed=OMP_CANTERA_DIR");
     println!("cargo:rerun-if-env-changed=OMP_REQUIRE_CANTERA");
+    println!("cargo:rerun-if-env-changed=OMP_PACKAGE");
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
-    for f in ["bridge/omp_cantera.cpp", "bridge/omp_chrono.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
+    for f in ["bridge/omp_cantera.cpp", "bridge/omp_chrono.cpp", "bridge/omp_chrono_c1.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_fea_ext.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
         println!("cargo:rerun-if-changed={f}");
     }
     for f in ["../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml"] {
@@ -282,12 +311,17 @@ fn main() {
         "include/chrono_peridynamics",
         "include/chrono_pardisomkl",
         "include/chrono_multicore",
+        "include/chrono_fsi",
     ] {
         let _ = std::fs::create_dir_all(chrono_dir.join(d));
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let out = out_dir.join("bridge");
+    // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
+    // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
+    // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out.
+    let package_build = env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
 
     // Cantera (optional): install prefix from OMP_CANTERA_DIR or build/cantera, which holds either the prebuilt
     // conda-forge package (scripts/fetch_cantera.sh; Windows: headers and libs below Library/) or a from-source
@@ -318,7 +352,7 @@ fn main() {
         .find(|p| p.is_dir());
     println!(
         "cargo:rustc-env=OMP_CANTERA_DATA_DIR={}",
-        cantera_data.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        cantera_data.as_ref().filter(|_| !package_build).map(|p| p.display().to_string()).unwrap_or_default()
     );
     // mechanisms embedded into the binary (empty when neither the prefix nor the submodule has them)
     for name in ["gri30.yaml", "h2o2.yaml"] {
@@ -327,8 +361,11 @@ fn main() {
         if let Some(src) = &src {
             println!("cargo:rerun-if-changed={}", src.display());
         }
-        if src.is_none() || std::fs::copy(src.as_ref().unwrap(), &dst).is_err() {
-            let _ = std::fs::write(&dst, "");
+        // written only when the content differs, so a rerun of this script leaves the file (and the crate that
+        // includes it) untouched
+        let content = src.as_ref().and_then(|s| std::fs::read(s).ok()).unwrap_or_default();
+        if std::fs::read(&dst).ok().as_deref() != Some(content.as_slice()) {
+            let _ = std::fs::write(&dst, &content);
         }
     }
     let mut conf = Command::new("cmake");
@@ -342,6 +379,9 @@ fn main() {
     // always passed (empty without Cantera): a value cached in CMakeCache.txt by an earlier run must not survive
     conf.arg(format!("-DOMP_CANTERA_DIR={}", cantera_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()));
     conf.arg(format!("-DOMP_REQUIRE_CANTERA={}", if require_cantera { "ON" } else { "OFF" }));
+    if package_build {
+        conf.arg("-DOMP_PACKAGE_BUILD=ON");   // no data folders of this machine in the libraries (bridge/CMakeLists.txt)
+    }
     // optional OpenCASCADE (CAD import): OMP_OCC_DIR=<occt>/lib/cmake/opencascade
     if let Ok(d) = env::var("OMP_OCC_DIR") {
         conf.arg(format!("-DOpenCASCADE_DIR={d}"));
@@ -370,11 +410,22 @@ fn main() {
     if spectra_include.join("Spectra").exists() {
         conf.arg(format!("-Dspectra_INCLUDE_DIR={}", spectra_include.display()));
     }
-    if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
-        conf.arg("-G").arg("Ninja");
+    // Configure only when the build directory is new or the arguments changed: the generated build system already
+    // re-runs CMake by itself when bridge/CMakeLists.txt or a package configuration it read (Chrono, Cantera,
+    // OpenCASCADE) changes, so `cmake --build` alone is enough otherwise.
+    let stamp = out.join("omp_configure_args.txt");
+    let args: Vec<String> = conf.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let key = args.join("\n");
+    let configured = out.join("CMakeCache.txt").exists() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str());
+    if !configured {
+        if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
+            conf.arg("-G").arg("Ninja");
+        }
+        let _ = std::fs::remove_file(&stamp);
+        let st = conf.status().expect("failed to run cmake (is it installed?)");
+        assert!(st.success(), "configuring the Chrono bridge failed");
+        let _ = std::fs::write(&stamp, &key);
     }
-    let st = conf.status().expect("failed to run cmake (is it installed?)");
-    assert!(st.success(), "configuring the Chrono bridge failed");
     let st = Command::new("cmake").arg("--build").arg(&out).arg("--config").arg("Release").status().expect("cmake --build");
     assert!(st.success(), "building the Chrono bridge failed");
 
@@ -397,11 +448,14 @@ fn main() {
     } else {
         root.join("chrono/data")
     };
-    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", data_dir.display());
+    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", if package_build { String::new() } else { data_dir.display().to_string() });
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", out.join("Release").display());
     println!("cargo:rustc-link-lib=dylib=omp_chrono");
     println!("cargo:rustc-link-lib=dylib=omp_cantera");
+    // dependents (omp-fmu, pyomp) read these as DEP_OMP_BRIDGE_BRIDGE_DIR / DEP_OMP_BRIDGE_CHRONO_LIB_DIR
+    println!("cargo:bridge_dir={}", out.display());
+    println!("cargo:chrono_lib_dir={}", chrono_dir.join("lib").display());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         // relative rpaths so a portable package (binary + lib/<group>/ next to it) runs from anywhere

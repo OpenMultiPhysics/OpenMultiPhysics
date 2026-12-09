@@ -114,6 +114,18 @@ struct VehicleBase {
     DriverInputs inputs;
     bool live_override = false;
     DriverInputs live_inputs;
+    // Set once the interactive session sends inputs (omp_vehicle_set_inputs): from then on the steering input is
+    // rate limited in simulation time, both in manual drive and when control returns to the model's driver.
+    bool live_session = false;
+    // steering input applied at the previous Sync, and its time
+    double steer_prev = 0, t_prev = 0;
+    bool has_prev = false;
+    // Largest rate of the normalized steering input in a live session [1/s]: lock to lock (-1 to +1) in 0.5 s.
+    // The steering mechanisms turn their arm kinematically to the input angle, so an input that jumps (a slider
+    // dragged across, a switch between manual and model driver) turns the linkage through up to 2 x max angle in
+    // one step, more than the linearized step can keep assembled: the front wheels flip about their kingpins
+    // (HMMWV on SCM soil, 2 ms step: jumps of 1.5 fail, ramps up to 30/s stay assembled).
+    static constexpr double kLiveSteerRate = 4.0;
     int chassis = -1;
     std::vector<VisPart> parts;
     std::vector<std::shared_ptr<ChTire>> tires;
@@ -136,6 +148,13 @@ struct VehicleBase {
             inputs.m_steering = f_steer ? ChClamp(f_steer->GetVal(t), -1.0, 1.0) : 0.0;
             inputs.m_braking = f_brake ? ChClamp(f_brake->GetVal(t), 0.0, 1.0) : 0.0;
         }
+        if (live_session && has_prev && t >= t_prev) {
+            const double d = kLiveSteerRate * (t - t_prev);
+            inputs.m_steering = ChClamp(inputs.m_steering, steer_prev - d, steer_prev + d);
+        }
+        steer_prev = inputs.m_steering;
+        t_prev = t;
+        has_prev = true;
         if (terrain)
             terrain->Synchronize(t);
         static FlatTerrain none(0.0);
@@ -811,6 +830,7 @@ int omp_vehicle_set_inputs(OmpSys* s, int vehicle, int enable, double throttle, 
     OMP_TRY
     auto& vb = GetVeh(s, vehicle);
     vb.live_override = (enable != 0);
+    vb.live_session = true;
     vb.live_inputs.m_throttle = ChClamp(throttle, 0.0, 1.0);
     vb.live_inputs.m_steering = ChClamp(steering, -1.0, 1.0);
     vb.live_inputs.m_braking = ChClamp(braking, 0.0, 1.0);

@@ -714,7 +714,7 @@ impl Recorder {
             comps.push(CompRec { name: c.name.clone(), kind: c.kind.clone(), pins: rec_pins, elems: elems_of.get(c.name.as_str()).cloned().unwrap_or_default(), main });
         }
         // wires along the connections
-        let map_paths = crate::demos::layout_flow::conn_paths(project);
+        let map_paths = crate::layout_flow::conn_paths(project);
         let mut ewires: Vec<(usize, usize, usize)> = vec![];
         for (ci, con) in project.connections.iter().enumerate() {
             let ka = (con.a.comp, con.a.interface.clone());

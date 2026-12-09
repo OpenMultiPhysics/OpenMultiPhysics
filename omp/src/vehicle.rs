@@ -1190,3 +1190,50 @@ fn terrain_visual(cx: &mut Ctx, comp: u32, v: i32, ty: i32, length: f64, width: 
         cx.visuals.push(Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx: step, dy: step, nx, ny, heights: std::sync::Arc::new(vec![]), base: height, deformable: true });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steering input jumps in an interactive (real-time) session, as the steering slider makes when it is dragged
+    /// across: the bridge limits the input to 4/s in simulation time, so the HMMWV on SCM soil keeps its front
+    /// wheels within the maximum steering angle (30.2° = 0.528 rad) and upright. Without the limit the jump from
+    /// full left to full right turns the Pitman arm through 1.05 rad in one 2 ms step and the front wheels flip
+    /// about their kingpins (steer angle near ±3 rad, camber near ±2 rad).
+    #[test]
+    fn live_steering_jumps_keep_the_front_wheels_assembled() {
+        let proj = (crate::demos::demos().into_iter().find(|d| d.id == "scm_vehicle").expect("scm_vehicle demo missing").build)();
+        let mut b = crate::assemble::assemble_interactive(&proj, 0).unwrap();
+        crate::run::apply_study_settings(&mut b, &proj, None, &mut |_| {});
+        b.sim.initialize().unwrap();
+        let v = b.live_vehicles[0].vehicle_id;
+        let dt = proj.study.dt;
+        let steer = WHEEL_CHANNELS.iter().position(|c| c.1 == "steer angle").unwrap();
+        let camber = WHEEL_CHANNELS.iter().position(|c| c.1 == "camber angle").unwrap();
+        let (mut max_steer, mut max_camber, mut max_rate) = (0.0f64, 0.0f64, 0.0f64);
+        let mut prev_input = 0.0;
+        // settle on the soil, then slider jumps: full left, full right, full left, 0.6 s each, at 0.3 throttle
+        for (k, target) in [0.0, 1.0, -1.0, 1.0].into_iter().enumerate() {
+            if k > 0 {
+                b.sim.vehicle_set_inputs(v, true, 0.3, target, 0.0).unwrap();
+            }
+            for _ in 0..300 {
+                b.step(dt).unwrap();
+                let raw = b.sim.vehicle_get(v);
+                let input = raw[14];
+                max_rate = max_rate.max((input - prev_input).abs() / dt);
+                prev_input = input;
+                for w in 0..2 {
+                    max_steer = max_steer.max(raw[WHEEL_BASE + WHEEL_STRIDE * w + steer].abs());
+                    max_camber = max_camber.max(raw[WHEEL_BASE + WHEEL_STRIDE * w + camber].abs());
+                }
+            }
+            if k > 0 {
+                assert!((prev_input - target).abs() < 1e-9, "the steering input reaches {target} within 0.6 s: {prev_input}");
+            }
+        }
+        assert!(max_rate <= 4.0 + 1e-6, "steering input rate {max_rate} /s, limit 4 /s");
+        assert!(max_steer < 0.6, "front wheel steer angle {max_steer} rad, maximum 0.528 rad");
+        assert!(max_camber < 0.3, "front wheel camber {max_camber} rad");
+    }
+}

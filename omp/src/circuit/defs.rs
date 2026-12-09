@@ -274,6 +274,7 @@ pub fn defs() -> Vec<CompDef> {
         two_pin(),
         vec![num("c", "Capacitance", "Main", "F", 1e-6), num("ic", "Initial voltage", "Main", "V", 0.0).help("Voltage across the capacitor at t = 0 (p minus n); used when the circuit starts from zero state.")],
     ));
+    v.push(super::piezo::def());
     v.push(ce(
         "el_inductor",
         "Inductor",
@@ -798,7 +799,7 @@ pub fn defs() -> Vec<CompDef> {
         "el_dac",
         "DAC (Digital → Analog)",
         "DAC",
-        "N-bit digital-to-analog converter reconstructing analog output voltage from digital bit pins b0..b7 (optional) or sig_in relative to vref_n.",
+        "N-bit digital-to-analog converter reconstructing the analog output voltage relative to vref_n. When sig_in is wired (for example to the sig_out of an ADC) the normalized word in [0, 1] sets the code (code = round(word * (2^N − 1))) and the bit pins are ignored; otherwise the code is read from the digital bit pins b0..b7.",
         vec![
             pin("b0", Side::Left), pin("b1", Side::Left), pin("b2", Side::Left), pin("b3", Side::Left),
             pin("b4", Side::Left), pin("b5", Side::Left), pin("b6", Side::Left), pin("b7", Side::Left),
@@ -829,7 +830,7 @@ pub fn defs() -> Vec<CompDef> {
                 num("l_inf", "Saturated inductance L_∞", "Main", "H", 1.0e-3).when("model", &["Smooth L(i)"]),
                 num("i_sat", "Saturation current I_sat", "Main", "A", 5.0).when("model", &["Smooth L(i)"]),
                 num("sat_n", "Saturation sharpness exponent n", "Main", "-", 1.0).when("model", &["Smooth L(i)"]),
-                choice("material", "Core material", "Core", &["M19 Silicon Steel", "Ferrite N87", "Custom B-H"], "M19 Silicon Steel").when("model", &["Core B-H"]),
+                choice("material", "Core material", "Core", &["M19 Silicon Steel", "MnZn power ferrite", "Custom B-H"], "M19 Silicon Steel").when("model", &["Core B-H"]),
                 func("bh_table", "Core B(H) curve", "Core", "H [A/m]", "B [T]", FnSpec::Table { pts: vec![[0.0, 0.0], [100.0, 0.7], [500.0, 1.4], [5000.0, 1.75], [50000.0, 1.95]] }).when("model", &["Core B-H"]).when("material", &["Custom B-H"]),
                 num("n_turns", "Turns N", "Core", "-", 100.0).when("model", &["Core B-H"]),
                 num("a_c", "Core cross-section A_c", "Core", "m²", 2.0e-4).when("model", &["Core B-H"]),
@@ -857,7 +858,7 @@ pub fn defs() -> Vec<CompDef> {
         {
             let mut p = vec![
                 choice("mag_mode", "Magnetic model", "Magnetic", &["Analytic reluctance", "2D LUT"], "Analytic reluctance"),
-                choice("material", "Core material", "Magnetic", &["M19 Silicon Steel", "Ferrite N87", "Custom B-H"], "M19 Silicon Steel").when("mag_mode", &["Analytic reluctance"]),
+                choice("material", "Core material", "Magnetic", &["M19 Silicon Steel", "MnZn power ferrite", "Custom B-H"], "M19 Silicon Steel").when("mag_mode", &["Analytic reluctance"]),
                 func("bh_table", "Core B(H) curve", "Magnetic", "H [A/m]", "B [T]", FnSpec::Table { pts: vec![[0.0, 0.0], [100.0, 0.7], [500.0, 1.4], [5000.0, 1.75], [50000.0, 1.95]] }).when("mag_mode", &["Analytic reluctance"]).when("material", &["Custom B-H"]),
                 num("n_turns", "Turns N", "Magnetic", "-", 300.0).when("mag_mode", &["Analytic reluctance"]),
                 num("a_c", "Core area A_c", "Magnetic", "m²", 2.0e-4).when("mag_mode", &["Analytic reluctance"]),
@@ -1103,6 +1104,7 @@ pub fn defs() -> Vec<CompDef> {
 pub fn notes(kind: &str) -> &'static str {
     match kind {
         "el_ground" => "Electrical connections: interfaces wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground.",
+        "el_piezo" => "Piezo stack actuator: the clamped capacitance C₀ between p and n and an ideal transformer (n = F_block/V_nom) into a mass–damper–spring loop (force–voltage analogy). Channels: the voltage and current of C₀ (the terminal current is this plus the motional current n·ẋ of the transformer), stack stroke, velocity and elastic force, load-spring force. Wire 'act' to the 'act' interface of a hydraulic Injector Nozzle (needle drive 'Piezo stack (act interface)'): the stack stroke drives the needle and the needle force loads the stack, exchanged once per study step. Resolve the mechanical resonance f₀ = √(k/m)/2π with the circuit step (about 20 steps per period). With the Bouc–Wen hysteresis on, the hysteretic displacement h is advanced over the voltage change of every study step and acts as a force k·h over the next one; the static stroke is x = d·V − h.",
         "el_resistor" | "el_capacitor" | "el_inductor" => "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature.",
         "el_vsource" | "el_isource" | "el_pwm" => "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation.",
         "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat interface to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink.",

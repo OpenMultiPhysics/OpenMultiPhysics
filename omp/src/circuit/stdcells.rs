@@ -76,6 +76,8 @@ fn comp(id: u32, kind: &str, name: &str, pos: [f32; 2], params: &[(&str, Value)]
         sub: None,
         geom: None,
         mag_regions: None,
+        material: None,
+        table_links: Default::default(),
     }
 }
 
@@ -210,6 +212,8 @@ fn cmos_inv() -> SubDef {
         next_id: 3,
         ports,
         params: mos_params(&[2], &[1]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -256,6 +260,8 @@ fn cmos_nand2() -> SubDef {
         next_id: 5,
         ports,
         params: mos_params(&[3, 4], &[1, 2]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -302,6 +308,8 @@ fn cmos_nor2() -> SubDef {
         next_id: 5,
         ports,
         params: mos_params(&[3, 4], &[1, 2]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -333,6 +341,8 @@ fn cmos_tg() -> SubDef {
         next_id: 3,
         ports,
         params: mos_params(&[2], &[1]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -389,6 +399,8 @@ fn cmos_sram6t() -> SubDef {
         next_id: 7,
         ports,
         params: mos_params(&[2, 4, 5, 6], &[1, 3]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -433,6 +445,8 @@ fn cmos_dff() -> SubDef {
         next_id: 2,
         ports,
         params,
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -466,6 +480,8 @@ fn cmos_ha() -> SubDef {
         next_id: 3,
         ports,
         params: gate_params(&[1, 2]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }
 
@@ -518,5 +534,7 @@ fn cmos_fa() -> SubDef {
         next_id: 6,
         ports,
         params: gate_params(&[1, 2, 3, 4, 5]),
+        default_fidelity: String::new(),
+        variants: std::collections::BTreeMap::new(),
     }
 }

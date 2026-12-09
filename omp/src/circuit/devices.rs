@@ -218,7 +218,7 @@ pub fn linearize(pts: &[[f64; 2]]) -> (f64, f64) {
 }
 
 // =========================================================================
-// Clean-room MIT logic MOSFET (NMOS / PMOS) and BJT (NPN / PNP) models
+// Clean-room logic MOSFET (NMOS / PMOS) and BJT (NPN / PNP) models
 // =========================================================================
 
 /// Clean-room textbook compact MOSFET specification (Shichman–Hodges extended with body effect,
@@ -608,7 +608,7 @@ pub fn bjt_preset(name: &str, is_pnp: bool) -> Option<BjtSpec> {
 }
 
 // =========================================================================
-// Clean MIT-licensed JSON device import schema (`omp-device/v1`)
+// Open JSON device import schema (`omp-device/v1`)
 // =========================================================================
 
 /// Result of importing a [`DeviceJson`] specification.
@@ -1196,7 +1196,7 @@ fn bjt_from_json(j: &BjtJson, is_pnp: bool) -> Result<BjtSpec, String> {
     Ok(spec)
 }
 
-/// Parses and validates a semiconductor device from OpenMultiPhysics's open MIT [`DeviceJson`]
+/// Parses and validates a semiconductor device from OpenMultiPhysics's open [`DeviceJson`]
 /// schema (`omp-device/v1`), supporting power switches (conduction points, switching energies,
 /// Foster RC networks), logic MOSFETs (NMOS/PMOS), and BJTs (NPN/PNP).
 pub fn import_device_json(json: &str) -> Result<ImportedDevice, String> {

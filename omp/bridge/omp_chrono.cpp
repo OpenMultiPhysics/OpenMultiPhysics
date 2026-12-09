@@ -178,6 +178,8 @@
 #include "chrono/fea/multiphysics/ChLinkFieldNode.h"
 
 #include "chrono/physics/ChModalAnalysisUndamped.h"
+#include "chrono/physics/ChBucklingAnalysis.h"
+#include "chrono/timestepper/ChStaticArcLengthAnalysis.h"
 #include "chrono/physics/ChModalAnalysisDamped.h"
 #include "chrono_modal/ChCmsDamping.h"
 #include "chrono/solver/ChGeneralizedEigenSolverSym.h"
@@ -992,9 +994,9 @@ int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], con
             d = c2r.TransformDirectionParentToLocal(d);
         }
     }
-    s->loads_fn.push_back([b, acc, f, d, pt, loc, is_torque](double t) {
+    s->loads_fn.push_back([s, b, acc, f, d, pt, loc, is_torque](double t) {
         b->EmptyAccumulator(acc);
-        double val = f->GetVal(t);
+        double val = s->load_scale * f->GetVal(t);
         if (is_torque)
             b->AccumulateTorque(acc, d * val, loc);
         else
@@ -1421,6 +1423,77 @@ int omp_bushing_add(OmpSys* s, int type, int ia, int ib, const double pos[3], co
     s->Loads()->Add(b);
     int id = s->AddItem(ItemKind::Bushing, type, nullptr);
     s->items[id].load = b;
+    return id;
+    OMP_CATCH(-1)
+}
+
+// Body-body load with a force law given by a callback (see omp_bodybody_law_add).
+class OmpLoadBodyBodyLaw : public ChLoadBodyBody {
+  public:
+    OmpLoadBodyBodyLaw(std::shared_ptr<ChBody> a, std::shared_ptr<ChBody> b, const ChFrame<>& abs_frame,
+                       omp_bodybody_law_fn fn, std::shared_ptr<void> context, int n_diag)
+        : ChLoadBodyBody(a, b, abs_frame), law(fn), ctx(std::move(context)), ndiag(n_diag) {}
+
+    virtual OmpLoadBodyBodyLaw* Clone() const override { return new OmpLoadBodyBodyLaw(*this); }
+
+    // state-dependent force: the solver gets its (numerical) stiffness and damping matrices
+    virtual bool IsStiff() override { return true; }
+
+    // relative motion of frame A w.r.t. frame B, in B: position, rotation (tilts of the Z axis of A about X and Y,
+    // angle of the X axis of A about Z), velocity, angular velocity, time
+    static void Input(const ChFrameMoving<>& rel, double t, double in[13]) {
+        ChVector3d xa = rel.GetRot().GetAxisX(), za = rel.GetRot().GetAxisZ();
+        ChVector3d p = rel.GetPos(), v = rel.GetPosDt(), w = rel.GetAngVelParent();
+        const double vals[13] = {p.x(), p.y(), p.z(), -za.y(), za.x(), std::atan2(xa.y(), xa.x()),
+                                 v.x(), v.y(), v.z(), w.x(),   w.y(),  w.z(), t};
+        for (int k = 0; k < 13; k++)
+            in[k] = vals[k];
+    }
+
+    virtual void ComputeBodyBodyForceTorque(const ChFrameMoving<>& rel_AB,
+                                            ChVector3d& loc_force,
+                                            ChVector3d& loc_torque) override {
+        double in[13];
+        double out[6] = {0, 0, 0, 0, 0, 0};
+        Input(rel_AB, GetBodyA()->GetChTime(), in);
+        law(ctx.get(), 0, in, out, 6);
+        // the law gives the wrench on A; ChLoadBodyBody expects the one on B
+        loc_force = ChVector3d(-out[0], -out[1], -out[2]);
+        loc_torque = ChVector3d(-out[3], -out[4], -out[5]);
+    }
+
+    // law input at the current body states
+    void CurrentInput(double in[13]) {
+        ComputeQ(nullptr, nullptr);
+        Input(frame_Aw >> frame_Bw.GetInverse(), GetBodyA()->GetChTime(), in);
+    }
+
+    omp_bodybody_law_fn law;
+    std::shared_ptr<void> ctx;
+    int ndiag;
+};
+
+int omp_bodybody_law_add(OmpSys* s, int ia, int ib, const double pos[3], const double axis[3],
+                         omp_bodybody_law_fn law, omp_bodybody_free_fn free_fn, void* ctx, int ndiag) {
+    // owns the context from here on, also when the load cannot be created
+    std::shared_ptr<void> owner(ctx, [free_fn](void* p) {
+        if (free_fn && p)
+            free_fn(p);
+    });
+    OMP_TRY
+    if (!law)
+        throw std::runtime_error("body-body load: no force law");
+    ChFrame<> fr(V(pos), QuatZ(V(axis)));
+    auto l = chrono_types::make_shared<OmpLoadBodyBodyLaw>(s->Body(ia), s->Body(ib), fr, law, owner, std::max(ndiag, 0));
+    s->Loads()->Add(l);
+    // laws with internal state (cage angle of a rolling bearing) accept the state at the start of every step
+    s->prestep.push_back([l](double) {
+        double in[13];
+        l->CurrentInput(in);
+        l->law(l->ctx.get(), 2, in, nullptr, 0);
+    });
+    int id = s->AddItem(ItemKind::BodyLaw, 0, nullptr);
+    s->items[id].load = l;
     return id;
     OMP_CATCH(-1)
 }
@@ -1913,6 +1986,17 @@ int omp_item_get(OmpSys* s, int item, double* out, int max) {
                     // (last wrench of the base class: spherical and plastic bushings leave the torque at zero)
                     ChVector3d f = b->GetForce(), t = b->GetTorque();
                     v = {f.x(), f.y(), f.z(), t.x(), t.y(), t.z()};
+                }
+                break;
+            }
+            case ItemKind::BodyLaw: {
+                auto l = std::dynamic_pointer_cast<OmpLoadBodyBodyLaw>(it.load);
+                if (l) {
+                    double in[13];
+                    l->CurrentInput(in);
+                    v.assign(l->ndiag, 0.0);
+                    if (l->ndiag > 0)
+                        l->law(l->ctx.get(), 1, in, v.data(), l->ndiag);
                 }
                 break;
             }
@@ -2780,9 +2864,37 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                             x->SetHardeningSlope(M(6, 0.0));
                             x->SetCCPInitial(ccp);
                             if (plast >= 2) {
-                                x->SetFriction(M(7, 10.0));
+                                const double phi = M(7, 10.0);
+                                x->SetFriction(phi);
                                 x->SetDilatancy(M(8, 0.0));
-                                x->SetDPType(3);
+                                x->SetDPIterationNo(50);
+                                x->SetDPYieldTol(1e-8);
+                                // cone match of the Drucker-Prager yield stress: 1 tension, 2 compression, 3 shear
+                                const int dp_type = (int)M(10, 3);
+                                x->SetDPType(dp_type);
+                                if (plast == 3) {
+                                    // Cap: ratio beta (0: 0.5 tan(phi)), and the hardening table. The table gives the hydrostatic
+                                    // compression strength p_b versus the plastic volumetric compaction; the element's cap
+                                    // (p - p_t + a)^2 / beta^2 + J2 / eta^2 = a^2 reaches p = -p_b on the pressure axis for
+                                    // a = (p_b + p_t) / (1 + beta), with the apex pressure p_t = xi c / eta of the cone.
+                                    const double tphi = std::tan(phi * CH_DEG_TO_RAD);
+                                    const double eta = std::max(tphi / std::sqrt(3.0), 1e-6);
+                                    const double xi = dp_type == 1 ? (1.0 + tphi / 3.0) / std::sqrt(3.0) : dp_type == 2 ? (1.0 - tphi / 3.0) / std::sqrt(3.0) : 1.0 / std::sqrt(3.0);
+                                    const double cap_beta = M(11, 0.0) > 0.0 ? M(11, 0.0) : 0.5 * tphi;
+                                    const double p_apex = xi * M(5, 2e5) / eta;
+                                    const int n_tab = (int)M(12, 0.0);
+                                    if (n_tab < 2)
+                                        throw std::runtime_error("Drucker-Prager cap needs a hardening table with at least two points");
+                                    ChVectorDynamic<double> tab_alpha(n_tab), tab_a(n_tab);
+                                    for (int k = 0; k < n_tab; k++) {
+                                        tab_alpha(k) = M(13 + 2 * k);
+                                        tab_a(k) = (M(14 + 2 * k) + p_apex) / (1.0 + cap_beta);
+                                    }
+                                    x->SetDPCapBeta(cap_beta);
+                                    x->SetDPVector1(tab_alpha);
+                                    x->SetDPVector2(tab_a);
+                                    x->SetDPVectorSize(n_tab);
+                                }
                             }
                         }
                         el = x;
@@ -3635,9 +3747,9 @@ int omp_node_load(OmpSys* s, int node, const double f[3], int fn) {
     auto fun = s->Fn(fn);
     ChVector3d F = V(f);
     if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
-        s->loads_fn.push_back([nr, fun, F](double t) { nr->SetForce(nr->GetForce() + F * fun->GetVal(t)); });
+        s->loads_fn.push_back([s, nr, fun, F](double t) { nr->SetForce(nr->GetForce() + F * (s->load_scale * fun->GetVal(t))); });
     } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
-        s->loads_fn.push_back([nx, fun, F](double t) { nx->SetForce(nx->GetForce() + F * fun->GetVal(t)); });
+        s->loads_fn.push_back([s, nx, fun, F](double t) { nx->SetForce(nx->GetForce() + F * (s->load_scale * fun->GetVal(t))); });
     } else {
         throw std::runtime_error("forces need nodes with a position degree of freedom");
     }
@@ -4054,9 +4166,9 @@ int omp_mp_node_load(OmpSys* s, int solid, int node, const double f[3], int fn) 
     auto fun = s->Fn(fn);
     ChVector3d F = V(f);
     ms.loaded.insert(node);
-    s->loads_fn.push_back([df, nd, fun, F](double t) {
+    s->loads_fn.push_back([s, df, nd, fun, F](double t) {
         auto& d = df->NodeData(nd);
-        d.SetLoad(d.GetLoad() + F * fun->GetVal(t));
+        d.SetLoad(d.GetLoad() + F * (s->load_scale * fun->GetVal(t)));
     });
     return 0;
     OMP_CATCH(-1)
@@ -4562,6 +4674,11 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
             case 1: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT); break;
             case 2: s->sys.SetTimestepperType(ChTimestepper::Type::HHT); break;
             case 3: s->sys.SetTimestepperType(ChTimestepper::Type::NEWMARK); break;
+            case 4:
+            case 5:
+            case 6:
+                omp_set_explicit_integrator(s, type, 0, 0.0, 0.0);
+                return;
             default: s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED); break;
         }
         if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper())) {
@@ -4817,9 +4934,11 @@ class OmpDirectCore {
     // A = [H Cqᵀ; Cq −E] with its nvar variables first (nvar < 0: the constraint rows are the trailing rows
     // with a zero diagonal)
     bool Factorize(const ChSparseMatrix& A, int nvar, bool analyze) {
-        Equilibrate(A);
-        m_nvar = nvar;
         const long n = (long)A.rows(), nnz = (long)A.nonZeros();
+        if (n != m_pattern_n || nnz != m_pattern_nnz)
+            m_prescale = false;
+        Equilibrate(A, m_prescale);
+        m_nvar = nvar;
         m_path = Path::None;
         m_refused = false;
         m_null.resize(0);
@@ -4853,6 +4972,19 @@ class OmpDirectCore {
             m_drop_reused = false;
             if (FindRedundant(nvar) && m_drop != old && TryFast(true))
                 return true;
+        }
+        // the Ruiz balance from A can leave a well-posed saddle point nearly singular (see Equilibrate): retry once
+        // with the other starting scaling, which is then kept for the following factorizations of this pattern
+        {
+            m_prescale = !m_prescale;
+            Equilibrate(A, m_prescale);
+            m_symmetric = Symmetric();
+            m_changed = true;
+            m_drop_reused = false;
+            FindRedundant(nvar);
+            if (!m_drop.empty() ? TryFast(true) : TryFast(false))
+                return true;
+            m_prescale = false;
         }
         m_drop.clear();
         char buf[200];
@@ -4988,6 +5120,7 @@ class OmpDirectCore {
     bool m_symmetric = false, m_qr_only = false, m_qr_analyzed = false, m_changed = true;
     bool m_fast_failed = false, m_redundant = false, m_drop_reused = false;
     bool m_free = false, m_refused = false, m_warn = false;
+    bool m_prescale = false;  // the equilibration of this sparsity pattern starts from the saddle-point prescaling
     ChVectorDynamic<double> m_null;  // scaled free motion found by the singularity test
     long m_pattern_n = -1, m_pattern_nnz = -1;
     std::vector<int> m_drop;  // left-out (redundant) constraint rows, ascending
@@ -4999,12 +5132,48 @@ class OmpDirectCore {
 
     // Ruiz equilibration: m_scaled = R·A·C with the row and column maxima of m_scaled within [0.5, 1]
     // (R = C for a symmetric A: its row and column maxima are the same numbers)
-    void Equilibrate(const ChSparseMatrix& A) {
+    // prescale: start from the symmetric saddle-point scaling D·A·D instead of A. Unknowns with a diagonal entry get
+    // d_i = 1/√|a_ii|; the others (rigid constraint rows, and unknowns without stiffness or mass, such as a body in a
+    // static solve) get, in two rounds, the factor that brings their largest entry towards already scaled unknowns
+    // to 1. From A itself, Ruiz stops at a balance where many rigid constraints sharing a few unknowns (one link per
+    // node of a face to the same body, RBE2) keep their node entries at ~1/√k against 1 for the shared body: the rows
+    // look nearly dependent (steel solid: condition ~1e11 instead of ~1e8).
+    void Equilibrate(const ChSparseMatrix& A, bool prescale = false) {
         const int n = (int)A.rows();
         m_rscale.setOnes(n);
         m_cscale.setOnes(n);
         m_scaled = A;
         m_scaled.makeCompressed();
+        if (prescale) {
+            ChVectorDynamic<double> d = ChVectorDynamic<double>::Zero(n);
+            for (int i = 0; i < n; i++) {
+                const double a = std::abs(m_scaled.coeff(i, i));
+                if (a > 0)
+                    d(i) = 1.0 / std::sqrt(a);
+            }
+            for (int round = 0; round < 2; round++) {
+                ChVectorDynamic<double> next = d;
+                for (int i = 0; i < n; i++) {
+                    if (d(i) > 0)
+                        continue;
+                    double m = 0;
+                    for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it)
+                        if (d(it.col()) > 0)
+                            m = std::max(m, std::abs(it.value()) * d(it.col()));
+                    if (m > 0)
+                        next(i) = 1.0 / m;
+                }
+                d = next;
+            }
+            for (int i = 0; i < n; i++)
+                if (!(d(i) > 0))
+                    d(i) = 1.0;
+            for (int i = 0; i < n; i++)
+                for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it)
+                    it.valueRef() *= d(i) * d(it.col());
+            m_rscale = d;
+            m_cscale = d;
+        }
         ChVectorDynamic<double> fr(n), fc(n), cmax(n);
         for (int pass = 0; pass < 30; pass++) {
             double worst = 0;
@@ -5595,6 +5764,16 @@ static void ReduceModal(OmpSys* s) {
         return;
     s->sys.Setup();
     s->sys.Update(UpdateFlags::UPDATE_ALL);
+    // Some elements (e.g. ChElementShellReissner4) cache the strain measures of their last internal-force evaluation and
+    // build the tangent stiffness from them: evaluate the force residual once, so that the stiffness matrix that goes into
+    // the reduction is the real one (before this, K of a reduced Reissner shell was empty and the eigensolver failed
+    // with "SymShiftInvert: factorization failed with the given shift").
+    {
+        auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+        ChVectorDynamic<> R(assembly.GetNumCoordsVelLevel());
+        R.setZero();
+        assembly.IntLoadResidual_F(0, R, 1.0);
+    }
     for (auto& mm : s->modal) {
         if (mm.reduced)
             continue;
@@ -5739,6 +5918,13 @@ int omp_initialize(OmpSys* s) {
     s->InitializeSystem();
     PeriSetup(s);
     ReduceModal(s);
+    // Springs and dampers load their Jacobians only when flagged stiff. An implicit integrator on a system with FE parts
+    // needs them: a stiff spring on a FE part otherwise acts as an explicit force, which the Newton iteration cannot
+    // converge and which is unstable above the explicit limit of the spring. Rigid systems keep the explicit forces (the
+    // VI solvers of the rigid-body systems cannot take stiffness matrices).
+    if (!s->meshes.empty() && (s->solver_kind < 2 || s->solver_kind > 4) &&
+        std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper()))
+        StiffenSprings(s);
     s->sys.Setup();
     s->sys.Update(UpdateFlags::UPDATE_ALL);
     return 0;
@@ -5774,6 +5960,15 @@ int omp_state_restore(OmpSys* s) {
     return 0;
     OMP_CATCH(-1)
 }
+
+}  // extern "C"
+
+void PrepareStepSolver(OmpSys* s) {
+    WrapLimitSolver(s);
+    SetViIterations(s);
+}
+
+extern "C" {
 
 int omp_step(OmpSys* s, double h) {
     OMP_TRY
@@ -6405,6 +6600,47 @@ int omp_modal_effective_mass(OmpSys* s, double* out, int max) {
     }
 }
 
+// Generalized masses u^T M u of the modes of the last modal solution, for the shapes u = Re(phi) / max|phi|
+// that omp_modal_show displaces by `amplitude`. Returns the number of modes, or 0 when not available.
+int omp_modal_generalized_mass(OmpSys* s, double* out, int max) {
+    try {
+        if (s->eigvects.cols() == 0 || max < 1)
+            return 0;
+        auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+        int nv = (int)assembly.GetNumCoordsVelLevel();
+        s->sys.DescriptorPrepareInject();
+        auto desc = s->sys.GetSystemDescriptor();
+        int nvar = (int)desc->CountActiveVariables();
+        if (nvar != nv || s->eigvects.rows() < nv)
+            return 0;
+        s->sys.LoadKRMMatrices(0, 0, 1);
+        desc->SetMassFactor(1);
+        ChSparsityPatternLearner spl(nvar, nvar);
+        desc->PasteMassKRMMatrixInto(spl);
+        ChSparseMatrix M(nvar, nvar);
+        spl.Apply(M);
+        M.setZeroValues();
+        desc->PasteMassKRMMatrixInto(M);
+        int nm = (int)std::min<Eigen::Index>(s->eigvects.cols(), max);
+        ChMatrixDynamic<double> U(nv, nm);
+        for (int k = 0; k < nm; k++) {
+            double vmax = 0;
+            for (int i = 0; i < nv; i++)
+                vmax = std::max(vmax, std::abs(s->eigvects(i, k)));
+            if (vmax <= 0)
+                vmax = 1;
+            U.col(k) = s->eigvects.col(k).head(nv).real() / vmax;
+        }
+        ChVectorDynamic<double> masses;
+        ChModalAnalysis::ComputeModalMasses(M, U, masses);
+        for (int k = 0; k < nm; k++)
+            out[k] = masses(k);
+        return nm;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase) {
     OMP_TRY
     s->lin.on = false;  // the mode shape moves the nodes away from the linear static state
@@ -6689,6 +6925,160 @@ void omp_modal_restore(OmpSys* s) {
         assembly.Update(s->sys.GetChTime(), UpdateFlags::UPDATE_ALL);
     } catch (...) {
     }
+}
+
+}  // extern "C"
+
+// ----------------------------------------------------------------- buckling and arc-length statics
+
+// Preparation shared by the buckling and arc-length analyses (as for a static analysis)
+static void PrepareStatics(OmpSys* s) {
+    s->lin.on = false;
+    s->load_scale = 1.0;
+    s->ApplyTimeLoads(s->sys.GetChTime());
+    s->InitializeSystem();
+    PeriSetup(s);
+    ReduceModal(s);
+    StiffenSprings(s);
+    if (s->sys.GetSolver()->IsIterative())
+        throw std::runtime_error("this analysis needs a direct linear solver (SparseQR, SparseLU, Pardiso or MUMPS)");
+}
+
+// Loads of an arc-length analysis: the load functions and gravity scaled by the load factor; the converged points of
+// the path are stored for omp_arclength_show
+class OmpArcLengthLoads : public ChStaticArcLengthAnalysis::LoadCallback {
+  public:
+    explicit OmpArcLengthLoads(OmpSys* sys) : s(sys) {}
+    void OnLoadScaling(double load_factor) override {
+        s->load_scale = load_factor;
+        s->ApplyTimeLoads(s->sys.GetChTime());
+        s->sys.SetGravitationalAcceleration(s->path_g0 * load_factor);
+    }
+    void OnStepConverged(double load_factor, int step, ChStaticArcLengthAnalysis* analysis) override {
+        if (s->Cancelled())
+            throw std::runtime_error("stopped");
+        ChState x(s->sys.GetNumCoordsPosLevel(), &s->sys);
+        ChStateDelta v(s->sys.GetNumCoordsVelLevel(), &s->sys);
+        double t;
+        s->sys.StateGather(x, v, t);
+        ChVectorDynamic<> L(s->sys.GetNumConstraints());
+        s->sys.StateGatherReactions(L);
+        s->path_lambda.push_back(load_factor);
+        s->path_x.push_back(x);
+        s->path_L.push_back(L);
+    }
+
+  private:
+    OmpSys* s;
+};
+
+extern "C" {
+
+int omp_buckling_solve(OmpSys* s, int nmodes, double* load_factors) {
+    OMP_TRY
+    if (!s->limits.empty())
+        throw std::runtime_error("the buckling analysis does not support joint limits (one-sided stops)");
+    PrepareStatics(s);
+    s->sys.Setup();
+    s->sys.Update(UpdateFlags::UPDATE_ALL);
+    s->sys.DescriptorPrepareInject();
+    auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+    // Some elements (e.g. ChElementShellReissner4) cache their tangent stiffness while computing internal forces
+    auto residual = [&]() {
+        ChVectorDynamic<> R(assembly.GetNumCoordsVelLevel());
+        R.setZero();
+        assembly.IntLoadResidual_F(0, R, 1.0);
+    };
+    residual();
+    // stiffness at the reference state, linear static analysis under the applied (reference) loads, stiffness at the
+    // pre-buckling state: their difference is the stress stiffness of the reference loads
+    ChSparseMatrix K0, K1, Cq;
+    s->sys.GetStiffnessMatrix(K0);
+    bool ok = s->sys.DoStaticLinear();
+    CheckFreeMotion(s);
+    if (!ok)
+        throw std::runtime_error("the pre-buckling static analysis failed");
+    residual();
+    s->sys.GetStiffnessMatrix(K1);
+    s->sys.GetConstraintJacobianMatrix(Cq);
+    if (K1.rows() != K0.rows())
+        throw std::runtime_error("the number of unknowns changed in the pre-buckling static analysis");
+    // redundant constraint rows make the shifted matrix singular: left out (same constrained motions)
+    std::vector<int> red = RedundantConstraintRows(Cq, 0, (int)Cq.rows(), 0, (int)Cq.cols());
+    if (!red.empty())
+        Cq = WithoutRowsCols(Cq, red, std::vector<int>());
+    ChSparseMatrix Ks = K1 - K0;
+    if (!(Ks.norm() > 0))
+        throw std::runtime_error(
+            "the loads do not stress any element with a geometric stiffness (beams, shells, bars, springs): no buckling");
+    // Krylov-Schur needs a subspace smaller than the problem
+    int n_eig = (int)(K0.rows() + Cq.rows());
+    int nm = std::max(1, std::min(nmodes, (n_eig - 2) / 2));
+    ChBucklingAnalysis buckling(nm);
+    buckling.GetEigenSolver()->SetMaxIterations(5000);
+    ChMatrixDynamic<> modes;
+    ChVectorDynamic<> lf;
+    int found = buckling.Solve(K0, Ks, Cq, modes, lf);
+    // mode shapes are shown about the pre-buckling state (omp_modal_show)
+    s->eigvects = modes.cast<std::complex<double>>();
+    s->x0.setZero(assembly.GetNumCoordsPosLevel(), nullptr);
+    ChStateDelta dummy;
+    dummy.setZero(assembly.GetNumCoordsVelLevel(), nullptr);
+    double t;
+    assembly.IntStateGather(0, s->x0, 0, dummy, t);
+    s->have_x0 = true;
+    int n = std::min(found, nmodes);
+    for (int i = 0; i < n; i++)
+        load_factors[i] = lf(i);
+    return n;
+    OMP_CATCH(-1)
+}
+
+int omp_arclength_solve(OmpSys* s, int max_steps, double dlambda0, double lambda_end, double* lambdas, int max_points) {
+    OMP_TRY
+    if (!s->limits.empty())
+        throw std::runtime_error("the arc-length continuation does not support joint limits (one-sided stops)");
+    // unscaled gravity: a previous path (or omp_arclength_show) leaves it scaled by its last load factor
+    s->path_g0 = s->load_scale != 0.0 ? s->sys.GetGravitationalAcceleration() / s->load_scale
+                                      : s->sys.GetGravitationalAcceleration();
+    s->path_lambda.clear();
+    s->path_x.clear();
+    s->path_L.clear();
+    PrepareStatics(s);
+    ChStaticArcLengthAnalysis analysis;
+    analysis.SetLoadCallback(chrono_types::make_shared<OmpArcLengthLoads>(s));
+    analysis.SetMaxSteps(std::max(1, max_steps));
+    analysis.SetFinalLoadFactor(lambda_end);
+    analysis.SetInitialLoadFactorIncrement(dlambda0 != 0 ? dlambda0 : 0.1);
+    analysis.SetCorrectionTolerance(1e-6, 1e-10);
+    analysis.SetMaxIterations(25);
+    s->sys.DoStaticAnalysis(analysis);
+    CheckFreeMotion(s);
+    if (s->path_lambda.empty())
+        throw std::runtime_error("arc-length continuation: no equilibrium at load factor 0 (unscaled loads)");
+    int n = (int)std::min<size_t>(s->path_lambda.size(), (size_t)std::max(0, max_points));
+    for (int i = 0; i < n; i++)
+        lambdas[i] = s->path_lambda[i];
+    return n;
+    OMP_CATCH(-1)
+}
+
+int omp_arclength_show(OmpSys* s, int k) {
+    OMP_TRY
+    if (k < 0 || k >= (int)s->path_x.size())
+        throw std::runtime_error("no such point of the equilibrium path");
+    s->lin.on = false;
+    double lf = s->path_lambda[k];
+    s->load_scale = lf;
+    s->ApplyTimeLoads(s->sys.GetChTime());
+    s->sys.SetGravitationalAcceleration(s->path_g0 * lf);
+    ChStateDelta v(s->sys.GetNumCoordsVelLevel(), &s->sys);
+    v.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+    s->sys.StateScatter(s->path_x[k], v, s->sys.GetChTime(), UpdateFlags::UPDATE_ALL);
+    if (s->path_L[k].size() == (Eigen::Index)s->sys.GetNumConstraints())
+        s->sys.StateScatterReactions(s->path_L[k]);
+    return 0;
+    OMP_CATCH(-1)
 }
 
 }  // extern "C"

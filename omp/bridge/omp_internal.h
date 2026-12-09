@@ -55,6 +55,7 @@ enum class ItemKind {
     Bushing,
     Coupling3d,
     Gearbox,
+    BodyLaw,
 };
 
 struct Item {
@@ -105,6 +106,8 @@ struct Monitor {
 };
 
 struct VehicleBase;  // defined in omp_vehicle.cpp
+struct TdpfState;    // defined in omp_chrono_c1.cpp
+struct SensorState;  // defined in omp_chrono_c1.cpp
 
 // ChSystemSMC exposing the (protected) one-time initialization of physics items, needed
 // before a modal or static analysis so FEA elements record their reference configuration.
@@ -169,6 +172,8 @@ struct OmpSys {
     std::vector<chrono::ChConstraint*> limits;
     std::set<chrono::ChConstraint*> engaged_limits;
     std::vector<std::shared_ptr<omp::VehicleBase>> vehicles;
+    std::shared_ptr<omp::TdpfState> tdpf;      // HydroChrono TDPF FSI state (omp_chrono_c1.cpp)
+    std::shared_ptr<omp::SensorState> sensor;  // Chrono::Sensor manager & sensors (omp_chrono_c1.cpp)
     std::string state;         // in-memory checkpoint of omp_state_save (ChCheckpointASCII stream)
     bool state_saved = false;
     std::vector<std::shared_ptr<chrono::ChParticleCloud>> clouds;
@@ -186,6 +191,15 @@ struct OmpSys {
     std::shared_ptr<OmpFreqJob> freq_job;
     chrono::ChState x0;
     bool have_x0 = false;
+    // Multiplies the external loads of the load functions (forces and torques on bodies and nodes): the load factor of
+    // an arc-length static analysis (omp_arclength_solve), 1 otherwise
+    double load_scale = 1.0;
+    // arc-length static analysis: gravity at load factor 1, and the load factor, state and reactions of every converged
+    // point of the equilibrium path (omp_arclength_show)
+    chrono::ChVector3d path_g0;
+    std::vector<double> path_lambda;
+    std::vector<chrono::ChState> path_x;
+    std::vector<chrono::ChVectorDynamic<>> path_L;
     // Linear static analysis (omp_static without nonlinear): the state before (x0) and after (x1) the solve.
     // While `on`, the read-outs of element forces (reaction monitors, section forces) return the linear force
     // K(x0)·(x1 − x0) of the solved system instead of the nonlinear element forces at the displaced state; cleared
@@ -240,6 +254,8 @@ std::unique_ptr<OmpSparseFactor> MakeAccelerateFactor(int kind);
 
 // Initial peridynamic bonds (needs every item in the system; called before the first step).
 void PeriSetup(OmpSys* s);
+// solver set-up shared by every dynamics step (joint-limit solver wrapper, VI iteration count)
+void PrepareStepSolver(OmpSys* s);
 
 #define OMP_TRY try {
 #define OMP_CATCH(ret)                    \

@@ -17,6 +17,7 @@ pub mod linalg;
 pub mod link;
 pub mod logic;
 pub mod machines;
+pub mod piezo;
 pub mod semi;
 pub mod stdcells;
 pub mod thermal;

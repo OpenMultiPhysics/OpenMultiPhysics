@@ -1683,7 +1683,7 @@ mod tests {
     use super::*;
 
     /// Equilibrium products of gaseous H2/O2 at O/F = 6, 7 MPa (Gibbs minimization with the h2o2.yaml
-    /// NASA-7 data, prototype): T0 = 3595.217 K. Mass fractions of H2, H, O, O2, OH, H2O, HO2, H2O2.
+    /// NASA-7 data, independent numpy calculation): T0 = 3595.217 K. Mass fractions of H2, H, O, O2, OH, H2O, HO2, H2O2.
     const Y_CH: [(&str, f64); 8] = [("H2", 0.038108), ("H", 0.003341), ("O", 0.006622), ("O2", 0.012951), ("OH", 0.069539), ("H2O", 0.869274), ("HO2", 0.000120), ("H2O2", 0.000044)];
 
     fn chamber(mech: &Mech) -> Chamber {
@@ -1725,13 +1725,13 @@ mod tests {
         let wall = wall_of(&bell_geom(&BellSpec::default()).unwrap()).unwrap();
         let ch = chamber(&mech);
         let s = solve(&mech, None, &ch, &wall, false, 0.0, &Opts::default()).unwrap();
-        // prototype (numpy, same NASA data): c* = 2314.84 m/s, Isp_vac = 439.69 s, exit 12.64 kPa, 1105.9 K
+        // independent numpy calculation (same NASA data): c* = 2314.84 m/s, Isp_vac = 439.69 s, exit 12.64 kPa, 1105.9 K
         assert!((s.cstar / 2314.84 - 1.0).abs() < 5e-4, "c* {}", s.cstar);
         assert!((s.vacuum.isp / 439.69 - 1.0).abs() < 5e-4, "Isp {}", s.vacuum.isp);
         assert!((s.exit_sup.p / 12642.8 - 1.0).abs() < 2e-3, "pe {}", s.exit_sup.p);
         // throat at the maximum mass flux: u* equals the frozen sound speed
         assert!((s.throat.u / s.throat.a_f - 1.0).abs() < 1e-4);
-        // normal shock for 5 bar back pressure: A_s/A_t = 23.06 (prototype)
+        // normal shock for 5 bar back pressure: A_s/A_t = 23.06 (numpy calculation)
         let s5 = solve(&mech, None, &ch, &wall, false, 5e5, &Opts::default()).unwrap();
         let sh = s5.shock.expect("shock");
         assert!((sh.area_ratio / 23.064 - 1.0).abs() < 2e-3, "A_s/A_t {}", sh.area_ratio);

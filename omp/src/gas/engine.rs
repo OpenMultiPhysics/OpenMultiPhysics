@@ -62,6 +62,8 @@ pub struct Injector {
     pub latched: f64,
     pub cut: bool,
     pub ecu: Option<usize>,
+    /// mass flow set by a coupled liquid injector (hyd_injector) [kg/s]; overrides the pulse schedule
+    pub ext: Option<f64>,
 }
 
 /// Spark plug and spark-ignition combustion state of a cylinder.
@@ -347,7 +349,7 @@ impl Runtime {
             }
             None => false,
         };
-        let spray = if open { inj.rate } else { 0.0 };
+        let spray = match inj.ext { Some(r) => r.max(0.0), None => if open { inj.rate } else { 0.0 } };
         let film_evap = if inj.direct || inj.film_tau <= 0.0 { 0.0 } else { inj.film / inj.film_tau };
         let x = if inj.direct { 0.0 } else { inj.film_x.clamp(0.0, 1.0) };
         let to_gas = (1.0 - x) * spray + film_evap;

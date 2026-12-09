@@ -145,7 +145,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_combustor",
         "Combustor",
         "🔥",
-        "Combustion chamber of gas turbines, jet engines, ramjets and burners: a 0D stirred volume with a fuel injector and chemistry (fast equilibrium chemistry, Cantera detailed kinetics: a perfectly stirred reactor whose residence time follows from the network, or global one-step). Air enters at 'in', products leave at 'out'. The 'heat' interface couples the chamber wall to a node of the thermal network (liner, casing, cooling jacket): its temperature is the wall temperature, and the wall heat the gas loses flows into it.",
+        "Combustion chamber of gas turbines, jet engines, air-breathing combustors and burners: a 0D stirred volume with a fuel injector and chemistry (fast equilibrium chemistry, Cantera detailed kinetics: a perfectly stirred reactor whose residence time follows from the network, or global one-step). Air enters at 'in', products leave at 'out'. The 'heat' interface couples the chamber wall to a node of the thermal network (liner, casing, cooling jacket): its temperature is the wall temperature, and the wall heat the gas loses flows into it.",
         vec![g("in", Side::Left), g("out", Side::Right), interface("heat", Domain::Heat, false, Side::Bottom)],
         {
             let mut p = vec![num("v", "Volume", "Main", "m³", 2e-3)];
@@ -257,7 +257,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_duct",
         "Reactive Duct / Annulus",
         "◎",
-        "Reactive quasi-1D duct for novel engines: rotating detonation engines (an annulus: ends joined, fed through distributed injectors from a plenum at 'feed', exhausting axially to 'exit'), pulse detonation tubes, pulsejets, ramjet and scramjet combustors. Shock-capturing finite volumes with chemistry (global one-step calibrated to Cantera ignition delays, or Cantera kinetics per cell) and an ignition region.",
+        "Reactive quasi-1D duct for novel engines: rotating detonation engines (an annulus: ends joined, fed through distributed injectors from a plenum at 'feed', exhausting axially to 'exit'), pulse detonation tubes, pulsejets and supersonic-combustion duct experiments. Shock-capturing finite volumes with chemistry (global one-step calibrated to Cantera ignition delays, or Cantera kinetics per cell) and an ignition region.",
         vec![g("a", Side::Left), g("b", Side::Right), g("feed", Side::Bottom), g("exit", Side::Top)],
         {
             let mut p = vec![

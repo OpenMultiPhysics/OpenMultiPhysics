@@ -936,6 +936,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     latched: 0.0,
                     cut: false,
                     ecu: None,
+                    ext: None,
                 };
                 flow_of.insert(c.id, rt.add_flow(&name, a, None, 1.0, FlowKind::FuelInj(inj)));
             }
@@ -951,6 +952,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             _ => {}
         }
+    }
+    // liquid injectors (hyd_injector) spraying into a cylinder: a fuel flow whose rate the hydraulics sets every step
+    // (the signal nets of the gas network hold gas components only, so the wire is looked up in the connections)
+    for c in project.components.iter().filter(|c| c.kind == "hyd_injector") {
+        let p = P { comp: c, project, case };
+        let name = c.name.clone();
+        let ctx = |e: String| format!("{name}: {e}");
+        let peer = project.connections.iter().find_map(|con| {
+            let other = if con.a.comp == c.id && con.a.interface == "cyl" { &con.b } else if con.b.comp == c.id && con.b.interface == "cyl" { &con.a } else { return None };
+            (other.interface == "inj" && project.comp(other.comp).is_some_and(|x| x.kind == "gas_cylinder")).then_some(other.comp)
+        });
+        let Some(cyl) = peer.and_then(|id| cyl_index(&rt, id)) else { continue };
+        let y = mech.y_of_x(&p.text("species")).map_err(ctx)?;
+        let h: f64 = mech.mix(&y).h(p.num("T_vap")?) - p.num("h_fg")? * 1e3;
+        if rt.fuel_y.is_none() {
+            rt.fuel_y = Some(y.clone());
+        }
+        let inj = super::engine::Injector { cyl, y, h, rate: 1e-9, mass: 0.0, eoi: 0.0, direct: true, film_x: 0.0, film_tau: 0.0, film: 0.0, inj_rate: 0.0, delivered: 0.0, pulse: None, armed: false, latched: 0.0, cut: false, ecu: None, ext: Some(0.0) };
+        let vol = rt.cyls[cyl].vol;
+        rt.add_flow(&c.name, NodeRef::Vol(vol), None, 1.0, FlowKind::FuelInj(inj));
     }
     for c in comps.iter().filter(|c| c.kind == "gas_ecu") {
         let p = P { comp: c, project, case };

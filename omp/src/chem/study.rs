@@ -1,6 +1,6 @@
 //! The chemistry studies: parsing of the attributes (shared by the model check and the run) and the sweeps.
 
-use super::reactor::{heat_wired, Reactor};
+use super::reactor::{heat_wired, Reactor, ReactorKind};
 use super::*;
 use crate::assemble::P;
 use crate::gas::cantera::{self, Gas};
@@ -15,8 +15,8 @@ const NEEDS_CANTERA: &str = "needs Cantera (run scripts/build_cantera.sh and reb
 // ---- mixture ------------------------------------------------------------------------------------------------------
 
 pub(super) struct Mixture {
-    file: String,
-    phase: String,
+    pub(super) file: String,
+    pub(super) phase: String,
     pub(super) mech: Arc<Mech>,
     comp: String,
     fuel: String,
@@ -90,6 +90,15 @@ impl Mixture {
         }
         // compositions are passed to Cantera by index: the species order must agree
         if let Some((a, b)) = self.mech.names().iter().zip(g.species_names()).find(|(a, b)| **a != *b) {
+            return Err(format!("{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file", self.file));
+        }
+        Ok(())
+    }
+    pub(super) fn cantera_kinetics_species(&self, kg: &KineticsGas) -> Result<(), String> {
+        if kg.n_species() != self.mech.n() {
+            return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), kg.n_species()));
+        }
+        if let Some((a, b)) = self.mech.names().iter().zip(kg.species_names()).find(|(a, b)| **a != *b) {
             return Err(format!("{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file", self.file));
         }
         Ok(())
@@ -262,7 +271,14 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
                     err(out, Some(c.id), "the 'heat' interface is wired: the reactor is stepped together with the thermal network, which needs the Transient study".into());
                 }
                 Reactor::parse(&p).map(|rx| {
-                    if !wired && rx.n < 50 {
+                    if wired && !rx.is_closed() {
+                        err(
+                            out,
+                            Some(c.id),
+                            "the 'heat' interface only couples closed constant-volume or constant-pressure reactors to a thermal network".into(),
+                        );
+                    }
+                    if !wired && rx.mode != ReactorKind::PsrSteady && rx.n < 50 {
                         warn(
                             out,
                             Some(c.id),
@@ -273,6 +289,7 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
                         );
                     }
                     if wired
+                        && rx.is_closed()
                         && project.study.kind == crate::model::StudyKind::Transient
                         && project.study.dt > 0.0
                         && rx.ua_wired > 0.0
@@ -694,27 +711,94 @@ impl Ignition {
     }
 }
 
-// ---- flame speed --------------------------------------------------------------------------------------------------
+// ---- flame speed, burner-stabilized flame & counterflow diffusion flame -------------------------------------------
+
+enum FlameConfig {
+    Free {
+        sw: Sweep,
+        t_ad: bool,
+    },
+    Burner {
+        mdot_flux: f64,
+        length: f64,
+        sp: Vec<(String, usize)>,
+    },
+    Counterflow {
+        width: f64,
+        t_ox: f64,
+        mdot_fuel: f64,
+        mdot_ox: f64,
+        y_fuel: Vec<f64>,
+        y_ox: Vec<f64>,
+        scales: Vec<f64>,
+        sp: Vec<(String, usize)>,
+    },
+}
 
 struct Flame {
     name: String,
     m: Mixture,
-    sw: Sweep,
-    t_ad: bool,
+    cfg: FlameConfig,
 }
 
 impl Flame {
     fn parse(p: &P) -> Result<Self, String> {
+        let name = p.comp.name.clone();
         let m = mixture(p)?;
-        let sw = Sweep::parse(p, true)?;
-        if sw.var == Var::Phi && !m.fuel_air() {
-            return Err(format!("{}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture'", p.comp.name));
-        }
-        Ok(Flame { name: p.comp.name.clone(), m, sw, t_ad: p.boolean("t_ad") })
+        let mode = p.choice("flame_mode");
+        let cfg = if mode == FLAME_BURNER {
+            let mdot_flux = p.num("mdot_flux")?;
+            let length = p.num("length")?;
+            if !(mdot_flux > 0.0) || !(length > 0.0) {
+                return Err(format!("{name}: burner mass flux and domain length must be positive"));
+            }
+            let sp = species(&m.mech, &p.text("species"), &name)?;
+            FlameConfig::Burner { mdot_flux, length, sp }
+        } else if mode == FLAME_COUNTERFLOW {
+            let width = p.num("width")?;
+            let t_ox = p.num("T_ox")?;
+            let mdot_fuel = p.num("mdot_fuel")?;
+            let mdot_ox = p.num("mdot_ox")?;
+            let scale_a = p.num("scale_a")?;
+            let scale_b = p.num("scale_b")?;
+            let n = p.int("n")?;
+            if !(width > 0.0) || !(t_ox > 0.0) || !(mdot_fuel > 0.0) || !(mdot_ox > 0.0) {
+                return Err(format!("{name}: counterflow gap width, oxidizer temperature, and nozzle fluxes must be positive"));
+            }
+            if !(scale_a > 0.0) || !(scale_b > 0.0) || !(1..=200).contains(&n) {
+                return Err(format!("{name}: counterflow flux scales must be positive and points between 1 and 200"));
+            }
+            let y_fuel = m.mech.y_of_x(&m.fuel).map_err(|e| format!("{name}: fuel stream: {e}"))?;
+            let y_ox = m.mech.y_of_x(&m.oxidizer).map_err(|e| format!("{name}: oxidizer stream: {e}"))?;
+            let scales = if (scale_b - scale_a).abs() <= 1e-12 || n == 1 {
+                vec![scale_a]
+            } else {
+                grid(scale_a, scale_b, n as usize, p.boolean("log"))
+            };
+            let sp = species(&m.mech, &p.text("species"), &name)?;
+            FlameConfig::Counterflow { width, t_ox, mdot_fuel, mdot_ox, y_fuel, y_ox, scales, sp }
+        } else {
+            let sw = Sweep::parse(p, true)?;
+            if sw.var == Var::Phi && !m.fuel_air() {
+                return Err(format!("{name}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture'"));
+            }
+            FlameConfig::Free { sw, t_ad: p.boolean("t_ad") }
+        };
+        Ok(Flame { name, m, cfg })
     }
 
     fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
-        let Flame { name, m, sw, t_ad } = self;
+        let Flame { name, m, cfg } = self;
+        match cfg {
+            FlameConfig::Free { sw, t_ad } => Self::run_free(name, m, sw, t_ad, cx, res),
+            FlameConfig::Burner { mdot_flux, length, sp } => Self::run_burner(name, m, mdot_flux, length, sp, cx, res),
+            FlameConfig::Counterflow { width, t_ox, mdot_fuel, mdot_ox, y_fuel, y_ox, scales, sp } => {
+                Self::run_counterflow(name, m, width, t_ox, mdot_fuel, mdot_ox, y_fuel, y_ox, scales, sp, cx, res)
+            }
+        }
+    }
+
+    fn run_free(name: String, m: Mixture, sw: Sweep, t_ad: bool, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
         let g = m.gas()?;
         m.cantera_species(&g)?;
         let n = sw.vals.len();
@@ -752,4 +836,243 @@ impl Flame {
         }
         Ok(())
     }
+
+    fn run_burner(
+        name: String,
+        m: Mixture,
+        mdot_flux: f64,
+        length: f64,
+        sp: Vec<(String, usize)>,
+        cx: &mut Ctx,
+        res: &mut CaseResult,
+    ) -> Result<(), String> {
+        let kg = KineticsGas::new(&m.file, &m.phase).map_err(|e| format!("{name}: {e}"))?;
+        m.cantera_kinetics_species(&kg)?;
+        let y_in = m.y(m.phi)?;
+        cx.say(format!(
+            "{name}: solving burner-stabilized 1D flame (T_b = {:.1} K, p = {:.0} Pa, ṁ″ = {:.4} kg/(m²·s), L = {:.3} m) …",
+            m.t, m.p, mdot_flux, length
+        ));
+        let bf = kg
+            .burner_flame(m.t, m.p, &y_in, mdot_flux, length, 512)
+            .map_err(|e| format!("{name}: {e}"))?;
+        curve(res, &name, "T", "z", "m", "K", bf.z.clone(), bf.t.clone(), false);
+        curve(res, &name, "HRR", "z", "m", "W/m³", bf.z.clone(), bf.hrr.clone(), false);
+        for (sname, k) in &sp {
+            let yk: Vec<f64> = bf.y.iter().map(|row| row[*k]).collect();
+            curve(res, &name, &format!("Y_{sname}"), "z", "m", "-", bf.z.clone(), yk, false);
+        }
+        metric(res, &name, "T_max", bf.t_max, "K");
+        metric(res, &name, "HRR_max", bf.hrr_max, "W/m³");
+        metric(res, &name, "z_peak_hrr", bf.z_peak_hrr, "m");
+        cx.say(format!(
+            "{name}: burner flame solved ({} grid points): T_max = {:.1} K, HRR_max = {:.3e} W/m³ at z = {:.4} m",
+            bf.z.len(),
+            bf.t_max,
+            bf.hrr_max,
+            bf.z_peak_hrr
+        ));
+        (cx.prog)(1.0);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_counterflow(
+        name: String,
+        m: Mixture,
+        width: f64,
+        t_ox: f64,
+        mdot_fuel: f64,
+        mdot_ox: f64,
+        y_fuel: Vec<f64>,
+        y_ox: Vec<f64>,
+        scales: Vec<f64>,
+        sp: Vec<(String, usize)>,
+        cx: &mut Ctx,
+        res: &mut CaseResult,
+    ) -> Result<(), String> {
+        let kg = KineticsGas::new(&m.file, &m.phase).map_err(|e| format!("{name}: {e}"))?;
+        m.cantera_kinetics_species(&kg)?;
+        if scales.len() == 1 {
+            let sc = scales[0];
+            cx.say(format!(
+                "{name}: solving counterflow diffusion flame (p = {:.0} Pa, L = {:.4} m, ṁ″_f = {:.4}, ṁ″_o = {:.4} kg/(m²·s)) …",
+                m.p,
+                width,
+                mdot_fuel * sc,
+                mdot_ox * sc
+            ));
+            let cf = kg
+                .counterflow_flame(m.p, width, m.t, mdot_fuel * sc, &y_fuel, t_ox, mdot_ox * sc, &y_ox, 512)
+                .map_err(|e| format!("{name}: {e}"))?;
+            curve(res, &name, "T", "z", "m", "K", cf.z.clone(), cf.t.clone(), false);
+            for (sname, k) in &sp {
+                let yk: Vec<f64> = cf.y.iter().map(|row| row[*k]).collect();
+                curve(res, &name, &format!("Y_{sname}"), "z", "m", "-", cf.z.clone(), yk, false);
+            }
+            let (zs, ts, ys) = super::sorted_flamelet_samples(&cf);
+            if zs.len() >= 2 {
+                curve(res, &name, "T(Z)", "Z", "-", "K", zs.clone(), ts, false);
+                for (sname, k) in &sp {
+                    let yk: Vec<f64> = ys.iter().map(|row| row[*k]).collect();
+                    curve(res, &name, &format!("Y_{sname}(Z)"), "Z", "-", "-", zs.clone(), yk, false);
+                }
+            }
+            metric(res, &name, "T_max", cf.t_max, "K");
+            metric(res, &name, "a_max", cf.strain_max, "1/s");
+            if let Some(zst) = cf.z_st {
+                metric(res, &name, "Z_st", zst, "-");
+            }
+            cx.say(format!(
+                "{name}: counterflow flame solved ({} grid points): T_max = {:.1} K, a_max = {:.2} 1/s",
+                cf.z.len(),
+                cf.t_max,
+                cf.strain_max
+            ));
+            (cx.prog)(1.0);
+            return Ok(());
+        }
+
+        cx.say(format!("{name}: sweeping counterflow diffusion flame across {} flux scales …", scales.len()));
+        let sw = kg
+            .counterflow_extinction_sweep(m.p, width, m.t, mdot_fuel, &y_fuel, t_ox, mdot_ox, &y_ox, &scales, 512)
+            .map_err(|e| format!("{name}: {e}"))?;
+        let mut s_pts: Vec<(f64, f64)> = sw.points.iter().map(|pt| (pt.strain_max, pt.t_max)).collect();
+        s_pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let strains: Vec<f64> = s_pts.iter().map(|p| p.0).collect();
+        let tmaxs: Vec<f64> = s_pts.iter().map(|p| p.1).collect();
+        curve(res, &name, "T_max (S-curve)", "a_max", "1/s", "K", strains, tmaxs, false);
+
+        if let Some(first_burn) = sw.points.iter().find(|pt| pt.burning) {
+            let (zs, ts, ys) = super::sorted_flamelet_samples(&first_burn.profile);
+            if zs.len() >= 2 {
+                curve(res, &name, "T(Z)", "Z", "-", "K", zs.clone(), ts, false);
+                for (sname, k) in &sp {
+                    let yk: Vec<f64> = ys.iter().map(|row| row[*k]).collect();
+                    curve(res, &name, &format!("Y_{sname}(Z)"), "Z", "-", "-", zs.clone(), yk, false);
+                }
+            }
+            metric(res, &name, "T_max", first_burn.t_max, "K");
+        }
+        if let Some(lo) = sw.strain_ext_lower {
+            metric(res, &name, "a_max (burning)", lo, "1/s");
+        }
+        if let Some(a_ext) = sw.strain_extinction {
+            metric(res, &name, "a_ext (extinction)", a_ext, "1/s");
+            cx.say(format!("{name}: estimated extinction strain rate a_ext ≈ {a_ext:.2} 1/s"));
+        }
+        (cx.prog)(1.0);
+        Ok(())
+    }
+}
+
+// ---- direct A1–G6 helper entrypoints for scorecard / tests / programmatic studies ---------------------------------
+
+/// Direct ROP evaluation entrypoint for a mechanism at `(t [K], p [Pa], y [-])`.
+pub fn run_rop_study(file: &str, phase: &str, t: f64, p: f64, y: &[f64]) -> Result<RopResult, String> {
+    KineticsGas::new(file, phase)?.rop(t, p, y)
+}
+
+/// Direct CVODES normalized sensitivity entrypoint at `t_end` [s].
+#[allow(clippy::too_many_arguments)]
+pub fn run_sensitivity_study(
+    file: &str,
+    phase: &str,
+    mode: ReactorMode,
+    t: f64,
+    p_or_rho: f64,
+    y: &[f64],
+    t_end: f64,
+    target_species: Option<usize>,
+) -> Result<SensitivityResult, String> {
+    KineticsGas::new(file, phase)?.sensitivity(mode, t, p_or_rho, y, t_end, target_species)
+}
+
+/// Direct single steady-PSR entrypoint.
+#[allow(clippy::too_many_arguments)]
+pub fn run_psr_study(
+    file: &str,
+    phase: &str,
+    t_in: f64,
+    p: f64,
+    y_in: &[f64],
+    tau_res: f64,
+    vol: f64,
+    q_loss: f64,
+) -> Result<PsrSteadyResult, String> {
+    KineticsGas::new(file, phase)?.psr_steady(t_in, p, y_in, tau_res, vol, q_loss)
+}
+
+/// Direct multi-reactor steady-PSR tear-stream network entrypoint.
+#[allow(clippy::too_many_arguments)]
+pub fn run_psr_network_study(
+    file: &str,
+    phase: &str,
+    p: f64,
+    nodes: &[PsrNodeSpec],
+    splits: &[PsrSplit],
+    damping: f64,
+    max_iters: usize,
+    tol_t: f64,
+    tol_y: f64,
+) -> Result<PsrNetworkResult, String> {
+    KineticsGas::new(file, phase)?.psr_network_tear_stream(p, nodes, splits, damping, max_iters, tol_t, tol_y)
+}
+
+/// Direct 1D burner-stabilized premixed flame entrypoint.
+#[allow(clippy::too_many_arguments)]
+pub fn run_burner_flame_study(
+    file: &str,
+    phase: &str,
+    t_burner: f64,
+    p: f64,
+    y_in: &[f64],
+    mdot_flux: f64,
+    length: f64,
+    max_pts: usize,
+) -> Result<Flame1DResult, String> {
+    KineticsGas::new(file, phase)?.burner_flame(t_burner, p, y_in, mdot_flux, length, max_pts)
+}
+
+/// Direct counterflow diffusion flame & extinction S-curve entrypoint.
+#[allow(clippy::too_many_arguments)]
+pub fn run_counterflow_study(
+    file: &str,
+    phase: &str,
+    p: f64,
+    width: f64,
+    t_fuel: f64,
+    mdot_fuel_base: f64,
+    y_fuel: &[f64],
+    t_ox: f64,
+    mdot_ox_base: f64,
+    y_ox: &[f64],
+    flux_scales: &[f64],
+    max_pts: usize,
+) -> Result<CounterflowSweepResult, String> {
+    KineticsGas::new(file, phase)?.counterflow_extinction_sweep(
+        p,
+        width,
+        t_fuel,
+        mdot_fuel_base,
+        y_fuel,
+        t_ox,
+        mdot_ox_base,
+        y_ox,
+        flux_scales,
+        max_pts,
+    )
+}
+
+/// Direct reflected-shock constant-volume shock-tube entrypoint.
+pub fn run_shock_tube_study(
+    file: &str,
+    phase: &str,
+    t5: f64,
+    p5: f64,
+    y: &[f64],
+    t_end: f64,
+    t_grid: &[f64],
+) -> Result<ShockTubeResult, String> {
+    KineticsGas::new(file, phase)?.shock_tube(t5, p5, y, t_end, t_grid)
 }

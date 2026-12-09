@@ -28,6 +28,7 @@
 #include "cantera/onedim.h"
 #include "cantera/oneD/DomainFactory.h"
 #include "cantera/kinetics/ReactionPath.h"
+#include "cantera/kinetics/Reaction.h"
 #include "cantera/base/ExtensionManagerFactory.h"
 #include "cantera/kinetics/KineticsFactory.h"
 #include "cantera/kinetics/ReactionRateFactory.h"
@@ -680,6 +681,570 @@ int omp_ct_pure_crit(int h, double* out, char* err, int errlen) {
   });
 }
 
+// -----------------------------------------------------------------------------
+// Kinetic sensitivity, rates of progress & extended 0D/1D reactors
+// -----------------------------------------------------------------------------
+
+// Volumetric chemical heat release rate: q_dot = -sum_k h_bar_k * wdot_k [W/m^3],
+// where h_bar_k [J/kmol] are partial molar enthalpies and wdot_k [kmol/(m^3*s)] are net production rates.
+static double compute_hrr(ThermoPhase& th, Kinetics& kin, size_t nsp) {
+  std::vector<double> hk(nsp), wdot(nsp);
+  th.getPartialMolarEnthalpies(hk.data());
+  kin.getNetProductionRates(wdot.data());
+  double q = 0.0;
+  for (size_t k = 0; k < nsp; ++k) q -= hk[k] * wdot[k];
+  return q;
+}
+
+int omp_ct_nrxn(int h) {
+  CtGas* g = get(h);
+  if (!g || !g->sol || !g->sol->kinetics()) return 0;
+  return (int)g->sol->kinetics()->nReactions();
+}
+
+int omp_ct_rxn_equation(int h, int i, char* buf, int len) {
+  CtGas* g = get(h);
+  if (!g || !g->sol || !g->sol->kinetics()) return -1;
+  auto kin = g->sol->kinetics();
+  if (i < 0 || (size_t)i >= kin->nReactions()) return -1;
+  try {
+    put(buf, len, kin->reaction((size_t)i)->equation());
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Forward, reverse, and net reaction rates of progress [kmol/(m^3*s)] and species net production rates [kmol/(m^3*s)].
+// Any output pointer may be null if not needed.
+int omp_ct_rop(int h, double T, double p, const double* Y, double* fwd, double* rev, double* net, double* prod_sp,
+               char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    auto th = g->sol->thermo();
+    auto kin = g->sol->kinetics();
+    if (!kin) throw CanteraError("omp_ct_rop", "mechanism has no kinetics");
+    th->setState_TPY(T, p, Y);
+    if (fwd) kin->getFwdRatesOfProgress(fwd);
+    if (rev) kin->getRevRatesOfProgress(rev);
+    if (net) kin->getNetRatesOfProgress(net);
+    if (prod_sp) kin->getNetProductionRates(prod_sp);
+    return 0;
+  });
+}
+
+// Normalized reaction rate sensitivities S_{k,i} = (1 / y_k) * (dy_k / dp_i) (dimensionless) at t = t_end.
+// mode 0: constant-volume IdealGasReactor (p_or_rho = density [kg/m^3]);
+// mode 1: constant-pressure IdealGasConstPressureReactor (p_or_rho = pressure [Pa]).
+// sens_T[0..nrxn-1]: sensitivity of temperature; sens_Y[0..nrxn-1]: sensitivity of species target_species (both optional).
+int omp_ct_sensitivity(int h, int mode, double T, double p_or_rho, const double* Y, double t_end, int target_species,
+                       double* sens_T, double* sens_Y, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    ensure_cantera_init();
+    shared_ptr<Reactor> reactor;
+    shared_ptr<ReactorNet> net;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      reactor = newReactor4(mode == 1 ? "IdealGasConstPressureReactor" : "IdealGasReactor", g->sol, true);
+      reactor->setInitialVolume(1.0);
+      net = std::make_shared<ReactorNet>(reactor);
+    }
+    auto th = reactor->phase()->thermo();
+    auto kin = reactor->phase()->kinetics();
+    if (!kin) throw CanteraError("omp_ct_sensitivity", "mechanism has no kinetics");
+    const size_t nrxn = kin->nReactions();
+    if (mode == 1) {
+      th->setState_TPY(T, p_or_rho, Y);
+    } else {
+      th->setMassFractions(Y);
+      th->setTemperature(T);
+      th->setDensity(p_or_rho);
+    }
+    reactor->syncState();
+    for (size_t i = 0; i < nrxn; ++i) {
+      reactor->addSensitivityReaction(i);
+    }
+    net->setTolerances(1e-8, 1e-15);
+    net->setSensitivityTolerances(1e-4, 1e-6);
+    net->setInitialTime(0.0);
+    if (t_end > 0.0) net->advance(t_end);
+
+    if (sens_T) {
+      for (size_t i = 0; i < nrxn; ++i) {
+        sens_T[i] = net->sensitivity("temperature", i);
+      }
+    }
+    if (sens_Y && target_species >= 0 && (size_t)target_species < g->n) {
+      const std::string sp_name = th->speciesName((size_t)target_species);
+      for (size_t i = 0; i < nrxn; ++i) {
+        sens_Y[i] = net->sensitivity(sp_name, i);
+      }
+    }
+    return 0;
+  });
+}
+
+// Steady-state Perfectly Stirred Reactor (PSR) at constant pressure p [Pa], residence time tau_res [s],
+// reactor volume vol [m^3], and wall heat loss q_loss [W] (positive = heat leaving reactor).
+// Governing steady balances:
+//   m_dot = rho * V / tau_res  [kg/s]
+//   m_dot * (Y_k - Y_{k,in}) = V * W_k * wdot_k
+//   m_dot * (h - h_in) = -q_loss
+// Initializes the reactor on the adiabatic equilibrium (burning) branch and iterates m_dot = rho*V/tau_res
+// until steady-state convergence. Returns T_out [K], Y_out[0..nsp-1], and volumetric hrr_out [W/m^3].
+int omp_ct_psr_steady(int h, double T_in, double p, const double* Y_in, double tau_res, double vol, double q_loss,
+                      double* T_out, double* Y_out, double* hrr_out, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    if (tau_res <= 0.0) throw CanteraError("omp_ct_psr_steady", "residence time tau_res must be > 0");
+    const double V = vol > 0.0 ? vol : 1.0;
+    ensure_cantera_init();
+
+    // Destruction order matters: net, wall, flow devices must be destroyed before reservoirs and reactor.
+    shared_ptr<Reservoir> inlet, exhaust;
+    shared_ptr<Reactor> reactor;
+    shared_ptr<Func1> q_fn;
+    shared_ptr<MassFlowController> mfc;
+    shared_ptr<PressureController> pc;
+    shared_ptr<Wall> wall;
+    shared_ptr<ReactorNet> net;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      inlet = newReservoir(g->sol, true);
+      exhaust = newReservoir(g->sol, true);
+      reactor = newReactor4("IdealGasConstPressureReactor", g->sol, true);
+      reactor->setInitialVolume(V);
+
+      auto th_in = inlet->phase()->thermo();
+      th_in->setState_TPY(T_in, p, Y_in);
+      inlet->syncState();
+
+      auto th_ex = exhaust->phase()->thermo();
+      th_ex->setState_TPY(T_in, p, Y_in);
+      exhaust->syncState();
+
+      // Start on the HP-equilibrium burning branch so reactive mixtures do not remain trivially extinguished.
+      auto th_r = reactor->phase()->thermo();
+      th_r->setState_TPY(T_in, p, Y_in);
+      try {
+        th_r->equilibrate("HP");
+      } catch (...) {
+        th_r->setState_TPY(T_in, p, Y_in);
+      }
+      reactor->syncState();
+
+      mfc = std::make_shared<MassFlowController>(inlet, reactor);
+      pc = std::make_shared<PressureController>(reactor, exhaust);
+      pc->setPrimary(mfc);
+      pc->setPressureCoeff(1e-5);
+
+      if (std::abs(q_loss) > 0.0) {
+        q_fn = std::make_shared<Const1>(q_loss);
+        wall = std::make_shared<Wall>(reactor, exhaust);
+        wall->setArea(1.0);
+        wall->setHeatTransferCoeff(0.0);
+        wall->setHeatFlux(q_fn);  // positive flux goes left (reactor) -> right (exhaust)
+      }
+
+      net = std::make_shared<ReactorNet>(reactor);
+    }
+
+    net->setTolerances(1e-9, 1e-15);
+    auto th_r = reactor->phase()->thermo();
+    const size_t nsp = g->n;
+    std::vector<double> Y_prev(nsp), Y_cur(nsp);
+
+    // Outer fixed-point loop keeps m_dot = rho_reactor * V / tau_res consistent with the reactor density.
+    double mdot_prev = -1.0;
+    for (int outer = 0; outer < 8; ++outer) {
+      double mdot = th_r->density() * V / tau_res;
+      mfc->setMassFlowRate(mdot);
+
+      bool solved = false;
+      try {
+        net->solveSteady(0);
+        solved = true;
+      } catch (...) {
+        solved = false;
+      }
+      if (!solved) {
+        net->setInitialTime(0.0);
+        double t_cur = 0.0;
+        const double dt_chunk = std::max(tau_res, 1e-6);
+        const double t_limit = std::max(80.0 * tau_res, 1e-3);
+        double T_prev = reactor->temperature();
+        th_r->getMassFractions(Y_prev.data());
+        for (int it = 0; it < 200 && t_cur < t_limit; ++it) {
+          t_cur += dt_chunk;
+          net->advance(t_cur);
+          double T_now = reactor->temperature();
+          th_r->getMassFractions(Y_cur.data());
+          double max_dY = 0.0;
+          for (size_t k = 0; k < nsp; ++k) max_dY = std::max(max_dY, std::abs(Y_cur[k] - Y_prev[k]));
+          if (std::abs(T_now - T_prev) < 1e-4 && max_dY < 1e-7) break;
+          T_prev = T_now;
+          Y_prev.swap(Y_cur);
+        }
+      }
+
+      double mdot_new = th_r->density() * V / tau_res;
+      if (mdot_prev > 0.0 && std::abs(mdot_new - mdot_prev) <= 1e-6 * mdot_new) break;
+      mdot_prev = mdot_new;
+    }
+
+    if (T_out) *T_out = reactor->temperature();
+    if (Y_out) th_r->getMassFractions(Y_out);
+    if (hrr_out) *hrr_out = compute_hrr(*th_r, *reactor->phase()->kinetics(), nsp);
+    return 0;
+  });
+}
+
+// 1D burner-stabilized premixed flame (Flow1D unstrained + Inlet1D + Outlet1D + Sim1D).
+// Inputs: T_burner [K], p [Pa], Y_in[nsp], mdot_flux [kg/(m^2*s)], domain length [m].
+// Outputs: *n_pts = total grid points solved; up to max_pts entries written into z_out [m],
+// T_out [K], Y_out_flat [j*nsp + k], and volumetric hrr_out [W/m^3].
+int omp_ct_burner_flame(int h, double T_burner, double p, const double* Y_in, double mdot_flux, double length,
+                        int max_pts, int* n_pts, double* z_out, double* T_out, double* Y_out_flat, double* hrr_out,
+                        char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    if (mdot_flux <= 0.0) throw CanteraError("omp_ct_burner_flame", "mdot_flux must be > 0");
+    const double lz = length > 0.0 ? length : 0.05;
+    ensure_cantera_init();
+
+    shared_ptr<Solution> sol;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      sol = newSolution(g->file, g->phase, "mixture-averaged");
+    }
+    auto gas = sol->thermo();
+    const size_t nsp = gas->nSpecies();
+    std::vector<double> x(nsp), yin(nsp), yout(nsp);
+    gas->setState_TPY(T_burner, p, Y_in);
+    gas->getMoleFractions(x.data());
+    gas->getMassFractions(yin.data());
+    const double rho_in = gas->density();
+
+    gas->equilibrate("HP");
+    gas->getMassFractions(yout.data());
+    const double rho_out = gas->density();
+    const double Tad = gas->temperature();
+    gas->setState_TPY(T_burner, p, Y_in);
+
+    std::unique_lock<std::mutex> create_lock(g_mu);
+    auto flow = newDomain<Flow1D>("gas-flow", sol, "flow");
+    flow->setUnstrainedFlow();
+    flow->setPressure(p);
+    const int nz = 6;
+    std::vector<double> z0(nz);
+    for (int i = 0; i < nz; ++i) z0[i] = lz * i / (nz - 1);
+    flow->setupGrid(nz, z0.data());
+    flow->setSteadyTolerances(1e-5, 1e-11);
+
+    auto inlet = newDomain<Inlet1D>("inlet", sol, "burner");
+    inlet->setMoleFractions(x.data());
+    inlet->setMdot(mdot_flux);
+    inlet->setTemperature(T_burner);
+    auto outlet = newDomain<Outlet1D>("outlet", sol, "outlet");
+
+    std::vector<shared_ptr<Domain1D>> domains{inlet, flow, outlet};
+    Sim1D flame(domains);
+    create_lock.unlock();
+
+    const double u_in = mdot_flux / rho_in;
+    const double u_out = mdot_flux / rho_out;
+    std::vector<double> locs{0.0, 0.2, 0.4, 1.0};
+    flow->setProfile("velocity", locs, std::vector<double>{u_in, u_in, u_out, u_out});
+    flow->setProfile("T", locs, std::vector<double>{T_burner, 0.5 * (T_burner + Tad), Tad, Tad});
+    for (size_t k = 0; k < nsp; ++k) {
+      flow->setProfile(gas->speciesName(k), locs,
+                       std::vector<double>{yin[k], 0.5 * (yin[k] + yout[k]), yout[k], yout[k]});
+    }
+    flow->setRefineCriteria(3.0, 0.1, 0.2, 0.05);
+
+    // Solve without energy first to establish species/velocity profiles, then enable energy equation.
+    flow->setEnergyEnabled(false);
+    flame.solve(0, false);
+    flow->setEnergyEnabled(true);
+    flame.solve(0, true);
+
+    const auto& xg = flow->grid();
+    auto Tg = flow->values("T");
+    const size_t np = xg.size();
+    if (n_pts) *n_pts = (int)np;
+
+    const size_t ncopy = (max_pts > 0) ? std::min(np, (size_t)max_pts) : 0;
+    std::vector<std::vector<double>> Yg;
+    if (Y_out_flat || hrr_out) {
+      Yg.resize(nsp);
+      for (size_t k = 0; k < nsp; ++k) Yg[k] = flow->values(gas->speciesName(k));
+    }
+    std::vector<double> ypt(nsp);
+    auto kin = sol->kinetics();
+    for (size_t j = 0; j < ncopy; ++j) {
+      if (z_out) z_out[j] = xg[j];
+      if (T_out) T_out[j] = Tg[j];
+      if (Y_out_flat || hrr_out) {
+        for (size_t k = 0; k < nsp; ++k) {
+          ypt[k] = Yg[k][j];
+          if (Y_out_flat) Y_out_flat[j * nsp + k] = ypt[k];
+        }
+        if (hrr_out) {
+          gas->setState_TPY(Tg[j], p, ypt.data());
+          hrr_out[j] = compute_hrr(*gas, *kin, nsp);
+        }
+      }
+    }
+    return 0;
+  });
+}
+
+// 1D axisymmetric counterflow diffusion flame (fuel Inlet1D + axisymmetric Flow1D + oxidizer Inlet1D + Sim1D).
+// Inputs: p [Pa], width [m], T_fuel [K], mdot_fuel [kg/(m^2*s)], Y_fuel[nsp], T_ox [K], mdot_ox [kg/(m^2*s)], Y_ox[nsp].
+// Outputs: *n_pts, z_out [m], T_out [K], *strain_max_out = max_j |du/dz| [1/s], *T_max_out [K], Y_out_flat [j*nsp + k].
+int omp_ct_counterflow_flame(int h, double p, double width, double T_fuel, double mdot_fuel, const double* Y_fuel,
+                             double T_ox, double mdot_ox, const double* Y_ox, int max_pts, int* n_pts, double* z_out,
+                             double* T_out, double* strain_max_out, double* T_max_out, double* Y_out_flat, char* err,
+                             int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    if (width <= 0.0 || mdot_fuel <= 0.0 || mdot_ox <= 0.0) {
+      throw CanteraError("omp_ct_counterflow_flame", "width, mdot_fuel, and mdot_ox must be > 0");
+    }
+    ensure_cantera_init();
+
+    shared_ptr<Solution> sol;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      sol = newSolution(g->file, g->phase, "mixture-averaged");
+    }
+    auto gas = sol->thermo();
+    const size_t nsp = gas->nSpecies();
+    std::vector<double> xf(nsp), xo(nsp), yf(nsp), yo(nsp), yeq(nsp);
+
+    gas->setState_TPY(T_fuel, p, Y_fuel);
+    gas->getMoleFractions(xf.data());
+    gas->getMassFractions(yf.data());
+    const double rho_f = gas->density();
+
+    gas->setState_TPY(T_ox, p, Y_ox);
+    gas->getMoleFractions(xo.data());
+    gas->getMassFractions(yo.data());
+    const double rho_o = gas->density();
+
+    // Estimate flame-sheet composition and temperature from an equilibrated 50/50 mixture.
+    for (size_t k = 0; k < nsp; ++k) yeq[k] = 0.5 * (yf[k] + yo[k]);
+    gas->setState_TPY(0.5 * (T_fuel + T_ox), p, yeq.data());
+    try {
+      gas->equilibrate("HP");
+    } catch (...) {
+    }
+    gas->getMassFractions(yeq.data());
+    double T_sheet = gas->temperature();
+    const double T_floor = std::max(T_fuel, T_ox) + 1000.0;
+    if (T_sheet < T_floor) T_sheet = T_floor;
+
+    gas->setState_TPY(T_fuel, p, Y_fuel);
+
+    std::unique_lock<std::mutex> create_lock(g_mu);
+    auto flow = newDomain<Flow1D>("gas-flow", sol, "flow");
+    flow->setAxisymmetricFlow();
+    flow->setPressure(p);
+    const int nz = 6;
+    std::vector<double> z0(nz);
+    for (int i = 0; i < nz; ++i) z0[i] = width * i / (nz - 1);
+    flow->setupGrid(nz, z0.data());
+    flow->setSteadyTolerances(1e-5, 1e-11);
+
+    auto fuel_in = newDomain<Inlet1D>("inlet", sol, "fuel_inlet");
+    fuel_in->setMoleFractions(xf.data());
+    fuel_in->setMdot(mdot_fuel);
+    fuel_in->setTemperature(T_fuel);
+
+    auto ox_in = newDomain<Inlet1D>("inlet", sol, "oxidizer_inlet");
+    ox_in->setMoleFractions(xo.data());
+    ox_in->setMdot(mdot_ox);
+    ox_in->setTemperature(T_ox);
+
+    std::vector<shared_ptr<Domain1D>> domains{fuel_in, flow, ox_in};
+    Sim1D flame(domains);
+    create_lock.unlock();
+
+    // Momentum-flux balance estimates the stagnation plane position z_s in [0.2, 0.8].
+    const double u_f = mdot_fuel / rho_f;
+    const double u_o = mdot_ox / rho_o;
+    const double mom_f = std::sqrt(mdot_fuel * u_f);
+    const double mom_o = std::sqrt(mdot_ox * u_o);
+    double z_s = (mom_f + mom_o > 0.0) ? (mom_f / (mom_f + mom_o)) : 0.5;
+    z_s = std::max(0.2, std::min(0.8, z_s));
+    const double z_l = std::max(0.05, z_s - 0.1);
+    const double z_r = std::min(0.95, z_s + 0.1);
+
+    std::vector<double> locs{0.0, z_l, z_r, 1.0};
+    flow->setProfile("velocity", locs, std::vector<double>{u_f, 0.25 * u_f, -0.25 * u_o, -u_o});
+    flow->setProfile("T", locs, std::vector<double>{T_fuel, T_sheet, T_sheet, T_ox});
+    for (size_t k = 0; k < nsp; ++k) {
+      flow->setProfile(gas->speciesName(k), locs, std::vector<double>{yf[k], yeq[k], yeq[k], yo[k]});
+    }
+    flow->setRefineCriteria(3.0, 0.1, 0.2, 0.05);
+
+    flow->setEnergyEnabled(false);
+    flame.solve(0, false);
+    flow->setEnergyEnabled(true);
+    flame.solve(0, true);
+
+    const auto& xg = flow->grid();
+    auto Tg = flow->values("T");
+    auto ug = flow->values("velocity");
+    const size_t np = xg.size();
+    if (n_pts) *n_pts = (int)np;
+
+    double T_max = 0.0;
+    for (size_t j = 0; j < np; ++j) T_max = std::max(T_max, Tg[j]);
+    if (T_max_out) *T_max_out = T_max;
+
+    // Axial strain rate a(z) = |du/dz| [1/s] (matches Cantera CounterflowDiffusionFlame.strain_rate('max')).
+    double a_max = 0.0;
+    if (np >= 2) {
+      for (size_t j = 0; j < np; ++j) {
+        double dudz = 0.0;
+        if (j == 0) {
+          dudz = (ug[1] - ug[0]) / (xg[1] - xg[0]);
+        } else if (j + 1 == np) {
+          dudz = (ug[np - 1] - ug[np - 2]) / (xg[np - 1] - xg[np - 2]);
+        } else {
+          dudz = (ug[j + 1] - ug[j - 1]) / (xg[j + 1] - xg[j - 1]);
+        }
+        a_max = std::max(a_max, std::abs(dudz));
+      }
+    }
+    if (strain_max_out) *strain_max_out = a_max;
+
+    const size_t ncopy = (max_pts > 0) ? std::min(np, (size_t)max_pts) : 0;
+    std::vector<std::vector<double>> Yg;
+    if (Y_out_flat) {
+      Yg.resize(nsp);
+      for (size_t k = 0; k < nsp; ++k) Yg[k] = flow->values(gas->speciesName(k));
+    }
+    for (size_t j = 0; j < ncopy; ++j) {
+      if (z_out) z_out[j] = xg[j];
+      if (T_out) T_out[j] = Tg[j];
+      if (Y_out_flat) {
+        for (size_t k = 0; k < nsp; ++k) Y_out_flat[j * nsp + k] = Yg[k][j];
+      }
+    }
+    return 0;
+  });
+}
+
+// Constant-volume adiabatic shock-tube simulation behind reflected shock state (T5 [K], p5 [Pa], Y[nsp]).
+// Integrates IdealGasReactor from 0 to t_end [s] using adaptive CVODES steps to capture peak dT/dt
+// ignition delay (*tau_ign, or -1.0 if no ignition > 200 K occurs) while sampling T_out, p_out, and
+// Y_out_flat at n_out points t_grid[0..n_out-1] (or uniform [0, t_end] if t_grid == nullptr).
+int omp_ct_shock_tube(int h, double T5, double p5, const double* Y, double t_end, int n_out, const double* t_grid,
+                      double* T_out, double* p_out, double* Y_out_flat, double* tau_ign, char* err, int errlen) {
+  CtGas* g = get(h);
+  if (!g) return bad_handle(err, errlen);
+  return guarded(err, errlen, [&]() -> int {
+    if (t_end <= 0.0) throw CanteraError("omp_ct_shock_tube", "t_end must be > 0");
+    ensure_reactor(*g);
+    auto reactor = g->reactor;
+    auto net = g->net;
+    auto th = reactor->phase()->thermo();
+    const size_t nsp = g->n;
+
+    th->setState_TPY(T5, p5, Y);
+    reactor->syncState();
+    net->setTolerances(1e-9, 1e-15);
+    net->setInitialTime(0.0);
+
+    std::vector<double> times;
+    if (n_out > 0) {
+      times.resize((size_t)n_out);
+      if (t_grid) {
+        for (int i = 0; i < n_out; ++i) times[(size_t)i] = t_grid[i];
+      } else {
+        for (int i = 0; i < n_out; ++i) {
+          times[(size_t)i] = (n_out == 1) ? t_end : (t_end * i / (n_out - 1));
+        }
+      }
+    }
+
+    double t_prev = 0.0;
+    double T_prev = reactor->temperature();
+    double p_prev = th->pressure();
+    std::vector<double> Y_prev(nsp), Y_now(nsp);
+    th->getMassFractions(Y_prev.data());
+
+    double max_dTdt = 0.0;
+    double t_peak = -1.0;
+    double T_max_seen = T_prev;
+    size_t next_out = 0;
+
+    auto emit_sample = [&](size_t idx, double alpha, double T_now, double p_now) {
+      if (T_out) T_out[idx] = T_prev + alpha * (T_now - T_prev);
+      if (p_out) p_out[idx] = p_prev + alpha * (p_now - p_prev);
+      if (Y_out_flat) {
+        for (size_t k = 0; k < nsp; ++k) {
+          Y_out_flat[idx * nsp + k] = Y_prev[k] + alpha * (Y_now[k] - Y_prev[k]);
+        }
+      }
+    };
+
+    // Emit any sample at t <= 0 immediately.
+    while (next_out < times.size() && times[next_out] <= 0.0) {
+      Y_now = Y_prev;
+      emit_sample(next_out, 0.0, T_prev, p_prev);
+      ++next_out;
+    }
+
+    for (long it = 0; it < 500000 && t_prev < t_end; ++it) {
+      double t_now = net->step();
+      double T_now = reactor->temperature();
+      double p_now = th->pressure();
+      th->getMassFractions(Y_now.data());
+
+      if (t_now <= t_end && t_now > t_prev) {
+        double rate = (T_now - T_prev) / (t_now - t_prev);
+        if (rate > max_dTdt) {
+          max_dTdt = rate;
+          t_peak = 0.5 * (t_prev + t_now);
+        }
+        T_max_seen = std::max(T_max_seen, T_now);
+      }
+
+      while (next_out < times.size() && times[next_out] <= t_now) {
+        double dt_step = t_now - t_prev;
+        double alpha = dt_step > 0.0 ? std::max(0.0, std::min(1.0, (times[next_out] - t_prev) / dt_step)) : 1.0;
+        emit_sample(next_out, alpha, T_now, p_now);
+        ++next_out;
+      }
+
+      t_prev = t_now;
+      T_prev = T_now;
+      p_prev = p_now;
+      Y_prev.swap(Y_now);
+      if (t_now >= t_end) break;
+    }
+
+    // Fill any remaining samples beyond t_end with the final state.
+    while (next_out < times.size()) {
+      Y_now = Y_prev;
+      emit_sample(next_out, 0.0, T_prev, p_prev);
+      ++next_out;
+    }
+
+    if (tau_ign) *tau_ign = (T_max_seen - T5 > 200.0 && t_peak >= 0.0) ? t_peak : -1.0;
+    return 0;
+  });
+}
+
 }  // extern "C"
 
 #else  // !OMP_HAVE_CANTERA
@@ -712,6 +1277,14 @@ int omp_ct_reactor_step(int, int, double*, double, double*, double, double, doub
 int omp_ct_rxn_path(int, double, double, const double*, const char*, int, int*, int*, double*, int*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_pure_state(int, const char*, double, double, double*, char* err, int errlen) { return nope(err, errlen); }
 int omp_ct_pure_crit(int, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_nrxn(int) { return 0; }
+int omp_ct_rxn_equation(int, int, char*, int) { return -1; }
+int omp_ct_rop(int, double, double, const double*, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_sensitivity(int, int, double, double, const double*, double, int, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_psr_steady(int, double, double, const double*, double, double, double, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_burner_flame(int, double, double, const double*, double, double, int, int*, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_counterflow_flame(int, double, double, double, double, const double*, double, double, const double*, int, int*, double*, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
+int omp_ct_shock_tube(int, double, double, const double*, double, int, const double*, double*, double*, double*, double*, char* err, int errlen) { return nope(err, errlen); }
 }
 
 #endif

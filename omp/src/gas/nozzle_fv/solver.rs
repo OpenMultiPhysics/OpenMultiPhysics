@@ -43,8 +43,7 @@ const DF_JUMP: f64 = 1e-3;
 /// Reference temperature of the species energies ε_k of the frozen equation of state [K].
 const T_EPS: f64 = 298.15;
 
-/// Floating-point emulation and number formats (development switch for precision studies,
-/// docs/design/nozzle_fv_mixed_precision.md §8, §14): with `work` the arithmetic stays f64, but the results a GPU
+/// Floating-point emulation and number formats (development switch for precision studies): with `work` the arithmetic stays f64, but the results a GPU
 /// kernel would store are rounded to f32 — the primitive variables, gradients and limiters, face states, fluxes,
 /// residuals and Courant limits — and with `state` also the conserved variables after every update. With `fixed`
 /// the conserved state is held as scaled integers ([`Fixed`]). Selected once per solver by the environment
@@ -56,7 +55,7 @@ pub struct Prec {
     pub work: bool,
     pub state: bool,
     pub fixed: bool,
-    /// development: the scheme before the fixes of docs/design/nozzle_fv_mixed_precision.md §14 (environment
+    /// development: the scheme before the face-reconstruction and limiter fixes (environment
     /// variable `OMP_NOZZLE_OLD` = `face`, `limiter` or `both`), to attribute changes of results to them
     pub old_face: bool,
     pub old_limiter: bool,
@@ -2020,8 +2019,8 @@ mod tests {
     use crate::gas::nozzle::Contour;
 
     /// A contact between cold N2 and hot H2O moving at 100 m/s through a straight duct at 1 bar: the fully
-    /// conservative scheme produces pressure and velocity oscillations of about 1 % at the contact (numpy
-    /// prototype: 1.3e-2 / 2.5e-2 on 200 cells); double flux keeps them near 1e-3 or below (prototype 4e-4).
+    /// conservative scheme produces pressure and velocity oscillations of about 1 % at the contact (independent
+    /// numpy replica: 1.3e-2 / 2.5e-2 on 200 cells); double flux keeps them near 1e-3 or below (replica: 4e-4).
     #[test]
     fn contact_h2o_n2_double_flux() {
         let mech = crate::gas::thermo::load("h2o2.yaml", "").unwrap();

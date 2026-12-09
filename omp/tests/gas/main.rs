@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod a1_g6_cantera_kinetics_and_flames;
 mod chem_cj_speed;
 mod chem_equilibrium_methane_air_flame_temperature;
 mod chem_flame_speed_methane_air;

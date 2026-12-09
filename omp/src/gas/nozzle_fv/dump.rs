@@ -1,6 +1,6 @@
 //! Development dump of a multi-dimensional nozzle run (environment variable `OMP_NOZZLE_DUMP=<dir>`), so that
 //! another implementation of the solver (a GPU port) can replay it open-loop and compare. Off when the variable is
-//! unset or empty. Layout (docs/design/nozzle_fv_mixed_precision.md, "Dump format"):
+//! unset or empty. Layout:
 //!
 //! `<dir>/<component>_c<case>/` with little-endian raw arrays without headers (grid, initial and final state),
 //! `header.json` (sizes, scheme constants, mechanism thermodynamics), `steps.jsonl` (one line per study step: the

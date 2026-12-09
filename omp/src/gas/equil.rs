@@ -299,8 +299,8 @@ pub fn entropy(mech: &Mech, t: f64, p: f64, y: &[f64]) -> f64 {
 mod tests {
     use super::*;
 
-    /// Gaseous H2/O2 at O/F = 6, 7 MPa, 298.15 K: HP equilibrium T = 3595.22 K (numpy Gibbs prototype,
-    /// same h2o2.yaml data), H2O mass fraction 0.86927, OH 0.06954.
+    /// Gaseous H2/O2 at O/F = 6, 7 MPa, 298.15 K: HP equilibrium T = 3595.22 K (independent numpy Gibbs
+    /// minimization, same h2o2.yaml data), H2O mass fraction 0.86927, OH 0.06954.
     #[test]
     fn hp_h2o2_matches_prototype() {
         let mech = super::super::thermo::load("h2o2.yaml", "").unwrap();

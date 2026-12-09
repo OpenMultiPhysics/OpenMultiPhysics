@@ -30,6 +30,9 @@ use faer::{Mat, Side};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Free-DOF count at or above which the Newton tangent is solved with CG + AMG instead of sparse LL^T / LU.
+const AMG_MIN_FREE: usize = 150_000;
+
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -1084,7 +1087,18 @@ pub fn solve_scalar_3d(
             let rhs = Mat::<f64>::from_fn(n_free, 1, |i, _| -r_free[i]);
 
             // Solve K_T * delta = -r via sparse LL^T (with cached symbolic pattern), falling back to LU.
-            let sol_mat = {
+            let sol_mat = if n_free >= AMG_MIN_FREE {
+                // Large meshes: CG + smoothed-aggregation AMG on the (symmetric) tangent K_T.
+                let a = crate::pde::CsrMatrix::<f64>::from_faer(&k_mat);
+                let b: Vec<f64> = r_free.iter().map(|v| -v).collect();
+                let mut x = vec![0.0; n_free];
+                let ls = crate::pde::LinearSolverConfig::default().with_tolerance(1e-10, 500);
+                let st = crate::pde::linsolve::solve(&a, &b, &mut x, &ls)?;
+                if !st.converged {
+                    return Err(format!("scalar potential CG+AMG: {:?} after {} iterations", st.reason, st.iterations));
+                }
+                Mat::<f64>::from_fn(n_free, 1, |i, _| x[i])
+            } else {
                 if sym_llt.is_none() {
                     if let Ok(s) = SymbolicLlt::try_new(k_mat.symbolic(), Side::Lower) {
                         sym_llt = Some(s);

@@ -456,6 +456,10 @@ pub struct EdgeStaticConfig<'a> {
     pub max_newton_iters: usize,
     pub rel_tol: f64,
     pub abs_tol: f64,
+    /// Solve the Newton steps by CG preconditioned with AMS (`crate::pde::ams`) instead of the sparse factorization.
+    /// Only used with the `Regularized` gauge (an SPD curl-curl plus mass system); falls back to the factorization
+    /// when CG does not converge, and reports that in `EdgeStaticResult::linear_note`.
+    pub ams_cg: bool,
 }
 
 impl<'a> EdgeStaticConfig<'a> {
@@ -471,6 +475,7 @@ impl<'a> EdgeStaticConfig<'a> {
             max_newton_iters: 30,
             rel_tol: 1e-10,
             abs_tol: 1e-12,
+            ams_cg: false,
         }
     }
 }
@@ -492,6 +497,8 @@ pub struct EdgeStaticResult {
     pub newton_iters: usize,
     pub residual_norm: f64,
     pub n_dofs: usize,
+    /// Note about the linear solver (e.g. the fallback from CG + AMS to the direct solver), for the run log.
+    pub linear_note: Option<String>,
 }
 
 fn assemble_static_edge_rhs(
@@ -753,6 +760,10 @@ pub fn solve_edge_static(
     let mut r0_norm = 0.0;
     let mut final_res_norm = 0.0;
     let mut iters_done = 0usize;
+    let mut use_ams = cfg.ams_cg && matches!(cfg.gauge, EdgeGauge::Regularized { .. });
+    let mut linear_note: Option<String> = None;
+    // Linear materials: the first Newton step solves the problem, a second one would only chase round-off.
+    let all_linear = caches.iter().all(|ec| materials[ec.mat_idx].bh.is_linear());
 
     if n_free > 0 {
         for it in 0..cfg.max_newton_iters.max(1) {
@@ -767,8 +778,19 @@ pub fn solve_edge_static(
                 break;
             }
             let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
-            let da_free =
-                solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sym_llt, &mut sym_lu)?;
+            // Newton target for the residual of the step, the CG tolerance is a tenth of it
+            let res_target = cfg.rel_tol * r0_norm + cfg.abs_tol;
+            let ams = if use_ams { Some(ams_solve(mesh, edge_mesh, &free_map, n_free, &trips, &neg_r, res_target)) } else { None };
+            let da_free = match ams {
+                Some(Ok(x)) => x,
+                Some(Err(e)) => {
+                    // keep the direct solver for the remaining Newton steps
+                    use_ams = false;
+                    linear_note = Some(format!("CG + AMS failed ({e}); the edge system is solved by the direct solver instead"));
+                    solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sym_llt, &mut sym_lu)?
+                }
+                None => solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sym_llt, &mut sym_lu)?,
+            };
 
             let mut da_full = vec![0.0; n_edges];
             let mut slope = 0.0;
@@ -813,6 +835,15 @@ pub fn solve_edge_static(
                 let (r_chk, _, _) = assemble(&a_edge, false);
                 final_res_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
                 break;
+            }
+            if all_linear && alpha == 1.0 {
+                // The linear solve met the step tolerance; the residual of the new state is the linear-solver residual.
+                let (r_chk, _, _) = assemble(&a_edge, false);
+                let r_chk_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if r_chk_norm <= res_target.max(1e-8 * r0_norm) {
+                    final_res_norm = r_chk_norm;
+                    break;
+                }
             }
             if it + 1 == cfg.max_newton_iters {
                 let (r_chk, _, _) = assemble(&a_edge, false);
@@ -861,7 +892,84 @@ pub fn solve_edge_static(
         newton_iters: iters_done,
         residual_norm: final_res_norm,
         n_dofs: n_free,
+        linear_note,
     })
+}
+
+/// Flux linkages $\Psi_k = \int \mathbf{A}\cdot\mathbf{J}_k\,dV = \sum_e a_e f_{k,e}$ [Wb] of current densities `unit_js[k]`
+/// (per element, [A/m² per A of terminal current], turns included) for the edge solution `a_edge`, with `f_k` the Galerkin load
+/// vector of `unit_js[k]` (the right-hand side `solve_edge_static` assembles). The energy of a linear problem is
+/// $W = \tfrac12 \sum_k I_k \Psi_k$, so a single winding has $L = \Psi / I = 2W / I^2$. A `None` entry gives 0.
+pub fn edge_unit_load_dots(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    regions: &[EdgeRegionSpec],
+    unit_js: &[Option<&[[f64; 3]]>],
+    a_edge: &[f64],
+) -> Result<Vec<f64>, String> {
+    let caches = build_elem_caches(mesh, edge_mesh, materials, regions, None)?;
+    let n_edges = edge_mesh.n_edges();
+    if a_edge.len() != n_edges {
+        return Err(format!("edge solution has {} entries for {n_edges} edges", a_edge.len()));
+    }
+    unit_js
+        .iter()
+        .map(|js| match js {
+            Some(js) => {
+                let (f_j, _) = assemble_static_edge_rhs(mesh, &caches, n_edges, Some(*js), None, &[])?;
+                Ok(f_j.iter().zip(a_edge).map(|(f, a)| f * a).sum())
+            }
+            None => Ok(0.0),
+        })
+        .collect()
+}
+
+/// One Newton step `A x = rhs` over the free edges by CG + AMS. The free edges keep the canonical orientation of
+/// `EdgeMesh` (u → v, u < v), so `(u, v)` is the (tail, head) pair of each unknown; vertices on a fixed (Dirichlet)
+/// edge are left out of the gradient space.
+///
+/// `res_target` is the Newton residual target `rel_tol ‖r0‖ + abs_tol`. After a linear step the residual of the new state
+/// equals the CG residual, so CG stops at a tenth of the target (never below a round-off floor of 8 ε ‖rhs‖); a CG run
+/// that misses that tolerance at round-off is still accepted when its true residual meets the target itself.
+fn ams_solve(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    free_map: &[Option<usize>],
+    n_free: usize,
+    trips: &[Triplet<usize, usize, f64>],
+    rhs: &[f64],
+    res_target: f64,
+) -> Result<Vec<f64>, String> {
+    let mut rows = vec![[0u32; 2]; n_free];
+    let mut vertex_free = vec![true; edge_mesh.n_nodes];
+    for (ei, fm) in free_map.iter().enumerate() {
+        let e = edge_mesh.edges[ei];
+        match fm {
+            Some(d) => rows[*d] = e,
+            None => {
+                vertex_free[e[0] as usize] = false;
+                vertex_free[e[1] as usize] = false;
+            }
+        }
+    }
+    let t: Vec<(usize, usize, f64)> = trips.iter().map(|t| (t.row, t.col, t.val)).collect();
+    let mut x = vec![0.0; n_free];
+    let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let atol = (0.1 * res_target).max(8.0 * f64::EPSILON * rhs_norm);
+    let opts = crate::pde::krylov::SolverOptions { rtol: 0.0, atol, max_iter: 500, history: false, ..Default::default() };
+    match crate::pde::ams::solve_edge_system_cg(&rows, &vertex_free, &mesh.nodes, 3, &t, rhs, &mut x, &opts, &Default::default()) {
+        Ok(_) => Ok(x),
+        Err(e) => {
+            // CG leaves its best iterate in `x`: accept it when its true residual already meets the Newton target
+            let mut res = rhs.to_vec();
+            for tr in trips {
+                res[tr.row] -= tr.val * x[tr.col];
+            }
+            let res_norm = res.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if res_norm.is_finite() && res_norm <= res_target { Ok(x) } else { Err(e) }
+        }
+    }
 }
 
 // ==============================================================================

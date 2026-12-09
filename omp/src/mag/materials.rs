@@ -37,6 +37,32 @@ impl Default for BhCurve {
     }
 }
 
+/// Knot table `(H [A/m], B [T])` of a class-typical analytic soft-magnetic curve
+/// $B(H) = \mu_0 H + J(H)$ with the two-component saturating polarization
+/// $J(H) = J_1\, x/(1 + x^q)^{1/q} + J_2\, H/(H + a_2)$, $x = H/a_1$.
+///
+/// The first term is the Fröhlich–Kennelly saturation law (Fröhlich 1881; Kennelly 1891) with a
+/// knee-sharpness exponent $q$ ($q = 1$ is the plain Fröhlich–Kennelly curve): initial relative
+/// permeability $J_1/(a_1 \mu_0)$, saturation $J_1$ at the knee. The second, slowly saturating
+/// term ($a_2 \gg a_1$) represents the gradual approach to technical saturation. Parameters are
+/// rounded, class-typical values chosen for the initial permeability, knee field and technical
+/// saturation of the material class; they do not reproduce any manufacturer table.
+/// `B` is strictly increasing with $dB/dH > \mu_0$ as `BhCurve::from_table` requires.
+fn saturating_table(j1: f64, a1: f64, q: f64, j2: f64, a2: f64) -> Vec<[f64; 2]> {
+    let polarization = |h: f64| {
+        let x = h / a1;
+        j1 * x / (1.0 + x.powf(q)).powf(1.0 / q) + j2 * h / (h + a2)
+    };
+    // Knots at 8 per decade (H = 10^(k/8) A/m, so 1 kA/m and 10 kA/m are knots) from 3.2 A/m.
+    let mut tbl = vec![[0.0, 0.0]];
+    for k in 4..=45 {
+        let h = 10f64.powf(k as f64 / 8.0);
+        tbl.push([h, MU0 * h + polarization(h)]);
+    }
+    tbl.push([5.0e5, MU0 * 5.0e5 + polarization(5.0e5)]);
+    tbl
+}
+
 impl BhCurve {
     /// Linear isotropic curve $B = \mu_0 \mu_r H$.
     pub fn linear(mu_r: f64) -> Self {
@@ -160,8 +186,11 @@ impl BhCurve {
 
     /// Built-in material B-H curve presets.
     ///
-    /// Supported names: `"Air"`, `"Silicon steel M19"` (`"M19"`), `"M270-35A"`, `"Ferrite N87"`
-    /// (`"N87"`), `"1018 Steel"`, `"Permendur 49"`, `"Cast iron"`. Unknown names return `Air`.
+    /// Supported names: `"Air"`, `"Non-oriented electrical steel (M19-class)"`, `"Non-oriented electrical steel (0.35 mm)"`,
+    /// `"MnZn power ferrite"`, `"1018 Steel"`, `"Fe-49Co-2V alloy"`, `"Cast iron"`. Unknown names return `Air`.
+    /// The earlier names `"Silicon steel M19"` (`"M19"`), `"M270-35A"`, `"Ferrite N87"` (`"N87"`) and `"Permendur 49"` are
+    /// accepted as aliases, so saved models still load. The names identify a material class; the curves are
+    /// class-typical analytic fits. Steel curves start with their typical maximum permeability (no low-field rise).
     pub fn preset(name: &str) -> Self {
         Self::try_preset(name).unwrap_or_else(|| Self::linear(1.0))
     }
@@ -170,11 +199,11 @@ impl BhCurve {
     pub fn presets() -> &'static [&'static str] {
         &[
             "Air",
-            "Silicon steel M19",
-            "M270-35A",
-            "Ferrite N87",
+            "Non-oriented electrical steel (M19-class)",
+            "Non-oriented electrical steel (0.35 mm)",
+            "MnZn power ferrite",
             "1018 Steel",
-            "Permendur 49",
+            "Fe-49Co-2V alloy",
             "Cast iron",
         ]
     }
@@ -184,60 +213,20 @@ impl BhCurve {
         let key = name.trim().to_ascii_lowercase();
         let tbl: Vec<[f64; 2]> = match key.as_str() {
             "air" | "vacuum" | "copper" | "aluminum" | "aluminium" => return Some(Self::linear(1.0)),
-            // Typical 29-gauge non-oriented silicon electrical steel (M19)
-            "silicon steel m19" | "m19" | "silicon steel" => vec![
-                [0.0, 0.0],
-                [20.0, 0.08],
-                [40.0, 0.25],
-                [70.0, 0.55],
-                [100.0, 0.80],
-                [150.0, 1.05],
-                [250.0, 1.28],
-                [500.0, 1.44],
-                [1000.0, 1.54],
-                [2500.0, 1.66],
-                [5000.0, 1.76],
-                [10000.0, 1.87],
-                [25000.0, 2.00],
-                [50000.0, 2.11],
-                [100000.0, 2.21],
-                [200000.0, 2.34],
-                [500000.0, 2.72],
-            ],
-            // IEC 60404-8-4 M270-35A non-oriented electrical steel (0.35 mm)
-            "m270-35a" | "m270" => vec![
-                [0.0, 0.0],
-                [25.0, 0.12],
-                [50.0, 0.40],
-                [80.0, 0.72],
-                [120.0, 1.00],
-                [200.0, 1.24],
-                [400.0, 1.42],
-                [1000.0, 1.55],
-                [2500.0, 1.66],
-                [5000.0, 1.75],
-                [10000.0, 1.85],
-                [25000.0, 1.98],
-                [50000.0, 2.08],
-                [100000.0, 2.18],
-                [200000.0, 2.31],
-            ],
-            // TDK / EPCOS MnZn power ferrite N87 (25 degC)
-            "ferrite n87" | "n87" | "ferrite" => vec![
-                [0.0, 0.0],
-                [10.0, 0.03],
-                [20.0, 0.08],
-                [40.0, 0.18],
-                [80.0, 0.30],
-                [150.0, 0.38],
-                [300.0, 0.43],
-                [600.0, 0.46],
-                [1200.0, 0.48],
-                [3000.0, 0.495],
-                [10000.0, 0.51],
-                [50000.0, 0.562],
-                [200000.0, 0.751],
-            ],
+            // Non-oriented silicon electrical steel (29-gauge, M19-class). Class-typical analytic
+            // curve (see `saturating_table`), not a reproduction of a producer's table.
+            "non-oriented electrical steel (m19-class)" | "silicon steel m19" | "m19" | "silicon steel" | "non-oriented electrical steel" => {
+                saturating_table(1.40, 180.0, 3.2, 0.70, 5000.0)
+            }
+            // Non-oriented electrical steel, 0.35 mm (M270-35A-class, IEC 60404-8-4 grade class).
+            // Class-typical analytic curve, slightly lower permeability than the M19 class.
+            "non-oriented electrical steel (0.35 mm)" | "m270-35a" | "m270" => saturating_table(1.40, 165.0, 3.2, 0.66, 5000.0),
+            // MnZn power ferrite at 25 degC: initial relative permeability mu_r = J1/(a1 mu0) = 2200 (the
+            // `ferrite_n87` material preset, whose id is kept for saved models, and the circuit-level curve use the same value), B_sat ~ 0.5 T.
+            // Class-typical analytic curve, not a producer's table.
+            "mnzn power ferrite" | "ferrite n87" | "n87" | "ferrite" | "mnzn ferrite" => {
+                saturating_table(0.41, 148.3, 6.5, 0.10, 1000.0)
+            }
             // AISI 1018 low-carbon steel
             "1018 steel" | "1018" | "steel 1018" | "mild steel" => vec![
                 [0.0, 0.0],
@@ -254,22 +243,11 @@ impl BhCurve {
                 [100000.0, 2.18],
                 [200000.0, 2.31],
             ],
-            // 49Co-49Fe-2V high-saturation alloy (Permendur 49 / Hiperco 50)
-            "permendur 49" | "permendur" | "hiperco 50" => vec![
-                [0.0, 0.0],
-                [40.0, 0.25],
-                [80.0, 0.75],
-                [150.0, 1.35],
-                [300.0, 1.85],
-                [600.0, 2.10],
-                [1200.0, 2.22],
-                [2500.0, 2.29],
-                [5000.0, 2.34],
-                [10000.0, 2.38],
-                [25000.0, 2.43],
-                [100000.0, 2.54],
-                [300000.0, 2.80],
-            ],
+            // Fe-49Co-2V high-saturation soft magnetic alloy (Permendur-type class).
+            // Class-typical analytic curve, J_s about 2.4 T.
+            "fe-49co-2v alloy" | "permendur 49" | "permendur" | "fe-49co-2v" => {
+                saturating_table(1.90, 220.0, 3.4, 0.50, 1000.0)
+            }
             // Gray cast iron
             "cast iron" => vec![
                 [0.0, 0.0],
@@ -698,27 +676,27 @@ impl MagMaterial {
         match key.as_str() {
             "copper" | "cu" => Self::copper(),
             "aluminum" | "aluminium" | "al" => Self::aluminum(),
-            "silicon steel m19" | "m19" | "silicon steel" => Self {
-                name: "Silicon steel M19".into(),
-                bh: BhCurve::preset("Silicon steel M19"),
+            "non-oriented electrical steel (m19-class)" | "silicon steel m19" | "m19" | "silicon steel" | "non-oriented electrical steel" => Self {
+                name: "Non-oriented electrical steel (M19-class)".into(),
+                bh: BhCurve::preset("Non-oriented electrical steel (M19-class)"),
                 sigma: 2.13e6,
                 alpha_r: 0.002,
                 t_ref: 25.0,
                 k_stack: 0.95,
                 pm: None,
             },
-            "m270-35a" | "m270" => Self {
-                name: "M270-35A".into(),
-                bh: BhCurve::preset("M270-35A"),
+            "non-oriented electrical steel (0.35 mm)" | "m270-35a" | "m270" => Self {
+                name: "Non-oriented electrical steel (0.35 mm)".into(),
+                bh: BhCurve::preset("Non-oriented electrical steel (0.35 mm)"),
                 sigma: 1.92e6,
                 alpha_r: 0.002,
                 t_ref: 25.0,
                 k_stack: 0.96,
                 pm: None,
             },
-            "ferrite n87" | "n87" | "ferrite" => Self {
-                name: "Ferrite N87".into(),
-                bh: BhCurve::preset("Ferrite N87"),
+            "mnzn power ferrite" | "ferrite n87" | "n87" | "ferrite" | "mnzn ferrite" => Self {
+                name: "MnZn power ferrite".into(),
+                bh: BhCurve::preset("MnZn power ferrite"),
                 sigma: 0.5,
                 alpha_r: 0.0,
                 t_ref: 25.0,
@@ -734,9 +712,9 @@ impl MagMaterial {
                 k_stack: 1.0,
                 pm: None,
             },
-            "permendur 49" | "permendur" | "hiperco 50" => Self {
-                name: "Permendur 49".into(),
-                bh: BhCurve::preset("Permendur 49"),
+            "fe-49co-2v alloy" | "permendur 49" | "permendur" | "fe-49co-2v" => Self {
+                name: "Fe-49Co-2V alloy".into(),
+                bh: BhCurve::preset("Fe-49Co-2V alloy"),
                 sigma: 2.5e6,
                 alpha_r: 0.002,
                 t_ref: 25.0,

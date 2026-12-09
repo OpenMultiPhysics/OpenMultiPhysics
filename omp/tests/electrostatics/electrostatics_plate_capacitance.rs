@@ -1,7 +1,7 @@
 //! Parallel-plate capacitor (scalar Tetra 4_P field, static): with insulating side faces the field between
 //! the electrodes is uniform, E = V/d, which linear tetrahedra reproduce exactly on any mesh. So the
 //! capacitance from the residual charges is C = ε A / d, the electrode charges are ±C V and the stored
-//! energy is W = ½ C V², all to solver precision (docs/design/electrostatics.md, section 6).
+//! energy is W = ½ C V², all to solver precision.
 
 use crate::common::*;
 

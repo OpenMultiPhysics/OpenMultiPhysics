@@ -2,7 +2,7 @@
 //!   1. 0D reluctance network (`mag_core` + `mag_reluctance` + `mag_mmf` + `mag_ground`) solving
 //!      H_core(B) * l_c + (B * k_stack * A_c / (μ_0 * A_g)) * g = N * I
 //!      from the linear knee into deep saturation (MMF = 50, 250, 1000, 5000 A·turns).
-//!      Matches exact implicit scalar root using `BhCurve::preset("Silicon steel M19")` to < 1e-8.
+//!      Matches exact implicit scalar root using `BhCurve::preset("Non-oriented electrical steel (M19-class)")` to < 1e-8.
 //!   2. 2D planar (`mag_domain_2d`, `Tri6`) closed annular M19 core (R_1 = 0.04 m, R_2 = 0.05 m)
 //!      carrying coaxial central excitation (+N*I inside, -N*I outside). By Ampere's law on the
 //!      mean circle r = R_m = 0.045 m, H_θ(R_m) = N*I / (2π R_m) and B_θ(R_m) = B_M19(H_θ(R_m))
@@ -32,7 +32,7 @@ fn solve_0d_core_gap_b(bh: &BhCurve, l_c: f64, a_c: f64, k_stack: f64, g: f64, a
 fn nonlinear_bh_saturation_0d_and_2d() {
     // 1. 0D reluctance C-core across knee into deep saturation
     let (l_c, a_c, k_stack, g, a_g) = (0.20, 4e-4, 0.95, 5e-4, 4e-4);
-    let bh = BhCurve::preset("Silicon steel M19");
+    let bh = BhCurve::preset("Non-oriented electrical steel (M19-class)");
     for &mmf in &[50.0, 250.0, 1000.0, 5000.0] {
         let mut b = B::new("core_0d", "");
         let gnd = b.add("mag_ground", "MGND", 0.0, 0.0, &[]);
@@ -52,7 +52,7 @@ fn nonlinear_bh_saturation_0d_and_2d() {
                 ("length", n(l_c)),
                 ("area", n(a_c)),
                 ("k_stack", n(k_stack)),
-                ("material", ch("Silicon steel M19")),
+                ("material", ch("Non-oriented electrical steel (M19-class)")),
             ],
         );
         let gap = b.add(
@@ -107,7 +107,7 @@ fn nonlinear_bh_saturation_0d_and_2d() {
         MagInlineRegion {
             id: Some(1),
             name: "core".into(),
-            material: "Silicon steel M19".into(),
+            material: "Non-oriented electrical steel (M19-class)".into(),
             features: ann(r_i, r_o),
             sigma: None,
             j_src: None,

@@ -29,7 +29,7 @@ use super::fem2d::{
 };
 use super::fem3d_edge::{
     EdgeDirichletBc, EdgeDirichletComplexBc, EdgeGauge, EdgeHarmonicConfig, EdgeRegionSpec,
-    EdgeStaticConfig, EdgeTransientSolver, EdgeTransientStepConfig, force_mst_edge,
+    EdgeStaticConfig, EdgeTransientSolver, EdgeTransientStepConfig, edge_unit_load_dots, force_mst_edge,
     force_virtual_work_edge, lorentz_force_and_torque, recover_node_b_tet4, solve_edge_harmonic,
     solve_edge_static,
 };
@@ -711,6 +711,10 @@ struct FeWindingMeta {
     coil_len: f64,
     /// Unit-current solenoidal J_s [A/m² per A·turn] for 3D edge elements.
     edge_js_unit: Option<Vec<[f64; 3]>>,
+    /// Imposed current [A] of the last 3D (scalar or edge) solve.
+    solve_i: f64,
+    /// Flux linkage Ψ [Wb] of the last 3D edge solve: ∫ A·J_unit dV with the unit-current load of the winding.
+    edge_psi: f64,
     last_i: f64,
     prev_i: f64,
     last_psi: f64,
@@ -807,6 +811,8 @@ enum DomainSolver {
         materials: Vec<MagMaterial>,
         region_specs: Vec<EdgeRegionSpec>,
         gauge: EdgeGauge,
+        /// static Newton steps by CG + AMS (Regularized gauge only)
+        ams_cg: bool,
         dirichlet_a: Vec<EdgeDirichletBc>,
         transient: EdgeTransientSolver,
         last_b: Vec<[f64; 3]>,
@@ -842,6 +848,10 @@ struct FeDomain {
     last_core_loss_w: f64,
     last_inductance: Vec<Vec<f64>>,
     out_base: usize,
+    /// messages for the run log (drained by `MagRuntime::take_notes`)
+    notes: Vec<String>,
+    /// the CG + AMS fallback has been reported once
+    ams_fallback_noted: bool,
 }
 
 /// Complete magnetics runtime attached to `Built::mag`.
@@ -1284,6 +1294,9 @@ fn build_domain_mesh(
     }
 }
 
+/// Unit-current solenoidal current density of a Region / Mesh winding on the Tet4 edge mesh, `turns * polarity` times the
+/// divergence-free flow of the cut-plane potential (or, if that solve fails, the open-terminal potential along `axis`) through
+/// the coil elements. Returns an error naming why neither solve worked, so the caller can report it for the winding.
 fn build_solenoidal_coil_for_3d_region(
     mesh: &Mesh,
     edge_mesh: &EdgeMesh,
@@ -1292,20 +1305,20 @@ fn build_solenoidal_coil_for_3d_region(
     center: [f64; 3],
     turns: f64,
     polarity: f64,
-) -> Option<Vec<[f64; 3]>> {
+) -> Result<Vec<[f64; 3]>, String> {
     let reg_set: HashSet<u32> = region_ids.iter().copied().collect();
     let coil_elems: Vec<usize> = (0..mesh.elems.len())
         .filter(|&ei| reg_set.contains(&mesh.elem_region_of(ei)))
         .collect();
     if coil_elems.is_empty() {
-        return None;
+        return Err("no mesh element lies in the winding's region(s)".into());
     }
     let ax = unit3(axis);
     let hint = if ax[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let u = unit3(cross3(hint, ax));
     let v = cross3(ax, u);
     let gate = |cen: [f64; 3]| dot3(sub3(cen, center), u) > 0.0;
-    if let Ok(res) = solve_solenoidal_coil_cut(
+    let cut_err = match solve_solenoidal_coil_cut(
         mesh,
         edge_mesh,
         &coil_elems,
@@ -1315,8 +1328,9 @@ fn build_solenoidal_coil_for_3d_region(
         Some(&gate),
         turns * polarity,
     ) {
-        return Some(res.elem_js);
-    }
+        Ok(res) => return Ok(res.elem_js),
+        Err(e) => e,
+    };
 
     // Fallback: open-terminal Laplace solve along `ax` between extreme coil nodes
     let mut lo = f64::INFINITY;
@@ -1341,21 +1355,13 @@ fn build_solenoidal_coil_for_3d_region(
         .copied()
         .filter(|&nd| dot3(sub3(mesh.nodes[nd as usize], center), ax) >= hi - 0.05 * span)
         .collect();
-    if !inlet.is_empty()
-        && !outlet.is_empty()
-        && let Ok(res) = solve_solenoidal_coil_terminals(
-            mesh,
-            edge_mesh,
-            &coil_elems,
-            1.0,
-            &inlet,
-            &outlet,
-            turns * polarity,
-        )
-    {
-        return Some(res.elem_js);
+    if inlet.is_empty() || outlet.is_empty() {
+        return Err(format!("the cut-plane solve failed ({cut_err}) and the coil has no terminal nodes along the axis"));
     }
-    None
+    match solve_solenoidal_coil_terminals(mesh, edge_mesh, &coil_elems, 1.0, &inlet, &outlet, turns * polarity) {
+        Ok(res) => Ok(res.elem_js),
+        Err(e) => Err(format!("the cut-plane solve failed ({cut_err}) and so did the terminal solve ({e})")),
+    }
 }
 
 // ===================================================================================================
@@ -2002,6 +2008,8 @@ pub fn build(
                 r_outer: cp.num("r_outer").unwrap_or(0.06),
                 coil_len: cp.num("coil_len").unwrap_or(0.02),
                 edge_js_unit: None,
+                solve_i: 0.0,
+                edge_psi: 0.0,
                 last_i: 0.0,
                 prev_i: 0.0,
                 last_psi: 0.0,
@@ -2136,13 +2144,15 @@ pub fn build(
                 ("|B|", "T"),
                 ("|H|", "A/m"),
                 ("Jz", "A/m²"),
+                // Planar: A_z [Wb/m]. Axisymmetric: flux function r·A_phi = Psi / (2 pi) [Wb] (see `sample_domain_probe`).
+                ("Az", if is_axi { "Wb" } else { "Wb/m" }),
                 ("signal", "-"),
             ] {
                 let idx = out.len();
                 out.push(0.0);
                 cx.add_channel(&ch.name, lbl, unit, Probe::Mag(idx));
             }
-            signal_channels.insert(ch.name.clone(), out_base + 6);
+            signal_channels.insert(ch.name.clone(), out_base + 7);
             probes.push(FeProbeMeta {
                 comp_name: ch.name.clone(),
                 pos: cp.vec3("pos").unwrap_or([0.0; 3]),
@@ -2167,6 +2177,7 @@ pub fn build(
         }
 
         // Construct tier-specific solver
+        let mut build_notes: Vec<String> = Vec::new();
         let solver = if is_axi {
             let mut axi = AxiModel::new(mesh.clone())?;
             for (i, mat) in materials.iter().enumerate() {
@@ -2551,6 +2562,7 @@ pub fn build(
                     "Tree-cotree + reg" => EdgeGauge::TreeCotreePlusReg { eps_rel: 1e-6 },
                     _ => EdgeGauge::TreeCotree,
                 };
+                let ams_cg = matches!(gauge, EdgeGauge::Regularized { .. }) && p.choice("edge_linear") == "CG + AMS";
                 let dirichlet_a = if p.choice("air_bc").starts_with("Dirichlet") {
                     edge_mesh
                         .boundary_edges
@@ -2562,9 +2574,17 @@ pub fn build(
                     vec![]
                 };
                 for w in windings.iter_mut() {
+                    if w.coil_shape != "Region / Mesh" && !w.coil_shape.is_empty() {
+                        build_notes.push(format!(
+                            "{}: winding '{}' has the analytic coil shape '{}', a Biot-Savart source of the scalar potential solver; \
+                             the edge solver drives only Region / Mesh windings, so this winding carries no current",
+                            dom_comp.name, w.comp_name, w.coil_shape
+                        ));
+                        continue;
+                    }
                     let mut all_r = w.regions.clone();
                     all_r.extend_from_slice(&w.return_regions);
-                    w.edge_js_unit = build_solenoidal_coil_for_3d_region(
+                    match build_solenoidal_coil_for_3d_region(
                         &mesh,
                         &edge_mesh,
                         &all_r,
@@ -2572,7 +2592,13 @@ pub fn build(
                         w.center,
                         w.turns,
                         w.polarity,
-                    );
+                    ) {
+                        Ok(js) => w.edge_js_unit = Some(js),
+                        Err(e) => build_notes.push(format!(
+                            "{}: winding '{}' has no current density, its field is zero: {e}",
+                            dom_comp.name, w.comp_name
+                        )),
+                    }
                 }
                 let transient = EdgeTransientSolver::new(edge_mesh.n_edges(), mesh.nodes.len());
                 DomainSolver::Edge3D {
@@ -2581,6 +2607,7 @@ pub fn build(
                     materials,
                     region_specs,
                     gauge,
+                    ams_cg,
                     dirichlet_a,
                     transient,
                     last_b: vec![],
@@ -2595,6 +2622,16 @@ pub fn build(
                 }
             }
         };
+
+        if matches!(solver, DomainSolver::Scalar3D { .. }) {
+            for w in windings.iter().filter(|w| w.coil_shape == "Region / Mesh" || w.coil_shape.is_empty()) {
+                build_notes.push(format!(
+                    "{}: winding '{}' is a Region / Mesh winding, which needs the edge (vector potential) formulation in 3D; \
+                     the scalar potential solver drives only Circular loop, Coaxial solenoid and Rect loop windings, so this winding carries no current",
+                    dom_comp.name, w.comp_name
+                ));
+            }
+        }
 
         domains.push(FeDomain {
             comp_id: dom_comp.id,
@@ -2614,6 +2651,8 @@ pub fn build(
             last_core_loss_w: 0.0,
             last_inductance: vec![],
             out_base: dom_out_base,
+            notes: build_notes,
+            ams_fallback_noted: false,
         });
     }
 
@@ -2808,6 +2847,12 @@ impl MagRuntime {
     }
 
     /// Solves magnetostatic equilibrium at time `t` (used at t = 0 and in `Built::do_static`).
+    /// Messages of the FE domain solves for the run log since the last call (e.g. the CG + AMS fallback to the
+    /// direct solver).
+    pub fn take_notes(&mut self) -> Vec<String> {
+        self.domains.iter_mut().flat_map(|d| std::mem::take(&mut d.notes)).collect()
+    }
+
     pub fn solve_static(&mut self, t: f64) -> Result<(), String> {
         self.last_t = t;
         for isl in &mut self.islands {
@@ -3054,6 +3099,9 @@ impl MagRuntime {
                     cfg.pm_dir_fn = Some(&pm_cb);
                 }
                 *last_sol = solve_scalar_3d(mesh, materials, &cfg)?;
+                for (wi, w) in dom.windings.iter_mut().enumerate() {
+                    w.solve_i = w_cur.get(wi).copied().unwrap_or(0.0);
+                }
             }
             DomainSolver::Edge3D {
                 mesh,
@@ -3061,6 +3109,7 @@ impl MagRuntime {
                 materials,
                 region_specs,
                 gauge,
+                ams_cg,
                 dirichlet_a,
                 last_b,
                 last_h,
@@ -3084,9 +3133,22 @@ impl MagRuntime {
                 }
                 let mut cfg = EdgeStaticConfig::new(region_specs);
                 cfg.gauge = *gauge;
+                cfg.ams_cg = *ams_cg;
                 cfg.dirichlet_a = dirichlet_a;
                 cfg.elem_js = Some(&elem_js);
                 let res = solve_edge_static(mesh, edge_mesh, materials, &cfg)?;
+                let unit_js: Vec<Option<&[[f64; 3]]>> = dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
+                let psi = edge_unit_load_dots(mesh, edge_mesh, materials, region_specs, &unit_js, &res.a_edge)?;
+                for (wi, w) in dom.windings.iter_mut().enumerate() {
+                    w.solve_i = w_cur.get(wi).copied().unwrap_or(0.0);
+                    w.edge_psi = psi[wi];
+                }
+                if let Some(n) = &res.linear_note
+                    && !dom.ams_fallback_noted
+                {
+                    dom.ams_fallback_noted = true;
+                    dom.notes.push(format!("{}: {n}", dom.comp_name));
+                }
                 *last_b = res.elem_b;
                 *last_h = res.elem_h;
                 *last_je = elem_js;
@@ -3474,6 +3536,12 @@ impl MagRuntime {
                             cfg.dirichlet_a = dirichlet_a;
                             cfg.elem_js = Some(&elem_js);
                             let st = transient.step(mesh, edge_mesh, materials, &cfg)?;
+                            let unit_js: Vec<Option<&[[f64; 3]]>> = dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
+                            let psi = edge_unit_load_dots(mesh, edge_mesh, materials, region_specs, &unit_js, &st.a_edge)?;
+                            for (wi, w) in dom.windings.iter_mut().enumerate() {
+                                w.solve_i = w_cur[wi];
+                                w.edge_psi = psi[wi];
+                            }
                             *last_b = st.elem_b;
                             *last_h = st.elem_h;
                             *last_je = st.elem_je;
@@ -3800,6 +3868,7 @@ impl MagRuntime {
             self.out[dom.out_base + 3] = eddy_w;
             self.out[dom.out_base + 4] = dom.last_core_loss_w;
 
+            let n_active_3d = dom.windings.iter().filter(|x| x.solve_i != 0.0).count();
             for w in &dom.windings {
                 let (cur, volt, psi, cu) = match &dom.solver {
                     DomainSolver::Planar { last_sol, .. } => (
@@ -3823,14 +3892,32 @@ impl MagRuntime {
                         last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
                         last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0),
                     ),
-                    _ => (0.0, 0.0, 0.0, 0.0),
+                    // 3D scalar potential: the imposed current; Ψ = 2W / I when this is the only current-carrying winding of a
+                    // linear problem without magnets (W is the total field energy, so W = ½ L I² and Ψ = L I). Otherwise Ψ is
+                    // not separable from the stored energy and reads 0.
+                    DomainSolver::Scalar3D { materials, last_sol, .. } => {
+                        let separable = n_active_3d == 1
+                            && w.solve_i != 0.0
+                            && dom.magnets.is_empty()
+                            && materials.iter().all(|m| m.bh.is_linear());
+                        let psi = if separable { 2.0 * last_sol.energy / w.solve_i } else { 0.0 };
+                        (w.solve_i, 0.0, psi, 0.0)
+                    }
+                    // 3D edge elements: the imposed current and Ψ = ∫ A·J_unit dV from the edge solution
+                    DomainSolver::Edge3D { .. } => (w.solve_i, 0.0, w.edge_psi, 0.0),
                 };
-                let l_self = dom
-                    .last_inductance
-                    .get(w.winding_idx)
-                    .and_then(|r| r.get(w.winding_idx))
-                    .copied()
-                    .unwrap_or(w.l_end);
+                let l_3d = (matches!(dom.solver, DomainSolver::Scalar3D { .. } | DomainSolver::Edge3D { .. })
+                    && n_active_3d == 1
+                    && w.solve_i != 0.0
+                    && psi != 0.0)
+                    .then(|| psi / w.solve_i);
+                let l_self = l_3d.unwrap_or_else(|| {
+                    dom.last_inductance
+                        .get(w.winding_idx)
+                        .and_then(|r| r.get(w.winding_idx))
+                        .copied()
+                        .unwrap_or(w.l_end)
+                });
                 let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
                 let r_eff = (r_base * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05)).max(1e-6);
                 self.out[w.out_base] = cur;
@@ -3929,7 +4016,7 @@ impl MagRuntime {
             }
 
             for pr in &dom.probes {
-                let (b, h_mag, jz) = sample_domain_probe(&dom.solver, pr);
+                let (b, h_mag, jz, az) = sample_domain_probe(&dom.solver, pr);
                 let b_mag = norm3(b);
                 let sig_val = match pr.component.as_str() {
                     "Bx" => b[0],
@@ -3937,6 +4024,7 @@ impl MagRuntime {
                     "Bz" => b[2],
                     "|H|" => h_mag,
                     "Jz" => jz,
+                    "Az" => az,
                     _ => b_mag,
                 };
                 self.out[pr.out_base] = b[0];
@@ -3945,7 +4033,8 @@ impl MagRuntime {
                 self.out[pr.out_base + 3] = b_mag;
                 self.out[pr.out_base + 4] = h_mag;
                 self.out[pr.out_base + 5] = jz;
-                self.out[pr.out_base + 6] = sig_val;
+                self.out[pr.out_base + 6] = az;
+                self.out[pr.out_base + 7] = sig_val;
             }
         }
     }
@@ -5243,6 +5332,9 @@ pub struct MagProbeSummary {
     pub peak_b_mag_t: f64,
     pub h_mag_am: f64,
     pub jz_am2: f64,
+    /// Potential channel 'Az': A_z [Wb/m] in a planar domain, r·A_phi [Wb] in an axisymmetric one (0 in 3D domains).
+    #[serde(default)]
+    pub az: f64,
 }
 
 /// Summary of a permanent-magnet region (`mag_magnet` or 0D `mag_pm`).
@@ -5771,6 +5863,7 @@ pub fn summarize_case_result(
                     peak_b_mag_t: pk("|B|"),
                     h_mag_am: get("|H|"),
                     jz_am2: get("Jz"),
+                    az: get("Az"),
                 });
             }
         }
@@ -5851,29 +5944,37 @@ fn infer_airgap_radii(model: &Fem2dModel, air_rids: &[u32], center: [f64; 2]) ->
     }
 }
 
-fn sample_domain_probe(solver: &DomainSolver, pr: &FeProbeMeta) -> ([f64; 3], f64, f64) {
+/// Samples `(B [T], |H| [A/m], J_out_of_plane [A/m²], potential)` at the probe point.
+///
+/// The potential is interpolated with the element shape functions of the solution field:
+/// * planar domains: out-of-plane vector potential A_z [Wb/m] (B = curl(A_z e_z) = (dA_z/dy, -dA_z/dx));
+/// * axisymmetric domains: flux function r·A_phi [Wb] = Psi(r, z) / (2 pi), the nodal unknown of the solver
+///   (B_r = -(1/r) d(rA_phi)/dz, B_z = (1/r) d(rA_phi)/dr); its contours are the flux lines and the difference of two
+///   values times 2 pi is the flux through the annulus between them;
+/// * 3D domains: not defined (gauge-dependent edge circulations), 0.0 here; the model check rejects an 'Az' probe there.
+fn sample_domain_probe(solver: &DomainSolver, pr: &FeProbeMeta) -> ([f64; 3], f64, f64, f64) {
     match solver {
         DomainSolver::Planar { model, last_sol, .. } => {
             if let Some(s) = model.eval_field_at(last_sol, [pr.pos[0], pr.pos[1]]) {
-                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz, s.az)
             } else {
-                ([0.0; 3], 0.0, 0.0)
+                ([0.0; 3], 0.0, 0.0, 0.0)
             }
         }
         DomainSolver::PlanarSliding { model, last_stator, last_rotor, .. } => {
             if let Some(s) = model.stator.eval_field_at(last_stator, [pr.pos[0], pr.pos[1]]) {
-                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz, s.az)
             } else if let Some(s) = model.rotor.eval_field_at(last_rotor, [pr.pos[0], pr.pos[1]]) {
-                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz)
+                ([s.b[0], s.b[1], 0.0], s.h[0].hypot(s.h[1]), s.jz, s.az)
             } else {
-                ([0.0; 3], 0.0, 0.0)
+                ([0.0; 3], 0.0, 0.0, 0.0)
             }
         }
         DomainSolver::Axi { model, last_sol, .. } => {
             if let Some(s) = model.eval_field_at(last_sol, [pr.pos[0], pr.pos[1]]) {
-                ([s.b[0], 0.0, s.b[1]], s.h[0].hypot(s.h[1]), s.j_phi)
+                ([s.b[0], 0.0, s.b[1]], s.h[0].hypot(s.h[1]), s.j_phi, s.u)
             } else {
-                ([0.0; 3], 0.0, 0.0)
+                ([0.0; 3], 0.0, 0.0, 0.0)
             }
         }
         DomainSolver::Scalar3D { mesh, last_sol, .. } => {
@@ -5896,9 +5997,9 @@ fn sample_domain_probe(solver: &DomainSolver, pr: &FeProbeMeta) -> ([f64; 3], f6
             if let Some(ei) = best_ei {
                 let b = last_sol.elem_b.get(ei).copied().unwrap_or([0.0; 3]);
                 let h = last_sol.elem_h.get(ei).copied().unwrap_or([0.0; 3]);
-                (b, norm3(h), 0.0)
+                (b, norm3(h), 0.0, 0.0)
             } else {
-                ([0.0; 3], 0.0, 0.0)
+                ([0.0; 3], 0.0, 0.0, 0.0)
             }
         }
         DomainSolver::Edge3D { mesh, last_b, last_h, last_je, .. } => {
@@ -5922,9 +6023,9 @@ fn sample_domain_probe(solver: &DomainSolver, pr: &FeProbeMeta) -> ([f64; 3], f6
                 let b = last_b.get(ei).copied().unwrap_or([0.0; 3]);
                 let h = last_h.get(ei).copied().unwrap_or([0.0; 3]);
                 let j = last_je.get(ei).copied().unwrap_or([0.0; 3]);
-                (b, norm3(h), j[2])
+                (b, norm3(h), j[2], 0.0)
             } else {
-                ([0.0; 3], 0.0, 0.0)
+                ([0.0; 3], 0.0, 0.0, 0.0)
             }
         }
     }
@@ -6198,6 +6299,32 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             "3D H(curl) edge elements currently require Tet4 elements (Tet10 is supported by Scalar potential)".into(),
                         );
                     }
+                    // The two 3D solvers drive different winding shapes; the other shape would carry no current at all.
+                    for k in kids.iter().filter(|k| k.kind == "mag_winding") {
+                        let shape = P { comp: k, project: p, case: 0 }.choice("coil_shape");
+                        let region_winding = shape == "Region / Mesh" || shape.is_empty();
+                        if !solver_choice.starts_with("Edge") && region_winding {
+                            err(
+                                out,
+                                Some(k.id),
+                                format!(
+                                    "winding '{}' is a Region / Mesh winding; Region / Mesh windings need the edge (vector potential) formulation in 3D \
+                                     (set '3D solver' of '{}' to 'Edge elements (H(curl) A-V)', or use a Circular loop / Coaxial solenoid / Rect loop shape)",
+                                    k.name, c.name
+                                ),
+                            );
+                        } else if solver_choice.starts_with("Edge") && !region_winding {
+                            err(
+                                out,
+                                Some(k.id),
+                                format!(
+                                    "winding '{}' has the analytic coil shape '{shape}', a Biot-Savart source of the scalar potential solver; \
+                                     the edge solver drives only Region / Mesh windings (set the shape to 'Region / Mesh')",
+                                    k.name
+                                ),
+                            );
+                        }
+                    }
                     if p.study.kind == StudyKind::Frequency && !solver_choice.starts_with("Edge") {
                         warn(
                             out,
@@ -6308,6 +6435,20 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 crate::model::fmt_sci(0.5 * delta)
                             ),
                         );
+                    }
+                }
+
+                // Potential probe: A_z is defined only in 2D planar and axisymmetric domains
+                if c.kind == "mag_domain_3d" {
+                    for k in kids.iter().filter(|k| k.kind == "mag_field_probe") {
+                        let pq = P { comp: k, project: p, case: 0 };
+                        if pq.choice("component") == "Az" {
+                            err(
+                                out,
+                                Some(k.id),
+                                "probe component 'Az' (vector potential) is defined only in 2D planar and axisymmetric magnetic domains: the 3D formulations have no unique A_z (the scalar-potential solver has no A, the edge solver's A depends on the gauge). Use Bx / By / Bz / |B| / |H| here".into(),
+                            );
+                        }
                     }
                 }
 

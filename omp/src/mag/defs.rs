@@ -19,11 +19,11 @@ pub const MMF_MODES: &[&str] = &["Electrical winding", "Imposed MMF"];
 pub const REL_MODELS: &[&str] = &["Geometry", "Direct reluctance"];
 pub const FRINGING_MODELS: &[&str] = &["Square pole", "McLyman", "Carter"];
 pub const CORE_PRESETS: &[&str] = &[
-    "Silicon steel M19",
-    "M270-35A",
-    "Ferrite N87",
+    "Non-oriented electrical steel (M19-class)",
+    "Non-oriented electrical steel (0.35 mm)",
+    "MnZn power ferrite",
     "1018 Steel",
-    "Permendur 49",
+    "Fe-49Co-2V alloy",
     "Cast iron",
     "Custom",
 ];
@@ -36,6 +36,8 @@ pub const AIR_BCS_2D: &[&str] = &["Dirichlet A=0", "Kelvin far-field"];
 pub const AIR_BCS_3D: &[&str] = &["Dirichlet (grounded)", "Natural (Neumann)"];
 pub const SOLVERS_3D: &[&str] = &["Scalar potential (φ_m/φ_r)", "Edge elements (H(curl) A-V)"];
 pub const GAUGES_3D: &[&str] = &["Tree-cotree", "Regularized", "Tree-cotree + reg"];
+/// Linear solvers of the 3D edge-element static solve (Regularized gauge).
+pub const EDGE_LINEAR_3D: &[&str] = &["Direct (Cholesky / LU)", "CG + AMS"];
 pub const WINDING_TYPES: &[&str] = &["Stranded", "Solid conductor"];
 pub const COIL_SHAPES_3D: &[&str] = &["Region / Mesh", "Circular loop", "Coaxial solenoid", "Rect loop"];
 pub const DIR_MODES: &[&str] = &["Uniform", "Radial", "Halbach"];
@@ -363,6 +365,15 @@ pub fn defs() -> Vec<CompDef> {
             num("size", "Target element size", "Mesh", "m", 0.01),
             choice("gauge", "Edge gauge", "Solver", GAUGES_3D, GAUGES_3D[0])
                 .when("solver", &["Edge elements (H(curl) A-V)"]),
+            choice("edge_linear", "Edge linear solver", "Solver", EDGE_LINEAR_3D, EDGE_LINEAR_3D[0])
+                .when("solver", &["Edge elements (H(curl) A-V)"])
+                .when("gauge", &["Regularized"])
+                .help(
+                    "Linear solver of the static Newton steps with the Regularized gauge. Direct (Cholesky / LU): sparse factorization (default). \
+                     CG + AMS: conjugate gradients preconditioned by the auxiliary-space Maxwell solver (Hiptmair-Xu), memory linear in the edges, \
+                     meant for large Regularized-gauge models where the factorization runs out of memory or time. Not yet benchmarked at the small \
+                     regularization used here (1e-6); when CG does not converge, the step falls back to the direct solver and the log says so.",
+                ),
             choice("air_bc", "Outer boundary", "Boundary", AIR_BCS_3D, AIR_BCS_3D[0]),
             num("freq", "Harmonic frequency", "Solver", "Hz", 50.0)
                 .when("formulation", &["Time-harmonic (MQS)"]),
@@ -402,11 +413,11 @@ pub fn defs() -> Vec<CompDef> {
             num("ac_mag", "AC current magnitude", "AC analysis", "A", 1.0).when("@study", FREQ_STUDY),
             num("ac_phase", "AC phase", "AC analysis", "deg", 0.0).when("@study", FREQ_STUDY),
             choice("coil_shape", "3D Biot-Savart shape", "3D Coil", COIL_SHAPES_3D, COIL_SHAPES_3D[0])
-                .help("For 3D scalar φ_r / two-potential or cut-plane 3D edge coils: analytic circular loop, coaxial solenoid, or rectangular loop."),
+                .help("Region / Mesh: the winding's region(s) carry a solenoidal current (cut-plane potential), which only the 3D edge solver (H(curl)) drives. Circular loop, Coaxial solenoid, Rect loop: analytic Biot-Savart sources, which only the 3D scalar potential solver (φ_r / two-potential) drives. A winding whose shape does not match the 3D solver carries no current and is reported as a model error."),
             vec3("center", "Coil center", "3D Coil", "m", [0.0, 0.0, 0.0])
-                .when("coil_shape", &["Circular loop", "Coaxial solenoid", "Rect loop"]),
+                .help("Analytic shapes: center of the loop or solenoid. Region / Mesh: a point on the cut plane through which the coil current is imposed (the plane contains the axis)."),
             vec3("axis", "Coil axis / normal", "3D Coil", "-", [0.0, 0.0, 1.0])
-                .when("coil_shape", &["Circular loop", "Coaxial solenoid", "Rect loop"]),
+                .help("Analytic shapes: coil axis (loop normal). Region / Mesh: axis the current circulates around; the cut plane contains it."),
             num("radius", "Inner / loop radius", "3D Coil", "m", 0.05)
                 .when("coil_shape", &["Circular loop", "Coaxial solenoid", "Rect loop"]),
             num("r_outer", "Outer radius / span v", "3D Coil", "m", 0.06)
@@ -471,7 +482,7 @@ pub fn defs() -> Vec<CompDef> {
         Dim::D2,
         &[Dim::D3],
         "⌖",
-        "Samples magnetic field quantities (B_x, B_y, B_z, |B|, |H|, A_z, J_z) at a point or spherical/circular average inside a 2D, axisymmetric, or 3D magnetic domain. Optional signal output feeds Control blocks (ctl_pid). Channels: Bx, By, Bz, |B|, |H|, Jz, signal.",
+        "Samples magnetic field quantities (B_x, B_y, B_z, |B|, |H|, A_z, J_z) at a point or spherical/circular average inside a 2D, axisymmetric, or 3D magnetic domain. Optional signal output feeds Control blocks (ctl_pid). Az is the out-of-plane vector potential A_z [Wb/m] in a 2D planar domain and the flux function r·A_φ [Wb] (= flux / 2π) in an axisymmetric one; it is not defined in 3D domains (model-check error). Channels: Bx, By, Bz, |B|, |H|, Jz, Az, signal.",
         vec![
             mag("domain", Side::Left),
             sig("out", Side::Top),

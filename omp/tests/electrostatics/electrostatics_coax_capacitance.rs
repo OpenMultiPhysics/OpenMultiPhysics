@@ -1,8 +1,8 @@
 //! Coaxial capacitor (scalar Tetra 4_P field, static): a tube between r = a (inner conductor, 1 V) and r = b
 //! (outer conductor, grounded), insulating end faces. The field is radial, so the capacitance of the length L is
 //! C = 2π ε L / ln(b/a) and the field at the inner conductor E(a) = V / (a ln(b/a)) (e.g. Jackson, Classical
-//! Electrodynamics, ch. 1). The residual charge converges at second order in h (prototype: +0.53 % with 8 radial
-//! layers, docs/design/electrostatics.md section 6.1); the facets of the circles lie on the exact surfaces. The
+//! Electrodynamics, ch. 1). The residual charge converges at second order in h (independent Python replica: +0.53 % with
+//! 8 radial layers); the facets of the circles lie on the exact surfaces. The
 //! field is checked by its volume mean (3 %: piecewise-constant element gradients, faceted circles), not by its
 //! maximum, which does not converge at the vertices of the faceted inner conductor.
 

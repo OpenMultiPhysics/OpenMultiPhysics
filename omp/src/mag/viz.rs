@@ -512,7 +512,7 @@ pub fn build_mag_net_layout(project: &crate::model::Project) -> Option<MagNetLay
     if layout.comps.is_empty() {
         return None;
     }
-    let map_paths = crate::demos::layout_flow::conn_paths(project);
+    let map_paths = crate::layout_flow::conn_paths(project);
     for (ci, con) in project.connections.iter().enumerate() {
         let ka = (con.a.comp, con.a.interface.clone());
         let kb = (con.b.comp, con.b.interface.clone());

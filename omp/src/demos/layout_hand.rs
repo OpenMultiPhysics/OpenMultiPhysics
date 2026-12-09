@@ -187,6 +187,23 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Cout", 1540.0, 300.0).at("Vout", 1540.0, 130.0).at("GND_out", 1540.0, 480.0);
             h.at("Rbat", 1740.0, 300.0).at("Battery", 1940.0, 300.0).at("Load", 1740.0, 300.0);
         }
+        "el_sst_ev_dcfc" | "el_sst_ev_dcfc_load_step" | "opt_sst_dab_design" | "opt_sst_afe_filter" => {
+            for (k, ph) in ["A", "B", "C"].iter().enumerate() {
+                let y = 130.0 + 170.0 * k as f32;
+                h.at(&format!("Grid{ph}"), 0.0, y).at(&format!("Lboost{ph}"), 230.0, y);
+            }
+            h.at("AFE", 480.0, 300.0).size("AFE", 120.0, 110.0);
+            h.at("AFE_Ctrl", 480.0, 60.0).size("AFE_Ctrl", 110.0, 64.0);
+            h.at("Cdc", 720.0, 130.0).at("Vlink", 870.0, 130.0).at("GND_grid", 720.0, -30.0);
+            h.at("HB1", 720.0, 300.0).size("HB1", 110.0, 88.0);
+            h.at("Lk", 930.0, 300.0);
+            h.at("HFT", 1130.0, 300.0).size("HFT", 104.0, 84.0);
+            h.at("Lm", 1130.0, 130.0).size("Lm", 104.0, 60.0);
+            h.at("HB2", 1330.0, 300.0).size("HB2", 110.0, 88.0);
+            h.at("DAB_Ctrl", 1030.0, 50.0).size("DAB_Ctrl", 110.0, 64.0);
+            h.at("Cout", 1540.0, 300.0).at("Vout", 1540.0, 130.0).at("GND_out", 1540.0, 480.0);
+            h.at("Iout", 1740.0, 300.0).at("Rbat", 1940.0, 300.0).at("Load", 1940.0, 300.0).at("Battery", 2140.0, 300.0);
+        }
         "opt_ev_charger_dab" => {
             for (k, ph) in ["A", "B", "C"].iter().enumerate() {
                 let y = 120.0 + 220.0 * k as f32;

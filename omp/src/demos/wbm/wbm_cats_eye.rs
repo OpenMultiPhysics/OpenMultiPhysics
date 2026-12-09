@@ -1,4 +1,4 @@
-//! Original WBM application example 'Cat's eye scattering (Bergen §4.3.4)', built on the model map from acoustic components.
+//! WBM application example 'Cat's eye scattering' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 4.3.4; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::geom::{GeomDim, GeomOp, GeometryAsset};

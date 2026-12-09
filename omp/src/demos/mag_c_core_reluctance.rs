@@ -49,7 +49,7 @@ pub fn build() -> Project {
             ("length", n(0.24)),
             ("area", n(4e-4)),
             ("k_stack", n(0.95)),
-            ("material", ch("Silicon steel M19")),
+            ("material", ch("Non-oriented electrical steel (M19-class)")),
             ("loss_model", ch("Bertotti")),
         ],
     );

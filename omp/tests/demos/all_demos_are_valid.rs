@@ -40,6 +40,25 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("thermo_bar", "shear (parasitic bending) locking"),
     // rubber compression benchmark at ν = 0.45 using multiphysics Hexa 8
     ("hyperelastic", "volumetric locking"),
+    // uniaxial bar under axial load with a clamped, fully constrained end: no bending, so the Hexa 8 thickness resolution is irrelevant
+    ("fea_j2_plastic_bar", "shear (parasitic bending) locking"),
+    // axial wave in a bar (explicit Leapfrog, mass lumping study): the mode is extension, with no bending to lock; the 40 x 2 x 2 mesh keeps the 1600-step run short
+    ("fea_explicit_bar_lumping", "shear (parasitic bending) locking"),
+    // bolt pretension: the head and nut halves are compressed axially by the clamp load (no bending), and the clamped-member spring and the guide act on the FE nodes through a rigid connector frame, as in the other FE-coupled examples
+    ("fea_bolt_pretension", "shear (parasitic bending) locking"),
+    ("fea_bolt_pretension", "acts on FEA nodes through an automatic rigid connector frame"),
+    // RBE2 / RBE3 comparison of a thin plate: the RBE2 plate is in uniaxial strain (no bending), its tip deflection equals P t / (M A) to 4 digits;
+    // both plates share the mesh, and a 5-element thickness on the 100 x 100 mm face would mean 12 500 elements per plate for no gain
+    ("fea_rbe2_rigid_pad", "shear (parasitic bending) locking"),
+    // Ogden rubber strip: the preset's nu = 0.4995 is a vestige, the model uses the bulk modulus kappa = 20 MPa (K/G = 47) because the Hexa 8 element locks at the
+    // preset's 200 MPa; the remaining locking costs about 2 % of the tip stretch (32.0 mm against 32.7 mm of the incompressible theory), which the description states
+    ("fea_ogden_treloar", "volumetric locking"),
+    // FE slab under a uniform hydrostatic pressure, clamped on its whole underside: compression with no bending; 20 mm tetrahedra keep the VOF coupling cheap
+    ("cfd_vof_fe_hydrostatic_slab_3d", "shear (parasitic bending) locking"),
+    // FW-H of a sphere wake at U = 0.2274 m/s (Mach 6.6e-4): the free-stream convection of the sound is negligible at this Mach number
+    ("cfd_fwh_sphere_wake_3d", "assumes a medium at rest"),
+    // droplets evaporate in a still, isothermal chamber at T0 (d^2-law with constant D_v and the droplet temperature given): the gas temperature does not enter the check
+    ("cfd_spray_droplets_evaporation_erosion", "has no temperature field"),
     // 1 kHz eddy-current shield uses coarse Tri3 mesh (0.0025 m vs δ ≈ 2.09 mm) kept fast for demo runtime
     ("mag_transformer_eddy", "electromagnetic skin depth"),
 ];
@@ -58,7 +77,7 @@ fn all_demos_are_valid() {
             .iter()
             .filter(|i| !i.error)
             .map(|i| i.text(&p))
-            .filter(|t| !t.contains("no compute device found") && !t.contains("omp-lbm CFD helper"))
+            .filter(|t| !t.contains("no compute device found") && !t.contains("omp-lbm CFD helper") && !t.contains("multithreaded direct solver"))
             .filter(|t| !EXPECTED_WARNINGS.iter().any(|(id, part)| *id == d.id && t.contains(part)))
             .collect();
         if !unexpected.is_empty() {

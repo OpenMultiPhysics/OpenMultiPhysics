@@ -6,7 +6,7 @@ use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Valu
 
 /// Permittivity of vacuum [F/m].
 const E0: f64 = 8.8541878128e-12;
-/// Relaxation time of the two-material case (Maxwell–Wagner, section 3.3 of docs/design/electrostatics.md) [s].
+/// Relaxation time of the two-material case (Maxwell–Wagner interfacial relaxation: Haus & Melcher, Electromagnetic Fields and Energy, 1989, sec. 7.9) [s].
 const TAU_MW: f64 = 0.25;
 
 /// Volume region (all nodes inside the box, not only surface nodes): elements of space charge and materials.

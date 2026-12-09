@@ -8,11 +8,11 @@ use std::collections::HashSet;
 /// Problem types (second tier of the example browser). A new topic is added here on purpose, so that
 /// a typo does not create a group of its own.
 const TOPICS: &[&str] = &[
-    "Acoustics (WBM)", "Applications", "Combustion", "Contact", "Convective heat transfer", "Electrical circuits", "Electrical drives", "Electrostatics",
+    "Acoustics", "Acoustics (WBM)", "Applications", "Combustion", "Composites", "Contact", "Control systems", "Convective heat transfer", "Electrical circuits", "Electrical drives", "Electrostatics",
     "Engines", "Equilibrium", "Exhaust acoustics", "FEA beams", "FEA shells", "FEA solids", "Flames", "Flow past bodies", "Fluid–structure interaction",
-    "Free surface and particles", "Frequency response", "Gas dynamics", "Heat transfer", "Ignition", "Joints", "Magnetics", "Mechanisms", "Modal", "Peridynamics", "Power-train",
-    "Propellers and rotors", "Propulsion", "Reactive heat transfer", "Reactors", "Refrigeration", "Robotics", "Semiconductors", "Springs", "Thermo-elastic",
-    "Thermodynamic properties", "Transport properties", "Vehicle",
+    "Free surface and particles", "Frequency response", "Gas dynamics", "Heat transfer", "Hydraulics", "Ignition", "Internal flow (finite volume)", "Joints", "Magnetics", "Mechanisms", "Modal", "Peridynamics", "Power-train",
+    "Propellers and rotors", "Propulsion", "Reactive heat transfer", "Reactors", "Refrigeration", "Reliability & fatigue", "Robotics", "Semiconductors", "Springs", "Thermo-elastic",
+    "Thermodynamic properties", "Transport properties", "Vehicle", "Vibro-acoustics",
 ];
 
 #[test]

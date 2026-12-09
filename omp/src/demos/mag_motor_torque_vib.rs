@@ -69,7 +69,7 @@ pub fn build() -> Project {
     // Painter's order: stator background -> stator iron -> slots -> rotor air -> rotor PM -> rotor iron
     let regions = vec![
         reg("stator_air", "Air", vec![circle(0.072)]),
-        reg("stator_core", "Silicon steel M19", stator_feats),
+        reg("stator_core", "Non-oriented electrical steel (M19-class)", stator_feats),
         reg("a_go", "Air", slot_feat(-30.0)),
         reg("a_ret", "Air", slot_feat(30.0)),
         reg("c_go", "Air", slot_feat(90.0)),
@@ -92,7 +92,7 @@ pub fn build() -> Project {
                 },
             ],
         ),
-        reg("rotor_core", "Silicon steel M19", vec![circle(0.024)]),
+        reg("rotor_core", "Non-oriented electrical steel (M19-class)", vec![circle(0.024)]),
     ];
 
     let dom = b.add(

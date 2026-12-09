@@ -1,4 +1,4 @@
-//! Original WBM application example 'Bass-reflex loudspeaker (thesis §6.4)', built on the model map from acoustic components.
+//! WBM application example 'Bass-reflex loudspeaker' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 6.4; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

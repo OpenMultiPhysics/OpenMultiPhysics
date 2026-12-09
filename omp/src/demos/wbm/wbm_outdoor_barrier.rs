@@ -1,4 +1,4 @@
-//! Original WBM application example 'Outdoor noise barrier on rigid ground (Bergen §5.2.4)', built on the model map from acoustic components.
+//! WBM application example 'Outdoor noise barrier on rigid ground' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.4; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

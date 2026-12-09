@@ -1,4 +1,4 @@
-//! Original WBM application example '2D car-like cavity (thesis §4.3)', built on the model map from acoustic components.
+//! WBM application example '2D car-like cavity' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 4.3; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

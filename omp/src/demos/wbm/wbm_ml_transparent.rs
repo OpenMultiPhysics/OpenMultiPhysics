@@ -1,4 +1,4 @@
-//! Original WBM application example 'Cylinder + transparent level (exact, Bergen §6.3.1)', built on the model map from acoustic components.
+//! WBM application example 'Cylinder + transparent level' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 6.3.1; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

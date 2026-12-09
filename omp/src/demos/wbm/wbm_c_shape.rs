@@ -1,4 +1,4 @@
-//! Original WBM application example 'C-shaped scatterer (Bergen §4.3.2)', built on the model map from acoustic components.
+//! WBM application example 'C-shaped scatterer' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 4.3.2; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

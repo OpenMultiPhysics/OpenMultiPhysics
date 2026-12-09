@@ -1,4 +1,4 @@
-//! Original WBM application example 'Non-convex 3D cavity (thesis §5.3)', built on the model map from acoustic components.
+//! WBM application example 'Non-convex 3D cavity' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 5.3; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::geom::{GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, ImportSource};
@@ -49,7 +49,7 @@ fn hex_face_interfaces(corners: &[[f64; 3]]) -> Vec<GeomInterfaceDef> {
 }
 
 pub fn build() -> Project {
-    // corner points 1-16 of the cavity (thesis fig. 5.2 / table 5.1)
+    // corner points 1-16 of the cavity (Pluymers 2006, "Wave based modelling methods for steady-state vibro-acoustics", fig. 5.2 / table 5.1)
     const T: [[f64; 3]; 16] = [
         [0.0, 0.0, 0.0],
         [1.75, 0.0, 0.0],
@@ -85,7 +85,7 @@ pub fn build() -> Project {
     let b1 = hex("Block 1", [1, 2, 3, 4, 5, 6, 7, 8]);
     let b2 = hex("Block 2", [2, 3, 12, 9, 6, 7, 16, 13]);
     let b3 = hex("Block 3", [9, 10, 11, 12, 13, 14, 15, 16]);
-    // absorbing panel 1-4-8-5: Z = 441 - 1241j Pa s/m (damped variant of the thesis; the air is damped too)
+    // absorbing panel 1-4-8-5: Z = 441 - 1241j Pa s/m (damped variant of the Pluymers 2006 benchmark; the air is damped too)
     let zc = 340.0 * 1.225;
     let panel = super::ac_wall("Absorbing panel", vec![("bc", ch("Impedance")), ("z_rel", n(441.0 / zc)), ("z_im", n(-1241.0 / zc))]);
     let mut dom = super::ac_cavity("3D");

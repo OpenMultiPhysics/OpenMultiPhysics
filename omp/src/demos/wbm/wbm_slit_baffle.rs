@@ -1,4 +1,4 @@
-//! Original WBM application example 'Diffraction through a slit in a baffle (Bergen §5.2.3)', built on the model map from acoustic components.
+//! WBM application example 'Diffraction through a slit in a baffle' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.3; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

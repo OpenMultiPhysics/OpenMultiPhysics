@@ -47,7 +47,6 @@ pub fn build() -> Project {
             ("surface_tension", n(0.0728)),
             ("u_ref", n(0.80)),
             ("u_lat", n(0.05)),
-            ("lattice", ch("D3Q19")),
             ("precision", ch("FP32")),
             ("frame_px", i(144)),
             ("vol_cells", i(27000)),

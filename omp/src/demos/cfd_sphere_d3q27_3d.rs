@@ -33,7 +33,7 @@ pub fn build() -> Project {
         360.0,
         260.0,
         &[
-            ("dim", ch("3D (D3Q19)")),
+            ("dim", ch("3D (D3Q27)")),
             ("cells", i(120)),
             ("u_inf", fc(0.02021)),
             ("dir", v3(1.0, 0.0, 0.0)),
@@ -44,7 +44,6 @@ pub fn build() -> Project {
             ("gravity", no()),
             ("revox", i(1)),
             ("u_lat", n(0.12)),
-            ("lattice", ch("D3Q27")),
             ("precision", ch("FP32")),
             ("devices", txt("0,0")),
             ("frame_px", i(240)),

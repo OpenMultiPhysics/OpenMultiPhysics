@@ -5,15 +5,47 @@ use crate::fe::ElemShape;
 use crate::geom::{BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec, ParamNum, v2_num, v3_num};
 use crate::model::{FnSpec, Note, Project, Value};
 
+/// How demanding an example is to follow: component count, physics coupling and study type.
+/// Entries of the registry that carry no tag are [`Complexity::Intermediate`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Complexity {
+    /// one concept, few components, usually an analytic check
+    Simple,
+    /// a realistic single-domain model or a small coupling
+    Intermediate,
+    /// coupled multiphysics, control, uncertainty / optimization studies or large models
+    Advanced,
+}
+
+impl Complexity {
+    pub const ALL: [Complexity; 3] = [Complexity::Simple, Complexity::Intermediate, Complexity::Advanced];
+    pub fn name(self) -> &'static str {
+        match self {
+            Complexity::Simple => "Simple",
+            Complexity::Intermediate => "Intermediate",
+            Complexity::Advanced => "Advanced",
+        }
+    }
+}
+
 pub struct Demo {
     /// stable identifier (file name)
     pub id: &'static str,
+    /// dimensions of the model, "0D", "3D", "0D+3D", ...
     pub dim: &'static str,
     pub topic: &'static str,
     pub name: &'static str,
     /// Project Chrono demo the example is based on ("" if none)
     pub chrono: &'static str,
+    pub complexity: Complexity,
     pub build: fn() -> Project,
+}
+
+impl Demo {
+    /// Whether the model has a `0D` / `1D` / `2D` / `3D` part (`dim` lists them joined by "+").
+    pub fn has_dim(&self, d: &str) -> bool {
+        self.dim.split('+').any(|x| x.trim() == d)
+    }
 }
 
 macro_rules! demo_mod {
@@ -23,12 +55,21 @@ macro_rules! demo_mod {
     ($p:ident $m:ident) => {};
 }
 
+macro_rules! complexity_tag {
+    () => {
+        Complexity::Intermediate
+    };
+    ($c:ident) => {
+        Complexity::$c
+    };
+}
+
 macro_rules! demos {
-    ($($(@ $p:ident ::)? $m:ident : $dim:literal, $topic:literal, $name:literal, $chrono:literal;)*) => {
+    ($($(@ $p:ident ::)? $m:ident : $dim:literal, $topic:literal, $name:literal, $chrono:literal $(, $cx:ident)?;)*) => {
         $(demo_mod!($($p)? $m);)*
         /// All example models, in library order.
         pub fn demos() -> Vec<Demo> {
-            vec![$(Demo { id: stringify!($m), dim: $dim, topic: $topic, name: $name, chrono: $chrono, build: {
+            vec![$(Demo { id: stringify!($m), dim: $dim, topic: $topic, name: $name, chrono: $chrono, complexity: complexity_tag!($($cx)?), build: {
                 fn arranged() -> Project {
                     layout::arrange_demo(stringify!($m), $($p::)? $m::build())
                 }
@@ -43,274 +84,538 @@ pub mod wbm;
 /// Tidy model-map layout of the examples.
 pub mod layout;
 /// Flow layout engine of the example maps (lanes, sizes, line routing).
-pub mod layout_flow;
+// model-map layout, in the library root because the result viewers use it too
+pub use crate::layout_flow;
 /// Hand-tuned layouts of a few examples.
 pub mod layout_hand;
 /// Building blocks of the ECU-controlled engine examples.
 pub mod engine_kit;
+/// Building blocks of the reduced-order-model examples (plane wall RC ladder and its ROM).
+pub mod rom_kit;
 
 demos! {
     vehicle_launch: "0D", "Power-train", "Vehicle launch - engine, clutch, gearbox", "demo_CH_powertrain";
     torsional_modal: "0D", "Power-train", "Torsional vibration of a shaft line (modal)", "";
-    planetary: "0D", "Power-train", "Planetary gear set with brake", "";
+    planetary: "0D", "Power-train", "Planetary gear set with brake", "", Simple;
     shaft_gearbox: "0D+3D", "Power-train", "Gearbox reaction on a 3D housing", "demo_CH_powertrain";
-    freewheel: "0D", "Power-train", "Freewheel (one-way clutch)", "";
+    driveline_bevel_motors: "0D+3D", "Power-train", "Driveline motors - bevel gearbox to a flywheel, shaft to a carriage", "";
+    freewheel: "0D", "Power-train", "Freewheel (one-way clutch)", "", Simple;
+    torque_converter_launch: "0D", "Power-train", "Torque converter with a one-way stator clutch", "";
     elastic_gear: "0D", "Power-train", "Elastic gear pair with compliant teeth", "";
-    hydraulic_crane: "0D+3D", "Mechanisms", "Hydraulic crane (ChHydraulicActuator2)", "demo_MBS_hydraulic_crane";
+    hydraulic_crane: "0D+3D", "Mechanisms", "Hydraulic crane (ChHydraulicActuator2)", "demo_MBS_hydraulic_crane", Advanced;
     hydraulic_actuator: "0D+3D", "Mechanisms", "Hydraulic actuator lifting a mass", "demo_MBS_hydraulic_actuator";
     shaft_to_body: "0D+3D", "Power-train", "Motor to shaft line to flywheel on a 3D hinge", "";
-    cantilever_modal: "1D", "Modal", "Cantilever beam modes (Chrono Modal)", "demo_MOD_analysis";
+    cantilever_modal: "1D", "Modal", "Cantilever beam modes (Chrono Modal)", "demo_MOD_analysis", Simple;
+    modal_hanging_beam: "1D", "Modal", "Hanging beam - pre-stressed modes with damping", "";
     modal_reduction: "1D", "Modal", "Craig-Bampton reduced beam (ChModalAssembly)", "demo_MOD_reduction";
+    modal_herting_vs_full: "1D", "Modal", "Cantilever beams - full model and Herting reduction", "";
+    modal_herting_shell_vs_full: "2D", "Modal", "Clamped plates - full shell model and Herting reduction", "";
     slewing_beam: "1D", "Modal", "Slewing flexible beam with modal reduction", "demo_MOD_slewing_beam";
-    beam_pendulum: "1D", "FEA beams", "Flexible beam pendulum", "";
-    beams_euler: "1D", "FEA beams", "Euler beams - L-frame under a tip load", "demo_FEA_beamsEuler";
+    beam_pendulum: "1D", "FEA beams", "Flexible beam pendulum", "", Simple;
+    beams_euler: "1D", "FEA beams", "Euler beams - L-frame under a tip load", "demo_FEA_beamsEuler", Simple;
     beams_iga: "1D", "FEA beams", "IGA Cosserat rod - curved beam", "demo_FEA_beamsIGA";
+    beam_sleeve_propped: "1D", "FEA beams", "Beam sleeve - cantilever propped by a sliding outlet", "";
     beams_ancf: "1D", "FEA beams", "ANCF 3333 and 3243 beams", "demo_FEA_beamsANCF";
-    beams_static: "1D", "FEA beams", "Timoshenko cantilever - static deflection", "demo_FEA_beams_static";
-    mc_beam_stress_reliability: "1D", "FEA beams", "Cantilever beam reliability - FEA Monte Carlo and Sobol indices", "";
+    beams_static: "1D", "FEA beams", "Timoshenko cantilever - static deflection", "demo_FEA_beams_static", Simple;
+    mc_beam_stress_reliability: "1D", "FEA beams", "Cantilever beam reliability - FEA Monte Carlo and Sobol indices", "", Advanced;
+    rel_cantilever_form_sorm: "1D", "FEA beams", "Cantilever reliability - FORM / SORM / ISPUD", "", Advanced;
+    rf_cantilever_random_modulus: "1D", "FEA beams", "Cantilever with a random Young's modulus field (KL expansion)", "", Advanced;
     beams_rotor: "1D", "FEA beams", "Rotating Timoshenko blade (rotor)", "demo_FEA_beams_rotor";
-    cable_mass: "1D", "FEA beams", "Hanging cable with a mass", "demo_FEA_cables";
+    cable_mass: "1D", "FEA beams", "Hanging cable with a mass", "demo_FEA_cables", Simple;
     cables_sparse_direct: "1D", "FEA beams", "Hanging cable with Pardiso MKL or Apple Accelerate", "demo_FEA_cablesMKL";
     ancf_slope_clamp: "1D", "FEA beams", "ANCF cables - clamped (slope) versus pinned", "demo_FEA_beams_constr";
-    helix_spring: "1D", "FEA beams", "Helical spring of Euler beams", "";
-    truss: "1D", "FEA beams", "Truss bridge of bar elements", "demo_FEA_truss";
-    spring_chain: "1D", "FEA beams", "Chain of ChElementSpring elements", "";
-    plate_modal: "2D", "FEA shells", "Clamped plate vibration modes", "";
+    ancf_slope_clamp_inclined_cases: "1D", "FEA beams", "ANCF cable clamped at an inclined slope (slope clamp, absolute direction)", "", Simple;
+    helix_spring: "1D", "FEA beams", "Helical spring of Euler beams", "", Simple;
+    truss: "1D", "FEA beams", "Truss bridge of bar elements", "demo_FEA_truss", Simple;
+    spring_chain: "1D", "FEA beams", "Chain of ChElementSpring elements", "", Simple;
+    fea_buckling_column: "1D", "FEA beams", "Euler column buckling (linear buckling)", "", Simple;
+    fea_snap_through_truss: "1D", "FEA beams", "Snap-through of a shallow truss (arc-length)", "", Simple;
+    plate_modal: "2D", "FEA shells", "Clamped plate vibration modes", "", Simple;
     harmonic_plate: "2D", "Frequency response", "Harmonic response of a clamped plate", "";
     plate_pressure: "2D", "FEA shells", "Plate under pressure pulse", "";
     shells_reissner: "2D", "FEA shells", "Reissner shell with a hole under load", "demo_FEA_shellsReissner";
+    fea_laminate_strip: "2D", "FEA shells", "Carbon/epoxy laminate strip (CLT check)", "";
+    fe_shell_orthotropic_strip_cases: "2D", "FEA shells", "Orthotropic shell strip - fibre along and across the span (cases)", "", Simple;
     shells_bst: "2D", "FEA shells", "BST thin shell drape", "demo_FEA_shellsBST";
     shells_ancf: "2D", "FEA shells", "ANCF 3423 shell cantilever", "demo_FEA_shellsANCF_3423_3443";
     shells_ancf_3833: "2D", "FEA shells", "ANCF 3833 (8-node) shell cantilever", "demo_FEA_shellsANCF_3833";
-    slider_crank: "3D", "Mechanisms", "Slider-crank mechanism", "demo_MBS_crank";
-    pendulum: "3D", "Mechanisms", "Simple pendulum", "demo_MBS_pendulum";
-    double_pendulum: "3D", "Mechanisms", "Double pendulum", "";
-    fourbar: "3D", "Mechanisms", "Four-bar linkage", "demo_MBS_fourbar";
-    gears: "3D", "Mechanisms", "Gear train and belt pulley", "demo_MBS_gears";
-    motors: "3D", "Mechanisms", "Rotary and linear motors", "demo_MBS_motors";
-    ctl_cruise_control: "3D", "Mechanisms", "Cruise control - PID speed hold on a slope through a linear actuator", "";
-    rev_limits: "3D", "Joints", "Revolute joint with limits", "demo_MBS_rev_limits";
-    prismatic_limits: "3D", "Joints", "Prismatic joint with limits", "demo_MBS_prismatic_limits";
-    ujoint: "3D", "Joints", "Universal joint drive shaft", "demo_MBS_ujoint";
-    rev_sph: "3D", "Joints", "Revolute-spherical composite joint", "demo_MBS_rev_sph";
-    rev_trans: "3D", "Joints", "Revolute-translational composite joint", "demo_MBS_rev_trans";
-    planar: "3D", "Joints", "Planar joint", "demo_MBS_planar";
-    link_bushing: "3D", "Joints", "Bushings versus kinematic joints", "demo_MBS_link_bushing";
-    spring: "3D", "Springs", "Linear and nonlinear spring-dampers", "demo_MBS_spring";
-    rot_spring: "3D", "Springs", "Rotational spring-damper", "demo_MBS_rot_spring";
-    spring_mass_cases: "3D", "Springs", "Spring-mass oscillator (3 cases)", "";
-    opt_spring_mass_tuning: "3D", "Springs", "Spring-mass tuning - natural frequency and critical damping", "";
+    shells_ancf_3443_static: "2D", "FEA shells", "ANCF 3443 shell strip - static tip load", "demo_FEA_shellsANCF_3423_3443";
+    slider_crank: "3D", "Mechanisms", "Slider-crank mechanism", "demo_MBS_crank", Simple;
+    pendulum: "3D", "Mechanisms", "Simple pendulum", "demo_MBS_pendulum", Simple;
+    double_pendulum: "3D", "Mechanisms", "Double pendulum", "", Simple;
+    fourbar: "3D", "Mechanisms", "Four-bar linkage", "demo_MBS_fourbar", Simple;
+    gears: "3D", "Mechanisms", "Gear train and belt pulley", "demo_MBS_gears", Simple;
+    motors: "3D", "Mechanisms", "Rotary and linear motors", "demo_MBS_motors", Simple;
+    motor_guides_cases: "3D", "Mechanisms", "Motor guides - revolute, cylindrical and free (cases)", "", Simple;
+    ctl_cruise_control: "3D", "Control systems", "Cruise control - PID speed hold on a slope through a linear actuator", "";
+    rev_limits: "3D", "Joints", "Revolute joint with limits", "demo_MBS_rev_limits", Simple;
+    prismatic_limits: "3D", "Joints", "Prismatic joint with limits", "demo_MBS_prismatic_limits", Simple;
+    ujoint: "3D", "Joints", "Universal joint drive shaft", "demo_MBS_ujoint", Simple;
+    rev_sph: "3D", "Joints", "Revolute-spherical composite joint", "demo_MBS_rev_sph", Simple;
+    joints_lock_family: "3D", "Joints", "Lock joints - point-line, point-plane, Oldham, parallel, distance, revolute-prismatic", "";
+    joints_pendulum_screw_spline: "3D", "Joints", "Added inertia, orthogonal link, spline guide and screw", "";
+    rev_trans: "3D", "Joints", "Revolute-translational composite joint", "demo_MBS_rev_trans", Simple;
+    planar: "3D", "Joints", "Planar joint", "demo_MBS_planar", Simple;
+    clearance_pin_apgd: "3D", "Joints", "Clearance joint - pin dropping in a loose hole (NSC, APGD)", "", Simple;
+    link_bushing: "3D", "Joints", "Bushings versus kinematic joints", "demo_MBS_link_bushing", Simple;
+    bushing_plastic_mate: "3D", "Joints", "Bushing stopping a block - plastic and mate types (cases)", "", Simple;
+    spring: "3D", "Springs", "Linear and nonlinear spring-dampers", "demo_MBS_spring", Simple;
+    rot_spring: "3D", "Springs", "Rotational spring-damper", "demo_MBS_rot_spring", Simple;
+    spring_mass_cases: "3D", "Springs", "Spring-mass oscillator (3 cases)", "", Simple;
+    sens_imu_gps_spring_mass: "3D", "Springs", "Spring-mass oscillator read by an IMU and a GPS receiver", "demo_SEN_GPSIMU", Simple;
+    sens_radar_target: "3D", "Springs", "Radar tracking a receding box", "demo_SEN_radar", Simple;
+    sens_depth_camera_lidar_ranges: "3D", "Springs", "Depth camera and wide-fan lidar ranges", "", Simple;
+    sens_lidar_camera_wall_ranges: "3D", "Springs", "Lidar and camera looking at a wall", "";
+    mbs_leapfrog_oscillator: "3D", "Springs", "Leapfrog explicit oscillator - symplectic energy conservation", "", Simple;
+    oscillator_semi_implicit: "3D", "Springs", "Semi-implicit Euler oscillator - bounded energy error", "", Simple;
+    forced_oscillator_periodic: "3D", "Springs", "Driven oscillator - steady-state amplitude with automatic stop", "", Simple;
+    cad_solidcraft_parametric_pendulum: "3D", "Mechanisms", "Parametric CAD pendulum - B-rep CAD to Chrono", "", Advanced;
+    opt_spring_mass_tuning: "3D", "Springs", "Spring-mass tuning - natural frequency and critical damping", "", Advanced;
     vibration_absorber: "3D", "Frequency response", "Tuned vibration absorber (frequency response)", "";
     suspension: "3D", "Springs", "Quarter-car suspension over a bump", "demo_MBS_suspension";
-    pinn_suspension_mc_uq: "3D", "Springs", "Quarter-car suspension ride UQ with a PINN surrogate", "";
-    mc_suspension_ride_uq: "3D", "Springs", "Quarter-car suspension ride UQ - correlated Monte Carlo and PCE surrogate", "";
-    imposed_motion: "3D", "Mechanisms", "Imposed motion from a CSV-like table", "demo_MBS_imposed_motion";
+    pinn_suspension_mc_uq: "3D", "Springs", "Quarter-car suspension ride UQ with a PINN surrogate", "", Advanced;
+    mc_suspension_ride_uq: "3D", "Springs", "Quarter-car suspension ride UQ - correlated Monte Carlo and PCE surrogate", "", Advanced;
+    imposed_motion: "3D", "Mechanisms", "Imposed motion from a CSV-like table", "demo_MBS_imposed_motion", Simple;
     earthquake: "3D", "Mechanisms", "Earthquake shaking of a frame", "demo_MBS_earthquake";
-    opt_solenoid_force_mass: "0D+3D", "Mechanisms", "Solenoid actuator optimization - net plunger force versus mass", "";
-    bouncing_balls: "3D", "Contact", "Bouncing balls (SMC contact)", "demo_MBS_collisionSMC";
-    collision_nsc: "3D", "Contact", "Bouncing balls (NSC contact)", "demo_MBS_collisionNSC";
+    bearing_ball_rotor: "3D", "Mechanisms", "Rotor in deep groove ball bearings (Hertz load zone)", "";
+    bearing_journal_rotor: "3D", "Mechanisms", "Rotor in short journal bearings (Ocvirk)", "";
+    bearing_types_cases: "3D", "Mechanisms", "Rolling bearing types - ball, angular contact, roller, tapered (cases)", "";
+    bearing_journal_finite: "3D", "Mechanisms", "Rotor in finite-length journal bearings (Reynolds finite differences)", "";
+    opt_solenoid_force_mass: "0D+3D", "Mechanisms", "Solenoid actuator optimization - net plunger force versus mass", "", Advanced;
+    bouncing_balls: "3D", "Contact", "Bouncing balls (SMC contact)", "demo_MBS_collisionSMC", Simple;
+    collision_nsc: "3D", "Contact", "Bouncing balls (NSC contact)", "demo_MBS_collisionNSC", Simple;
+    contact_flores_drop: "3D", "Contact", "Drop and rebound - Flores contact model", "", Simple;
+    contact_hooke_stiff: "3D", "Contact", "Drop and rebound - Hooke contact, stiff contact, Newmark", "";
+    contact_plain_coulomb_incline: "3D", "Contact", "Block on a 30 degree incline - plain Coulomb friction", "", Simple;
+    contact_motor_carriage: "3D", "Contact", "Linear speed motor and a block carried by friction", "", Simple;
     feeder: "3D", "Contact", "Vibratory feeder - parts hop along a shaken tray", "";
     feeder_virtual: "3D", "Contact", "Vibratory feeder (ChFeeder, NSC)", "demo_MBS_feeder";
     robot_two_link_pd: "3D", "Robotics", "Two-link arm - PD control with gravity compensation", "";
     robot_scara: "3D", "Robotics", "SCARA robot pick and place", "";
-    robot_arm6_pick_place: "0D+3D", "Robotics", "Six-axis robot pick and place (PMSM joint drives)", "";
+    robot_arm6_pick_place: "0D+3D", "Robotics", "Six-axis robot pick and place (PMSM joint drives)", "", Advanced;
     robot_delta: "3D", "Robotics", "Delta robot pick and place (parallelogram forearms)", "";
     robot_diff_drive: "0D+3D", "Robotics", "Differential-drive robot - PMSM wheel drives", "";
     bricks: "3D", "Contact", "Falling stack of bricks", "demo_MBS_bricks";
-    friction: "3D", "Contact", "Rolling and sliding friction", "demo_MBS_friction";
+    friction: "3D", "Contact", "Rolling and sliding friction", "demo_MBS_friction", Simple;
     conveyor: "3D", "Contact", "Conveyor belt", "demo_MBS_conveyor";
-    spinning_top: "3D", "Contact", "Spinning top", "demo_MBS_spinning_tops";
+    spinning_top: "3D", "Contact", "Spinning top", "demo_MBS_spinning_tops", Simple;
     particles_conveyor: "3D", "Contact", "Particle cloud poured on a sphere", "";
     granular_settling: "3D", "Contact", "Granular settling (Chrono Multicore)", "btest_MCORE_settling";
     lock_links: "3D", "Joints", "Brake, trajectory and actuator links (ChLinkLock)", "";
-    block_modal: "3D", "FEA solids", "Elastic block modes", "";
-    fea_basic: "3D", "FEA solids", "Tetrahedral beam under a static load", "demo_FEA_basic";
+    block_modal: "3D", "FEA solids", "Elastic block modes", "", Simple;
+    fea_basic: "3D", "FEA solids", "Tetrahedral beam under a static load", "demo_FEA_basic", Simple;
     fea_dynamics: "3D", "FEA solids", "Solid hit by a force pulse (Tetra 10)", "demo_FEA_dynamics";
     csg_bracket: "3D", "FEA solids", "Bracket from boolean primitives, graded tet mesh", "";
     hexa_ancf: "3D", "FEA solids", "ANCF 3813 brick cantilever", "demo_FEA_hexaANCF_3813";
+    hexa_ancf_3843_static: "3D", "FEA solids", "ANCF 3843 brick cantilever - static tip load", "";
     hexa20: "3D", "FEA solids", "Hexa 20 cantilever modes", "";
     hexa_ancf_plastic: "3D", "FEA solids", "Elastoplastic ANCF brick bar (J2, uniaxial pull)", "demo_FEA_hexaANCF_3813_9";
+    fe_drucker_prager_triaxial: "3D", "FEA solids", "Soil sample in triaxial compression - Drucker-Prager cone matches against J2 (cases)", "";
+    fe_drucker_prager_uniaxial_tension_cases: "3D", "FEA solids", "Soil sample in uniaxial tension - Drucker-Prager tension, shear and compression matches against J2 (cases)", "";
+    fe_drucker_prager_cap_compaction: "3D", "FEA solids", "Soil sample in isotropic compression - Drucker-Prager cap hardening and plastic compaction (cases)", "";
     tied_blocks: "3D", "FEA solids", "Tied non-matching meshes (node-to-face)", "";
     fea_contacts: "3D", "FEA solids", "FEA contacts - soft block and cable (SMC)", "demo_FEA_contacts_SMC";
     fea_contacts_nsc: "3D", "FEA solids", "FEA contacts with NSC and ADMM", "demo_FEA_contacts_NSC";
+    fea_contacts_node_segments: "3D", "FEA solids", "FEA contacts - node cloud on a solid, segments on a cable", "demo_FEA_contacts_SMC";
+    fe_contact_shell_beam_surface_node_cases: "3D", "FEA solids", "Shell plate and beam dropped on the floor - surface-mesh and node-cloud contact (SMC, cases)", "";
+    fea_j2_plastic_bar: "3D", "FEA solids", "J2 elastoplastic bar - load and unload (multiphysics)", "", Simple;
+    fea_mooney_rivlin_bar: "3D", "FEA solids", "Mooney-Rivlin rubber strip in tension (multiphysics)", "", Simple;
+    fea_bolt_pretension: "3D", "FEA solids", "Bolt pretension and joint diagram (RBE3 section)", "";
+    fea_ogden_treloar: "3D", "FEA solids", "Ogden rubber strip - Treloar uniaxial (multiphysics)", "", Simple;
+    fea_rbe3_cantilever: "3D", "FEA solids", "Cantilever loaded through an RBE3 coupling", "", Simple;
+    fea_rbe2_rigid_pad: "3D", "FEA solids", "Rigid (RBE2) vs distributing (RBE3) coupling of a thin plate", "", Simple;
+    fea_explicit_bar_lumping: "3D", "FEA solids", "Axial wave in a bar - explicit Leapfrog with diagonal mass lumping", "", Intermediate;
+    fea_deck_import: "3D", "FEA solids", "Nastran deck import - cantilever with SPC and FORCE cards", "";
     thermo_bar: "3D", "Thermo-elastic", "Thermo-elastic bar heating (multiphysics)", "demo_FEA_multiphysics";
-    thermal: "3D", "Heat transfer", "Heat conduction in a plate (Tetra 4_P)", "demo_FEA_thermal";
-    electrostatics: "3D", "Electrostatics", "Electrostatics between electrodes (Tetra 4_P)", "demo_FEA_electrostatics";
-    hyperelastic: "3D", "FEA solids", "Hyperelastic Neo-Hookean block", "";
+    thermal: "3D", "Heat transfer", "Heat conduction in a plate (Tetra 4_P)", "demo_FEA_thermal", Simple;
+    th_fe_volumetric_heating_radiating_rod: "3D", "Heat transfer", "FE rod with volumetric heating and a radiating end", "";
+    electrostatics: "3D", "Electrostatics", "Electrostatics between electrodes (Tetra 4_P)", "demo_FEA_electrostatics", Simple;
+    fe_electrostatics_surface_charge_layered_dielectric: "3D", "Electrostatics", "Surface charge on a layered dielectric (Tetra 4_P electrostatics)", "";
+    fe_l_bracket_electrostatics_amr: "3D", "Electrostatics", "L-bracket electrostatics - adaptive refinement at the re-entrant corner (r^(2/3) singularity)", "", Advanced;
+    hyperelastic: "3D", "FEA solids", "Hyperelastic Neo-Hookean block", "", Simple;
     peri_elastic: "3D", "Peridynamics", "Peridynamic elastic slab hit by a sphere", "demo_PERI_elastic";
     peri_fracture: "3D", "Peridynamics", "Peridynamic fracture of a brittle slab", "demo_PERI_fracture";
     peri_implicit: "3D", "Peridynamics", "Bond-based implicit peridynamic slab with fracture", "demo_PERI_implicit";
+    peri_materials_cases: "3D", "Peridynamics", "Peridynamic column in a tank - linear elastic, springs, breakable springs and liquid (cases)", "";
     hmmwv: "3D", "Vehicle", "HMMWV acceleration on rigid terrain", "demo_VEH_HMMWV";
     sedan_lane_change: "3D", "Vehicle", "Sedan double lane change (path follower)", "demo_VEH_paths";
-    scm_vehicle: "3D", "Vehicle", "HMMWV on SCM deformable soil", "demo_VEH_SCMTerrain_WheeledVehicle";
+    sedan_tire_models_cornering_cases: "3D", "Vehicle", "Sedan on a circle - TMeasy, TMsimple and Pacejka 02 tires (cases)", "";
+    sedan_coastdown_brake_templates_cases: "3D", "Vehicle", "Sedan coast-down - Simple and Shafts brake templates with the brake released (cases)", "", Simple;
+    scm_vehicle: "3D", "Vehicle", "HMMWV on SCM deformable soil", "demo_VEH_SCMTerrain_WheeledVehicle", Advanced;
     json_vehicle: "3D", "Vehicle", "Vehicle from JSON specification files", "demo_VEH_WheeledJSON";
-    m113: "3D", "Vehicle", "M113 tracked vehicle", "demo_VEH_M113";
+    m113: "3D", "Vehicle", "M113 tracked vehicle", "demo_VEH_M113", Advanced;
     truck_payload: "3D", "Vehicle", "Truck with a payload on a spring mount", "";
-    assembled_vehicle: "3D", "Vehicle", "Vehicle assembled from subsystem templates", "demo_VEH_WheeledJSON";
-    nami_scooter: "3D", "Applications", "Electric scooter over a bump - steering column loads (Nami Burn-E)", "nami_stem (Nami-Simulator)";
-    app_wind_turbine: "0D", "Applications", "Wind turbine drivetrain with a grid-connected induction generator", "";
-    app_elevator_hoist: "0D+3D", "Applications", "Elevator hoist - PMSM drive lifting a car one floor", "";
-    app_washing_machine: "0D+3D", "Applications", "Washing machine spin cycle - unbalanced drum on a suspended tub", "";
-    el_rc_step: "0D", "Electrical circuits", "RC step response (analytic check)", "";
-    subassembly_rc_bank: "0D", "Electrical circuits", "Subassemblies - bank of three RC branches (analytic check)", "";
-    el_rlc_step: "0D", "Electrical circuits", "RLC step response (underdamped)", "";
-    el_rlc_ac: "0D", "Electrical circuits", "RLC filter - AC sweep (Bode, impedance)", "";
-    pinn_rlc_filter_opt: "0D", "Electrical circuits", "RLC low-pass filter tuning with a PINN surrogate", "";
-    el_buck: "0D", "Electrical circuits", "Buck converter with MOSFET and diode losses", "";
-    el_boost: "0D", "Electrical circuits", "Boost converter", "";
+    truck_engine_templates_cases: "3D", "Vehicle", "Truck acceleration - Simple map and Simple engine templates (cases)", "";
+    gator_driveline_rwd_cases: "3D", "Vehicle", "Utility vehicle launch - rear-wheel-drive and simple drivelines (cases)", "";
+    assembled_vehicle: "3D", "Vehicle", "Vehicle assembled from subsystem templates", "demo_VEH_WheeledJSON", Advanced;
+    nami_scooter: "3D", "Applications", "Electric scooter over a bump - steering column loads (Nami Burn-E)", "nami_stem (Nami-Simulator)", Advanced;
+    app_wind_turbine: "0D", "Applications", "Wind turbine drivetrain with a grid-connected induction generator", "", Advanced;
+    app_elevator_hoist: "0D+3D", "Applications", "Elevator hoist - PMSM drive lifting a car one floor", "", Advanced;
+    app_washing_machine: "0D+3D", "Applications", "Washing machine spin cycle - unbalanced drum on a suspended tub", "", Advanced;
+    ctl_wired_cascade_and_wireless: "0D", "Control systems", "Wired control cascade and wireless bus - gain-scheduled thermal regulation", "", Advanced;
+    ctl_fmu_actuator_lag: "0D", "Control systems", "FMU actuator lag - imported FMU in the signal graph (analytic check)", "";
+    ctl_wasm_pi_thermal: "0D", "Control systems", "WASM PI controller - sandboxed user code in the signal graph (analytic check)", "";
+    ctl_smith_predictor_dead_time: "0D", "Control systems", "Smith predictor for a dead-time process - state-space plant, transport delay and a plain PI loop (cases)", "";
+    ctl_thermostat_relay_state_machine: "0D", "Control systems", "Thermostat limit cycle - hysteresis relay, state machine and indexed signal select", "";
+    ctl_filter_types_dq0_roundtrip: "0D", "Control systems", "Signal filter types at 50 Hz and Clarke-Park round trip (amplitude- and power-invariant)", "";
+    ctl_lookup_tables_extrapolation_cases: "0D", "Control systems", "Lookup tables 1D / 2D / 3D - exact multilinear interpolation, clamp versus linear extrapolation (cases)", "";
+    ctl_math_operator_reference: "0D", "Control systems", "Signal math operators - twelve algebraic and transcendental blocks (analytic reference values)", "";
+    ctl_signal_combiners_switch_conditions_trapezoidal_state_space: "0D", "Control systems", "Signal combiners, switch conditions and state-space methods (control test bench)", "";
+    el_rc_step: "0D", "Electrical circuits", "RC step response (analytic check)", "", Simple;
+    ctl_grid_pll_lvrt_dq0: "0D", "Control systems", "Three-phase grid SRF-PLL and dq0 transform under LVRT voltage sag", "";
+    subassembly_rc_bank: "0D", "Electrical circuits", "Subassemblies - bank of three RC branches (analytic check)", "", Simple;
+    el_rlc_step: "0D", "Electrical circuits", "RLC step response (underdamped)", "", Simple;
+    el_rlc_ac: "0D", "Electrical circuits", "RLC filter - AC sweep (Bode, impedance)", "", Simple;
+    pinn_rlc_filter_opt: "0D", "Electrical circuits", "RLC low-pass filter tuning with a PINN surrogate", "", Advanced;
+    el_buck: "0D", "Electrical circuits", "Buck converter with MOSFET and diode losses", "", Simple;
+    el_boost: "0D", "Electrical circuits", "Boost converter", "", Simple;
     el_inverter_rl: "0D", "Electrical circuits", "Three-phase inverter with RL load", "";
-    el_rectifier: "0D", "Electrical circuits", "Bridge rectifier with capacitor filter", "";
-    el_ev_charger: "0D", "Electrical circuits", "EV DC fast charger - active front end and dual active bridge (150-1000 V)", "";
-    el_ev_charger_step: "0D", "Electrical circuits", "EV DC fast charger - output voltage setpoint steps (150-1000 V)", "";
-    opt_ev_charger_dab: "0D", "Electrical circuits", "EV fast charger (75 kW DAB) - efficiency versus AC harmonics (Pareto)", "";
+    el_isource_sine_parallel_rc_impedance_cases: "0D", "Electrical circuits", "Sinusoidal current source into a parallel RC - impedance versus frequency (cases)", "";
+    el_rectifier: "0D", "Electrical circuits", "Bridge rectifier with capacitor filter", "", Simple;
+    el_ev_charger: "0D", "Applications", "EV DC fast charger - active front end and dual active bridge (150-1000 V)", "", Advanced;
+    el_ev_charger_step: "0D", "Applications", "EV DC fast charger - output voltage setpoint steps (150-1000 V)", "", Advanced;
+    opt_ev_charger_dab: "0D", "Applications", "EV fast charger (75 kW DAB) - efficiency versus AC harmonics (Pareto)", "", Advanced;
+    el_sst_ev_dcfc: "0D", "Applications", "SST EV DC fast charger - 4.16 kV grid, 9 series cells, 150-1000 V cases", "", Advanced;
+    el_sst_ev_dcfc_load_step: "0D", "Applications", "SST EV DC fast charger - 13.8 kV grid, 1 MW charging-power steps (1000 V)", "", Advanced;
+    opt_sst_dab_design: "0D", "Applications", "SST EV DC fast charger - DAB turns ratio, inductance and frequency optimization (400 V pack)", "", Advanced;
+    opt_sst_afe_filter: "0D", "Applications", "SST EV DC fast charger - AFE boost inductor and switching frequency (13.8 kV, Pareto)", "", Advanced;
     el_induction_vhz: "0D", "Electrical drives", "Induction motor V-Hz start-up", "";
+    el_vhz_inverter_modulation_cases: "0D", "Electrical drives", "Three-phase inverter modulation - SPWM, SVPWM and DPWM switching loss (cases)", "";
+    el_inverter3_ideal_switch_modulation_index_cases: "0D", "Electrical drives", "Three-phase inverter with ideal switches - phase current versus modulation index (cases)", "";
     el_pmsm_foc: "0D+3D", "Electrical drives", "PMSM with FOC driving a Chrono flywheel", "";
     el_dc_motor_arm: "0D+3D", "Electrical drives", "DC motor lifting a Chrono arm (H-bridge, PI control)", "";
     el_pmsm_load_step: "0D", "Electrical drives", "PMSM speed control - load step and reversal", "";
     el_pmsm_torque_flywheel: "0D", "Electrical drives", "PMSM torque control accelerating a flywheel", "";
+    el_pmsm_saturated_lut: "0D", "Electrical drives", "PMSM nonlinear 2D flux-linkage LUT - linear versus saturated drive", "";
     el_pmsm_servo_arm: "0D+3D", "Electrical drives", "PMSM servo swinging a robot arm (speed profile)", "";
     el_pmsm_switching: "0D", "Electrical drives", "PMSM drive with a switching IGBT inverter (losses, Tj)", "";
+    eff_pmsm_wltp: "0D", "Applications", "PMSM efficiency map and WLTP drive-cycle energy (EV traction machine)", "", Advanced;
     el_dc_reversing: "0D", "Electrical drives", "DC drive reversing with regenerative braking", "";
     el_dc_generator_brake: "0D", "Electrical drives", "DC generator braking a flywheel", "";
     el_induction_brake_load: "0D", "Electrical drives", "Induction motor V-Hz with a Chrono brake load", "";
-    el_heater_selfheating: "0D", "Electrical circuits", "Resistive heaters - self-heating and cooling (heat transfer)", "";
+    el_heater_selfheating: "0D", "Electrical circuits", "Resistive heaters - self-heating and cooling (heat transfer)", "", Simple;
     el_ntc_inrush: "0D", "Electrical circuits", "NTC inrush limiter - self-heating lowers the resistance", "";
     el_dc_motor_thermal: "0D", "Electrical drives", "DC motor winding heating under a duty cycle", "";
     el_induction_thermal: "0D", "Electrical drives", "Induction motor start-up - winding heating", "";
-    th_resistor_heatsink: "0D", "Heat transfer", "Power resistor on a heat sink (conduction, convection, radiation)", "";
-    pinn_heatsink_thermal_opt: "0D", "Heat transfer", "Heat sink sizing with a PINN surrogate - junction temperature versus area", "";
+    th_resistor_heatsink: "0D", "Heat transfer", "Power resistor on a heat sink (conduction, convection, radiation)", "", Simple;
+    cal_thermal_rc_bench: "0D", "Heat transfer", "Calibration bench - thermal RC fitted to a measured temperature record", "", Advanced;
+    pinn_heatsink_thermal_opt: "0D", "Heat transfer", "Heat sink sizing with a PINN surrogate - junction temperature versus area", "", Advanced;
+    opt_thermal_adjoint_heatsink: "0D", "Heat transfer", "Thermal heatsink sizing with exact adjoint L-BFGS-B", "", Advanced;
     th_fe_heatsink_plate: "0D+3D", "Heat transfer", "Resistor heating an FE heat-sink plate (lumped-FE coupling)", "";
-    th_ev_cable_cooling: "0D", "Heat transfer", "Liquid-cooled EV charging cable - oil loop, pump, radiator, pin heating", "";
-    el_ev_battery_thermal: "0D", "Heat transfer", "EV battery module - drive-cycle heating and PID-controlled liquid cooling", "";
-    el_battery_runaway_propagation: "0D", "Reactive heat transfer", "Battery thermal runaway - internal short and cell-to-cell propagation", "";
-    el_pv_offgrid: "0D", "Electrical circuits", "Off-grid PV system - module, LFP battery and load over a day", "";
-    el_peltier_fridge: "0D", "Heat transfer", "Thermoelectric fridge with PID control, and an exhaust heat generator", "";
-    th_room_thermostat: "0D", "Heat transfer", "Room heating with a thermostat over a winter day", "";
+    th_fe_inflated_wall: "3D", "Heat transfer", "Boundary-layer inflation on a heated FE wall (semi-infinite solid check)", "";
+    th_ev_cable_cooling: "0D", "Applications", "Liquid-cooled EV charging cable - oil loop, pump, radiator, pin heating", "", Advanced;
+    th_delphi_datacenter_rack: "0D", "Applications", "Electronics DELPHI packages and data-center cooling loop", "", Advanced;
+    th_s2s_parallel_plates: "0D", "Heat transfer", "S2S radiation between two large parallel plates", "", Simple;
+    th_s2s_cube_reradiating: "0D", "Heat transfer", "S2S radiation in a cube with reradiating walls", "";
+    th_s2s_solar_plate: "0D", "Heat transfer", "Sunlit plate radiating to the sky (S2S solar load)", "";
+    th_pcm_thermal_battery: "0D", "Heat transfer", "PCM thermal battery - paraffin charge and discharge", "";
+    th_heat_pipe_pcm_slab_buffer: "0D", "Heat transfer", "Heat pipe with capillary limit feeding a 1D PCM slab - thermal buffer for a pulsed load", "";
+    ctl_swappable_fidelity_subasm: "0D", "Heat transfer", "Swappable-fidelity heatsink subassembly with lookup-table power schedule", "";
+    el_ev_battery_thermal: "0D", "Applications", "EV battery module - drive-cycle heating and PID-controlled liquid cooling", "", Advanced;
+    el_battery_runaway_propagation: "0D", "Reactive heat transfer", "Battery thermal runaway - internal short and cell-to-cell propagation", "", Advanced;
+    el_pv_offgrid: "0D", "Applications", "Off-grid PV system - module, LFP battery and load over a day", "";
+    el_peltier_fridge: "0D", "Applications", "Thermoelectric fridge with PID control, and an exhaust heat generator", "";
+    el_peltier_module_cooling_thermostat_limit_cycle: "0D", "Applications", "Thermoelectric module cooling with a closing thermostat - limit cycle", "";
+    th_room_thermostat: "0D", "Applications", "Room heating with a thermostat over a winter day", "";
     ctl_pump_flow_cooling: "0D", "Heat transfer", "Liquid-cooled power electronics - PID pump speed with a load step", "";
     el_loudspeaker: "0D", "Electrical circuits", "Loudspeaker driver - impedance curve and Thiele-Small parameters", "";
-    el_loudspeaker_radiation: "0D+3D", "Acoustics (WBM)", "Loudspeaker in a baffle - amplifier to radiated sound", "";
-    el_sallen_key_ac: "0D", "Electrical circuits", "Sallen-Key active low-pass - AC sweep", "";
-    el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode - DC operating point", "";
-    el_cmos_inverter: "0D", "Semiconductors", "CMOS inverter - DC voltage transfer characteristic", "";
+    el_loudspeaker_radiation: "0D+3D", "Acoustics (WBM)", "Loudspeaker in a baffle - amplifier to radiated sound", "", Advanced;
+    el_sallen_key_ac: "0D", "Electrical circuits", "Sallen-Key active low-pass - AC sweep", "", Simple;
+    el_bridge_dc: "0D", "Electrical circuits", "Wheatstone bridge and diode - DC operating point", "", Simple;
+    el_cmos_inverter: "0D", "Semiconductors", "CMOS inverter - DC voltage transfer characteristic", "", Simple;
     el_cmos_logic_gates: "0D", "Semiconductors", "CMOS logic gates - truth table, propagation delay and rail current", "";
     el_ring_oscillator: "0D", "Semiconductors", "CMOS ring oscillator - 5-stage GHz limit cycle", "";
     el_sram_6t: "0D", "Semiconductors", "6T CMOS SRAM cell - read stability and write flip", "";
-    el_cmos_adder_4bit: "0D", "Semiconductors", "4-bit CMOS ripple-carry adder (hierarchical subassemblies)", "";
-    el_cmos_die_thermal: "0D+3D", "Semiconductors", "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling", "";
+    el_cmos_adder_4bit: "0D", "Semiconductors", "4-bit CMOS ripple-carry adder (hierarchical subassemblies)", "", Advanced;
+    el_cmos_die_thermal: "0D+3D", "Semiconductors", "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling", "", Advanced;
     el_logic_gate_driver: "0D", "Semiconductors", "Mixed-signal gate driver - Schmitt, dead-time logic and BJT totem-pole", "";
     el_bjt_diff_pair: "0D", "Semiconductors", "BJT differential pair - tanh transfer and Bode response", "";
-    opt_cmos_inverter_delay_power: "0D", "Semiconductors", "Electro-thermal MOSFET inverter - switching delay versus power (Pareto)", "";
-    mc_tolerance_stackup_circuit_thermal: "0D", "Electrical circuits", "Electro-thermal tolerance stack-up - correlated Monte Carlo and Sobol indices", "";
+    el_mixed_signal_opamp_adc_dac_counter: "0D", "Semiconductors", "Mixed-signal chain - op-amp, comparator, ADC / DAC and flip-flop counter", "";
+    el_logic_latch_flipflop_gate_functions: "0D", "Semiconductors", "Digital building blocks - D latch, edge-triggered flip-flops and gate functions (truth tables)", "";
+    el_dff_reset_modes_async_low_sync_high: "0D", "Semiconductors", "D flip-flop reset modes - asynchronous high and low, synchronous high", "";
+    el_igbt_chopper_half_bridge_h_bridge: "0D", "Semiconductors", "IGBT converters - discrete IGBT chopper, half bridge and H-bridge from one 400 V link", "";
+    el_half_bridge_leg_models_devices_carriers_cases: "0D", "Semiconductors", "Half-bridge leg - averaged and switching models, MOSFET and ideal switch, three carriers (cases)", "";
+    el_h_bridge_open_loop_modes_carrier_ripple_cases: "0D", "Semiconductors", "H-bridge open-loop modes (complementary legs, zero, square wave) and carriers - RL ripple (cases)", "";
+    el_dual_active_bridge_phase_shift_power_cases: "0D", "Semiconductors", "Dual active bridge - power transfer versus phase shift (cases)", "";
+    el_pwm_source_carrier_pulse_position_cases: "0D", "Semiconductors", "PWM voltage source - trailing, leading and centre-aligned carriers (cases)", "";
+    opt_cmos_inverter_delay_power: "0D", "Semiconductors", "Electro-thermal MOSFET inverter - switching delay versus power (Pareto)", "", Advanced;
+    mc_tolerance_stackup_circuit_thermal: "0D", "Electrical circuits", "Electro-thermal tolerance stack-up - correlated Monte Carlo and Sobol indices", "", Advanced;
+    el_flyback_coupled_inductors: "0D", "Electrical circuits", "Flyback converter - coupled inductors, voltage-controlled switch and volt-second balance", "";
+    el_transformer_dependent_sources: "0D", "Electrical circuits", "Transformer with dependent sources - current sensing, current mirror and transconductance buffer", "";
+    el_saturable_inductor_flux_models: "0D", "Electrical circuits", "Saturable inductor - flux-linkage step under three saturation models (cases)", "";
     mag_c_core_reluctance: "0D", "Magnetics", "Saturable C-core with air gap (0D reluctance network)", "";
     mag_solenoid_actuator: "0D+3D", "Magnetics", "Solenoid actuator - plunger pull-in and 3D guide", "";
+    mag_core_loss_steinmetz_bertotti_ac: "0D", "Magnetics", "Core loss of a gapped M19 core in an AC sweep - Steinmetz and Bertotti models (cases)", "";
+    mag_core_jiles_atherton_hysteresis_loop: "0D", "Magnetics", "Hysteresis loop and core loss of an M19 core - Bertotti and Jiles-Atherton models (cases)", "";
+    mag_pm_air_gap_fringing_models: "0D", "Magnetics", "Permanent-magnet circuit with air-gap fringing - Square pole, McLyman and Carter (cases)", "";
+    el_solenoid_flux_lut_pull_in_saturation: "0D", "Magnetics", "Solenoid with a 2D flux-linkage table psi(i, x) - pull-in against a hard stop with core saturation", "";
     mag_transformer_eddy: "2D", "Magnetics", "E-core transformer - skin depth and eddy-current loss (2D MQS)", "";
-    mag_pm_dipole_force: "2D+3D", "Magnetics", "Permanent magnet dipole attraction (2D + 3D mechanics)", "";
-    mag_induction_heating: "2D", "Magnetics", "Induction heating of a cylindrical billet (2D axi MQS)", "";
-    mag_motor_torque_vib: "0D+2D+3D", "Magnetics", "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics", "";
+    mag_pm_dipole_force: "2D+3D", "Magnetics", "Permanent magnet dipole attraction (2D + 3D mechanics)", "", Advanced;
+    mag_induction_heating: "2D", "Magnetics", "Induction heating of a cylindrical billet (2D axi MQS)", "", Advanced;
+    mag_axi_solenoid_far_field_cases: "2D", "Magnetics", "Finite solenoid in free space - Tri3 / Tri6 elements and Kelvin far-field versus A = 0 boundary (axisymmetric, cases)", "";
+    mag_halbach_cylinder_grades: "2D", "Magnetics", "Halbach dipole cylinder - bore field for four magnet grades (2D, Tri6, Kelvin far-field, cases)", "";
+    mag_solid_wire_skin_effect: "2D", "Magnetics", "Skin effect in a round-wire pair - solid conductor winding, eddy loss versus frequency (2D, Tri6)", "";
+    mag_axi_conducting_rod_field_diffusion: "2D", "Magnetics", "Field diffusion into a conducting rod after a current step (2D axisymmetric, transient MQS)", "";
+    mag_wire_vector_potential_probe: "2D", "Magnetics", "Vector-potential probes around a straight wire (2D planar magnetostatics)", "";
+    mag_motor_torque_vib: "0D+2D+3D", "Magnetics", "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics", "", Advanced;
     mag_helmholtz_3d: "3D", "Magnetics", "Helmholtz coil pair - uniform 3D axial field (scalar phi_r + Biot-Savart)", "";
-    gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "";
-    gas_organ_pipe: "1D", "Gas dynamics", "Closed tube acoustic resonance (organ pipe)", "";
-    gas_helmholtz: "0D+1D", "Gas dynamics", "Helmholtz resonator ringing", "";
-    gas_blowdown: "0D", "Gas dynamics", "Tank blowdown through a choked orifice", "";
-    mc_gas_blowdown_uncertainty: "0D", "Gas dynamics", "Gas tank blowdown - correlated Monte Carlo uncertainty and Sobol indices", "";
-    gas_cv_ignition: "0D", "Combustion", "Constant-volume ignition (Cantera kinetics)", "";
-    gas_muffler_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler - transmission loss", "";
-    pinn_muffler_acoustic_opt: "1D", "Exhaust acoustics", "Expansion chamber muffler tuning with a PINN surrogate", "";
+    mag_biot_savart_solenoid_rect_loop_3d: "3D", "Magnetics", "Coaxial solenoid and rectangular loop - Biot-Savart sources on the axis (3D scalar potential, closed forms)", "";
+    mag_sphere_helmholtz_tet4_tet10_cases: "3D", "Magnetics", "Magnetizable sphere in a Helmholtz field - Tet4 and Tet10 elements on coarse meshes (3D magnetostatics, cases)", "";
+    mag_ring_coil_edge_3d_cases: "3D", "Magnetics", "Ring coil in free space - edge-element gauges, CG + AMS solver and outer boundary conditions (3D magnetostatics, cases)", "", Advanced;
+    mag_sphere_eddy_loss_edge_harmonic_3d: "3D", "Magnetics", "Aluminium sphere in a ring-coil field - eddy loss versus frequency (3D edge elements, time-harmonic MQS)", "", Advanced;
+    mag_sphere_field_diffusion_edge_transient_3d: "3D", "Magnetics", "Field diffusion into an aluminium sphere after a coil current step (3D edge elements, transient MQS)", "", Advanced;
+    pde_room_modes_2d: "2D", "Acoustics", "2D room acoustic modes - rectangular room eigenfrequencies (P2 FEM)", "", Simple;
+    pde_coax_electrostatics: "2D", "Electrostatics", "Coaxial cable cross-section - ln(r) potential and capacitance (curved P2 FEM)", "", Simple;
+    pde_heat_slab_cooling: "2D", "Heat transfer", "Aluminium slab quenched at both faces - transient conduction (P2 FEM, BDF2)", "", Simple;
+    pde_slab_flux_robin_solvers: "2D", "Heat transfer", "Slab with heat generation, flux and convection sides - P1 / P2 elements and four linear solvers (PDE, cases)", "", Simple;
+    pde_sipg_plate_laplace: "2D", "Heat transfer", "Plate with a sinusoidal edge temperature - SIPG discontinuous Galerkin (analytic check)", "", Simple;
+    pde_weak_form_anisotropic: "2D", "Heat transfer", "Anisotropic laminate conduction - custom weak form (analytic check)", "", Simple;
+    rom_heat_spreader_cases: "2D", "Heat transfer", "Heat spreader - 16-case training set for a parametric field ROM (P2 FEM)", "", Simple;
+    rom_thermal_wall: "0D", "Heat transfer", "Brick wall - 3-state OpInf ROM on heat interfaces vs the 8-slice RC wall", "", Intermediate;
+    rom_shaft_flywheel_loss: "0D", "Power-train", "Flywheel coasting down against a shaft ROM load", "", Intermediate;
+    ctl_rom_wall_virtual_sensor: "0D", "Heat transfer", "Wall virtual sensor - ROM block estimates wall heat flows from two thermometers", "", Intermediate;
+    gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "", Simple;
+    gas_organ_pipe: "1D", "Gas dynamics", "Closed tube acoustic resonance (organ pipe)", "", Simple;
+    gas_helmholtz: "0D+1D", "Gas dynamics", "Helmholtz resonator ringing", "", Simple;
+    gas_blowdown: "0D", "Gas dynamics", "Tank blowdown through a choked orifice", "", Simple;
+    gas_blowdown_setup_mechanisms_cases: "0D", "Gas dynamics", "Tank blowdown with each Gas Setup mechanism - gri30, h2o2 and air (cases)", "", Simple;
+    gas_composition_forms_filling_line: "0D+1D", "Gas dynamics", "Initial gas composition of a filling line - mole fractions, mass fractions and burned products (reservoir, pipe, tank)", "";
+    gas_composition_forms_closed_elements: "0D+1D", "Gas dynamics", "Initial gas composition of closed reactors - mole fractions, mass fractions and burned products (combustor, duct, cylinder)", "";
+    gas_pipe_friction_wall_heat_models: "1D", "Gas dynamics", "Pipe friction and wall heat models - Darcy factor, Blasius, Dittus-Boelter wall and a spinning-down duct ring", "";
+    gas_throttle_schedule_plenum_filling_and_valve_blowdown: "0D", "Gas dynamics", "Throttle position schedule and timed valve - plenum filling and blowdown (analytic choked flow)", "";
+    mc_gas_blowdown_uncertainty: "0D", "Gas dynamics", "Gas tank blowdown - correlated Monte Carlo uncertainty and Sobol indices", "", Advanced;
+    gas_cv_ignition: "0D", "Combustion", "Constant-volume ignition (Cantera kinetics)", "", Simple;
+    gas_combustor_wall_heat_transfer_relaxation: "0D", "Combustion", "Combustor wall heat transfer - closed chamber relaxing to a 600 K wall (analytic exponential)", "";
+    gas_chemistry_models_closed_reactors: "0D+1D", "Combustion", "Gas-network chemistry models - equilibrium, one-step and detailed kinetics in closed reactors", "", Advanced;
+    gas_muffler_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler - transmission loss", "", Simple;
+    gas_open_end_terminations_quarter_wave_cases: "1D", "Exhaust acoustics", "Open-end terminations of a quarter-wave pipe - unflanged, flanged and pressure release (cases)", "";
+    gas_horn_profiles_cutoff_cases: "1D", "Exhaust acoustics", "Horn profiles - exponential horn cut-off, area table and cone resonances (cases)", "";
+    pinn_muffler_acoustic_opt: "1D", "Exhaust acoustics", "Expansion chamber muffler tuning with a PINN surrogate", "", Advanced;
     gas_exhaust_tl: "1D", "Exhaust acoustics", "Exhaust system - muffler, resonator, tail pipe noise", "";
+    ac1d_expansion_chamber_tl: "1D", "Exhaust acoustics", "Expansion chamber muffler - transfer-matrix transmission loss (analytic)", "", Simple;
+    ac1d_duct_terminations_input_impedance: "1D", "Exhaust acoustics", "Duct terminations - input impedance of a 1 m tube with six end conditions (end corrections, closed, open, impedance)", "";
+    ac1d_area_change_chamber_source_impedances: "1D", "Exhaust acoustics", "Expansion chamber from two area transitions - transmission loss against source impedance", "";
+    ac1d_side_branch_resonators: "1D", "Exhaust acoustics", "Duct side branches - Helmholtz resonator and quarter-wave tube (transfer matrices)", "";
+    ac1d_extended_tube_perforated_silencers: "1D", "Exhaust acoustics", "Silencers - extended-tube chamber and perforated concentric resonator (transfer matrices)", "";
+    ac1d_narrow_tube_lns_losses: "1D", "Exhaust acoustics", "Narrow duct thermoviscous losses - LNS (Zwikker-Kosten / Stinson) versus Kirchhoff", "";
+    ac1d_rectangular_duct_viscothermal_losses_cases: "1D", "Exhaust acoustics", "Rectangular duct thermoviscous losses - lossless, Kirchhoff and LNS (cases)", "";
+    ac1d_conical_transition_viscothermal_losses_cases: "1D", "Exhaust acoustics", "Conical area change in a narrow duct - Kirchhoff and LNS losses of the transition (cases)", "";
+    ac1d_stub_chamber_viscothermal_losses: "1D", "Exhaust acoustics", "Quarter-wave stub and expansion chamber - lossless, Kirchhoff and LNS viscothermal losses", "";
+    ac1d_open_flanged_side_tube_cases: "1D", "Exhaust acoustics", "Side tube on a duct - closed quarter-wave and open flanged branch (cases)", "";
+    ac1d_baffled_radiation: "3D", "Vibro-acoustics", "Baffled piston and plate - Rayleigh integral radiation (analytic checks)", "";
+    rayl_fe_shell_plate_radiation: "3D", "Vibro-acoustics", "Free plate driven by a point force - Rayleigh radiation of an FE shell (Hann window, logarithmic frequencies)", "";
+    vac_plate_cavity: "3D", "Vibro-acoustics", "Plate-backed air cavity - two-way vibroacoustic modes (Dowell)", "";
+    vac_plate_cavity_walls_elements_cases: "3D", "Vibro-acoustics", "Plate-backed air cavity - P1 / P2 pressure elements and rigid / impedance walls (vibroacoustic cavity, cases)", "";
+    vac_plate_cavity_x_min_point_source_cases: "3D", "Vibro-acoustics", "Plate-backed air cavity on the x min face - point source in the cavity, linear and logarithmic sweeps (vibroacoustic cavity, cases)", "";
     gas_engine_single: "0D+1D", "Engines", "Single-cylinder SI engine - gas exchange, combustion, exhaust noise", "";
     vt_ohv_pushrod: "0D", "Engines", "OHV pushrod valvetrain - valve float on a speed ramp", "";
+    vt_cam_profile_laws_flat_follower_cases: "0D", "Engines", "Cam profile laws - 3-4-5, cycloidal, harmonic and tabulated lobes on a flat follower (cases)", "";
+    vt_follower_faces_hertz_cases: "0D", "Engines", "Follower faces - flat and crowned tappet, finger follower and desmodromic arm (cases)", "";
     vt_desmodromic: "0D", "Engines", "Desmodromic valve versus spring valve - float on a speed ramp", "";
     vt_hydraulic_vva: "0D", "Engines", "Hydraulic lost-motion valve actuation - full lift and early closing", "";
-    vt_engine_cylinder: "0D+1D", "Engines", "Single-cylinder SI engine with simulated valvetrain (cam-driven valve lift)", "";
-    gas_engine_i4: "0D+1D", "Engines", "Inline-four engine - 4-into-1 exhaust manifold and muffler noise", "";
-    gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU - throttle, port injection, spark plugs (tip-in and rev)", "";
-    gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU - dual exhaust burble and throttle blip", "";
+    vt_camless_actuator_spring_types: "0D", "Engines", "Camless hydraulic valve actuator - four valve spring types against the static equilibrium", "";
+    vt_camless_actuator_crankshaft_timing: "0D", "Engines", "Camless valve actuator timed by a crankshaft - Chrono shaft interface against a speed function", "";
+    vt_closed_oil_column_lift_ratio: "0D", "Engines", "Closed oil column between tappet and valve - hydraulic lift ratio a_in/a_out", "";
+    vt_engine_cylinder: "0D+1D", "Engines", "Single-cylinder SI engine with simulated valvetrain (cam-driven valve lift)", "", Advanced;
+    gas_engine_i4: "0D+1D", "Engines", "Inline-four engine - 4-into-1 exhaust manifold and muffler noise", "", Advanced;
+    gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU - throttle, port injection, spark plugs (tip-in and rev)", "", Advanced;
+    gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU - dual exhaust burble and throttle blip", "", Advanced;
     gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep - MBT, peak pressure and knock (cases)", "";
-    opt_gas_spark_timing: "0D+1D", "Engines", "Spark timing and mixture optimization - MBT under knock and pressure limits", "";
+    opt_gas_spark_timing: "0D+1D", "Engines", "Spark timing and mixture optimization - MBT under knock and pressure limits", "", Advanced;
     gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D - gas force on a Chrono piston", "";
     gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
-    gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system - cylinder wall heat, coolant loop and radiator", "";
-    gas_turbojet: "0D+3D", "Propulsion", "Turbojet - compressor, combustor, turbine spool, thrust", "";
-    gas_microturbine_genset: "0D+1D", "Propulsion", "Micro gas-turbine genset - spool-up, shaft power balance and electrical output", "";
-    gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2-air)", "";
+    gas_direct_injector_one_step_burn_cases: "0D", "Engines", "Compression-ignition engine - direct fuel injector and Westbrook-Dryer one-step burn, injection timing (cases)", "", Advanced;
+    gas_cylinder_motored_adiabatic_closed_cycle_heat_transfer_cases: "0D", "Engines", "Motored closed cylinder - adiabatic isentropic cycle against Woschni and Hohenberg wall heat transfer (cases)", "";
+    gas_two_stroke_direct_injection_hohenberg: "0D", "Engines", "Two-stroke engine - port scavenging, direct injection and Hohenberg wall heat transfer", "", Advanced;
+    gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system - cylinder wall heat, coolant loop and radiator", "", Advanced;
+    gas_turbojet: "0D+3D", "Propulsion", "Turbojet - compressor, combustor, turbine spool, thrust", "", Advanced;
+    gas_microturbine_genset: "0D+1D", "Applications", "Micro gas-turbine genset - spool-up, shaft power balance and electrical output", "", Advanced;
+    gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2-air)", "", Advanced;
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
-    rocket_nozzle: "1D", "Propulsion", "Rocket nozzle - H2-O2 bell, start-up, chemistry and shock position (cases)", "";
-    opt_nozzle_contour_shape: "1D", "Propulsion", "Rocket nozzle expansion ratio optimization at sea level", "";
-    rocket_nozzle_2d: "0D+2D", "Propulsion", "Rocket nozzle 2D axisymmetric - H2-O2 bell start-up with shifting-equilibrium chemistry", "";
-    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D - side load from a cross flow", "";
-    ref_fridge_r134a: "0D", "Refrigeration", "Household refrigerator (R-134a) - capillary tube, thermostat cycling", "";
-    ref_co2_heat_pump: "0D", "Refrigeration", "Transcritical CO2 heat pump water heater - optimum gas cooler pressure (cases)", "";
-    opt_co2_heat_pump_cop: "0D", "Refrigeration", "Transcritical CO2 heat pump - optimal gas cooler pressure", "";
-    mc_heat_pump_cop_uq: "0D", "Refrigeration", "Transcritical CO2 heat pump - correlated Monte Carlo COP uncertainty", "";
-    ref_cascade_freezer: "0D", "Refrigeration", "CO2 and R-134a cascade freezer - cold store pull-down", "";
-    ref_cold_room: "0D", "Refrigeration", "Cold room at -20 C - R-134a condensing unit, pull-down and door openings", "";
-    ref_ecompressor_ac: "0D", "Refrigeration", "Electric AC compressor - DC motor, shaft and R-134a cycle cooling a cabin", "";
-    ref_heat_pump_pid: "0D", "Refrigeration", "Room air conditioner - PID variable speed versus on-off thermostat", "";
-    cfd_cylinder_2d: "2D", "Flow past bodies", "Karman vortex street behind a cylinder (Re = 100)", "";
-    cfd_cow: "3D", "Flow past bodies", "Aerodynamics of a cow - wind loads on a Holstein standing on the ground", "";
-    cfd_sphere_d3q27_3d: "3D", "Flow past bodies", "Flow past a sphere (3D D3Q27, multi-subdomain)", "";
+    rocket_nozzle: "1D", "Propulsion", "Rocket nozzle - H2-O2 bell, start-up, chemistry and shock position (cases)", "", Advanced;
+    opt_nozzle_contour_shape: "1D", "Propulsion", "Rocket nozzle expansion ratio optimization at sea level", "", Advanced;
+    rocket_nozzle_2d: "0D+2D", "Propulsion", "Rocket nozzle 2D axisymmetric - H2-O2 bell start-up with shifting-equilibrium chemistry", "", Advanced;
+    rocket_nozzle_2d_double_flux_contacts_cases: "0D+2D", "Propulsion", "Rocket nozzle 2D - contacts between gases, conservative against double flux (cases)", "", Advanced;
+    rocket_nozzle_chemistry_models_cases: "1D", "Propulsion", "Rocket nozzle chemistry models - frozen, shifting equilibrium and finite-rate kinetics (cases)", "", Advanced;
+    rocket_nozzle_conical_gas_compositions_cases: "0D+1D+2D", "Propulsion", "Conical nozzle on three gas compositions - fuel-air, burned and mass fractions, quasi-1D and 2D (cases)", "", Advanced;
+    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D - side load from a cross flow", "", Advanced;
+    ref_fridge_r134a: "0D", "Applications", "Household refrigerator (R-134a) - capillary tube, thermostat cycling", "";
+    ref_co2_heat_pump: "0D", "Applications", "Transcritical CO2 heat pump water heater - optimum gas cooler pressure (cases)", "";
+    opt_co2_heat_pump_cop: "0D", "Refrigeration", "Transcritical CO2 heat pump - optimal gas cooler pressure", "", Advanced;
+    mc_heat_pump_cop_uq: "0D", "Refrigeration", "Transcritical CO2 heat pump - correlated Monte Carlo COP uncertainty", "", Advanced;
+    ref_cascade_freezer: "0D", "Applications", "CO2 and R-134a cascade freezer - cold store pull-down", "", Advanced;
+    ref_cold_room: "0D", "Applications", "Cold room at -20 C - R-134a condensing unit, pull-down and door openings", "";
+    ref_ecompressor_ac: "0D", "Applications", "Electric AC compressor - DC motor, shaft and R-134a cycle cooling a cabin", "", Advanced;
+    ref_heat_pump_pid: "0D", "Applications", "Room air conditioner - PID variable speed versus on-off thermostat", "";
+    ref_ashp_frost_defrost: "0D", "Applications", "Air-source heat pump - outdoor coil frosting and defrost", "", Advanced;
+    th_moist_coil_defrost_modes_cases: "0D", "Applications", "Moist-air coil defrost modes - off, timed interval and on air flow loss (cases)", "", Advanced;
+    ref_ahri_eev_superheat: "0D", "Refrigeration", "AHRI 540 compressor map with electronic expansion valve - superheat setpoint steps", "", Advanced;
+    ref_r290_vs_r32_heat_pump: "0D", "Refrigeration", "R-290 vs R-32 water-to-water heat pump - same compressor and exchangers", "";
+    ref_r134a_parallel_flow_eev_equal_percentage: "0D", "Refrigeration", "R-134a water-to-water heat pump - parallel against counter flow exchangers, equal-percentage electronic valve", "", Advanced;
+    ref_r1233zd_high_temp_heat_pump: "0D", "Applications", "High-temperature heat pump with R-1233zd(E) - waste heat to 120 C process water", "", Advanced;
+    ref_r454b_heat_pump_glide: "0D", "Refrigeration", "R-454B heat pump with temperature glide - next to R-32 with the same compressor and exchangers", "", Advanced;
+    hyd_ev_battery_cooling: "0D", "Applications", "EV battery liquid cooling loop - pump, cold plate, thermostat and radiator", "", Advanced;
+    hyd_water_hammer: "0D", "Hydraulics", "Water hammer - fast valve closure in a 100 m steel pipe", "", Simple;
+    hyd_pipe_friction_correlations_orifice: "0D", "Hydraulics", "Pipe friction correlations - Colebrook-White, Churchill and Haaland in series with an orifice", "";
+    hyd_pipe_user_code_friction_factor_vs_correlations: "0D", "Hydraulics", "Pipe friction factor from user code - Colebrook-White, Haaland and the omp_friction module (analytic flow)", "";
+    hyd_valve_characteristics_3way_4way_thermostat: "0D", "Hydraulics", "Control valve characteristics - 2-way, 3-way, 4-way valves and a wax thermostat", "";
+    hyd_cooling_loop_hx_arrangements: "0D", "Hydraulics", "Liquid cooling loop - tabulated pump curve, geometric cold plate and heat exchanger flow arrangements", "", Advanced;
+    hyd_column_separation: "0D", "Hydraulics", "Column separation - vapour cavities after a fast valve closure", "";
+    hyd_cylinder_relief: "0D", "Hydraulics", "Hydraulic cylinder with relief valve - extension against a load, end stop and relief", "";
+    hyd_unsteady_friction: "0D", "Hydraulics", "Unsteady friction - laminar water hammer, quasi-steady against Zielke", "";
+    hyd_water_hammer_turbulent_unsteady_friction: "0D", "Hydraulics", "Turbulent water hammer - Vardy-Brown unsteady friction, Churchill and Haaland friction and pipe anchoring", "";
+    hyd_hose_viscoelastic: "0D", "Hydraulics", "Hydraulic hose - wave speed from the volumetric expansion, viscoelastic creep", "";
+    hyd_pipe_usercode_htc: "0D", "Hydraulics", "Pipe heat transfer - built-in Gnielinski vs user-code Dittus-Boelter film coefficient", "", Intermediate;
+    hyd_pipe_subvolume_wall_zones: "0D", "Hydraulics", "Pipe with one heat interface per subvolume - four wall zones at 310 to 340 K (analytic cell energy balance)", "";
+    hyd_bubbly_cavitation: "0D", "Hydraulics", "Aerated oil - bubbly-mixture wave speed and gaseous cavitation", "", Advanced;
+    hyd_aerated_oil_henry_equilibrium_wave_speed: "0D", "Hydraulics", "Aerated oil - Henry equilibrium air model, wave speed against line pressure", "", Advanced;
+    hyd_plunger_pump: "0D", "Hydraulics", "Plunger pump element - port-and-helix metering into a 300 bar rail", "";
+    hyd_plunger_shaft_driven_cycloidal_cam_table: "0D", "Hydraulics", "Plunger pump on a Chrono camshaft - tabulated cycloidal cam, delivery per stroke and cam torque", "";
+    hyd_pump_shaft_motor_torque_affinity_cases: "0D", "Hydraulics", "Centrifugal pump on a Chrono shaft - shaft power, torque and the affinity laws (cases)", "";
+    hyd_piezo_injector: "0D", "Hydraulics", "Piezo injector - stack actuator lifting the needle of a 1600 bar nozzle", "", Advanced;
+    hyd_injector_cylinder: "0D", "Engines", "Injector into an engine cylinder - liquid fuel line coupled to the cylinder charge", "", Advanced;
+    cfd_cylinder_2d: "2D", "Flow past bodies", "Karman vortex street behind a cylinder (Re = 100)", "", Simple;
+    cfd_cow: "3D", "Flow past bodies", "Aerodynamics of a cow - wind loads on a Holstein standing on the ground", "", Advanced;
+    cfd_sphere_d3q27_3d: "3D", "Flow past bodies", "Flow past a sphere (3D D3Q27, multi-subdomain)", "", Advanced;
+    cfd_sphere_fp16s_vs_fp32_cases: "3D", "Flow past bodies", "Flow past a sphere at Re = 20 - FP32 and FP16S storage precision on two lattices (3D CFD, cases)", "";
+    cfd_porous_filter_2d: "2D", "Flow past bodies", "Porous filter and inline axial fan in a 2D duct (Darcy-Forchheimer, cases)", "";
+    cfd_carreau_yasuda_duct_2d: "2D", "Flow past bodies", "Non-Newtonian shear-thinning flow in a 2D duct (Carreau-Yasuda vs. Newtonian, cases)", "";
+    cfd_fwh_sphere_wake_3d: "3D", "Flow past bodies", "Sphere wake noise (3D CFD + FW-H surface)", "", Advanced;
+    fvm_cavity_re100: "2D", "Internal flow (finite volume)", "Lid-driven cavity at Re = 100 - steady SIMPLEC versus Ghia et al. (1982)", "", Simple;
+    fvm_backstep_sst: "2D", "Internal flow (finite volume)", "Turbulent backward-facing step - k-omega SST reattachment (Driver & Seegmiller)", "", Advanced;
+    fvm_backstep_models: "2D", "Internal flow (finite volume)", "Backward-facing step - k-omega SST, GEKO and Reynolds-stress model compared", "", Advanced;
+    fvm_t3a_transition: "2D", "Internal flow (finite volume)", "Flat-plate bypass transition (ERCOFTAC T3A) - k-omega SST with and without the gamma model", "", Advanced;
+    fvm_backstep_ddes_shielding: "2D", "Internal flow (finite volume)", "Backward-facing step - DDES-shielded hybrid RANS-LES versus unsteady RANS", "", Advanced;
+    fvm_backstep_sgs_cases: "2D", "Internal flow (finite volume)", "Backward-facing step - WALE versus Smagorinsky subgrid model in the DDES hybrid (cases)", "", Advanced;
+    fvm_radiating_channel: "2D", "Internal flow (finite volume)", "Radiating hot gas in a channel - discrete-ordinates radiation versus convection only", "", Advanced;
+    fvm_heated_channel_radiation_quadrature: "2D", "Internal flow (finite volume)", "Heated channel with wall heat flux - gray radiation with S4 and S8 quadrature (cases)", "", Advanced;
+    fvm_bump_adjoint: "2D", "Internal flow (finite volume)", "Adjoint shape sensitivity - channel bump pressure drop versus finite differences (cases)", "", Advanced;
+    fvm_cavity_discretisation_cases: "2D", "Internal flow (finite volume)", "Lid-driven cavity at Re = 100 - convection scheme, SIMPLE / SIMPLEC and pressure solver (cases)", "", Advanced;
+    fvm_couette_startup_moving_wall: "2D", "Internal flow (finite volume)", "Couette flow start-up - moving wall, pressure outlets and Euler vs. BDF2 time stepping (cases)", "", Simple;
+    fvm_half_channel_symmetry_cases: "2D", "Internal flow (finite volume)", "Symmetry plane versus wall on the top side of a 2D channel (finite volume, Geometry, cases)", "", Simple;
+    fvm_venturi_cavitation_models: "2D", "Internal flow (finite volume)", "Cavitation in a channel throat - Schnerr-Sauer versus Zwart-Gerber-Belamri (cases)", "", Advanced;
+    twofluid_bubble_column: "2D", "Internal flow (finite volume)", "Bubble column hold-up - two-fluid model versus the drift-flux relation", "", Simple;
+    twofluid_stokes_drag_no_slip_cases: "2D", "Internal flow (finite volume)", "Small bubbles in a narrow column - Stokes and Schiller-Naumann drag, no-slip walls (two-fluid model, cases)", "";
+    twofluid_heated_wall_side_fixed_bubble_cases: "2D", "Internal flow (finite volume)", "Heated side walls of a water column - None, Left, Right, Both walls and a boiling wall with fixed bubble diameter (two-fluid model, cases)", "";
+    twofluid_bartolomei_boiling: "1D", "Internal flow (finite volume)", "Subcooled flow boiling in a heated tube - two-fluid RPI model versus Bartolomei (1982)", "", Advanced;
+    solid_plate_hole_submodel: "2D", "FEA solids", "Plate with a hole - global model and submodel versus Heywood K_t", "", Simple;
+    solid_plate_hole_element_plane_cases: "2D", "FEA solids", "Plate with a hole - Q4 and Q8 elements in plane stress and plane strain (cases)", "";
+    solid_ring_cyclic_modes: "2D", "Modal", "Ring modes from one 30° sector - cyclic symmetry versus thin-ring theory", "";
+    solid_hertz_contact: "2D", "Contact", "Roller on a plate - mortar contact versus Hertz", "", Simple;
+    solid_sliding_frictional_heating: "2D", "Contact", "Sliding pad - frictional heat μ·p·v split by effusivity, contact conductance", "";
+    solid_sliding_contact_conductance_cases: "2D", "Contact", "Brake pad on a disc - thermal contact conductance: none, constant and Cooper-Mikic-Yovanovich (cases)", "";
+    solid_sliding_contact_given_heat_partition_cases: "2D", "Contact", "Sliding contact - frictional heat partition given as a fraction (cases)", "";
+    solid_bonded_strip_dual_multiplier_cases: "2D", "Contact", "Bonded steel-aluminium strip in shear - tied mortar interface, standard and dual multipliers (cases)", "";
+    solid_centre_crack_tada: "2D", "FEA solids", "Centre-cracked panel - J and interaction integral versus Tada", "", Simple;
+    solid_edge_crack_tada_cases: "2D", "FEA solids", "Single-edge cracked panel - K_I against the Tada handbook for three crack lengths (cases)", "", Simple;
+    solid_edge_crack_plane_stress_and_strain_cases: "2D", "FEA solids", "Single-edge cracked panel - plane stress versus plane strain, K_I and J (cases)", "", Simple;
+    solid_enf_arc_length_snapback: "2D", "Composites", "ENF delamination snap-back - dissipation arc length versus beam theory", "", Advanced;
+    solid_dcb_path_control_cases: "2D", "Composites", "Double cantilever beam - mode I delamination with displacement control, arc length and viscous regularization (cases)", "", Advanced;
+    solid_rve_fibre_composite: "3D", "Composites", "Glass-epoxy fibre RVE - homogenized stiffness and conductivity", "";
+    solid_rve_inclusion_geometry_cases: "3D", "Composites", "Glass/epoxy composite homogenization - spheres, layers and short fibres with three orientation closures (cases)", "";
+    solid_drape_hemisphere: "3D", "Composites", "Woven ply draped on a hemisphere - shear angles and ABD", "";
+    solid_drape_half_cylinder_developable_zero_shear_cases: "3D", "Composites", "Fabric draping over a half cylinder - developable surface without shear (cases)", "";
+    solid_cure_cycle: "0D", "Composites", "Epoxy cure cycle - Kamal-Sourour kinetics, Tg, gel and vitrification", "", Simple;
+    solid_cure_adiabatic_runaway_cases: "0D", "Composites", "Adiabatic epoxy cure - thermal runaway and gel time against the starting temperature (cases)", "", Simple;
     cfd_dam_break_2d: "2D", "Free surface and particles", "2D dam break surge front (VOF free surface)", "";
     cfd_droplet_laplace_3d: "3D", "Free surface and particles", "3D droplet Laplace pressure jump (VOF surface tension)", "";
     cfd_particles_settling: "3D", "Free surface and particles", "Stokes settling of coupled particles (two-way drag)", "";
-    cfd_viv_2d: "2D+3D", "Fluid–structure interaction", "Vortex-induced vibration of a spring-mounted cylinder", "";
-    cfd_flag_2d: "1D+2D", "Fluid–structure interaction", "Flexible flag behind a cylinder (2D, detailed FSI)", "";
-    cfd_flex_wing: "2D+3D", "Fluid–structure interaction", "Flexible wing (detailed FSI)", "";
+    cfd_particles_tracer_vs_inertial_cases: "3D", "Free surface and particles", "Passive tracer and inertial particle released in a uniform stream - Schiller-Naumann relaxation (3D CFD, cases)", "";
+    cfd_wave_flume_2d: "2D", "Free surface and particles", "2D numerical wave flume - wetting contact angle (VOF free surface)", "";
+    cfd_spray_droplets_evaporation_erosion: "3D", "Free surface and particles", "Droplet evaporation (d²-law) and wall erosion (Finnie) in a still chamber", "";
+    cfd_droplet_wet_bulb_cases: "3D", "Free surface and particles", "Water droplet in hot dry air - lumped droplet temperature relaxes to the wet-bulb temperature (d²-law, 3D CFD, cases)", "";
+    cfd_vof_fe_hydrostatic_slab_3d: "3D", "Free surface and particles", "Hydrostatic load of a water column on an FE slab (VOF wall pressure → FE loads)", "", Advanced;
+    cfd_viv_2d: "2D+3D", "Fluid–structure interaction", "Vortex-induced vibration of a spring-mounted cylinder", "", Advanced;
+    hydro_sphere_regular_waves: "3D", "Fluid–structure interaction", "Floating sphere in regular waves (TDPF hydrodynamics)", "demo_FSI-TDPF_sphere_reg_waves";
+    hydro_sphere_free_decay_irregular_seas: "3D", "Fluid–structure interaction", "Floating sphere - free decay and irregular seas, radiation convolution and state-space (TDPF)", "", Advanced;
+    hydro_added_mass_inertial_and_body_axes_rotated_body_cases: "3D", "Fluid–structure interaction", "Added mass in inertial and body axes of a rotated body (cases)", "";
+    cfd_flag_2d: "1D+2D", "Fluid–structure interaction", "Flexible flag behind a cylinder (2D, detailed FSI)", "", Advanced;
+    cfd_flex_wing: "2D+3D", "Fluid–structure interaction", "Flexible wing (detailed FSI)", "", Advanced;
+    cfd_floating_buoy_2d: "2D+3D", "Fluid–structure interaction", "2D buoyant cylinder heave (2-way VOF FSI)", "", Advanced;
     cfd_heated_cylinder_2d: "2D", "Convective heat transfer", "Heated cylinders in cross-flow - resolved vs. correlation heat transfer", "";
     cfd_natural_convection_2d: "2D", "Convective heat transfer", "Natural convection from heated cylinders - resolved vs. Churchill-Chu", "";
-    cfd_fan_heatsink_3d: "0D+3D", "Convective heat transfer", "Fan-cooled heat sink in a duct (actuator-disk fan)", "";
-    cfd_reactive_particles_2d: "0D+2D", "Reactive heat transfer", "Ignition of reactive particles in a hot gas stream (Semenov)", "";
-    cfd_battery_runaway_2d: "0D+2D", "Reactive heat transfer", "Thermal runaway of air-cooled Li-ion cells after an internal short", "";
-    cfd_chem_reactor_wall_3d: "0D+3D", "Reactive heat transfer", "Hydrogen-air stirred reactor with a flow-cooled shell (Cantera kinetics)", "";
-    cfd_chem_combustor_hx_3d: "0D+3D", "Reactive heat transfer", "Methane combustor with a finned-tube flue-gas heat exchanger in a duct (Cantera)", "";
-    cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen-air in a heated vessel - the cooling flow decides ignition", "";
-    cfd_chem_plug_flow_2d: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel - conversion vs. Damkohler number (reactions in the lattice)", "";
-    cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand - thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "";
-    opt_cfd_propeller_surrogate: "0D+3D", "Propellers and rotors", "Propeller blade and RPM optimization - GP surrogate screening", "";
-    cfd_drone: "0D+3D", "Propellers and rotors", "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, motor cooling", "";
-    chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4-air)", "";
-    chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "";
-    chem_thermo_properties: "0D", "Thermodynamic properties", "Thermodynamic properties of air - frozen and equilibrium", "";
-    chem_transport_air: "0D", "Transport properties", "Transport properties of air versus temperature", "";
-    chem_ignition_arrhenius: "0D", "Ignition", "Ignition delay versus temperature (Arrhenius plot)", "";
-    chem_flame_speed: "0D", "Flames", "Laminar flame speed versus equivalence ratio", "";
-    chem_reactor_h2: "0D", "Reactors", "Constant-pressure reactor - hydrogen-air auto-ignition", "";
+    cfd_fan_heatsink_3d: "0D+3D", "Convective heat transfer", "Fan-cooled heat sink in a duct (actuator-disk fan)", "", Advanced;
+    cfd_frozen_flow_cht_2d: "0D+2D", "Convective heat transfer", "Frozen-flow CHT cooling of a heated electronics block (2D CFD + thermal network)", "", Advanced;
+    cfd_reactive_particles_2d: "0D+2D", "Reactive heat transfer", "Ignition of reactive particles in a hot gas stream (Semenov)", "", Advanced;
+    cfd_battery_runaway_2d: "0D+2D", "Reactive heat transfer", "Thermal runaway of air-cooled Li-ion cells after an internal short", "", Advanced;
+    cfd_chem_reactor_wall_3d: "0D+3D", "Reactive heat transfer", "Hydrogen-air stirred reactor with a flow-cooled shell (Cantera kinetics)", "", Advanced;
+    cfd_chem_combustor_hx_3d: "0D+3D", "Reactive heat transfer", "Methane combustor with a finned-tube flue-gas heat exchanger in a duct (Cantera)", "", Advanced;
+    cfd_chem_thermal_explosion_3d: "0D+3D", "Reactive heat transfer", "Thermal explosion of hydrogen-air in a heated vessel - the cooling flow decides ignition", "", Advanced;
+    cfd_chem_plug_flow_2d: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel - conversion vs. Damkohler number (reactions in the lattice)", "", Advanced;
+    cfd_chem_calibrated_one_step_cases: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel - one-step kinetics calibrated to Cantera ignition delays (2D CFD + Cantera, cases)", "", Advanced;
+    cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand - thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "", Advanced;
+    cfd_rotor_models_cases: "3D", "Propellers and rotors", "Static propeller - actuator disk, re-voxelized blades and immersed-boundary blades compared (3D CFD, cases)", "", Advanced;
+    opt_cfd_propeller_surrogate: "0D+3D", "Propellers and rotors", "Propeller blade and RPM optimization - GP surrogate screening", "", Advanced;
+    cfd_drone: "0D+3D", "Applications", "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, motor cooling", "", Advanced;
+    chem_flame_temperature: "0D", "Equilibrium", "Adiabatic flame temperature and equilibrium composition (CH4-air)", "", Simple;
+    chem_air_dissociation: "0D", "Equilibrium", "Dissociation of air at high temperature", "", Simple;
+    chem_composition_forms_methane_air_equilibrium: "0D", "Equilibrium", "Composition forms of methane-air equilibrium - fuel-air, mole and mass fractions, burned products and flame temperature", "";
+    chem_thermo_properties: "0D", "Thermodynamic properties", "Thermodynamic properties of air - frozen and equilibrium", "", Simple;
+    chem_air_mechanism_properties_equilibrium_transport: "0D", "Thermodynamic properties", "Air mechanism (air.yaml) - properties, equilibrium dissociation and transport against perfect-gas theory", "";
+    chem_composition_forms_h2_air_properties_transport: "0D", "Thermodynamic properties", "Composition forms of a stoichiometric H2-air mixture - properties and transport (fuel-air, mole and mass fractions, burned)", "";
+    chem_transport_air: "0D", "Transport properties", "Transport properties of air versus temperature", "", Simple;
+    chem_ignition_arrhenius: "0D", "Ignition", "Ignition delay versus temperature (Arrhenius plot)", "", Simple;
+    chem_ignition_cp_flame_speed_sweeps: "0D", "Ignition", "Ignition delay at constant pressure and volume, and methane flame speed versus temperature and pressure", "";
+    chem_composition_forms_h2_ignition_flame: "0D", "Ignition", "Hydrogen-air ignition delay and flame speed from mole and mass fractions, and a counterflow flame (air oxidizer)", "";
+    chem_diesel_surrogate_ignition_and_equilibrium: "0D", "Ignition", "Diesel surrogate n-dodecane - ignition delay with an NTC region and adiabatic flame temperature", "";
+    chem_flame_speed: "0D", "Flames", "Laminar flame speed versus equivalence ratio", "", Simple;
+    chem_reactor_h2: "0D", "Reactors", "Constant-pressure reactor - hydrogen-air auto-ignition", "", Simple;
+    chem_reactor_equilibrium_uv_shock_tube: "0D", "Reactors", "Hydrogen explosion - constant-volume and shock-tube reactors against UV equilibrium over a pressure sweep", "";
     chem_reactor_cooled_shell: "0D", "Reactors", "Hydrogen-air reactor with a heat-sink shell - wall heat through the heat interface (Cantera)", "";
+    chem_reactor_composition_forms_cases: "0D", "Reactors", "Hydrogen-air reactor initial composition - mole fractions, mass fractions, burned products and air (cases)", "";
+    chem_g6_psr_and_flames: "0D", "Reactors", "Cantera steady PSR, kinetics diagnostics and 1D flames", "", Advanced;
     @ wbm::wbm_radiation: "3D", "Acoustics (WBM)", "Sound radiated by a vibrating box (WBM)", "";
-    @ wbm::wbm_example: "3D", "Acoustics (WBM)", "WBM acoustic model sweep (pulsating sphere)", "";
-    @ wbm::wbm_cyl_rigid: "2D", "Acoustics (WBM)", "Rigid cylinder (exact reference)", "";
-    @ wbm::wbm_cyl_soft: "2D", "Acoustics (WBM)", "Sound-soft cylinder (exact reference)", "";
+    @ wbm::wbm_example: "3D", "Acoustics (WBM)", "WBM acoustic model sweep (pulsating sphere)", "", Simple;
+    @ wbm::wbm_cyl_rigid: "2D", "Acoustics (WBM)", "Rigid cylinder (exact reference)", "", Simple;
+    @ wbm::wbm_cyl_soft: "2D", "Acoustics (WBM)", "Sound-soft cylinder (exact reference)", "", Simple;
+    wbm_cylinder_boundary_conditions_cases: "2D", "Acoustics (WBM)", "Cylinder in a plane wave - rigid, sound-soft and absorbing boundary conditions against the exact series (2D acoustic WBM, cases)", "", Simple;
+    wbm_duct_end_rigid_soft_cases: "2D", "Acoustics (WBM)", "Piston-driven duct with a rigid or a sound-soft end wall - resonances against the plane-wave solution (2D acoustic WBM, cases)", "", Simple;
+    wbm_example_models_cases: "2D+3D", "Acoustics (WBM)", "WBM example models - scattering and radiation benchmarks of the wave based method (cases)", "", Simple;
+    wbm_pulsating_sphere_transient_sources_cases: "3D", "Acoustics (WBM)", "Pulsating sphere in a transient study - velocity amplitude from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_plane_wave_cylinder_transient_sources_cases: "2D", "Acoustics (WBM)", "Plane wave on a rigid cylinder in a transient study - amplitude from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_monopole_transient_sources_cases: "3D", "Acoustics (WBM)", "Point source in a transient study - strength from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_baffle_piston_transient_sources_cases: "2D", "Acoustics (WBM)", "Strip piston in a baffle in a transient study - wall velocity from a constant, a time history or a study channel (WBM, cases)", "";
     @ wbm::wbm_square_rigid: "2D", "Acoustics (WBM)", "Rigid square cylinder", "";
     @ wbm::wbm_two_cylinders: "2D", "Acoustics (WBM)", "Two rigid cylinders (multiple scattering)", "";
     @ wbm::wbm_resonator2d: "2D", "Acoustics (WBM)", "Helmholtz resonator scatterer", "";
     @ wbm::wbm_sonic_crystal: "2D", "Acoustics (WBM)", "Sonic crystal (3x3 rod array)", "";
     @ wbm::wbm_barrier: "2D", "Acoustics (WBM)", "Noise barrier with line source", "";
-    @ wbm::wbm_bassreflex: "2D", "Acoustics (WBM)", "Bass-reflex loudspeaker (thesis sec. 6.4)", "";
-    @ wbm::wbm_pulsating_cyl: "2D", "Acoustics (WBM)", "Pulsating cylinder (exact reference)", "";
-    @ wbm::wbm_car2d: "2D", "Acoustics (WBM)", "2D car-like cavity (thesis sec. 4.3)", "";
-    @ wbm::wbm_duct2d: "2D", "Acoustics (WBM)", "Anechoic duct (exact reference)", "";
-    @ wbm::wbm_sphere_rigid: "3D", "Acoustics (WBM)", "Rigid sphere (exact reference)", "";
-    @ wbm::wbm_sphere_soft: "3D", "Acoustics (WBM)", "Sound-soft sphere (exact reference)", "";
+    @ wbm::wbm_bassreflex: "2D", "Acoustics (WBM)", "Bass-reflex loudspeaker", "";
+    @ wbm::wbm_pulsating_cyl: "2D", "Acoustics (WBM)", "Pulsating cylinder (exact reference)", "", Simple;
+    @ wbm::wbm_car2d: "2D", "Acoustics (WBM)", "2D car-like cavity", "", Advanced;
+    @ wbm::wbm_duct2d: "2D", "Acoustics (WBM)", "Anechoic duct (exact reference)", "", Simple;
+    @ wbm::wbm_sphere_rigid: "3D", "Acoustics (WBM)", "Rigid sphere (exact reference)", "", Simple;
+    @ wbm::wbm_sphere_soft: "3D", "Acoustics (WBM)", "Sound-soft sphere (exact reference)", "", Simple;
     @ wbm::wbm_cube_rigid: "3D", "Acoustics (WBM)", "Rigid cube", "";
     @ wbm::wbm_cube_source: "3D", "Acoustics (WBM)", "Monopole next to a rigid cube", "";
-    @ wbm::wbm_pulsating_sphere: "3D", "Acoustics (WBM)", "Pulsating sphere (exact reference)", "";
+    @ wbm::wbm_pulsating_sphere: "3D", "Acoustics (WBM)", "Pulsating sphere (exact reference)", "", Simple;
     @ wbm::wbm_room: "3D", "Acoustics (WBM)", "Room with absorbing wall", "";
-    @ wbm::wbm_two_rooms: "3D", "Acoustics (WBM)", "Two rooms coupled by a doorway", "";
-    @ wbm::wbm_cavity3d: "3D", "Acoustics (WBM)", "Non-convex 3D cavity (thesis sec. 5.3)", "";
-    @ wbm::wbm_c_shape: "2D", "Acoustics (WBM)", "C-shaped scatterer (Bergen sec. 4.3.2)", "";
-    @ wbm::wbm_impedance_sphere: "3D", "Acoustics (WBM)", "Impedance sphere (exact, Bergen sec. 4.3.3)", "";
-    @ wbm::wbm_ml_transparent: "2D+3D", "Acoustics (WBM)", "Cylinder + transparent level (exact, Bergen sec. 6.3.1)", "";
-    @ wbm::wbm_ml_crystal: "2D+3D", "Acoustics (WBM)", "Sonic crystal - 5x5 rigid cylinders", "";
-    @ wbm::wbm_ml_squares: "2D+3D", "Acoustics (WBM)", "Two square cylinders, one level each", "";
-    @ wbm::wbm_ml_spheres: "2D+3D", "Acoustics (WBM)", "Three rigid spheres (3D)", "";
-    @ wbm::wbm_piston_baffle: "2D+3D", "Acoustics (WBM)", "Piston in a rigid baffle (exact, Bergen sec. 5.2.1)", "";
-    @ wbm::wbm_hemisphere_baffle: "2D+3D", "Acoustics (WBM)", "Hemisphere on a baffle (exact, Bergen sec. 5.2.2)", "";
-    @ wbm::wbm_slit_baffle: "2D+3D", "Acoustics (WBM)", "Diffraction through a slit in a baffle (Bergen sec. 5.2.3)", "";
-    @ wbm::wbm_outdoor_barrier: "2D+3D", "Acoustics (WBM)", "Outdoor noise barrier on rigid ground (Bergen sec. 5.2.4)", "";
-    @ wbm::wbm_engine_block: "3D", "Acoustics (WBM)", "Engine block radiation", "";
-    @ wbm::wbm_gearbox: "3D", "Acoustics (WBM)", "Ribbed gearbox housing", "";
-    @ wbm::wbm_cats_eye: "3D", "Acoustics (WBM)", "Cat's eye scattering (Bergen sec. 4.3.4)", "";
-    @ wbm::wbm_fe_sphere: "3D", "Acoustics (WBM)", "Rigid sphere via FE-WB (exact reference)", "";
-    @ wbm::wbm_fe_monopole: "3D", "Acoustics (WBM)", "Monopole inside the FE region (exact reference)", "";
+    @ wbm::wbm_two_rooms: "3D", "Acoustics (WBM)", "Two rooms coupled by a doorway", "", Advanced;
+    @ wbm::wbm_cavity3d: "3D", "Acoustics (WBM)", "Non-convex 3D cavity", "", Advanced;
+    @ wbm::wbm_c_shape: "2D", "Acoustics (WBM)", "C-shaped scatterer", "";
+    @ wbm::wbm_impedance_sphere: "3D", "Acoustics (WBM)", "Impedance sphere (exact reference)", "";
+    @ wbm::wbm_ml_transparent: "2D+3D", "Acoustics (WBM)", "Cylinder + transparent level (exact reference)", "", Advanced;
+    @ wbm::wbm_ml_crystal: "2D+3D", "Acoustics (WBM)", "Sonic crystal - 5x5 rigid cylinders", "", Advanced;
+    @ wbm::wbm_ml_squares: "2D+3D", "Acoustics (WBM)", "Two square cylinders, one level each", "", Advanced;
+    @ wbm::wbm_ml_spheres: "2D+3D", "Acoustics (WBM)", "Three rigid spheres (3D)", "", Advanced;
+    @ wbm::wbm_piston_baffle: "2D+3D", "Acoustics (WBM)", "Piston in a rigid baffle (exact reference)", "";
+    @ wbm::wbm_hemisphere_baffle: "2D+3D", "Acoustics (WBM)", "Hemisphere on a baffle (exact reference)", "";
+    @ wbm::wbm_slit_baffle: "2D+3D", "Acoustics (WBM)", "Diffraction through a slit in a baffle", "";
+    @ wbm::wbm_outdoor_barrier: "2D+3D", "Acoustics (WBM)", "Outdoor noise barrier on rigid ground", "";
+    @ wbm::wbm_engine_block: "3D", "Acoustics (WBM)", "Engine block radiation", "", Advanced;
+    @ wbm::wbm_gearbox: "3D", "Acoustics (WBM)", "Ribbed gearbox housing", "", Advanced;
+    @ wbm::wbm_cats_eye: "3D", "Acoustics (WBM)", "Cat's eye scattering", "";
+    @ wbm::wbm_fe_sphere: "3D", "Acoustics (WBM)", "Rigid sphere via FE-WB (exact reference)", "", Advanced;
+    @ wbm::wbm_fe_monopole: "3D", "Acoustics (WBM)", "Monopole inside the FE region (exact reference)", "", Advanced;
+    life_cantilever_fatigue: "0D+3D", "Reliability & fatigue", "Cantilever bending fatigue - rainflow, S-N and Miner monitor", "";
+    life_mission_profile_aging_bondwire_bearing: "0D", "Reliability & fatigue", "Life monitors on a mission profile - capacitor and insulation aging, bond-wire power cycling, bearing L10", "";
+    life_li_ion_capacity_fade_cycling: "0D", "Reliability & fatigue", "Li-ion capacity fade of a continuously cycled 2.3 Ah cell - cycle and calendar laws at three temperatures", "";
+    life_mean_stress_corrections_rainflow: "0D", "Reliability & fatigue", "Mean-stress corrections of a rainflow fatigue monitor - Goodman, Gerber, Soderberg, Morrow and Walker (cases)", "";
+    life_sn_curve_sources_and_endurance_limit_treatment_cases: "0D", "Reliability & fatigue", "S-N curve definitions and treatment below the endurance limit (cases)", "";
+    life_random_vibration_spectral_fatigue_methods: "0D", "Reliability & fatigue", "Random-vibration fatigue - Dirlik, narrow band, Tovo-Benasciutti and Steinberg three-band monitors", "";
+    life_igbt_power_cycling: "0D", "Reliability & fatigue", "Inverter power module power cycling - bond-wire LESIT life and solder fatigue", "";
+    life_solder_cycling_presets_cases: "0D", "Reliability & fatigue", "Solder joint thermal cycling life - Coffin-Manson, Norris-Landzberg and custom constants (cases)", "";
+    life_gearbox_bearing_l10: "0D", "Reliability & fatigue", "Gearbox input bearing life - ISO 281 L10 and L10m", "";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -434,6 +739,18 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
                     }
                 }
             }
+            k if crate::pde::fvm::model::is_fvm(k) => {
+                set.insert(Physics::Cfd);
+                if matches!(c.params.get("energy"), Some(Value::Bool(true))) {
+                    set.insert(Physics::Thermal);
+                }
+            }
+            k if crate::pde::fvm::twofluid_model::is_twofluid(k) => {
+                set.insert(Physics::Cfd);
+                if matches!(c.params.get("boiling"), Some(Value::Bool(true))) {
+                    set.insert(Physics::Thermal);
+                }
+            }
             _ => set.extend(def.physics()),
         }
     }
@@ -444,41 +761,59 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
 /// plain gas-dynamics components (no acoustic source or microphone).
 const PHYSICS_EXTRA: &[(&str, crate::library::Physics)] = &[("gas_helmholtz", crate::library::Physics::Acoustics)];
 
-static DEMO_PHYSICS: std::sync::OnceLock<Vec<Vec<crate::library::Physics>>> = std::sync::OnceLock::new();
+/// Per-demo data derived from the built models: physics groups and the description text.
+struct DemoInfo {
+    physics: Vec<Vec<crate::library::Physics>>,
+    /// model descriptions, lower case (for the text search of the example library)
+    descriptions: Vec<String>,
+}
+
+static DEMO_INFO: std::sync::OnceLock<DemoInfo> = std::sync::OnceLock::new();
+
+fn demo_info() -> &'static DemoInfo {
+    DEMO_INFO.get_or_init(|| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut info = DemoInfo { physics: vec![], descriptions: vec![] };
+                for d in demos() {
+                    let p = (d.build)();
+                    let mut v = physics_of(&p);
+                    for (id, ph) in PHYSICS_EXTRA {
+                        if *id == d.id && !v.contains(ph) {
+                            v.push(*ph);
+                        }
+                    }
+                    v.sort();
+                    info.physics.push(v);
+                    info.descriptions.push(p.description.to_lowercase());
+                }
+                info
+            })
+            .expect("spawn")
+            .join()
+            .unwrap_or(DemoInfo { physics: vec![], descriptions: vec![] })
+    })
+}
 
 /// Physics groups of every demo (same order as [`demos`]). Builds all example models once
 /// (a moment); use [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
 pub fn demo_physics() -> &'static [Vec<crate::library::Physics>] {
-    DEMO_PHYSICS.get_or_init(|| {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                demos()
-                    .iter()
-                    .map(|d| {
-                        let mut v = physics_of(&(d.build)());
-                        for (id, ph) in PHYSICS_EXTRA {
-                            if *id == d.id && !v.contains(ph) {
-                                v.push(*ph);
-                            }
-                        }
-                        v.sort();
-                        v
-                    })
-                    .collect()
-            })
-            .expect("spawn")
-            .join()
-            .unwrap_or_default()
-    })
+    &demo_info().physics
 }
 
 /// The physics groups if they have been computed already.
 pub fn demo_physics_ready() -> Option<&'static [Vec<crate::library::Physics>]> {
-    DEMO_PHYSICS.get().map(|v| v.as_slice())
+    DEMO_INFO.get().map(|i| i.physics.as_slice())
 }
 
-/// Starts computing the physics groups in a background thread (once).
+/// Lower-case model descriptions of every demo (same order as [`demos`]) if they have been
+/// computed already (together with the physics groups).
+pub fn demo_descriptions_ready() -> Option<&'static [String]> {
+    DEMO_INFO.get().map(|i| i.descriptions.as_slice())
+}
+
+/// Starts computing the physics groups and descriptions in a background thread (once).
 pub fn demo_physics_prefetch() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
@@ -613,13 +948,13 @@ impl B {
         id
     }
 
-    /// Adds `asset` with explicit Step 2 mesh settings, binds it to `comp_id`, and returns the new asset ID.
+    /// Adds `asset` with explicit mesh settings, binds it to `comp_id`, and returns the new asset ID.
     pub fn set_geom_mesh(&mut self, comp_id: u32, mut asset: GeometryAsset, shape: ElemShape, size: f64, min_size: f64, growth: f64) -> u32 {
         asset.mesh_spec = Some(MeshSpec { enabled: true, shape, size, min_size, growth, ..Default::default() });
         self.set_geom(comp_id, asset)
     }
 
-    /// Updates Step 2 mesh sizing on the `GeometryAsset` currently bound to `comp_id`.
+    /// Updates the mesh sizing on the `GeometryAsset` currently bound to `comp_id`.
     pub fn set_geom_size(&mut self, comp_id: u32, size: f64, min_size: f64, growth: f64) {
         let Some(aid) = self.p.comp(comp_id).and_then(|c| c.geom.as_ref().map(|g| g.asset_id)) else { return };
         if let Some(a) = self.p.geometry_mut(aid) {
@@ -672,7 +1007,7 @@ pub fn cad_face_iface(name: &str, feature: u32, face: u32) -> GeomInterfaceDef {
     geom_iface(name, GeomEntityKind::Face, GeomSelector::CadFace { feature, face })
 }
 
-/// 3D solid box `[lo, hi]` with named interfaces and Step 2 mesh size.
+/// 3D solid box `[lo, hi]` with named interfaces and mesh size.
 pub fn solid_box_asset(lo: [f64; 3], hi: [f64; 3], ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
     let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let sz = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
@@ -686,7 +1021,7 @@ pub fn solid_box_asset(lo: [f64; 3], hi: [f64; 3], ifaces: Vec<GeomInterfaceDef>
     }
 }
 
-/// 1D polyline part with `"end A"` and `"end B"` interfaces plus Step 2 mesh size.
+/// 1D polyline part with `"end A"` and `"end B"` interfaces plus mesh size.
 pub fn line_asset(pts: Vec<[f64; 3]>, mut ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
     let (a, z) = (pts[0], pts[pts.len() - 1]);
     let mut v = vec![near_iface("end A", a), near_iface("end B", z)];
@@ -706,7 +1041,7 @@ pub fn line_asset(pts: Vec<[f64; 3]>, mut ifaces: Vec<GeomInterfaceDef>, size: f
     }
 }
 
-/// 2D planar shell in the XY plane with named interfaces and Step 2 mesh size.
+/// 2D planar shell in the XY plane with named interfaces and mesh size.
 pub fn shell_asset(features: Vec<GeomFeature>, ifaces: Vec<GeomInterfaceDef>, size: f64) -> GeometryAsset {
     GeometryAsset {
         name: "Shell".into(),

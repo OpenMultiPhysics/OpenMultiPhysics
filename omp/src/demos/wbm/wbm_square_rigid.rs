@@ -4,7 +4,7 @@ use super::*;
 use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    // the thesis' sector partition (sectors of at most 45 degrees) between the square and the truncation circle (R = 0.6 m)
+    // sector partition (Bergen 2010, "Wave based modelling techniques for unbounded acoustic problems"; sectors of at most 45 degrees) between the square and the truncation circle (R = 0.6 m)
     let mut dom = super::ac_dom2(0.6);
     dom.push(("partition", ch("Sectors around the obstacle (2D)")));
     dom.push(("span", n(45.0)));

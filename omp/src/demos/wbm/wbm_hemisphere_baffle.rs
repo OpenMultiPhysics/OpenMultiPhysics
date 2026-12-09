@@ -1,4 +1,4 @@
-//! Original WBM application example 'Hemisphere on a baffle (exact, Bergen §5.2.2)', built on the model map from acoustic components.
+//! WBM application example 'Hemisphere on a baffle' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.2; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

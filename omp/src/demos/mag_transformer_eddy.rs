@@ -40,7 +40,7 @@ pub fn build() -> Project {
         reg("air", "Air", Some(0.0), vec![rect(0.0, 0.0, 0.14, 0.14)]),
         reg(
             "core",
-            "Silicon steel M19",
+            "Non-oriented electrical steel (M19-class)",
             Some(0.0),
             vec![
                 rect(0.0, 0.0, 0.080, 0.080),

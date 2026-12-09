@@ -1,4 +1,4 @@
-//! Original WBM application example 'Piston in a rigid baffle (exact, Bergen §5.2.1)', built on the model map from acoustic components.
+//! WBM application example 'Piston in a rigid baffle' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.1; built on the model map from acoustic components.
 #![allow(unused_imports)]
 use super::*;
 use crate::model::{Project, Value};

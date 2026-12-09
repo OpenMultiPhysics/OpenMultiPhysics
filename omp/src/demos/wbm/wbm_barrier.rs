@@ -4,7 +4,7 @@ use super::*;
 use crate::model::{Project, Value};
 
 pub fn build() -> Project {
-    // the thesis' sector partition of the fluid around the barrier: sectors of at most 30 degrees
+    // sector partition of the fluid around the barrier (Bergen 2010, "Wave based modelling techniques for unbounded acoustic problems"): sectors of at most 30 degrees
     let mut dom = super::ac_dom2(1.0);
     dom.push(("partition", ch("Sectors around the obstacle (2D)")));
     dom.push(("span", n(30.0)));

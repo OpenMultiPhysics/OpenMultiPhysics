@@ -23,13 +23,20 @@
 //!   circuit components get their new temperatures. The energy the FE surface gained beyond what the network
 //!   gave up in a step is settled by the node in the next step (energy debt), so the exchange conserves energy.
 //!   Static study: steady state of the network (without FE coupling).
+//! * Phase-change material: a PCM Mass (`th_pcm`) is a node with latent heat storage by the enthalpy method (see
+//!   [`crate::pcm`]), a PCM Slab (`th_pcm_slab`) a one-dimensional row of such cells with conduction between them
+//!   (k blended with the liquid fraction). Their stored energy m·(h(T, φ) − h(T_old, φ_old)) enters the heat balance
+//!   of the step with its tangent (apparent heat capacity) in the Newton iteration, so the plateau of the melting range
+//!   and the latent heat are resolved for any step length (energy conserving). A Moist-Air Coil (`th_moist_coil`) sits
+//!   on the node of a refrigerant evaporator and adds the air-side humidity, condensation, frost growth and defrost to
+//!   it (handled by [`crate::refrig::frost`]).
 //!
 //! Temperatures of the network are in kelvin (like the FE parts); circuit components keep °C.
 
 use crate::assemble::{Ctx, NodeSet, Probe, Target, P};
 use crate::circuit::engine::{self as eng, Circuit};
 use crate::circuit::linalg::{Lu, Mat};
-use crate::library::{choice, func, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
+use crate::library::{boolean, choice, func, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use crate::validate::Issue;
 use std::collections::HashMap;
@@ -66,6 +73,8 @@ struct Step<'a> {
 
 pub const COND_MODES: &[&str] = &["Thermal resistance", "Geometry (k·A / L)", "Thermal conductance"];
 pub const MASS_MODES: &[&str] = &["Heat capacity", "Mass × specific heat"];
+/// Defrost strategies of a moist-air coil.
+pub const DEFROST: &[&str] = &["Off", "Timed (interval)", "On air flow loss"];
 
 /// Whether `kind` is a lumped heat transfer component.
 pub fn is_thermal(kind: &str) -> bool {
@@ -89,6 +98,11 @@ fn network_object(kind: &str) -> &'static str {
         "th_flow" => "Thermal network: advective coolant-flow link (ṁ·c_p, upwind between two nodes)",
         "th_pump" => "Thermal network: shaft-driven pump or fan (affinity laws, advective coolant link, load torque on the Chrono shaft)",
         "th_heat_pipe" => "Thermal network: heat pipe (high conductance in its operating range, capillary heat flow limit)",
+        "th_delphi" => "Thermal network: JEDEC 2-Resistor / 7-port DELPHI compact thermal model",
+        "th_s2s_enclosure" => "Thermal network: gray-diffuse surface-to-surface radiosity enclosure (exchange-area radiation links)",
+        "th_pcm" => "Thermal network: phase-change mass (enthalpy method with melting range, latent heat and supercooling)",
+        "th_pcm_slab" => "Thermal network: one-dimensional phase-change slab (enthalpy method cells with conduction between them)",
+        "th_moist_coil" => "Thermal network: moist-air side of an evaporator coil (humidity, condensation, frost growth and defrost)",
         _ => "Thermal network: node or conductance of the lumped thermal network",
     }
 }
@@ -219,6 +233,77 @@ pub fn defs() -> Vec<CompDef> {
                 num("T_min", "Lowest operating temperature", "Operating range", "K", 278.15).help("Below it the working fluid is frozen / too viscous (water: ≈ 5 °C)."),
                 num("T_max", "Highest operating temperature", "Operating range", "K", 523.15).help("Above it the pipe dries out or over-pressurizes (water: ≈ 250 °C)."),
                 num("g_off", "Wall conductance G_off", "Operating range", "W/K", 0.05).help("Conduction of the empty wall outside the operating range."),
+            ],
+        ),
+        ct(
+            "th_pcm",
+            "PCM Mass (latent heat storage)",
+            "❄",
+            "Lumped phase-change material (paraffin, salt hydrate, ice) on a node, solved by the enthalpy method: it stores sensible heat with c_s / c_l and the latent heat L while it melts over the range T_m ± ΔT/2 (smooth liquid fraction φ, the apparent heat capacity peaks at L·π/(2·ΔT)), so the node temperature rests on a plateau near T_m while it charges or discharges and the energy stored over the plateau is m·L. Optional supercooling: freezing begins ΔT_sc below the melting range, with scanning curves for partial cycles. Give the properties directly or name a phase-change Material of the project or the built-in library (e.g. paraffin_rt42). Wire the interface to the node the PCM exchanges heat with (a Conduction / Convection to a heat-transfer fluid). Channels: temperature, liquid fraction, stored energy (sensible and latent, relative to the start) and latent energy stored.",
+            vec![hp("node", Side::Top)],
+            vec![
+                text("material", "Material (id or name)", "Material", "").help("Id or name of a phase-change Material (project materials first, then the built-in library, e.g. paraffin_rt42): its melting range, latent heat, specific heats and conductivities replace the attributes below. Empty: use the attributes."),
+                num("m", "Mass", "Main", "kg", 10.0),
+                num("t_melt", "Melting temperature T_m", "Melting", "K", 315.15).help("Centre of the melting range."),
+                num("dt_mushy", "Melting range ΔT", "Melting", "K", 4.0).help("Full width of the temperature range over which the material melts (0.5–2 K for pure paraffins and salt hydrates, a few kelvin for commercial blends, 0.1 K for ice / water). A smaller range gives a flatter plateau and a stiffer solution."),
+                num("latent", "Latent heat of fusion L", "Melting", "J/kg", 165000.0).help("≈ 334 kJ/kg ice, 150–250 kJ/kg paraffins, 170–280 kJ/kg salt hydrates."),
+                num("t_hyst", "Supercooling ΔT_sc", "Melting", "K", 0.0).help("Freezing begins this far below the melting range (salt hydrates 2–10 K, paraffins ≈ 0). 0: no hysteresis."),
+                num("cp_s", "Specific heat (solid)", "Properties", "J/(kg·K)", 2000.0),
+                num("cp_l", "Specific heat (liquid)", "Properties", "J/(kg·K)", 2000.0),
+                num("T0", "Initial temperature", "Initial state", "K", 293.15),
+                num("x0", "Initial liquid fraction", "Initial state", "-", -1.0).help("-1: equilibrium at the initial temperature. A value in [0, 1] sets a supercooled liquid or an overheated solid (used with supercooling ΔT_sc > 0 only)."),
+            ],
+        ),
+        ct(
+            "th_pcm_slab",
+            "PCM Slab (1D latent heat storage)",
+            "▤",
+            "Plate of phase-change material between the faces a and b (a storage plate, a wall layer, a melting / freezing front): n cells of the enthalpy method in a row, conduction between the cells with the conductivity blended by the liquid fraction, k = (1 − φ)·k_s + φ·k_l. A Stefan problem (the melting front of a slab heated on one face, Neumann solution) is resolved by the cells; energy is conserved exactly. Wire a and b to heat nodes (a Convection / Conduction to the heat-transfer fluid, a Fixed Temperature, a room); an open face is adiabatic. Channels: temperatures of the cells next to each face and the mean, heat flows into the slab through each face, mean liquid fraction (the molten thickness is φ·thickness), stored and latent energy.",
+            vec![hp("a", Side::Left), hp("b", Side::Right)],
+            vec![
+                text("material", "Material (id or name)", "Material", "").help("Id or name of a phase-change Material: melting range, latent heat, specific heats and conductivities (and density) replace the attributes below. Empty: use the attributes."),
+                num("area", "Face area A", "Geometry", "m²", 0.1),
+                num("thickness", "Thickness", "Geometry", "m", 0.02),
+                int("n", "Cells", "Geometry", 20).help("Cells through the thickness (4–400): the melting front is resolved to one cell."),
+                num("rho", "Density ρ", "Properties", "kg/m³", 800.0).help("Of both phases (the volume change of melting is neglected)."),
+                num("t_melt", "Melting temperature T_m", "Melting", "K", 315.15),
+                num("dt_mushy", "Melting range ΔT", "Melting", "K", 1.0),
+                num("latent", "Latent heat of fusion L", "Melting", "J/kg", 165000.0),
+                num("t_hyst", "Supercooling ΔT_sc", "Melting", "K", 0.0),
+                num("cp_s", "Specific heat (solid)", "Properties", "J/(kg·K)", 2000.0),
+                num("cp_l", "Specific heat (liquid)", "Properties", "J/(kg·K)", 2000.0),
+                num("k_s", "Conductivity (solid)", "Properties", "W/(m·K)", 0.2),
+                num("k_l", "Conductivity (liquid)", "Properties", "W/(m·K)", 0.2),
+                num("T0", "Initial temperature", "Initial state", "K", 293.15),
+                num("x0", "Initial liquid fraction", "Initial state", "-", -1.0).help("-1: equilibrium at the initial temperature (used with supercooling only otherwise)."),
+            ],
+        ),
+        ct(
+            "th_moist_coil",
+            "Moist-Air Coil (condensation, frost, defrost)",
+            "❅",
+            "Air side of a refrigerant evaporator with the humidity of the air: wire 'air' to the heat node of the evaporator (the node whose temperature is the dry-bulb temperature of the air entering the coil, the same node as the evaporator's 'heat' interface). The coil then removes sensible and latent heat. The refrigerant sees the total, the node only the sensible part (the latent part comes with the moisture of the incoming air, at its humidity ratio from the relative humidity set here). Wet-coil model (Lewis number 1, enthalpy potential): per segment Q = k·[(T_air − T_ref) + (h_lat/c_p)·(W_in − W_s(T_surface))⁺], the surface temperature T_surface follows from the heat flux through the refrigerant-side resistance and the frost layer. Moisture condenses above 0 °C and deposits as frost below it (water drains off). Frost: the mass grows with the latent heat, its density follows the surface temperature (Hayashi), the thickness is mass/density, its conductivity (Lee) adds a conductive resistance to the coil (UA falls) and the thickness blocks the fin gap (the air flow falls along the fan curve). Defrost (electric heater, compressor and fan off) starts on a timer or when the air flow has fallen to a set fraction and ends when the frost has melted. Channels: frost mass and thickness, air flow and UA ratios, latent / sensible heat, humidity, condensate, defrost state and energy.",
+            vec![hp("air", Side::Top)],
+            vec![
+                func("rh", "Inlet relative humidity", "Air", "t [s]", "-", FnSpec::Const { v: 0.85 }).help("Relative humidity (0–1) of the air entering the coil, at the dry-bulb temperature of the heat node."),
+                num("p_atm", "Air pressure", "Air", "Pa", 101325.0),
+                num("area", "Air-side surface area", "Coil", "m²", 30.0).help("Fin + tube surface that collects the frost: frost mass per area = frost mass / area."),
+                num("gap", "Fin gap", "Coil", "mm", 3.0).help("Free passage between two fins: the frost layers of both fins close it when the thickness reaches half of it."),
+                num("air_frac", "Air-side share of the dry resistance", "Coil", "-", 0.85).help("(air-side resistance)/(air-side + wall + refrigerant-side resistance) of the clean dry coil. The rest is between the surface and the refrigerant; the frost adds to it."),
+                num("dp_share", "Coil share of the fan pressure", "Coil", "-", 0.7).help("Coil pressure drop at the clean design flow as a fraction of the fan's shut-off pressure (the rest is the fan curve's own slope): the air flow along the fan curve is r_Q = (a·θ⁻ᵐ + 1 − a)^(−1/2), θ = free flow area fraction, a = this share, m = blockage exponent."),
+                num("exp_block", "Blockage exponent m", "Coil", "-", 2.0).help("Pressure drop of the coil ∝ θ⁻ᵐ (θ = free-flow area fraction): 1.5–2.5."),
+                num("theta_min", "Smallest free-flow fraction", "Coil", "-", 0.05),
+                boolean("frost", "Frost on the coil below 0 °C", "Frost", true).help("Off: moisture condenses as water also below 0 °C (no frost layer, no blockage)."),
+                num("rho_min", "Smallest frost density", "Frost", "kg/m³", 30.0).help("Limits the Hayashi density ρ = 650·exp(0.277·T_surface[°C]) from below (fluffy frost on a cold surface)."),
+                num("rho_max", "Largest frost density", "Frost", "kg/m³", 400.0),
+                num("frost0", "Initial frost mass", "Frost", "kg/m²", 0.0).help("Frost per area of surface at the start."),
+                choice("defrost", "Defrost", "Defrost", DEFROST, DEFROST[0]).help("Timed: starts every 'interval'. On air flow loss: starts when the air flow ratio falls below the limit. In both cases the electric heater melts the frost with the compressor and fan stopped; the cycle ends when all frost has melted (or at the time limit)."),
+                num("t_interval", "Timed defrost interval", "Defrost", "s", 3600.0).when("defrost", &["Timed (interval)"]),
+                num("flow_min", "Air flow ratio that starts defrost", "Defrost", "-", 0.75).when("defrost", &["On air flow loss"]),
+                num("p_heater", "Defrost heater power", "Defrost", "W", 3000.0).when("defrost", &["Timed (interval)", "On air flow loss"]),
+                num("eta_heater", "Share of the heater power melting frost", "Defrost", "-", 0.7).when("defrost", &["Timed (interval)", "On air flow loss"]).help("The rest is lost to the surroundings (not accounted)."),
+                num("t_max", "Longest defrost", "Defrost", "s", 900.0).when("defrost", &["Timed (interval)", "On air flow loss"]),
+                boolean("stop_comp", "Stop the compressor during defrost", "Defrost", true).when("defrost", &["Timed (interval)", "On air flow loss"]),
             ],
         ),
         ct(
@@ -465,6 +550,11 @@ pub struct Runtime {
     pub(crate) hp: Vec<HeatPipe>,
     /// shaft-driven pumps / fans of coolant streams
     pub(crate) pumps: Vec<Pump>,
+    /// phase-change masses on nodes (PCM masses and the cells of PCM slabs), their groups (one per component) and the
+    /// conduction between the cells of a slab and to its faces
+    pub(crate) pcms: Vec<PcmNode>,
+    pub(crate) pcm_groups: Vec<PcmGroup>,
+    pub(crate) pcm_links: Vec<PcmLink>,
     /// convections between lumped ends that an external input may drive: (component, link, area [m²])
     conv: Vec<(String, usize, f64)>,
     saved_fn: HashMap<(String, String), FnSpec>,
@@ -486,6 +576,63 @@ pub(crate) struct Pump {
     omega: f64,
     power: f64,
     torque: f64,
+}
+
+/// Phase-change mass on a node: the enthalpy method of [`crate::pcm`] (a PCM Mass, or one cell of a PCM Slab).
+#[derive(Clone, Debug)]
+pub(crate) struct PcmNode {
+    node: usize,
+    /// mass [kg]
+    m: f64,
+    p: crate::pcm::Pcm,
+    /// liquid fraction and specific enthalpy [J/kg] now, and at the start of the run
+    phi: f64,
+    h: f64,
+    phi0: f64,
+    h0: f64,
+}
+
+impl PcmNode {
+    /// Enthalpy change of the step to temperature `t` [J], and its tangent m·∂h/∂T [J/K], from the temperature
+    /// `t_old` at the start of the step.
+    fn storage(&self, t: f64, t_old: f64) -> (f64, f64) {
+        let (dh, c_eff, _) = self.p.step(t, t_old, self.phi);
+        (self.m * (dh + self.p.enthalpy(t_old, self.phi) - self.h), self.m * c_eff)
+    }
+
+    /// Advances the state over a step from `t_old` to `t`.
+    fn commit(&mut self, t_old: f64, t: f64) {
+        let (phi, _) = self.p.branch(t, t_old, self.phi);
+        self.phi = phi;
+        self.h = self.p.enthalpy(t, phi);
+    }
+}
+
+/// The phase-change masses of one component.
+#[derive(Clone, Debug)]
+pub(crate) struct PcmGroup {
+    comp: String,
+    /// indices into `Runtime::pcms`
+    cells: Vec<usize>,
+    /// slab: the heat nodes at the faces a and b (None: open, adiabatic), the face area [m²] and the cell thickness [m]
+    slab: bool,
+    ends: [Option<usize>; 2],
+    area: f64,
+    dx: f64,
+}
+
+/// Conduction inside a PCM slab: between cells `j` and `j + 1` (`kind` 0), or between a face node and the end cell
+/// (`kind` 1: face a → first cell, 2: last cell → face b). The conductance follows the liquid fraction of the cells
+/// at the start of the step.
+#[derive(Clone, Debug)]
+pub(crate) struct PcmLink {
+    /// node indices of the two ends (heat flows a → b)
+    a: usize,
+    b: usize,
+    g: f64,
+    group: usize,
+    kind: u8,
+    j: usize,
 }
 
 /// A heat pipe: conductance `g` while the mean temperature lies in [t_min, t_max] (else `g_off`, the
@@ -575,6 +722,8 @@ pub(crate) struct Ext {
     q: f64,
     /// heat flow of the last step [W]
     out: f64,
+    /// implicit coupling to the nodes of other external exchanges: heat leaving this node += Σ g·T_j [W/K]
+    cross: Vec<(usize, f64)>,
 }
 
 /// Groups of heat interfaces (thermal nets): members and the FE areas among them.
@@ -720,7 +869,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             ends.insert(k.clone(), end(k.0, &k.1));
         }
     }
-    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, nonconv: 0, hp_unsettled: false, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::mag::is_magnetic(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], conv: vec![], saved_fn: HashMap::new(), saved_h: HashMap::new(), live_locked: std::collections::HashSet::new() };
+    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, nonconv: 0, hp_unsettled: false, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::mag::is_magnetic(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::hyd::is_hyd(&c.kind) || crate::control::is_control(&c.kind) || crate::rom::couple::is_rom_thermal(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], pcms: vec![], pcm_groups: vec![], pcm_links: vec![], conv: vec![], saved_fn: HashMap::new(), saved_h: HashMap::new(), live_locked: std::collections::HashSet::new() };
     for s in rt.surfs.iter_mut() {
         s.refresh(&mut cx.sim);
     }
@@ -915,6 +1064,219 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
                 let heat = p.num("p_heat").map_err(ctx)?.max(0.0);
                 rt.links.push(Link { comp: name.clone(), kind: "th_flow", path: Path::Adv(k.max(0.0)), a, b, free: FnSpec::Const { v: 293.15 }, fn_a: -1, fn_b: -1, q: 0.0, e: 0.0, rad: false, speed, lpm, heat, leader: leader.trim().to_string(), env: [0.0; 2], debt: [0.0; 2] });
             }
+            "th_pcm" | "th_pcm_slab" => {
+                let slab = c.kind == "th_pcm_slab";
+                let hyst = p.num("t_hyst").map_err(ctx)?.max(0.0);
+                let mat_id = p.text("material");
+                let mut rho_mat = None;
+                let pcm = if mat_id.trim().is_empty() {
+                    crate::pcm::Pcm {
+                        t_melt: p.num("t_melt").map_err(ctx)?,
+                        dt_mushy: p.num("dt_mushy").map_err(ctx)?,
+                        latent: p.num("latent").map_err(ctx)?.max(0.0),
+                        cp_s: p.num("cp_s").map_err(ctx)?,
+                        cp_l: p.num("cp_l").map_err(ctx)?,
+                        k_s: if slab { p.num("k_s").map_err(ctx)? } else { 0.0 },
+                        k_l: if slab { p.num("k_l").map_err(ctx)? } else { 0.0 },
+                        t_hyst: hyst,
+                    }
+                } else {
+                    let m = project.material(mat_id.trim()).ok_or_else(|| ctx(format!("material '{}' not found (project materials, then the built-in library)", mat_id.trim())))?;
+                    let pm = crate::pcm::from_material(&m, &project.tables, 300.0, hyst).ok_or_else(|| ctx(format!("material '{}' has no phase-change data (latent heat, melting range)", mat_id.trim())))?;
+                    rho_mat = Some(m.rho.eval(&crate::materials::MaterialState::at_temp_k(300.0), &project.tables));
+                    pm
+                };
+                if pcm.dt_mushy <= 0.0 || pcm.cp_s <= 0.0 || pcm.cp_l <= 0.0 {
+                    return Err(ctx("the melting range and the specific heats must be positive".into()));
+                }
+                let t0 = p.num("T0").map_err(ctx)?;
+                let x0 = p.num("x0").map_err(ctx)?;
+                let x0 = if x0 >= 0.0 { Some(x0.min(1.0)) } else { None };
+                let gi = rt.pcm_groups.len();
+                if !slab {
+                    let mass = p.num("m").map_err(ctx)?.max(0.0);
+                    let ni = match end(c.id, "node") {
+                        End::Surf(_) => return Err(ctx("a PCM Mass cannot sit on an FE surface: wire it through a Conduction component".into())),
+                        End::Node(i) => i,
+                        End::Free => {
+                            rt.nodes.push(Node { t: t0, c: 0.0, fixed: None });
+                            rt.nodes.len() - 1
+                        }
+                    };
+                    if rt.nodes[ni].t.is_nan() {
+                        rt.nodes[ni].t = t0;
+                    }
+                    let t_start = rt.nodes[ni].t;
+                    let phi = pcm.initial_phi(t_start, x0);
+                    let h = pcm.enthalpy(t_start, phi);
+                    rt.pcms.push(PcmNode { node: ni, m: mass, p: pcm, phi, h, phi0: phi, h0: h });
+                    rt.pcm_groups.push(PcmGroup { comp: name.clone(), cells: vec![rt.pcms.len() - 1], slab: false, ends: [None, None], area: 0.0, dx: 0.0 });
+                    rt.masses.push((name.clone(), ni, 0.0));
+                } else {
+                    let area = p.num("area").map_err(ctx)?;
+                    let thick = p.num("thickness").map_err(ctx)?;
+                    let n = p.int("n").map_err(ctx)?.clamp(2, 400) as usize;
+                    let rho = rho_mat.unwrap_or(p.num("rho").map_err(ctx)?);
+                    if area <= 0.0 || thick <= 0.0 || rho <= 0.0 {
+                        return Err(ctx("the area, thickness and density must be positive".into()));
+                    }
+                    let face = |e: End| -> Result<Option<usize>, String> {
+                        match e {
+                            End::Node(i) => Ok(Some(i)),
+                            End::Free => Ok(None),
+                            End::Surf(_) => Err(ctx("a PCM Slab cannot touch an FE surface directly: wire the face to a Thermal Mass or Fixed Temperature and connect that through a Conduction component".into())),
+                        }
+                    };
+                    let (fa, fb) = (face(end(c.id, "a"))?, face(end(c.id, "b"))?);
+                    let dx = thick / n as f64;
+                    let phi = pcm.initial_phi(t0, x0);
+                    let h = pcm.enthalpy(t0, phi);
+                    let mut cells = vec![];
+                    let mut cell_nodes = vec![];
+                    for _ in 0..n {
+                        rt.nodes.push(Node { t: t0, c: 0.0, fixed: None });
+                        cell_nodes.push(rt.nodes.len() - 1);
+                        rt.pcms.push(PcmNode { node: rt.nodes.len() - 1, m: rho * area * dx, p: pcm, phi, h, phi0: phi, h0: h });
+                        cells.push(rt.pcms.len() - 1);
+                    }
+                    for j in 0..n - 1 {
+                        rt.pcm_links.push(PcmLink { a: cell_nodes[j], b: cell_nodes[j + 1], g: 0.0, group: gi, kind: 0, j });
+                    }
+                    if let Some(i) = fa {
+                        rt.pcm_links.push(PcmLink { a: i, b: cell_nodes[0], g: 0.0, group: gi, kind: 1, j: 0 });
+                    }
+                    if let Some(i) = fb {
+                        rt.pcm_links.push(PcmLink { a: cell_nodes[n - 1], b: i, g: 0.0, group: gi, kind: 2, j: n - 1 });
+                    }
+                    rt.pcm_groups.push(PcmGroup { comp: name.clone(), cells, slab: true, ends: [fa, fb], area, dx });
+                }
+            }
+            "th_delphi" => {
+                let comp_id = c.id;
+                let _ = crate::delphi_dc::stamp_delphi_into_thermal_net(
+                    &p,
+                    |port, add_cap, t0| match end(comp_id, port) {
+                        End::Node(i) => {
+                            rt.nodes[i].c += add_cap.max(0.0);
+                            if rt.nodes[i].t.is_nan() {
+                                rt.nodes[i].t = t0;
+                            }
+                            Ok(End::Node(i))
+                        }
+                        End::Surf(si) => {
+                            if add_cap > 0.0 && port == "junction" {
+                                return Err(ctx("junction port cannot attach directly to an FE surface".into()));
+                            }
+                            Ok(End::Surf(si))
+                        }
+                        End::Free => {
+                            rt.nodes.push(Node { t: t0, c: add_cap.max(0.0), fixed: None });
+                            Ok(End::Node(rt.nodes.len() - 1))
+                        }
+                    },
+                    |label, a, b, g| {
+                        let mut fns = [-1, -1];
+                        for (k, e) in [a, b].iter().enumerate() {
+                            if let End::Surf(si) = *e {
+                                let area = rt.surfs[si].area;
+                                let fid = settable(cx, 293.15)?;
+                                face_load(cx, si, 3, g / area, fid)?;
+                                fns[k] = fid;
+                            }
+                        }
+                        rt.links.push(Link {
+                            comp: label,
+                            kind: "th_conduction",
+                            path: Path::Lin(g),
+                            a,
+                            b,
+                            free: FnSpec::Const { v: 293.15 },
+                            fn_a: fns[0],
+                            fn_b: fns[1],
+                            q: 0.0,
+                            e: 0.0,
+                            rad: false,
+                            speed: FnSpec::Const { v: 1.0 },
+                            lpm: 0.0,
+                            heat: 0.0,
+                            leader: String::new(),
+                            env: [0.0; 2],
+                            debt: [0.0; 2],
+                        });
+                        Ok(())
+                    },
+                    |comp_name, j_end, p_diss| {
+                        if let End::Node(ji) = j_end {
+                            rt.masses.push((comp_name.clone(), ji, 0.0));
+                        }
+                        rt.sources.push(Source { comp: comp_name, at: j_end, p: p_diss, fn_q: -1, q: 0.0, rx: None });
+                        Ok(())
+                    },
+                )?;
+            }
+            "th_s2s_enclosure" => {
+                let comp_id = c.id;
+                let _ = crate::radiation::stamp_s2s_into_thermal_net(
+                    &p,
+                    |port, label, cap, t0| match end(comp_id, port) {
+                        End::Node(i) => {
+                            rt.nodes[i].c += cap.max(0.0);
+                            if rt.nodes[i].t.is_nan() {
+                                rt.nodes[i].t = t0;
+                            }
+                            rt.masses.push((label.to_string(), i, 0.0));
+                            Ok(End::Node(i))
+                        }
+                        End::Surf(si) => Ok(End::Surf(si)),
+                        End::Free => {
+                            rt.nodes.push(Node { t: t0, c: cap.max(0.0), fixed: None });
+                            let i = rt.nodes.len() - 1;
+                            rt.masses.push((label.to_string(), i, 0.0));
+                            Ok(End::Node(i))
+                        }
+                    },
+                    |label, a, b, k, t_env| {
+                        // Q = k (T_a^4 - T_b^4) [W], k = K_ij sigma [W/K^4]; b = None: the black surroundings at t_env
+                        let b_end = b.unwrap_or(End::Free);
+                        let mut fns = [-1, -1];
+                        for (j, e) in [a, b_end].iter().enumerate() {
+                            if let End::Surf(si) = *e {
+                                let area = rt.surfs[si].area;
+                                let fid = settable(cx, t_env)?;
+                                face_load(cx, si, 5, k / (SIGMA * area), fid)?;
+                                fns[j] = fid;
+                            }
+                        }
+                        rt.links.push(Link {
+                            comp: label,
+                            kind: "th_radiation",
+                            path: Path::Rad(k),
+                            a,
+                            b: b_end,
+                            free: FnSpec::Const { v: t_env },
+                            fn_a: fns[0],
+                            fn_b: fns[1],
+                            q: 0.0,
+                            e: 0.0,
+                            rad: true,
+                            speed: FnSpec::Const { v: 1.0 },
+                            lpm: 0.0,
+                            heat: 0.0,
+                            leader: String::new(),
+                            env: [0.0; 2],
+                            debt: [0.0; 2],
+                        });
+                        Ok(())
+                    },
+                    |label, at, p_solar| {
+                        if let End::Surf(_) = at {
+                            return Err(ctx("the solar load of an S2S enclosure cannot act on an FE surface: switch 'solar' off or wire the surface to a lumped Thermal Mass".into()));
+                        }
+                        rt.sources.push(Source { comp: label, at, p: p_solar, fn_q: -1, q: 0.0, rx: None });
+                        Ok(())
+                    },
+                )?;
+            }
             _ => {}
         }
     }
@@ -1073,9 +1435,9 @@ impl Runtime {
     pub(crate) fn ext_attach(&mut self, comp: u32, interface: &str) -> Result<Option<usize>, String> {
         match self.ends.get(&(comp, interface.to_string())).copied() {
             None | Some(End::Free) => Ok(None),
-            Some(End::Surf(_)) => Err("a CFD heat interface cannot be wired to a painted FE surface directly: connect it through a Conduction component or a Thermal Mass".into()),
+            Some(End::Surf(_)) => Err("an external heat interface (CFD body, ROM) cannot be wired to a painted FE surface directly: connect it through a Conduction component or a Thermal Mass".into()),
             Some(e) => {
-                self.ext.push(Ext { at: e, g: 0.0, t_f: 293.15, q: 0.0, out: 0.0 });
+                self.ext.push(Ext { at: e, g: 0.0, t_f: 293.15, q: 0.0, out: 0.0, cross: vec![] });
                 Ok(Some(self.ext.len() - 1))
             }
         }
@@ -1087,6 +1449,15 @@ impl Runtime {
             e.g = g.max(0.0);
             e.t_f = t_f;
             e.q = q;
+        }
+    }
+
+    /// Implicit cross-coupling of external exchange `i` for the next step: the heat leaving its node gains
+    /// Σ g·T_j over the nodes of the exchanges `j` (a reduced model's admittance matrix; g may be negative).
+    pub fn ext_set_cross(&mut self, i: usize, cross: &[(usize, f64)]) {
+        if let Some(e) = self.ext.get_mut(i) {
+            e.cross.clear();
+            e.cross.extend_from_slice(cross);
         }
     }
 
@@ -1245,7 +1616,7 @@ impl Runtime {
     /// node).
     pub fn ext_capacity(&self, i: usize) -> f64 {
         match self.ext.get(i).map(|e| e.at) {
-            Some(End::Node(n)) if self.nodes[n].fixed.is_none() => self.nodes[n].c + C_MIN,
+            Some(End::Node(n)) if self.nodes[n].fixed.is_none() => self.nodes[n].c + self.pcms.iter().filter(|p| p.node == n).map(|p| p.m * p.p.cp_s).sum::<f64>() + C_MIN,
             Some(End::Node(_)) => f64::INFINITY,
             _ => 0.0,
         }
@@ -1451,6 +1822,20 @@ impl Runtime {
                     rhs[i] += e.g * e.t_f - e.q;
                 }
         }
+        for e in &self.ext {
+            let End::Node(i) = e.at else { continue };
+            if !unknown(i) {
+                continue;
+            }
+            for &(j, g) in &e.cross {
+                match self.ext.get(j).map(|x| x.at) {
+                    Some(End::Node(k)) if unknown(k) => a.add(i, k, g),
+                    Some(End::Node(k)) => rhs[i] -= g * tt[k],
+                    Some(End::Surf(s)) => rhs[i] -= g * self.surfs[s].t,
+                    _ => {}
+                }
+            }
+        }
         let tv = |e: End| -> f64 {
             match e {
                 End::Node(i) => tt[i],
@@ -1582,6 +1967,9 @@ impl Runtime {
 
     /// Solves the steady-state adjoint system `J_T^T lambda = dj_dt` at the current converged `nodes[..].t`.
     pub fn steady_adjoint(&mut self, dj_dt: &[f64]) -> Result<Vec<f64>, String> {
+        if !self.pcms.is_empty() {
+            return Err("adjoint sensitivities do not support phase-change (PCM) nodes".into());
+        }
         let n = self.nodes.len();
         if dj_dt.len() != n {
             return Err(format!("steady_adjoint: dj_dt length {} != n_nodes {n}", dj_dt.len()));
@@ -1648,6 +2036,9 @@ impl Runtime {
 
         if self.sources.iter().any(|s| s.rx.is_some()) {
             return Err("transient_param_grads does not support exothermic reaction (Rx) sources across steps".into());
+        }
+        if !self.pcms.is_empty() {
+            return Err("transient_param_grads does not support phase-change (PCM) nodes".into());
         }
         let mut rt = self.clone();
         let mut temps: Vec<Vec<f64>> = Vec::with_capacity(nsteps + 1);
@@ -1782,6 +2173,38 @@ impl Runtime {
             }
             rhs[i] += st.q_in[i];
         }
+        // phase-change masses: enthalpy change of the step at the iterate with its tangent (apparent heat capacity)
+        if let Some(h) = st.dt {
+            for pc in &self.pcms {
+                let i = pc.node;
+                if !unknown(i) {
+                    continue;
+                }
+                let (e, ce) = pc.storage(tt[i], st.old[i]);
+                a.add(i, i, ce / h);
+                rhs[i] += ce / h * tt[i] - e / h;
+            }
+        }
+        // conduction inside the PCM slabs and to their faces
+        for l in &self.pcm_links {
+            let (ua, ub) = (unknown(l.a), unknown(l.b));
+            if ua {
+                a.add(l.a, l.a, l.g);
+                if ub {
+                    a.add(l.a, l.b, -l.g);
+                } else {
+                    rhs[l.a] += l.g * self.nodes[l.b].t;
+                }
+            }
+            if ub {
+                a.add(l.b, l.b, l.g);
+                if ua {
+                    a.add(l.b, l.a, -l.g);
+                } else {
+                    rhs[l.b] += l.g * self.nodes[l.a].t;
+                }
+            }
+        }
         // reactions on lumped nodes: heat of the step at the iterate, linearized
         for (k, s) in self.sources.iter().enumerate() {
             if let (Some(rx), End::Node(i)) = (&s.rx, s.at)
@@ -1797,6 +2220,20 @@ impl Runtime {
                     a.add(i, i, e.g);
                     rhs[i] += e.g * e.t_f - e.q;
                 }
+        }
+        for e in &self.ext {
+            let End::Node(i) = e.at else { continue };
+            if !unknown(i) {
+                continue;
+            }
+            for &(j, g) in &e.cross {
+                match self.ext.get(j).map(|x| x.at) {
+                    Some(End::Node(k)) if unknown(k) => a.add(i, k, g),
+                    Some(End::Node(k)) => rhs[i] -= g * tt[k],
+                    Some(End::Surf(s)) => rhs[i] -= g * self.surfs[s].t,
+                    _ => {}
+                }
+            }
         }
         let tv = |e: End| -> f64 {
             match e {
@@ -1906,6 +2343,7 @@ impl Runtime {
                 nd.t = f.eval(t1);
             }
         }
+        self.pcm_refresh();
         // heat pipes: operating state at the present temperatures
         for k in 0..self.hp.len() {
             let li = self.hp[k].link;
@@ -1948,7 +2386,7 @@ impl Runtime {
             }
         }
         let old: Vec<f64> = self.nodes.iter().map(|x| x.t).collect();
-        let nonlinear = self.links.iter().any(|l| l.rad) || !self.hp.is_empty() || self.sources.iter().any(|s| s.rx.is_some() && matches!(s.at, End::Node(_)));
+        let nonlinear = self.links.iter().any(|l| l.rad) || !self.hp.is_empty() || !self.pcms.is_empty() || self.sources.iter().any(|s| s.rx.is_some() && matches!(s.at, End::Node(_)));
         let st = Step { t1, dt, old: &old, q_in: &q_in, k0: &k0 };
         let mut tt = old.clone();
         let (mut a, mut rhs) = self.assemble(&st, &tt);
@@ -2030,6 +2468,10 @@ impl Runtime {
         for (nd, t) in self.nodes.iter_mut().zip(&tt) {
             nd.t = *t;
         }
+        // phase-change masses: liquid fraction and enthalpy at the end of the step
+        for pc in self.pcms.iter_mut() {
+            pc.commit(old[pc.node], tt[pc.node]);
+        }
         // reactions on lumped nodes: conversion advanced to the end of the step
         for (k, s) in self.sources.iter_mut().enumerate() {
             if let (Some(rx), End::Node(i)) = (s.rx.as_mut(), s.at) {
@@ -2045,7 +2487,11 @@ impl Runtime {
             self.hp[k].limited = limited;
             self.links[li].path = Path::Lin(g);
         }
-        let ext_out: Vec<f64> = self.ext.iter().map(|e| e.g * (self.temp(e.at, t1) - e.t_f) + e.q).collect();
+        let ext_out: Vec<f64> = self
+            .ext
+            .iter()
+            .map(|e| e.g * (self.temp(e.at, t1) - e.t_f) + e.q + e.cross.iter().map(|&(j, g)| self.ext.get(j).map_or(0.0, |x| g * self.temp(x.at, t1))).sum::<f64>())
+            .collect();
         for (e, q) in self.ext.iter_mut().zip(ext_out) {
             e.out = q;
         }
@@ -2075,6 +2521,15 @@ impl Runtime {
                         f.q -= l.q;
                     }
                 }
+                for pl in &self.pcm_links {
+                    let q = pl.g * (self.nodes[pl.a].t - self.nodes[pl.b].t);
+                    if pl.b == i {
+                        f.q += q;
+                    }
+                    if pl.a == i {
+                        f.q -= q;
+                    }
+                }
                 f.q += q_in[i];
                 for e in &self.ext {
                     if e.at == End::Node(i) {
@@ -2087,6 +2542,30 @@ impl Runtime {
             m.2 = m.2.max(self.nodes[m.1].t);
         }
         Ok(())
+    }
+
+    /// Conductances of the conduction inside the PCM slabs and to their faces, at the liquid fractions of the cells.
+    fn pcm_refresh(&mut self) {
+        let g: Vec<f64> = self
+            .pcm_links
+            .iter()
+            .map(|l| {
+                let grp = &self.pcm_groups[l.group];
+                let k = |ci: usize| -> f64 {
+                    let c = &self.pcms[ci];
+                    c.p.k_eff(c.phi).max(1e-9)
+                };
+                let half = 0.5 * grp.dx;
+                match l.kind {
+                    0 => grp.area / (half / k(grp.cells[l.j]) + half / k(grp.cells[l.j + 1])),
+                    1 => grp.area * k(grp.cells[0]) / half,
+                    _ => grp.area * k(grp.cells[l.j]) / half,
+                }
+            })
+            .collect();
+        for (l, g) in self.pcm_links.iter_mut().zip(g) {
+            l.g = g;
+        }
     }
 
     pub(crate) fn labels(&self) -> Vec<(String, String, String)> {
@@ -2134,6 +2613,21 @@ impl Runtime {
             lab(&mut v, &pm.comp, "shaft power", "W");
             lab(&mut v, &pm.comp, "load torque", "N·m");
         }
+        for g in &self.pcm_groups {
+            if g.slab {
+                lab(&mut v, &g.comp, "temperature (mean)", "K");
+                lab(&mut v, &g.comp, "temperature a-side", "K");
+                lab(&mut v, &g.comp, "temperature b-side", "K");
+                lab(&mut v, &g.comp, "heat flow a", "W");
+                lab(&mut v, &g.comp, "heat flow b", "W");
+            } else {
+                lab(&mut v, &g.comp, "temperature", "K");
+                lab(&mut v, &g.comp, "temperature (°C)", "°C");
+            }
+            lab(&mut v, &g.comp, "liquid fraction", "-");
+            lab(&mut v, &g.comp, "stored energy", "J");
+            lab(&mut v, &g.comp, "latent energy stored", "J");
+        }
         v
     }
 
@@ -2174,6 +2668,26 @@ impl Runtime {
             o.push(pm.omega * 30.0 / std::f64::consts::PI);
             o.push(pm.power);
             o.push(pm.torque);
+        }
+        for (gi, g) in self.pcm_groups.iter().enumerate() {
+            let cells: Vec<&PcmNode> = g.cells.iter().map(|&c| &self.pcms[c]).collect();
+            let m_tot: f64 = cells.iter().map(|c| c.m).sum::<f64>().max(1e-300);
+            if g.slab {
+                let temp = |c: &PcmNode| self.nodes[c.node].t;
+                o.push(cells.iter().map(|c| c.m * temp(*c)).sum::<f64>() / m_tot);
+                o.push(cells.first().map(|c| temp(*c)).unwrap_or(0.0));
+                o.push(cells.last().map(|c| temp(*c)).unwrap_or(0.0));
+                // heat into the slab through each face
+                let face = |kind: u8| -> f64 { self.pcm_links.iter().filter(|l| l.group == gi && l.kind == kind).map(|l| l.g * (self.nodes[l.a].t - self.nodes[l.b].t)).sum() };
+                o.push(face(1));
+                o.push(-face(2));
+            } else if let Some(c) = cells.first() {
+                o.push(self.nodes[c.node].t);
+                o.push(self.nodes[c.node].t - 273.15);
+            }
+            o.push(cells.iter().map(|c| c.m * c.phi).sum::<f64>() / m_tot);
+            o.push(cells.iter().map(|c| c.m * (c.h - c.h0)).sum::<f64>());
+            o.push(cells.iter().map(|c| c.m * c.p.latent * (c.phi - c.phi0)).sum::<f64>());
         }
         self.out = o;
     }
@@ -2298,7 +2812,11 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
             match kind(*id) {
                 "th_heat_source" | "th_reaction" => heated[g] = true,
                 "th_temperature" => sink[g] = true,
-                "th_mass" => cap[g] = true,
+                "th_mass" | "th_pcm" | "th_pcm_slab" => cap[g] = true,
+                "th_s2s_enclosure" => {
+                    sink[g] = true;
+                    cap[g] = true;
+                }
                 // an open fluid / environment interface is a fixed temperature
                 "th_convection" if interface == "surface" && !nets.wired(*id, "fluid") => sink[g] = true,
                 "th_radiation" if interface == "surface" && !nets.wired(*id, "env") => sink[g] = true,
@@ -2403,7 +2921,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if any_fe && p.study.kind != StudyKind::Transient {
         err(out, None, "the thermal network is coupled to FE parts in the Transient study only".into());
     }
-    let pure = p.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::control::is_control(&c.kind));
+    let pure = p.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::hyd::is_hyd(&c.kind) || crate::control::is_control(&c.kind));
     let has_circuit = p.components.iter().any(|c| crate::circuit::is_circuit(&c.kind));
     if matches!(p.study.kind, StudyKind::Modal | StudyKind::Frequency) {
         if pure && !has_circuit {
@@ -2419,13 +2937,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
         let kind = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
         let heated = mem.iter().any(|(id, _)| matches!(kind(*id), "th_heat_source" | "th_reaction") || crate::circuit::is_circuit(kind(*id)));
-        let outlet = mem.iter().any(|(id, _)| matches!(kind(*id), "th_mass" | "th_temperature") || matches!(kind(*id), "th_conduction" | "th_convection" | "th_radiation" | "th_flow" | "cfd_body"));
+        let outlet = mem.iter().any(|(id, _)| matches!(kind(*id), "th_mass" | "th_pcm" | "th_pcm_slab" | "th_temperature") || matches!(kind(*id), "th_conduction" | "th_convection" | "th_radiation" | "th_flow" | "cfd_body"));
         if heated && !outlet {
             warn(out, mem.first().map(|m| m.0), "a heated node has no thermal mass and no heat path: its temperature grows without bound".into());
         }
     }
     group_checks(p, &nets, out);
     let mut fixed_on: HashMap<usize, u32> = HashMap::new();
+    let mut coil_on: HashMap<usize, u32> = HashMap::new();
     for c in p.components.iter().filter(|c| is_thermal(&c.kind)) {
         let id = Some(c.id);
         let num = |k: &str| match c.params.get(k) {
@@ -2513,6 +3032,60 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if neg("q") || nonpos("rho") || nonpos("cp") || neg("p_heat") {
                     err(out, id, "flow rate and pump heat must not be negative; density and specific heat must be positive".into());
+                }
+            }
+            "th_pcm" | "th_pcm_slab" => {
+                let slab = c.kind == "th_pcm_slab";
+                if slab {
+                    if !nets.wired(c.id, "a") && !nets.wired(c.id, "b") {
+                        warn(out, id, "neither face is connected: the slab is adiabatic".into());
+                    }
+                } else if !nets.wired(c.id, "node") {
+                    warn(out, id, "the interface is not connected: it acts on a node of its own".into());
+                }
+                let mat = match c.params.get("material") {
+                    Some(Value::Text(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
+                if !mat.is_empty() {
+                    match p.material(&mat) {
+                        None => err(out, id, format!("material '{mat}' not found (project materials, then the built-in library)")),
+                        Some(m) if m.pcm.is_none() => err(out, id, format!("material '{mat}' has no phase-change data (latent heat, melting range)")),
+                        _ => {}
+                    }
+                } else if nonpos("dt_mushy") || nonpos("cp_s") || nonpos("cp_l") || neg("latent") || neg("t_hyst") {
+                    err(out, id, "the melting range and the specific heats must be positive, the latent heat and the supercooling not negative".into());
+                }
+                if neg("m") {
+                    err(out, id, "the mass must not be negative".into());
+                }
+                if slab && (nonpos("area") || nonpos("thickness") || nonpos("rho") || nonpos("k_s") || nonpos("k_l")) {
+                    err(out, id, "the area, thickness, density and conductivities of the slab must be positive".into());
+                }
+            }
+            "th_moist_coil" => {
+                let Some(net) = nets.net(c.id, "air").filter(|_| nets.wired(c.id, "air")) else {
+                    err(out, id, "wire the 'air' interface to the heat node of the evaporator (the node of its 'heat' interface)".into());
+                    continue;
+                };
+                let evs: Vec<&crate::model::Component> = nets.members[net].iter().filter(|(_, i)| i == "heat").filter_map(|(cid, _)| p.comp(*cid)).filter(|x| x.kind == "ref_evaporator").collect();
+                match evs.len() {
+                    0 => err(out, id, "no refrigerant evaporator on this node: wire the coil's 'air' interface to the same heat node as the 'heat' interface of a Refrigerant Evaporator".into()),
+                    1 => {
+                        if matches!(evs[0].params.get("secondary"), Some(Value::Choice(s)) if s.as_str() == crate::refrig::SECONDARY[1]) {
+                            err(out, id, "the evaporator of a moist-air coil needs the 'Air / liquid stream' secondary side".into());
+                        }
+                    }
+                    _ => err(out, id, "several evaporators on this node: one Moist-Air Coil serves one evaporator".into()),
+                }
+                if coil_on.insert(net, c.id).is_some() {
+                    err(out, id, "two Moist-Air Coils on the same node".into());
+                }
+                if nonpos("area") || nonpos("gap") || nonpos("p_atm") || nonpos("exp_block") || neg("dp_share") || nonpos("theta_min") {
+                    err(out, id, "the surface area, fin gap, pressure and blockage exponent must be positive".into());
+                }
+                if num("dp_share").map(|v| v >= 1.0).unwrap_or(false) || num("air_frac").map(|v| !(0.0..=1.0).contains(&v)).unwrap_or(false) {
+                    err(out, id, "the coil's pressure share must lie below 1 and the air-side resistance share in [0, 1]".into());
                 }
             }
             "th_convection" | "th_radiation" => {

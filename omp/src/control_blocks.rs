@@ -1,0 +1,3443 @@
+//! Wired signal / control block palette, wireless signal bus, gain-scheduled PID & auto-tuning,
+//! 3-phase grid control blocks, and swappable-fidelity subassembly helpers (E2).
+//!
+//! # Architecture
+//! All blocks in this module use `ctl_*` component kinds and connect through [`Domain::Signal`]
+//! interfaces (plus named wireless tags via `ctl_wireless_tx` / `ctl_wireless_rx`).
+//!
+//! At build time, [`build_signal_graph`] inspects all E2 control blocks in a [`Project`], builds
+//! the directed dependency graph across both wired `Domain::Signal` connections and matched
+//! wireless `tag` pairs, and executes Kahn's topological sort:
+//! * Acyclic chains (including wireless broadcast hops) execute in exact causal order within the
+//!   same time step (zero-step latency).
+//! * Any algebraic loop (wired or wireless cycle) is deterministically broken by keeping the
+//!   cyclic nodes after the acyclic prefix in model ID order; back-edges read the previous step's
+//!   zero-order-hold (ZOH) output without panicking.
+//!
+//! # Governing equations (SI units)
+//! * **Tustin bilinear filter (`ctl_filter`)**:
+//!   For continuous transfer function
+//!   $$H(s) = \frac{b_2 s^2 + b_1 s + b_0}{a_2 s^2 + a_1 s + a_0}$$
+//!   with $s = c\frac{1 - z^{-1}}{1 + z^{-1}}$, $c = \frac{2}{\Delta t}$:
+//!   - 1st order ($a_2 = b_2 = 0$):
+//!     $y_k = \frac{(b_1 c + b_0) u_k + (b_0 - b_1 c) u_{k-1} - (a_0 - a_1 c) y_{k-1}}{a_1 c + a_0}$.
+//!   - 2nd order:
+//!     $d_0 = a_2 c^2 + a_1 c + a_0$,
+//!     $\beta_0 = (b_2 c^2 + b_1 c + b_0)/d_0$, $\beta_1 = 2(b_0 - b_2 c^2)/d_0$, $\beta_2 = (b_2 c^2 - b_1 c + b_0)/d_0$,
+//!     $\alpha_1 = 2(a_0 - a_2 c^2)/d_0$, $\alpha_2 = (a_2 c^2 - a_1 c + a_0)/d_0$,
+//!     $y_k = \beta_0 u_k + \beta_1 u_{k-1} + \beta_2 u_{k-2} - \alpha_1 y_{k-1} - \alpha_2 y_{k-2}$.
+//!   - Lead-Lag: $H(s) = K \frac{1 + \tau_1 s}{1 + \tau_2 s}$.
+//! * **State-space (`ctl_state_space`)**: $\dot{x} = A x + B u,\; y = C x + D u$, integrated per
+//!   step with 4th-order Runge-Kutta (RK4) or implicit trapezoidal rule (Crank-Nicolson):
+//!   $(I - \tfrac{\Delta t}{2} A) x_{k+1} = (I + \tfrac{\Delta t}{2} A) x_k + \tfrac{\Delta t}{2} B (u_k + u_{k+1})$.
+//! * **Clarke-Park transform (`ctl_dq0`)**:
+//!   - Amplitude-invariant ($k = 2/3$, $k_0 = 1/3$):
+//!     $x_d = \frac{2}{3}[x_a \cos\theta + x_b \cos(\theta - \frac{2\pi}{3}) + x_c \cos(\theta + \frac{2\pi}{3})]$,
+//!     $x_q = -\frac{2}{3}[x_a \sin\theta + x_b \sin(\theta - \frac{2\pi}{3}) + x_c \sin(\theta + \frac{2\pi}{3})]$,
+//!     $x_0 = \frac{1}{3}(x_a + x_b + x_c)$.
+//!   - Power-invariant ($k = \sqrt{2/3}$, $k_0 = 1/\sqrt{3}$): orthogonal matrix $P^{-1} = P^T$
+//!     preserving $x_a^2 + x_b^2 + x_c^2 = x_d^2 + x_q^2 + x_0^2$.
+//! * **SRF-PLL (`ctl_pll`)**: transforms $(v_a, v_b, v_c) \to (v_d, v_q, v_0)$ at $\hat{\theta}$,
+//!   drives $v_q \to 0$ via PI loop filter $\hat{\omega} = \omega_{\text{nom}} + K_p e + \int K_i e\,dt$
+//!   with normalized phase error $e = v_q / \max(\sqrt{v_d^2 + v_q^2}, v_{\min})$, and integrates
+//!   $\dot{\hat{\theta}} = \hat{\omega} \pmod{2\pi}$.
+//! * **Relay-feedback PID auto-tuning ([`auto_tune_pid_zn`])**:
+//!   Åström-Hägglund describing function $K_u = \frac{4 d}{\pi a}$, $T_u = P_u$, mapped to
+//!   Ziegler-Nichols or Tyreus-Luyben PID/PI gains.
+
+use crate::assemble::P;
+use crate::library::{boolean, choice, file, interface, num, text, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
+use crate::model::{CaseSetup, Component, Connection, Note, Project, Value};
+use crate::subassembly::{SubParam, SubPort};
+use crate::validate::Issue;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
+
+/// All component kinds provided by the E2 wired/wireless control palette.
+pub const BLOCK_KINDS: &[&str] = &[
+    "ctl_sensor",
+    "ctl_actuator",
+    "ctl_gain",
+    "ctl_sum",
+    "ctl_math",
+    "ctl_filter",
+    "ctl_state_space",
+    "ctl_fmu",
+    "ctl_rom",
+    "ctl_wasm",
+    "ctl_delay",
+    "ctl_rate_limit",
+    "ctl_saturate",
+    "ctl_relay",
+    "ctl_switch",
+    "ctl_mux",
+    "ctl_lut1d",
+    "ctl_lut2d",
+    "ctl_lut3d",
+    "ctl_state_machine",
+    "ctl_pid_gs",
+    "ctl_dq0",
+    "ctl_pll",
+    "ctl_grid_fault",
+    "ctl_wireless_tx",
+    "ctl_wireless_rx",
+];
+
+/// Whether `kind` is one of the E2 wired/wireless control block kinds.
+pub fn is_block_kind(kind: &str) -> bool {
+    BLOCK_KINDS.contains(&kind)
+}
+
+pub const MATH_OPS: &[&str] = &[
+    "Multiply",
+    "Divide",
+    "Abs",
+    "Sqrt",
+    "Sin",
+    "Cos",
+    "Exp",
+    "Ln",
+    "Pow",
+    "Min",
+    "Max",
+    "Hypot",
+    "CustomExpr",
+];
+
+pub const FILTER_TYPES: &[&str] = &[
+    "1st-order LP",
+    "1st-order HP",
+    "Butterworth LP 2nd",
+    "Butterworth HP 2nd",
+    "Bandpass 2nd",
+    "Notch 2nd",
+    "Lead-Lag",
+];
+
+pub const SS_METHODS: &[&str] = &["RK4", "Trapezoidal"];
+pub const SWITCH_MODES: &[&str] = &[">=", ">"];
+pub const MUX_MODES: &[&str] = &["Weighted sum", "Indexed select", "Average", "Min", "Max"];
+pub const EXTRAP_MODES: &[&str] = &["Clamp", "Linear"];
+pub const DQ0_MODES: &[&str] = &["abc -> dq0", "dq0 -> abc"];
+pub const DQ0_SCALES: &[&str] = &["Amplitude-invariant", "Power-invariant"];
+
+fn sig_in(name: &str) -> InterfaceDef {
+    interface(name, Domain::Signal, false, Side::Left)
+}
+
+fn sig_out(name: &str) -> InterfaceDef {
+    interface(name, Domain::Signal, true, Side::Right)
+}
+
+fn blk(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    chrono: &'static str,
+    description: &'static str,
+    interfaces: Vec<InterfaceDef>,
+    params: Vec<ParamDef>,
+) -> CompDef {
+    CompDef {
+        kind,
+        name,
+        dim: Dim::D0,
+        cat: Cat::Electric,
+        also: &[Dim::D3],
+        icon,
+        chrono,
+        description,
+        interfaces,
+        params,
+    }
+}
+
+/// Component library definitions for all E2 wired signal/control, grid control, and wireless bus blocks.
+pub fn block_defs() -> Vec<CompDef> {
+    vec![
+        blk(
+            "ctl_sensor",
+            "Signal Sensor",
+            "◎",
+            "Control signal graph: samples a model channel 'Component | channel' and emits a wired signal",
+            "Reads any output channel of the model ('Component | channel'), applies scale and offset (y = scale·x + offset), and emits a wired control signal on 'out'.",
+            vec![sig_out("out")],
+            vec![
+                text("meas", "Measured channel", "Signals", "").help("Channel to read as 'Component | channel'."),
+                num("scale", "Scale factor", "Scaling", "-", 1.0),
+                num("offset", "Offset", "Scaling", "-", 0.0),
+                num("default_val", "Initial / fallback value", "Scaling", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_actuator",
+            "Signal Actuator",
+            "▶",
+            "Control signal graph: applies a wired control signal to a target component input",
+            "Takes a wired control signal on 'in', applies scale, offset, and optional saturation [u_min, u_max], and writes the command to the target component input ('Component | attribute').",
+            vec![sig_in("in")],
+            vec![
+                text("target", "Driven input", "Signals", "").help("Target input as 'Component | attribute' (same targets as PID Controller)."),
+                num("scale", "Scale factor", "Scaling", "-", 1.0),
+                num("offset", "Offset", "Scaling", "-", 0.0),
+                num("u_min", "Output minimum", "Limits", "-", -1e12),
+                num("u_max", "Output maximum", "Limits", "-", 1e12),
+            ],
+        ),
+        blk(
+            "ctl_gain",
+            "Signal Gain",
+            "K",
+            "Control signal graph: affine gain block y = K·u + b",
+            "Scales an input signal by gain K and adds an optional bias b: y = K·u + b.",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                num("gain", "Gain K", "Main", "-", 1.0),
+                num("bias", "Bias b", "Main", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_sum",
+            "Signal Sum",
+            "Σ",
+            "Control signal graph: weighted sum y = s1·u1 + s2·u2 + s3·u3 + bias",
+            "Combines up to three input signals with configurable signed weights: y = s1·u1 + s2·u2 + s3·u3 + bias (unwired inputs contribute 0).",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_out("out")],
+            vec![
+                num("s1", "Sign / weight s1", "Main", "-", 1.0),
+                num("s2", "Sign / weight s2", "Main", "-", 1.0),
+                num("s3", "Sign / weight s3", "Main", "-", 0.0),
+                num("bias", "Bias", "Main", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_math",
+            "Signal Math",
+            "f(u)",
+            "Control signal graph: algebraic / transcendental math operator or custom expression",
+            "Applies a unary or binary math operation (Multiply, Divide, Abs, Sqrt, Sin, Cos, Exp, Ln, Pow, Min, Max, Hypot) or evaluates a custom expression of u1, u2, and time t.",
+            vec![sig_in("in1"), sig_in("in2"), sig_out("out")],
+            vec![
+                choice("op", "Operation", "Main", MATH_OPS, MATH_OPS[0]),
+                text("expr", "Custom expression", "Main", "u1").when("op", &["CustomExpr"]).help("Expression of u1 (or u), u2, t, pi, e and case parameters with + - * / ^ and the model expression functions: sqrt, abs, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, exp, ln, log10, floor, ceil, round, sign, min, max, pow, hypot, comparisons eq/ne/lt/gt/le/ge (1 or 0), if(cond, a, b), table(\"name\", x...) and mat(\"material\", \"property\", T). A syntax error or unknown name is a model-check error; a non-finite result (division by zero, ln of a negative number) outputs 0."),
+                num("eps", "Safe floor ε", "Numerics", "-", 1e-12).help("Denominator / domain floor for Divide, Sqrt and Ln."),
+            ],
+        ),
+        blk(
+            "ctl_filter",
+            "Signal Filter",
+            "∿",
+            "Control signal graph: Tustin-discretized 1st/2nd-order filter or Lead-Lag compensator",
+            "Continuous-time filter discretized via the Tustin bilinear transform: 1st-order LP/HP (time constant τ), 2nd-order Butterworth LP/HP, 2nd-order Bandpass/Notch (cutoff f_c, Q), or Lead-Lag K·(1 + τ1·s)/(1 + τ2·s).",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                choice("filter_type", "Filter type", "Main", FILTER_TYPES, FILTER_TYPES[0]),
+                num("tau", "Time constant τ", "Main", "s", 0.1).when("filter_type", &["1st-order LP", "1st-order HP"]).help("1st-order time constant τ = 1 / (2π·f_c)."),
+                num("fc", "Cutoff / center frequency f_c", "Main", "Hz", 10.0).when("filter_type", &["Butterworth LP 2nd", "Butterworth HP 2nd", "Bandpass 2nd", "Notch 2nd"]),
+                num("q", "Quality factor Q", "Main", "-", FRAC_1_SQRT_2).when("filter_type", &["Bandpass 2nd", "Notch 2nd"]),
+                num("tau1", "Lead time constant τ1", "Main", "s", 0.1).when("filter_type", &["Lead-Lag"]),
+                num("tau2", "Lag time constant τ2", "Main", "s", 0.02).when("filter_type", &["Lead-Lag"]),
+                num("gain", "DC / passband gain K", "Main", "-", 1.0),
+                num("y0", "Initial output y0", "Initial state", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_state_space",
+            "State-Space (LTI)",
+            "SS",
+            "Control signal graph: general LTI MIMO/SISO state-space dx/dt = A·x + B·u, y = C·x + D·u",
+            "General linear time-invariant state-space system dx/dt = A·x + B·u, y = C·x + D·u with up to 4 wired inputs and 4 wired outputs. Matrices accept JSON ([[0,1],[-1,-0.2]]) or semicolon rows ('0 1; -1 -0.2'). Integrated per step with RK4 or implicit trapezoidal rule.",
+            vec![
+                sig_in("in1"),
+                sig_in("in2"),
+                sig_in("in3"),
+                sig_in("in4"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+            ],
+            vec![
+                text("a_mat", "Matrix A (n×n)", "Matrices", "-1"),
+                text("b_mat", "Matrix B (n×m)", "Matrices", "1"),
+                text("c_mat", "Matrix C (p×n)", "Matrices", "1"),
+                text("d_mat", "Matrix D (p×m)", "Matrices", "0"),
+                text("x0", "Initial state x0", "Initial state", "0"),
+                choice("method", "Integration method", "Numerics", SS_METHODS, SS_METHODS[0]),
+            ],
+        ),
+        blk(
+            "ctl_fmu",
+            "FMU (Co-Simulation)",
+            "FMU",
+            "Control signal graph: imported FMI 2.0 / 3.0 Co-Simulation FMU (pure-Rust loader), stepped with the signal graph",
+            "Runs a Functional Mock-up Unit (FMI 2.0 or 3.0 Co-Simulation, from any tool or exported by OpenMultiPhysics) inside the signal graph: up to 6 wired inputs set Real input variables of the FMU, up to 6 wired outputs return Real output variables. At every sample the block sets the inputs of that instant, advances the FMU from the previous sample (communication step = the time since then, or 'Communication step' when it is larger) with the inputs held, and emits the outputs at the new time; the initialization mode is left at the first sample. Start values and string parameters ('mode=detailed; tau=0.5') select FMU variants and parameters before that. File 'builtin:lag1' is a built-in first-order lag y' = (k·u − y)/τ (parameters tau, k, string parameter mode = lag | passthrough) for tests and examples.",
+            vec![
+                sig_in("in1"),
+                sig_in("in2"),
+                sig_in("in3"),
+                sig_in("in4"),
+                sig_in("in5"),
+                sig_in("in6"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+                sig_out("out5"),
+                sig_out("out6"),
+            ],
+            vec![
+                file("fmu", "FMU file", "FMU", "Functional Mock-up Unit, FMI 2.0 or 3.0 Co-Simulation (a relative path is looked up in the working folder and in OMP_FMU_DIR; 'builtin:lag1' is built in)", &["fmu"]),
+                text("in_vars", "Input variables", "FMU", "").help("Names of Real variables of the FMU that the wired inputs in1, in2, ... set, separated by ';' (for example 'u' or 'Heater | Heat flow; Valve | Opening'). Inputs of the FMU that are not listed keep their start values."),
+                text("out_vars", "Output variables", "FMU", "").help("Names of Real variables the outputs out1, out2, ... return, separated by ';'."),
+                text("start_values", "Start values and parameters", "FMU", "").help("'name=value; name=value' applied before the initialization mode is left. The variable's type decides how the value is read: Real, Integer, Boolean (true / false) or String (optionally in quotes), so a String parameter switches a model variant of the FMU."),
+                num("step", "Communication step", "Numerics", "s", 0.0).help("0: the FMU is stepped at every sample of the signal graph (every Run Setup step). A larger value steps it every that many seconds (the outputs are held in between, the inputs are taken at the communication points)."),
+                num("tol", "Relative tolerance", "Numerics", "-", 0.0).help("Passed to the FMU in the experiment setup. 0: the FMU's default."),
+            ],
+        ),
+        blk(
+            "ctl_rom",
+            "Reduced-Order Model",
+            "ROM",
+            "Control signal graph: reduced-order model (.omprom from omp::rom) - operator-inference / DMD state-space ROM or parametric field ROM",
+            "Runs a reduced-order model trained with OpenMultiPhysics (a .omprom file, or its JSON embedded in the model). A dynamic ROM (operator inference dx/dt = c + A x + H (x⊗x) + B u, or a DMD operator) advances its reduced state over every sample with the wired inputs in1, in2, ... held and returns its outputs on out1, out2, .... A parametric field ROM maps its inputs (the design parameters, in the ROM's order and units) to the field values at the listed probe indices, followed by their standard deviations when 'With standard deviation' is on. At most 6 inputs and 6 outputs.",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_in("in4"), sig_in("in5"), sig_in("in6"), sig_out("out1"), sig_out("out2"), sig_out("out3"), sig_out("out4"), sig_out("out5"), sig_out("out6")],
+            vec![
+                choice("source", "ROM source", "ROM", crate::rom::couple::SOURCES, crate::rom::couple::SOURCES[0]).help("File: a .omprom written by the ROM tools (omp::rom). Embedded: the ROM's JSON is stored in the model itself (attribute 'Embedded ROM'), so that the model carries it."),
+                file("rom", "ROM file", "ROM", "Reduced-order model written by omp::rom (.omprom; a relative path is looked up in the working folder and in OMP_ROM_DIR)", &["omprom", "json"]).when("source", &["File"]),
+                text("rom_data", "Embedded ROM (JSON)", "ROM", "").when("source", &["Embedded in the model"]).help("A ROM as written by omp::rom: the JSON text of a .omprom file (a reduced dynamical system or a parametric field ROM)."),
+                text("probes", "Field probe indices", "ROM", "").help("Field ROM only: indices of the field values returned on out1, out2, ... separated by ';' (empty: the first values)."),
+                boolean("with_std", "With standard deviation", "ROM", false).help("Field ROM only: the standard deviation of every probe follows the probe values on the next outputs."),
+            ],
+        ),
+        blk(
+            "ctl_wasm",
+            "WASM / User Code",
+            "WASM",
+            "Control signal graph: sandboxed user-code module (WebAssembly; native plugin when allowed) with state, inputs -> outputs per step",
+            "Runs a user-code module (plugin ABI 1) inside the signal graph: up to 6 wired inputs and 6 outputs. At every sample the module's omp_step gets [t, dt, u1..un] and returns [y1..ym]; its state lives in the module. WebAssembly modules run in a sandbox (no files, network or clock, 16 MiB, a fuel budget per step). 'builtin:pi' is a built-in PI controller (parameters 'kp, ki, u_min, u_max'; inputs set-point, measurement). See omp/src/usercode/sdk.",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_in("in4"), sig_in("in5"), sig_in("in6"), sig_out("out1"), sig_out("out2"), sig_out("out3"), sig_out("out4"), sig_out("out5"), sig_out("out6")],
+            vec![
+                file("module", "User-code module", "Module", "WebAssembly module (.wasm or WAT text .wat), or a native plugin (.so / .dylib / .dll, only with OMP_ALLOW_NATIVE_USERCODE=1); 'builtin:pi' is built in. A relative path is looked up in the working folder and in OMP_USERCODE_DIR", &["wasm", "wat"]),
+                text("params", "Parameters", "Module", "").help("Numbers separated by ',' or ';' passed to the module's omp_init, e.g. '40, 4, 0, 1500'."),
+                num("n_in", "Wired inputs", "Module", "-", 2.0).help("0..6: in1.. are passed to omp_step after [t, dt]."),
+                num("n_out", "Outputs", "Module", "-", 1.0).help("1..6: the number of values omp_step returns (out1..)."),
+                num("fuel", "Fuel per step", "Limits", "-", 1.0e7).help("About one per executed instruction; a module that uses it up stops the run with a 'fuel exhausted' error."),
+            ],
+        ),
+        blk(
+            "ctl_delay",
+            "Transport Delay",
+            "z⁻ᵈ",
+            "Control signal graph: exact transport delay y(t) = u(t − τ) via interpolated ring buffer",
+            "Delays the input signal by τ [s] using a linear-interpolated time-stamped ring buffer: y(t) = u(t − τ) for t ≥ τ and y0 for t < τ.",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                num("tau", "Delay time τ", "Main", "s", 0.1),
+                num("y0", "Initial output (t < τ)", "Initial state", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_rate_limit",
+            "Rate Limiter",
+            "⟋",
+            "Control signal graph: rising and falling slew-rate limiter",
+            "Bounds the rate of change dy/dt of the output to [du_neg, du_pos] [unit/s].",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                num("du_pos", "Rising slew rate limit", "Limits", "1/s", 10.0),
+                num("du_neg", "Falling slew rate limit", "Limits", "1/s", -10.0),
+                num("y0", "Initial output y0", "Initial state", "-", 0.0),
+                boolean("init_from_input", "Initialize y0 from first input", "Initial state", true),
+            ],
+        ),
+        blk(
+            "ctl_saturate",
+            "Saturation",
+            "⏧",
+            "Control signal graph: hard or smooth-tanh output saturation [u_min, u_max]",
+            "Clamps the signal to [u_min, u_max]. With knee > 0, applies a C¹-smooth hyperbolic-tangent transition band of width 'knee' inside each limit while preserving unity slope in the linear core.",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                num("u_min", "Lower limit u_min", "Limits", "-", -1.0),
+                num("u_max", "Upper limit u_max", "Limits", "-", 1.0),
+                num("knee", "Smooth tanh knee width (0: hard clamp)", "Limits", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_relay",
+            "Hysteresis Relay",
+            "⎍",
+            "Control signal graph: Schmitt-trigger hysteresis relay",
+            "Two-state Schmitt trigger: switches ON (output v_on) when u ≥ on_thresh and OFF (output v_off) when u ≤ off_thresh.",
+            vec![sig_in("in"), sig_out("out")],
+            vec![
+                num("on_thresh", "Switch-on threshold", "Thresholds", "-", 1.0),
+                num("off_thresh", "Switch-off threshold", "Thresholds", "-", -1.0),
+                num("v_on", "Output when ON", "Outputs", "-", 1.0),
+                num("v_off", "Output when OFF", "Outputs", "-", 0.0),
+                boolean("init_on", "Initially ON", "Initial state", false),
+            ],
+        ),
+        blk(
+            "ctl_switch",
+            "Signal Switch",
+            "⑂",
+            "Control signal graph: threshold-selected 2-input signal switch",
+            "Emits in_hi when sel satisfies the threshold condition (sel ≥ thresh or sel > thresh), otherwise emits in_lo.",
+            vec![sig_in("in_hi"), sig_in("in_lo"), sig_in("sel"), sig_out("out")],
+            vec![
+                num("thresh", "Threshold", "Main", "-", 0.5),
+                choice("mode", "Condition", "Main", SWITCH_MODES, SWITCH_MODES[0]),
+            ],
+        ),
+        blk(
+            "ctl_mux",
+            "Signal Mux / Combiner",
+            "⊞",
+            "Control signal graph: weighted or indexed combiner of up to 4 signals",
+            "Combines up to 4 input signals via weighted sum, indexed selection (1..4 from 'sel'), average, min, or max.",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_in("in4"), sig_in("sel"), sig_out("out")],
+            vec![
+                choice("mode", "Combine mode", "Main", MUX_MODES, MUX_MODES[0]),
+                num("w1", "Weight w1", "Weights", "-", 1.0).when("mode", &["Weighted sum"]),
+                num("w2", "Weight w2", "Weights", "-", 0.0).when("mode", &["Weighted sum"]),
+                num("w3", "Weight w3", "Weights", "-", 0.0).when("mode", &["Weighted sum"]),
+                num("w4", "Weight w4", "Weights", "-", 0.0).when("mode", &["Weighted sum"]),
+                num("n_inputs", "Active input count (1–4)", "Main", "-", 4.0),
+            ],
+        ),
+        blk(
+            "ctl_lut1d",
+            "1D Lookup Table",
+            "T1",
+            "Control signal graph: 1D table interpolation from TableAsset or inline breakpoints",
+            "Evaluates y = f(u1) using a named TableAsset or inline x/y breakpoints with linear interpolation and clamp or linear extrapolation.",
+            vec![sig_in("in1"), sig_out("out")],
+            vec![
+                text("table", "Table asset name", "Table", "").help("Name of a 1D TableAsset (overrides inline breakpoints when found)."),
+                text("inline_x", "Inline x breakpoints", "Table", "0, 1"),
+                text("inline_y", "Inline y values", "Table", "0, 1"),
+                choice("extrap", "Extrapolation", "Table", EXTRAP_MODES, EXTRAP_MODES[0]),
+            ],
+        ),
+        blk(
+            "ctl_lut2d",
+            "2D Lookup Table",
+            "T2",
+            "Control signal graph: 2D bilinear table interpolation from TableAsset or inline grid",
+            "Evaluates z = f(u1, u2) using a named 2D TableAsset or inline x, y axes and row-major z matrix (rows separated by ';').",
+            vec![sig_in("in1"), sig_in("in2"), sig_out("out")],
+            vec![
+                text("table", "Table asset name", "Table", "").help("Name of a 2D TableAsset (overrides inline grid when found)."),
+                text("inline_x", "Inline axis 1 (x)", "Table", "0, 1"),
+                text("inline_y", "Inline axis 2 (y)", "Table", "0, 1"),
+                text("inline_z", "Inline z grid (rows by x)", "Table", "0, 1; 1, 2"),
+                choice("extrap", "Extrapolation", "Table", EXTRAP_MODES, EXTRAP_MODES[0]),
+            ],
+        ),
+        blk(
+            "ctl_lut3d",
+            "3D Lookup Table",
+            "T3",
+            "Control signal graph: 3D trilinear table interpolation from TableAsset or inline JSON",
+            "Evaluates w = f(u1, u2, u3) using a named 3D TableAsset or inline JSON specification {\"axes\":[[...],[...],[...]],\"values\":[...]}.",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_out("out")],
+            vec![
+                text("table", "Table asset name", "Table", "").help("Name of a 3D TableAsset."),
+                text("inline_json", "Inline 3D table JSON", "Table", ""),
+                choice("extrap", "Extrapolation", "Table", EXTRAP_MODES, EXTRAP_MODES[0]),
+            ],
+        ),
+        blk(
+            "ctl_state_machine",
+            "Finite State Machine",
+            "FSM",
+            "Control signal graph: finite-state machine with guarded transitions and dwell times",
+            "Discrete finite-state machine with named states mapped to numeric outputs and guarded transition rules ('state_a -> state_b when u1 > 5.0' or 'and dwell >= 0.5'). Emits numeric output on 'out' and 0-based state index on 'state_id'.",
+            vec![sig_in("in1"), sig_in("in2"), sig_in("in3"), sig_out("out"), sig_out("state_id")],
+            vec![
+                text("states", "States ('name=val; ...')", "FSM", "idle=0; active=1"),
+                text("initial_state", "Initial state", "FSM", "idle"),
+                text("transitions", "Transition rules", "FSM", "idle -> active when u1 > 0.5; active -> idle when u1 < 0.2").help("Semicolon- or newline-separated rules: 'src -> dst when <cond>' with comparisons on u1, u2, u3, dwell, t joined by 'and'."),
+                num("min_dwell", "Global minimum dwell time", "FSM", "s", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_pid_gs",
+            "Gain-Scheduled PID",
+            "PID*",
+            "Control signal graph: 1D gain-scheduled PID controller with derivative filtering and anti-windup",
+            "Wired PID controller whose gains K_p(s), K_i(s), K_d(s) interpolate smoothly as a function of the scheduling signal 'sched' (from TableAssets or inline breakpoint vectors), with derivative-on-measurement filtering and clamping anti-windup.",
+            vec![sig_in("sp"), sig_in("meas"), sig_in("sched"), sig_out("out")],
+            vec![
+                text("sched_pts", "Scheduling breakpoints s", "Schedule", "0, 1"),
+                text("kp_pts", "K_p(s) values", "Schedule", "1, 1"),
+                text("ki_pts", "K_i(s) values", "Schedule", "0, 0"),
+                text("kd_pts", "K_d(s) values", "Schedule", "0, 0"),
+                text("kp_table", "K_p TableAsset (optional)", "Schedule", ""),
+                text("ki_table", "K_i TableAsset (optional)", "Schedule", ""),
+                text("kd_table", "K_d TableAsset (optional)", "Schedule", ""),
+                num("kd_tau", "Derivative filter τ_f", "Gains", "s", 0.01),
+                num("bias", "Output bias", "Gains", "-", 0.0),
+                num("u_min", "Output minimum", "Limits", "-", -1e9),
+                num("u_max", "Output maximum", "Limits", "-", 1e9),
+                boolean("antiwindup", "Anti-windup", "Limits", true),
+            ],
+        ),
+        blk(
+            "ctl_dq0",
+            "Clarke-Park (abc ↔ dq0)",
+            "dq0",
+            "Control signal graph: 3-phase Clarke-Park transform (amplitude- or power-invariant)",
+            "Transforms balanced or unbalanced 3-phase signals between stationary abc and rotating dq0 frames using electrical angle θ [rad]. Supports both forward (abc -> dq0) and inverse (dq0 -> abc) directions and amplitude- or power-invariant scaling.",
+            vec![
+                sig_in("in1"),
+                sig_in("in2"),
+                sig_in("in3"),
+                sig_in("theta"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+            ],
+            vec![
+                choice("mode", "Direction", "Main", DQ0_MODES, DQ0_MODES[0]),
+                choice("scaling", "Scaling", "Main", DQ0_SCALES, DQ0_SCALES[0]),
+            ],
+        ),
+        blk(
+            "ctl_pll",
+            "3-Phase SRF-PLL",
+            "PLL",
+            "Control signal graph: Synchronous Reference Frame Phase-Locked Loop",
+            "Tracks electrical phase θ [rad], angular frequency ω [rad/s], frequency f [Hz], and rotating-frame components (v_d, v_q) of a 3-phase voltage (v_a, v_b, v_c) by regulating v_q -> 0 through a PI loop filter.",
+            vec![
+                sig_in("va"),
+                sig_in("vb"),
+                sig_in("vc"),
+                sig_out("theta"),
+                sig_out("omega"),
+                sig_out("freq"),
+                sig_out("vd"),
+                sig_out("vq"),
+            ],
+            vec![
+                num("f_nom", "Nominal frequency f_nom", "Main", "Hz", 60.0),
+                num("kp", "Loop filter K_p", "Gains", "rad/(s·pu)", 180.0),
+                num("ki", "Loop filter K_i", "Gains", "rad/(s²·pu)", 16000.0),
+                boolean("normalize", "Normalize v_q by voltage magnitude", "Gains", true),
+                num("v_min", "Minimum magnitude floor", "Gains", "V", 1e-3),
+                num("f_min", "Minimum frequency", "Limits", "Hz", 40.0),
+                num("f_max", "Maximum frequency", "Limits", "Hz", 80.0),
+                num("theta0", "Initial phase θ0", "Initial state", "rad", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_grid_fault",
+            "Grid Fault (LVRT/HVRT)",
+            "⚡",
+            "Control signal graph: programmable 3-phase LVRT/HVRT sag, swell, phase jump and negative sequence",
+            "Generates a 3-phase grid voltage waveform (or modulates wired va_in/vb_in/vc_in) with a programmable fault window [t_fault, t_clear]: remaining positive-sequence voltage fraction v_rem, negative-sequence unbalance v_neg, and phase jump Δφ [deg].",
+            vec![
+                sig_in("va_in"),
+                sig_in("vb_in"),
+                sig_in("vc_in"),
+                sig_out("va"),
+                sig_out("vb"),
+                sig_out("vc"),
+                sig_out("fault_active"),
+            ],
+            vec![
+                num("v_peak", "Nominal phase peak voltage", "Grid", "V", 325.27),
+                num("freq", "Grid frequency", "Grid", "Hz", 60.0),
+                num("phase0_deg", "Initial phase angle", "Grid", "deg", 0.0),
+                num("t_fault", "Fault start time t_fault", "Fault", "s", 0.1),
+                num("t_clear", "Fault clear time t_clear", "Fault", "s", 0.25),
+                num("v_rem", "Remaining positive-sequence fraction", "Fault", "-", 0.2).help("< 1 for LVRT sag, > 1 for HVRT swell."),
+                num("v_neg", "Negative-sequence fraction", "Fault", "-", 0.0),
+                num("phase_jump_deg", "Phase jump Δφ during fault", "Fault", "deg", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_wireless_tx",
+            "Wireless Signal Transmitter",
+            "Tx",
+            "Control signal graph: publishes a wired signal to a named wireless signal bus tag",
+            "Publishes its input signal into the named wireless bus ('tag') for consumption by any matching Wireless Signal Receiver blocks in topological order.",
+            vec![sig_in("in")],
+            vec![text("tag", "Bus tag", "Bus", "sig_1")],
+        ),
+        blk(
+            "ctl_wireless_rx",
+            "Wireless Signal Receiver",
+            "Rx",
+            "Control signal graph: reads a named wireless signal bus tag",
+            "Subscribes to the named wireless bus ('tag') and outputs its current value (or default_val before any transmitter publishes). Algebraic loops across wireless hops are cleanly broken with a 1-step ZOH delay.",
+            vec![sig_out("out")],
+            vec![
+                text("tag", "Bus tag", "Bus", "sig_1"),
+                num("default_val", "Default / initial value", "Bus", "-", 0.0),
+            ],
+        ),
+    ]
+}
+
+// ------------------------------------------------------------------------------------------------
+// TableAsset & N-D interpolation (1D / 2D / 3D)
+// ------------------------------------------------------------------------------------------------
+
+/// Boundary behavior outside the axis breakpoint domain of a [`TableAsset`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtrapMode {
+    #[default]
+    Clamp,
+    Linear,
+}
+
+impl ExtrapMode {
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("linear") {
+            ExtrapMode::Linear
+        } else {
+            ExtrapMode::Clamp
+        }
+    }
+}
+
+/// Reusable 1D, 2D, or 3D gridded lookup table asset (stored in `Project::tables` or constructed inline).
+///
+/// For dimensionality $D \in \{1, 2, 3\}$ with axis lengths $(n_0, \dots, n_{D-1})$, `values` is
+/// stored in C/row-major order:
+/// * 1D: `values[i]`
+/// * 2D: `values[i * n1 + j]`
+/// * 3D: `values[(i * n1 + j) * n2 + k]`
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableAsset {
+    pub name: String,
+    pub axes: Vec<Vec<f64>>,
+    pub values: Vec<f64>,
+    #[serde(default)]
+    pub extrap: ExtrapMode,
+}
+
+impl TableAsset {
+    pub fn new_1d(name: impl Into<String>, x: Vec<f64>, y: Vec<f64>, extrap: ExtrapMode) -> Result<Self, String> {
+        if x.is_empty() || x.len() != y.len() {
+            return Err("1D table requires non-empty axes of equal length".into());
+        }
+        check_strictly_increasing(&x, "x")?;
+        Ok(TableAsset { name: name.into(), axes: vec![x], values: y, extrap })
+    }
+
+    pub fn new_2d(name: impl Into<String>, x: Vec<f64>, y: Vec<f64>, z_row_major: Vec<f64>, extrap: ExtrapMode) -> Result<Self, String> {
+        if x.is_empty() || y.is_empty() || z_row_major.len() != x.len() * y.len() {
+            return Err("2D table requires non-empty x, y axes and x.len()*y.len() values".into());
+        }
+        check_strictly_increasing(&x, "x")?;
+        check_strictly_increasing(&y, "y")?;
+        Ok(TableAsset { name: name.into(), axes: vec![x, y], values: z_row_major, extrap })
+    }
+
+    pub fn new_3d(
+        name: impl Into<String>,
+        x: Vec<f64>,
+        y: Vec<f64>,
+        z: Vec<f64>,
+        vals_row_major: Vec<f64>,
+        extrap: ExtrapMode,
+    ) -> Result<Self, String> {
+        if x.is_empty() || y.is_empty() || z.is_empty() || vals_row_major.len() != x.len() * y.len() * z.len() {
+            return Err("3D table requires non-empty x, y, z axes and x*y*z values".into());
+        }
+        check_strictly_increasing(&x, "x")?;
+        check_strictly_increasing(&y, "y")?;
+        check_strictly_increasing(&z, "z")?;
+        Ok(TableAsset { name: name.into(), axes: vec![x, y, z], values: vals_row_major, extrap })
+    }
+
+    /// Evaluates a 1D table at `x`.
+    pub fn eval_1d(&self, x: f64) -> f64 {
+        if self.axes.is_empty() || self.values.is_empty() {
+            return 0.0;
+        }
+        let ax = &self.axes[0];
+        if ax.len() == 1 || self.values.len() == 1 {
+            return self.values[0];
+        }
+        let (i0, i1, t) = bracket(ax, x, self.extrap);
+        self.values[i0] + t * (self.values[i1] - self.values[i0])
+    }
+
+    /// Evaluates a 2D table at `(x, y)` via bilinear interpolation.
+    pub fn eval_2d(&self, x: f64, y: f64) -> f64 {
+        if self.axes.len() < 2 {
+            return self.eval_1d(x);
+        }
+        let (ax, ay) = (&self.axes[0], &self.axes[1]);
+        let ny = ay.len();
+        if ax.is_empty() || ny == 0 || self.values.len() < ax.len() * ny {
+            return 0.0;
+        }
+        let (i0, i1, tx) = bracket(ax, x, self.extrap);
+        let (j0, j1, ty) = bracket(ay, y, self.extrap);
+        let v00 = self.values[i0 * ny + j0];
+        let v01 = self.values[i0 * ny + j1];
+        let v10 = self.values[i1 * ny + j0];
+        let v11 = self.values[i1 * ny + j1];
+        let v0 = v00 + ty * (v01 - v00);
+        let v1 = v10 + ty * (v11 - v10);
+        v0 + tx * (v1 - v0)
+    }
+
+    /// Evaluates a 3D table at `(x, y, z)` via trilinear interpolation.
+    pub fn eval_3d(&self, x: f64, y: f64, z: f64) -> f64 {
+        if self.axes.len() < 3 {
+            return self.eval_2d(x, y);
+        }
+        let (ax, ay, az) = (&self.axes[0], &self.axes[1], &self.axes[2]);
+        let (ny, nz) = (ay.len(), az.len());
+        if ax.is_empty() || ny == 0 || nz == 0 || self.values.len() < ax.len() * ny * nz {
+            return 0.0;
+        }
+        let (i0, i1, tx) = bracket(ax, x, self.extrap);
+        let (j0, j1, ty) = bracket(ay, y, self.extrap);
+        let (k0, k1, tz) = bracket(az, z, self.extrap);
+        let at = |i: usize, j: usize, k: usize| self.values[(i * ny + j) * nz + k];
+        let c00 = at(i0, j0, k0) + tz * (at(i0, j0, k1) - at(i0, j0, k0));
+        let c01 = at(i0, j1, k0) + tz * (at(i0, j1, k1) - at(i0, j1, k0));
+        let c10 = at(i1, j0, k0) + tz * (at(i1, j0, k1) - at(i1, j0, k0));
+        let c11 = at(i1, j1, k0) + tz * (at(i1, j1, k1) - at(i1, j1, k0));
+        let c0 = c00 + ty * (c01 - c00);
+        let c1 = c10 + ty * (c11 - c10);
+        c0 + tx * (c1 - c0)
+    }
+}
+
+fn check_strictly_increasing(ax: &[f64], label: &str) -> Result<(), String> {
+    for w in ax.windows(2) {
+        if !(w[1] > w[0]) {
+            return Err(format!("axis '{label}' must be strictly increasing ({} >= {})", w[0], w[1]));
+        }
+    }
+    Ok(())
+}
+
+fn bracket(ax: &[f64], x: f64, extrap: ExtrapMode) -> (usize, usize, f64) {
+    let n = ax.len();
+    if n <= 1 {
+        return (0, 0, 0.0);
+    }
+    if x <= ax[0] {
+        return match extrap {
+            ExtrapMode::Clamp => (0, 0, 0.0),
+            ExtrapMode::Linear => {
+                let d = ax[1] - ax[0];
+                (0, 1, if d.abs() > 1e-300 { (x - ax[0]) / d } else { 0.0 })
+            }
+        };
+    }
+    if x >= ax[n - 1] {
+        return match extrap {
+            ExtrapMode::Clamp => (n - 1, n - 1, 0.0),
+            ExtrapMode::Linear => {
+                let d = ax[n - 1] - ax[n - 2];
+                (n - 2, n - 1, if d.abs() > 1e-300 { (x - ax[n - 2]) / d } else { 1.0 })
+            }
+        };
+    }
+    let idx = ax.partition_point(|&v| v < x).saturating_sub(1).min(n - 2);
+    let d = ax[idx + 1] - ax[idx];
+    let t = if d.abs() > 1e-300 { (x - ax[idx]) / d } else { 0.0 };
+    (idx, idx + 1, t)
+}
+
+fn interp_vec(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if xs.is_empty() || ys.is_empty() {
+        return 0.0;
+    }
+    let n = xs.len().min(ys.len());
+    if n == 1 {
+        return ys[0];
+    }
+    let (i0, i1, t) = bracket(&xs[..n], x, ExtrapMode::Clamp);
+    ys[i0] + t * (ys[i1] - ys[i0])
+}
+
+// ------------------------------------------------------------------------------------------------
+// Gain-scheduled PID & Åström-Hägglund relay-feedback auto-tuner
+// ------------------------------------------------------------------------------------------------
+
+/// PID controller gains in parallel form: $u = K_p e + K_i \int e\,dt + K_d \dot{e}$.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PidGains {
+    pub kp: f64,
+    pub ki: f64,
+    pub kd: f64,
+    pub ti: f64,
+    pub td: f64,
+}
+
+/// Classical tuning rules mapping ultimate gain $K_u$ and ultimate period $T_u$ to PID/PI gains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuningRule {
+    /// Classic Ziegler-Nichols PID: $K_p = 0.6 K_u$, $T_i = 0.5 T_u$, $T_d = 0.125 T_u$.
+    ZieglerNicholsClassic,
+    /// Ziegler-Nichols PI: $K_p = 0.45 K_u$, $T_i = T_u / 1.2$, $T_d = 0$.
+    ZieglerNicholsPi,
+    /// Ziegler-Nichols no-overshoot PID: $K_p = 0.2 K_u$, $T_i = 0.5 T_u$, $T_d = T_u / 3$.
+    ZieglerNicholsNoOvershoot,
+    /// Tyreus-Luyben conservative PID: $K_p = K_u / 2.2$, $T_i = 2.2 T_u$, $T_d = T_u / 6.3$.
+    TyreusLuybenPid,
+    /// Tyreus-Luyben conservative PI: $K_p = K_u / 3.2$, $T_i = 2.2 T_u$, $T_d = 0$.
+    TyreusLuybenPi,
+}
+
+/// Computes ultimate gain $K_u$ and ultimate period $T_u$ from an Åström-Hägglund relay-feedback
+/// limit cycle of relay amplitude $d$, measured oscillation amplitude $a$, and period $P_u$:
+/// $$K_u = \frac{4 d}{\pi a}, \qquad T_u = P_u.$$
+pub fn relay_feedback_ultimate(relay_amp: f64, osc_amp: f64, osc_period: f64) -> Result<(f64, f64), String> {
+    if !(relay_amp > 0.0 && osc_amp > 0.0 && osc_period > 0.0) {
+        return Err("relay amplitude, oscillation amplitude, and period must all be positive".into());
+    }
+    let ku = 4.0 * relay_amp / (PI * osc_amp);
+    Ok((ku, osc_period))
+}
+
+/// Estimates sustained oscillation amplitude $a$ and period $T_u$ from the second half of a
+/// relay-feedback response `(time, y)`.
+pub fn estimate_relay_oscillation(time: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    let n = time.len().min(y.len());
+    if n < 8 {
+        return None;
+    }
+    let start = n / 3;
+    let slice = &y[start..n];
+    let y_min = slice.iter().copied().fold(f64::INFINITY, f64::min);
+    let y_max = slice.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mean = 0.5 * (y_min + y_max);
+    let amp = 0.5 * (y_max - y_min);
+    if !(amp > 0.0 && amp.is_finite()) {
+        return None;
+    }
+    let mut up_crossings = Vec::new();
+    for i in (start + 1)..n {
+        let a = y[i - 1] - mean;
+        let b = y[i] - mean;
+        if a <= 0.0 && b > 0.0 {
+            let frac = -a / (b - a);
+            up_crossings.push(time[i - 1] + frac * (time[i] - time[i - 1]));
+        }
+    }
+    if up_crossings.len() < 2 {
+        return None;
+    }
+    let periods: Vec<f64> = up_crossings.windows(2).map(|w| w[1] - w[0]).collect();
+    let tu = periods.iter().sum::<f64>() / periods.len() as f64;
+    (tu > 0.0 && tu.is_finite()).then_some((amp, tu))
+}
+
+/// Maps ultimate gain $K_u$ and ultimate period $T_u$ [s] to parallel PID gains using the chosen
+/// Ziegler-Nichols or Tyreus-Luyben tuning rule.
+pub fn auto_tune_pid_zn(ku: f64, tu: f64, rule: TuningRule) -> Result<PidGains, String> {
+    if !(ku > 0.0 && tu > 0.0 && ku.is_finite() && tu.is_finite()) {
+        return Err("ultimate gain Ku and period Tu must be positive finite numbers".into());
+    }
+    let (kp, ti, td) = match rule {
+        TuningRule::ZieglerNicholsClassic => (0.6 * ku, 0.5 * tu, 0.125 * tu),
+        TuningRule::ZieglerNicholsPi => (0.45 * ku, tu / 1.2, 0.0),
+        TuningRule::ZieglerNicholsNoOvershoot => (0.2 * ku, 0.5 * tu, tu / 3.0),
+        TuningRule::TyreusLuybenPid => (ku / 2.2, 2.2 * tu, tu / 6.3),
+        TuningRule::TyreusLuybenPi => (ku / 3.2, 2.2 * tu, 0.0),
+    };
+    let ki = if ti > 0.0 { kp / ti } else { 0.0 };
+    let kd = kp * td;
+    Ok(PidGains { kp, ki, kd, ti, td })
+}
+
+/// 1D gain-scheduled PID controller state.
+#[derive(Clone, Debug)]
+pub struct GainScheduledPid {
+    pub sched_pts: Vec<f64>,
+    pub kp_pts: Vec<f64>,
+    pub ki_pts: Vec<f64>,
+    pub kd_pts: Vec<f64>,
+    pub kp_table: String,
+    pub ki_table: String,
+    pub kd_table: String,
+    pub kd_tau: f64,
+    pub bias: f64,
+    pub u_min: f64,
+    pub u_max: f64,
+    pub antiwindup: bool,
+    integ: f64,
+    y_prev: Option<f64>,
+    e_prev: f64,
+    dyf: f64,
+    last_u: f64,
+    last_kp: f64,
+    last_ki: f64,
+    last_kd: f64,
+}
+
+impl GainScheduledPid {
+    pub fn new(
+        sched_pts: Vec<f64>,
+        kp_pts: Vec<f64>,
+        ki_pts: Vec<f64>,
+        kd_pts: Vec<f64>,
+        kd_tau: f64,
+        bias: f64,
+        u_min: f64,
+        u_max: f64,
+        antiwindup: bool,
+    ) -> Self {
+        let last_kp = kp_pts.first().copied().unwrap_or(1.0);
+        let last_ki = ki_pts.first().copied().unwrap_or(0.0);
+        let last_kd = kd_pts.first().copied().unwrap_or(0.0);
+        GainScheduledPid {
+            sched_pts,
+            kp_pts,
+            ki_pts,
+            kd_pts,
+            kp_table: String::new(),
+            ki_table: String::new(),
+            kd_table: String::new(),
+            kd_tau: kd_tau.max(0.0),
+            bias,
+            u_min,
+            u_max,
+            antiwindup,
+            integ: 0.0,
+            y_prev: None,
+            e_prev: 0.0,
+            dyf: 0.0,
+            last_u: bias.clamp(u_min, u_max),
+            last_kp,
+            last_ki,
+            last_kd,
+        }
+    }
+
+    /// Evaluates scheduled `(Kp, Ki, Kd)` at scheduling signal `sched`.
+    pub fn gains_at(&self, sched: f64, tables: &BTreeMap<String, TableAsset>) -> (f64, f64, f64) {
+        let kp = if !self.kp_table.is_empty() {
+            tables.get(&self.kp_table).map(|t| t.eval_1d(sched)).unwrap_or_else(|| interp_vec(&self.sched_pts, &self.kp_pts, sched))
+        } else {
+            interp_vec(&self.sched_pts, &self.kp_pts, sched)
+        };
+        let ki = if !self.ki_table.is_empty() {
+            tables.get(&self.ki_table).map(|t| t.eval_1d(sched)).unwrap_or_else(|| interp_vec(&self.sched_pts, &self.ki_pts, sched))
+        } else {
+            interp_vec(&self.sched_pts, &self.ki_pts, sched)
+        };
+        let kd = if !self.kd_table.is_empty() {
+            tables.get(&self.kd_table).map(|t| t.eval_1d(sched)).unwrap_or_else(|| interp_vec(&self.sched_pts, &self.kd_pts, sched))
+        } else {
+            interp_vec(&self.sched_pts, &self.kd_pts, sched)
+        };
+        (kp, ki, kd)
+    }
+
+    /// Advances the controller by one sample of step `dt` [s] and returns clamped output `u`.
+    pub fn step(&mut self, sp: f64, meas: f64, sched: f64, dt: f64, tables: &BTreeMap<String, TableAsset>) -> f64 {
+        let (kp, ki, kd) = self.gains_at(sched, tables);
+        self.last_kp = kp;
+        self.last_ki = ki;
+        self.last_kd = kd;
+        let e = sp - meas;
+        let first = self.y_prev.is_none();
+        let dy = match self.y_prev {
+            Some(yp) if dt > 0.0 => (meas - yp) / dt,
+            _ => 0.0,
+        };
+        self.dyf = if self.kd_tau > 0.0 && !first && dt > 0.0 {
+            let a = (-dt / self.kd_tau).exp();
+            a * self.dyf + (1.0 - a) * dy
+        } else {
+            dy
+        };
+        if !first && dt > 0.0 {
+            let di = ki * self.e_prev * dt;
+            let sat_hi = self.last_u >= self.u_max && di > 0.0;
+            let sat_lo = self.last_u <= self.u_min && di < 0.0;
+            if !(self.antiwindup && (sat_hi || sat_lo)) {
+                self.integ += di;
+            }
+        }
+        let v = self.bias + kp * e + self.integ - kd * self.dyf;
+        let u = v.clamp(self.u_min, self.u_max);
+        self.last_u = u;
+        self.e_prev = e;
+        self.y_prev = Some(meas);
+        u
+    }
+
+    pub fn last_gains(&self) -> (f64, f64, f64) {
+        (self.last_kp, self.last_ki, self.last_kd)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 3-Phase Clarke-Park transforms
+// ------------------------------------------------------------------------------------------------
+
+/// Forward Clarke-Park transform $(a, b, c) \to (d, q, 0)$ at electrical angle `theta` [rad].
+///
+/// With cosine alignment ($d$-axis aligned with phase $a$ at $\theta = 0$):
+/// * Amplitude-invariant (`power_invariant = false`): $k = 2/3$, $k_0 = 1/3$.
+/// * Power-invariant (`power_invariant = true`): $k = \sqrt{2/3}$, $k_0 = 1/\sqrt{3}$ (orthogonal).
+pub fn clarke_park_abc_to_dq0(a: f64, b: f64, c: f64, theta: f64, power_invariant: bool) -> [f64; 3] {
+    let shift = 2.0 * PI / 3.0;
+    let (s0, c0) = theta.sin_cos();
+    let (s1, c1) = (theta - shift).sin_cos();
+    let (s2, c2) = (theta + shift).sin_cos();
+    if power_invariant {
+        let k = (2.0_f64 / 3.0).sqrt();
+        let k0 = (1.0_f64 / 3.0).sqrt();
+        let d = k * (a * c0 + b * c1 + c * c2);
+        let q = -k * (a * s0 + b * s1 + c * s2);
+        let z = k0 * (a + b + c);
+        [d, q, z]
+    } else {
+        let k = 2.0 / 3.0;
+        let d = k * (a * c0 + b * c1 + c * c2);
+        let q = -k * (a * s0 + b * s1 + c * s2);
+        let z = (a + b + c) / 3.0;
+        [d, q, z]
+    }
+}
+
+/// Inverse Clarke-Park transform $(d, q, 0) \to (a, b, c)$ at electrical angle `theta` [rad].
+pub fn clarke_park_dq0_to_abc(d: f64, q: f64, z: f64, theta: f64, power_invariant: bool) -> [f64; 3] {
+    let shift = 2.0 * PI / 3.0;
+    let (s0, c0) = theta.sin_cos();
+    let (s1, c1) = (theta - shift).sin_cos();
+    let (s2, c2) = (theta + shift).sin_cos();
+    if power_invariant {
+        let k = (2.0_f64 / 3.0).sqrt();
+        let k0 = (1.0_f64 / 3.0).sqrt();
+        let a = k * (d * c0 - q * s0) + k0 * z;
+        let b = k * (d * c1 - q * s1) + k0 * z;
+        let c = k * (d * c2 - q * s2) + k0 * z;
+        [a, b, c]
+    } else {
+        let a = d * c0 - q * s0 + z;
+        let b = d * c1 - q * s1 + z;
+        let c = d * c2 - q * s2 + z;
+        [a, b, c]
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Matrix & expression parsing helpers
+// ------------------------------------------------------------------------------------------------
+
+/// Parses a dense matrix from JSON (`[[0, 1], [-1, -0.2]]`) or MATLAB/semicolon syntax
+/// (`"0 1; -1 -0.2"` or `"0, 1; -1, -0.2"`). Empty input yields an empty matrix.
+pub fn parse_matrix(text: &str) -> Result<Vec<Vec<f64>>, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Ok(vec![]);
+    }
+    if s.starts_with('[') {
+        if let Ok(m) = serde_json::from_str::<Vec<Vec<f64>>>(s) {
+            return validate_matrix_rect(m);
+        }
+        if let Ok(v) = serde_json::from_str::<Vec<f64>>(s) {
+            return Ok(vec![v]);
+        }
+        return Err(format!("invalid JSON matrix '{s}'"));
+    }
+    let mut rows = Vec::new();
+    for raw_row in s.split(';') {
+        let row_str = raw_row.trim();
+        if row_str.is_empty() {
+            continue;
+        }
+        let mut row = Vec::new();
+        for tok in row_str.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()) {
+            let v: f64 = tok.parse().map_err(|_| format!("invalid matrix entry '{tok}'"))?;
+            if !v.is_finite() {
+                return Err(format!("non-finite matrix entry '{tok}'"));
+            }
+            row.push(v);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    validate_matrix_rect(rows)
+}
+
+fn validate_matrix_rect(rows: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, String> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let cols = rows[0].len();
+    for (r, row) in rows.iter().enumerate() {
+        if row.len() != cols {
+            return Err(format!("matrix row {r} has {} column(s), expected {cols}", row.len()));
+        }
+    }
+    Ok(rows)
+}
+
+fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Ok(vec![]);
+    }
+    if s.starts_with('[') {
+        return serde_json::from_str::<Vec<f64>>(s).map_err(|e| format!("invalid vector JSON: {e}"));
+    }
+    let mut out = Vec::new();
+    for tok in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|t| !t.is_empty()) {
+        let v: f64 = tok.parse().map_err(|_| format!("invalid number '{tok}'"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// A parsed `ctl_math` custom expression with what its evaluation needs besides `u1`, `u2` and `t`:
+/// the case parameters it refers to (value and unit text, resolved for the case of the run) and the
+/// project tables / materials read by `table()` / `mat()`.
+#[derive(Clone, Debug)]
+pub struct CustomExpr {
+    node: crate::expr::Node,
+    params: Vec<(String, f64, String)>,
+    tables: Vec<crate::materials::TableAsset>,
+    materials: Vec<crate::materials::MaterialDef>,
+}
+
+impl CustomExpr {
+    /// Parses `text` with the model expression engine ([`crate::expr`]), so the block supports every
+    /// function the engine does (`sin` .. `atan2`, `sinh`/`cosh`/`tanh`, `floor`, `ceil`, `round`, `sign`,
+    /// `min`, `max`, `pow`, `hypot`, comparisons `eq` .. `ge`, `if`, `table`, `mat`). Only structural
+    /// problems are errors here: a syntax error, an unknown function (`unknown function foo()`), a wrong
+    /// number of arguments, an unknown identifier, or a case parameter that has the name of a block
+    /// variable (`u`, `u1`, `u2`, `t`). Problems that depend on the values (a `table()` argument outside its
+    /// axis, `ln` of a negative number) show up when the block runs.
+    pub fn compile(text: &str, project: &Project, case: usize) -> Result<CustomExpr, String> {
+        let node = crate::expr::parse(text).map_err(|e| e.msg)?;
+        let uses_assets = text.contains("table") || text.contains("mat(");
+        let (tables, materials) = if uses_assets { (project.tables.clone(), project.materials.clone()) } else { (vec![], vec![]) };
+        let mut ce = CustomExpr { node, params: vec![], tables, materials };
+        let lk = project.cases.lookup(case);
+        for name in crate::expr::names(text) {
+            let block_var = matches!(name.as_str(), "u" | "u1" | "u2" | "t");
+            match lk(&name) {
+                Some(_) if block_var => return Err(format!("the case parameter '{name}' has the name of a block variable (u, u1, u2, t): rename the case parameter")),
+                Some((v, u)) => ce.params.push((name, v, u)),
+                None => {}
+            }
+        }
+        let a = ce.analyze(0.0, 0.0, 0.0);
+        if let Some(n) = a.unknown.first() {
+            return Err(format!("unknown identifier '{n}' (use u1, u2, t, pi, e or a case parameter)"));
+        }
+        Ok(ce)
+    }
+
+    /// Lookup order: the block variables `u1` (or `u`), `u2`, `t`; the case parameters the expression refers
+    /// to; the constant `e` (a case parameter named `e` wins).
+    fn analyze(&self, u1: f64, u2: f64, t: f64) -> crate::expr::Analysis {
+        let lookup = |name: &str| -> Option<(f64, String)> {
+            match name {
+                "u1" | "u" => Some((u1, String::new())),
+                "u2" => Some((u2, String::new())),
+                "t" => Some((t, String::new())),
+                _ => self
+                    .params
+                    .iter()
+                    .find(|p| p.0 == name)
+                    .map(|p| (p.1, p.2.clone()))
+                    .or_else(|| (name == "e").then(|| (std::f64::consts::E, String::new()))),
+            }
+        };
+        let ctx = crate::expr::ExprContext { tables: &self.tables, materials: &self.materials };
+        crate::expr::analyze_with_ctx(&self.node, &lookup, "", &ctx)
+    }
+
+    /// Value at `u1`, `u2` and time `t`; `Err` with the reason when the result is not finite (division by
+    /// zero, `sqrt` or `ln` of a negative number, a `table()` argument outside its axis, ...).
+    pub fn eval(&self, u1: f64, u2: f64, t: f64) -> Result<f64, String> {
+        let a = self.analyze(u1, u2, t);
+        if a.value.is_finite() {
+            Ok(a.value)
+        } else {
+            Err(a.problems.first().cloned().unwrap_or_else(|| "division by zero, or sqrt / ln of a negative number".into()))
+        }
+    }
+}
+
+/// Evaluates a scalar math expression with variables `u1`, `u2`, `t`, `pi`, `e` and every function of
+/// the model expression engine ([`crate::expr`]). Errors name the syntax problem, unknown function or
+/// unknown identifier; a non-finite result is an error.
+pub fn eval_math_expr(expr: &str, u1: f64, u2: f64, t: f64) -> Result<f64, String> {
+    let node = crate::expr::parse(expr).map_err(|e| e.msg)?;
+    let ce = CustomExpr { node, params: vec![], tables: vec![], materials: vec![] };
+    let a = ce.analyze(u1, u2, t);
+    if let Some(n) = a.unknown.first() {
+        return Err(format!("unknown identifier '{n}'"));
+    }
+    if !a.value.is_finite() {
+        return Err("the result is not a finite number".into());
+    }
+    Ok(a.value)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Dense linear solver for implicit trapezoidal state-space integration
+// ------------------------------------------------------------------------------------------------
+
+fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for k in 0..n {
+        let mut piv = k;
+        let mut best = a[k][k].abs();
+        for i in (k + 1)..n {
+            let v = a[i][k].abs();
+            if v > best {
+                best = v;
+                piv = i;
+            }
+        }
+        if best < 1e-15 {
+            return None;
+        }
+        if piv != k {
+            a.swap(k, piv);
+            b.swap(k, piv);
+        }
+        let diag = a[k][k];
+        for i in (k + 1)..n {
+            let f = a[i][k] / diag;
+            a[i][k] = 0.0;
+            for j in (k + 1)..n {
+                a[i][j] -= f * a[k][j];
+            }
+            b[i] -= f * b[k];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut s = b[i];
+        for j in (i + 1)..n {
+            s -= a[i][j] * x[j];
+        }
+        x[i] = s / a[i][i];
+    }
+    Some(x)
+}
+
+// ------------------------------------------------------------------------------------------------
+// FSM parser & evaluator
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum CmpOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+}
+
+#[derive(Clone, Debug)]
+struct GuardAtom {
+    var: String,
+    op: CmpOp,
+    val: f64,
+}
+
+#[derive(Clone, Debug)]
+struct FsmTransition {
+    from: usize,
+    to: usize,
+    guards: Vec<GuardAtom>,
+}
+
+fn parse_fsm_states(spec: &str) -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    for entry in spec.split([';', '\n']) {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        let (name, val_s) = e.split_once('=').ok_or_else(|| format!("FSM state '{e}' must be 'name=value'"))?;
+        let name = name.trim().to_string();
+        let val: f64 = val_s.trim().parse().map_err(|_| format!("FSM state '{name}' has invalid value '{val_s}'"))?;
+        out.push((name, val));
+    }
+    if out.is_empty() {
+        return Err("FSM must define at least one state ('name=value')".into());
+    }
+    Ok(out)
+}
+
+fn parse_fsm_transitions(spec: &str, states: &[(String, f64)]) -> Result<Vec<FsmTransition>, String> {
+    let find_state = |s: &str| states.iter().position(|(n, _)| n == s);
+    let mut out = Vec::new();
+    for raw in spec.split([';', '\n']) {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (arrow_part, cond_part) = match line.split_once("when") {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (line, ""),
+        };
+        let (src_s, dst_s) = arrow_part
+            .split_once("->")
+            .ok_or_else(|| format!("FSM transition '{line}' must contain '->'"))?;
+        let from = find_state(src_s.trim()).ok_or_else(|| format!("FSM transition references unknown state '{}'", src_s.trim()))?;
+        let to = find_state(dst_s.trim()).ok_or_else(|| format!("FSM transition references unknown state '{}'", dst_s.trim()))?;
+        let mut guards = Vec::new();
+        if !cond_part.is_empty() {
+            for atom in cond_part.split("and") {
+                let a = atom.trim();
+                if a.is_empty() {
+                    continue;
+                }
+                let (op, sym) = if a.contains(">=") {
+                    (CmpOp::Ge, ">=")
+                } else if a.contains("<=") {
+                    (CmpOp::Le, "<=")
+                } else if a.contains("==") {
+                    (CmpOp::Eq, "==")
+                } else if a.contains("!=") {
+                    (CmpOp::Ne, "!=")
+                } else if a.contains('>') {
+                    (CmpOp::Gt, ">")
+                } else if a.contains('<') {
+                    (CmpOp::Lt, "<")
+                } else {
+                    return Err(format!("FSM guard '{a}' missing comparison operator (>, >=, <, <=, ==, !=)"));
+                };
+                let (lhs, rhs) = a.split_once(sym).ok_or_else(|| format!("invalid guard '{a}'"))?;
+                let val: f64 = rhs.trim().parse().map_err(|_| format!("FSM guard '{a}' has invalid RHS '{}'", rhs.trim()))?;
+                guards.push(GuardAtom { var: lhs.trim().to_string(), op, val });
+            }
+        }
+        out.push(FsmTransition { from, to, guards });
+    }
+    Ok(out)
+}
+
+fn eval_guard(g: &GuardAtom, u1: f64, u2: f64, u3: f64, dwell: f64, t: f64) -> bool {
+    let lhs = match g.var.as_str() {
+        "u1" | "in1" | "u" => u1,
+        "u2" | "in2" => u2,
+        "u3" | "in3" => u3,
+        "dwell" | "t_state" => dwell,
+        "t" | "time" => t,
+        _ => 0.0,
+    };
+    match g.op {
+        CmpOp::Gt => lhs > g.val,
+        CmpOp::Ge => lhs >= g.val,
+        CmpOp::Lt => lhs < g.val,
+        CmpOp::Le => lhs <= g.val,
+        CmpOp::Eq => (lhs - g.val).abs() <= 1e-12,
+        CmpOp::Ne => (lhs - g.val).abs() > 1e-12,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Internal per-block state & SignalGraph runtime
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum FilterKind {
+    Lp1 { tau: f64 },
+    Hp1 { tau: f64 },
+    ButtLp2 { wc: f64 },
+    ButtHp2 { wc: f64 },
+    Bp2 { wc: f64, q: f64 },
+    Notch2 { wc: f64, q: f64 },
+    LeadLag { tau1: f64, tau2: f64 },
+}
+
+#[derive(Clone, Debug)]
+struct FilterState {
+    kind: FilterKind,
+    gain: f64,
+    y0: f64,
+    initialized: bool,
+    u1: f64,
+    u2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl FilterState {
+    fn step(&mut self, u: f64, dt: f64) -> f64 {
+        if !self.initialized {
+            self.initialized = true;
+            self.u1 = u;
+            self.u2 = u;
+            self.y1 = self.y0;
+            self.y2 = self.y0;
+            return self.y0;
+        }
+        if dt <= 0.0 {
+            return self.y1;
+        }
+        let c = 2.0 / dt;
+        let y = match self.kind {
+            FilterKind::Lp1 { tau } => {
+                // H(s) = gain / (tau*s + 1)
+                let (b1, b0, a1, a0) = (0.0, self.gain, tau.max(0.0), 1.0);
+                tustin_1st(b1, b0, a1, a0, c, u, self.u1, self.y1)
+            }
+            FilterKind::Hp1 { tau } => {
+                // H(s) = gain * tau*s / (tau*s + 1)
+                let t = tau.max(0.0);
+                let (b1, b0, a1, a0) = (self.gain * t, 0.0, t, 1.0);
+                tustin_1st(b1, b0, a1, a0, c, u, self.u1, self.y1)
+            }
+            FilterKind::LeadLag { tau1, tau2 } => {
+                // H(s) = gain * (tau1*s + 1) / (tau2*s + 1)
+                let (b1, b0, a1, a0) = (self.gain * tau1.max(0.0), self.gain, tau2.max(0.0), 1.0);
+                tustin_1st(b1, b0, a1, a0, c, u, self.u1, self.y1)
+            }
+            FilterKind::ButtLp2 { wc } => {
+                let w2 = wc * wc;
+                tustin_2nd(0.0, 0.0, self.gain * w2, 1.0, SQRT_2 * wc, w2, c, u, self.u1, self.u2, self.y1, self.y2)
+            }
+            FilterKind::ButtHp2 { wc } => {
+                let w2 = wc * wc;
+                tustin_2nd(self.gain, 0.0, 0.0, 1.0, SQRT_2 * wc, w2, c, u, self.u1, self.u2, self.y1, self.y2)
+            }
+            FilterKind::Bp2 { wc, q } => {
+                let bw = wc / q.max(1e-6);
+                let w2 = wc * wc;
+                tustin_2nd(0.0, self.gain * bw, 0.0, 1.0, bw, w2, c, u, self.u1, self.u2, self.y1, self.y2)
+            }
+            FilterKind::Notch2 { wc, q } => {
+                let bw = wc / q.max(1e-6);
+                let w2 = wc * wc;
+                tustin_2nd(self.gain, 0.0, self.gain * w2, 1.0, bw, w2, c, u, self.u1, self.u2, self.y1, self.y2)
+            }
+        };
+        self.u2 = self.u1;
+        self.u1 = u;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+fn tustin_1st(b1: f64, b0: f64, a1: f64, a0: f64, c: f64, u: f64, u1: f64, y1: f64) -> f64 {
+    let d0 = a1 * c + a0;
+    if d0.abs() < 1e-300 {
+        return 0.0;
+    }
+    let n0 = b1 * c + b0;
+    let n1 = b0 - b1 * c;
+    let d1 = a0 - a1 * c;
+    (n0 * u + n1 * u1 - d1 * y1) / d0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tustin_2nd(b2: f64, b1: f64, b0: f64, a2: f64, a1: f64, a0: f64, c: f64, u: f64, u1: f64, u2: f64, y1: f64, y2: f64) -> f64 {
+    let c2 = c * c;
+    let d0 = a2 * c2 + a1 * c + a0;
+    if d0.abs() < 1e-300 {
+        return 0.0;
+    }
+    let n0 = b2 * c2 + b1 * c + b0;
+    let n1 = 2.0 * (b0 - b2 * c2);
+    let n2 = b2 * c2 - b1 * c + b0;
+    let d1 = 2.0 * (a0 - a2 * c2);
+    let d2 = a2 * c2 - a1 * c + a0;
+    (n0 * u + n1 * u1 + n2 * u2 - d1 * y1 - d2 * y2) / d0
+}
+
+#[derive(Clone, Debug)]
+struct StateSpaceState {
+    a: Vec<Vec<f64>>,
+    b: Vec<Vec<f64>>,
+    c: Vec<Vec<f64>>,
+    d: Vec<Vec<f64>>,
+    x: Vec<f64>,
+    u_prev: Vec<f64>,
+    trapezoidal: bool,
+    initialized: bool,
+}
+
+impl StateSpaceState {
+    fn nx(&self) -> usize {
+        self.x.len()
+    }
+    fn nu(&self) -> usize {
+        self.b.first().map(|r| r.len()).or_else(|| self.d.first().map(|r| r.len())).unwrap_or(0)
+    }
+    fn ny(&self) -> usize {
+        self.c.len().max(self.d.len())
+    }
+    fn deriv(&self, x: &[f64], u: &[f64]) -> Vec<f64> {
+        let nx = self.nx();
+        let mut dx = vec![0.0; nx];
+        for i in 0..nx {
+            let mut s = 0.0;
+            if let Some(row) = self.a.get(i) {
+                for (j, &aij) in row.iter().enumerate() {
+                    s += aij * x.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            if let Some(row) = self.b.get(i) {
+                for (j, &bij) in row.iter().enumerate() {
+                    s += bij * u.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            dx[i] = s;
+        }
+        dx
+    }
+    fn eval_y(&self, u: &[f64]) -> Vec<f64> {
+        let ny = self.ny();
+        let mut y = vec![0.0; ny];
+        for i in 0..ny {
+            let mut s = 0.0;
+            if let Some(row) = self.c.get(i) {
+                for (j, &cij) in row.iter().enumerate() {
+                    s += cij * self.x.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            if let Some(row) = self.d.get(i) {
+                for (j, &dij) in row.iter().enumerate() {
+                    s += dij * u.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            y[i] = s;
+        }
+        y
+    }
+    fn step(&mut self, u: &[f64], dt: f64) -> Vec<f64> {
+        let nu = self.nu();
+        let u_now: Vec<f64> = (0..nu).map(|j| u.get(j).copied().unwrap_or(0.0)).collect();
+        if !self.initialized {
+            self.initialized = true;
+            self.u_prev = u_now.clone();
+            return self.eval_y(&u_now);
+        }
+        if dt > 0.0 && !self.x.is_empty() {
+            if self.trapezoidal {
+                // (I - dt/2 * A) x_{k+1} = (I + dt/2 * A) x_k + dt/2 * B (u_k + u_{k+1})
+                let nx = self.nx();
+                let half = 0.5 * dt;
+                let mut lhs = vec![vec![0.0; nx]; nx];
+                let mut rhs = vec![0.0; nx];
+                for i in 0..nx {
+                    let mut r = self.x[i];
+                    for j in 0..nx {
+                        let aij = self.a.get(i).and_then(|row| row.get(j)).copied().unwrap_or(0.0);
+                        lhs[i][j] = (if i == j { 1.0 } else { 0.0 }) - half * aij;
+                        r += half * aij * self.x[j];
+                    }
+                    if let Some(brow) = self.b.get(i) {
+                        for (j, &bij) in brow.iter().enumerate() {
+                            let u0 = self.u_prev.get(j).copied().unwrap_or(0.0);
+                            let u1 = u_now.get(j).copied().unwrap_or(0.0);
+                            r += half * bij * (u0 + u1);
+                        }
+                    }
+                    rhs[i] = r;
+                }
+                if let Some(xn) = solve_dense(lhs, rhs) {
+                    self.x = xn;
+                }
+            } else {
+                // RK4 with linear interpolation of u over [t_k, t_{k+1}]
+                let nx = self.nx();
+                let u_mid: Vec<f64> = (0..nu).map(|j| 0.5 * (self.u_prev.get(j).copied().unwrap_or(0.0) + u_now[j])).collect();
+                let k1 = self.deriv(&self.x, &self.u_prev);
+                let x2: Vec<f64> = (0..nx).map(|i| self.x[i] + 0.5 * dt * k1[i]).collect();
+                let k2 = self.deriv(&x2, &u_mid);
+                let x3: Vec<f64> = (0..nx).map(|i| self.x[i] + 0.5 * dt * k2[i]).collect();
+                let k3 = self.deriv(&x3, &u_mid);
+                let x4: Vec<f64> = (0..nx).map(|i| self.x[i] + dt * k3[i]).collect();
+                let k4 = self.deriv(&x4, &u_now);
+                for i in 0..nx {
+                    self.x[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+                }
+            }
+        }
+        self.u_prev = u_now.clone();
+        self.eval_y(&u_now)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DelayState {
+    tau: f64,
+    y0: f64,
+    buf: VecDeque<(f64, f64)>,
+}
+
+impl DelayState {
+    fn step(&mut self, t: f64, u: f64) -> f64 {
+        if let Some(back) = self.buf.back_mut() {
+            if (back.0 - t).abs() <= 1e-15 {
+                back.1 = u;
+            } else if t > back.0 {
+                self.buf.push_back((t, u));
+            }
+        } else {
+            self.buf.push_back((t, u));
+        }
+        if self.tau <= 0.0 {
+            return u;
+        }
+        let t_query = t - self.tau;
+        let first_t = self.buf.front().map(|p| p.0).unwrap_or(t);
+        if t_query < first_t - 1e-15 {
+            return self.y0;
+        }
+        // Keep one anchor sample at or before t_query.
+        while self.buf.len() >= 2 && self.buf[1].0 <= t_query {
+            self.buf.pop_front();
+        }
+        if self.buf.len() == 1 || t_query <= self.buf[0].0 {
+            return self.buf[0].1;
+        }
+        let (t0, y0) = self.buf[0];
+        let (t1, y1) = self.buf[1];
+        let denom = t1 - t0;
+        if denom.abs() <= 1e-300 {
+            y1
+        } else {
+            let s = ((t_query - t0) / denom).clamp(0.0, 1.0);
+            y0 + s * (y1 - y0)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PllState {
+    w_nom: f64,
+    kp: f64,
+    ki: f64,
+    normalize: bool,
+    v_min: f64,
+    w_min: f64,
+    w_max: f64,
+    theta: f64,
+    omega: f64,
+    integ: f64,
+    vd: f64,
+    vq: f64,
+    initialized: bool,
+}
+
+impl PllState {
+    fn step(&mut self, va: f64, vb: f64, vc: f64, dt: f64) -> [f64; 5] {
+        // Advance VCO phase across [t_{k-1}, t_k] so theta and (va, vb, vc) align at instant t_k.
+        if self.initialized && dt > 0.0 {
+            self.theta = (self.theta + self.omega * dt).rem_euclid(TAU);
+        }
+        let [vd, vq, _] = clarke_park_abc_to_dq0(va, vb, vc, self.theta, false);
+        let mag = vd.hypot(vq).max(self.v_min);
+        let err = if self.normalize { vq / mag } else { vq };
+        if self.initialized && dt > 0.0 {
+            let di = self.ki * err * dt;
+            let w_try = self.w_nom + self.kp * err + self.integ + di;
+            let sat_hi = w_try > self.w_max && di > 0.0;
+            let sat_lo = w_try < self.w_min && di < 0.0;
+            if !(sat_hi || sat_lo) {
+                self.integ += di;
+            }
+        } else {
+            self.initialized = true;
+        }
+        self.omega = (self.w_nom + self.kp * err + self.integ).clamp(self.w_min, self.w_max);
+        self.vd = vd;
+        self.vq = vq;
+        [self.theta, self.omega, self.omega / TAU, self.vd, self.vq]
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BlockImpl {
+    Sensor {
+        meas: String,
+        scale: f64,
+        offset: f64,
+        default_val: f64,
+    },
+    Actuator {
+        target: String,
+        scale: f64,
+        offset: f64,
+        u_min: f64,
+        u_max: f64,
+    },
+    Gain {
+        gain: f64,
+        bias: f64,
+    },
+    Sum {
+        s: [f64; 3],
+        bias: f64,
+    },
+    Math {
+        op: String,
+        /// parsed custom expression (`op == "CustomExpr"`)
+        custom: Option<CustomExpr>,
+        eps: f64,
+        /// the first non-finite result of the custom expression was reported
+        warned: bool,
+    },
+    Filter(FilterState),
+    StateSpace(StateSpaceState),
+    Fmu(crate::fmu_import::FmuBlock),
+    Rom(crate::rom::block::RomBlock),
+    Wasm(crate::usercode::CtlWasmBlock),
+    Delay(DelayState),
+    RateLimit {
+        du_pos: f64,
+        du_neg: f64,
+        y: f64,
+        init_from_input: bool,
+        initialized: bool,
+    },
+    Saturate {
+        u_min: f64,
+        u_max: f64,
+        knee: f64,
+    },
+    Relay {
+        on_thresh: f64,
+        off_thresh: f64,
+        v_on: f64,
+        v_off: f64,
+        on: bool,
+    },
+    Switch {
+        thresh: f64,
+        strict_gt: bool,
+    },
+    Mux {
+        mode: String,
+        w: [f64; 4],
+        n_inputs: usize,
+    },
+    Lut1d {
+        table_name: String,
+        inline: Option<TableAsset>,
+    },
+    Lut2d {
+        table_name: String,
+        inline: Option<TableAsset>,
+    },
+    Lut3d {
+        table_name: String,
+        inline: Option<TableAsset>,
+    },
+    StateMachine {
+        states: Vec<(String, f64)>,
+        transitions: Vec<FsmTransition>,
+        active: usize,
+        enter_t: f64,
+        min_dwell: f64,
+        transition_count: usize,
+        initialized: bool,
+    },
+    PidGs(GainScheduledPid),
+    Dq0 {
+        inverse: bool,
+        power_invariant: bool,
+    },
+    Pll(PllState),
+    GridFault {
+        v_peak: f64,
+        omega: f64,
+        phase0: f64,
+        t_fault: f64,
+        t_clear: f64,
+        v_rem: f64,
+        v_neg: f64,
+        phase_jump: f64,
+        has_wired_input: bool,
+    },
+    WirelessTx {
+        tag: String,
+    },
+    WirelessRx {
+        tag: String,
+        default_val: f64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SignalNode {
+    comp_id: u32,
+    comp_name: String,
+    /// Input port -> source (block_index, source_port_name).
+    inputs: BTreeMap<String, (usize, String)>,
+    /// Current output values per output port name (ZOH memory for back-edges).
+    outputs: BTreeMap<String, f64>,
+    /// Ordered channel specs for this block: (port_or_channel_name, unit).
+    channel_specs: Vec<(String, String)>,
+    /// Latest recorded channel values aligned with `channel_specs`.
+    channel_vals: Vec<f64>,
+    imp: BlockImpl,
+}
+
+/// Runtime graph of all wired and wireless E2 control blocks in a model.
+#[derive(Clone, Debug)]
+pub struct SignalGraph {
+    nodes: Vec<SignalNode>,
+    /// Topological evaluation order (acyclic prefix followed by deterministic cycle-broken tail).
+    order: Vec<usize>,
+    /// Named wireless signal bus updated during each [`SignalGraph::step`].
+    wireless_bus: BTreeMap<String, f64>,
+    /// Names of blocks participating in an algebraic loop (resolved with 1-step ZOH delay).
+    loop_blocks: Vec<String>,
+    /// Run warnings raised while stepping (first non-finite custom expression of a block), see [`SignalGraph::take_warnings`].
+    warnings: Vec<String>,
+}
+
+/// Helper reading a component parameter with fallback to [`block_defs`] defaults (works even
+/// before `library.rs` registers `block_defs()`).
+fn param_value(comp: &Component, key: &str, project: &Project, case: usize) -> Value {
+    if comp.params.contains_key(key) {
+        let p = P { comp, project, case };
+        return p.get(key);
+    }
+    block_defs()
+        .into_iter()
+        .find(|d| d.kind == comp.kind)
+        .and_then(|d| d.param(key).map(|pd| pd.default.clone()))
+        .unwrap_or(Value::Num(0.0))
+}
+
+fn p_num(comp: &Component, key: &str, project: &Project, case: usize) -> Result<f64, String> {
+    if comp.params.contains_key(key) {
+        let p = P { comp, project, case };
+        return p.num(key);
+    }
+    match param_value(comp, key, project, case) {
+        Value::Num(v) => Ok(v),
+        Value::Int(i) => Ok(i as f64),
+        Value::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
+        other => Err(format!("{}: attribute '{key}' is not a number ({})", comp.name, other.display())),
+    }
+}
+
+fn p_bool(comp: &Component, key: &str, project: &Project, case: usize) -> bool {
+    matches!(param_value(comp, key, project, case), Value::Bool(true))
+}
+
+fn p_text(comp: &Component, key: &str, project: &Project, case: usize) -> String {
+    if comp.params.contains_key(key) {
+        let p = P { comp, project, case };
+        return p.text(key);
+    }
+    match param_value(comp, key, project, case) {
+        Value::Text(s) | Value::Choice(s) => s,
+        other => other.display(),
+    }
+}
+
+/// Builds the runtime [`SignalGraph`] from all E2 control blocks in `project`.
+/// Returns `Ok(None)` when the project contains no E2 control blocks.
+pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<SignalGraph>, String> {
+    let comps: Vec<&Component> = project.components.iter().filter(|c| is_block_kind(&c.kind)).collect();
+    if comps.is_empty() {
+        return Ok(None);
+    }
+
+    let id_to_idx: HashMap<u32, usize> = comps.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    let defs_map: HashMap<&str, CompDef> = block_defs().into_iter().map(|d| (d.kind, d)).collect();
+
+    // Map each wired signal connection (owner/output -> connector/input).
+    // Supports multi-drop fan-out from one output port to multiple input ports.
+    let mut wired_inputs: Vec<BTreeMap<String, (usize, String)>> = vec![BTreeMap::new(); comps.len()];
+    let is_out_port = |comp_idx: usize, iface: &str| -> bool {
+        defs_map
+            .get(comps[comp_idx].kind.as_str())
+            .and_then(|d| d.interface(iface))
+            .is_some_and(|i| i.domain == Domain::Signal && i.owner)
+    };
+    let is_in_port = |comp_idx: usize, iface: &str| -> bool {
+        defs_map
+            .get(comps[comp_idx].kind.as_str())
+            .and_then(|d| d.interface(iface))
+            .is_some_and(|i| i.domain == Domain::Signal && !i.owner)
+    };
+    for conn in &project.connections {
+        let (Some(&ia), Some(&ib)) = (id_to_idx.get(&conn.a.comp), id_to_idx.get(&conn.b.comp)) else {
+            continue;
+        };
+        let a_out = is_out_port(ia, &conn.a.interface);
+        let b_in = is_in_port(ib, &conn.b.interface);
+        let b_out = is_out_port(ib, &conn.b.interface);
+        let a_in = is_in_port(ia, &conn.a.interface);
+        if a_out && b_in {
+            wired_inputs[ib].insert(conn.b.interface.clone(), (ia, conn.a.interface.clone()));
+        } else if b_out && a_in {
+            wired_inputs[ia].insert(conn.a.interface.clone(), (ib, conn.b.interface.clone()));
+        }
+    }
+    // signal outputs of body sensors (`sens_*`): each wired output becomes a hidden channel-reading
+    // node appended after the blocks
+    let mut ext: Vec<(u32, String)> = vec![]; // (sensor component id, "Name | channel")
+    for conn in &project.connections {
+        for (src, dst) in [(&conn.a, &conn.b), (&conn.b, &conn.a)] {
+            let (Some(&id), Some(sc)) = (id_to_idx.get(&dst.comp), project.comp(src.comp)) else {
+                continue;
+            };
+            let Some(chan) = crate::sensors::signal_channel(&sc.kind, &src.interface) else {
+                continue;
+            };
+            if !is_in_port(id, &dst.interface) {
+                continue;
+            }
+            let spec = format!("{} | {}", sc.name, chan);
+            let k = match ext.iter().position(|e| e.1 == spec) {
+                Some(k) => k,
+                None => {
+                    ext.push((sc.id, spec));
+                    ext.len() - 1
+                }
+            };
+            wired_inputs[id].insert(dst.interface.clone(), (comps.len() + k, "out".to_string()));
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(comps.len());
+    let mut wireless_bus = BTreeMap::new();
+
+    for (idx, c) in comps.iter().enumerate() {
+        let ctx = |e: String| format!("{}: {e}", c.name);
+        let inputs = wired_inputs[idx].clone();
+        let (imp, channel_specs, init_outputs) = match c.kind.as_str() {
+            "ctl_sensor" => {
+                let default_val = p_num(c, "default_val", project, case)?;
+                (
+                    BlockImpl::Sensor {
+                        meas: p_text(c, "meas", project, case),
+                        scale: p_num(c, "scale", project, case)?,
+                        offset: p_num(c, "offset", project, case)?,
+                        default_val,
+                    },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), default_val)]),
+                )
+            }
+            "ctl_actuator" => {
+                let (u_min, u_max) = (p_num(c, "u_min", project, case)?, p_num(c, "u_max", project, case)?);
+                if u_max < u_min {
+                    return Err(ctx("u_max is below u_min".into()));
+                }
+                (
+                    BlockImpl::Actuator {
+                        target: p_text(c, "target", project, case),
+                        scale: p_num(c, "scale", project, case)?,
+                        offset: p_num(c, "offset", project, case)?,
+                        u_min,
+                        u_max,
+                    },
+                    vec![("command".into(), String::new())],
+                    BTreeMap::new(),
+                )
+            }
+            "ctl_gain" => (
+                BlockImpl::Gain {
+                    gain: p_num(c, "gain", project, case)?,
+                    bias: p_num(c, "bias", project, case)?,
+                },
+                vec![("out".into(), String::new())],
+                BTreeMap::from([("out".into(), 0.0)]),
+            ),
+            "ctl_sum" => (
+                BlockImpl::Sum {
+                    s: [
+                        p_num(c, "s1", project, case)?,
+                        p_num(c, "s2", project, case)?,
+                        p_num(c, "s3", project, case)?,
+                    ],
+                    bias: p_num(c, "bias", project, case)?,
+                },
+                vec![("out".into(), String::new())],
+                BTreeMap::from([("out".into(), 0.0)]),
+            ),
+            "ctl_math" => (
+                BlockImpl::Math {
+                    op: p_text(c, "op", project, case),
+                    custom: if p_text(c, "op", project, case) == "CustomExpr" {
+                        Some(CustomExpr::compile(&p_text(c, "expr", project, case), project, case).map_err(|e| format!("{}: custom expression: {e}", c.name))?)
+                    } else {
+                        None
+                    },
+                    eps: p_num(c, "eps", project, case)?.abs().max(1e-30),
+                    warned: false,
+                },
+                vec![("out".into(), String::new())],
+                BTreeMap::from([("out".into(), 0.0)]),
+            ),
+            "ctl_filter" => {
+                let ft = p_text(c, "filter_type", project, case);
+                let gain = p_num(c, "gain", project, case)?;
+                let y0 = p_num(c, "y0", project, case)?;
+                let kind = match ft.as_str() {
+                    "1st-order LP" => FilterKind::Lp1 { tau: p_num(c, "tau", project, case)?.max(0.0) },
+                    "1st-order HP" => FilterKind::Hp1 { tau: p_num(c, "tau", project, case)?.max(0.0) },
+                    "Butterworth LP 2nd" => FilterKind::ButtLp2 { wc: TAU * p_num(c, "fc", project, case)?.max(1e-9) },
+                    "Butterworth HP 2nd" => FilterKind::ButtHp2 { wc: TAU * p_num(c, "fc", project, case)?.max(1e-9) },
+                    "Bandpass 2nd" => FilterKind::Bp2 {
+                        wc: TAU * p_num(c, "fc", project, case)?.max(1e-9),
+                        q: p_num(c, "q", project, case)?.max(1e-6),
+                    },
+                    "Notch 2nd" => FilterKind::Notch2 {
+                        wc: TAU * p_num(c, "fc", project, case)?.max(1e-9),
+                        q: p_num(c, "q", project, case)?.max(1e-6),
+                    },
+                    "Lead-Lag" => FilterKind::LeadLag {
+                        tau1: p_num(c, "tau1", project, case)?.max(0.0),
+                        tau2: p_num(c, "tau2", project, case)?.max(0.0),
+                    },
+                    other => return Err(ctx(format!("unknown filter_type '{other}'"))),
+                };
+                (
+                    BlockImpl::Filter(FilterState {
+                        kind,
+                        gain,
+                        y0,
+                        initialized: false,
+                        u1: 0.0,
+                        u2: 0.0,
+                        y1: y0,
+                        y2: y0,
+                    }),
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), y0)]),
+                )
+            }
+            "ctl_state_space" => {
+                let a = parse_matrix(&p_text(c, "a_mat", project, case)).map_err(ctx)?;
+                let b = parse_matrix(&p_text(c, "b_mat", project, case)).map_err(ctx)?;
+                let cm = parse_matrix(&p_text(c, "c_mat", project, case)).map_err(ctx)?;
+                let d = parse_matrix(&p_text(c, "d_mat", project, case)).map_err(ctx)?;
+                let nx = a.len();
+                if nx > 0 && a[0].len() != nx {
+                    return Err(ctx(format!("A must be square, got {}×{}", nx, a[0].len())));
+                }
+                if !b.is_empty() && b.len() != nx {
+                    return Err(ctx(format!("B has {} row(s), expected {nx}", b.len())));
+                }
+                if !cm.is_empty() && cm[0].len() != nx {
+                    return Err(ctx(format!("C has {} column(s), expected {nx}", cm[0].len())));
+                }
+                let mut x0 = parse_f64_list(&p_text(c, "x0", project, case)).map_err(ctx)?;
+                x0.resize(nx, 0.0);
+                let trapezoidal = p_text(c, "method", project, case) == "Trapezoidal";
+                let ny = cm.len().max(d.len()).clamp(1, 4);
+                let mut ch = Vec::new();
+                let mut outs = BTreeMap::new();
+                for k in 0..ny {
+                    let pn = format!("out{}", k + 1);
+                    ch.push((pn.clone(), String::new()));
+                    outs.insert(pn, 0.0);
+                }
+                (
+                    BlockImpl::StateSpace(StateSpaceState {
+                        a,
+                        b,
+                        c: cm,
+                        d,
+                        x: x0,
+                        u_prev: vec![],
+                        trapezoidal,
+                        initialized: false,
+                    }),
+                    ch,
+                    outs,
+                )
+            }
+            "ctl_fmu" => {
+                let blk = crate::fmu_import::FmuBlock::new(
+                    &p_text(c, "fmu", project, case),
+                    &c.name,
+                    &p_text(c, "in_vars", project, case),
+                    &p_text(c, "out_vars", project, case),
+                    &p_text(c, "start_values", project, case),
+                    p_num(c, "step", project, case)?,
+                    p_num(c, "tol", project, case)?,
+                )
+                .map_err(ctx)?;
+                let mut ch = Vec::new();
+                let mut outs = BTreeMap::new();
+                for k in 0..blk.out_names.len() {
+                    let pn = format!("out{}", k + 1);
+                    ch.push((pn.clone(), blk.out_units[k].clone()));
+                    outs.insert(pn, 0.0);
+                }
+                (BlockImpl::Fmu(blk), ch, outs)
+            }
+            "ctl_rom" => {
+                let (probes, with_std) = (p_text(c, "probes", project, case), p_bool(c, "with_std", project, case));
+                let blk = if p_text(c, "source", project, case) == crate::rom::couple::SOURCES[1] {
+                    crate::rom::block::RomBlock::load_embedded(&p_text(c, "rom_data", project, case), &probes, with_std)
+                } else {
+                    crate::rom::block::RomBlock::load(&p_text(c, "rom", project, case), &probes, with_std)
+                }
+                .map_err(ctx)?;
+                let mut ch = Vec::new();
+                let mut outs = BTreeMap::new();
+                for k in 0..blk.out_names.len() {
+                    let pn = format!("out{}", k + 1);
+                    ch.push((pn.clone(), blk.out_units[k].clone()));
+                    outs.insert(pn, 0.0);
+                }
+                (BlockImpl::Rom(blk), ch, outs)
+            }
+            "ctl_wasm" => {
+                let limits = crate::usercode::Limits { fuel_per_call: p_num(c, "fuel", project, case)?.max(1.0) as u64, ..Default::default() };
+                let n_in = p_num(c, "n_in", project, case)?.round().max(0.0) as usize;
+                let n_out = p_num(c, "n_out", project, case)?.round().max(1.0) as usize;
+                let blk = crate::usercode::CtlWasmBlock::new(&p_text(c, "module", project, case), &p_text(c, "params", project, case), n_in, n_out, &limits).map_err(ctx)?;
+                let mut ch = Vec::new();
+                let mut outs = BTreeMap::new();
+                for k in 0..blk.n_out {
+                    let pn = format!("out{}", k + 1);
+                    ch.push((pn.clone(), String::new()));
+                    outs.insert(pn, 0.0);
+                }
+                (BlockImpl::Wasm(blk), ch, outs)
+            }
+            "ctl_delay" => {
+                let tau = p_num(c, "tau", project, case)?.max(0.0);
+                let y0 = p_num(c, "y0", project, case)?;
+                (
+                    BlockImpl::Delay(DelayState { tau, y0, buf: VecDeque::new() }),
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), y0)]),
+                )
+            }
+            "ctl_rate_limit" => {
+                let du_pos = p_num(c, "du_pos", project, case)?;
+                let du_neg = p_num(c, "du_neg", project, case)?;
+                if du_neg > du_pos {
+                    return Err(ctx("du_neg exceeds du_pos".into()));
+                }
+                let y0 = p_num(c, "y0", project, case)?;
+                (
+                    BlockImpl::RateLimit {
+                        du_pos,
+                        du_neg,
+                        y: y0,
+                        init_from_input: p_bool(c, "init_from_input", project, case),
+                        initialized: false,
+                    },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), y0)]),
+                )
+            }
+            "ctl_saturate" => {
+                let u_min = p_num(c, "u_min", project, case)?;
+                let u_max = p_num(c, "u_max", project, case)?;
+                if u_max < u_min {
+                    return Err(ctx("u_max is below u_min".into()));
+                }
+                let knee = p_num(c, "knee", project, case)?.max(0.0);
+                (
+                    BlockImpl::Saturate { u_min, u_max, knee },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), 0.0)]),
+                )
+            }
+            "ctl_relay" => {
+                let on_thresh = p_num(c, "on_thresh", project, case)?;
+                let off_thresh = p_num(c, "off_thresh", project, case)?;
+                let v_on = p_num(c, "v_on", project, case)?;
+                let v_off = p_num(c, "v_off", project, case)?;
+                let on = p_bool(c, "init_on", project, case);
+                let init_v = if on { v_on } else { v_off };
+                (
+                    BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, on },
+                    vec![("out".into(), String::new()), ("state".into(), "-".into())],
+                    BTreeMap::from([("out".into(), init_v)]),
+                )
+            }
+            "ctl_switch" => (
+                BlockImpl::Switch {
+                    thresh: p_num(c, "thresh", project, case)?,
+                    strict_gt: p_text(c, "mode", project, case) == ">",
+                },
+                vec![("out".into(), String::new())],
+                BTreeMap::from([("out".into(), 0.0)]),
+            ),
+            "ctl_mux" => (
+                BlockImpl::Mux {
+                    mode: p_text(c, "mode", project, case),
+                    w: [
+                        p_num(c, "w1", project, case)?,
+                        p_num(c, "w2", project, case)?,
+                        p_num(c, "w3", project, case)?,
+                        p_num(c, "w4", project, case)?,
+                    ],
+                    n_inputs: (p_num(c, "n_inputs", project, case)?.round() as usize).clamp(1, 4),
+                },
+                vec![("out".into(), String::new())],
+                BTreeMap::from([("out".into(), 0.0)]),
+            ),
+            "ctl_lut1d" => {
+                let table_name = p_text(c, "table", project, case).trim().to_string();
+                let extrap = ExtrapMode::parse(&p_text(c, "extrap", project, case));
+                let xs = parse_f64_list(&p_text(c, "inline_x", project, case)).map_err(ctx)?;
+                let ys = parse_f64_list(&p_text(c, "inline_y", project, case)).map_err(ctx)?;
+                let inline = if !xs.is_empty() && xs.len() == ys.len() {
+                    Some(TableAsset::new_1d(c.name.clone(), xs, ys, extrap).map_err(ctx)?)
+                } else {
+                    None
+                };
+                (
+                    BlockImpl::Lut1d { table_name, inline },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), 0.0)]),
+                )
+            }
+            "ctl_lut2d" => {
+                let table_name = p_text(c, "table", project, case).trim().to_string();
+                let extrap = ExtrapMode::parse(&p_text(c, "extrap", project, case));
+                let xs = parse_f64_list(&p_text(c, "inline_x", project, case)).map_err(ctx)?;
+                let ys = parse_f64_list(&p_text(c, "inline_y", project, case)).map_err(ctx)?;
+                let zmat = parse_matrix(&p_text(c, "inline_z", project, case)).map_err(ctx)?;
+                let zflat: Vec<f64> = zmat.into_iter().flatten().collect();
+                let inline = if !xs.is_empty() && !ys.is_empty() && zflat.len() == xs.len() * ys.len() {
+                    Some(TableAsset::new_2d(c.name.clone(), xs, ys, zflat, extrap).map_err(ctx)?)
+                } else {
+                    None
+                };
+                (
+                    BlockImpl::Lut2d { table_name, inline },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), 0.0)]),
+                )
+            }
+            "ctl_lut3d" => {
+                let table_name = p_text(c, "table", project, case).trim().to_string();
+                let extrap = ExtrapMode::parse(&p_text(c, "extrap", project, case));
+                let raw = p_text(c, "inline_json", project, case);
+                let inline = if raw.trim().is_empty() {
+                    None
+                } else {
+                    let mut t: TableAsset = serde_json::from_str(raw.trim()).map_err(|e| ctx(format!("invalid 3D table JSON: {e}")))?;
+                    t.extrap = extrap;
+                    Some(t)
+                };
+                (
+                    BlockImpl::Lut3d { table_name, inline },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), 0.0)]),
+                )
+            }
+            "ctl_state_machine" => {
+                let states = parse_fsm_states(&p_text(c, "states", project, case)).map_err(ctx)?;
+                let init_name = p_text(c, "initial_state", project, case);
+                let active = states.iter().position(|(n, _)| n == init_name.trim()).unwrap_or(0);
+                let transitions = parse_fsm_transitions(&p_text(c, "transitions", project, case), &states).map_err(ctx)?;
+                let min_dwell = p_num(c, "min_dwell", project, case)?.max(0.0);
+                let init_val = states[active].1;
+                (
+                    BlockImpl::StateMachine {
+                        states,
+                        transitions,
+                        active,
+                        enter_t: 0.0,
+                        min_dwell,
+                        transition_count: 0,
+                        initialized: false,
+                    },
+                    vec![
+                        ("out".into(), String::new()),
+                        ("state_id".into(), "-".into()),
+                        ("dwell_time".into(), "s".into()),
+                        ("transitions".into(), "-".into()),
+                    ],
+                    BTreeMap::from([("out".into(), init_val), ("state_id".into(), active as f64)]),
+                )
+            }
+            "ctl_pid_gs" => {
+                let sched_pts = parse_f64_list(&p_text(c, "sched_pts", project, case)).map_err(ctx)?;
+                let kp_pts = parse_f64_list(&p_text(c, "kp_pts", project, case)).map_err(ctx)?;
+                let ki_pts = parse_f64_list(&p_text(c, "ki_pts", project, case)).map_err(ctx)?;
+                let kd_pts = parse_f64_list(&p_text(c, "kd_pts", project, case)).map_err(ctx)?;
+                let u_min = p_num(c, "u_min", project, case)?;
+                let u_max = p_num(c, "u_max", project, case)?;
+                if u_max < u_min {
+                    return Err(ctx("u_max is below u_min".into()));
+                }
+                let mut pid = GainScheduledPid::new(
+                    sched_pts,
+                    kp_pts,
+                    ki_pts,
+                    kd_pts,
+                    p_num(c, "kd_tau", project, case)?,
+                    p_num(c, "bias", project, case)?,
+                    u_min,
+                    u_max,
+                    p_bool(c, "antiwindup", project, case),
+                );
+                pid.kp_table = p_text(c, "kp_table", project, case).trim().to_string();
+                pid.ki_table = p_text(c, "ki_table", project, case).trim().to_string();
+                pid.kd_table = p_text(c, "kd_table", project, case).trim().to_string();
+                let init_u = pid.last_u;
+                (
+                    BlockImpl::PidGs(pid),
+                    vec![
+                        ("out".into(), String::new()),
+                        ("kp_eff".into(), String::new()),
+                        ("ki_eff".into(), String::new()),
+                        ("kd_eff".into(), String::new()),
+                    ],
+                    BTreeMap::from([("out".into(), init_u)]),
+                )
+            }
+            "ctl_dq0" => {
+                let inverse = p_text(c, "mode", project, case) == DQ0_MODES[1];
+                let power_invariant = p_text(c, "scaling", project, case) == DQ0_SCALES[1];
+                (
+                    BlockImpl::Dq0 { inverse, power_invariant },
+                    vec![
+                        ("out1".into(), String::new()),
+                        ("out2".into(), String::new()),
+                        ("out3".into(), String::new()),
+                    ],
+                    BTreeMap::from([("out1".into(), 0.0), ("out2".into(), 0.0), ("out3".into(), 0.0)]),
+                )
+            }
+            "ctl_pll" => {
+                let f_nom = p_num(c, "f_nom", project, case)?.max(1e-3);
+                let f_min = p_num(c, "f_min", project, case)?.max(0.0);
+                let f_max = p_num(c, "f_max", project, case)?.max(f_min + 1e-3);
+                let theta0 = p_num(c, "theta0", project, case)?.rem_euclid(TAU);
+                let pll = PllState {
+                    w_nom: TAU * f_nom,
+                    kp: p_num(c, "kp", project, case)?,
+                    ki: p_num(c, "ki", project, case)?,
+                    normalize: p_bool(c, "normalize", project, case),
+                    v_min: p_num(c, "v_min", project, case)?.max(1e-9),
+                    w_min: TAU * f_min,
+                    w_max: TAU * f_max,
+                    theta: theta0,
+                    omega: TAU * f_nom,
+                    integ: 0.0,
+                    vd: 0.0,
+                    vq: 0.0,
+                    initialized: false,
+                };
+                (
+                    BlockImpl::Pll(pll),
+                    vec![
+                        ("theta".into(), "rad".into()),
+                        ("omega".into(), "rad/s".into()),
+                        ("freq".into(), "Hz".into()),
+                        ("vd".into(), "V".into()),
+                        ("vq".into(), "V".into()),
+                    ],
+                    BTreeMap::from([
+                        ("theta".into(), theta0),
+                        ("omega".into(), TAU * f_nom),
+                        ("freq".into(), f_nom),
+                        ("vd".into(), 0.0),
+                        ("vq".into(), 0.0),
+                    ]),
+                )
+            }
+            "ctl_grid_fault" => {
+                let has_wired_input = inputs.contains_key("va_in") && inputs.contains_key("vb_in") && inputs.contains_key("vc_in");
+                (
+                    BlockImpl::GridFault {
+                        v_peak: p_num(c, "v_peak", project, case)?,
+                        omega: TAU * p_num(c, "freq", project, case)?,
+                        phase0: p_num(c, "phase0_deg", project, case)?.to_radians(),
+                        t_fault: p_num(c, "t_fault", project, case)?,
+                        t_clear: p_num(c, "t_clear", project, case)?,
+                        v_rem: p_num(c, "v_rem", project, case)?,
+                        v_neg: p_num(c, "v_neg", project, case)?,
+                        phase_jump: p_num(c, "phase_jump_deg", project, case)?.to_radians(),
+                        has_wired_input,
+                    },
+                    vec![
+                        ("va".into(), "V".into()),
+                        ("vb".into(), "V".into()),
+                        ("vc".into(), "V".into()),
+                        ("fault_active".into(), "-".into()),
+                    ],
+                    BTreeMap::from([
+                        ("va".into(), 0.0),
+                        ("vb".into(), 0.0),
+                        ("vc".into(), 0.0),
+                        ("fault_active".into(), 0.0),
+                    ]),
+                )
+            }
+            "ctl_wireless_tx" => {
+                let tag = p_text(c, "tag", project, case).trim().to_string();
+                wireless_bus.entry(tag.clone()).or_insert(0.0);
+                (BlockImpl::WirelessTx { tag }, vec![("tx".into(), String::new())], BTreeMap::new())
+            }
+            "ctl_wireless_rx" => {
+                let tag = p_text(c, "tag", project, case).trim().to_string();
+                let default_val = p_num(c, "default_val", project, case)?;
+                wireless_bus.entry(tag.clone()).or_insert(default_val);
+                (
+                    BlockImpl::WirelessRx { tag, default_val },
+                    vec![("out".into(), String::new())],
+                    BTreeMap::from([("out".into(), default_val)]),
+                )
+            }
+            _ => continue,
+        };
+
+        let nch = channel_specs.len();
+        nodes.push(SignalNode {
+            comp_id: c.id,
+            comp_name: c.name.clone(),
+            inputs,
+            outputs: init_outputs,
+            channel_specs,
+            channel_vals: vec![0.0; nch],
+            imp,
+        });
+    }
+    if !ext.is_empty() && nodes.len() != comps.len() {
+        return Err("control blocks: sensor signal wiring needs one node per block".into());
+    }
+    for (cid, spec) in &ext {
+        nodes.push(SignalNode {
+            comp_id: *cid,
+            comp_name: spec.clone(),
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::from([("out".to_string(), 0.0)]),
+            channel_specs: vec![],
+            channel_vals: vec![],
+            imp: BlockImpl::Sensor { meas: spec.clone(), scale: 1.0, offset: 0.0, default_val: 0.0 },
+        });
+    }
+
+    // Build directed dependency graph (wired + wireless tag hops) for Kahn topological sort.
+    let n = nodes.len();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+
+    // Wired edges: source block -> consumer block (delay blocks break algebraic loops because
+    // y(t) depends strictly on past u(t - tau) when tau > 0, so incoming edges to a positive-tau
+    // delay do not create algebraic cycles).
+    for (dst, node) in nodes.iter().enumerate() {
+        let breaks_loop = matches!(&node.imp, BlockImpl::Delay(d) if d.tau > 0.0);
+        if breaks_loop {
+            continue;
+        }
+        for (src, _) in node.inputs.values() {
+            let src = *src;
+            if src != dst && adj[src].insert(dst) {
+                indeg[dst] += 1;
+            }
+        }
+    }
+
+    // Wireless edges: every WirelessTx(tag) -> every WirelessRx(tag)
+    let mut tx_by_tag: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if let BlockImpl::WirelessTx { tag } = &node.imp {
+            tx_by_tag.entry(tag.as_str()).or_default().push(i);
+        }
+    }
+    for (dst, node) in nodes.iter().enumerate() {
+        if let BlockImpl::WirelessRx { tag, .. } = &node.imp
+            && let Some(txs) = tx_by_tag.get(tag.as_str())
+        {
+            for &src in txs {
+                if src != dst && adj[src].insert(dst) {
+                    indeg[dst] += 1;
+                }
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort (lowest node index first via BTreeSet).
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    // Any remaining nodes are part of an algebraic loop: append deterministically by comp_id
+    // (back-edges read previous step's ZOH output without panicking).
+    let mut loop_blocks = Vec::new();
+    if order.len() < n {
+        let placed: BTreeSet<usize> = order.iter().copied().collect();
+        let mut rem: Vec<usize> = (0..n).filter(|i| !placed.contains(i)).collect();
+        rem.sort_by_key(|&i| nodes[i].comp_id);
+        for i in rem {
+            loop_blocks.push(nodes[i].comp_name.clone());
+            order.push(i);
+        }
+    }
+
+    Ok(Some(SignalGraph { nodes, order, wireless_bus, loop_blocks, warnings: Vec::new() }))
+}
+
+impl SignalGraph {
+    /// Channel metadata `(component, channel_name, unit)` in the exact order returned by [`SignalGraph::record_frame`].
+    pub fn channels(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            for (ch, unit) in &n.channel_specs {
+                out.push((n.comp_name.clone(), ch.clone(), unit.clone()));
+            }
+        }
+        out
+    }
+
+    /// Snapshot of all current block channel values aligned 1-to-1 with [`SignalGraph::channels`].
+    pub fn record_frame(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            out.extend_from_slice(&n.channel_vals);
+        }
+        out
+    }
+
+    /// List of `'Component | channel'` specs required by all `ctl_sensor` blocks in this graph.
+    pub fn sensor_specs(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter_map(|n| match &n.imp {
+                BlockImpl::Sensor { meas, .. } if !meas.trim().is_empty() => Some(meas.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// List of `'Component | attribute'` targets driven by `ctl_actuator` blocks in this graph.
+    pub fn actuator_targets(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter_map(|n| match &n.imp {
+                BlockImpl::Actuator { target, .. } if !target.trim().is_empty() => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run warnings raised since the last call (for the run log).
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Errors the FMUs of `ctl_fmu` blocks reported since the last call (a block with an error holds its outputs).
+    pub fn take_errors(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter_map(|n| match &n.imp {
+                BlockImpl::Fmu(f) => f.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                BlockImpl::Wasm(w) => w.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Current wireless signal bus contents (`tag -> value`).
+    pub fn wireless_bus(&self) -> &BTreeMap<String, f64> {
+        &self.wireless_bus
+    }
+
+    /// Latest value of output port `port` on component `comp`.
+    pub fn output_of(&self, comp: &str, port: &str) -> Option<f64> {
+        self.nodes.iter().find(|n| n.comp_name == comp)?.outputs.get(port).copied()
+    }
+
+    /// True if any algebraic loop (wired or wireless) was detected and broken with 1-step ZOH delay.
+    pub fn has_algebraic_loop(&self) -> bool {
+        !self.loop_blocks.is_empty()
+    }
+
+    /// Component names participating in algebraic loops.
+    pub fn loop_blocks(&self) -> &[String] {
+        &self.loop_blocks
+    }
+
+    /// Evaluates every block in topological order at simulation time `t` [s] with step size `dt` [s],
+    /// returning actuator writes (`target_spec -> command_value`).
+    pub fn step(
+        &mut self,
+        t: f64,
+        dt: f64,
+        sensor_reads: &BTreeMap<String, f64>,
+        tables: &BTreeMap<String, TableAsset>,
+    ) -> BTreeMap<String, f64> {
+        let mut actuator_writes = BTreeMap::new();
+        let order = self.order.clone();
+
+        for idx in order {
+            // Read wired inputs for this block from current outputs (previous-step ZOH on back-edges).
+            let mut in_vals: BTreeMap<String, f64> = BTreeMap::new();
+            for (in_port, (src_idx, src_port)) in &self.nodes[idx].inputs {
+                let v = self.nodes[*src_idx].outputs.get(src_port.as_str()).copied().unwrap_or(0.0);
+                in_vals.insert(in_port.clone(), v);
+            }
+            let get_in = |k: &str| in_vals.get(k).copied().unwrap_or(0.0);
+
+            let node = &mut self.nodes[idx];
+            match &mut node.imp {
+                BlockImpl::Sensor { meas, scale, offset, default_val } => {
+                    let raw = sensor_reads.get(meas.as_str()).copied().unwrap_or(*default_val);
+                    let y = *scale * raw + *offset;
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Actuator { target, scale, offset, u_min, u_max } => {
+                    let y = (*scale * get_in("in") + *offset).clamp(*u_min, *u_max);
+                    if !target.trim().is_empty() {
+                        actuator_writes.insert(target.clone(), y);
+                    }
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Gain { gain, bias } => {
+                    let y = *gain * get_in("in") + *bias;
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Sum { s, bias } => {
+                    let y = s[0] * get_in("in1") + s[1] * get_in("in2") + s[2] * get_in("in3") + *bias;
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Math { op, custom, eps, warned } => {
+                    let u1 = get_in("in1");
+                    let u2 = get_in("in2");
+                    let y = match op.as_str() {
+                        "Multiply" => u1 * u2,
+                        "Divide" => {
+                            let d = if u2.abs() < *eps {
+                                if u2 < 0.0 { -*eps } else { *eps }
+                            } else {
+                                u2
+                            };
+                            u1 / d
+                        }
+                        "Abs" => u1.abs(),
+                        "Sqrt" => u1.max(0.0).sqrt(),
+                        "Sin" => u1.sin(),
+                        "Cos" => u1.cos(),
+                        "Exp" => u1.clamp(-700.0, 700.0).exp(),
+                        "Ln" => u1.max(*eps).ln(),
+                        "Pow" => u1.powf(u2),
+                        "Min" => u1.min(u2),
+                        "Max" => u1.max(u2),
+                        "Hypot" => u1.hypot(u2),
+                        "CustomExpr" => match custom.as_ref().map(|ce| ce.eval(u1, u2, t)) {
+                            Some(Ok(v)) => v,
+                            Some(Err(why)) => {
+                                if !*warned {
+                                    *warned = true;
+                                    self.warnings.push(format!("{}: the custom expression is not finite at t = {t:.4} s ({why}): the output is 0 for such samples", node.comp_name));
+                                }
+                                0.0
+                            }
+                            None => 0.0,
+                        },
+                        _ => u1,
+                    };
+                    let y = if y.is_finite() { y } else { 0.0 };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Filter(fs) => {
+                    let y = fs.step(get_in("in"), dt);
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::StateSpace(ss) => {
+                    let u = [get_in("in1"), get_in("in2"), get_in("in3"), get_in("in4")];
+                    let ys = ss.step(&u, dt);
+                    let mut ch = Vec::with_capacity(node.channel_specs.len());
+                    for k in 0..node.channel_specs.len() {
+                        let yk = ys.get(k).copied().unwrap_or(0.0);
+                        node.outputs.insert(format!("out{}", k + 1), yk);
+                        ch.push(yk);
+                    }
+                    node.channel_vals = ch;
+                }
+                BlockImpl::Fmu(fb) => {
+                    let u: Vec<f64> = (0..fb.in_names.len()).map(|k| get_in(&format!("in{}", k + 1))).collect();
+                    let ys = fb.step(dt, &u);
+                    for (k, y) in ys.iter().enumerate() {
+                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    }
+                    node.channel_vals = ys;
+                }
+                BlockImpl::Rom(rb) => {
+                    let u: Vec<f64> = (0..rb.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
+                    let ys = rb.step(dt, &u);
+                    for (k, y) in ys.iter().enumerate() {
+                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    }
+                    node.channel_vals = ys;
+                }
+                BlockImpl::Wasm(wb) => {
+                    let u: Vec<f64> = (0..wb.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
+                    let ys = wb.step(t, dt, &u);
+                    for (k, y) in ys.iter().enumerate() {
+                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    }
+                    node.channel_vals = ys;
+                }
+                BlockImpl::Delay(ds) => {
+                    let y = ds.step(t, get_in("in"));
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::RateLimit { du_pos, du_neg, y, init_from_input, initialized } => {
+                    let u = get_in("in");
+                    if !*initialized {
+                        *initialized = true;
+                        if *init_from_input {
+                            *y = u;
+                        }
+                    } else if dt > 0.0 {
+                        let lo = *y + *du_neg * dt;
+                        let hi = *y + *du_pos * dt;
+                        *y = u.clamp(lo, hi);
+                    }
+                    node.outputs.insert("out".into(), *y);
+                    node.channel_vals = vec![*y];
+                }
+                BlockImpl::Saturate { u_min, u_max, knee } => {
+                    let u = get_in("in");
+                    let y = smooth_saturate(u, *u_min, *u_max, *knee);
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, on } => {
+                    let u = get_in("in");
+                    if !*on && u >= *on_thresh {
+                        *on = true;
+                    } else if *on && u <= *off_thresh {
+                        *on = false;
+                    }
+                    let y = if *on { *v_on } else { *v_off };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y, if *on { 1.0 } else { 0.0 }];
+                }
+                BlockImpl::Switch { thresh, strict_gt } => {
+                    let sel = get_in("sel");
+                    let hi = if *strict_gt { sel > *thresh } else { sel >= *thresh };
+                    let y = if hi { get_in("in_hi") } else { get_in("in_lo") };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Mux { mode, w, n_inputs } => {
+                    let us = [get_in("in1"), get_in("in2"), get_in("in3"), get_in("in4")];
+                    let cnt = (*n_inputs).clamp(1, 4);
+                    let y = match mode.as_str() {
+                        "Indexed select" => {
+                            let i = (get_in("sel").round() as isize - 1).clamp(0, (cnt - 1) as isize) as usize;
+                            us[i]
+                        }
+                        "Average" => us[..cnt].iter().sum::<f64>() / cnt as f64,
+                        "Min" => us[..cnt].iter().copied().fold(f64::INFINITY, f64::min),
+                        "Max" => us[..cnt].iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        _ => w[0] * us[0] + w[1] * us[1] + w[2] * us[2] + w[3] * us[3],
+                    };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Lut1d { table_name, inline } => {
+                    let u1 = get_in("in1");
+                    let y = if !table_name.is_empty() {
+                        tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_1d(u1)).unwrap_or(0.0)
+                    } else {
+                        inline.as_ref().map(|tb| tb.eval_1d(u1)).unwrap_or(0.0)
+                    };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Lut2d { table_name, inline } => {
+                    let (u1, u2) = (get_in("in1"), get_in("in2"));
+                    let y = if !table_name.is_empty() {
+                        tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_2d(u1, u2)).unwrap_or(0.0)
+                    } else {
+                        inline.as_ref().map(|tb| tb.eval_2d(u1, u2)).unwrap_or(0.0)
+                    };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Lut3d { table_name, inline } => {
+                    let (u1, u2, u3) = (get_in("in1"), get_in("in2"), get_in("in3"));
+                    let y = if !table_name.is_empty() {
+                        tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_3d(u1, u2, u3)).unwrap_or(0.0)
+                    } else {
+                        inline.as_ref().map(|tb| tb.eval_3d(u1, u2, u3)).unwrap_or(0.0)
+                    };
+                    node.outputs.insert("out".into(), y);
+                    node.channel_vals = vec![y];
+                }
+                BlockImpl::StateMachine {
+                    states,
+                    transitions,
+                    active,
+                    enter_t,
+                    min_dwell,
+                    transition_count,
+                    initialized,
+                } => {
+                    if !*initialized {
+                        *initialized = true;
+                        *enter_t = t;
+                    }
+                    let dwell = (t - *enter_t).max(0.0);
+                    let (u1, u2, u3) = (get_in("in1"), get_in("in2"), get_in("in3"));
+                    if dwell + 1e-12 >= *min_dwell {
+                        for tr in transitions.iter() {
+                            if tr.from == *active && tr.guards.iter().all(|g| eval_guard(g, u1, u2, u3, dwell, t)) {
+                                *active = tr.to;
+                                *enter_t = t;
+                                *transition_count += 1;
+                                break;
+                            }
+                        }
+                    }
+                    let val = states[*active].1;
+                    let sid = *active as f64;
+                    let dwell_now = (t - *enter_t).max(0.0);
+                    node.outputs.insert("out".into(), val);
+                    node.outputs.insert("state_id".into(), sid);
+                    node.channel_vals = vec![val, sid, dwell_now, *transition_count as f64];
+                }
+                BlockImpl::PidGs(pid) => {
+                    let u = pid.step(get_in("sp"), get_in("meas"), get_in("sched"), dt, tables);
+                    let (kp, ki, kd) = pid.last_gains();
+                    node.outputs.insert("out".into(), u);
+                    node.channel_vals = vec![u, kp, ki, kd];
+                }
+                BlockImpl::Dq0 { inverse, power_invariant } => {
+                    let (x1, x2, x3, th) = (get_in("in1"), get_in("in2"), get_in("in3"), get_in("theta"));
+                    let y = if *inverse {
+                        clarke_park_dq0_to_abc(x1, x2, x3, th, *power_invariant)
+                    } else {
+                        clarke_park_abc_to_dq0(x1, x2, x3, th, *power_invariant)
+                    };
+                    node.outputs.insert("out1".into(), y[0]);
+                    node.outputs.insert("out2".into(), y[1]);
+                    node.outputs.insert("out3".into(), y[2]);
+                    node.channel_vals = vec![y[0], y[1], y[2]];
+                }
+                BlockImpl::Pll(pll) => {
+                    let out = pll.step(get_in("va"), get_in("vb"), get_in("vc"), dt);
+                    node.outputs.insert("theta".into(), out[0]);
+                    node.outputs.insert("omega".into(), out[1]);
+                    node.outputs.insert("freq".into(), out[2]);
+                    node.outputs.insert("vd".into(), out[3]);
+                    node.outputs.insert("vq".into(), out[4]);
+                    node.channel_vals = out.to_vec();
+                }
+                BlockImpl::GridFault {
+                    v_peak,
+                    omega,
+                    phase0,
+                    t_fault,
+                    t_clear,
+                    v_rem,
+                    v_neg,
+                    phase_jump,
+                    has_wired_input,
+                } => {
+                    let active = t >= *t_fault && t <= *t_clear;
+                    let shift = 2.0 * PI / 3.0;
+                    let [va, vb, vc] = if *has_wired_input {
+                        let [ia, ib, ic] = [get_in("va_in"), get_in("vb_in"), get_in("vc_in")];
+                        if !active {
+                            [ia, ib, ic]
+                        } else {
+                            // Rotate positive-sequence component in dq0 by phase_jump and scale by v_rem,
+                            // then add negative-sequence component scaled by v_neg.
+                            let th = *omega * t + *phase0;
+                            let [vd, vq, v0] = clarke_park_abc_to_dq0(ia, ib, ic, th, false);
+                            let pos = clarke_park_dq0_to_abc(*v_rem * vd, *v_rem * vq, v0, th + *phase_jump, false);
+                            let mag = vd.hypot(vq);
+                            let neg = [
+                                *v_neg * mag * th.cos(),
+                                *v_neg * mag * (th + shift).cos(),
+                                *v_neg * mag * (th - shift).cos(),
+                            ];
+                            [pos[0] + neg[0], pos[1] + neg[1], pos[2] + neg[2]]
+                        }
+                    } else {
+                        let th = *omega * t + *phase0;
+                        let (rem, neg, pj) = if active { (*v_rem, *v_neg, *phase_jump) } else { (1.0, 0.0, 0.0) };
+                        let th_p = th + pj;
+                        [
+                            *v_peak * (rem * th_p.cos() + neg * th.cos()),
+                            *v_peak * (rem * (th_p - shift).cos() + neg * (th + shift).cos()),
+                            *v_peak * (rem * (th_p + shift).cos() + neg * (th - shift).cos()),
+                        ]
+                    };
+                    let fflag = if active { 1.0 } else { 0.0 };
+                    node.outputs.insert("va".into(), va);
+                    node.outputs.insert("vb".into(), vb);
+                    node.outputs.insert("vc".into(), vc);
+                    node.outputs.insert("fault_active".into(), fflag);
+                    node.channel_vals = vec![va, vb, vc, fflag];
+                }
+                BlockImpl::WirelessTx { tag } => {
+                    let v = get_in("in");
+                    self.wireless_bus.insert(tag.clone(), v);
+                    node.channel_vals = vec![v];
+                }
+                BlockImpl::WirelessRx { tag, default_val } => {
+                    let v = self.wireless_bus.get(tag.as_str()).copied().unwrap_or(*default_val);
+                    node.outputs.insert("out".into(), v);
+                    node.channel_vals = vec![v];
+                }
+            }
+        }
+
+        actuator_writes
+    }
+}
+
+/// Hard clamp (`knee <= 0`) or C¹-smooth hyperbolic-tangent saturation (`knee > 0`) on `[u_min, u_max]`.
+pub fn smooth_saturate(u: f64, u_min: f64, u_max: f64, knee: f64) -> f64 {
+    if knee <= 0.0 || u_max <= u_min {
+        return u.clamp(u_min, u_max);
+    }
+    let mid = 0.5 * (u_min + u_max);
+    let half = 0.5 * (u_max - u_min);
+    let r = knee.min(half);
+    let h_lin = (half - r).max(0.0);
+    let d = u - mid;
+    if d.abs() <= h_lin {
+        u
+    } else {
+        mid + d.signum() * (h_lin + r * ((d.abs() - h_lin) / r).tanh())
+    }
+}
+
+/// Validation checks for all E2 control blocks in `project`.
+pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
+    let mut tx_tags: BTreeSet<String> = BTreeSet::new();
+    for c in project.components.iter().filter(|c| c.kind == "ctl_wireless_tx") {
+        let tag = p_text(c, "tag", project, 0).trim().to_string();
+        if tag.is_empty() {
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "wireless transmitter tag cannot be empty".into() });
+        } else {
+            tx_tags.insert(tag);
+        }
+    }
+    for c in project.components.iter().filter(|c| is_block_kind(&c.kind)) {
+        match c.kind.as_str() {
+            "ctl_wireless_rx" => {
+                let tag = p_text(c, "tag", project, 0).trim().to_string();
+                if tag.is_empty() {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "wireless receiver tag cannot be empty".into() });
+                } else if !tx_tags.contains(&tag) {
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(c.id),
+                        conn: None,
+                        msg: format!("no Wireless Signal Transmitter publishes tag '{tag}': receiver will hold default_val"),
+                    });
+                }
+            }
+            "ctl_math" if p_text(c, "op", project, 0) == "CustomExpr" => {
+                if let Err(e) = CustomExpr::compile(&p_text(c, "expr", project, 0), project, 0) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("custom expression: {e}") });
+                }
+            }
+            "ctl_delay" => {
+                if let Ok(tau) = p_num(c, "tau", project, 0)
+                    && tau < 0.0
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "transport delay τ must be non-negative".into() });
+                }
+            }
+            "ctl_saturate" | "ctl_actuator" | "ctl_pid_gs" => {
+                if let (Ok(lo), Ok(hi)) = (p_num(c, "u_min", project, 0), p_num(c, "u_max", project, 0))
+                    && hi < lo
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("u_max ({hi}) is below u_min ({lo})") });
+                }
+            }
+            "ctl_rate_limit" => {
+                if let (Ok(neg), Ok(pos)) = (p_num(c, "du_neg", project, 0), p_num(c, "du_pos", project, 0))
+                    && neg > pos
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("du_neg ({neg}) exceeds du_pos ({pos})") });
+                }
+            }
+            "ctl_fmu" => {
+                let fmu = p_text(c, "fmu", project, 0);
+                if fmu.trim().is_empty() {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "no FMU file: set 'FMU file' to an .fmu (FMI 2.0 / 3.0 Co-Simulation) or to 'builtin:lag1'".into() });
+                } else if !fmu.trim().to_ascii_lowercase().starts_with("builtin:")
+                    && let Err(e) = crate::fmu_import::resolve_fmu_path(&fmu)
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                }
+                let n_in = crate::fmu_import::split_names(&p_text(c, "in_vars", project, 0)).len();
+                let n_out = crate::fmu_import::split_names(&p_text(c, "out_vars", project, 0)).len();
+                if n_in > crate::fmu_import::FMU_BLOCK_PORTS || n_out > crate::fmu_import::FMU_BLOCK_PORTS {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("at most {} input and {} output variables are supported", crate::fmu_import::FMU_BLOCK_PORTS, crate::fmu_import::FMU_BLOCK_PORTS) });
+                }
+            }
+            "ctl_rom" if p_text(c, "source", project, 0) == crate::rom::couple::SOURCES[1] => {
+                let probes = p_text(c, "probes", project, 0);
+                if let Err(e) = crate::rom::block::RomBlock::load_embedded(&p_text(c, "rom_data", project, 0), &probes, p_bool(c, "with_std", project, 0)) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                }
+            }
+            "ctl_rom" => {
+                let f = p_text(c, "rom", project, 0);
+                if f.trim().is_empty() {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "no ROM file: set 'ROM file' to a .omprom written by the ROM tools".into() });
+                } else if let Err(e) = crate::rom::block::resolve_rom_path(&f) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                }
+            }
+            "ctl_wasm" => {
+                let m = p_text(c, "module", project, 0);
+                if m.trim().is_empty() {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "no user-code module: set 'User-code module' to a .wasm / .wat file or 'builtin:pi'".into() });
+                } else if let Err(e) = crate::usercode::UserModule::load(&m, &Default::default()) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e.to_string() });
+                }
+                if let Err(e) = crate::usercode::parse_params(&p_text(c, "params", project, 0)) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                }
+            }
+            "ctl_state_space" => {
+                if let Err(e) = parse_matrix(&p_text(c, "a_mat", project, 0)) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("invalid A matrix: {e}") });
+                }
+            }
+            "ctl_state_machine" => match parse_fsm_states(&p_text(c, "states", project, 0)) {
+                Err(e) => out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e }),
+                Ok(states) => {
+                    if let Err(e) = parse_fsm_transitions(&p_text(c, "transitions", project, 0), &states) {
+                        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Swappable Fidelity Subassemblies (helper types & resolution logic for subassembly.rs)
+// ------------------------------------------------------------------------------------------------
+
+/// Alternative fidelity implementation of a [`crate::subassembly::SubDef`] (e.g. `"detailed"`,
+/// `"map"`, `"rt"`) sharing the same boundary port names as the base definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubVariant {
+    #[serde(default)]
+    pub description: String,
+    pub components: Vec<Component>,
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    pub next_id: u32,
+    #[serde(default)]
+    pub ports: Vec<SubPort>,
+    #[serde(default)]
+    pub params: Vec<SubParam>,
+}
+
+/// Swappable-fidelity variant catalog attached to a [`crate::subassembly::SubDef`].
+///
+/// An instance selects a variant via its `"fidelity"` attribute:
+/// * `Value::Choice("map")` or `Value::Text("map")` -> uses `variants["map"]`.
+/// * `Value::Param("motor_fidelity")` -> resolves `ChoiceCaseParam` for the active `case` index.
+/// * Absent or `"default"` -> uses `default_fidelity` (or base `SubDef` contents when empty).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SwappableFidelitySpec {
+    #[serde(default)]
+    pub default_fidelity: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<String, SubVariant>,
+}
+
+impl SwappableFidelitySpec {
+    /// Sorted list of available fidelity variant names.
+    pub fn variant_names(&self) -> Vec<String> {
+        self.variants.keys().cloned().collect()
+    }
+
+    /// Resolves the active fidelity name and matching [`SubVariant`] (if any) for instance `inst`
+    /// under `cases` at case index `case`. Returns `Ok((name, None))` when the base `SubDef`
+    /// implementation should be used.
+    pub fn resolve_fidelity<'a>(
+        &'a self,
+        inst: &Component,
+        cases: &CaseSetup,
+        case: usize,
+    ) -> Result<(String, Option<&'a SubVariant>), String> {
+        let requested = match inst.params.get("fidelity") {
+            Some(Value::Choice(s)) | Some(Value::Text(s)) => s.trim().to_string(),
+            Some(Value::Param(pname)) => cases
+                .choice_value(pname.trim(), case)
+                .map(|s| s.trim().to_string())
+                .ok_or_else(|| format!("{}: fidelity case parameter '[{}]' is not defined in Case Setup", inst.name, pname.trim()))?,
+            None => self.default_fidelity.trim().to_string(),
+            Some(other) => other.display(),
+        };
+        if requested.is_empty() || requested.eq_ignore_ascii_case("default") {
+            if !self.default_fidelity.is_empty()
+                && let Some(v) = self.variants.get(&self.default_fidelity)
+            {
+                return Ok((self.default_fidelity.clone(), Some(v)));
+            }
+            return Ok(("default".into(), None));
+        }
+        match self.variants.get(&requested) {
+            Some(v) => Ok((requested, Some(v))),
+            None => {
+                let avail: Vec<&str> = self.variants.keys().map(|k| k.as_str()).collect();
+                Err(format!(
+                    "{}: unknown fidelity variant '{}' (available: {})",
+                    inst.name,
+                    requested,
+                    if avail.is_empty() { "default".into() } else { avail.join(", ") }
+                ))
+            }
+        }
+    }
+
+    /// Verifies that every variant exposes all boundary ports of `base_ports` so swapping fidelity
+    /// never leaves parent connections dangling. Returns human-readable error strings (empty = valid).
+    pub fn check_port_compatibility(&self, base_ports: &[SubPort]) -> Vec<String> {
+        let base_names: BTreeSet<&str> = base_ports.iter().map(|p| p.name.as_str()).collect();
+        let mut errs = Vec::new();
+        for (vname, var) in &self.variants {
+            let v_names: BTreeSet<&str> = var.ports.iter().map(|p| p.name.as_str()).collect();
+            for missing in base_names.difference(&v_names) {
+                errs.push(format!("variant '{vname}' is missing required boundary port '{missing}'"));
+            }
+        }
+        errs
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Case, ChoiceCaseParam, InterfaceRef};
+
+    fn make_comp(id: u32, kind: &str, name: &str, params: Vec<(&str, Value)>) -> Component {
+        Component {
+            id,
+            kind: kind.into(),
+            name: name.into(),
+            pos: [0.0, 0.0],
+            params: params.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: Default::default(),
+        }
+    }
+
+    fn wire(a: u32, ai: &str, b: u32, bi: &str) -> Connection {
+        Connection {
+            a: InterfaceRef { comp: a, interface: ai.into() },
+            b: InterfaceRef { comp: b, interface: bi.into() },
+            pts: vec![],
+            ends: None,
+            auto_sides: true,
+            free_segs: vec![],
+        }
+    }
+
+    #[test]
+    fn filter_lp1_step_response_matches_exact() {
+        let tau = 0.1;
+        let mut p = Project::default();
+        p.components.push(make_comp(1, "ctl_sensor", "Step", vec![("meas", Value::Text("step".into()))]));
+        p.components.push(make_comp(
+            2,
+            "ctl_filter",
+            "LP",
+            vec![
+                ("filter_type", Value::Choice("1st-order LP".into())),
+                ("tau", Value::Num(tau)),
+                ("gain", Value::Num(1.0)),
+                ("y0", Value::Num(0.0)),
+            ],
+        ));
+        p.connections.push(wire(1, "out", 2, "in"));
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let reads = BTreeMap::from([("step".into(), 1.0)]);
+        let tables = BTreeMap::new();
+        let dt = 0.001;
+        g.step(0.0, dt, &reads, &tables);
+        for k in 1..=300 {
+            let t = k as f64 * dt;
+            g.step(t, dt, &reads, &tables);
+            if k == 100 || k == 200 || k == 300 {
+                let y = g.output_of("LP", "out").unwrap();
+                let exact = 1.0 - (-t / tau).exp();
+                assert!((y - exact).abs() < 1e-4, "t={t}: got {y}, exact {exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn delay_block_exact_transport_lag() {
+        let tau = 0.05;
+        let mut p = Project::default();
+        p.components.push(make_comp(1, "ctl_sensor", "Src", vec![("meas", Value::Text("u".into()))]));
+        p.components.push(make_comp(
+            2,
+            "ctl_delay",
+            "Delay",
+            vec![("tau", Value::Num(tau)), ("y0", Value::Num(-2.0))],
+        ));
+        p.connections.push(wire(1, "out", 2, "in"));
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let tables = BTreeMap::new();
+        let dt = 0.007; // non-divisor of tau to exercise linear interpolation
+        for k in 0..=40 {
+            let t = k as f64 * dt;
+            let u = 3.0 * t + 1.0; // linear ramp: linear interpolation is exact!
+            let reads = BTreeMap::from([("u".into(), u)]);
+            g.step(t, dt, &reads, &tables);
+            let y = g.output_of("Delay", "out").unwrap();
+            let expected = if t < tau - 1e-12 { -2.0 } else { 3.0 * (t - tau) + 1.0 };
+            assert!((y - expected).abs() < 1e-11, "t={t}: got {y}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn state_space_spring_mass_damper_matches_analytic() {
+        // m=1, c=0.4, k=4 => wn=2, zeta=0.1, wd=wn*sqrt(1-zeta^2)
+        // x0 = [1, 0], u = 0 => x(t) = exp(-zeta*wn*t) * (cos(wd*t) + (zeta/sqrt(1-zeta^2))*sin(wd*t))
+        let mut p = Project::default();
+        p.components.push(make_comp(
+            1,
+            "ctl_state_space",
+            "SMD",
+            vec![
+                ("a_mat", Value::Text("0 1; -4 -0.4".into())),
+                ("b_mat", Value::Text("0; 1".into())),
+                ("c_mat", Value::Text("1 0".into())),
+                ("d_mat", Value::Text("0".into())),
+                ("x0", Value::Text("1, 0".into())),
+                ("method", Value::Choice("RK4".into())),
+            ],
+        ));
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let reads = BTreeMap::new();
+        let tables = BTreeMap::new();
+        let dt = 0.01;
+        let wn = 2.0_f64;
+        let zeta = 0.1_f64;
+        let wd = wn * (1.0 - zeta * zeta).sqrt();
+        for k in 0..=200 {
+            let t = k as f64 * dt;
+            g.step(t, dt, &reads, &tables);
+            let y = g.output_of("SMD", "out1").unwrap();
+            let exact = (-zeta * wn * t).exp() * ((wd * t).cos() + (zeta / (1.0 - zeta * zeta).sqrt()) * (wd * t).sin());
+            assert!((y - exact).abs() < 1e-6, "t={t}: got {y}, exact {exact}");
+        }
+    }
+
+    #[test]
+    fn dq0_roundtrip_amplitude_and_power_invariant() {
+        let abc = [120.0, -45.5, 18.25]; // unbalanced with zero-sequence component
+        for &theta in &[0.0, 0.37, 1.85, 4.92] {
+            for &pi_mode in &[false, true] {
+                let dq0 = clarke_park_abc_to_dq0(abc[0], abc[1], abc[2], theta, pi_mode);
+                let back = clarke_park_dq0_to_abc(dq0[0], dq0[1], dq0[2], theta, pi_mode);
+                for k in 0..3 {
+                    assert!((back[k] - abc[k]).abs() < 1e-12, "mismatch at k={k}, theta={theta}, pi={pi_mode}");
+                }
+                if pi_mode {
+                    let norm_abc: f64 = abc.iter().map(|v| v * v).sum();
+                    let norm_dq0: f64 = dq0.iter().map(|v| v * v).sum();
+                    assert!((norm_abc - norm_dq0).abs() < 1e-10, "power invariance failed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srf_pll_locks_onto_60hz_grid() {
+        let mut p = Project::default();
+        p.components.push(make_comp(
+            1,
+            "ctl_grid_fault",
+            "Grid",
+            vec![
+                ("v_peak", Value::Num(325.0)),
+                ("freq", Value::Num(60.0)),
+                ("phase0_deg", Value::Num(30.0)),
+                ("t_fault", Value::Num(10.0)),
+                ("t_clear", Value::Num(11.0)),
+            ],
+        ));
+        p.components.push(make_comp(
+            2,
+            "ctl_pll",
+            "PLL",
+            vec![
+                ("f_nom", Value::Num(59.0)), // slight initial frequency offset
+                ("kp", Value::Num(180.0)),
+                ("ki", Value::Num(16000.0)),
+                ("theta0", Value::Num(0.0)),
+            ],
+        ));
+        p.connections.push(wire(1, "va", 2, "va"));
+        p.connections.push(wire(1, "vb", 2, "vb"));
+        p.connections.push(wire(1, "vc", 2, "vc"));
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let reads = BTreeMap::new();
+        let tables = BTreeMap::new();
+        let dt = 1e-4;
+        for k in 0..=2000 {
+            g.step(k as f64 * dt, dt, &reads, &tables);
+        }
+        let freq = g.output_of("PLL", "freq").unwrap();
+        let vd = g.output_of("PLL", "vd").unwrap();
+        let vq = g.output_of("PLL", "vq").unwrap();
+        assert!((freq - 60.0).abs() < 0.05, "PLL freq did not lock to 60 Hz: {freq}");
+        assert!((vd - 325.0).abs() < 1.0, "PLL vd mismatch: {vd}");
+        assert!(vq.abs() < 1.0, "PLL vq did not regulate to 0: {vq}");
+    }
+
+    #[test]
+    fn wireless_bus_broadcast_and_cycle_breaking() {
+        // Acyclic broadcast: Sensor -> Tx("speed") -> Rx("speed") -> Gain(2) -> Actuator
+        let mut p = Project::default();
+        p.components.push(make_comp(1, "ctl_sensor", "S", vec![("meas", Value::Text("w".into()))]));
+        p.components.push(make_comp(2, "ctl_wireless_tx", "Tx", vec![("tag", Value::Text("speed".into()))]));
+        p.components.push(make_comp(3, "ctl_wireless_rx", "Rx", vec![("tag", Value::Text("speed".into()))]));
+        p.components.push(make_comp(4, "ctl_gain", "G", vec![("gain", Value::Num(2.0))]));
+        p.components.push(make_comp(5, "ctl_actuator", "A", vec![("target", Value::Text("Pump | speed".into()))]));
+        p.connections.push(wire(1, "out", 2, "in"));
+        p.connections.push(wire(3, "out", 4, "in"));
+        p.connections.push(wire(4, "out", 5, "in"));
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        assert!(!g.has_algebraic_loop());
+        let writes = g.step(0.0, 0.01, &BTreeMap::from([("w".into(), 5.0)]), &BTreeMap::new());
+        assert!((writes["Pump | speed"] - 10.0).abs() < 1e-12);
+
+        // Cyclic wireless loop: Rx("fb") -> Gain(0.5) -> Sum(+1) -> Tx("fb") (breaks cleanly with ZOH)
+        let mut pc = Project::default();
+        pc.components.push(make_comp(1, "ctl_wireless_rx", "Rx", vec![("tag", Value::Text("fb".into())), ("default_val", Value::Num(0.0))]));
+        pc.components.push(make_comp(2, "ctl_gain", "Half", vec![("gain", Value::Num(0.5)), ("bias", Value::Num(1.0))]));
+        pc.components.push(make_comp(3, "ctl_wireless_tx", "Tx", vec![("tag", Value::Text("fb".into()))]));
+        pc.connections.push(wire(1, "out", 2, "in"));
+        pc.connections.push(wire(2, "out", 3, "in"));
+
+        let mut gc = build_signal_graph(&pc, 0).unwrap().unwrap();
+        assert!(gc.has_algebraic_loop());
+        for k in 0..30 {
+            gc.step(k as f64 * 0.01, 0.01, &BTreeMap::new(), &BTreeMap::new());
+        }
+        // Fixed point of y = 0.5*y + 1 is y = 2.0
+        assert!((gc.wireless_bus()["fb"] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_tune_pid_zn_and_tyreus_luyben() {
+        let (ku, tu) = relay_feedback_ultimate(1.0, 4.0 / (PI * 10.0), 2.0).unwrap();
+        assert!((ku - 10.0).abs() < 1e-12);
+        let zn = auto_tune_pid_zn(ku, tu, TuningRule::ZieglerNicholsClassic).unwrap();
+        assert!((zn.kp - 6.0).abs() < 1e-12);
+        assert!((zn.ti - 1.0).abs() < 1e-12);
+        assert!((zn.ki - 6.0).abs() < 1e-12);
+        assert!((zn.td - 0.25).abs() < 1e-12);
+        assert!((zn.kd - 1.5).abs() < 1e-12);
+
+        let tl = auto_tune_pid_zn(ku, tu, TuningRule::TyreusLuybenPid).unwrap();
+        assert!((tl.kp - 10.0 / 2.2).abs() < 1e-12);
+        assert!((tl.ti - 4.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lut_1d_2d_3d_and_fsm_and_swappable_fidelity() {
+        let t1 = TableAsset::new_1d("t1", vec![0.0, 2.0], vec![10.0, 20.0], ExtrapMode::Linear).unwrap();
+        assert!((t1.eval_1d(1.0) - 15.0).abs() < 1e-12);
+        assert!((t1.eval_1d(3.0) - 25.0).abs() < 1e-12);
+
+        let t2 = TableAsset::new_2d("t2", vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 2.0, 4.0, 6.0], ExtrapMode::Clamp).unwrap();
+        assert!((t2.eval_2d(0.5, 0.5) - 3.0).abs() < 1e-12);
+
+        let t3 = TableAsset::new_3d(
+            "t3",
+            vec![0.0, 1.0],
+            vec![0.0, 1.0],
+            vec![0.0, 1.0],
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            ExtrapMode::Clamp,
+        )
+        .unwrap();
+        assert!((t3.eval_3d(0.5, 0.5, 0.5) - 3.5).abs() < 1e-12);
+
+        // Swappable fidelity resolution with CaseSetup choice param
+        let mut cases = CaseSetup::default();
+        cases.cases = vec![
+            Case { name: "Fast".into(), active: true },
+            Case { name: "Detailed".into(), active: true },
+        ];
+        cases.choice_params.push(ChoiceCaseParam {
+            name: "fid".into(),
+            description: String::new(),
+            options: vec!["map".into(), "detailed".into()],
+            values: vec!["map".into(), "detailed".into()],
+        });
+        let mut spec = SwappableFidelitySpec { default_fidelity: "map".into(), variants: BTreeMap::new() };
+        let port = SubPort { name: "shaft".into(), comp: 1, interface: "s".into(), side: Some(Side::Right) };
+        for name in ["map", "detailed"] {
+            spec.variants.insert(
+                name.into(),
+                SubVariant {
+                    description: name.into(),
+                    components: vec![],
+                    connections: vec![],
+                    notes: vec![],
+                    next_id: 2,
+                    ports: vec![port.clone()],
+                    params: vec![],
+                },
+            );
+        }
+        assert!(spec.check_port_compatibility(&[port]).is_empty());
+        let inst = make_comp(10, "subassembly", "Motor", vec![("fidelity", Value::Param("fid".into()))]);
+        assert_eq!(spec.resolve_fidelity(&inst, &cases, 0).unwrap().0, "map");
+        assert_eq!(spec.resolve_fidelity(&inst, &cases, 1).unwrap().0, "detailed");
+    }
+}

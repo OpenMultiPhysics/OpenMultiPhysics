@@ -5,6 +5,8 @@ mod common;
 
 mod control_cascade_order_independent;
 mod control_log_reaches_run_log;
+mod control_math_custom_expr_functions;
+mod control_math_custom_expr_unknown_function;
 mod control_output_sampled_at_t0;
 mod control_pid_bias_derivative_shaft_speed;
 mod control_pid_circuit_source_direct_reverse;
@@ -28,3 +30,6 @@ mod control_pid_speed_integral_antiwindup;
 mod control_pid_speed_p_steady_state_error;
 mod control_pid_thermal;
 mod control_sampling_time_warning;
+mod ctl_wasm_fuel_exhaustion_is_a_clean_error;
+mod ctl_wasm_pi_matches_native_pid;
+mod e2_control_blocks_wireless_and_fidelity;

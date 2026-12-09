@@ -3,9 +3,13 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod a1_g13a_delphi_and_datacenter;
 mod battery_runaway_propagation;
 mod conduction_1d_exact;
 mod fe_radiation_exact;
+mod pcm_stefan_neumann_slab;
+mod pcm_thermal_battery_latent_energy;
+mod psychro_reference_points;
 mod thermal_circuit_loss_into_network;
 mod thermal_cmos_electrothermal_drift;
 mod thermal_conduction_series_parallel_static;
@@ -34,5 +38,13 @@ mod thermal_rc_network_time_constant;
 mod thermal_reaction_adiabatic_rise;
 mod thermal_reaction_order_initial_conversion;
 mod thermal_reaction_semenov;
+mod thermal_s2s_cube_reradiating_model;
+mod thermal_s2s_enclosure_exchange_analytic;
+mod thermal_s2s_parallel_plates_model;
+mod thermal_s2s_solar_load_shading;
+mod thermal_s2s_solar_plate_model;
+mod thermal_s2s_transient_relaxation;
+mod thermal_s2s_view_factor_closed_forms;
+mod thermal_s2s_view_factor_reciprocity_summation;
 mod thermal_stress_constrained_bar;
 mod thermal_two_node_eigenmodes;

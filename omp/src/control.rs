@@ -58,6 +58,13 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("th_convection", "h", "heat transfer coefficient h [W/(m²·K)] (convection between lumped nodes; e.g. fan speed)"),
     ("ref_compressor", "rpm", "compressor speed [rpm] (drive 'Speed over time')"),
     ("ref_valve", "opening", "expansion valve opening [fraction of the design flow area, 0–5] (dynamic loop, thermostatic or high-pressure valve)"),
+    ("hyd_pump", "speed", "pump speed [rpm] (drive 'Speed over time')"),
+    ("hyd_valve_2way", "position", "valve opening [-] (0 closed, 1 open)"),
+    ("hyd_valve_3way", "position", "mixing / diverting valve stem position [-] (0 path common-a, 1 path common-b)"),
+    ("hyd_valve_4way", "position", "spool position [-] (-1 to 1)"),
+    ("hyd_hx", "air_flow", "radiator air mass flow [kg/s] (air-side heat exchanger)"),
+    ("hyd_ambient", "p", "liquid reservoir pressure [bar] (absolute)"),
+    ("hyd_ambient", "T", "liquid inflow temperature [K]"),
     ("gas_orifice", "open", "opening fraction [-] (0–1)"),
     ("gas_valve", "f", "opening fraction [-] (0–1; 'Opening from' = Time function)"),
     ("gas_throttle", "pos", "throttle position [%] ('Position from' = Position over time)"),
@@ -122,7 +129,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_control(kind) {
         return "";
     }
-    "Control blocks have no interfaces: they name the measured channel and the driven input in their attributes. The measured channel is any channel of the Plots tab; the driven input is 'Component | attribute' of one of: Heat Flow Source | P [W], Coolant Flow | speed [fraction], Fixed Temperature | T [K], Convection | h [W/(m²·K)] (between lumped nodes; not on an FE surface), Voltage Source | dc [V], Current Source | dc [A], FOC Controller | ref [rpm or N·m], DC Drive Controller | ref [rpm], V/Hz Controller | f_ref [Hz], Refrigerant Compressor | rpm (drive 'Speed over time'), Expansion Valve | opening [fraction of the design flow area, 0–5; thermostatic or high-pressure valve of a dynamic loop; the valve then follows the command instead of its own controller], Orifice / Throttle | open [0–1], Valve | f [0–1] (Opening from = Time function), Throttle Body | pos [%] (Position over time), Rotary Motor | fn (Speed control [rad/s] or Torque control [N·m], positive about the motor axis), Linear Actuator | fn (Speed [m/s] or Force [N] control, positive along the axis), Speed Motor | speed [rad/s], Torque Source | torque [N·m], Applied Torque | torque [N·m]. Output limits and anti-windup apply to every target: the output is clamped to [u_min, u_max] and the integral stops while it sits at a limit; with 'Below the output minimum' = Switch off the output drops to the off value (default 0) when the demand falls below u_min − margin and returns when it has recovered to u_min + margin (hysteresis, minimum on / off times). Angle / Position control of a motor cannot be driven (the set-point is a trajectory). The controller and the driven component exchange once per Run Setup step (one step of delay), like the other co-simulated solvers; a motor set-point is held over the step."
+    "Control blocks have no interfaces: they name the measured channel and the driven input in their attributes. The measured channel is any channel of the Plots tab; the driven input is 'Component | attribute' of one of: Heat Flow Source | P [W], Coolant Flow | speed [fraction], Fixed Temperature | T [K], Convection | h [W/(m²·K)] (between lumped nodes; not on an FE surface), Voltage Source | dc [V], Current Source | dc [A], FOC Controller | ref [rpm or N·m], DC Drive Controller | ref [rpm], V/Hz Controller | f_ref [Hz], Refrigerant Compressor | rpm (drive 'Speed over time'), Expansion Valve | opening [fraction of the design flow area, 0–5; thermostatic or high-pressure valve of a dynamic loop; the valve then follows the command instead of its own controller], Orifice / Throttle | open [0–1], Valve | f [0–1] (Opening from = Time function), Throttle Body | pos [%] (Position over time), Pump | speed [rpm], 2-way / 3-way Valve | position [0–1], 4-way Spool Valve | position [−1…1], Heat Exchanger | air_flow [kg/s], Ambient / Source | p [bar] or T [K], Rotary Motor | fn (Speed control [rad/s] or Torque control [N·m], positive about the motor axis), Linear Actuator | fn (Speed [m/s] or Force [N] control, positive along the axis), Speed Motor | speed [rad/s], Torque Source | torque [N·m], Applied Torque | torque [N·m]. Output limits and anti-windup apply to every target: the output is clamped to [u_min, u_max] and the integral stops while it sits at a limit; with 'Below the output minimum' = Switch off the output drops to the off value (default 0) when the demand falls below u_min − margin and returns when it has recovered to u_min + margin (hysteresis, minimum on / off times). Angle / Position control of a motor cannot be driven (the set-point is a trajectory). The controller and the driven component exchange once per Run Setup step (one step of delay), like the other co-simulated solvers; a motor set-point is held over the step."
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,6 +143,8 @@ enum Tgt {
     Compressor,
     /// opening of an expansion valve
     Valve,
+    /// pump speed, valve position, radiator air flow or boundary of a liquid line
+    Hyd,
     /// opening of a gas flow element
     Gas,
     /// set-point function of a Chrono motor or shaft torque
@@ -197,6 +206,11 @@ struct Pid {
 pub struct CtlRt {
     pids: Vec<Pid>,
     saved_sp: std::collections::HashMap<String, FnSpec>,
+    pub signal_graph: Option<crate::control_blocks::SignalGraph>,
+    signal_fns: Vec<i32>,
+    signal_t_prev: Option<f64>,
+    signal_targets: std::collections::BTreeMap<String, (Tgt, i32)>,
+    signal_tables: std::collections::BTreeMap<String, crate::control_blocks::TableAsset>,
 }
 
 impl CtlRt {
@@ -239,7 +253,7 @@ fn split(s: &str) -> Option<(String, String)> {
 
 /// Whether a control block drives attribute `key` of component `comp`.
 pub(crate) fn drives(project: &Project, comp: &str, key: &str) -> bool {
-    project.components.iter().filter(|c| c.kind == "ctl_pid").any(|c| match c.params.get("target") {
+    project.components.iter().filter(|c| matches!(c.kind.as_str(), "ctl_pid" | "ctl_actuator")).any(|c| match c.params.get("target") {
         Some(crate::model::Value::Text(s)) => split(s).is_some_and(|(a, b)| a == comp && b == key),
         _ => false,
     })
@@ -281,6 +295,7 @@ fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
         "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,
         "mag_mmf" | "mag_winding" => Tgt::Magnetic,
         "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => Tgt::Chrono,
+        k if crate::hyd::is_hyd(k) => Tgt::Hyd,
         _ => Tgt::Source,
     })
 }
@@ -363,8 +378,59 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
             fns,
         });
     }
-    if pids.is_empty() {
+    let signal_graph = crate::control_blocks::build_signal_graph(project, case)?;
+    if pids.is_empty() && signal_graph.is_none() {
         return Ok(None);
+    }
+    let mut signal_fns = Vec::new();
+    let mut signal_targets = std::collections::BTreeMap::new();
+    if let Some(sg) = &signal_graph {
+        for (comp_name, ch_name, unit) in sg.channels() {
+            let fid = cx.sim.function(0, &[0.0])?;
+            cx.ch(&comp_name, &ch_name, &unit, Probe::Func(fid, 1.0));
+            signal_fns.push(fid);
+        }
+        for target_str in sg.actuator_targets() {
+            let tgt = target_of(project, &target_str)?;
+            let fid = if tgt == Tgt::Chrono {
+                let (comp, key) = split(&target_str).unwrap_or_default();
+                cx.driven.get(&(comp, key)).copied().unwrap_or(-1)
+            } else {
+                -1
+            };
+            signal_targets.insert(target_str, (tgt, fid));
+        }
+    }
+    let mut signal_tables = std::collections::BTreeMap::new();
+    for tbl in &project.tables {
+        let extrap = match tbl.extrap {
+            crate::materials::TableExtrap::Linear => crate::control_blocks::ExtrapMode::Linear,
+            _ => crate::control_blocks::ExtrapMode::Clamp,
+        };
+        let converted = match tbl.axes.len() {
+            1 => crate::control_blocks::TableAsset::new_1d(tbl.name.clone(), tbl.axes[0].coords.clone(), tbl.values.clone(), extrap).ok(),
+            2 => crate::control_blocks::TableAsset::new_2d(
+                tbl.name.clone(),
+                tbl.axes[0].coords.clone(),
+                tbl.axes[1].coords.clone(),
+                tbl.values.clone(),
+                extrap,
+            )
+            .ok(),
+            3 => crate::control_blocks::TableAsset::new_3d(
+                tbl.name.clone(),
+                tbl.axes[0].coords.clone(),
+                tbl.axes[1].coords.clone(),
+                tbl.axes[2].coords.clone(),
+                tbl.values.clone(),
+                extrap,
+            )
+            .ok(),
+            _ => None,
+        };
+        if let Some(ct) = converted {
+            signal_tables.insert(tbl.name.clone(), ct);
+        }
     }
     // a sampling time that is not a multiple of the step is realized on the step grid: the first step at or after
     // every multiple of ts
@@ -389,7 +455,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     if !cyclic.is_empty() {
         cx.log.push(format!("warning: the controllers {} measure each other's channels in a loop: they cannot be ordered, so one of them sees the previous sample of the other (one step of delay)", cyclic.join(", ")));
     }
-    Ok(Some(CtlRt { pids, saved_sp: std::collections::HashMap::new() }))
+    Ok(Some(CtlRt {
+        pids,
+        saved_sp: std::collections::HashMap::new(),
+        signal_graph,
+        signal_fns,
+        signal_t_prev: None,
+        signal_targets,
+        signal_tables,
+    }))
 }
 
 /// Orders the controllers so that every controller comes after the ones whose channels it measures (stable:
@@ -510,6 +584,9 @@ impl CtlRt {
         if let Some(r) = &b.refrig {
             cache.refrig = r.out.clone();
         }
+        if let Some(h) = &b.hyd {
+            cache.hyd = h.out.clone();
+        }
         if let Some(m) = &b.mag {
             cache.mag = m.out.clone();
         }
@@ -613,6 +690,7 @@ impl CtlRt {
                     Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(&comp, u)),
                     Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
                     Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
+                    Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
                     Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
                     Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
                     Tgt::Chrono => {
@@ -632,6 +710,50 @@ impl CtlRt {
             let vals = [c.r, c.y, c.e, c.u, c.integ, if c.cut && !c.on { 0.0 } else { 1.0 }];
             for (k, f) in c.fns.iter().enumerate() {
                 b.sim.function_set_const(*f, vals[k]);
+            }
+        }
+        if let Some(sg) = self.signal_graph.as_mut() {
+            let mut sensor_reads = std::collections::BTreeMap::new();
+            for spec in sg.sensor_specs() {
+                if let Ok(ch) = find_channel(b, &spec) {
+                    let v = eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe);
+                    sensor_reads.insert(spec, v);
+                }
+            }
+            let dt = self.signal_t_prev.map(|tp| (t - tp).max(0.0)).unwrap_or(0.0);
+            self.signal_t_prev = Some(t);
+            let writes = sg.step(t, dt, &sensor_reads, &self.signal_tables);
+            // an FMU of a ctl_fmu block that failed holds its outputs; the run stops with its message
+            b.log.extend(sg.take_warnings());
+            let fmu_errors = sg.take_errors();
+            if !fmu_errors.is_empty() {
+                return Err(fmu_errors.join("; "));
+            }
+            for (target_str, u) in writes {
+                if let Some(&(tgt, fid)) = self.signal_targets.get(&target_str) {
+                    let (comp, key) = split(&target_str).unwrap_or_default();
+                    let _ = match tgt {
+                        Tgt::None => true,
+                        Tgt::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(&comp, &key, u)),
+                        Tgt::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(&comp, u)),
+                        Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(&comp, u)),
+                        Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
+                        Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
+                        Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
+                        Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
+                        Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
+                        Tgt::Chrono => {
+                            if fid >= 0 {
+                                b.sim.function_set_const(fid, u);
+                            }
+                            true
+                        }
+                    };
+                }
+            }
+            let frame = sg.record_frame();
+            for (f, val) in self.signal_fns.iter().zip(frame.into_iter()) {
+                b.sim.function_set_const(*f, val);
             }
         }
         Ok(())

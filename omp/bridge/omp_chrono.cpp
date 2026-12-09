@@ -2060,7 +2060,6 @@ int omp_mesh_add_modal(OmpSys* s, int auto_gravity, int nmodes, int method, doub
     s->sys.Add(mm.assembly);  // must belong to the system before meshes are attached
     mm.assembly->SetReductionType(method == 1 ? ChCmsAssembly::ReductionType::HERTING : ChCmsAssembly::ReductionType::CRAIG_BAMPTON);
     mm.assembly->SetInternalNodesUpdate(true);
-    mm.assembly->SetUseLinearInertialTerm(true);
     mm.assembly->SetModalAutomaticGravity(auto_gravity != 0);
     mm.internal = chrono_types::make_shared<ChMesh>();
     mm.boundary = chrono_types::make_shared<ChMesh>();

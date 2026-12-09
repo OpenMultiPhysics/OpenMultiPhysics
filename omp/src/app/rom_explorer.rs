@@ -14,7 +14,7 @@ use super::detach;
 use super::theme;
 use super::view3d::{self, DrawOpts, Field, View3D};
 use super::viewkit::{fmt2, fmt_unit};
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::schema::{Candidate, EvalStatus, OptimizationResult};
 use omp::run::Snapshot;
@@ -145,7 +145,7 @@ fn opt_usable(o: &OptimizationResult) -> bool {
 }
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_rom_explorer_open")
+    egui::Id::unique("omp_rom_explorer_open")
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
@@ -269,6 +269,11 @@ impl OptSurrogate {
         for k in 0..m.min(6) {
             s.ensure_gp(k);
         }
+        if !matches!(s.gps.first(), Some(Some(Ok(_))))
+            && let Some(ok_k) = s.gps.iter().position(|g| matches!(g, Some(Ok(_))))
+        {
+            s.obj_idx = ok_k;
+        }
         Ok(s)
     }
 
@@ -380,6 +385,8 @@ impl Explorer {
         let mut view = View3D::default();
         view.field = Field::None;
         view.show_ground = false;
+        view.live.preset = omp::render::live::LivePreset::Raster;
+        view.live_ui = false;
         Explorer {
             source: Source::None,
             is_demo: false,
@@ -1218,18 +1225,39 @@ impl Explorer {
                             if ui.button(RichText::new(lbl).strong()).clicked() {
                                 self.load_opt(opt.clone());
                             }
+                            if !opt_usable(opt) {
+                                ui.label(
+                                    RichText::new("Needs at least 3 evaluated points and 1 objective to fit a GP response surface.")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
                         } else {
                             ui.label(RichText::new("No completed optimization run in this model yet — run one from Case Setup, or click '3D Explorer' in Results → Design Space.").small().weak());
                         }
                     });
                     ui.add_space(6.0);
-                    if ui
-                        .button("Load demo 3D field surrogate")
-                        .on_hover_text("A synthetic heated block: 3D temperature field over three design parameters, with uncertainty growing away from the training region")
-                        .clicked()
-                    {
-                        self.load_field(Box::new(DemoBlock::new()), true);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        if ui
+                            .button("Open ROM file…")
+                            .on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
+                        {
+                            match omp::rom::FieldRom::load(&path) {
+                                Ok(rom) => submit(Box::new(rom)),
+                                Err(e) => self.error = Some(format!("{}: {e}", path.display())),
+                            }
+                        }
+                        if ui
+                            .button("Load demo 3D field surrogate")
+                            .on_hover_text("A synthetic heated block: 3D temperature field over three design parameters, with uncertainty growing away from the training region")
+                            .clicked()
+                        {
+                            self.load_field(Box::new(DemoBlock::new()), true);
+                        }
+                    });
                     if let Some(e) = &self.error {
                         ui.add_space(8.0);
                         ui.colored_label(theme::error(dark), e);
@@ -1247,12 +1275,13 @@ impl Explorer {
             self.load_opt(opt);
         }
         // the model's optimization run: loaded when the explorer is empty, and again whenever a new
-        // run of the model finishes (a field surrogate the user loaded stays)
+        // run of the model finishes (a user-loaded field surrogate stays; the built-in demo yields
+        // to a freshly completed optimization run)
         let sig = active_opt.as_deref().map(opt_sig);
         let fresh = sig != self.seen_active;
         if let Some(opt) = active_opt.as_ref()
             && opt_usable(opt)
-            && (matches!(self.source, Source::None) || (fresh && matches!(self.source, Source::Opt(_))))
+            && (matches!(self.source, Source::None) || (fresh && (matches!(self.source, Source::Opt(_)) || self.is_demo)))
         {
             self.load_opt(opt.clone());
         }
@@ -1265,36 +1294,42 @@ impl Explorer {
         if self.dirty {
             self.update();
         }
-        let avail = ui.available_size();
-        let side_w = 290.0_f32.min((avail.x * 0.42).max(200.0));
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(side_w, avail.y), |ui| {
-                ui.set_width(side_w);
+        egui::Panel::left("rom_explorer_controls")
+            .default_size(290.0)
+            .min_size(220.0)
+            .max_size(460.0)
+            .resizable(true)
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt("rom_explorer_controls_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.controls(ui, active_opt.as_ref()));
             });
-            ui.separator();
-            ui.allocate_ui(Vec2::new(ui.available_width(), avail.y), |ui| {
-                let mut o = DrawOpts::default();
-                if !self.colors.is_empty() && !self.verts.is_empty() && !self.tris.is_empty() {
-                    o.surfaces = vec![(self.verts.clone(), self.tris.clone(), self.colors.clone(), true)];
-                }
-                if let Source::Opt(os) = &self.source {
-                    o.lines3d = os.lines3d.clone();
-                    o.points = os.points3d.clone();
-                    o.overlay = os.overlay.clone();
-                }
-                o.bounds = Some(self.scene_box);
-                let unit = if self.unit.is_empty() { String::new() } else { format!(" [{}]", self.unit) };
-                let lab = if self.shown == Shown::StdDev && self.std.is_some() {
-                    format!("std. dev. of {}{unit}", self.label)
-                } else {
-                    format!("{}{unit}", self.label)
-                };
-                o.legend = Some((lab, self.legend.0, self.legend.1));
-                self.view.show(ui, &[], &self.snap, &o);
-            });
+        // Recompute immediately when controls() moved a slider, changed axes/objective, or switched
+        // source so the 3D surface updates on this same frame with no blank frame or 1-frame lag.
+        if self.dirty {
+            self.update();
+            ui.ctx().request_repaint();
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            let mut o = DrawOpts::default();
+            if !self.colors.is_empty() && !self.verts.is_empty() && !self.tris.is_empty() {
+                o.surfaces = vec![(self.verts.clone(), self.tris.clone(), self.colors.clone(), true)];
+            }
+            if let Source::Opt(os) = &self.source {
+                o.lines3d = os.lines3d.clone();
+                o.points = os.points3d.clone();
+                o.overlay = os.overlay.clone();
+            }
+            o.bounds = Some(self.scene_box);
+            let unit = if self.unit.is_empty() { String::new() } else { format!(" [{}]", self.unit) };
+            let lab = if self.shown == Shown::StdDev && self.std.is_some() {
+                format!("std. dev. of {}{unit}", self.label)
+            } else {
+                format!("{}{unit}", self.label)
+            };
+            o.legend = Some((lab, self.legend.0, self.legend.1));
+            self.view.show(ui, &[], &self.snap, &o);
         });
     }
 }

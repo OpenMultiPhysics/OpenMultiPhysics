@@ -49,6 +49,24 @@ todo_*.md
 TEST_OUTPUT/*
 lbm/tests/reference/*
 
+### Design notes, prototypes and upstream issue drafts (kept local) ###
+/docs/
+
+### AI agent instructions, skills and agent worktrees (kept local) ###
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/.claude/
+/.agents/
+/.codex/
+/.cursor/
+/.cursorrules
+/.gemini/
+/.windsurfrules
+/.github/copilot-instructions.md
+
 ### Release packages ###
 /dist
+/web/dist/
+/render_check/
 !wbm/models/*.obj

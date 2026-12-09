@@ -1,0 +1,53 @@
+//! Thermoset cure kinetics (Kamal–Sourour) and cure-dependent properties.
+//!
+//! * Isothermal n-th order limit (k2 = 0, n = 1.5): α(t) = 1 − [1 − (1 − n) k1 t]^{1/(1−n)}; RK4 must
+//!   match to 1e-8 and show fourth-order convergence (observed order 4.03 between 50 and 100 steps).
+//! * Autocatalytic epoxy (3501-6-like: A1 = 2.1e5 /s, E1 = 60.5 kJ/mol, A2 = 1.5e5 /s, E2 = 58 kJ/mol,
+//!   m = 0.5, n = 1.5) on a 2 K/min ramp to 450 K and hold: α rises monotonically to > 0.95, the rate
+//!   peak lies in the ramp, and the CHILE modulus and chemical shrinkage follow α (Bogetti & Gillespie
+//!   1992): E(α = 0) = E0, E(α = 1) = E∞, ε_sh(1) = (1 − v_sh)^{1/3} − 1.
+//! * Adiabatic exotherm: the temperature rise equals (H_r/c_p) Δα exactly (energy balance).
+
+use omp::pde::solid::cure::{KamalSourour, chile_modulus, dibenedetto_tg, integrate, nth_order_isothermal, shrinkage_strain};
+
+#[test]
+fn solid_cure_kamal_sourour() {
+    let iso = KamalSourour { a1: 1.0e3, e1: 50.0e3, a2: 0.0, e2: 0.0, m: 1.0, n: 1.5, diff_c: 0.0, alpha_c0: 0.0, alpha_ct: 0.0 };
+    let t_k = 420.0;
+    let k1 = iso.rate(0.0, t_k);
+    let t_end = 3.0 / k1;
+    let exact = nth_order_isothermal(k1, 1.5, t_end);
+    let err = |n: usize| (integrate(&iso, &|_| t_k, 0.0, t_end, n, None).last().unwrap().alpha - exact).abs();
+    let (e50, e100) = (err(50), err(100));
+    let order = (e50 / e100).log2();
+    println!("isothermal: α(t_end) = {exact:.10}, RK4 error {e50:.2e} (50) / {e100:.2e} (100), order {order:.2}");
+    assert!(err(2000) < 1e-8 && (order - 4.0).abs() < 0.3);
+
+    let ks = KamalSourour { a1: 2.1e5, e1: 60.5e3, a2: 1.5e5, e2: 58.0e3, m: 0.5, n: 1.5, diff_c: 0.0, alpha_c0: 0.0, alpha_ct: 0.0 };
+    let ramp = |t: f64| (300.0 + 2.0 / 60.0 * t).min(450.0);
+    let t_ramp = 150.0 * 60.0 / 2.0;
+    let hist = integrate(&ks, &ramp, 0.0, t_ramp + 3600.0, 6000, None);
+    assert!(hist.windows(2).all(|w| w[1].alpha >= w[0].alpha), "monotonic cure");
+    let fin = hist.last().unwrap().alpha;
+    let peak = hist.iter().cloned().fold(hist[0], |a, b| if b.rate > a.rate { b } else { a });
+    println!("ramp-hold: final α = {fin:.4}, peak rate {:.3e} 1/s at t = {:.0} s (T = {:.1} K)", peak.rate, peak.t, peak.temp);
+    assert!(fin > 0.95 && peak.t < t_ramp + 600.0);
+    let (e0, einf) = (1.0e6, 3.5e9);
+    assert!((chile_modulus(0.0, e0, einf, 0.1, 0.8, -0.5) - e0).abs() < 1e-9 && (chile_modulus(1.0, e0, einf, 0.1, 0.8, -0.5) - einf).abs() < 1e-3);
+    let mut prev = 0.0f64;
+    for s in &hist {
+        let e = chile_modulus(s.alpha, e0, einf, 0.1, 0.8, 0.0);
+        assert!(e >= prev - 1e-6);
+        prev = e;
+    }
+    assert!((shrinkage_strain(1.0, 0.06) - (0.94f64.cbrt() - 1.0)).abs() < 1e-15);
+    let tg = dibenedetto_tg(fin, 270.0, 480.0, 0.45);
+    assert!(tg > 270.0 && tg < 480.0);
+
+    // adiabatic exotherm: ΔT = (H_r/c_p) Δα
+    let dt_ad = 474.0e3 / 1200.0; // H_r = 474 kJ/kg, c_p = 1200 J/(kg K)
+    let ad = integrate(&ks, &|_| 380.0, 0.0, 1800.0, 20000, Some(dt_ad));
+    let last = ad.last().unwrap();
+    println!("adiabatic: α = {:.4}, T = {:.2} K (380 + {:.2})", last.alpha, last.temp, dt_ad * last.alpha);
+    assert!((last.temp - 380.0 - dt_ad * last.alpha).abs() < 1e-6);
+}

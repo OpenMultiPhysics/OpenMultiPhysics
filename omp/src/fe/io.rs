@@ -1,5 +1,6 @@
 //! Mesh file import: triangle surfaces (STL ASCII/binary, Wavefront OBJ) and volume / shell
-//! meshes (Gmsh .msh v2 and v4 ASCII, Abaqus .inp, TetGen .node/.ele).
+//! meshes (Gmsh .msh v2 and v4 ASCII, Abaqus .inp, VTK legacy ASCII .vtk, VTK XML ASCII .vtu,
+//! TetGen .node/.ele).
 
 use super::geom::V3;
 use super::patch::{MIN_PATCH_AREA_FRACTION, PatchOrigin, segment_triangles};
@@ -292,6 +293,7 @@ pub fn read_points(path: &str) -> Result<Vec<V3>, String> {
 }
 
 /// Reads a volume (or shell) mesh. Supported: Gmsh .msh (v2 / v4 ASCII), Abaqus .inp,
+/// VTK legacy ASCII (.vtk UNSTRUCTURED_GRID), VTK XML ASCII (.vtu UnstructuredGrid), and
 /// TetGen (.node + .ele, given either file). The element type with the highest dimension
 /// present is kept.
 pub fn read_volume_mesh(path: &str) -> Result<Mesh, String> {
@@ -299,15 +301,43 @@ pub fn read_volume_mesh(path: &str) -> Result<Mesh, String> {
     let mesh = if lower.ends_with(".msh") {
         parse_gmsh(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?
     } else if lower.ends_with(".inp") {
-        parse_inp(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?
+        // the deck reader numbers the nodes in order of first use, as the node sets of
+        // `fe::deck::DeckModel` (supports, loads) refer to them; the plain reader is the fallback
+        match super::deck::read(path) {
+            Ok(d) => d.mesh,
+            Err(_) => parse_inp(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?,
+        }
+    } else if lower.ends_with(".vtk") {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+        if head.lines().take(6).any(|l| l.trim().eq_ignore_ascii_case("BINARY")) {
+            return Err(format!("{path}: binary legacy VTK is not supported; export as ASCII .vtk or ASCII .vtu"));
+        }
+        let text = String::from_utf8(bytes).map_err(|e| format!("{path}: invalid UTF-8 (binary VTK is not supported): {e}"))?;
+        parse_vtk(&text)?
+    } else if lower.ends_with(".vtu") {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let head = String::from_utf8_lossy(&e.as_bytes()[..e.as_bytes().len().min(1024)]).to_lowercase();
+                if head.contains("appended") || head.contains("binary") {
+                    return Err(format!("{path}: binary/appended .vtu is not supported; export as ASCII .vtu"));
+                }
+                return Err(format!("{path}: invalid UTF-8: {e}"));
+            }
+        };
+        parse_vtu(&text)?
     } else if lower.ends_with(".node") || lower.ends_with(".ele") {
         let base = path.trim_end_matches(".node").trim_end_matches(".ele");
         parse_tetgen(
             &std::fs::read_to_string(format!("{base}.node")).map_err(|e| format!("{base}.node: {e}"))?,
             &std::fs::read_to_string(format!("{base}.ele")).map_err(|e| format!("{base}.ele: {e}"))?,
         )?
+    } else if super::deck::is_nastran(&lower) {
+        super::nastran::read_mesh(path)?
     } else {
-        return Err(format!("{path}: unsupported volume mesh format (use Gmsh .msh, Abaqus .inp or TetGen .node/.ele)"));
+        return Err(format!("{path}: unsupported volume mesh format (use Gmsh .msh, Abaqus .inp, Nastran .bdf/.nas/.dat, VTK .vtk/.vtu, or TetGen .node/.ele)"));
     };
     Ok(mesh)
 }
@@ -515,6 +545,500 @@ fn parse_tetgen(node: &str, ele: &str) -> Result<Mesh, String> {
     finish(nodes, elems)
 }
 
+/// Maps a VTK cell type code to an OMP element shape. VTK's node ordering for all listed
+/// linear and quadratic cell types matches Chrono / OMP's [`ElemShape`] conventions directly.
+fn vtk_shape(cell_type: u32) -> Option<ElemShape> {
+    Some(match cell_type {
+        3 => ElemShape::Seg2,
+        21 => ElemShape::Seg3,
+        5 => ElemShape::Tri3,
+        22 => ElemShape::Tri6,
+        9 => ElemShape::Quad4,
+        23 => ElemShape::Quad8,
+        10 => ElemShape::Tet4,
+        24 => ElemShape::Tet10,
+        12 => ElemShape::Hex8,
+        25 => ElemShape::Hex20,
+        _ => return None,
+    })
+}
+
+/// Parses a legacy ASCII VTK `UNSTRUCTURED_GRID` (`.vtk`) file (both VTK 4.2 `CELLS` count-prefixed
+/// rows and VTK 5.1 `OFFSETS`/`CONNECTIVITY` sub-blocks).
+pub fn parse_vtk(text: &str) -> Result<Mesh, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Consume the legacy header (comment, title, ASCII/BINARY) line-by-line so arbitrary words in
+    // the title line never collide with VTK section keywords.
+    let mut body_start: Option<usize> = None;
+    let mut saw_header_comment = false;
+    let mut title_skipped = false;
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        offset += raw_line.len();
+        if !saw_header_comment && trimmed.is_empty() {
+            continue;
+        }
+        if !saw_header_comment && trimmed.starts_with('#') {
+            saw_header_comment = true;
+            continue;
+        }
+        if saw_header_comment && !title_skipped {
+            title_skipped = true;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("ASCII") {
+            body_start = Some(offset);
+            break;
+        }
+        if trimmed.eq_ignore_ascii_case("BINARY") {
+            return Err("binary legacy VTK is not supported; export as ASCII .vtk or ASCII .vtu".into());
+        }
+        if !saw_header_comment && !trimmed.is_empty() {
+            // Header without leading `# vtk` comment: treat first non-empty line as title.
+            saw_header_comment = true;
+            title_skipped = true;
+        }
+    }
+    let rest = match body_start {
+        Some(start) => &text[start..],
+        None => return Err("VTK: missing ASCII header declaration".into()),
+    };
+
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut pos = 0usize;
+    fn next_tok<'a>(tokens: &[&'a str], pos: &mut usize, ctx: &str) -> Result<&'a str, String> {
+        let t = tokens.get(*pos).copied().ok_or_else(|| format!("VTK: unexpected end of file while reading {ctx}"))?;
+        *pos += 1;
+        Ok(t)
+    }
+    fn parse_tok<T: std::str::FromStr>(tokens: &[&str], pos: &mut usize, ctx: &str) -> Result<T, String> {
+        let t = tokens.get(*pos).copied().ok_or_else(|| format!("VTK: unexpected end of file while reading {ctx}"))?;
+        *pos += 1;
+        t.parse::<T>().map_err(|_| format!("VTK: invalid token '{t}' while reading {ctx}"))
+    }
+
+    let mut dataset_ok = false;
+    let mut nodes: Vec<V3> = Vec::new();
+    let mut raw_cells: Vec<Vec<u32>> = Vec::new();
+    let mut cell_types: Vec<u32> = Vec::new();
+    let mut seen_cells = false;
+    let mut seen_types = false;
+
+    while pos < tokens.len() {
+        let tok = tokens[pos];
+        pos += 1;
+        if tok.eq_ignore_ascii_case("DATASET") {
+            let kind = next_tok(&tokens, &mut pos, "DATASET type")?;
+            if !kind.eq_ignore_ascii_case("UNSTRUCTURED_GRID") {
+                return Err(format!("VTK: unsupported DATASET '{kind}' (only UNSTRUCTURED_GRID is supported)"));
+            }
+            dataset_ok = true;
+        } else if tok.eq_ignore_ascii_case("POINTS") {
+            let n: usize = parse_tok(&tokens, &mut pos, "POINTS count")?;
+            let _dtype = next_tok(&tokens, &mut pos, "POINTS data type")?;
+            nodes.clear();
+            nodes.reserve(n);
+            for k in 0..n {
+                let x: f64 = parse_tok(&tokens, &mut pos, &format!("point {k} x"))?;
+                let y: f64 = parse_tok(&tokens, &mut pos, &format!("point {k} y"))?;
+                let z: f64 = parse_tok(&tokens, &mut pos, &format!("point {k} z"))?;
+                nodes.push([x, y, z]);
+            }
+        } else if tok.eq_ignore_ascii_case("CELLS") {
+            let a: usize = parse_tok(&tokens, &mut pos, "CELLS count")?;
+            let b: usize = parse_tok(&tokens, &mut pos, "CELLS size")?;
+            raw_cells.clear();
+            if tokens.get(pos).is_some_and(|t| t.eq_ignore_ascii_case("OFFSETS")) {
+                // VTK 5.1 legacy format: CELLS n_offsets n_conn / OFFSETS <type> ... / CONNECTIVITY <type> ...
+                pos += 1;
+                let _off_ty = next_tok(&tokens, &mut pos, "CELLS OFFSETS type")?;
+                let mut offsets = Vec::with_capacity(a);
+                for k in 0..a {
+                    offsets.push(parse_tok::<usize>(&tokens, &mut pos, &format!("CELLS offset {k}"))?);
+                }
+                let conn_kw = next_tok(&tokens, &mut pos, "CELLS CONNECTIVITY keyword")?;
+                if !conn_kw.eq_ignore_ascii_case("CONNECTIVITY") {
+                    return Err(format!("VTK: expected CONNECTIVITY after OFFSETS, found '{conn_kw}'"));
+                }
+                let _conn_ty = next_tok(&tokens, &mut pos, "CELLS CONNECTIVITY type")?;
+                let mut conn = Vec::with_capacity(b);
+                for k in 0..b {
+                    conn.push(parse_tok::<u32>(&tokens, &mut pos, &format!("CELLS connectivity {k}"))?);
+                }
+                for (ci, w) in offsets.windows(2).enumerate() {
+                    if w[0] > w[1] || w[1] > conn.len() {
+                        return Err(format!("VTK: invalid OFFSETS range {}..{} at cell {ci} (connectivity len {})", w[0], w[1], conn.len()));
+                    }
+                    raw_cells.push(conn[w[0]..w[1]].to_vec());
+                }
+            } else {
+                // Standard VTK 4.2 legacy format: a cells, each prefixed by its vertex count k
+                raw_cells.reserve(a);
+                for ci in 0..a {
+                    let k: usize = parse_tok(&tokens, &mut pos, &format!("cell {ci} node count"))?;
+                    let mut cell = Vec::with_capacity(k);
+                    for j in 0..k {
+                        cell.push(parse_tok::<u32>(&tokens, &mut pos, &format!("cell {ci} node {j}"))?);
+                    }
+                    raw_cells.push(cell);
+                }
+            }
+            seen_cells = true;
+        } else if tok.eq_ignore_ascii_case("CELL_TYPES") {
+            let n: usize = parse_tok(&tokens, &mut pos, "CELL_TYPES count")?;
+            cell_types.clear();
+            cell_types.reserve(n);
+            for ci in 0..n {
+                cell_types.push(parse_tok::<u32>(&tokens, &mut pos, &format!("cell type {ci}"))?);
+            }
+            seen_types = true;
+        } else if tok.eq_ignore_ascii_case("POINT_DATA") || tok.eq_ignore_ascii_case("CELL_DATA") {
+            // Geometry and topology always precede data attributes in legacy VTK.
+            break;
+        }
+    }
+
+    if !dataset_ok {
+        return Err("VTK: missing 'DATASET UNSTRUCTURED_GRID' declaration".into());
+    }
+    if nodes.is_empty() {
+        return Err("VTK: mesh has no POINTS".into());
+    }
+    if !seen_cells || !seen_types {
+        return Err("VTK: missing CELLS or CELL_TYPES section".into());
+    }
+    if raw_cells.len() != cell_types.len() {
+        return Err(format!("VTK: CELLS count ({}) does not match CELL_TYPES count ({})", raw_cells.len(), cell_types.len()));
+    }
+
+    let mut elems: Vec<(ElemShape, Vec<u32>)> = Vec::with_capacity(raw_cells.len());
+    for (ci, (cell, &ty)) in raw_cells.into_iter().zip(&cell_types).enumerate() {
+        let Some(shape) = vtk_shape(ty) else { continue };
+        if cell.len() != shape.n_nodes() {
+            return Err(format!("VTK: cell {ci} (type {ty}) has {} nodes, expected {}", cell.len(), shape.n_nodes()));
+        }
+        if let Some(&bad) = cell.iter().find(|&&idx| (idx as usize) >= nodes.len()) {
+            return Err(format!("VTK: cell {ci} references out-of-range point {bad} (n_points = {})", nodes.len()));
+        }
+        elems.push((shape, cell));
+    }
+    finish(nodes, elems)
+}
+
+/// Removes `<!-- ... -->` comments from an XML document.
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses `key="value"` or `key='value'` attributes from the interior of an XML opening tag
+/// (after the tag name).
+fn parse_xml_attrs(s: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i == k_start {
+            break;
+        }
+        let key = s[k_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let val = s[v_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            attrs.push((key, val));
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+                i += 1;
+            }
+            attrs.push((key, s[v_start..i].to_string()));
+        }
+    }
+    attrs
+}
+
+fn xml_attr_ci<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// Finds the end index (`>`) of an XML tag starting at `<` (`start`), ignoring `>` inside quotes.
+fn find_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts all top-level `<tag ...>...</tag>` (or self-closing `<tag .../>`) blocks matching `tag`
+/// (case-insensitive) inside `xml`, returning `(attributes, inner_body)` pairs.
+fn find_xml_blocks<'a>(xml: &'a str, tag: &str) -> Result<Vec<(Vec<(String, String)>, &'a str)>, String> {
+    let bytes = xml.as_bytes();
+    let tag_len = tag.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = xml[i..].find('<') else { break };
+        let open = i + rel;
+        let Some(end) = find_tag_end(xml, open) else {
+            return Err(format!("VTU: unclosed XML tag near offset {open}"));
+        };
+        let inside = &xml[open + 1..end];
+        let trimmed = inside.trim_start();
+        if trimmed.len() >= tag_len
+            && trimmed[..tag_len].eq_ignore_ascii_case(tag)
+            && trimmed.as_bytes().get(tag_len).is_none_or(|b| b.is_ascii_whitespace() || *b == b'/')
+        {
+            let self_closing = inside.trim_end().ends_with('/');
+            let attr_slice = inside.trim_start()[tag_len..].trim_end().trim_end_matches('/');
+            let attrs = parse_xml_attrs(attr_slice);
+            if self_closing {
+                out.push((attrs, ""));
+                i = end + 1;
+                continue;
+            }
+            // Scan forward for the matching `</tag>` while tracking nested `<tag>` elements.
+            let body_start = end + 1;
+            let mut depth = 1usize;
+            let mut j = body_start;
+            let mut close_start = None;
+            while j < bytes.len() {
+                let Some(r2) = xml[j..].find('<') else { break };
+                let t_open = j + r2;
+                let Some(t_end) = find_tag_end(xml, t_open) else {
+                    return Err(format!("VTU: unclosed XML tag inside <{tag}>"));
+                };
+                let t_in = xml[t_open + 1..t_end].trim();
+                if let Some(after_slash) = t_in.strip_prefix('/') {
+                    let cname = after_slash.trim();
+                    if cname.eq_ignore_ascii_case(tag) {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_start = Some((t_open, t_end + 1));
+                            break;
+                        }
+                    }
+                } else if !t_in.starts_with('?') && !t_in.starts_with('!') && !t_in.ends_with('/') {
+                    if t_in.len() >= tag_len
+                        && t_in[..tag_len].eq_ignore_ascii_case(tag)
+                        && t_in.as_bytes().get(tag_len).is_none_or(|b| b.is_ascii_whitespace())
+                    {
+                        depth += 1;
+                    }
+                }
+                j = t_end + 1;
+            }
+            let Some((c_start, next_i)) = close_start else {
+                return Err(format!("VTU: missing closing </{tag}> tag"));
+            };
+            out.push((attrs, &xml[body_start..c_start]));
+            i = next_i;
+        } else {
+            i = end + 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a VTK XML ASCII `UnstructuredGrid` (`.vtu`) file, including files exported by OMP.
+pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let clean = strip_xml_comments(text);
+
+    let vtk_files = find_xml_blocks(&clean, "VTKFile")?;
+    if let Some((attrs, _)) = vtk_files.first()
+        && let Some(ty) = xml_attr_ci(attrs, "type")
+        && !ty.eq_ignore_ascii_case("UnstructuredGrid")
+    {
+        return Err(format!("VTU: unsupported VTKFile type='{ty}' (expected 'UnstructuredGrid')"));
+    }
+
+    let grids = find_xml_blocks(&clean, "UnstructuredGrid")?;
+    if grids.is_empty() {
+        return Err("VTU: missing <UnstructuredGrid> element".into());
+    }
+
+    let mut nodes: Vec<V3> = Vec::new();
+    let mut elems: Vec<(ElemShape, Vec<u32>)> = Vec::new();
+    let mut total_pieces = 0usize;
+
+    for (_, grid_body) in grids {
+        let pieces = find_xml_blocks(grid_body, "Piece")?;
+        for (piece_attrs, piece_body) in pieces {
+            total_pieces += 1;
+            let expected_pts: Option<usize> = xml_attr_ci(&piece_attrs, "NumberOfPoints").and_then(|s| s.parse().ok());
+            let expected_cells: Option<usize> = xml_attr_ci(&piece_attrs, "NumberOfCells").and_then(|s| s.parse().ok());
+
+            let points_blocks = find_xml_blocks(piece_body, "Points")?;
+            let (_, points_body) = points_blocks.first().ok_or("VTU: Piece missing <Points> section")?;
+            let pts_arrays = find_xml_blocks(points_body, "DataArray")?;
+            let (pts_attrs, pts_text) = pts_arrays.first().ok_or("VTU: <Points> missing <DataArray>")?;
+            if let Some(fmt) = xml_attr_ci(pts_attrs, "format")
+                && !fmt.eq_ignore_ascii_case("ascii")
+            {
+                return Err(format!("VTU: unsupported Points format '{fmt}' (only ASCII is supported)"));
+            }
+            if let Some(nc) = xml_attr_ci(pts_attrs, "NumberOfComponents")
+                && nc.trim() != "3"
+            {
+                return Err(format!("VTU: Points NumberOfComponents='{nc}' (expected 3)"));
+            }
+            let coords: Vec<f64> = pts_text
+                .split_whitespace()
+                .enumerate()
+                .map(|(k, s)| s.parse::<f64>().map_err(|_| format!("VTU: invalid Points coordinate '{s}' at index {k}")))
+                .collect::<Result<_, _>>()?;
+            if coords.len() % 3 != 0 {
+                return Err(format!("VTU: Points coordinate count ({}) is not a multiple of 3", coords.len()));
+            }
+            let piece_n_pts = coords.len() / 3;
+            if let Some(ep) = expected_pts
+                && ep != piece_n_pts
+            {
+                return Err(format!("VTU: Piece declares NumberOfPoints={ep}, but found {piece_n_pts}"));
+            }
+            let node_base = nodes.len() as u32;
+            nodes.reserve(piece_n_pts);
+            for chunk in coords.chunks_exact(3) {
+                nodes.push([chunk[0], chunk[1], chunk[2]]);
+            }
+
+            let cells_blocks = find_xml_blocks(piece_body, "Cells")?;
+            let (_, cells_body) = cells_blocks.first().ok_or("VTU: Piece missing <Cells> section")?;
+            let cell_arrays = find_xml_blocks(cells_body, "DataArray")?;
+
+            let mut connectivity: Option<Vec<u32>> = None;
+            let mut offsets: Option<Vec<usize>> = None;
+            let mut types: Option<Vec<u32>> = None;
+
+            for (arr_attrs, arr_text) in cell_arrays {
+                let Some(name) = xml_attr_ci(&arr_attrs, "Name") else { continue };
+                let check_ascii = || -> Result<(), String> {
+                    if let Some(fmt) = xml_attr_ci(&arr_attrs, "format")
+                        && !fmt.eq_ignore_ascii_case("ascii")
+                    {
+                        return Err(format!("VTU: unsupported Cells '{name}' format '{fmt}' (only ASCII is supported)"));
+                    }
+                    Ok(())
+                };
+                if name.eq_ignore_ascii_case("connectivity") {
+                    check_ascii()?;
+                    let v: Vec<u32> = arr_text
+                        .split_whitespace()
+                        .enumerate()
+                        .map(|(k, s)| s.parse::<u32>().map_err(|_| format!("VTU: invalid connectivity '{s}' at index {k}")))
+                        .collect::<Result<_, _>>()?;
+                    connectivity = Some(v);
+                } else if name.eq_ignore_ascii_case("offsets") {
+                    check_ascii()?;
+                    let v: Vec<usize> = arr_text
+                        .split_whitespace()
+                        .enumerate()
+                        .map(|(k, s)| s.parse::<usize>().map_err(|_| format!("VTU: invalid offset '{s}' at index {k}")))
+                        .collect::<Result<_, _>>()?;
+                    offsets = Some(v);
+                } else if name.eq_ignore_ascii_case("types") {
+                    check_ascii()?;
+                    let v: Vec<u32> = arr_text
+                        .split_whitespace()
+                        .enumerate()
+                        .map(|(k, s)| s.parse::<u32>().map_err(|_| format!("VTU: invalid cell type '{s}' at index {k}")))
+                        .collect::<Result<_, _>>()?;
+                    types = Some(v);
+                }
+            }
+
+            let connectivity = connectivity.ok_or("VTU: <Cells> missing 'connectivity' DataArray")?;
+            let offsets = offsets.ok_or("VTU: <Cells> missing 'offsets' DataArray")?;
+            let types = types.ok_or("VTU: <Cells> missing 'types' DataArray")?;
+            if offsets.len() != types.len() {
+                return Err(format!("VTU: offsets length ({}) != types length ({})", offsets.len(), types.len()));
+            }
+            if let Some(ec) = expected_cells
+                && ec != types.len()
+            {
+                return Err(format!("VTU: Piece declares NumberOfCells={ec}, but found {}", types.len()));
+            }
+
+            let mut prev = 0usize;
+            for (ci, (&end, &ty)) in offsets.iter().zip(&types).enumerate() {
+                if end < prev || end > connectivity.len() {
+                    return Err(format!("VTU: invalid offset {end} at cell {ci} (prev={prev}, connectivity len={})", connectivity.len()));
+                }
+                let slice = &connectivity[prev..end];
+                prev = end;
+                let Some(shape) = vtk_shape(ty) else { continue };
+                if slice.len() != shape.n_nodes() {
+                    return Err(format!("VTU: cell {ci} (type {ty}) has {} nodes, expected {}", slice.len(), shape.n_nodes()));
+                }
+                if let Some(&bad) = slice.iter().find(|&&idx| (idx as usize) >= piece_n_pts) {
+                    return Err(format!("VTU: cell {ci} references out-of-range point {bad} (piece n_points = {piece_n_pts})"));
+                }
+                elems.push((shape, slice.iter().map(|&idx| idx + node_base).collect()));
+            }
+        }
+    }
+
+    if total_pieces == 0 {
+        return Err("VTU: <UnstructuredGrid> has no <Piece> elements".into());
+    }
+    if nodes.is_empty() {
+        return Err("VTU: mesh has no points".into());
+    }
+    finish(nodes, elems)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +1143,221 @@ mod tests {
         let (s, info) = patches(&path, 30.0);
         assert!(matches!(s.origin, PatchOrigin::Groups(_)));
         assert_eq!(info.len(), 2);
+    }
+
+    #[test]
+    fn vtk_legacy_tet4_and_mixed_cells() {
+        // One Tet4 plus one boundary Tri3; highest dimension (Tet4) must be selected.
+        let vtk = "\
+# vtk DataFile Version 3.0
+Unit tet with boundary face and POINTS keyword in title
+ASCII
+DATASET UNSTRUCTURED_GRID
+POINTS 4 double
+0 0 0  1 0 0
+0 1 0  0 0 1
+CELLS 2 9
+4 0 1 2 3
+3 0 1 2
+CELL_TYPES 2
+10
+5
+POINT_DATA 4
+SCALARS T float 1
+LOOKUP_TABLE default
+300 301 302 303
+";
+        let path = tmp_file("unit_tet", "vtk", vtk.as_bytes());
+        let m = read_volume_mesh(&path).unwrap();
+        assert_eq!(m.shape, ElemShape::Tet4);
+        assert_eq!(m.nodes.len(), 4);
+        assert_eq!(m.elems.len(), 1);
+        assert_eq!(m.elems[0], vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn vtk_legacy_tet10_hex8_hex20_and_shells() {
+        // Tet10 (type 24)
+        let vtk_tet10 = "\
+# vtk DataFile Version 4.2
+Tet10 mesh
+ASCII
+DATASET UNSTRUCTURED_GRID
+POINTS 10 float
+0 0 0  1 0 0  0 1 0  0 0 1
+0.5 0 0  0.5 0.5 0  0 0.5 0
+0 0 0.5  0.5 0 0.5  0 0.5 0.5
+CELLS 1 11
+10 0 1 2 3 4 5 6 7 8 9
+CELL_TYPES 1
+24
+";
+        let m10 = parse_vtk(vtk_tet10).unwrap();
+        assert_eq!(m10.shape, ElemShape::Tet10);
+        assert_eq!(m10.nodes.len(), 10);
+        assert_eq!(m10.elems[0], vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // Hex8 (type 12)
+        let vtk_hex8 = "\
+# vtk DataFile Version 4.2
+Hex8 mesh
+ASCII
+DATASET UNSTRUCTURED_GRID
+POINTS 8 double
+0 0 0  1 0 0  1 1 0  0 1 0
+0 0 1  1 0 1  1 1 1  0 1 1
+CELLS 1 9
+8 0 1 2 3 4 5 6 7
+CELL_TYPES 1
+12
+";
+        let mh8 = parse_vtk(vtk_hex8).unwrap();
+        assert_eq!(mh8.shape, ElemShape::Hex8);
+        assert_eq!(mh8.nodes.len(), 8);
+        assert_eq!(mh8.elems.len(), 1);
+
+        // Hex20 (type 25)
+        let mut pts = String::new();
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for p in corners {
+            pts.push_str(&format!("{} {} {}\n", p[0], p[1], p[2]));
+        }
+        for &[a, b] in ElemShape::Hex20.mid_edges() {
+            pts.push_str(&format!(
+                "{} {} {}\n",
+                0.5 * (corners[a][0] + corners[b][0]),
+                0.5 * (corners[a][1] + corners[b][1]),
+                0.5 * (corners[a][2] + corners[b][2])
+            ));
+        }
+        let vtk_hex20 = format!(
+            "# vtk DataFile Version 4.2\nHex20\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 20 double\n{pts}\
+             CELLS 1 21\n20 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\nCELL_TYPES 1\n25\n"
+        );
+        let mh20 = parse_vtk(&vtk_hex20).unwrap();
+        assert_eq!(mh20.shape, ElemShape::Hex20);
+        assert_eq!(mh20.nodes.len(), 20);
+        assert_eq!(mh20.elems[0].len(), 20);
+
+        // Quad4 (type 9) and Seg2 (type 3)
+        let vtk_quad = "# vtk DataFile Version 3.0\nQuad\nASCII\nDATASET UNSTRUCTURED_GRID\n\
+                        POINTS 4 float\n0 0 0  1 0 0  1 1 0  0 1 0\nCELLS 1 5\n4 0 1 2 3\nCELL_TYPES 1\n9\n";
+        assert_eq!(parse_vtk(vtk_quad).unwrap().shape, ElemShape::Quad4);
+
+        let vtk_seg = "# vtk DataFile Version 3.0\nBeam\nASCII\nDATASET UNSTRUCTURED_GRID\n\
+                       POINTS 3 float\n0 0 0  1 0 0  2 0 0\nCELLS 2 6\n2 0 1\n2 1 2\nCELL_TYPES 2\n3 3\n";
+        let ms = parse_vtk(vtk_seg).unwrap();
+        assert_eq!(ms.shape, ElemShape::Seg2);
+        assert_eq!(ms.elems.len(), 2);
+    }
+
+    #[test]
+    fn vtk_legacy_v51_offsets_connectivity_and_errors() {
+        let vtk51 = "\
+# vtk DataFile Version 5.1
+VTK 5.1 offsets format
+ASCII
+DATASET UNSTRUCTURED_GRID
+POINTS 4 double
+0 0 0 1 0 0 0 1 0 0 0 1
+CELLS 2 4
+OFFSETS vtktypeint64
+0 4
+CONNECTIVITY vtktypeint64
+0 1 2 3
+CELL_TYPES 1
+10
+";
+        let m = parse_vtk(vtk51).unwrap();
+        assert_eq!(m.shape, ElemShape::Tet4);
+        assert_eq!(m.elems, vec![vec![0, 1, 2, 3]]);
+
+        let bin = "# vtk DataFile Version 4.2\nBin\nBINARY\nDATASET UNSTRUCTURED_GRID\n";
+        assert!(parse_vtk(bin).unwrap_err().contains("binary"));
+        let poly = "# vtk DataFile Version 4.2\nPoly\nASCII\nDATASET POLYDATA\n";
+        assert!(parse_vtk(poly).unwrap_err().contains("UNSTRUCTURED_GRID"));
+    }
+
+    #[test]
+    fn vtu_xml_ascii_roundtrip_and_multipiece() {
+        // Matches OMP's own VTU exporter layout (PointData + CellData + Points + Cells).
+        let vtu = r#"<?xml version="1.0"?>
+<!-- exported by OMP -->
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="8" NumberOfCells="2">
+      <PointData>
+        <DataArray type="Float32" Name="temperature" format="ascii">
+          300 301 302 303 304 305 306 307
+        </DataArray>
+      </PointData>
+      <CellData>
+        <DataArray type="Int32" Name="material" format="ascii">
+          1 1
+        </DataArray>
+      </CellData>
+      <Points>
+        <DataArray type="Float32" NumberOfComponents="3" format="ascii">
+          0 0 0  1 0 0  1 1 0  0 1 0
+          0 0 1  1 0 1  1 1 1  0 1 1
+        </DataArray>
+      </Points>
+      <Cells>
+        <DataArray type="Int32" Name="connectivity" format="ascii">
+          0 1 2 3 4 5 6 7
+          0 1 2
+        </DataArray>
+        <DataArray type="Int32" Name="offsets" format="ascii">
+          8 11
+        </DataArray>
+        <DataArray type="UInt8" Name="types" format="ascii">
+          12 5
+        </DataArray>
+      </Cells>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>
+"#;
+        let path = tmp_file("omp_export", "vtu", vtu.as_bytes());
+        let m = read_volume_mesh(&path).unwrap();
+        assert_eq!(m.shape, ElemShape::Hex8);
+        assert_eq!(m.nodes.len(), 8);
+        assert_eq!(m.elems.len(), 1);
+        assert_eq!(m.elems[0], vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Multi-piece VTU merges pieces with remapped node indices
+        let vtu_multi = r#"<?xml version="1.0"?>
+<VTKFile type='UnstructuredGrid' version='0.1'>
+  <UnstructuredGrid>
+    <Piece NumberOfPoints='3' NumberOfCells='1'>
+      <Points><DataArray type='Float64' NumberOfComponents='3' format='ascii'>0 0 0 1 0 0 0 1 0</DataArray></Points>
+      <Cells>
+        <DataArray type='Int32' Name='connectivity' format='ascii'>0 1 2</DataArray>
+        <DataArray type='Int32' Name='offsets' format='ascii'>3</DataArray>
+        <DataArray type='UInt8' Name='types' format='ascii'>5</DataArray>
+      </Cells>
+    </Piece>
+    <Piece NumberOfPoints='3' NumberOfCells='1'>
+      <Points><DataArray type='Float64' NumberOfComponents='3' format='ascii'>1 0 0 1 1 0 0 1 0</DataArray></Points>
+      <Cells>
+        <DataArray type='Int32' Name='connectivity' format='ascii'>0 1 2</DataArray>
+        <DataArray type='Int32' Name='offsets' format='ascii'>3</DataArray>
+        <DataArray type='UInt8' Name='types' format='ascii'>5</DataArray>
+      </Cells>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>
+"#;
+        let mm = parse_vtu(vtu_multi).unwrap();
+        assert_eq!(mm.shape, ElemShape::Tri3);
+        assert_eq!(mm.elems.len(), 2);
+        assert_eq!(mm.nodes.len(), 6);
+
+        // Binary / appended format rejected cleanly
+        let vtu_bin = r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="1" NumberOfCells="1">
+          <Points><DataArray type="Float32" NumberOfComponents="3" format="binary">AAAA</DataArray></Points>
+          <Cells><DataArray Name="connectivity" format="ascii">0</DataArray><DataArray Name="offsets" format="ascii">1</DataArray><DataArray Name="types" format="ascii">1</DataArray></Cells>
+        </Piece></UnstructuredGrid></VTKFile>"#;
+        assert!(parse_vtu(vtu_bin).unwrap_err().contains("only ASCII"));
     }
 }

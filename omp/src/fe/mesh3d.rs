@@ -19,7 +19,7 @@
 //!   lie on, charts whose staircase outline would put three corners of a face on one edge curve
 //!   get a sheet of hexahedra under them, surface nodes go onto their patch, edge curve or corner,
 //!   and the layer is relaxed by a regularized untangling and smoothing of the corner and Gauss
-//!   point Jacobians (see `hex_pillow` and docs/design/hex_mesher.md). A part that is a single
+//!   point Jacobians (see `hex_pillow`). A part that is a single
 //!   unrotated box gets an exact structured grid.
 //! * Quadratic elements add mid-edge nodes. On the boundary they are placed on the patches shared
 //!   by both end nodes (on the curve for an edge along an edge of the solid); an edge whose

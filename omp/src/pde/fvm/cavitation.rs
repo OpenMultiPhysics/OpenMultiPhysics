@@ -1,0 +1,350 @@
+//! Cavitation mass transfer for homogeneous-mixture (VOF-type) and two-fluid formulations, 2D and
+//! 3D: the Schnerr–Sauer and Zwart–Gerber–Belamri models, and the vapour-fraction transport of a
+//! liquid–vapour mixture on a finite-volume mesh.
+//!
+//! # Mixture equations
+//!
+//! Vapour volume fraction α, phases incompressible, mixture density ρ = α ρ_v + (1 − α) ρ_l,
+//! net evaporation rate ṁ [kg/(m³·s)] (the phase mass balances, as in Schnerr & Sauer 2001; Zwart, Gerber &
+//! Belamri 2004):
+//!
+//! ```text
+//!   ∂(α ρ_v)/∂t + ∇·(α ρ_v u) = ṁ           ∇·u = ṁ (1/ρ_v − 1/ρ_l)
+//! ```
+//!
+//! so that along a material path Dα/Dt = ṁ ρ / (ρ_l ρ_v). This module transports α in that
+//! (non-conservative-in-dilatation) form, ∂α/∂t + ∇·(α u) − α ∇·u = ṁ ρ/(ρ_l ρ_v), which is exact
+//! for any velocity field: with a divergence-free (one-way coupled, incompressible) flow it is the
+//! conservative ∂α/∂t + ∇·(α u) = ṁ ρ/(ρ_l ρ_v); a two-way coupled pressure solver adds
+//! [`MixtureCavitation::continuity_source`] to its continuity equation and uses the mixture density.
+//!
+//! # Mass-transfer models
+//!
+//! Schnerr & Sauer (2001, 4th Int. Conf. Multiphase Flow, New Orleans):
+//! n_b bubbles per unit volume of liquid, α = n_b (4/3)πR³ / (1 + n_b (4/3)πR³), Rayleigh growth
+//! dR/dt = √(2/3 |p_v − p| / ρ_l):
+//!
+//! ```text
+//!   ṁ = ± C (ρ_v ρ_l / ρ) α (1 − α) (3/R) √(2/3 |p_v − p| / ρ_l),   C = C_e (p < p_v), C_c (p > p_v)
+//! ```
+//!
+//! With this ṁ the material derivative is Dα/Dt = 3 α (1 − α) Ṙ/R exactly, the volume fraction of a
+//! bubble cloud of constant n_b whose radii grow at the Rayleigh rate (the verification case).
+//! Evaporation from pure liquid starts from the nucleus fraction α_nuc of radius `r_nuc`.
+//!
+//! Zwart, Gerber & Belamri (2004, 5th Int. Conf. Multiphase Flow, Yokohama), with the values of that
+//! paper R_B = 1 μm, α_nuc = 5·10⁻⁴, F_vap = 50, F_cond = 0.01:
+//!
+//! ```text
+//!   p ≤ p_v:  ṁ =  F_vap 3 α_nuc (1 − α) ρ_v / R_B · √(2/3 (p_v − p)/ρ_l)
+//!   p > p_v:  ṁ = −F_cond 3 α ρ_v / R_B · √(2/3 (p − p_v)/ρ_l)
+//! ```
+//!
+//! The source is linearised with a non-positive implicit part (Patankar 1980, §7.2) so that the
+//! implicit transport keeps 0 ≤ α ≤ 1.
+
+use super::linalg::{LduMatrix, LinearSolver, PBiCgStab, SolverControl};
+use super::mesh::{Mesh, V3};
+use super::ops::{self, Bc, ConvScheme, GradScheme, TimeScheme, Transport};
+
+/// Liquid / vapour properties.
+#[derive(Clone, Copy, Debug)]
+pub struct CavFluid {
+    /// liquid density [kg/m³]
+    pub rho_l: f64,
+    /// vapour density [kg/m³]
+    pub rho_v: f64,
+    /// saturation (vapour) pressure [Pa]
+    pub p_v: f64,
+}
+
+/// Cavitation model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CavModel {
+    /// bubble number density per liquid volume n_b [1/m³] (10¹³ in Schnerr & Sauer 2001), nucleus radius [m],
+    /// evaporation and condensation coefficients (1 in the original model; a condensation coefficient below 1
+    /// damps the collapse rate, an empirical choice of this implementation, default 0.2)
+    SchnerrSauer { n_b: f64, r_nuc: f64, c_evap: f64, c_cond: f64 },
+    /// bubble radius R_B [m], nucleation site fraction, F_vap, F_cond
+    ZwartGerberBelamri { r_b: f64, alpha_nuc: f64, f_vap: f64, f_cond: f64 },
+}
+
+impl CavModel {
+    pub fn schnerr_sauer() -> Self {
+        CavModel::SchnerrSauer { n_b: 1e13, r_nuc: 1e-6, c_evap: 1.0, c_cond: 0.2 }
+    }
+    pub fn zwart_gerber_belamri() -> Self {
+        CavModel::ZwartGerberBelamri { r_b: 1e-6, alpha_nuc: 5e-4, f_vap: 50.0, f_cond: 0.01 }
+    }
+
+    /// Net evaporation rate ṁ [kg/(m³·s)] at vapour fraction α and pressure p [Pa].
+    pub fn rate(&self, fl: &CavFluid, alpha: f64, p: f64) -> f64 {
+        let a = alpha.clamp(0.0, 1.0);
+        let dp = fl.p_v - p;
+        let rdot = (2.0 / 3.0 * dp.abs() / fl.rho_l).sqrt();
+        match *self {
+            CavModel::SchnerrSauer { n_b, r_nuc, c_evap, c_cond } => {
+                let bubble = |a: f64| {
+                    if a <= 0.0 || a >= 1.0 {
+                        return 0.0;
+                    }
+                    let r = (3.0 * a / (4.0 * std::f64::consts::PI * n_b * (1.0 - a))).cbrt();
+                    let rho = a * fl.rho_v + (1.0 - a) * fl.rho_l;
+                    fl.rho_v * fl.rho_l / rho * a * (1.0 - a) * 3.0 / r * rdot
+                };
+                if dp > 0.0 {
+                    let vn = 4.0 / 3.0 * std::f64::consts::PI * r_nuc.powi(3) * n_b;
+                    let a_nuc = vn / (1.0 + vn);
+                    c_evap * bubble(a.max(a_nuc).min(1.0 - 1e-12))
+                } else {
+                    -c_cond * bubble(a)
+                }
+            }
+            CavModel::ZwartGerberBelamri { r_b, alpha_nuc, f_vap, f_cond } => {
+                if dp > 0.0 {
+                    f_vap * 3.0 * alpha_nuc * (1.0 - a) * fl.rho_v / r_b * rdot
+                } else {
+                    -f_cond * 3.0 * a * fl.rho_v / r_b * rdot
+                }
+            }
+        }
+    }
+
+    /// Material rate of the vapour fraction Dα/Dt = ṁ ρ/(ρ_l ρ_v) [1/s].
+    pub fn alpha_rate(&self, fl: &CavFluid, alpha: f64, p: f64) -> f64 {
+        let a = alpha.clamp(0.0, 1.0);
+        let rho = a * fl.rho_v + (1.0 - a) * fl.rho_l;
+        self.rate(fl, a, p) * rho / (fl.rho_l * fl.rho_v)
+    }
+
+    /// Linearised α source S(α) ≈ S_u + S_p α with S_p ≤ 0 about α₀ [1/s].
+    pub fn linearised(&self, fl: &CavFluid, alpha0: f64, p: f64) -> (f64, f64) {
+        let a0 = alpha0.clamp(0.0, 1.0);
+        let s0 = self.alpha_rate(fl, a0, p);
+        let h = 1e-7 + 1e-6 * a0;
+        let (lo, hi) = ((a0 - h).max(0.0), (a0 + h).min(1.0));
+        let ds = if hi > lo { (self.alpha_rate(fl, hi, p) - self.alpha_rate(fl, lo, p)) / (hi - lo) } else { 0.0 };
+        let sp = ds.min(0.0);
+        (s0 - sp * a0, sp)
+    }
+}
+
+/// Vapour fraction of a cloud of n_b bubbles per liquid volume of radius R [m].
+pub fn schnerr_sauer_alpha(n_b: f64, r: f64) -> f64 {
+    let v = n_b * 4.0 / 3.0 * std::f64::consts::PI * r.powi(3);
+    v / (1.0 + v)
+}
+
+/// Cavitation number σ = (p_ref − p_v) / (½ ρ_l U²).
+pub fn cavitation_number(p_ref: f64, p_v: f64, rho_l: f64, u: f64) -> f64 {
+    (p_ref - p_v) / (0.5 * rho_l * u * u).max(1e-300)
+}
+
+/// Vapour-fraction transport of a homogeneous liquid–vapour mixture.
+pub struct MixtureCavitation {
+    pub model: CavModel,
+    pub fluid: CavFluid,
+    /// vapour volume fraction per cell
+    pub alpha: Vec<f64>,
+    pub scheme: ConvScheme,
+    pub solver: Box<dyn LinearSolver>,
+    pub ctrl: SolverControl,
+}
+
+impl MixtureCavitation {
+    pub fn new(mesh: &Mesh, model: CavModel, fluid: CavFluid, alpha0: f64) -> Result<Self, String> {
+        if fluid.rho_l <= 0.0 || fluid.rho_v <= 0.0 || fluid.rho_v >= fluid.rho_l {
+            return Err("cavitation: need 0 < ρ_v < ρ_l".into());
+        }
+        Ok(MixtureCavitation {
+            model,
+            fluid,
+            alpha: vec![alpha0.clamp(0.0, 1.0); mesh.n_cells()],
+            scheme: ConvScheme::Upwind,
+            solver: Box::new(PBiCgStab),
+            ctrl: SolverControl { tol: 1e-14, rel_tol: 0.0, max_iter: 500 },
+        })
+    }
+
+    /// One implicit Euler step Δt [s] of the α equation with the volume fluxes `flux` [m³/s] (all
+    /// faces, out of the owner), cell pressures `p` [Pa] (absolute) and the α boundary conditions
+    /// `bc` (one per boundary face). Returns the largest change of α.
+    pub fn step(&mut self, mesh: &Mesh, flux: &[f64], p: &[f64], bc: &[Bc], dt: f64) -> Result<f64, String> {
+        let nc = mesh.n_cells();
+        let ni = mesh.n_internal;
+        if flux.len() != mesh.n_faces() || p.len() != nc || bc.len() != mesh.n_boundary() {
+            return Err("cavitation: field sizes do not match the mesh".into());
+        }
+        let old = self.alpha.clone();
+        let (_, grad) = ops::grad_and_bvals(mesh, &old, bc, GradScheme::LeastSquares);
+        let gv: Vec<V3> = grad;
+        let mut a = LduMatrix::zeros(nc, ni);
+        let mut b = vec![vec![0.0; nc]];
+        let t = Transport { flux: Some(flux), gamma: None, scheme: self.scheme, bounded: true, nonorth: false };
+        ops::assemble_transport(mesh, &t, &[&old], &[&gv], &[bc], &mut a, &mut b);
+        ops::add_ddt(mesh, dt, TimeScheme::Euler, &[&old], None, &mut a, &mut b);
+        for c in 0..nc {
+            let (su, sp) = self.model.linearised(&self.fluid, old[c], p[c]);
+            let v = mesh.cell_volume[c];
+            a.diag[c] -= sp * v;
+            b[0][c] += su * v;
+        }
+        self.solver.solve(&a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut self.alpha, &self.ctrl);
+        let mut dmax = 0.0f64;
+        for c in 0..nc {
+            if !self.alpha[c].is_finite() {
+                return Err("cavitation: vapour fraction is not finite".into());
+            }
+            self.alpha[c] = self.alpha[c].clamp(0.0, 1.0);
+            dmax = dmax.max((self.alpha[c] - old[c]).abs());
+        }
+        Ok(dmax)
+    }
+
+    /// Mixture density per cell [kg/m³].
+    pub fn mixture_density(&self) -> Vec<f64> {
+        self.alpha.iter().map(|a| a * self.fluid.rho_v + (1.0 - a) * self.fluid.rho_l).collect()
+    }
+
+    /// Net evaporation rate per cell [kg/(m³·s)].
+    pub fn mass_rate(&self, p: &[f64]) -> Vec<f64> {
+        self.alpha.iter().zip(p).map(|(a, pc)| self.model.rate(&self.fluid, *a, *pc)).collect()
+    }
+
+    /// Dilatation ∇·u = ṁ (1/ρ_v − 1/ρ_l) per cell [1/s] for the continuity equation of a two-way
+    /// coupled mixture solver (multiply by V for the volume source [m³/s]).
+    pub fn continuity_source(&self, p: &[f64]) -> Vec<f64> {
+        let k = 1.0 / self.fluid.rho_v - 1.0 / self.fluid.rho_l;
+        self.mass_rate(p).iter().map(|m| m * k).collect()
+    }
+
+    /// Vapour volume Σ α V [m³].
+    pub fn vapour_volume(&self, mesh: &Mesh) -> f64 {
+        self.alpha.iter().zip(&mesh.cell_volume).map(|(a, v)| a * v).sum()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// fvm_flow_2d option: one-way cavitation on the flow solution
+// ------------------------------------------------------------------------------------------------
+
+/// Cavitation models selectable on `fvm_flow_2d`.
+pub const FLOW2D_MODELS: &[&str] = &["None", "Schnerr-Sauer", "Zwart-Gerber-Belamri"];
+const CAV_ON: &[&str] = &["Schnerr-Sauer", "Zwart-Gerber-Belamri"];
+const CAV_SS: &[&str] = &["Schnerr-Sauer"];
+
+/// Attributes of the cavitation option of `fvm_flow_2d` (group `g`).
+pub fn flow2d_params(g: &'static str) -> Vec<crate::library::ParamDef> {
+    use crate::library::{choice, int, num};
+    vec![
+        choice("cavitation", "Cavitation (mixture model, one-way)", g, FLOW2D_MODELS, "None").help(
+            "Vapour volume fraction of a homogeneous liquid-vapour mixture transported with the final flow field, with the Schnerr-Sauer or \
+             Zwart-Gerber-Belamri mass transfer driven by the local absolute pressure (reference pressure + flow pressure) against the vapour \
+             pressure. One-way: the vapour does not change the flow (valid while the vapour fraction stays small). Reports the vapour volume, the \
+             largest vapour fraction, the minimum absolute pressure and the cavitation number.",
+        ),
+        num("p_ref_abs", "Reference (ambient) pressure", g, "Pa", 101_325.0).when("cavitation", CAV_ON).help("Added to the flow pressure (which is relative to the outlet pressure attribute) to give the absolute pressure."),
+        num("p_vap", "Vapour pressure p_v", g, "Pa", 2339.0).when("cavitation", CAV_ON).help("Water at 20 °C: 2339 Pa."),
+        num("rho_vap", "Vapour density ρ_v", g, "kg/m³", 0.0173).when("cavitation", CAV_ON),
+        num("cav_nb", "Bubble number density n_b", g, "1/m³", 1e13).when("cavitation", CAV_SS).help("Bubbles per unit liquid volume (Schnerr-Sauer default 10¹³)."),
+        num("cav_rb", "Nucleus / bubble radius", g, "m", 1e-6).when("cavitation", CAV_ON),
+        int("cav_steps", "Vapour transport steps", g, 400).when("cavitation", CAV_ON).help(
+            "Implicit pseudo-time steps of the vapour transport over four flow-through times of the domain (more steps: smaller time step).",
+        ),
+    ]
+}
+
+fn flow2d_model(p: &crate::assemble::P) -> Result<Option<(CavModel, CavFluid)>, String> {
+    let m = p.choice("cavitation");
+    let ix = FLOW2D_MODELS.iter().position(|x| *x == m.as_str()).unwrap_or(0);
+    if ix == 0 {
+        return Ok(None);
+    }
+    let rb = p.num("cav_rb")?;
+    let model = if ix == 1 {
+        CavModel::SchnerrSauer { n_b: p.num("cav_nb")?, r_nuc: rb, c_evap: 1.0, c_cond: 0.2 }
+    } else {
+        CavModel::ZwartGerberBelamri { r_b: rb, alpha_nuc: 5e-4, f_vap: 50.0, f_cond: 0.01 }
+    };
+    Ok(Some((model, CavFluid { rho_l: p.num("rho")?, rho_v: p.num("rho_vap")?, p_v: p.num("p_vap")? })))
+}
+
+/// Model checks of the cavitation option.
+pub fn flow2d_validate(p: &crate::assemble::P, c: &crate::model::Component, out: &mut Vec<crate::validate::Issue>) {
+    let err = |out: &mut Vec<crate::validate::Issue>, msg: String| out.push(crate::validate::Issue { error: true, comp: Some(c.id), conn: None, msg });
+    match flow2d_model(p) {
+        Ok(None) => {}
+        Ok(Some((m, fl))) => {
+            if !(fl.rho_v > 0.0 && fl.rho_v < fl.rho_l) {
+                err(out, "cavitation: the vapour density must be positive and below the liquid density".into());
+            }
+            if !(fl.p_v > 0.0) {
+                err(out, "cavitation: the vapour pressure must be positive".into());
+            }
+            let ok = match m {
+                CavModel::SchnerrSauer { n_b, r_nuc, .. } => n_b > 0.0 && r_nuc > 0.0,
+                CavModel::ZwartGerberBelamri { r_b, .. } => r_b > 0.0,
+            };
+            if !ok {
+                err(out, "cavitation: the bubble number density and radius must be positive".into());
+            }
+            if p.int("cav_steps").unwrap_or(0) < 1 {
+                err(out, "cavitation: at least one vapour transport step".into());
+            }
+        }
+        Err(e) => err(out, e),
+    }
+}
+
+/// One-way cavitation on the final flow field of `fvm_flow_2d`: vapour transport over four
+/// flow-through times (implicit pseudo-time), metrics of the component. Does nothing when off.
+pub fn flow2d_post(p: &crate::assemble::P, sv: &super::solver::FlowSolver, res: &mut crate::run::CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let Some((model, fl)) = flow2d_model(p)? else {
+        return Ok(());
+    };
+    let name = p.comp.name.clone();
+    let mesh = &sv.mesh;
+    let ni = mesh.n_internal;
+    let p_ref = p.num("p_ref_abs")?;
+    let p_abs: Vec<f64> = sv.pressure().iter().map(|v| v + p_ref).collect();
+    // inflow faces carry pure liquid, others zero gradient
+    let bc: Vec<Bc> = (0..mesh.n_boundary()).map(|i| if sv.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) }).collect();
+    // flow-through time: domain size / largest cell speed
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for x in &mesh.points {
+        for k in 0..2 {
+            lo[k] = lo[k].min(x[k]);
+            hi[k] = hi[k].max(x[k]);
+        }
+    }
+    let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+    let umax = sv.speed().iter().copied().fold(0.0, f64::max).max(1e-12);
+    let steps = p.int("cav_steps")?.max(1) as usize;
+    let dt = 4.0 * size / umax / steps as f64;
+    let mut m = MixtureCavitation::new(mesh, model, fl, 0.0)?;
+    let mut change = 0.0;
+    for _ in 0..steps {
+        change = m.step(mesh, &sv.f.phi, &p_abs, &bc, dt)?;
+    }
+    let vol = m.vapour_volume(mesh);
+    let amax = m.alpha.iter().copied().fold(0.0, f64::max);
+    let pmin = p_abs.iter().copied().fold(f64::INFINITY, f64::min);
+    let u_in: f64 = p.num("u_in").unwrap_or(0.0).abs();
+    let push = |res: &mut crate::run::CaseResult, n: &str, v: f64, u: &str| res.metrics.push((name.clone(), n.to_string(), v, u.to_string()));
+    push(res, "vapour volume (cavitation)", vol, "m³");
+    push(res, "max vapour fraction (cavitation)", amax, "-");
+    push(res, "minimum absolute pressure", pmin, "Pa");
+    if u_in > 0.0 {
+        let sigma = (p_ref + p.num("p_out").unwrap_or(0.0) - fl.p_v) / (0.5 * fl.rho_l * u_in * u_in);
+        push(res, "cavitation number σ (outlet, inlet velocity)", sigma, "-");
+    }
+    log(format!(
+        "{name}: cavitation ({}) — vapour volume {vol:.4e} m³, max α_v {amax:.4}, p_min {pmin:.1} Pa (p_v {} Pa), last change of α {change:.1e}",
+        p.choice("cavitation"),
+        fl.p_v
+    ));
+    if amax > 0.1 {
+        log(format!("{name}: warning: vapour fraction above 0.1 — the one-way coupling no longer holds (the vapour would change the flow)"));
+    }
+    Ok(())
+}

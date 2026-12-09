@@ -1,5 +1,9 @@
 //! Finite elements (beams, shells, solids, modal, FEA contact and peridynamics) integration tests.
 
+mod arclength_snap_through_truss;
+mod bolt_pretension_joint_diagram;
+mod buckling_euler_column;
+mod cms_stress_recovery_cantilever;
 #[path = "../common/mod.rs"]
 mod common;
 
@@ -36,20 +40,31 @@ mod fe_section_forces;
 mod fe_static_matches_damped_transient;
 mod fea_contact_no_energy_gain;
 mod fea_contact_settles;
+mod fea_deck_apply_matches_beam;
+mod fea_laminate_clt_and_plasticity;
+mod fea_laminate_strip_matches_clt;
 mod frequency_response_cantilever;
 mod hanging_cable_catenary;
 mod hex_mesh_thick_cylinder_lame;
+mod j2_plastic_bar_uniaxial;
+mod material_library_feeds_solid_physics;
 mod modal_effective_mass;
 mod modal_effective_mass_reduced;
+mod modal_generalized_mass_cantilever;
 mod modal_reduction_unsupported_and_iga;
 mod modal_requests;
+mod mooney_rivlin_strip_uniaxial;
 mod multiphysics_gravity;
+mod nastran_cantilever_import;
 mod node_face_tie_axial_stack;
+mod ogden_treloar_uniaxial;
 mod peri_implicit_bonds_force_linearized_euler;
 mod peri_liquid_pressure_stiffness_default;
 mod plate_uniform_pressure;
 mod prestressed_beam_modes;
 mod rayleigh_damping_decay;
+mod rbe2_cantilever_rigid_end;
+mod rbe3_cantilever_matches_nodal_load;
 mod reissner_plate_bending_stress;
 mod shaft_torsion_twist;
 mod shell_cantilever_tip_load;
@@ -62,3 +77,4 @@ mod support_reaction_sign;
 mod support_reaction_sign_roller;
 mod thick_cylinder_lame;
 mod timoshenko_deep_beam;
+mod visual_mesh_line_radius;

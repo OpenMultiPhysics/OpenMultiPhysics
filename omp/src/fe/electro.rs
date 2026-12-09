@@ -1,5 +1,4 @@
-//! Electrostatics and electro-quasistatics of scalar-field parts (Tetra 4_P), see
-//! `docs/design/electrostatics.md`.
+//! Electrostatics and electro-quasistatics of scalar-field parts (Tetra 4_P).
 //!
 //! Chrono solves the potential (`ChElementTetraCorot_4_P` with `ChContinuumElectrostatics`, or
 //! `ChContinuumConductiveDielectric` for leaky dielectrics whose relaxation time ε/σ varies between
@@ -24,6 +23,8 @@ pub const EPS0: f64 = 8.8541878128e-12;
 
 /// Relative residual of the conjugate-gradient solves.
 const PCG_TOL: f64 = 1e-10;
+/// Node count at or above which `Core::solve` uses CG + smoothed-aggregation AMG instead of Jacobi-PCG.
+const AMG_MIN_NODES: usize = 20_000;
 /// Largest number of electrodes for which the full capacitance matrix is extracted.
 const MAX_PORTS: usize = 16;
 /// Static analysis of a conductive part with insulating regions: the regularizing share of the permittivity
@@ -158,6 +159,9 @@ impl Core {
     /// Solves K x = f on the free rows, x holding the imposed values on the `fixed` rows (Jacobi-preconditioned
     /// conjugate gradients). Returns the iteration count.
     pub fn solve(&self, k: &[f64], fixed: &[bool], f: &[f64], x: &mut [f64]) -> Result<usize, String> {
+        if self.n >= AMG_MIN_NODES {
+            return self.solve_amg(k, fixed, f, x);
+        }
         let n = self.n;
         let mut r = vec![0.0; n];
         self.mul(k, x, &mut r);
@@ -206,6 +210,45 @@ impl Core {
             }
         }
         Err(format!("the potential solve did not converge in {max_it} iterations"))
+    }
+
+    /// Same contract as `solve` (tolerance `PCG_TOL` times the initial free-row residual, values of the `fixed`
+    /// rows taken from `x`, returns the iteration count), with CG preconditioned by smoothed-aggregation AMG
+    /// (`crate::pde`). Fixed rows and columns are eliminated symmetrically so CG and AMG apply.
+    pub fn solve_amg(&self, k: &[f64], fixed: &[bool], f: &[f64], x: &mut [f64]) -> Result<usize, String> {
+        use crate::pde::{Amg, AmgOptions, CsrMatrix, SolverOptions, cg};
+        let n = self.n;
+        let mut r = vec![0.0; n];
+        self.mul(k, x, &mut r);
+        let r0 = (0..n).filter(|&i| !fixed[i]).map(|i| (f[i] - r[i]).powi(2)).sum::<f64>().sqrt();
+        if r0 == 0.0 {
+            return Ok(0);
+        }
+        let mut vals = k.to_vec();
+        let mut b = f.to_vec();
+        for i in 0..n {
+            for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                let j = self.col[p] as usize;
+                if fixed[i] {
+                    vals[p] = if i == j { 1.0 } else { 0.0 };
+                } else if fixed[j] {
+                    b[i] -= vals[p] * x[j];
+                    vals[p] = 0.0;
+                }
+            }
+            if fixed[i] {
+                b[i] = x[i];
+            }
+        }
+        let a = CsrMatrix::new(n, n, self.row_ptr.clone(), self.col.iter().map(|&c| c as usize).collect(), vals)?;
+        let amg = Amg::new(&a, &AmgOptions::default())
+            .map_err(|e| format!("the potential problem is singular (does every region touch an electrode?): {e}"))?;
+        let opts = SolverOptions { rtol: 0.0, atol: PCG_TOL * r0, max_iter: 10 * n + 100, ..Default::default() };
+        let s = cg(&a, &b, x, &amg, &opts);
+        if !s.converged {
+            return Err(format!("the potential solve did not converge: {:?} after {} iterations", s.reason, s.iterations));
+        }
+        Ok(s.iterations)
     }
 
     /// Field E = −∇V per element [V/m].
@@ -298,7 +341,7 @@ pub fn rate_table(g: &FnSpec, t_end: f64, dt: f64) -> Vec<[f64; 2]> {
 
 // =================================================================================================== part description
 
-/// How a part is solved (see the design note, section 3).
+/// How a part is solved, by the distribution of its conductivity σ and permittivity ε.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
     /// σ = 0 everywhere: Poisson problem with the free charge as given.
@@ -556,7 +599,7 @@ struct State {
     prev: Option<(f64, Vec<f64>)>,
 }
 
-/// Port model for the circuit coupling (design note, section 4.5).
+/// Port model for the circuit coupling.
 #[derive(Clone, Debug)]
 pub struct Port {
     pub electrodes: Vec<Electrode>,
@@ -578,7 +621,7 @@ pub struct Port {
     pub gmin: f64,
 }
 
-/// One relaxation mode of the circuit port of a conductive part (design note, section 4.5): the admittance term
+/// One relaxation mode of the circuit port of a conductive part: the admittance term
 /// (f fᵀ / λ) s / (s + λ), i.e. a series R-C branch of capacitance f fᵀ / λ² and time constant 1/λ seen through the
 /// electrode weights f (Σ_k f_k = 0: the mode moves charge between the electrodes).
 #[derive(Clone, Debug)]
@@ -649,7 +692,7 @@ fn sym_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
     ((0..n).map(|i| a[i][i]).collect(), v)
 }
 
-/// Reduced-order circuit port of a conductive part (design note, section 4.5). With the electrostatic unit-potential
+/// Reduced-order circuit port of a conductive part. With the electrostatic unit-potential
 /// solutions X (columns `xs`, the instantaneous response), the free-node relaxation w of the field obeys
 /// K_ε ẇ + K_σ w = −F u with F = (K_σ X) on the free rows, and the port admittance is
 ///     Y(s) = s C_inst + G_∞ − Fᵀ (K_σ + s K_ε)⁻¹ F,   C_inst = Xᵀ K_ε X,   G_∞ = Xᵀ K_σ X.
@@ -1593,7 +1636,7 @@ mod tests {
             let (_, _, _, q) = solve(&nodes, &tets, eps, &[sa, sb], &[1.0, 0.0], 0.0);
             errs.push(q[0] / exact - 1.0);
         }
-        // prototype (docs/design/prototypes/electrostatics/t2_coax.py): +2.132e-2, +5.274e-3
+        // errors of an independent implementation of the same discretisation: +2.132e-2, +5.274e-3
         assert!((errs[0] - 2.132e-2).abs() < 2e-4 && (errs[1] - 5.274e-3).abs() < 1e-4, "{errs:?}");
         assert!(((errs[0] / errs[1]).log2() - 2.0).abs() < 0.1);
     }
@@ -1682,7 +1725,7 @@ mod tests {
     #[test]
     fn uniform_relaxation_keeps_the_port_a_parallel_rc() {
         // backward Euler of K_ε dV/dt + K_σ V = 0 (q-formulation) on a slab with an initial charge and a ramped
-        // electrode: the electrode current equals C dV/dt + G V (design note, section 4.5)
+        // electrode: the electrode current equals C dV/dt + G V
         let (d, a, eps, sig) = (0.01, 0.004, 3.0 * EPS0, 3e-11);
         let tau = eps / sig;
         let n = 8;
@@ -1739,7 +1782,7 @@ mod tests {
     fn two_layer_port_has_one_maxwell_wagner_mode() {
         // insulating layer (ε1) in series with a leaky layer (ε2, σ2), equal thicknesses on a node plane: the reduced
         // port has one mode, τ = (ε1 d2 + ε2 d1)/(σ2 d1), and the instantaneous and relaxed capacitances of the
-        // layered capacitor (prototype port_rom.py, check 1)
+        // layered capacitor (independent implementation of the same reduction)
         let (d, a) = (0.02, 0.005);
         let (e1, e2, s2) = (2.0 * EPS0, 6.0 * EPS0, 1e-10);
         let n = 8;

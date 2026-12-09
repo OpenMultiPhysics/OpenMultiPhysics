@@ -8,16 +8,32 @@
 //! * [`select`] — tangent-chain and surface-patch selection of connection areas
 //! * [`patch`] — surface patches of imported solids (B-rep faces, groups, smooth regions)
 //! * [`cache`] — per-key lazily computed caches
+//! * [`quality`] — element quality metrics and histograms (aspect ratio, skewness, orthogonal quality, Jacobian, ...)
+//! * [`sizing`], [`amr`] — curvature / proximity / singularity size fields, Rivara bisection and error indicators
+//! * [`inflation`], [`sweep`] — boundary-layer prism / quad layers and swept hexahedral meshes
+//! * [`periodic`], [`vtopo`] — periodic face matching and virtual topology (merged faces)
+//! * [`meshops`] — the options of the above stored with the mesh settings and applied to a finished mesh
 
+pub mod abaqus;
+pub mod amr;
 pub mod cache;
+pub mod deck;
 pub mod electro;
 pub mod geom;
+pub mod inflation;
 pub mod io;
 pub mod mesh1d;
 pub mod mesh2d;
 pub mod mesh3d;
+pub mod meshops;
+pub mod nastran;
 pub mod patch;
+pub mod periodic;
+pub mod quality;
 pub mod select;
+pub mod sizing;
+pub mod sweep;
+pub mod vtopo;
 
 pub use patch::{PatchInfo, PatchOrigin, SurfKind};
 pub use select::{CadFaceId, DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE, IMPORT_PATCH_BASE, Picked, SelCache, SurfaceGraph, WHOLE_PATCH_COVER};
@@ -601,7 +617,12 @@ impl Mesh {
     }
 
     pub fn stats(&self) -> String {
-        format!("{} nodes, {} elements ({:?}), {} boundary facets", self.nodes.len(), self.elems.len(), self.shape, self.bfaces.len())
+        let base = format!("{} nodes, {} elements ({:?}), {} boundary facets", self.nodes.len(), self.elems.len(), self.shape, self.bfaces.len());
+        // quality line for the run log (skipped for very large meshes: see `quality_report` for the full report)
+        if self.elems.is_empty() || self.elems.len() > 300_000 || quality::CellKind::of(self.shape).is_none() {
+            return base;
+        }
+        format!("{base}; {}", quality::mesh_report(self).summary_line())
     }
 
     /// Region ID of element `ei` (defaults to 0 when `elem_region` is empty/unpopulated).
@@ -1094,9 +1115,40 @@ fn mesh_cache() -> &'static cache::KeyedOnce<Arc<Mesh>> {
     CACHE.get_or_init(|| cache::KeyedOnce::new(64))
 }
 
-/// Key of the mesh cache: geometry and settings.
+fn fe_import_stamps(features: &[Feature]) -> Vec<(String, u64, u64, u32)> {
+    let mut out = Vec::new();
+    for f in features {
+        let p = match &f.shape {
+            Shape::SurfaceMesh { path, .. }
+            | Shape::VolumeMesh { path, .. }
+            | Shape::ShellMesh { path, .. }
+            | Shape::PointsFile { path, .. }
+                if !path.is_empty() =>
+            {
+                path
+            }
+            _ => continue,
+        };
+        let (len, s, ns) = std::fs::metadata(p)
+            .map(|m| {
+                let (s, ns) = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                (m.len(), s, ns)
+            })
+            .unwrap_or((u64::MAX, 0, 0));
+        out.push((p.clone(), len, s, ns));
+    }
+    out
+}
+
+/// Key of the mesh cache: geometry, external import timestamps, and settings.
 pub fn mesh_key(part: &FePart, p: &MeshParams) -> String {
-    format!("{}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), p)
+    let stamps = fe_import_stamps(&part.features);
+    format!("{}|{:?}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), stamps, p)
 }
 
 /// The mesh of a part if [`mesh`] has computed it already, without meshing or waiting (for a

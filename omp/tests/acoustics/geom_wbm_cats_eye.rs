@@ -1,11 +1,11 @@
-//! Cat's eye scattering (Bergen §4.3.4) via a Step 1 boolean `GeometryAsset`:
+//! Cat's eye scattering (cf. B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 4.3.4) via a Step 1 boolean `GeometryAsset`:
 //! Rigid sphere of radius 0.5 m centered at the origin minus octant box [0, 0.6]^3
 //! (`Sphere` + `Subtract Box`), bound directly to `ac_obstacle` with zero `ac_cutout` components,
 //! coupled to an unbounded 3D hybrid FE–WB `ac_domain` (truncation radius 1.0 m, FE core
 //! half-extent 0.56 m, h = 0.05 m, 4 layers), incident plane wave along (-1, -1, -1), and
 //! probes at (1.2, 1.2, 1.2) and (-1.2, -1.2, -1.2) over 20..400 Hz (6 frequencies).
 //!
-//! Reference: Bergen §4.3.4 / `wbm::examples` (`cats_eye`), compared at all 6 frequencies within
+//! Reference: Bergen 2010, sec. 4.3.4, and `wbm::examples` (`cats_eye`), compared at all 6 frequencies within
 //! 0.05 dB (solver tolerance from parallel sparse/WBM summation order, matching
 //! `map_built_wbm_models_match_the_originals`).
 
@@ -130,7 +130,7 @@ fn geom_wbm_cats_eye() {
     assert_eq!(got.len(), 2, "expected 2 microphone SPL spectra");
     assert_eq!(got.len(), expected.len());
 
-    // Bergen §4.3.4 / wbm::examples::cats_eye SPL tolerance (0.05 dB for parallel WBM summation)
+    // Bergen 2010, sec. 4.3.4 / wbm::examples::cats_eye SPL tolerance (0.05 dB for parallel WBM summation)
     let tol_db = 0.05;
     for (g, e) in got.iter().zip(&expected) {
         assert_eq!(g.0, e.0);

@@ -1,5 +1,5 @@
 //! Sparse direct solution of the complex symmetric FE matrix of the hybrid FE–WB method
-//! (Bergen eq. 7.19–7.22): A X = R for the n + 1 right-hand sides [C_FE-WB | f_FE].
+//! (Bergen 2010, eq. 7.19–7.22): A X = R for the n + 1 right-hand sides [C_FE-WB | f_FE].
 //!
 //! Backends (environment variable `WBM_SPARSE` = `faer` | `accelerate` | `pardiso` overrides
 //! the default, which is the first available of Pardiso, Accelerate, faer):

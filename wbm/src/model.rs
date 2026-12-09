@@ -39,7 +39,7 @@ impl Fluid {
 ///
 /// Sign conventions: `Velocity::vn` is the normal velocity of the wall *into the fluid*
 /// (positive = the wall pushes the fluid). `Impedance::z` is the normal impedance
-/// `p / v_n` with `v_n` the fluid particle velocity *into the wall* (thesis eq. 2.4).
+/// `p / v_n` with `v_n` the fluid particle velocity *into the wall* (Pluymers 2006, eq. 2.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Bc {
@@ -88,14 +88,14 @@ pub struct Exterior {
     pub radius: f64,
     #[serde(default)]
     pub faces: Vec<Face>,
-    /// Semi-unbounded subdomain (Bergen ch. 5): the region only occupies the side
+    /// Semi-unbounded subdomain (Bergen 2010, ch. 5): the region only occupies the side
     /// `half · (y − baffle) ≥ 0` (2D) / `half · (z − baffle) ≥ 0` (3D) of the rigid baffle
     /// plane, which must pass through `center`. Only baffle-symmetric wave functions are used.
     #[serde(default)]
     pub half: Option<f64>,
     /// Unbounded subdomains of the same group share one unbounded region: the pressure
     /// there is the superposition of all their outgoing expansions (multi-level WBM,
-    /// Bergen ch. 6). Different groups describe disjoint regions (e.g. both sides of a baffle).
+    /// Bergen 2010, ch. 6). Different groups describe disjoint regions (e.g. both sides of a baffle).
     #[serde(default)]
     pub group: usize,
     /// Whether the incident plane wave is present in this unbounded region.
@@ -211,7 +211,7 @@ pub struct Model {
     pub exteriors: Vec<Exterior>,
     #[serde(default)]
     pub baffle: Option<Baffle>,
-    /// Finite element region of a hybrid FE–WB model (3D, Bergen ch. 7).
+    /// Finite element region of a hybrid FE–WB model (3D, Bergen 2010, ch. 7).
     #[serde(default)]
     pub fe: Option<crate::fe::FeSpec>,
     #[serde(default)]

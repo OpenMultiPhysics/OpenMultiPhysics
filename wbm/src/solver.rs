@@ -1,4 +1,4 @@
-//! Construction and solution of the wave model (thesis §3.2.3–3.2.5, §5.2.3, A.2.5) and
+//! Construction and solution of the wave model (Pluymers 2006, §3.2.3–3.2.5, §5.2.3, A.2.5) and
 //! post-processing of the resulting pressure expansions.
 //!
 //! For every subdomain `α` the boundary and continuity residuals are orthogonalised with
@@ -44,14 +44,14 @@ const ZERO: C64 = C64 { re: 0.0, im: 0.0 };
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub freq: f64,
-    /// Truncation factor `N` of the bounded wave function sets (thesis eq. 4.5).
+    /// Truncation factor `N` of the bounded wave function sets (Pluymers 2006, eq. 4.5).
     pub n_trunc: f64,
     /// Truncation factor for the unbounded set (`n_max ≈ N_ext k R`).
     pub n_ext: f64,
     /// Minimum order of the unbounded set.
     pub min_ext_order: usize,
     /// Minimum upper bound of the integers `w_i` of the bounded sets (low-frequency floor,
-    /// see the remark at the end of thesis §4.2.2).
+    /// see the remark at the end of Pluymers 2006, §4.2.2).
     pub w_min: usize,
     /// Geometric resolution factor `f_geo`: the truncation wave number of a bounded
     /// subdomain is `max(N k, f_geo π / h)` with `h` its smallest boundary feature (an
@@ -204,7 +204,7 @@ pub fn source_field(src: &crate::model::Source, x: V3, k: C64, rho: f64, omega: 
 }
 
 /// Evaluate `f` at `x` and, when a baffle is present, add its mirror image `f(Rx)` (with
-/// mirrored gradient) so that the rigid baffle condition is satisfied (Bergen fig. 5.4).
+/// mirrored gradient) so that the rigid baffle condition is satisfied (Bergen 2010, fig. 5.4).
 fn with_mirror(prep: &Prepared, x: V3, f: impl Fn(V3) -> (C64, [C64; 3])) -> (C64, [C64; 3]) {
     let (mut p, mut g) = f(x);
     if let Some(xm) = prep.mirror(x) {
@@ -380,7 +380,7 @@ fn face_contribution(ctx: &Ctx, face: &PFace, density: f64, par: Par) -> FaceCon
     let one = C64::new(1.0, 0.0);
     match &face.bc {
         Bc::Rigid | Bc::Velocity { .. } => {
-            // thesis convention: v̄_n along the outward normal of the fluid
+            // convention of Pluymers (2006): v̄_n along the outward normal of the fluid
             let vbar = match &face.bc {
                 Bc::Velocity { vn } => -*vn,
                 _ => ZERO,
@@ -489,7 +489,7 @@ fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par) -> FeCou
         }
     }
     let ni = nodes.len();
-    // WB rows: pressure continuity weighted with ∂Φ/∂n (Bergen eq. 7.9, 7.17, 7.18)
+    // WB rows: pressure continuity weighted with ∂Φ/∂n (Bergen 2010, eq. 7.9, 7.17, 7.18)
     let mut blocks = Vec::new();
     for (c, ev) in &side.trial {
         blocks.push((e, *c, wtx(&side.test().dn, &w, &ev.phi, one, par)));
@@ -610,7 +610,7 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
     }
     drop(contribs);
 
-    // Hybrid FE-WB: condense the FE unknowns (Bergen eq. 7.19-7.22).
+    // Hybrid FE-WB: condense the FE unknowns (Bergen 2010, eq. 7.19-7.22).
     let mut fe_x: Option<Mat<C64>> = None;
     let mut fe_ndof = 0;
     if let (Some(mesh), Some(cp)) = (&prep.fe, &coupling) {
@@ -1168,7 +1168,7 @@ impl Solution {
 
     /// Boundary/continuity error indicator along all faces: for each sample point the
     /// normalised residual (pressure residuals relative to the reference level, velocity
-    /// residuals multiplied by `ρc`). Useful to judge WBM convergence (thesis §3.3).
+    /// residuals multiplied by `ρc`). Useful to judge WBM convergence (Pluymers 2006, §3.3).
     pub fn boundary_errors(&self, samples_per_face: usize) -> Vec<(usize, V3, f64)> {
         let zc = self.c * self.rho;
         let g = J / (self.rho * self.omega);

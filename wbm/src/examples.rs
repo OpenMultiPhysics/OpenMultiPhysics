@@ -25,9 +25,9 @@ pub fn all() -> Vec<Example> {
         Example { id: "resonator2d", category: "2D scattering", title: "Helmholtz resonator scatterer", build: resonator2d },
         Example { id: "sonic_crystal", category: "2D scattering", title: "Sonic crystal (3×3 rod array)", build: sonic_crystal },
         Example { id: "barrier", category: "2D radiation", title: "Noise barrier with line source", build: barrier },
-        Example { id: "bassreflex", category: "2D radiation", title: "Bass-reflex loudspeaker (thesis §6.4)", build: bassreflex },
+        Example { id: "bassreflex", category: "2D radiation", title: "Bass-reflex loudspeaker", build: bassreflex },
         Example { id: "pulsating_cyl", category: "2D radiation", title: "Pulsating cylinder (exact reference)", build: pulsating_cyl },
-        Example { id: "car2d", category: "2D interior", title: "2D car-like cavity (thesis §4.3)", build: car2d },
+        Example { id: "car2d", category: "2D interior", title: "2D car-like cavity", build: car2d },
         Example { id: "duct2d", category: "2D interior", title: "Anechoic duct (exact reference)", build: duct2d },
         Example { id: "sphere_rigid", category: "3D scattering", title: "Rigid sphere (exact reference)", build: sphere_rigid },
         Example { id: "sphere_soft", category: "3D scattering", title: "Sound-soft sphere (exact reference)", build: sphere_soft },
@@ -36,20 +36,20 @@ pub fn all() -> Vec<Example> {
         Example { id: "pulsating_sphere", category: "3D radiation", title: "Pulsating sphere (exact reference)", build: pulsating_sphere },
         Example { id: "room", category: "3D interior", title: "Room with absorbing wall", build: room },
         Example { id: "two_rooms", category: "3D interior", title: "Two rooms coupled by a doorway", build: two_rooms },
-        Example { id: "cavity3d", category: "3D interior", title: "Non-convex 3D cavity (thesis §5.3)", build: cavity3d },
-        Example { id: "c_shape", category: "2D scattering", title: "C-shaped scatterer (Bergen §4.3.2)", build: c_shape },
-        Example { id: "impedance_sphere", category: "3D scattering", title: "Impedance sphere (exact, Bergen §4.3.3)", build: impedance_sphere },
-        Example { id: "ml_transparent", category: "Multi-level WBM", title: "Cylinder + transparent level (exact, Bergen §6.3.1)", build: ml_transparent },
+        Example { id: "cavity3d", category: "3D interior", title: "Non-convex 3D cavity", build: cavity3d },
+        Example { id: "c_shape", category: "2D scattering", title: "C-shaped scatterer", build: c_shape },
+        Example { id: "impedance_sphere", category: "3D scattering", title: "Impedance sphere (exact reference)", build: impedance_sphere },
+        Example { id: "ml_transparent", category: "Multi-level WBM", title: "Cylinder + transparent level (exact reference)", build: ml_transparent },
         Example { id: "ml_crystal", category: "Multi-level WBM", title: "Sonic crystal: 5×5 rigid cylinders", build: ml_crystal },
         Example { id: "ml_squares", category: "Multi-level WBM", title: "Two square cylinders, one level each", build: ml_squares },
         Example { id: "ml_spheres", category: "Multi-level WBM", title: "Three rigid spheres (3D)", build: ml_spheres },
-        Example { id: "piston_baffle", category: "Semi-unbounded", title: "Piston in a rigid baffle (exact, Bergen §5.2.1)", build: piston_baffle },
-        Example { id: "hemisphere_baffle", category: "Semi-unbounded", title: "Hemisphere on a baffle (exact, Bergen §5.2.2)", build: hemisphere_baffle },
-        Example { id: "slit_baffle", category: "Semi-unbounded", title: "Diffraction through a slit in a baffle (Bergen §5.2.3)", build: slit_baffle },
-        Example { id: "outdoor_barrier", category: "Semi-unbounded", title: "Outdoor noise barrier on rigid ground (Bergen §5.2.4)", build: outdoor_barrier },
+        Example { id: "piston_baffle", category: "Semi-unbounded", title: "Piston in a rigid baffle (exact reference)", build: piston_baffle },
+        Example { id: "hemisphere_baffle", category: "Semi-unbounded", title: "Hemisphere on a baffle (exact reference)", build: hemisphere_baffle },
+        Example { id: "slit_baffle", category: "Semi-unbounded", title: "Diffraction through a slit in a baffle", build: slit_baffle },
+        Example { id: "outdoor_barrier", category: "Semi-unbounded", title: "Outdoor noise barrier on rigid ground", build: outdoor_barrier },
         Example { id: "engine_block", category: "Hybrid FE–WB (meshed 3D)", title: "Engine block radiation", build: engine_block },
         Example { id: "gearbox", category: "Hybrid FE–WB (meshed 3D)", title: "Ribbed gearbox housing", build: gearbox },
-        Example { id: "cats_eye", category: "Hybrid FE–WB (meshed 3D)", title: "Cat's eye scattering (Bergen §4.3.4)", build: cats_eye },
+        Example { id: "cats_eye", category: "Hybrid FE–WB (meshed 3D)", title: "Cat's eye scattering", build: cats_eye },
         Example { id: "fe_sphere", category: "Hybrid FE–WB (meshed 3D)", title: "Rigid sphere via FE–WB (exact reference)", build: fe_sphere },
         Example { id: "fe_monopole", category: "Hybrid FE–WB (meshed 3D)", title: "Monopole inside the FE region (exact reference)", build: fe_monopole },
     ]
@@ -97,7 +97,7 @@ fn cyl(bc: Bc, soft: bool) -> Model {
     let mut m = base(
         if soft { "Sound-soft cylinder" } else { "Rigid cylinder" },
         "Plane wave (1 Pa, travelling in +x) scattered by an infinitely long circular cylinder of radius 0.5 m. \
-         The unbounded wave functions (Hankel functions, thesis eq. 6.8) are defined on a truncation circle that \
+         The unbounded wave functions (Hankel functions, Pluymers 2006, eq. 6.8) are defined on a truncation circle that \
          coincides with the cylinder surface, so the boundary condition is applied directly on it. \
          The exact modal-series solution is available for validation.",
         Dim::Two,
@@ -125,7 +125,7 @@ fn square_rigid() -> Model {
         "Rigid square cylinder",
         "Plane wave scattering by a rigid square cylinder (0.6 m side), incident at 30°. The region between \
          the obstacle and a circular truncation curve (R = 0.6 m) is partitioned into convex sector \
-         subdomains (thesis fig. 6.8) coupled with the impedance coupling of chapter 5; outside the circle \
+         subdomains (Pluymers 2006, fig. 6.8) coupled with the impedance coupling of chapter 5; outside the circle \
          Hankel wave functions satisfy the Sommerfeld condition exactly.",
         Dim::Two,
     );
@@ -227,7 +227,7 @@ fn barrier() -> Model {
         "Noise barrier",
         "A line source 0.5 m behind a thin rigid barrier (0.1 m × 1.4 m). The shadow zone behind the \
          barrier and the diffraction over its edges are clearly visible. The source lies in one of the sector \
-         subdomains, where its free-field solution is added as a particular solution (thesis eq. A.15).",
+         subdomains, where its free-field solution is added as a particular solution (Pluymers 2006, eq. A.15).",
         Dim::Two,
     );
     let wall = Poly2::uniform(rect(-0.05, -0.7, 0.05, 0.7), Bc::Rigid);
@@ -243,7 +243,7 @@ fn barrier() -> Model {
 fn bassreflex() -> Model {
     let mut m = base(
         "Bass-reflex loudspeaker",
-        "2D bass-reflex loudspeaker after thesis §6.4 (fig. 6.27): a closed cabinet (250 × 400 mm, 12 mm \
+        "2D bass-reflex loudspeaker after Pluymers 2006, §6.4 (fig. 6.27): a closed cabinet (250 × 400 mm, 12 mm \
          walls) with a membrane in the front panel (modelled as a rigid piston vibrating with 1 mm/s) and a \
          reflex port (25 mm × 100 mm channel) along the cabinet floor. The cabinet air and the port form a \
          Helmholtz resonator: near the port tuning frequency the port radiates strongly and in phase with the \
@@ -306,7 +306,7 @@ fn pulsating_cyl() -> Model {
 fn car2d() -> Model {
     let mut m = base(
         "2D car-like cavity",
-        "The 2D car-like cavity of thesis §4.3 (fig. 4.1): air-filled, excited by a 1 m/s normal velocity \
+        "The 2D car-like cavity of Pluymers 2006, §4.3 (fig. 4.1): air-filled, excited by a 1 m/s normal velocity \
          on the fire wall (left vertical wall), with an absorbing roof (Z = 441 − 1241j Pa·s/m). The \
          non-convex cavity is partitioned automatically into convex subdomains. The probe p1 corresponds \
          to the driver's ear.",
@@ -353,7 +353,7 @@ fn sphere(bc: Bc, soft: bool) -> Model {
     let mut m = base(
         if soft { "Sound-soft sphere" } else { "Rigid sphere" },
         "Plane wave (1 Pa, travelling in +x) scattered by a sphere of radius 0.5 m. The outgoing spherical \
-         wave functions h_n(kr) P_n^m(cosθ)·{cos,sin}(mφ) — the 3D counterpart of the thesis' Hankel set — are \
+         wave functions h_n(kr) P_n^m(cosθ)·{cos,sin}(mφ) — the 3D counterpart of the Hankel set of Pluymers (2006) — are \
          defined on a truncation sphere coinciding with the scatterer. Exact solution available.",
         Dim::Three,
     );
@@ -463,10 +463,10 @@ fn two_rooms() -> Model {
 
 fn cavity3d() -> Model {
     let mut m = base(
-        "Non-convex 3D cavity (thesis §5.3)",
-        "The simply shaped, non-convex 3D cavity of thesis fig. 5.2 / table 5.1, built from three convex \
+        "Non-convex 3D cavity",
+        "The simply shaped, non-convex 3D cavity of Pluymers 2006, fig. 5.2 / table 5.1, built from three convex \
          hexahedral subdomains coupled with impedance coupling. A unit-amplitude monopole at point 17 excites \
-         the cavity; point 18 is the response point. The damped variant of the thesis uses c = 340 + 6.8j m/s \
+         the cavity; point 18 is the response point. The damped variant of Pluymers (2006) uses c = 340 + 6.8j m/s \
          and an absorbing panel (1–4–8–5) with Z = 441 − 1241j Pa·s/m.",
         Dim::Three,
     );
@@ -523,7 +523,7 @@ fn cavity3d() -> Model {
 fn c_shape() -> Model {
     let mut m = base(
         "C-shaped scatterer",
-        "Plane wave scattering by a rigid C-shaped object (Bergen §4.3.2): a thick circular ring (outer radius \
+        "Plane wave scattering by a rigid C-shaped object (Bergen 2010, §4.3.2): a thick circular ring (outer radius \
          0.5 m, inner radius 0.35 m) with a 60° opening facing the incident wave. The cavity inside the C \
          resonates; the non-convex fluid region inside the truncation circle is partitioned automatically.",
         Dim::Two,
@@ -556,7 +556,7 @@ fn impedance_sphere() -> Model {
     let mut m = base(
         "Impedance sphere",
         "Plane wave scattering by a sphere (radius 0.5 m) with a locally reacting surface impedance Z = 2ρc \
-         (Bergen §4.3.3). The impedance condition is applied directly on the truncation sphere of the unbounded \
+         (Bergen 2010, §4.3.3). The impedance condition is applied directly on the truncation sphere of the unbounded \
          subdomain. Exact solution available.",
         Dim::Three,
     );
@@ -571,7 +571,7 @@ fn impedance_sphere() -> Model {
 fn ml_transparent() -> Model {
     let mut m = base(
         "Multi-level: cylinder + transparent level",
-        "Validation of the multi-level WBM (Bergen §6.3.1): a rigid cylinder (radius 0.5 m, level 1) and an \
+        "Validation of the multi-level WBM (Bergen 2010, §6.3.1): a rigid cylinder (radius 0.5 m, level 1) and an \
          acoustically transparent disc (radius 0.4 m at x = 1.5 m, level 2) modelled with one bounded subdomain. \
          Each level has its own truncation circle; outside both, the pressure is the superposition of the two \
          outgoing expansions. The transparent level must not disturb the exact rigid-cylinder solution.",
@@ -595,7 +595,7 @@ fn ml_crystal() -> Model {
         "A 5×5 square array of rigid cylinders (radius 5 cm, lattice constant 15 cm). With the multi-level WBM \
          every cylinder is its own level: an unbounded subdomain whose truncation circle coincides with the \
          cylinder surface. No bounded partitioning of the space between the scatterers is needed — the field there \
-         is the superposition of 25 outgoing expansions (Bergen ch. 6). The first band gap lies around \
+         is the superposition of 25 outgoing expansions (Bergen 2010, ch. 6). The first band gap lies around \
          c/(2a) ≈ 1130 Hz: compare the probe behind the crystal (P0) with a frequency sweep.",
         Dim::Two,
     );
@@ -620,7 +620,7 @@ fn ml_squares() -> Model {
         "Multi-level: two square cylinders",
         "Two rigid square cylinders far apart. Each is modelled in its own level: sector subdomains between the \
          square and a truncation circle around it, plus the outgoing expansion of that level. A single truncation \
-         circle around both would need a much larger bounded region and many more wave functions (Bergen §6.1).",
+         circle around both would need a much larger bounded region and many more wave functions (Bergen 2010, §6.1).",
         Dim::Two,
     );
     let mut subs = Vec::new();
@@ -643,7 +643,7 @@ fn ml_squares() -> Model {
 fn ml_spheres() -> Model {
     let mut m = base(
         "Multi-level: three rigid spheres",
-        "Plane wave scattering by three rigid spheres (radius 0.3 m) at the corners of a triangle (Bergen §6.3.3). \
+        "Plane wave scattering by three rigid spheres (radius 0.3 m) at the corners of a triangle (Bergen 2010, §6.3.3). \
          Each sphere is a level with its own spherical truncation; the multiple-scattering field between them is \
          the superposition of three outgoing spherical expansions.",
         Dim::Three,
@@ -664,7 +664,7 @@ fn ml_spheres() -> Model {
 fn piston_baffle() -> Model {
     let mut m = base(
         "Piston in a rigid baffle",
-        "A 1 m wide piston vibrating with 1 m/s in an infinite rigid baffle y = 0 (Bergen §5.2.1). The half disc \
+        "A 1 m wide piston vibrating with 1 m/s in an infinite rigid baffle y = 0 (Bergen 2010, §5.2.1). The half disc \
          inside the truncation semicircle is one bounded subdomain; outside it, the semi-unbounded subdomain uses \
          only the baffle-symmetric Hankel functions H_n(kr)cos(nθ), which satisfy the rigid baffle condition \
          exactly. The exact solution follows from the Rayleigh integral.",
@@ -694,7 +694,7 @@ fn hemisphere_baffle() -> Model {
     let a = 0.5;
     let mut m = base(
         "Rigid hemisphere on a baffle",
-        "Oblique plane wave scattering by a rigid hemisphere (radius 0.5 m) on a rigid baffle z = 0 (Bergen \
+        "Oblique plane wave scattering by a rigid hemisphere (radius 0.5 m) on a rigid baffle z = 0 (Bergen 2010, \
          §5.2.2). The semi-unbounded subdomain uses the spherical wave functions with n + m even, which are \
          symmetric about the baffle; the incident wave is complemented by its reflection on the baffle. Exact \
          solution by the image method.",
@@ -715,7 +715,7 @@ fn hemisphere_baffle() -> Model {
 fn slit_baffle() -> Model {
     let mut m = base(
         "Slit in a rigid baffle",
-        "A plane wave hits an infinitely thin rigid baffle (y = 0) with a 0.6 m wide slit (Bergen §5.2.3). Two \
+        "A plane wave hits an infinitely thin rigid baffle (y = 0) with a 0.6 m wide slit (Bergen 2010, §5.2.3). Two \
          semi-unbounded subdomains — one on each side of the baffle, in separate level groups — are coupled \
          through a bounded disc filling the slit. The incident and reflected waves exist only on the illuminated \
          side; the transmitted field shows the diffraction pattern of the slit.",
@@ -748,7 +748,7 @@ fn outdoor_barrier() -> Model {
     let mut m = base(
         "Outdoor noise barrier",
         "Outdoor sound propagation over a 1.5 m high, 10 cm thick noise barrier standing on rigid ground \
-         (Bergen §5.2.4). A line source 1.5 m in front of the barrier, 0.3 m above the ground, radiates into the \
+         (Bergen 2010, §5.2.4). A line source 1.5 m in front of the barrier, 0.3 m above the ground, radiates into the \
          half-space; its image in the ground is added automatically. Three convex subdomains (in front of, \
          above and behind the barrier) fill the semicircular truncation; outside it a semi-unbounded subdomain \
          takes over. Note the shadow zone behind the barrier and the ground interference pattern.",
@@ -840,7 +840,7 @@ fn engine_block() -> Model {
          patches: block, head, valve cover, oil pan, timing cover, pulley, bell housing, intake plenum and runners, \
          exhaust manifold, alternator). Predefined boundary conditions: the oil pan vibrates with 1 mm/s, the valve \
          cover with 0.5 mm/s (+90°) and the timing cover with 0.3 mm/s (−60°); all other surfaces are rigid. \
-         Hybrid FE–WB method (Bergen ch. 7): the complex geometry is meshed with ~20 000 hexahedral finite \
+         Hybrid FE–WB method (Bergen 2010, ch. 7): the complex geometry is meshed with ~20 000 hexahedral finite \
          elements up to a truncation sphere of radius 0.64 m, outside of which an outgoing spherical wave \
          expansion represents the unbounded field exactly. Edit the patch boundary conditions in the Model tab.",
         spec,
@@ -898,7 +898,7 @@ fn cats_eye() -> Model {
     };
     let mut m = hybrid(
         "Cat's eye",
-        "The \"cat's eye\" benchmark (Bergen §4.3.4): a rigid sphere of radius 0.5 m with one octant removed, hit by \
+        "The \"cat's eye\" benchmark (Bergen 2010, §4.3.4): a rigid sphere of radius 0.5 m with one octant removed, hit by \
          a plane wave travelling into the open octant. The re-entrant corner acts as a retro-reflector. The \
          non-convex geometry is meshed with finite elements (CSG: sphere minus box) and coupled to the unbounded \
          spherical wave expansion.",

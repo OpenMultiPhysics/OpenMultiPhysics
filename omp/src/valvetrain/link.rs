@@ -6,6 +6,7 @@
 use super::cam::{Family, Follower, Lobe, Profile};
 use super::defs::{is_vt, GENERATED};
 use super::engine::{Act, CamRt, Ch, Hla, Hyd, Law, Link, Node, Runtime, Shaft, Src, ValveRt, BINS};
+use super::viz::{placement_quat, CamViz, Face, Part, PartKind, Viz, N_BASE};
 use crate::assemble::{Ctx, Probe, P};
 use crate::chrono::Sim;
 use crate::model::{Component, FnSpec, Project, StudyKind};
@@ -56,6 +57,9 @@ pub struct VtRt {
     /// largest force of every pushrod link relative to its buckling load: (component, link)
     rods: Vec<(String, usize)>,
     saved_rpm: HashMap<String, FnSpec>,
+    /// result channel (index into `Runtime::out`) of every value the 3D drawing reads each frame, valve after valve
+    /// (usize::MAX: no such channel, the value is 0); see `viz_values`
+    viz_slots: Vec<usize>,
 }
 
 struct CamInfo {
@@ -698,6 +702,89 @@ fn cam_profile(p: &P) -> Result<Profile, String> {
     }
 }
 
+/// Drawing data of the valves of the valvetrain (one `Visual::Valvetrain` per valve, side by side along the camshaft
+/// axis) and the result channels each of them reads every frame (the values `VtRt::viz_values` records).
+fn build_viz(project: &Project, case: usize, rt: &Runtime, cam_of: &HashMap<u32, usize>, node_of: &HashMap<u32, NodeInfo>, valve_of: &HashMap<u32, usize>) -> (Vec<crate::assemble::Visual>, Vec<usize>) {
+    let wires = Wires::of(project);
+    let chan = |f: &dyn Fn(&Ch) -> bool| rt.chans.iter().position(|c| f(&c.3)).unwrap_or(usize::MAX);
+    // attribute given in mm, as metres
+    let attr = |c: &Component, key: &str, def: f64| P { comp: c, project, case }.num(key).map(|v| v * 1e-3).unwrap_or(def);
+    let mut visuals = vec![];
+    let mut slots: Vec<usize> = vec![];
+    let mut y = 0.0;
+    for c in project.components.iter().filter(|c| c.kind == "vt_valve") {
+        let Some(&vi) = valve_of.get(&c.id) else { continue };
+        let valve = &rt.valves[vi];
+        let head_d = attr(c, "diameter", 0.036).max(1e-3);
+        // values: cam angle, cam lift, valve lift, then the lifts of the parts
+        let mut idx = vec![usize::MAX, usize::MAX, chan(&|k| matches!(k, Ch::ValveLift(i) if *i == vi))];
+        let mut cam = None;
+        let mut parts: Vec<Part> = vec![];
+        // largest value [mm] of each of them, for the bounds of the drawing; a camless valve has no known stroke here: a
+        // quarter of the head diameter, the lift at which the curtain area equals the seat area
+        let mut stroke = vec![0.0, 0.0, if valve.cam.is_some() { valve.lift_nom * 1e3 } else { 0.25 * head_d * 1e3 }];
+        let mut cam_peak = 0.0;
+        if let (Some(ci), Ok((cam_id, elems))) = (valve.cam, trace(project, &wires, c.id, "in")) {
+            idx[0] = chan(&|k| matches!(k, Ch::CamAngle(i) if *i == ci));
+            idx[1] = chan(&|k| matches!(k, Ch::CamLift(i) if *i == ci));
+            if let Some(cc) = project.comp(cam_id).filter(|_| cam_of.contains_key(&cam_id)) {
+                // contact face: the part after the cam, when it has one
+                let face = elems
+                    .first()
+                    .and_then(|id| project.comp(*id))
+                    .filter(|e| crate::library::def(&e.kind).is_some_and(|d| d.param("face").is_some()))
+                    .and_then(|e| follower_of(&P { comp: e, project, case }).ok());
+                let (face, face_r) = match face {
+                    Some(Follower::Roller { r }) => (Face::Roller, r),
+                    Some(Follower::Flat { r_face } | Follower::Mushroom { r_face, .. }) => (Face::Flat, r_face),
+                    None => (Face::Flat, 0.016),
+                };
+                let prof = &rt.cams[ci].profile;
+                cam_peak = prof.h.iter().cloned().fold(0.0, f64::max) * 1e3;
+                stroke[1] = cam_peak;
+                cam = Some(CamViz::from_samples(&cc.name, attr(cc, "base_r", 0.016), attr(cc, "width", 0.012), face, face_r, &prof.h, &prof.v));
+            }
+            for eid in &elems {
+                let Some(ec) = project.comp(*eid) else { continue };
+                let mut part = match ec.kind.as_str() {
+                    "vt_tappet" => Part { kind: PartKind::Tappet, lift: None, dims: [0.0; 2] },
+                    "vt_rocker" => Part { kind: PartKind::Rocker, lift: None, dims: [attr(ec, "l_in", 0.025), attr(ec, "l_out", 0.038)] },
+                    "vt_pushrod" => Part { kind: PartKind::Pushrod, lift: None, dims: [attr(ec, "length", 0.2), attr(ec, "diameter", 0.008)] },
+                    "vt_hydraulic" => Part { kind: PartKind::Hydraulic, lift: None, dims: [0.0; 2] },
+                    _ => continue,
+                };
+                // tappets and rockers are lumped parts with a lift of their own; pushrods and hydraulic links follow
+                if let Some(ni) = node_of.get(eid).map(|n| chan(&|k| matches!(k, Ch::NodeLift(j) if *j == n.node))).filter(|k| *k != usize::MAX) {
+                    part.lift = Some(idx.len());
+                    idx.push(ni);
+                    // lift of the part in its own coordinate: the cam lift through the ratios of the chain up to it
+                    let r: f64 = node_of.get(eid).and_then(|n| valve.chain.iter().position(|c| c.0 == n.node)).map_or(1.0, |j| valve.chain[..=j].iter().map(|c| c.1).product());
+                    stroke.push(cam_peak * r);
+                }
+                parts.push(part);
+            }
+        }
+        let width = cam.as_ref().map_or(0.0, |c| c.width);
+        // placement: the given seat position, or (at the origin) the valves side by side along the camshaft axis, clear
+        // of the spring coils and of the cam
+        let vp = P { comp: c, project, case };
+        let pos = vp.vec3("pos").unwrap_or([0.0; 3]);
+        let quat = placement_quat(vp.vec3("axis").unwrap_or([0.0, 0.0, 1.0]), vp.num("roll").unwrap_or(0.0));
+        let origin = if pos == [0.0; 3] {
+            let o = crate::assemble::qrot(quat, [0.0, y, 0.0]);
+            y += (2.6 * head_d).max(4.0 * width);
+            o
+        } else {
+            pos
+        };
+        let viz = Viz { slot: slots.len(), n_values: idx.len(), origin, quat, head_d, springs: valve.spring_links.len().min(3) as u8, cam, parts, lo: [0.0; 3], hi: [0.0; 3] }.finish(&stroke);
+        debug_assert!(viz.n_values >= N_BASE);
+        slots.extend(idx);
+        visuals.push(crate::assemble::Visual::Valvetrain { comp: c.id, name: c.name.clone(), viz: Arc::new(viz) });
+    }
+    (visuals, slots)
+}
+
 /// Builds the valvetrain; None without `vt_*` components.
 pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>) -> Result<Option<VtRt>, String> {
     if !project.components.iter().any(|c| is_vt(&c.kind)) {
@@ -855,7 +942,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         }
     }
     rt.chans = chans;
-    let mut vt = VtRt { rt, drives, couples, buf: Arc::new(Mutex::new(vec![])), gas: vec![], valve_of, cam_info, springs, rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect(), saved_rpm: HashMap::new() };
+    let (viz_visuals, viz_slots) = build_viz(project, case, &rt, &cam_of, &node_of, &valve_of);
+    cx.visuals.extend(viz_visuals);
+    let mut vt = VtRt { rt, drives, couples, buf: Arc::new(Mutex::new(vec![])), gas: vec![], valve_of, cam_info, springs, rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect(), saved_rpm: HashMap::new(), viz_slots };
     vt.rt.prepare();
     vt.feed(&mut cx.sim, 1e-3);
     vt.rt.init_state();
@@ -901,6 +990,13 @@ impl VtRt {
                 }
             }
         }
+    }
+
+    /// Values the 3D drawing reads in this frame (`Snapshot::scalars`): for each valve visual, in the order of the
+    /// visuals, the cam angle [deg], the cam lift [mm], the valve lift [mm] and the lifts [mm] of its followers, as the
+    /// result channels of the same step.
+    pub fn viz_values(&self) -> Vec<f64> {
+        self.viz_slots.iter().map(|&i| self.rt.out.get(i).copied().unwrap_or(0.0)).collect()
     }
 
     /// Sets the shaft states of the engine from the Chrono shafts (or the speed functions).

@@ -489,7 +489,7 @@ impl WbmApp {
         ui.label(RichText::new("Wave model").strong());
         changed |= ui
             .add(egui::Slider::new(&mut self.n_trunc, 0.5..=6.0).step_by(0.25).text("truncation N"))
-            .on_hover_text("Frequency dependent truncation factor (thesis §4.2.2): wave functions with wave numbers up to N·k are retained.")
+            .on_hover_text("Frequency dependent truncation factor (Pluymers 2006, §4.2.2): wave functions with wave numbers up to N·k are retained.")
             .changed();
         egui::CollapsingHeader::new("Advanced settings").default_open(false).show(ui, |ui| {
             changed |= ui
@@ -507,7 +507,7 @@ impl WbmApp {
             changed |= ui.add(egui::Slider::new(&mut self.min_ext, 1..=60).text("min. exterior order")).changed();
             changed |= ui
                 .add(egui::Slider::new(&mut self.z_int, 0.1..=10.0).logarithmic(true).text("Z_int / ρc"))
-                .on_hover_text("Impedance coupling factor of the subdomain interface conditions (thesis ch. 5).")
+                .on_hover_text("Impedance coupling factor of the subdomain interface conditions (Pluymers 2006, ch. 5).")
                 .changed();
             changed |= ui.add(egui::Slider::new(&mut self.quad, 0.5..=3.0).step_by(0.25).text("quadrature density")).changed();
             ui.horizontal(|ui| {

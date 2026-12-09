@@ -1,11 +1,14 @@
 //! Rigid-body mechanics, joints, shafts, gears, bushings, springs and hydraulics integration tests.
 
+mod bearing_ball_rotor_load_zone;
+mod bearing_journal_ocvirk;
 #[path = "../common/mod.rs"]
 mod common;
 
 mod added_inertia_frequency_shift;
 mod applied_torque_inertia_energy;
 mod belt_pulley_ratio;
+mod body_given_mass_inertia_com_at_centroid;
 mod brake_stopping_time;
 mod bushing_damping_decay;
 mod bushing_mate_twist_torque;
@@ -30,6 +33,9 @@ mod hht_pendulum_constraint_reaction;
 mod housing_reaction_angular_momentum;
 mod hydraulic_cylinder_hold;
 mod hydro_added_mass_oscillator;
+mod hydro_sensor_validation_messages;
+mod hydro_sphere_regular_wave_elevation;
+mod hydro_wave_velocity_airy;
 mod joint_auto_location;
 mod joint_constraint_violation;
 mod joint_limits;
@@ -48,6 +54,7 @@ mod rev_sph_link_invariants;
 mod rev_trans_reduced_pendulum;
 mod rsda_damped_oscillation;
 mod screw_joint_lead;
+mod sensors_imu_gps_spring_mass;
 mod shaft_body_reaction_sign;
 mod shaft_body_trans_force_energy;
 mod shaft_body_trans_gear_ratio;
@@ -61,3 +68,5 @@ mod torsion_spring_phase_vi;
 mod torsional_damper_decay;
 mod torsional_modes_match_eigenvalues;
 mod vi_solver_joint_chain;
+mod visual_link_rest_length;
+mod visual_rsda_bushing_screw_glyphs;

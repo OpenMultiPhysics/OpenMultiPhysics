@@ -2,7 +2,7 @@
 //! hydraulic lost-motion links, valves, springs and camless actuators.
 
 use super::cam::{Family, Lobe};
-use crate::library::{boolean, choice, func, int, interface, num, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
+use crate::library::{boolean, choice, func, int, interface, num, vec3, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
 use crate::model::FnSpec;
 use std::f64::consts::PI;
 
@@ -223,6 +223,9 @@ pub fn defs() -> Vec<CompDef> {
                 num("k_seat", "Seat stiffness", "Seat", "N/mm", 1.0e5).help("Contact stiffness of the valve face on the seat (seat insert and valve face): 5·10⁴…3·10⁵ N/mm."),
                 num("seat_zeta", "Seat damping ratio", "Seat", "-", 0.3).help("Damping of the seat contact: it sets the coefficient of restitution of the landing (e = exp(−πζ/√(1−ζ²)): 0.3 gives 0.37)."),
                 func("gas_force", "Gas force on the valve head", "Gas", "cam angle [deg]", "N", FnSpec::Const { v: 0.0 }).help("Force of the gas pressure difference on the valve head (+ opens the valve) as a function of the cam angle of the opening cam: e.g. the exhaust blowdown against the opening exhaust valve. 0 for none."),
+                vec3("pos", "Position of the seat centre", "3D view", "m", [0.0; 3]).help("Where the valve, its spring and its drive train are drawn in the 3D animation: the centre of the valve seat. The default (the origin) lines several valves up side by side along the camshaft axis; give a position to place the valvetrain next to the engine parts it belongs to. Only the drawing is placed (the valvetrain dynamics have no position)."),
+                vec3("axis", "Valve axis direction", "3D view", "-", [0.0, 0.0, 1.0]).help("Direction of the valve stem from the head to the tip (the valve opens in the opposite direction). The cam, followers and spring are drawn along it. A zero vector counts as +z."),
+                num("roll", "Roll about the valve axis", "3D view", "deg", 0.0).help("Turns the drawing about the valve axis: it swings the camshaft direction (0: along y for a stem along +z)."),
             ],
         ),
         cv(

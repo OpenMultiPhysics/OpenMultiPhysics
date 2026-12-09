@@ -134,7 +134,7 @@ fn acoustic_defs() -> Vec<CompDef> {
                 vec3("center", "Center", "Main", "m", [0.0; 3]).when("region", UNBOUNDED),
                 num("radius", "Truncation radius (0: automatic)", "Main", "m", 0.0).when("region", UNBOUNDED).help("circle / sphere around the obstacles; outgoing wave functions outside"),
                 crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &[REGION_UNBOUNDED]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
-                choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the thesis' partition into one sector per obstacle edge (one convex obstacle containing the center)"),
+                choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the partition of Bergen (2010) into one sector per obstacle edge (one convex obstacle containing the center)"),
                 num("span", "Largest sector angle", "Main", "deg", 30.0).when("partition", &[PARTITION_SECTORS]).help("sectors spanning more are subdivided; also used for the sectors around each obstacle of a multi-level model"),
                 choice("levels", "Levels", "Main", &[LEVELS_AUTO, LEVELS_MULTI], LEVELS_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: one truncation around all obstacles (3D spheres are always separate levels). One level per obstacle: every obstacle (and every Transparent Level) has its own truncation circle / sphere and outgoing expansion; the field between them is the superposition (multi-level WBM, no partitioning of the space in between)."),
                 vec3("fe_core", "FE core half extents", "FE near field", "m", [0.5, 0.5, 0.5]).when("region", &[REGION_FE]).help("half sizes of the voxel core box around the center that is meshed with finite elements"),
@@ -1177,6 +1177,37 @@ pub struct FlexSurface {
     pub tris: Vec<[u32; 3]>,
     pub freqs: Vec<f64>,
     pub vel: Vec<Vec<[C64; 3]>>,
+}
+
+/// Modal model of the boundary surface of a flexible FE part from a Modal study, for the two-way
+/// (fluid-loaded) vibroacoustic analyses: the in-vacuo natural frequencies, the generalized masses
+/// and the displacement of every surface vertex in every mode. Shapes and masses share one scaling
+/// (the mode shape scaled to a largest coordinate of 1, as shown by the Modal study), so that
+/// `m_n = Φ_nᵀ M Φ_n` for the full shape whose surface trace is `shapes[n]`.
+#[derive(Clone, Debug, Default)]
+pub struct ModalSurface {
+    pub name: String,
+    /// equilibrium positions of the surface vertices [m]
+    pub verts: Vec<[f64; 3]>,
+    /// surface triangles over `verts` (outward for solids; shells: one side)
+    pub tris: Vec<[u32; 3]>,
+    /// undamped natural frequencies [Hz]
+    pub freqs: Vec<f64>,
+    /// generalized (modal) masses [kg]
+    pub mass: Vec<f64>,
+    /// displacement of every vertex per mode [m per unit modal coordinate]
+    pub shapes: Vec<Vec<[f64; 3]>>,
+}
+
+impl ModalSurface {
+    /// Index of the surface vertex nearest to `x` and its distance [m].
+    pub fn nearest_vertex(&self, x: [f64; 3]) -> Option<(usize, f64)> {
+        self.verts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, ((v[0] - x[0]).powi(2) + (v[1] - x[1]).powi(2) + (v[2] - x[2]).powi(2)).sqrt()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
 }
 
 impl FlexSurface {

@@ -12,7 +12,7 @@ pub enum Colormap {
     Diverging,
     /// Perceptually uniform sequential map, for magnitudes.
     Viridis,
-    /// Rainbow-like map (as in the thesis figures).
+    /// Rainbow-like map (as in the figures of Pluymers 2006).
     Turbo,
     /// Cyclic map for phase.
     Phase,
@@ -35,6 +35,8 @@ impl Colormap {
     pub fn eval(&self, t: f64) -> [u8; 3] {
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let stops: &[[f64; 3]] = match self {
+            // blue-white-red diverging ramp: ColorBrewer RdBu (Cynthia Brewer and Mark Harrower, Pennsylvania State University,
+            // Apache License 2.0, https://colorbrewer2.org)
             Colormap::Diverging => &[
                 [0.019, 0.188, 0.380],
                 [0.129, 0.400, 0.674],
@@ -46,6 +48,7 @@ impl Colormap {
                 [0.839, 0.376, 0.301],
                 [0.403, 0.0, 0.121],
             ],
+            // eleven samples of viridis (Stefan van der Walt and Nathaniel Smith, matplotlib 2015, CC0 1.0)
             Colormap::Viridis => &[
                 [0.267, 0.005, 0.329],
                 [0.283, 0.141, 0.458],
@@ -59,6 +62,7 @@ impl Colormap {
                 [0.741, 0.873, 0.150],
                 [0.993, 0.906, 0.144],
             ],
+            // ten samples of Turbo (Anton Mikhailov, Google AI Blog 2019, Apache License 2.0, Copyright 2019 Google LLC)
             Colormap::Turbo => &[
                 [0.190, 0.072, 0.232],
                 [0.276, 0.384, 0.843],

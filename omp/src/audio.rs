@@ -1185,6 +1185,22 @@ pub fn write_wav(path: &std::path::Path, c: &Clip) -> Result<(), String> {
     std::fs::write(path, wav_bytes(c)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// 16-bit PCM stereo WAV file contents from left/right samples in `[-1.0, 1.0]`.
+pub fn stereo_wav_bytes(left: &[f64], right: &[f64], rate: u32) -> Vec<u8> {
+    crate::psychoacoustics::write_stereo_wav(left, right, rate)
+}
+
+/// Write a 16-bit PCM stereo WAV file from left/right samples in `[-1.0, 1.0]`.
+pub fn write_stereo_wav(
+    path: &std::path::Path,
+    left: &[f64],
+    right: &[f64],
+    rate: u32,
+) -> Result<(), String> {
+    std::fs::write(path, stereo_wav_bytes(left, right, rate))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// File name made of a source label.
 pub fn file_stem(src: &Source) -> String {
     let s: String = src.label().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();

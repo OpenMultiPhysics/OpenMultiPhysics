@@ -1240,7 +1240,7 @@ impl<'a> Env<'a> {
 
         // Try exact CSG Primitive conversion for each obstacle (Union* followed by Subtract*, no walls,
         // axis-aligned Box / Sphere / Cylinder). This yields an exact analytic Solid in wbm::fe (matching
-        // Bergen §4.3.4 Cat's eye identically with zero surface discretization error).
+        // the cat's eye scatterer of Bergen 2010, sec. 4.3.4, identically with zero surface discretization error).
         let to_prim = |shape: &GeomOp| -> Result<Option<Primitive>, String> {
             match shape {
                 GeomOp::Sphere { center: c, radius } => Ok(Some(Primitive::Sphere {

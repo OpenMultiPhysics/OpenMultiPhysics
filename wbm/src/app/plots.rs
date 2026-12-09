@@ -190,7 +190,7 @@ impl WbmApp {
     pub(crate) fn conv_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
-                "Convergence study at the current frequency: the model is solved for increasing truncation factors N (thesis §4.3.3). \
+                "Convergence study at the current frequency: the model is solved for increasing truncation factors N (Pluymers 2006, §4.3.3). \
                  For problems with an exact solution the relative L2 pressure error is shown; otherwise the mean normalised residual of \
                  the boundary and interface conditions and the probe pressure.",
             )
@@ -465,7 +465,7 @@ impl WbmApp {
                    \"Wave based modelling methods for steady-state vibro-acoustics\" (PhD thesis, KU Leuven, 2006). \
                    The WBM is an indirect Trefftz method: the pressure in every subdomain is expanded in wave functions that satisfy \
                    the Helmholtz equation exactly, so approximation errors only occur on the boundaries and interfaces.");
-            ui.label(RichText::new("Modelling steps (thesis §3.2)").strong());
+            ui.label(RichText::new("Modelling steps (Pluymers 2006, §3.2)").strong());
             p(ui, "1. Partition the fluid into convex subdomains (a sufficient condition for convergence). Unbounded problems first \
                    introduce a circular (2D) or spherical (3D) truncation boundary; the region outside it is one unbounded subdomain.");
             p(ui, "2. Select wave functions. Bounded subdomains use the r/s(/t)-sets  cos(k_x x) e^{−j k_y y}, e^{−j k_x x} cos(k_y y), … with \
@@ -478,7 +478,7 @@ impl WbmApp {
             p(ui, "4. Solve the small, dense, complex system A p_w = b for the wave function contributions.");
             p(ui, "5. Post-process: pressures, velocities (j/ρω ∇p), intensities and far-field patterns follow analytically from the expansions.");
             ui.label(RichText::new("Truncation").strong());
-            p(ui, "Wave functions with wave numbers up to N·k are retained (frequency dependent rule, thesis §4.2.2). As noted in the thesis, \
+            p(ui, "Wave functions with wave numbers up to N·k are retained (frequency dependent rule, Pluymers 2006, §4.2.2). As noted by Pluymers (2006), \
                    this gives too few functions at low frequencies; the geometric factor additionally resolves the smallest openings and \
                    excited faces of each subdomain (truncation wave number ≥ f_geo·π/h). Use the Convergence tab to check accuracy.");
             ui.label(RichText::new("Conventions").strong());

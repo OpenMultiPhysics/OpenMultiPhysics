@@ -1033,7 +1033,7 @@ pub struct FeSystem {
     pub rhs: Vec<C64>,
 }
 
-/// Assemble `K − k²M` plus obstacle boundary conditions (weak form, Bergen eq. 7.4/7.14–7.15).
+/// Assemble `K − k²M` plus obstacle boundary conditions (weak form, Bergen 2010, eq. 7.4/7.14–7.15).
 ///
 /// Sign conventions follow the WB part: `Velocity::vn` is the wall velocity into the fluid
 /// (`∂p/∂n = jρω v_n` with `n` the outward normal of the fluid), `Impedance::z = p / v_n`

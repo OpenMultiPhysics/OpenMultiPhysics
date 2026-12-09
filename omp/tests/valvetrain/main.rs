@@ -15,3 +15,7 @@ mod valvetrain_hydraulic_lost_motion;
 mod valvetrain_ohv_float_speed;
 mod valvetrain_pushrod_stiffness_buckling;
 mod valvetrain_rocker_ratio_quasistatic;
+mod valvetrain_viz_camless_valve;
+mod valvetrain_viz_frame_values;
+mod valvetrain_viz_placement_bounds;
+mod valvetrain_viz_visual_assembly;

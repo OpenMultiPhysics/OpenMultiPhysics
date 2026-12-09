@@ -1,6 +1,6 @@
 //! 2D geometry builders producing wave based models made of convex subdomains.
 //!
-//! * [`sector_partition`]: thesis-style partitioning (fig. 6.8) of the region between a
+//! * [`sector_partition`]: sector partitioning (Pluymers 2006, fig. 6.8) of the region between a
 //!   convex polygonal obstacle and a circular truncation curve into convex "sectors".
 //! * [`auto_partition`]: general partitioning of a polygonal fluid region (interior of an
 //!   outer polygon, or the disc inside the truncation circle) with polygonal obstacles,

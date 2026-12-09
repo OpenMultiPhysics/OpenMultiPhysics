@@ -8,6 +8,7 @@
 //! * [`cam`]: cam profile generation (polynomial, polydyne, cycloidal, harmonic, tables), contact geometry checks, Hertz stress.
 //! * [`engine`]: the dynamic model (nodes, contact links, hydraulic chambers, actuators, time integration, diagnostics).
 //! * [`defs`]: component definitions.
+//! * [`viz`]: drawing of the cams, followers, springs and valves in the 3D animation viewer.
 //! * [`link`]: building the model from the components and their wiring, co-simulation with Chrono shafts and the gas
 //!   network, result channels, metrics and curves.
 
@@ -15,6 +16,7 @@ pub mod cam;
 pub mod defs;
 pub mod engine;
 pub mod link;
+pub mod viz;
 
 pub use defs::{defs, is_vt, notes};
 pub use link::validate;

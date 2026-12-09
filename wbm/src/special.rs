@@ -4,7 +4,7 @@
 //! wave functions) and Gauss-Legendre quadrature rules.
 //!
 //! Time convention throughout the crate is `e^{+jωt}`, hence outgoing waves are
-//! described with Hankel functions of the *second* kind (thesis eq. 6.4).
+//! described with Hankel functions of the *second* kind (Pluymers 2006, eq. 6.4).
 
 use num_complex::Complex64 as C64;
 use std::collections::HashMap;

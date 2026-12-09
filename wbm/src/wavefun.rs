@@ -1,13 +1,13 @@
-//! Wave function sets (thesis §3.2.2, appendix A.2.3 and §6.2.2).
+//! Wave function sets (Pluymers 2006, §3.2.2, appendix A.2.3 and §6.2.2).
 //!
-//! * Bounded convex subdomains use the Cartesian r/s(/t) sets of Desmet (thesis eq. 3.7,
+//! * Bounded convex subdomains use the Cartesian r/s(/t) sets of Desmet (Pluymers 2006, eq. 3.7,
 //!   A.19) with wave numbers chosen from the subdomain bounding box (3.9–3.11, A.21–A.22),
 //!   truncated with the frequency dependent rule of §4.2.2 and scaled following (3.14–3.15).
 //! * The unbounded 2D subdomain outside a circular truncation curve uses the scaled
 //!   Hankel functions of eq. (6.8).
 //! * The unbounded 3D subdomain outside a spherical truncation surface uses the analogous
 //!   outgoing spherical wave functions `h_n^(2)(kr)/h_n^(2)(kR) · P_n^m(cosθ) {cos,sin}(mφ)`
-//!   (the natural 3D extension announced as future work in thesis §6.1).
+//!   (the natural 3D extension announced as future work in Pluymers 2006, §6.1).
 
 use crate::geom::{Aabb, V3};
 use crate::special::{Legendre, hankel2_with_deriv, schmidt_norm, sph_hankel2_with_deriv};
@@ -23,7 +23,7 @@ pub struct CartFn {
     pub e: usize,
     /// Wave number components; the components for the cosine axes are real.
     pub k: [C64; 3],
-    /// Scaling shift `f·L_e` (thesis eq. 3.14–3.15).
+    /// Scaling shift `f·L_e` (Pluymers 2006, eq. 3.14–3.15).
     pub shift: f64,
 }
 
@@ -33,7 +33,7 @@ pub enum WaveSet {
     Hankel2D { c: V3, r: f64, k: f64, nmax: usize, href: Vec<C64> },
     SphHankel3D { c: V3, r: f64, k: f64, nmax: usize, href: Vec<C64>, norms: Vec<f64> },
     /// Subset of another set (e.g. the baffle-symmetric functions of a semi-unbounded
-    /// subdomain, Bergen eq. 5.1/5.3).
+    /// subdomain, Bergen 2010, eq. 5.1/5.3).
     Subset { inner: Box<WaveSet>, keep: Vec<usize> },
     /// Placeholder for an FE region (its unknowns are nodal values, not wave functions).
     Fe { nodes: usize },
@@ -41,7 +41,7 @@ pub enum WaveSet {
 
 impl WaveSet {
     /// Cartesian wave function set for a bounded subdomain with the given bounding box.
-    /// `k_trunc` is the truncation wave number (thesis: `N·k`, eq. 4.5–4.10): all wave
+    /// `k_trunc` is the truncation wave number (Pluymers 2006: `N·k`, eq. 4.5–4.10): all wave
     /// functions with cosine wave number components up to `k_trunc` are retained.
     pub fn cartesian(bbox: &Aabb, dim3: bool, k: C64, k_trunc: f64, w_min: usize) -> WaveSet {
         let l = bbox.size();

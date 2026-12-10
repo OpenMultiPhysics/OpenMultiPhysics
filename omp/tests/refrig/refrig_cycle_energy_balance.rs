@@ -8,9 +8,6 @@ use omp::refrig::fluid::fluid;
 
 #[test]
 fn steady_cycle_closes_the_energy_balance() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let (eta_is, disp, rpm) = (0.7, 10.0, 3000.0);
     let (c_cond, c_evap) = (0.25 * 1006.0, 0.15 * 1006.0);
     let mut b = B::new("cycle", "");
@@ -19,7 +16,7 @@ fn steady_cycle_closes_the_energy_balance() {
         "Compressor",
         0.0,
         0.0,
-        &[("fluid", ch("R-134a (HFC-134a)")), ("disp", n(disp)), ("eta_is", n(eta_is)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(3.0)), ("rpm", f(FnSpec::Const { v: rpm }))],
+        &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("disp", n(disp)), ("eta_is", n(eta_is)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(3.0)), ("rpm", f(FnSpec::Const { v: rpm }))],
     );
     let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))]);
     let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
@@ -44,7 +41,7 @@ fn steady_cycle_closes_the_energy_balance() {
     let dt_evap = last(&r, "Evaporator", "secondary inlet temperature") - last(&r, "Evaporator", "secondary outlet temperature");
     assert!(rel(qevap, c_evap * dt_evap) < 1e-3, "evaporator air {} W vs {qevap} W", c_evap * dt_evap);
     // compressor: positive displacement flow and isentropic-efficiency work, from the property table
-    let fl = fluid("R-134a (HFC-134a)").unwrap();
+    let fl = fluid("R-134a (Tillner-Roth EOS)").unwrap();
     let (ps, pd, ts) = (c("suction pressure"), c("discharge pressure"), c("suction temperature"));
     let h1 = fl.h_pt(ps, ts);
     let s1 = fl.state(ps, h1);

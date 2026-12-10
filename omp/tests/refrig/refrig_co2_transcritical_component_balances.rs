@@ -29,15 +29,13 @@ fn param(p: &Project, comp: &str, key: &str) -> f64 {
 
 #[test]
 fn co2_components_balance_their_refrigerant_and_secondary_sides() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
-    let p = demo_id("ref_co2_heat_pump");
+    let mut p = demo_id("ref_co2_heat_pump");
+    crate::set_comp_fluid(&mut p, "R-744 (Span-Wagner EOS)");
     let (disp, eta_is, f_loss) = (param(&p, "Compressor", "disp") * 1e-6, param(&p, "Compressor", "eta_is"), param(&p, "Compressor", "f_loss"));
     let (flow_gc, cp_gc) = (param(&p, "GasCooler", "flow"), param(&p, "GasCooler", "cp"));
     let (flow_ev, cp_ev) = (param(&p, "Evaporator", "flow"), param(&p, "Evaporator", "cp"));
     let r = run(&p, 2); // 90 bar
-    let fl = fluid("R-744 (carbon dioxide)").unwrap();
+    let fl = fluid("R-744 (Span-Wagner EOS)").unwrap();
     let c = |n: &str| last(&r, "Compressor", n);
     let (md, ph, pl) = (c("mass flow"), c("discharge pressure"), c("suction pressure"));
     let rpm = c("speed");

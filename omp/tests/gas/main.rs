@@ -3,6 +3,19 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+/// Returns `true` when Cantera is linked. Otherwise panics if `OMP_REQUIRE_CANTERA=1`,
+/// or logs a skip message and returns `false`.
+pub(crate) fn require_cantera() -> bool {
+    if omp::gas::cantera::available() {
+        return true;
+    }
+    if std::env::var("OMP_REQUIRE_CANTERA").as_deref() == Ok("1") {
+        panic!("Cantera is not available (OMP_REQUIRE_CANTERA=1)");
+    }
+    eprintln!("skipped: Cantera not available");
+    false
+}
+
 mod a1_g6_cantera_kinetics_and_flames;
 mod chem_cj_speed;
 mod chem_equilibrium_methane_air_flame_temperature;

@@ -21,7 +21,10 @@ fn bed(mode: MulticoreMode) -> Project {
 #[test]
 fn multicore_settling() {
     if !omp::chrono::multicore_available() {
-        eprintln!("skipped: built without Chrono::Multicore");
+        if matches!(std::env::var("OMP_REQUIRE_MULTICORE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE")) {
+            panic!("OMP_REQUIRE_MULTICORE is set, but OpenMultiPhysics was built without Chrono::Multicore");
+        }
+        eprintln!("skipped: Chrono::Multicore unavailable");
         return;
     }
     let p = bed(MulticoreMode::On);
@@ -44,6 +47,6 @@ fn multicore_settling() {
     let rs = run(&bed(MulticoreMode::Off), 0);
     let t_std = t1.elapsed().as_secs_f64();
     let h_std = last(&rs, "Bed", "bed mean height");
-    assert!((h_mc - h_std).abs() < 0.1 * h_std, "multicore bed height {h_mc} vs standard {h_std}");
+    assert!((h_mc - h_std).abs() < 0.05 * h_std, "multicore bed height {h_mc} vs standard {h_std}");
     eprintln!("bed height: multicore {h_mc:.4} m ({t_mc:.2} s), standard {h_std:.4} m ({t_std:.2} s)");
 }

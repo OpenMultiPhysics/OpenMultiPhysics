@@ -32,12 +32,21 @@ fn marder_acceleration() {
     let speed = channel(&r, "Marder", "speed");
     let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
     let dx = x.last().unwrap() - x[0];
-    assert!((1.0..=3.5).contains(&dx), "distance {dx} m");
+    // After the ~0.29 s drop from z = 0.9 m, Marder (~33 t, first gear a ≈ 0.40 m/s²) travels ~0.5 * 0.40 * 2.71^2 ≈ 1.48 m and reaches ~1.1 m/s
+    assert!(rel(dx, 1.50) < 0.10, "distance {dx} m vs ref 1.50 m");
     let v3s = speed[at(3.0)];
-    assert!((0.5..=2.0).contains(&v3s), "speed at 3 s {v3s} m/s");
+    assert!(rel(v3s, 1.10) < 0.12, "speed at 3 s {v3s} m/s vs ref 1.10 m/s");
     assert!(speed[at(3.0)] > speed[at(1.0)], "speed {} -> {}", speed[at(1.0)], speed[at(3.0)]);
+    // kinematic consistency: displacement equals integral of forward speed
+    let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
+    assert!(rel(dx, dx_int) < 0.03, "distance {dx} m vs integral of speed {dx_int} m");
     let drift = y.iter().fold(0.0f64, |m, v| m.max((v - y[0]).abs()));
-    assert!(drift < 0.2, "lateral drift {drift} m");
-    let turn = yaw.iter().fold(0.0f64, |m, v| m.max((v - yaw[0]).abs()));
-    assert!(turn < 0.03, "heading change {turn} rad");
+    assert!(drift < 0.08, "lateral drift {drift} m");
+    // Chrono's Marder track assembly is physically asymmetric (77 left vs 78 right shoes, +0.1 m right
+    // suspension stagger) and has no braked differential steering (simple open driveline), producing a
+    // brief ~0.025 rad open-loop yaw swing during track engagement before recovering to ~0.012 rad at 3 s.
+    let turn_peak = yaw.iter().fold(0.0f64, |m, v| m.max((v - yaw[0]).abs()));
+    let turn_final = (yaw.last().unwrap() - yaw[0]).abs();
+    assert!(turn_peak < 0.03, "peak heading excursion {turn_peak} rad");
+    assert!(turn_final < 0.02, "final heading change {turn_final} rad");
 }

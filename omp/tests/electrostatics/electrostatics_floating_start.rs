@@ -44,14 +44,26 @@ fn electrostatics_floating_start() {
     assert!(r.time[0].abs() < 1e-15, "first frame at t = {} s", r.time[0]);
     assert!((v[0] - v0).abs() < 1e-4 * v0, "t = 0: V_top = {} V, expected V0 = {v0} V (uncharged capacitor)", v[0]);
     assert!(q[0].abs() < 1e-4 * c * v0, "t = 0: Q_top = {} C, expected 0 (C V0 = {} C)", q[0], c * v0);
-    // first step: the discharge current, no charge step
-    let i_exact = v0 / r_ohm * (-r.time[1] / tau).exp();
-    assert!((i[1].abs() - i_exact).abs() < 3e-2 * i_exact, "first step: |I| = {} A, expected (V0/R) e^(−t/RC) = {i_exact} A", i[1].abs());
+    // first step: the discharge current flows out of the top plate (I_into_part < 0), no charge step
+    let i_exact_1 = v0 / r_ohm * (-r.time[1] / tau).exp();
+    assert!(i[1] < 0.0, "first step: discharge current into part must be negative, got {} A", i[1]);
+    assert!(
+        rel(-i[1], i_exact_1) < 0.015,
+        "first step: -I = {} A, expected (V0/R) e^(−t/RC) = {i_exact_1} A",
+        -i[1]
+    );
     for frac in [1.0, 2.0] {
         let k = index_at_time(&r.time, frac * tau);
         let t = r.time[k];
         let exact = v0 * (-t / tau).exp();
         assert!((v[k] - exact).abs() < 2e-3 * v0, "t = {t} s: V_top = {} V, expected V0 e^(−t/RC) = {exact} V", v[k]);
         assert!(rel(q[k], c * (v[k] - v0)) < 1e-6, "t = {t} s: Q_top = {} C, C (V_top − V0) = {} C", q[k], c * (v[k] - v0));
+        let i_exact = (v0 / r_ohm) * (-t / tau).exp();
+        assert!(i[k] < 0.0, "t = {t} s: discharge current into part must be negative, got {} A", i[k]);
+        assert!(
+            rel(-i[k], i_exact) < 0.015,
+            "t = {t} s: -I = {} A, expected (V0/R) e^(−t/RC) = {i_exact} A",
+            -i[k]
+        );
     }
 }

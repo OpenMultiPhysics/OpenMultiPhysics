@@ -21,7 +21,7 @@ use crate::common::*;
 
 #[test]
 fn air_transport_properties_match_the_table_and_the_prandtl_identity() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut b = B::new("air transport properties", "");

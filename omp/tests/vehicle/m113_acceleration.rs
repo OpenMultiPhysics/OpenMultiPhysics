@@ -40,17 +40,20 @@ fn m113_acceleration() {
     let speed = channel(&r, "M113", "speed");
     let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
     let (v2, v4) = (speed[at(2.0)], speed[at(4.0)]);
-    assert!((1.3..=2.4).contains(&v2), "speed at 2 s {v2} m/s");
-    assert!((3.3..=4.6).contains(&v4), "speed at 4 s {v4} m/s");
+    assert!(rel(v2, 1.65) < 0.10, "speed at 2 s {v2} m/s vs ref 1.65 m/s");
+    assert!(rel(v4, 3.85) < 0.10, "speed at 4 s {v4} m/s vs ref 3.85 m/s");
     // monotone after the start-up (sampled every 0.5 s: the track makes the speed ripple by a few cm/s in between)
     for k in 2..8 {
         let (a, b) = (0.5 * k as f64, 0.5 * (k + 1) as f64);
         assert!(speed[at(b)] > speed[at(a)], "speed not increasing between {a} s and {b} s: {} -> {}", speed[at(a)], speed[at(b)]);
     }
     let dx = x.last().unwrap() - x[0];
-    assert!((6.0..=9.0).contains(&dx), "distance {dx} m");
+    assert!(rel(dx, 7.00) < 0.12, "distance {dx} m vs ref 7.00 m");
+    // kinematic consistency: displacement equals integral of forward speed
+    let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
+    assert!(rel(dx, dx_int) < 0.03, "distance {dx} m vs integral of speed {dx_int} m");
     let drift = y.iter().fold(0.0f64, |m, v| m.max((v - y[0]).abs()));
-    assert!(drift < 0.15, "lateral drift {drift} m");
+    assert!(drift < 0.10, "lateral drift {drift} m");
     let turn = yaw.iter().fold(0.0f64, |m, v| m.max((v - yaw[0]).abs()));
-    assert!(turn < 0.03, "heading change {turn} rad");
+    assert!(turn < 0.02, "heading change {turn} rad");
 }

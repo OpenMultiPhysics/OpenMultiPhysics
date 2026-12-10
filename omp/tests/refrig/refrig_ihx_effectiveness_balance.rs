@@ -27,6 +27,7 @@ use omp::refrig::fluid::fluid;
 
 fn run_with_eps(eps: f64) -> CaseResult {
     let mut p = demo_id("ref_co2_heat_pump");
+    crate::set_comp_fluid(&mut p, "R-744 (Span-Wagner EOS)");
     let id = p.components.iter().find(|c| c.name == "InternalHX").expect("InternalHX").id;
     p.set(id, "eps", n(eps));
     run(&p, 2) // 90 bar
@@ -34,10 +35,7 @@ fn run_with_eps(eps: f64) -> CaseResult {
 
 #[test]
 fn ihx_balances_both_streams_and_follows_the_effectiveness() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
-    let fl = fluid("R-744 (carbon dioxide)").unwrap();
+    let fl = fluid("R-744 (Span-Wagner EOS)").unwrap();
     let mut cop = vec![];
     for eps in [0.0, 0.5, 0.8] {
         let r = run_with_eps(eps);

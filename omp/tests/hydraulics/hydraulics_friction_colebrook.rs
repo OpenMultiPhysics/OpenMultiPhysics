@@ -30,9 +30,19 @@ fn friction_colebrook() {
     let rough = darcy(Corr::Colebrook, 1e5, 1e-3);
     assert!((rough - 0.0222).abs() < 0.0004, "rr 0.001 at Re 1e5: {rough}");
     for &re in &[50.0, 500.0, 2000.0] {
-        for corr in [Corr::Colebrook, Corr::Haaland, Corr::Churchill] {
+        let exact = 64.0 / re;
+        for corr in [Corr::Colebrook, Corr::Haaland] {
             let f = darcy(corr, re, 1e-3);
-            assert!((f - 64.0 / re).abs() / (64.0 / re) < 0.02, "laminar Re {re}: {f} vs {}", 64.0 / re);
+            assert!(
+                (f - exact).abs() / exact < 1e-12,
+                "laminar {corr:?} Re {re}: {f} vs {exact}"
+            );
         }
+        let f_ch = darcy(Corr::Churchill, re, 1e-3);
+        let tol = if re <= 500.0 { 1e-12 } else { 2e-3 };
+        assert!(
+            (f_ch - exact).abs() / exact < tol,
+            "laminar Churchill Re {re}: {f_ch} vs {exact}"
+        );
     }
 }

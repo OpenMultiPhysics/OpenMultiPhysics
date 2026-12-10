@@ -24,7 +24,7 @@ use crate::common::*;
 
 #[test]
 fn three_d_nozzle_without_asymmetry_matches_two_d_and_has_no_side_force() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     use omp::gas::nozzle::{CHEM_FROZEN, MODEL_2D, MODEL_3D};

@@ -116,9 +116,9 @@ fn timestepper_and_solver_numerical_artifact_warnings() {
     b.p.study.integrator = Integrator::EulerImplicitLinearized;
     assert!(warnings(&b.p).iter().any(|m| m.contains("Euler implicit, linearized")));
 
-    // Undamped Newmark with FEA
+    // DAE-safe Newmark (first-order) with FEA
     b.p.study.integrator = Integrator::Newmark;
-    assert!(warnings(&b.p).iter().any(|m| m.contains("Newmark (γ = 0.5, β = 0.25)")));
+    assert!(warnings(&b.p).iter().any(|m| m.contains("Newmark (γ = 0.6, β = 0.32)")));
 
     // HHT clears both
     b.p.study.integrator = Integrator::Hht;
@@ -166,6 +166,21 @@ fn timestepper_and_solver_numerical_artifact_warnings() {
     assert!(warnings(&b.p).iter().any(|m| m.contains("pulse excitation")));
     b.p.study.dt = 1e-4;
     assert!(!warnings(&b.p).iter().any(|m| m.contains("sine excitation") || m.contains("pulse excitation")));
+
+    // Oversized rolling / spinning friction lever arm (units: length [m])
+    let brick = b.add("body", "Brick", 0.0, 0.0, &[("collide", Value::Bool(true)), ("rolling_friction", n(0.8)), ("spinning_friction", n(0.2))]);
+    b.set_geom(brick, box_asset("Brick", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
+    let floor = b.add("floor", "Floor", 0.0, 0.0, &[("rolling_friction", n(0.5))]);
+    b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [10.0, 10.0, 0.2], [0.0; 3]));
+    let wrf = warnings(&b.p);
+    assert!(wrf.iter().any(|m| m.contains("Brick") && m.contains("rolling friction") && m.contains("characteristic half-extent")), "{wrf:?}");
+    assert!(wrf.iter().any(|m| m.contains("Brick") && m.contains("spinning friction") && m.contains("characteristic half-extent")), "{wrf:?}");
+    assert!(wrf.iter().any(|m| m.contains("Floor") && m.contains("rolling friction") && m.contains("characteristic half-extent")), "{wrf:?}");
+    b.p.comp_mut(brick).unwrap().params.insert("rolling_friction".into(), n(0.005));
+    b.p.comp_mut(brick).unwrap().params.insert("spinning_friction".into(), n(0.005));
+    b.p.comp_mut(floor).unwrap().params.insert("rolling_friction".into(), n(0.005));
+    let wrf_ok = warnings(&b.p);
+    assert!(!wrf_ok.iter().any(|m| m.contains("characteristic half-extent")), "{wrf_ok:?}");
 }
 
 #[test]

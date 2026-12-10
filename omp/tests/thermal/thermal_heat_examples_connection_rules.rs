@@ -14,11 +14,12 @@ fn thermal_heat_examples_connection_rules() {
         let p = demo_id(id);
         assert!(validation_errors(&p).is_empty(), "{id}: {:?}", validation_errors(&p));
     }
-    // lumped heat sink: settles near 49 °C heat sink, 59 °C resistor, ≈ 105 W
+    // lumped heat sink: settles to exact steady state 48.72 °C heat sink, 59.28 °C resistor, ≈ 105.5 W
     let r = run(&demo_id("th_resistor_heatsink"), 0);
     let ths = last(&r, "HeatSink", "temperature (°C)");
-    assert!((ths - 48.7).abs() < 1.5, "heat sink {ths} °C");
-    assert!((last(&r, "PowerResistor", "temperature") - 59.3).abs() < 1.5);
+    assert!((ths - 48.72).abs() < 0.3, "heat sink {ths} °C");
+    let tr = last(&r, "PowerResistor", "temperature");
+    assert!((tr - 59.28).abs() < 0.3, "resistor {tr} °C");
     let q = last(&r, "AirCooling", "heat flow") + last(&r, "Radiation", "heat flow");
     assert!(rel(q, last(&r, "PowerResistor", "power")) < 0.02, "{q}");
     // a heat interface wires to a painted area of a thermal FE part, but not of an elastic one

@@ -16,10 +16,9 @@ use omp::refrig::ahri::{poly, DEFAULT_MDOT, DEFAULT_POWER};
 
 #[test]
 fn map_compressor_and_eev_follow_polynomial_orifice_law_and_setpoints() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
-    let r = run(&demo_id("ref_ahri_eev_superheat"), 0);
+    let mut p = demo_id("ref_ahri_eev_superheat");
+    crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
+    let r = run(&p, 0);
     let t = &r.time;
     let at = |t0: f64| t.iter().position(|x| *x >= t0 - 1e-6).unwrap();
     let ch = |c: &str, n: &str| channel(&r, c, n);

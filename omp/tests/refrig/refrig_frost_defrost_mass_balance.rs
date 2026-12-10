@@ -17,10 +17,9 @@ use omp::psychro::{CP_ICE, H_IF};
 
 #[test]
 fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
-    let r = run(&demo_id("ref_ashp_frost_defrost"), 0);
+    let mut p = demo_id("ref_ashp_frost_defrost");
+    crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
+    let r = run(&p, 0);
     let t = &r.time;
     let ch = |n: &str| channel(&r, "FrostCoil", n);
     let (frost, thick, rho, flow, uar, defr) = (ch("frost mass"), ch("frost thickness"), ch("frost density"), ch("air flow ratio"), ch("UA ratio"), ch("defrosting"));

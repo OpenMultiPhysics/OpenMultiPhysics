@@ -19,7 +19,15 @@ fn peri_implicit_bonds_force_linearized_euler() {
         assert!(why.map(|w| w.contains("peridynamic")).unwrap_or(false), "peri_implicit with {integrator:?}: {why:?}");
         let mut q = demo_id("peri_elastic");
         q.study.integrator = integrator;
-        assert!(needs_linearized_euler(&q).is_none(), "peri_elastic with {integrator:?}: {:?}", needs_linearized_euler(&q));
+        if integrator == Integrator::EulerImplicit {
+            assert!(
+                needs_linearized_euler(&q).map(|w| w.contains("peridynamic")).unwrap_or(false),
+                "peri_elastic with EulerImplicit should trigger matrix-free peridynamics guard: {:?}",
+                needs_linearized_euler(&q)
+            );
+        } else {
+            assert!(needs_linearized_euler(&q).is_none(), "peri_elastic with {integrator:?}: {:?}", needs_linearized_euler(&q));
+        }
     }
     let mut p = demo_id("peri_implicit");
     p.study.t_end = p.study.t_end.min(0.02);

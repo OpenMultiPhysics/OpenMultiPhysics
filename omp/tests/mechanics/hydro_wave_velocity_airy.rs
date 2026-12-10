@@ -4,7 +4,7 @@
 //!
 //! Linear (Airy) theory, with eta = A cos(theta), theta = kx - omega t:
 //!   u_x = omega A cosh(k(z + h)) / sinh(k h) cos(theta),   w = omega A sinh(k(z + h)) / sinh(k h) sin(theta),
-//!   omega^2 = g k tanh(k h)   (k = 0.1627 1/m for T = 5 s, h = 100 m; kh = 16, almost deep water: cosh/sinh -> exp(k z)).
+//!   omega^2 = g k tanh(k h)   (k = 0.1610 1/m for T = 5 s, h = 100 m; kh = 16.1, almost deep water: cosh/sinh -> exp(k z)).
 //! At the sphere (z = -2 m) the nominal amplitude factor is e^(kz) = 0.72, so |u| is about 2.3 m/s of the 3.14 m/s at the surface.
 //! Source: Dean & Dalrymple (1984), Water Wave Mechanics for Engineers and Scientists, sec. 3.3.
 //!
@@ -71,8 +71,11 @@ fn hydro_wave_velocity_airy() {
     let omega = 2.0 * PI / period;
     let k = wavenumber(omega, g, depth);
 
-    // 1. horizontal velocity against Airy at the Wheeler-stretched body position
+    // 1. horizontal and vertical velocities against Airy at the Wheeler-stretched body position:
+    //    u_x = omega * eta * cosh(k(z'+h))/sinh(kh),
+    //    u_z = (d eta / dt) * sinh(k(z'+h))/sinh(kh) (since the sphere is guided strictly in heave, x is fixed, so d eta/dt = omega A sin(theta))
     let mut worst = 0.0f64;
+    let mut worst_z = 0.0f64;
     for i in 0..t.len() {
         if t[i] < 25.0 {
             continue;
@@ -81,9 +84,15 @@ fn hydro_wave_velocity_airy() {
         let zs = depth * (z - eta[i]) / (depth + eta[i]);
         let exact = omega * eta[i] * (k * (zs + depth)).cosh() / (k * depth).sinh();
         worst = worst.max((ux[i] - exact).abs());
+        if i + 1 < t.len() {
+            let deta_dt = (eta[i + 1] - eta[i - 1]) / (t[i + 1] - t[i - 1]);
+            let exact_z = deta_dt * (k * (zs + depth)).sinh() / (k * depth).sinh();
+            worst_z = worst_z.max((uz[i] - exact_z).abs());
+        }
         assert!(uy[i].abs() < 1e-6 * omega * a, "wave along +x has no y velocity: {} m/s at t = {}", uy[i], t[i]);
     }
     assert!(worst < 0.01 * omega * a, "horizontal wave velocity: worst deviation {worst} m/s from Airy (limit {} m/s)", 0.01 * omega * a);
+    assert!(worst_z < 0.05 * omega * a, "vertical wave velocity: worst deviation {worst_z} m/s from Wheeler-stretched Airy (limit {} m/s)", 0.05 * omega * a);
 
     // 2. phase of u_x and w relative to the elevation, and a nonzero vertical velocity
     let (ce, se) = project(t, &eta, omega, 25.0, 40.0);

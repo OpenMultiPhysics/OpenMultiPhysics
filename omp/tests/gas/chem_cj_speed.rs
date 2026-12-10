@@ -20,7 +20,7 @@ fn chapman_jouguet_speed_and_flame_temperature() {
     let yb = mech.complete_combustion(&ych4).unwrap();
     let t_cc = mech.mix(&yb).t_from_h(mech.mix(&ych4).h(300.0), 2000.0);
     assert!(rel(t_cc, 2330.0) < 0.01, "complete-combustion flame temperature {t_cc} K");
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         assert!(frozen > 1968.0 && frozen < 1.12 * 1968.0, "frozen CJ speed {frozen} m/s");
         return;
     }

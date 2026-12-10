@@ -2,8 +2,9 @@
 //! example) with an SMC surface-mesh contact (contact E = 10 MPa, restitution 0.2, the pair with the
 //! floor uses the smaller value) is dropped from 0.25 m onto a rigid floor. After the impact its
 //! mechanical energy can only decrease, so the block cannot rise above its release height. With
-//! e = 0.2, a rigid block would rebound to e²·h = 10 mm; the bound 50 mm allows for the elastic
-//! vibration of the soft block. The block then comes to rest on the floor.
+//! e = 0.2, a rigid block would rebound to e²·h = 10 mm; the bound 1.5·e²·h = 15 mm allows for mild
+//! elastic rebound of the soft block while ruling out spurious contact energy gain. The block then
+//! comes to rest on the floor.
 //! (Regression: the damping of the FE contacts was computed for a placeholder mass of 1 kg per
 //! contact triangle instead of the nodal masses, and the explicit damping force threw the block up.)
 
@@ -51,7 +52,9 @@ fn fea_contact_no_energy_gain() {
     // 20 ms after the impact, the bottom must stay well below its release height
     let i0 = (i_hit + 4).min(z.len() - 1);
     let z_max = z[i0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    assert!(z_max < 0.05, "bottom rose to {z_max} m after the impact (released at {h0} m): energy created by the contact");
+    let e_rest = 0.2f64;
+    let rebound_limit = 1.5 * e_rest * e_rest * h0; // 15 mm (1.5 × e²·h₀)
+    assert!(z_max < rebound_limit, "bottom rose to {z_max:.5} m after the impact (limit {rebound_limit:.5} m = 1.5·e²·h₀, released at {h0} m): energy created by the contact");
     // at rest on the floor: the last 0.2 s move less than 0.5 mm
     let z_end = *z.last().unwrap();
     assert!(z_end.abs() < 5e-3, "bottom at {z_end} m, floor at 0");

@@ -16,12 +16,12 @@ use crate::common::*;
 
 #[test]
 fn co2_loop_with_ihx_settles_on_the_steady_point() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let case = 2; // 90 bar
-    let steady = run(&demo_id("ref_co2_heat_pump"), case);
+    let mut ps = demo_id("ref_co2_heat_pump");
+    crate::set_comp_fluid(&mut ps, "R-744 (Span-Wagner EOS)");
+    let steady = run(&ps, case);
     let mut p = demo_id("ref_co2_heat_pump");
+    crate::set_comp_fluid(&mut p, "R-744 (Span-Wagner EOS)");
     p.study.kind = StudyKind::Transient;
     p.study.t_end = 100.0;
     p.study.dt = 0.1;

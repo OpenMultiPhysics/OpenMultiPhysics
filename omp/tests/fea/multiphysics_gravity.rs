@@ -1,16 +1,13 @@
 //! Self weight of the multiphysics solids (Chrono FEA multiphysics models): a block resting on its
-//! clamped base carries its weight along the study's gravity (−z here), for the hyperelastic
-//! (Neo-Hookean) and thermo-elastic parts alike: support reaction Fx = Fy = 0 and Fz = the weight
-//! of the free nodes, m·g·(1 − 1/(2·nz)) for nz element layers (the reaction sums the element
-//! forces on the fixed nodes; their own lumped weight goes straight into the support).
+//! clamped base carries its full weight along the study's gravity (−z here), for the hyperelastic
+//! (Neo-Hookean) and thermo-elastic parts alike: support reaction Fx = Fy = 0 and Fz = m·g = ρ·a³·g.
 
 use crate::common::*;
 
 #[test]
 fn multiphysics_gravity() {
     let (a, rho, g) = (0.1f64, 1000.0f64, 9.81f64);
-    let nz = 4.0;
-    let weight = rho * a.powi(3) * g * (1.0 - 1.0 / (2.0 * nz));
+    let weight = rho * a.powi(3) * g;
     let mut fails = vec![];
     for physics in ["Hyperelastic Neo-Hookean (multiphysics)", "Thermo-elastic (multiphysics)"] {
         let mut bld = B::new("block", "");
@@ -29,7 +26,7 @@ fn multiphysics_gravity() {
         let r = run(&p, 0);
         let sup = r.channels.iter().find(|c| c.name == "reaction Fz").map(|c| c.comp.clone()).expect("support");
         let (fx, fy, fz) = (last(&r, &sup, "reaction Fx"), last(&r, &sup, "reaction Fy"), last(&r, &sup, "reaction Fz"));
-        if rel(fz, weight) >= 0.01 || fx.abs() > 1e-3 * weight || fy.abs() > 1e-3 * weight {
+        if rel(fz, weight) >= 1e-3 || fx.abs() > 1e-3 * weight || fy.abs() > 1e-3 * weight {
             fails.push(format!("{physics}: reaction ({fx:.4}, {fy:.4}, {fz:.4}) N vs (0, 0, {weight:.4})"));
         }
     }

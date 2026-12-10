@@ -11,4 +11,5 @@ mod vehicle_extra_channels;
 mod vehicle_probe_keeps_collision_envelope;
 mod vehicle_roll_pitch_on_slope;
 mod vehicle_scm_sinkage;
+mod vehicle_steady_cornering_and_braking;
 mod vehicle_track_tension;

@@ -546,7 +546,8 @@ fn uq_and_ad_regressions() {
         "TruncatedNormal(0, 1, [8, 1e9]) median = {tn_med:.6}, expected ~8.085"
     );
 
-    // 3. Empirical marginal mid-step probability mapping in PCE (true E[X^2] = (1+4+9+16+25)/5 = 11.0)
+    // 3. Exact discrete Stieltjes orthonormal basis for Empirical marginals in PCE
+    //    (true E[X^2] = (1+4+9+16+25)/5 = 11.0, Var[X^2] = 374/5 = 74.8)
     let emp_dist = Distribution::Empirical {
         values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
         weights: vec![],
@@ -564,10 +565,35 @@ fn uq_and_ad_regressions() {
     let ys: Vec<f64> = xs.iter().map(|x| x[0] * x[0]).collect();
     let pce = Pce::fit(&xs, &ys, Some(&emp_vars), None, 3, 1.0)
         .expect("Empirical PCE fit");
-    let (pce_mean, _) = pce.moments();
+    let (pce_mean, pce_var) = pce.moments();
     assert!(
-        (10.5..=12.2).contains(&pce_mean),
-        "Empirical {{1..5}} PCE mean on y = x^2 was {pce_mean:.4}, expected in [10.5, 12.2]"
+        (pce_mean - 11.0).abs() < 1e-4,
+        "Empirical {{1..5}} PCE mean on y = x^2 was {pce_mean:.8}, expected 11.0"
+    );
+    assert!(
+        (pce_var - 74.8).abs() < 1e-4,
+        "Empirical {{1..5}} PCE variance on y = x^2 was {pce_var:.8}, expected 74.8"
+    );
+
+    // Weighted empirical distribution with max_degree > M - 1 (3 atoms -> effective max degree 2):
+    // X in {0, 2, 10} with weights {0.5, 0.3, 0.2} => E[X^2] = 0.3*4 + 0.2*100 = 21.2
+    let w_dist = Distribution::Empirical {
+        values: vec![0.0, 2.0, 10.0],
+        weights: vec![0.5, 0.3, 0.2],
+    };
+    let w_vars = vec![UncertainVar {
+        param: "x".into(),
+        unit: String::new(),
+        dist: w_dist.clone(),
+    }];
+    let w_xs: Vec<Vec<f64>> = u_pts.iter().map(|u| vec![inv_cdf(&w_dist, u[0])]).collect();
+    let w_ys: Vec<f64> = w_xs.iter().map(|x| x[0] * x[0]).collect();
+    let w_pce = Pce::fit(&w_xs, &w_ys, Some(&w_vars), None, 4, 1.0)
+        .expect("Weighted empirical PCE fit");
+    let (w_mean, _) = w_pce.moments();
+    assert!(
+        (w_mean - 21.2).abs() < 1e-4,
+        "Weighted empirical PCE mean on y = x^2 was {w_mean:.8}, expected 21.2"
     );
 
     // 4. Dual64 scalar multiplication at infinite derivative & powi(i32::MIN) without signed overflow

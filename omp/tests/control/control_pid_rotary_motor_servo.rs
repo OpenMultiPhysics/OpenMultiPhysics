@@ -1,8 +1,8 @@
 //! PID Controller (P only) as a position servo on a Rotary Motor in speed mode (ctl_pid → motor `fn`): the motor
 //! imposes the commanded speed ω_cmd = K_p·(r − θ), so θ' = K_p·(r − θ) and θ(t) = r·(1 − e^(−K_p·t)) with
 //! r = 1 rad and K_p = 5 /s (τ = 0.2 s), run for 2 s at dt = 1 ms. Tolerances: the largest deviation from the exponential
-//! is below 1 % of r (controller sampling), the final angle is within 1e-3 rad of r (10 τ), and at 0.5 s the speed
-//! command and the motor speed agree to 2 % of K_p·r (the motor imposes the command).
+//! is below 0.5 % of r (controller sampling), the final angle is within 1e-3 rad of r (10 τ), and across t = 0.1, 0.2,
+//! 0.5 s the speed command and motor speed agree to 1.5 % local relative error (accounting for the 1-step ZOH hold).
 
 use crate::common::*;
 
@@ -29,11 +29,19 @@ fn servo_on_a_rotary_motor_in_speed_mode_follows_the_exponential() {
     for (k, t) in res.time.iter().enumerate() {
         worst = worst.max((th[k] - r * (1.0 - (-kp * t).exp())).abs());
     }
-    assert!(worst < 0.01 * r, "largest deviation from the exponential {worst} rad");
+    assert!(worst < 0.005 * r, "largest deviation from the exponential {worst} rad");
     assert!((last(&res, "Servo", "angle") - r).abs() < 1e-3);
-    // the speed command and the motor speed agree (the motor imposes it)
+    // the speed command and the motor speed agree locally across the transient (1-step ZOH shift K_p·dt = 0.5 %)
     let cmd = channel(&res, "Position", "output");
     let w = channel(&res, "Servo", "speed");
-    let k = res.time.iter().position(|t| *t >= 0.5).unwrap();
-    assert!((cmd[k] - w[k]).abs() < 0.02 * kp * r, "command {} vs speed {}", cmd[k], w[k]);
+    for t_chk in [0.1, 0.2, 0.5] {
+        let k = res.time.iter().position(|t| *t >= t_chk - 1e-9).unwrap();
+        assert!(
+            w[k] > 0.0 && cmd[k] > 0.0 && rel(w[k], cmd[k]) < 0.015,
+            "t = {} s: command {} rad/s vs motor speed {} rad/s",
+            res.time[k],
+            cmd[k],
+            w[k]
+        );
+    }
 }

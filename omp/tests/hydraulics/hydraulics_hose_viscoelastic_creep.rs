@@ -18,7 +18,7 @@
 //! and 0.7 % (elastic) from the roots, within the first-order accuracy of the scheme at 53 reaches.
 
 use crate::common::*;
-use omp::hyd::fluid::{fluid, LiquidModel};
+use omp::hyd::fluid::fluid;
 
 /// Period [s] from the zero crossings of `y − level` in `t0 < t ≤ t1` (linear interpolation, needs at least 3 crossings).
 fn period_about(t: &[f64], y: &[f64], level: f64, t0: f64, t1: f64) -> f64 {

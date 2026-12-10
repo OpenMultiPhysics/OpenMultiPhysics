@@ -16,13 +16,10 @@
 use crate::common::*;
 use omp::refrig::fluid::fluid;
 
-const R134A: &str = "R-134a (HFC-134a)";
+const R134A: &str = "R-134a (Tillner-Roth EOS)";
 
 #[test]
 fn receiver_valve_and_exchangers_balance_on_the_refrigerant_side() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let (eta_is, f_loss) = (0.7, 0.2);
     let mut b = B::new("receiver cycle", "");
     let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &[("fluid", ch(R134A)), ("disp", n(10.0)), ("eta_is", n(eta_is)), ("f_loss", n(f_loss)), ("eta_motor", n(1.0)), ("rpm", f(FnSpec::Const { v: 3000.0 }))]);

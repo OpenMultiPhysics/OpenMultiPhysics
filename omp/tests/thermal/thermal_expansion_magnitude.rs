@@ -27,5 +27,5 @@ fn thermal_expansion_magnitude() {
     let tmean = last(&r, "Bar", "part temperature mean");
     let ux = last(&r, "Bar", "face x1 mean displacement x");
     let est = 1.2e-5 * (tmean - 293.0) * 0.2;
-    assert!(ux > 0.0 && rel(ux, est) < 0.25, "{ux} vs {est}");
+    assert!(ux > 0.0 && rel(ux, est) < 0.08, "{ux} vs {est}");
 }

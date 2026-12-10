@@ -30,7 +30,7 @@ fn integral(t: &[f64], y: &[f64]) -> f64 {
 
 #[test]
 fn nozzle_start_up_from_rest_conserves_mass() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut p = nozzle_fv(MODEL_2D, CHEM_FROZEN, false, 1197.0, 3e-3, 1e-5, (60, 10, 16));

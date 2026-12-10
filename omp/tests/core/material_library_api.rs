@@ -11,7 +11,6 @@
 //! * ids and table names stay unique (also against the built-in presets, case-insensitively) by a `_2`, `_3`, ... suffix.
 //! * library files: a bundle, a bare array and a single material object all parse; export followed by parse is the identity.
 
-use crate::common::*;
 use omp::materials::{
     builtin_materials, export_library_json, find_builtin_material, merge_library, new_user_material, parse_library_json, unique_material_id, unique_table_name,
     MaterialCategory, MaterialDef, MaterialLibraryFile, PhysicsDomain, PropLaw, TableAsset, TableAxis, TableExtrap, TableInterp,

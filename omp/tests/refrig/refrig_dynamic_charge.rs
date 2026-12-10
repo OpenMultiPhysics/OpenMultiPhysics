@@ -6,10 +6,8 @@ use crate::common::*;
 
 #[test]
 fn dynamic_loop_conserves_its_charge() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let mut p = demo_id("ref_fridge_r134a");
+    crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
     p.study.t_end = 2.0 * 3600.0;
     let r = run(&p, 0);
     let m = channel(&r, "Compressor", "refrigerant charge");

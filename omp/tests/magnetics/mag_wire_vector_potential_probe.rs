@@ -85,22 +85,23 @@ fn az_probe_wire_and_solenoid() {
 
     let az: Vec<f64> = (0..3).map(|k| last(&res, &format!("P{k}"), "Az")).collect();
     let by0 = last(&res, "P0", "By");
-    let sgn = by0.signum();
     let k0 = MU0 * current / (2.0 * PI);
+    assert!(by0 > 0.0, "wire By at +x must be positive by right-hand rule, got {by0:.6e} T");
     assert!(
-        rel(by0, sgn * k0 / radii[0]) < 0.02,
+        rel(by0, k0 / radii[0]) < 0.02,
         "wire By at r = 0.03 m: {by0:.6e} T vs {:.6e} T",
         k0 / radii[0]
     );
     for (k, r) in radii.iter().enumerate() {
         // The signal channel of an 'Az' probe carries the same value.
         assert_eq!(last(&res, &format!("P{k}"), "signal"), az[k], "signal of an Az probe is Az");
-        let exp = sgn * k0 * (r_box / r).ln();
+        let exp = k0 * (r_box / r).ln();
+        assert!(az[k] > 0.0, "wire Az({r}) must be positive, got {:.6e} Wb/m", az[k]);
         assert!(rel(az[k], exp) < 0.03, "wire Az({r}) = {:.6e} Wb/m vs {exp:.6e} Wb/m", az[k]);
     }
     for (k, pair) in [(0usize, 1usize), (1, 2)] {
         let d = az[k] - az[pair];
-        let exp = sgn * k0 * (radii[pair] / radii[k]).ln();
+        let exp = k0 * (radii[pair] / radii[k]).ln();
         assert!(rel(d, exp) < 0.02, "wire Az({}) - Az({}) = {d:.6e} Wb/m vs {exp:.6e} Wb/m", radii[k], radii[pair]);
     }
 
@@ -159,8 +160,9 @@ fn az_probe_wire_and_solenoid() {
         "r*A_phi(0.02) - r*A_phi(0.01) = {du:.6e} Wb vs B_z integral {du_from_b:.6e} Wb"
     );
     let bz_sheet = MU0 * turns as f64 * cur / (h * h + 4.0 * 0.03f64.powi(2)).sqrt();
-    assert!(rel(bz_mean.abs(), bz_sheet) < 0.04, "solenoid B_z {bz_mean:.6e} T vs sheet estimate {bz_sheet:.6e} T");
-    assert!(u1 * bz1 > 0.0 && u2 * bz2 > 0.0, "r*A_phi has the sign of B_z (u(0) = 0 on the axis)");
+    assert!(bz1 > 0.0 && bz2 > 0.0, "solenoid B_z must be positive (+phi current), got ({bz1:.6e}, {bz2:.6e}) T");
+    assert!(u1 > 0.0 && u2 > 0.0, "solenoid r*A_phi must be positive, got ({u1:.6e}, {u2:.6e}) Wb");
+    assert!(rel(bz_mean, bz_sheet) < 0.04, "solenoid B_z {bz_mean:.6e} T vs sheet estimate {bz_sheet:.6e} T");
 
     // 3. 'Az' in a 3D domain is rejected by the model check.
     let mut b3 = B::new("az_3d", "");

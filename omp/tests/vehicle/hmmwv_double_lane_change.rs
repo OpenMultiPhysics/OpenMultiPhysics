@@ -25,8 +25,8 @@ fn hmmwv_double_lane_change() {
     let y = channel(&r, "HMMWV", "position y");
     let speed = channel(&r, "HMMWV", "speed");
     let ymax = y.iter().cloned().fold(f64::NEG_INFINITY, f64::max).max(-y.iter().cloned().fold(f64::INFINITY, f64::min));
-    assert!((ymax - offset).abs() < 0.25 * offset, "lateral excursion {ymax} vs lane offset {offset}");
-    assert!(y.last().unwrap().abs() < 0.5, "back in the original lane: {}", y.last().unwrap());
+    assert!((ymax - offset).abs() < 0.35, "lateral excursion {ymax} m vs lane offset {offset} m");
+    assert!(y.last().unwrap().abs() < 0.20, "back in the original lane: {} m", y.last().unwrap());
     let v_end = *speed.last().unwrap();
-    assert!((v_end - 12.0).abs() < 1.0, "speed {v_end}");
+    assert!((v_end - 12.0).abs() < 0.4, "speed {v_end} m/s vs target 12.0 m/s");
 }

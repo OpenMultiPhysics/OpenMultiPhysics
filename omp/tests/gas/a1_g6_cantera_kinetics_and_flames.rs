@@ -37,13 +37,13 @@ use omp::chem::{
     export_flamelet_lut, export_flamelet_species_lut, KineticsGas, PsrNodeSpec, PsrSplit,
     ReactorMode,
 };
-use omp::gas::cantera::{self, Gas};
+use omp::gas::cantera::Gas;
 use omp::gas::thermo;
 use omp::materials::TableInterp;
 
 #[test]
 fn cantera_g6_rop_and_cvodes_sensitivity() {
-    if !cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
 
@@ -148,7 +148,7 @@ fn cantera_g6_rop_and_cvodes_sensitivity() {
 
 #[test]
 fn cantera_g6_steady_psr_and_tear_stream_network() {
-    if !cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
 
@@ -252,7 +252,7 @@ fn cantera_g6_steady_psr_and_tear_stream_network() {
 
 #[test]
 fn cantera_g6_shock_tube_and_1d_flames_with_flamelet_lut() {
-    if !cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
 

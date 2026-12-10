@@ -210,11 +210,36 @@ fn pinn_demo_models_validate_and_run_cleanly() {
 
         if id == "pinn_heatsink_thermal_opt" {
             assert!(
-                !res.pareto_indices.is_empty() || res.best_index.is_some(),
-                "{id}: expected non-empty Pareto front or best_index"
+                !res.pareto_indices.is_empty(),
+                "{id}: expected non-empty Pareto front"
             );
+            let mut min_area = f64::INFINITY;
+            let mut min_temp = f64::INFINITY;
+            for &pi in &res.pareto_indices {
+                let c = &res.candidates[pi];
+                assert!(c.status == EvalStatus::Ok && c.feasible, "{id}: Pareto candidate {pi} must be feasible");
+                let area = c.objectives[0];
+                let temp = c.objectives[1];
+                assert!((0.04..=0.24).contains(&area), "{id}: Pareto area {area} m² out of [0.04, 0.24]");
+                assert!((30.0..=85.0).contains(&temp), "{id}: Pareto temp {temp} °C out of [30, 85]");
+                min_area = min_area.min(area);
+                min_temp = min_temp.min(temp);
+            }
+            assert!(min_area < 0.20, "{id}: minimum feasible Pareto area {min_area} m² >= 0.20");
+            assert!(min_temp < 70.0, "{id}: minimum feasible Pareto temp {min_temp} °C >= 70.0");
         } else {
-            assert!(res.best_index.is_some(), "{id}: expected best_index.is_some()");
+            let bi = res.best_index.unwrap_or_else(|| panic!("{id}: expected best_index.is_some()"));
+            let best = &res.candidates[bi];
+            assert!(best.status == EvalStatus::Ok && best.feasible, "{id}: best candidate must be feasible");
+            if id == "pinn_muffler_acoustic_opt" {
+                // Analytic quarter-wave optimum at 300 Hz under 4.5 L cap is ~16 dB
+                let tl = best.objectives[0];
+                assert!((10.0..=20.0).contains(&tl), "{id}: best 300 Hz TL = {tl:.2} dB outside [10, 20] dB");
+            } else if id == "pinn_rlc_filter_opt" {
+                // Nominal Butterworth error is 19.3 dB^2; optimized feasible design improves toward 0 dB^2
+                let err = best.objectives[0];
+                assert!(err.is_finite() && (0.0..25.0).contains(&err), "{id}: best Butterworth error = {err:.3} dB² outside [0, 25)");
+            }
         }
 
         let pinn_diags: Vec<_> = res
@@ -228,11 +253,32 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             res.surrogate_diag
         );
         for d in pinn_diags {
+            // In `pinn_rlc_filter_opt`, the demo runs only 14 DOE points in 3D (11 training
+            // points per 5-fold CV split) on a heavily skewed squared-dB objective (0.03..1018 dB²,
+            // skew ratio ~18) and a sharp resonant peaking corner; smooth outputs (all heatsink,
+            // muffler, suspension UQ, and RLC stopband surrogates) must exceed Q² > 0.7.
+            let (q2_min, nrmse_max) = if id == "pinn_rlc_filter_opt" {
+                if d.output_name.contains("Butterworth") {
+                    (0.15, 0.35)
+                } else if d.output_name.contains("peaking") {
+                    (-1.0, 0.45)
+                } else {
+                    (0.7, 0.35)
+                }
+            } else {
+                (0.7, 0.35)
+            };
             assert!(
-                d.q2_loo.is_finite(),
-                "{id}: MlpPinn surrogate '{}' q2_loo is not finite ({})",
+                d.q2_loo.is_finite() && d.q2_loo > q2_min,
+                "{id}: MlpPinn surrogate '{}' q2_loo = {:.4}, expected > {q2_min}",
                 d.output_name,
                 d.q2_loo
+            );
+            assert!(
+                d.nrmse.is_finite() && d.nrmse >= 0.0 && d.nrmse < nrmse_max,
+                "{id}: MlpPinn surrogate '{}' nrmse = {:.4}, expected in [0, {nrmse_max})",
+                d.output_name,
+                d.nrmse
             );
         }
     }
@@ -272,10 +318,16 @@ fn pinn_demo_models_validate_and_run_cleanly() {
     );
     for d in mc_pinn_diags {
         assert!(
-            d.q2_loo.is_finite(),
-            "{mc_id}: MlpPinn surrogate '{}' q2_loo is not finite ({})",
+            d.q2_loo.is_finite() && d.q2_loo > 0.7,
+            "{mc_id}: MlpPinn surrogate '{}' q2_loo = {:.4}, expected > 0.7",
             d.output_name,
             d.q2_loo
+        );
+        assert!(
+            d.nrmse.is_finite() && d.nrmse >= 0.0 && d.nrmse < 0.25,
+            "{mc_id}: MlpPinn surrogate '{}' nrmse = {:.4}, expected in [0, 0.25)",
+            d.output_name,
+            d.nrmse
         );
     }
 
@@ -286,10 +338,56 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             st.name, st.n
         );
         assert!(
+            st.mean.is_finite() && st.std.is_finite() && st.std > 0.0,
+            "{mc_id}: KpiStats '{}' invalid moments mean={}, std={}",
+            st.name,
+            st.mean,
+            st.std
+        );
+        // Physical envelopes around the nominal quarter-car response (a_z ≈ 9.1 m/s², z_s ≈ 0.876 m, travel ≈ 0.108 m)
+        match st.name.as_str() {
+            "Peak vertical acceleration" => assert!(
+                (6.0..=13.0).contains(&st.mean),
+                "{mc_id}: mean peak accel {} m/s² outside [6, 13]",
+                st.mean
+            ),
+            "Peak sprung height" => assert!(
+                (0.84..=0.91).contains(&st.mean),
+                "{mc_id}: mean peak sprung height {} m outside [0.84, 0.91]",
+                st.mean
+            ),
+            "Suspension travel" => assert!(
+                (0.07..=0.14).contains(&st.mean),
+                "{mc_id}: mean suspension travel {} m outside [0.07, 0.14]",
+                st.mean
+            ),
+            _ => {}
+        }
+        assert!(
             !st.sensitivities.is_empty(),
             "{mc_id}: KpiStats '{}' has empty Sobol sensitivities",
             st.name
         );
+        for s in &st.sensitivities {
+            assert!(
+                s.sobol_first.is_finite() && s.sobol_total.is_finite(),
+                "{mc_id}: KpiStats '{}' var '{}' non-finite Sobol ({}, {})",
+                st.name,
+                s.var_name,
+                s.sobol_first,
+                s.sobol_total
+            );
+            // Saltelli–Jansen finite-sample MC estimation uses two distinct estimators for S1 and ST;
+            // on inactive/near-zero sensitivities, finite-sample variance can yield S1 > ST by ~0.01.
+            assert!(
+                0.0 <= s.sobol_first && s.sobol_first <= s.sobol_total + 0.02 && s.sobol_total <= 1.0,
+                "{mc_id}: KpiStats '{}' var '{}' invalid Sobol bounds S1={} ST={}",
+                st.name,
+                s.var_name,
+                s.sobol_first,
+                s.sobol_total
+            );
+        }
         let s1_sum: f64 = st.sensitivities.iter().map(|s| s.sobol_first).sum();
         assert!(
             s1_sum.is_finite() && s1_sum > 0.0 && s1_sum <= 1.5,

@@ -2,9 +2,10 @@
 //! E[S^k] = (2 sqrt(2 m0))^k Gamma(1 + k/2) and the Dirlik range moment must equal the numerical integral of their
 //! densities (Rayleigh amplitude density a/m0 exp(-a^2/2 m0) with S = 2a; Dirlik density in Z = S/(2 sqrt(m0))), the
 //! Dirlik density is normalized, and for a narrow-band PSD (flat between 0.95 f0 and 1.05 f0, f0 = 100 Hz) Dirlik
-//! approaches the narrow-band damage (ratio 0.99854 at 5 % bandwidth, 0.99432 at 10 %, 0.97935 at 20 %, 0.93815 at 40 %,
-//! k = 11.1). For a pure narrow band Tovo-Benasciutti is the narrow-band value; for a flat 20 ... 2000 Hz PSD
-//! (alpha2 = 0.7491) Dirlik / narrow band = 0.6053 (k = 3), 0.5631 (k = 5), Tovo-Benasciutti 0.6083, 0.5293.
+//! approaches Bendat's E[0+] narrow-band damage (ratio 0.998959 at 5 % bandwidth, 0.995973 at 10 %, 0.985816 at 20 %,
+//! 0.962270 at 40 %, k = 1/0.09 = 11.11). For a pure narrow band Tovo-Benasciutti equals `damage_narrow_band`; for a
+//! flat 20 ... 2000 Hz PSD (alpha2 = 0.7491) Dirlik / narrow band = 0.8080 (k = 3), 0.7516 (k = 5), and
+//! Tovo-Benasciutti / narrow band = 0.8121 (k = 3), 0.7066 (k = 5).
 
 use crate::common::*;
 use omp::life::spectral::*;
@@ -58,7 +59,7 @@ fn dirlik_density_is_normalized_and_moment_matches_quadrature() {
 fn dirlik_approaches_narrow_band_for_a_narrow_psd() {
     let k = 1.0 / 0.09;
     let (kc, t) = (1.0e30, 10.0);
-    for (bw, expect, tol) in [(0.05, 0.9985428783349427, 5e-4), (0.1, 0.9943193727370921, 5e-4), (0.2, 0.9793473608130949, 1e-3), (0.4, 0.9381515662950813, 2e-3)] {
+    for (bw, expect, tol) in [(0.05, 0.998959, 5e-4), (0.1, 0.995973, 5e-4), (0.2, 0.985816, 1e-3), (0.4, 0.962270, 2e-3)] {
         let m = flat_psd(100.0 * (1.0 - bw / 2.0), 100.0 * (1.0 + bw / 2.0), 20001, 1e6);
         let r = damage_dirlik(&m, k, kc, t) / damage_narrow_band(&m, k, kc, t);
         assert!((r - expect).abs() < tol, "bandwidth {bw}: Dirlik/NB = {r}, expected {expect}");
@@ -67,20 +68,24 @@ fn dirlik_approaches_narrow_band_for_a_narrow_psd() {
     let m = flat_psd(97.5, 102.5, 20001, 1e6);
     assert!((m.e0() - 100.0).abs() < 0.1 && (m.ep() - 100.0).abs() < 0.1);
     assert!((m.alpha2() - 1.0).abs() < 1e-3);
-    // Tovo-Benasciutti: narrow band -> the narrow-band damage
+    // Tovo-Benasciutti approaches Bendat's narrow-band damage as alpha2 -> 1
     let tb = damage_tovo_benasciutti(&m, k, kc, t) / damage_narrow_band(&m, k, kc, t);
-    assert!((tb - 1.0).abs() < 1e-2, "TB/NB = {tb}");
+    assert!((tb - 1.0).abs() < 3e-3, "TB/NB = {tb}");
+    let m_pure = flat_psd(99.99, 100.01, 2001, 1e6);
+    let d_nb_pure = damage_narrow_band(&m_pure, k, kc, t);
+    let d_tb_pure = damage_tovo_benasciutti(&m_pure, k, kc, t);
+    assert!(rel(d_nb_pure, d_tb_pure) < 1e-6, "narrow-band limit: NB {d_nb_pure} vs TB {d_tb_pure}");
 }
 
 #[test]
 fn wide_band_damage_is_below_narrow_band() {
-    // flat PSD 20 ... 2000 Hz: alpha2 = 0.749, Dirlik / NB = 0.605 (k = 3) and 0.563 (k = 5);
-    // Tovo-Benasciutti 0.6083 and 0.5293 (Monte-Carlo rainflow: 0.567, 0.510)
+    // flat PSD 20 ... 2000 Hz: alpha2 = 0.7491, Bendat E[0+] narrow-band reference:
+    // Dirlik / NB = 0.8080 (k = 3) and 0.7516 (k = 5); Tovo-Benasciutti / NB = 0.8121 (k = 3) and 0.7066 (k = 5)
     let m = flat_psd(20.0, 2000.0, 40001, 1e6);
     assert!((m.alpha2() - 0.7491).abs() < 2e-3);
     let ratio = |f: fn(&Moments, f64, f64, f64) -> f64, k: f64| f(&m, k, 1e20, 1.0) / damage_narrow_band(&m, k, 1e20, 1.0);
-    assert!((ratio(damage_dirlik, 3.0) - 0.6053).abs() < 3e-3, "{}", ratio(damage_dirlik, 3.0));
-    assert!((ratio(damage_dirlik, 5.0) - 0.5631).abs() < 3e-3, "{}", ratio(damage_dirlik, 5.0));
-    assert!((ratio(damage_tovo_benasciutti, 3.0) - 0.6083).abs() < 3e-3, "{}", ratio(damage_tovo_benasciutti, 3.0));
-    assert!((ratio(damage_tovo_benasciutti, 5.0) - 0.5293).abs() < 3e-3, "{}", ratio(damage_tovo_benasciutti, 5.0));
+    assert!((ratio(damage_dirlik, 3.0) - 0.8080).abs() < 2e-3, "{}", ratio(damage_dirlik, 3.0));
+    assert!((ratio(damage_dirlik, 5.0) - 0.7516).abs() < 2e-3, "{}", ratio(damage_dirlik, 5.0));
+    assert!((ratio(damage_tovo_benasciutti, 3.0) - 0.8121).abs() < 2e-3, "{}", ratio(damage_tovo_benasciutti, 3.0));
+    assert!((ratio(damage_tovo_benasciutti, 5.0) - 0.7066).abs() < 2e-3, "{}", ratio(damage_tovo_benasciutti, 5.0));
 }

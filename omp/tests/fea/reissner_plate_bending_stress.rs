@@ -29,5 +29,5 @@ fn reissner_plate_bending_stress() {
     let r = run(&p, 0);
     let exact = 6.0 * 0.0479 * q * a * a / (h * h);
     let got = last(&r, "Panel", "max principal stress");
-    assert!(rel(got, exact) < 0.05, "max principal {got:.6e} vs {exact:.6e}");
+    assert!(rel(got, exact) < 0.02, "max principal {got:.6e} vs {exact:.6e}");
 }

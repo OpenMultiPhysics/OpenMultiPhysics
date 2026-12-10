@@ -8,9 +8,13 @@
 //! so Q(t) = Q∞ − (Q∞ − Q0) e^(−t/τ). Elements across the interface plane would keep the base material, so the
 //! layer thicknesses are taken from the region volume (d2 = V_region / A; with this mesh the region is the exact
 //! half).
-//! Tolerances: 3 % on the charge history and 4 % on τ (layer thicknesses from the region volume, backward Euler at
-//! dt = τ/100: 0.5 %). The part's 'capacitance C' is the instantaneous Q0/V0, 'capacitance C (relaxed, DC)' the
-//! relaxed Q∞/V0, and the interface charge appears in 'free charge (total)': Q+ + Q0 + free = 0 at every instant.
+//! Tolerances: 1e-6 on region thickness d2 = d/2 (exact node plane on the 16-layer lattice),
+//! 1 % on the charge history and on τ (backward Euler at dt = τ/100 has ~0.5 % shift), 1e-4 on
+//! instantaneous and relaxed (DC) capacitances (exact 1D linear field on Tetra 4_P), 0.5 % on
+//! end-of-run Q/ΔV vs C_dc (analytic 1 − 0.25 e^(−5) = 0.9983), and 1 % on end-of-run −Q_free
+//! vs Q+ (analytic 1 − 0.75 e^(−5) / 0.9983 = 0.9949). The part's 'capacitance C' is the
+//! instantaneous Q0/V0, 'capacitance C (relaxed, DC)' the relaxed Q∞/V0, and the interface charge
+//! appears in 'free charge (total)': Q+ + Q0 + free = 0 at every instant.
 
 use crate::common::*;
 
@@ -42,9 +46,8 @@ fn electrostatics_two_material_relaxation() {
     // layer thicknesses from the region volume
     let d2 = last(&r, "Layer2", "region volume") / area;
     let d1 = d - d2;
-    // 16 element layers: the lattice has a node plane at d/2, so the region is the exact half (d2 = d/2); a mesh
-    // without that plane would give a thinner region (elements across the plane keep the base material)
-    assert!(d2 > 0.4 * d && d2 <= 0.5 * d * (1.0 + 1e-9), "region thickness {d2} m");
+    // 16 element layers: the lattice has a node plane at d/2, so the region is the exact half (d2 = d/2).
+    assert!(rel(d2, 0.5 * d) < 1e-6, "region thickness {d2} m vs exact 0.5*d = {} m", 0.5 * d);
     let tau = (eps1 * d2 + eps2 * d1) / (sig2 * d1);
     let q0 = v0 * area / (d1 / eps1 + d2 / eps2);
     let qinf = v0 * eps1 * area / d1;
@@ -53,21 +56,22 @@ fn electrostatics_two_material_relaxation() {
     for frac in [0.05, 0.5, 1.0, 2.0, 4.0] {
         let k = index_at_time(&r.time, frac * tau);
         let (t, got) = (r.time[k], q[k]);
-        assert!((got - model(t)).abs() < 0.03 * qinf, "t = {t} s: Q = {got} C, expected {} C (Q0 {q0}, Q∞ {qinf}, τ {tau} s)", model(t));
+        assert!((got - model(t)).abs() < 0.01 * qinf, "t = {t} s: Q = {got} C, expected {} C (Q0 {q0}, Q∞ {qinf}, τ {tau} s)", model(t));
     }
-    // time constant from two samples
+    // time constant from two samples (backward Euler dt = τ/100 shifts τ by +0.5 %)
     let (k1, k2) = (index_at_time(&r.time, 0.5 * tau), index_at_time(&r.time, 2.0 * tau));
     let tau_got = (r.time[k2] - r.time[k1]) / ((qinf - q[k1]) / (qinf - q[k2])).ln();
-    assert!(rel(tau_got, tau) < 0.04, "τ = {tau_got} s, expected (ε1 d2 + ε2 d1)/(σ2 d1) = {tau} s");
-    // instantaneous and relaxed (DC) capacitance of the part, and the charge ratio moving from one to the other
+    assert!(rel(tau_got, tau) < 0.01, "τ = {tau_got} s, expected (ε1 d2 + ε2 d1)/(σ2 d1) = {tau} s");
+    // instantaneous and relaxed (DC) capacitance of the part (exact linear 1D field on Tetra 4_P)
     let c_inst = last(&r, "Slab", "capacitance C");
     let c_dc = last(&r, "Slab", "capacitance C (relaxed, DC)");
-    assert!(rel(c_inst, q0 / v0) < 0.03, "capacitance C = {c_inst} F, expected Q0/V0 = {} F", q0 / v0);
-    assert!(rel(c_dc, qinf / v0) < 0.03, "relaxed capacitance = {c_dc} F, expected Q∞/V0 = {} F", qinf / v0);
+    assert!(rel(c_inst, q0 / v0) < 1e-4, "capacitance C = {c_inst} F, expected Q0/V0 = {} F", q0 / v0);
+    assert!(rel(c_dc, qinf / v0) < 1e-4, "relaxed capacitance = {c_dc} F, expected Q∞/V0 = {} F", qinf / v0);
     let ratio = channel(&r, "Slab", "charge ratio Q/ΔV");
     let k = index_at_time(&r.time, tau);
     assert!(rel(ratio[k], q[k] / v0) < 1e-3, "t = τ: Q/ΔV = {} F, Q/V0 = {} F", ratio[k], q[k] / v0);
-    assert!(rel(*ratio.last().unwrap(), c_dc) < 0.02, "end: Q/ΔV = {} F, relaxed capacitance {c_dc} F", ratio.last().unwrap());
+    // At t_end = 5 τ: Q(5τ)/Q∞ = 1 − 0.25 e^(−5) = 0.99832 (0.17 % below C_dc)
+    assert!(rel(*ratio.last().unwrap(), c_dc) < 0.005, "end: Q/ΔV = {} F, relaxed capacitance {c_dc} F", ratio.last().unwrap());
     // charge balance (Gauss's law over the part): the interface charge brought by conduction from the ground
     // electrode is in the free charge, so electrode charges and free charge sum to zero at every instant
     let qg = channel(&r, "Ground", "charge Q");
@@ -75,5 +79,6 @@ fn electrostatics_two_material_relaxation() {
     for k in 0..q.len() {
         assert!((q[k] + qg[k] + qf[k]).abs() < 1e-6 * qinf, "t = {} s: Q+ {} + Q0 {} + free {} ≠ 0", r.time[k], q[k], qg[k], qf[k]);
     }
-    assert!(rel(-qf[qf.len() - 1], q[q.len() - 1]) < 0.02, "end: free charge {} C, expected about −Q+ = {} C (ground electrode nearly uncharged)", qf[qf.len() - 1], -q[q.len() - 1]);
+    // At t_end = 5 τ: −Q_free(5τ)/Q+(5τ) = 1 − 0.75 e^(−5) / 0.99832 = 0.99494 (0.51 % below 1)
+    assert!(rel(-qf[qf.len() - 1], q[q.len() - 1]) < 0.01, "end: free charge {} C, expected about −Q+ = {} C (ground electrode nearly uncharged)", qf[qf.len() - 1], -q[q.len() - 1]);
 }

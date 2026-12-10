@@ -27,7 +27,7 @@ const SPECIES: [&str; 10] = ["CO2", "H2O", "CO", "H2", "O2", "N2", "NO", "OH", "
 
 #[test]
 fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserves_elements_and_energy() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut b = B::new("CH4–air equilibrium flame temperature", "");

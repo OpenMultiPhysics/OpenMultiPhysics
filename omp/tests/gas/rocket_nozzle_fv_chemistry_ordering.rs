@@ -38,7 +38,7 @@ fn nozzle(chem: &str) -> Out {
 
 #[test]
 fn isp_frozen_below_finite_rate_below_equilibrium() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let (fr, kn, eq) = (nozzle(CHEM_FROZEN), nozzle(CHEM_KIN), nozzle(CHEM_EQ));

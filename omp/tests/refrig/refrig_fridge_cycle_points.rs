@@ -43,10 +43,7 @@ fn h_liquid(f: &Fluid, p: f64, sub: f64, x: f64) -> f64 {
 
 #[test]
 fn fridge_cycle_matches_the_independent_cycle_calculation() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
-    let f = fluid("R-134a (HFC-134a)").unwrap();
+    let f = fluid("R-134a (Tillner-Roth EOS)").unwrap();
     let (eta_is, eta_m, f_loss) = (0.65, 0.85, 0.3);
 
     // ---------------------------------------------------------------- 1. property anchor (CoolProp 8.1)
@@ -67,7 +64,8 @@ fn fridge_cycle_matches_the_independent_cycle_calculation() {
     assert!(rel(f.state(pe, h1).rho(), 6.8354) < 0.01, "suction density {}", f.state(pe, h1).rho());
 
     // ---------------------------------------------------------------- 2. the example run
-    let p = demo_id("ref_fridge_r134a");
+    let mut p = demo_id("ref_fridge_r134a");
+    crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
     let r = run(&p, 0);
     let t = &r.time;
     let c = |comp: &str, name: &str| channel(&r, comp, name);

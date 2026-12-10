@@ -23,8 +23,8 @@ fn bessel_struve_and_piston_impedance_match_tables() {
     // small argument
     let (r, x) = piston_impedance(0.05);
     assert!((r / (0.05f64.powi(2) / 8.0) - 1.0).abs() < 2e-3 && (x / (4.0 * 0.05 / (3.0 * PI)) - 1.0).abs() < 2e-3, "({r}, {x})");
-    // large argument
+    // large argument: |2 J1(200) / 200| ~ 5.4e-4
     let (r, x) = piston_impedance(200.0);
-    assert!((r - 1.0).abs() < 0.1, "R1(200) = {r}");
+    assert!((r - 1.0).abs() < 2e-3, "R1(200) = {r}");
     assert!((x / (4.0 / (PI * 200.0)) - 1.0).abs() < 0.1, "X1(200) = {x}");
 }

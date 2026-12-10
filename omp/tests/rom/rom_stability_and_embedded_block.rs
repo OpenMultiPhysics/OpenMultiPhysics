@@ -11,7 +11,7 @@
 //!    §3.1: series thermal resistances of a plane wall).
 
 use omp::demos::rom_kit::Wall;
-use omp::demos::{ch, fc, n, txt, B};
+use omp::demos::{ch, fc, txt, B};
 use omp::model::{Project, StudyKind};
 use omp::rom::io::RomFile;
 use omp::rom::linalg::DMat;

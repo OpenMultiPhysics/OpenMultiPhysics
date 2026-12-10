@@ -27,7 +27,11 @@ use omp::chrono::{
 fn sensor_imu_and_gps_dynamic_tracking() {
     let avail = sensor_available();
     if avail < 1 {
-        eprintln!("skipping sensor_imu_and_gps_dynamic_tracking: Chrono::Sensor not built (sensor_available() == 0)");
+        eprintln!("skipped: Chrono::Sensor unavailable");
+        assert!(
+            std::env::var("OMP_REQUIRE_SENSOR").as_deref() != Ok("1"),
+            "OMP_REQUIRE_SENSOR=1 is set, but Chrono::Sensor is unavailable (sensor_available() == 0)"
+        );
         return;
     }
 

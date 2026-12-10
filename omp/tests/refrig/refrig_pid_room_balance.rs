@@ -21,7 +21,7 @@ fn pid_compressor_speed_holds_the_room() {
         "Compressor",
         300.0,
         120.0,
-        &[("fluid", ch("R-134a (HFC-134a)")), ("model", ch("Quasi-steady cycle")), ("disp", n(25.0)), ("eta_is", n(0.65)), ("drive", ch("Speed over time")), ("rpm", f(FnSpec::Const { v: 3000.0 })), ("tau", n(30.0))],
+        &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("model", ch("Quasi-steady cycle")), ("disp", n(25.0)), ("eta_is", n(0.65)), ("drive", ch("Speed over time")), ("rpm", f(FnSpec::Const { v: 3000.0 })), ("tau", n(30.0))],
     );
     let cond = b.add("ref_condenser", "Condenser", 450.0, 240.0, &[("ua", n(400.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.5)), ("cp", n(1006.0))]);
     let rec = b.add("ref_receiver", "Receiver", 600.0, 240.0, &[]);

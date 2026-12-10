@@ -89,12 +89,12 @@ fn fe_principal_stress() {
         prj.study.gravity = [0.0; 3];
         let r = run(&prj, 0);
         for (what, got) in [("hydrostatic", last(&r, "Block", "hydrostatic stress (peak)")), ("min principal", last(&r, "Block", "min principal stress")), ("max principal", last(&r, "Block", "max principal stress"))] {
-            if rel(got, sig) >= 0.03 {
+            if rel(got, sig) >= 1e-3 {
                 fails.push(format!("thermo-elastic {el} {what}: {got:.6e} vs {sig:.6e}"));
             }
         }
         let vm = last(&r, "Block", "von Mises stress max");
-        if vm.abs() >= 0.03 * sig.abs() {
+        if vm.abs() >= 1e-3 * sig.abs() {
             fails.push(format!("thermo-elastic {el} von Mises max: {vm:.6e} vs 0"));
         }
     }

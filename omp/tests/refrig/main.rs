@@ -3,6 +3,28 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+/// Returns `true` when Cantera is linked. Otherwise panics if `OMP_REQUIRE_CANTERA=1`,
+/// or logs a skip message and returns `false`.
+pub(crate) fn require_cantera() -> bool {
+    if omp::gas::cantera::available() {
+        return true;
+    }
+    if std::env::var("OMP_REQUIRE_CANTERA").as_deref() == Ok("1") {
+        panic!("Cantera is not available (OMP_REQUIRE_CANTERA=1)");
+    }
+    eprintln!("skipped: Cantera not available");
+    false
+}
+
+/// Switches every `ref_compressor` in `p` to the given refrigerant choice label (e.g. a native
+/// Rust multiparameter Helmholtz EOS so pure cycle/loop tests do not depend on Cantera).
+pub(crate) fn set_comp_fluid(p: &mut common::Project, label: &str) {
+    let ids: Vec<u32> = p.components.iter().filter(|c| c.kind == "ref_compressor").map(|c| c.id).collect();
+    for id in ids {
+        p.set(id, "fluid", common::ch(label));
+    }
+}
+
 mod refrig_accumulator_valve_closure;
 mod refrig_ahri_eev_loop;
 mod refrig_ahri_polynomial;

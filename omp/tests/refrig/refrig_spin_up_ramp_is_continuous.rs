@@ -16,9 +16,6 @@ use crate::common::*;
 
 #[test]
 fn compressor_flow_ramps_smoothly_through_150_to_300_rpm() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let mut b = B::new("compressor spin-up", "");
     let spin = b.add("motor_speed", "Spin", 0.0, 0.0, &[("speed", f(FnSpec::Table { pts: vec![[0.0, 0.0], [100.0, 600.0 * std::f64::consts::PI / 30.0]] }))]);
     let shaft = b.add("shaft", "Crank", 150.0, 0.0, &[("inertia", n(2.5e-3))]);
@@ -27,7 +24,7 @@ fn compressor_flow_ramps_smoothly_through_150_to_300_rpm() {
         "Compressor",
         300.0,
         0.0,
-        &[("fluid", ch("R-134a (HFC-134a)")), ("model", ch("Quasi-steady cycle")), ("disp", n(24.0)), ("eta_is", n(0.68)), ("clearance", n(0.02)), ("drive", ch("Shaft (shaft interface)")), ("rpm_static", n(3500.0))],
+        &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("model", ch("Quasi-steady cycle")), ("disp", n(24.0)), ("eta_is", n(0.68)), ("clearance", n(0.02)), ("drive", ch("Shaft (shaft interface)")), ("rpm_static", n(3500.0))],
     );
     let cond = b.add("ref_condenser", "Condenser", 500.0, 0.0, &[("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.6)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))]);
     let rec = b.add("ref_receiver", "Receiver", 700.0, 0.0, &[]);

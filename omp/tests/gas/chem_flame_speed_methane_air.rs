@@ -14,7 +14,7 @@ use crate::common::*;
 
 #[test]
 fn stoichiometric_methane_air_flame_speed() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut p = demo_id("chem_flame_speed");

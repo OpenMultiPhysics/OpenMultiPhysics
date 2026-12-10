@@ -127,6 +127,7 @@ fn empty_case_result(time: Vec<f64>, channels: Vec<ChannelMeta>, data: Vec<Vec<f
         pde_fields: vec![],
         mag: None,
         mag_3d: None,
+        sensor_raw: vec![],
         audit: None,
     }
 }

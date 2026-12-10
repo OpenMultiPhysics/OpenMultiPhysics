@@ -4,7 +4,6 @@
 //! counted, plateaus and monotone intermediate points are not reversals, a gate removes small
 //! reversals, and a sampled sine of 20 periods gives 19.5 cycles of range 2A plus two half cycles of range A.
 
-use crate::common::*;
 use omp::life::rainflow::*;
 
 fn table(c: &[Cycle]) -> Vec<(f64, f64)> {

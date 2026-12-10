@@ -25,9 +25,6 @@ fn applied(method: ContactMethod, envelope: f64, margin: f64) -> (f64, f64) {
 
 #[test]
 fn vehicle_probe_keeps_collision_envelope() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
-        return;
-    }
     for method in [ContactMethod::Smc, ContactMethod::Nsc] {
         let (e, m) = applied(method, 0.004, 0.003);
         assert!((e - 0.004).abs() < 1e-12 && (m - 0.003).abs() < 1e-12, "{method:?}: applied (envelope, margin) = ({e}, {m}), expected (0.004, 0.003)");

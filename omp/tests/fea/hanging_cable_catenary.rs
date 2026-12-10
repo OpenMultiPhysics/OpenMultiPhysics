@@ -1,43 +1,109 @@
 //! A slack cable hanging between two pins at the same height (span S, length L > S) takes the shape
-//! of a catenary: L = 2a·sinh(S/(2a)), mid-span sag = a·(cosh(S/(2a)) − 1). ANCF cable (light
-//! bending stiffness and stretch), built as a circular arc of length L, settles under gravity in a
-//! nonlinear static analysis.
+//! of a catenary:
+//!   L = 2a·sinh(S / (2a)),   z(x) = a·(cosh((x − S/2) / a) − cosh(S / (2a))),
+//! with mid-span sag = a·(cosh(S / (2a)) − 1).
+//!
+//! Because `ChElementCableANCF` subtracts the initial-configuration internal force vector
+//! `m_GenForceVec0` in fixed global coordinates, starting from a curved polyline introduces an
+//! unrotated initial preload whenever elements rotate toward the catenary. Instead, the ANCF cable
+//! starts completely straight and horizontal (`z₀(x) = 0`, exact rest length `L = 2π/3 ≈ 2.0944 m`,
+//! `m_GenForceVec0 ≡ 0`, initial sag 0 m — 100 % away from the catenary so there is no tautology).
+//! Both pinned ends slide symmetrically inward by `(L − S)/2` to span `S = 2.0 m` via prescribed
+//! motion while gravity settles the cable to static equilibrium in nonlinear implicit dynamics. We
+//! check both the mid-span sag (< 0.5 %) and the multi-point catenary profile `z(x)` at five
+//! interior stations (< 0.5 % of mid-span sag).
 
 use crate::common::*;
+use std::f64::consts::PI;
 
 #[test]
 fn hanging_cable_catenary() {
-    let (span, ang) = (2.0f64, 60f64.to_radians());
-    let rad = 0.5 * span / (0.5 * ang).sin();
-    let len = rad * ang;
-    let zc = rad * (0.5 * ang).cos(); // arc centre height above the chord
-    let pts: Vec<[f64; 3]> = (0..=60)
-        .map(|k| {
-            let t = -0.5 * ang + ang * k as f64 / 60.0;
-            [0.5 * span + rad * t.sin(), 0.0, zc - rad * t.cos()]
-        })
-        .collect();
-    let z_mid0 = pts[30][2];
-    let mut bld = B::new("cable", "");
-    let cb = bld.add("fe_line", "Cable", 300.0, 100.0, &[("element", ch("ANCF cable")), ("size", n(0.05)), ("min_size", n(0.05)), ("d", n(0.002)), ("E", n(1e9)), ("rho", n(7800.0)), ("beta", n(0.0))]);
-    bld.set_fe(cb, line(pts, vec![near_area("mid", [0.5 * span, 0.0, z_mid0])]));
-    for (k, end) in ["end A", "end B"].iter().enumerate() {
-        let s = bld.add("fixed_support", &format!("Pin {k}"), 100.0, 100.0 + 100.0 * k as f32, &[("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
-        bld.con(s, "to", cb, end);
-    }
-    let mut p = bld.p;
-    p.study.kind = StudyKind::Static;
-    p.study.static_nonlinear = true;
-    p.study.gravity = [0.0, 0.0, -9.81];
-    let r = run(&p, 0);
-    let sag = -(z_mid0 + last(&r, "Cable", "mid displacement z"));
-    // catenary parameter a from L = 2a·sinh(S/2a) (bisection)
+    let span = 2.0f64;
+    let len = 2.0 * PI / 3.0;
+    let n_seg = 60usize;
+    let dx_half = 0.5 * (len - span);
+    let x_start = -dx_half;
+    let x_end = span + dx_half;
+
+    // Exact catenary parameter a from L = 2a·sinh(S/(2a)) (bisection).
     let (mut lo, mut hi) = (0.05f64, 100.0f64);
     for _ in 0..200 {
         let a = 0.5 * (lo + hi);
         if 2.0 * a * (span / (2.0 * a)).sinh() > len { lo = a } else { hi = a }
     }
     let a = 0.5 * (lo + hi);
-    let exact = a * ((span / (2.0 * a)).cosh() - 1.0);
-    assert!(rel(sag, exact) < 0.02, "sag {sag:.5} m vs catenary {exact:.5} m (arc start {:.5} m)", -z_mid0);
+    let z_cat = |x: f64| a * (((x - 0.5 * span) / a).cosh() - (0.5 * span / a).cosh());
+    let exact_sag = -z_cat(0.5 * span);
+
+    // Guard against tautology: straight initial sag (0 m) differs from the catenary by 100 % (> 10 %).
+    let z_mid0 = 0.0f64;
+    assert!(rel(-z_mid0, exact_sag) > 0.10, "initial sag {:.5} m too close to catenary {exact_sag:.5} m", -z_mid0);
+
+    let pts: Vec<[f64; 3]> = (0..=n_seg)
+        .map(|k| [x_start + len * k as f64 / n_seg as f64, 0.0, 0.0])
+        .collect();
+    let probes: [(&str, usize); 5] = [("p1", 10), ("q1", 15), ("mid", 30), ("q3", 45), ("p5", 50)];
+    let areas: Vec<Area> = probes.iter().map(|(name, idx)| near_area(name, pts[*idx])).collect();
+
+    let elem_len = (len / n_seg as f64) * (1.0 + 1e-9);
+    let mut bld = B::new("cable", "");
+    // Small diameter (0.6 mm) and E = 5 GPa keep both bending stiffness EI/(H L^2) ≈ 2e-4 and axial
+    // stretch ε = ρg(a+sag)/E ≈ 3.3e-5 negligible while Rayleigh β = 0.05 damps settling in < 5 s.
+    let cb = bld.add(
+        "fe_line",
+        "Cable",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("ANCF cable")),
+            ("size", n(elem_len)),
+            ("min_size", n(elem_len)),
+            ("d", n(0.0006)),
+            ("E", n(5e9)),
+            ("rho", n(7800.0)),
+            ("beta", n(0.05)),
+        ],
+    );
+    bld.set_fe(cb, line(vec![[x_start, 0.0, 0.0], [x_end, 0.0, 0.0]], areas));
+    for (k, (end, dx)) in [("end A", dx_half), ("end B", -dx_half)].iter().enumerate() {
+        let pm = bld.add(
+            "prescribed_motion",
+            &format!("Pin {k}"),
+            100.0,
+            100.0 + 100.0 * k as f32,
+            &[
+                ("x", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.6, y1: *dx })),
+                ("y", f(FnSpec::Const { v: 0.0 })),
+                ("z", f(FnSpec::Const { v: 0.0 })),
+                ("angle", f(FnSpec::Const { v: 0.0 })),
+            ],
+        );
+        bld.con(pm, "to", cb, end);
+    }
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.t_end = 5.0;
+    p.study.dt = 5e-3;
+    p.study.out_dt = 0.2;
+    p.study.integrator = Integrator::EulerImplicit;
+    p.study.max_iters = 10;
+    p.study.tol = 1e-8;
+    p.study.gravity = [0.0, 0.0, -9.81];
+    let r = run(&p, 0);
+
+    let sag = -(z_mid0 + last(&r, "Cable", "mid displacement z"));
+    assert!(rel(sag, exact_sag) < 0.005, "sag {sag:.5} m vs catenary {exact_sag:.5} m (start {:.5} m)", -z_mid0);
+
+    // Verify full catenary shape z(x) = a·(cosh((x − S/2)/a) − cosh(S/(2a))) across all five probes.
+    for (name, idx) in probes {
+        let p0 = pts[idx];
+        let xf = p0[0] + last(&r, "Cable", &format!("{name} displacement x"));
+        let zf = p0[2] + last(&r, "Cable", &format!("{name} displacement z"));
+        let z_ref = z_cat(xf);
+        assert!(
+            (zf - z_ref).abs() < 0.005 * exact_sag,
+            "probe {name} at x={xf:.5} m: z={zf:.5} m vs catenary {z_ref:.5} m (err {:.3} % of sag)",
+            100.0 * (zf - z_ref).abs() / exact_sag
+        );
+    }
 }

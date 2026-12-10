@@ -23,7 +23,7 @@ fn inverter_rl_fundamental() {
     let amp = 2.0 / cnt * sc.hypot(ss);
     let z = (10.0f64.powi(2) + (w * 20e-3).powi(2)).sqrt();
     let expected = 0.8 * 400.0 / 2.0 / z;
-    assert!(rel(amp, expected) < 0.08, "fundamental {amp} vs {expected}");
+    assert!(rel(amp, expected) < 0.025, "fundamental {amp} vs {expected}");
     // losses of the devices are reported and the junction temperature rose
     assert!(last(&r, "Inverter", "total total loss (average)") > 5.0);
     assert!(last(&r, "Inverter", "total peak junction temperature") > 25.0);

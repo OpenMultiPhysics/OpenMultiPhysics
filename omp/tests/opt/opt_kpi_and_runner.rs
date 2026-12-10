@@ -69,6 +69,7 @@ fn synthetic_result() -> CaseResult {
         pde_fields: vec![],
         mag: None,
         mag_3d: None,
+        sensor_raw: vec![],
         audit: None,
     }
 }
@@ -322,9 +323,9 @@ fn spring_mass_optimization_and_rdo_target() {
             method: OptMethod::BayesianOpt,
             doe_sampler: DoeSampler::MaximinLhs,
             doe_samples: 5,
-            max_evals: 12,
+            max_evals: 16,
             rdo_sigma_weight: 2.0,
-            rdo_samples: 6,
+            rdo_samples: 8,
             seed: 42,
             ..Default::default()
         },
@@ -336,8 +337,8 @@ fn spring_mass_optimization_and_rdo_target() {
     let score_min = objective_to_min(OptGoal::Target(target_defl), rdo_best.objectives[0]);
     assert!(score_min < 0.01, "RDO Target score mu + 2*sigma = {score_min}, expected < 0.01");
     assert!(
-        (2500.0..=4500.0).contains(&rdo_best.params[0]),
-        "RDO stiffness k = {} N/m, expected near 3270 N/m (within [2500, 4500])",
+        rel(rdo_best.params[0], 3270.0) < 0.05,
+        "RDO stiffness k = {:.1} N/m, expected within 5% of analytical 3270 N/m",
         rdo_best.params[0]
     );
 }

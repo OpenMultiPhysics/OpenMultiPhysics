@@ -38,7 +38,7 @@ fn flexible_radiation_matches_rigid() {
     for mic in ["0, 0, 1", "0.6, 0, 0.8"] {
         let (a, b2) = (spl(&rr, mic), spl(&rf, mic));
         for (x, y) in a.iter().zip(&b2) {
-            assert!(x.is_finite() && (x - y).abs() < 1.5, "mic ({mic}): rigid {x} dB vs flexible {y} dB");
+            assert!(x.is_finite() && (x - y).abs() <= 0.5, "mic ({mic}): rigid {x} dB vs flexible {y} dB");
         }
     }
 }

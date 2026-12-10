@@ -9,8 +9,10 @@
 //! τ = 0.708 s). The circuit sees the part through its reduced-order port (C_inst, DC conductance 0 and one series
 //! R-C relaxation mode): a port of C_inst alone would carry no current after the initial charge. The current that
 //! Chrono's field solution gives at the electrode must agree with the circuit current.
-//! Tolerances: 3 % of I(0+) on the circuit current (layers exact on the 16-layer mesh, circuit integration),
-//! 3 % on the FE current against the step mean of the circuit current (backward difference of the FE charge).
+//! Tolerances: 2 % local relative error on the circuit current and on the FE electrode current
+//! against the step mean of the circuit current across t = 0.25 τ .. 2 τ (layers exact on the
+//! 16-layer mesh; backward Euler at dt = τ/100 shifts e^(−t/τ) by +1.0 % at t = 2 τ and the
+//! series charging resistance R_s C_dc = (4/3)×10⁻³ τ adds +0.13 %).
 
 use crate::common::*;
 
@@ -60,8 +62,16 @@ fn electrostatics_mw_port_step() {
         let k = index_at_time(&r.time, frac * tau);
         let t = r.time[k];
         let exact = i0 * (-t / tau).exp();
-        assert!((i_r[k] - exact).abs() < 0.03 * i0, "t = {t} s: circuit current {} A, expected (C_dc − C_inst) V0/τ e^(−t/τ) = {exact} A", i_r[k]);
+        assert!(
+            i_r[k] > 0.0 && rel(i_r[k], exact) < 0.02,
+            "t = {t} s: circuit current {} A, expected (C_dc − C_inst) V0/τ e^(−t/τ) = {exact} A",
+            i_r[k]
+        );
         let step_mean = 0.5 * (i_r[k] + i_r[k - 1]);
-        assert!((i_fe[k] - step_mean).abs() < 0.03 * i0, "t = {t} s: FE electrode current {} A, circuit {step_mean} A", i_fe[k]);
+        assert!(
+            i_fe[k] > 0.0 && rel(i_fe[k], step_mean) < 0.02,
+            "t = {t} s: FE electrode current {} A, circuit {step_mean} A",
+            i_fe[k]
+        );
     }
 }

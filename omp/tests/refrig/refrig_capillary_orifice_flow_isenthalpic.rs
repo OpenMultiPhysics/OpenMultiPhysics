@@ -15,14 +15,11 @@
 use crate::common::*;
 use omp::refrig::fluid::fluid;
 
-const R134A: &str = "R-134a (HFC-134a)";
+const R134A: &str = "R-134a (Tillner-Roth EOS)";
 const CDA_MM2: f64 = 0.2;
 
 #[test]
 fn orifice_flow_and_isenthalpic_expansion() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let mut b = B::new("capillary cycle", "");
     let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &[("fluid", ch(R134A)), ("disp", n(10.0)), ("eta_is", n(0.7)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(3.0)), ("rpm", f(FnSpec::Const { v: 3000.0 }))]);
     let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))]);

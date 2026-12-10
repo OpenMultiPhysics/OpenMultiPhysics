@@ -52,7 +52,7 @@ fn nozzle(pb: f64, t_end: f64) -> Out {
 
 #[test]
 fn back_pressure_above_exit_shock_pressure_puts_shock_into_the_bell() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     // below the pressure behind a normal shock at the exit (2.8 bar): supersonic exit, no shock inside

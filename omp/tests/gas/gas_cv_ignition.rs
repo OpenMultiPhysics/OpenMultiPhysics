@@ -6,7 +6,7 @@ use omp::gas::chem::Chem;
 
 #[test]
 fn constant_volume_ignition_reaches_uv_equilibrium_temperature() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let p = demo_id("gas_cv_ignition");

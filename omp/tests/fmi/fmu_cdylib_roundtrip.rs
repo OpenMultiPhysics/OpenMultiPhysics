@@ -36,7 +36,7 @@ fn roundtrip(version: FmiVersion, lib: &std::path::Path) {
         t += 1.0;
         worst = worst.max((unit.get_reals(&[vt]).unwrap()[0] - thermal_analytic(t, p0, 10.0)).abs());
     }
-    assert!(worst < 0.4, "{version:?}: largest deviation from the analytic response {worst} K");
+    assert!(worst < 0.05, "{version:?}: largest deviation from the analytic response {worst} K");
     assert!(unit.do_step(t, 0.05).is_err(), "{version:?}: a step off the grid is an error status, not a crash");
     unit.terminate().unwrap();
     drop(unit);
@@ -46,7 +46,11 @@ fn roundtrip(version: FmiVersion, lib: &std::path::Path) {
 #[test]
 fn fmu_with_the_real_library_loads_and_follows_the_analytic_response() {
     let Some(lib) = locate_fmu_library() else {
-        eprintln!("skipped: the omp-fmu library was not found (cargo build --release -p omp-fmu, or set OMP_FMU_LIB)");
+        eprintln!("skipped: omp-fmu cdylib not found");
+        assert!(
+            std::env::var("OMP_REQUIRE_FMU_LIB").as_deref() != Ok("1"),
+            "OMP_REQUIRE_FMU_LIB=1 is set, but omp-fmu cdylib was not found (build with `cargo build --release -p omp-fmu` or set OMP_FMU_LIB)"
+        );
         return;
     };
     roundtrip(FmiVersion::V2, &lib);

@@ -11,7 +11,7 @@
 //!     the weight share of that node itself, which goes straight into the support (the same mechanism that the solid
 //!     tests in `multiphysics_gravity` accept as 1 - 1/(2·nz)). Statics requires the support to carry m·g, so the
 //!     correct assertion is kept at a 1 % tolerance and is expected to fail until the reaction is completed; it is a
-//!     finding for `physics-investigator`, not a tolerance to widen.
+//!     known open issue in the ANCF nodal-weight reaction recovery, not a tolerance to widen.
 
 use crate::common::*;
 

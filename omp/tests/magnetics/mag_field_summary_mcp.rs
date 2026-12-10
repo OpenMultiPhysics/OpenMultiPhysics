@@ -16,10 +16,10 @@
 //!    with a $g = 1\text{ mm}$ air gap ($A_g = 4\times 10^{-4}\text{ m}^2$). Steady current is
 //!    $I = V/R = 12\text{ A}$ ($\mathcal{F} = N I = 2400\text{ A·turns}$, $P_{\text{cu}} = 288\text{ W}$).
 //!    Solving Ampere's law $H_{\text{M19}}(B_c) l_c + (B_c k_{\text{stack}} A_c / (\mu_0 A_g)) g = N I$
-//!    yields $B_c \approx 1.74474\text{ T}$, $\Phi = B_c k_{\text{stack}} A_c \approx 6.6300\times 10^{-4}\text{ Wb}$,
-//!    air-gap $B_g = B_c k_{\text{stack}} \approx 1.6575\text{ T}$, gap energy
-//!    $W_g = \frac{1}{2} \frac{g}{\mu_0 A_g} \Phi^2 \approx 0.4372\text{ J}$, and non-zero winding
-//!    flux linkage $\Psi = N \Phi + L_{\text{end}} I \approx 0.1446\text{ Wb}$.
+//!    yields $B_c \approx 1.73815\text{ T}$, $\Phi = B_c k_{\text{stack}} A_c \approx 6.6050\times 10^{-4}\text{ Wb}$,
+//!    air-gap $B_g = B_c k_{\text{stack}} \approx 1.6512\text{ T}$, gap energy
+//!    $W_g = \frac{1}{2} \frac{g}{\mu_0 A_g} \Phi^2 \approx 0.4340\text{ J}$, and non-zero winding
+//!    flux linkage $\Psi = N \Phi + L_{\text{end}} I \approx 0.1441\text{ Wb}$.
 
 use crate::common::*;
 use omp::mag::MU0;
@@ -106,6 +106,20 @@ fn mag_field_summary_helmholtz_3d() {
         .expect("filtered HelmholtzAir summary");
     assert_eq!(filtered.domains.len(), 1);
     assert_eq!(filtered.domains[0].comp, "HelmholtzAir");
+
+    // FE windings appear in summary.windings with exact imposed current
+    for cname in ["BottomCoil", "TopCoil"] {
+        let w = summary
+            .windings
+            .iter()
+            .find(|w| w.comp == cname)
+            .unwrap_or_else(|| panic!("{cname} winding summary missing"));
+        assert!(
+            rel(w.current_a, current) < 1e-6,
+            "{cname} summary current={} A vs {current} A",
+            w.current_a
+        );
+    }
 }
 
 #[test]
@@ -127,7 +141,13 @@ fn mag_field_summary_c_core_reluctance() {
     let w_g_ref = 0.5 * r_g * phi_ref * phi_ref;
     let p_cu_ref = i_ss * i_ss * r_coil; // 288 W
 
-    // 0D reluctance domain present with peak flux density matching saturated M19 operating point (~1.745 T)
+    // 0D reluctance domain present with peak flux density matching saturated M19 operating point (~1.738 T);
+    // 0D reluctance windings are reported in dom.branches rather than FE summary.windings.
+    assert!(
+        summary.windings.is_empty(),
+        "0D reluctance network should report windings in dom.branches, got {:?}",
+        summary.windings
+    );
     let dom = summary
         .domains
         .iter()
@@ -178,24 +198,40 @@ fn mag_field_summary_c_core_reluctance() {
         gap_br.energy_j
     );
 
-    // Winding branch carries non-zero magnetic flux matching Phi (so flux linkage Psi = N*Phi + L_end*I > 0)
+    // Winding branch carries positive magnetic flux matching Phi and flux linkage Psi = N*Phi + L_end*I ≈ 0.1446 Wb.
     let winding_br = dom
         .branches
         .iter()
         .find(|br| br.comp == "Winding" && br.kind == "mag_mmf")
         .expect("Winding branch in 0D reluctance summary");
     assert!(
-        rel(winding_br.flux_wb.abs(), phi_ref) < 0.005,
+        winding_br.flux_wb > 0.0 && core_br.flux_wb > 0.0 && gap_br.flux_wb > 0.0,
+        "series reluctance loop fluxes must share positive sign: winding={:.6e}, core={:.6e}, gap={:.6e}",
+        winding_br.flux_wb,
+        core_br.flux_wb,
+        gap_br.flux_wb
+    );
+    assert!(
+        rel(core_br.flux_wb, winding_br.flux_wb) < 1e-6 && rel(gap_br.flux_wb, winding_br.flux_wb) < 1e-6,
+        "flux continuity violated across series branches: winding={:.6e}, core={:.6e}, gap={:.6e}",
+        winding_br.flux_wb,
+        core_br.flux_wb,
+        gap_br.flux_wb
+    );
+    assert!(
+        rel(winding_br.flux_wb, phi_ref) < 0.005,
         "Winding branch flux={:.6e} Wb vs {phi_ref:.6e} Wb",
         winding_br.flux_wb
     );
-    let psi_winding = n_turns * winding_br.flux_wb.abs() + l_end * i_ss;
-    assert!(psi_winding > 0.1, "expected non-zero winding flux linkage, got {psi_winding} Wb");
-    if let Some(w_sum) = summary.windings.iter().find(|w| w.comp == "Winding") {
-        assert!(
-            w_sum.flux_linkage_wb.abs() > 0.0,
-            "expected non-zero winding summary flux linkage, got {}",
-            w_sum.flux_linkage_wb
-        );
-    }
+    let i_meas = last(&res, "Winding", "current");
+    let mmf_meas = last(&res, "Winding", "MMF");
+    assert!(rel(i_meas, i_ss) < 0.005, "Winding current {i_meas:.4} A vs {i_ss:.4} A");
+    assert!(rel(mmf_meas, mmf) < 0.005, "Winding MMF {mmf_meas:.2} A·turns vs {mmf:.2} A·turns");
+
+    let psi_ref = n_turns * phi_ref + l_end * i_ss;
+    let psi_winding = n_turns * winding_br.flux_wb + l_end * i_meas;
+    assert!(
+        rel(psi_winding, psi_ref) < 0.01,
+        "Winding flux linkage Psi={psi_winding:.6} Wb vs theoretical N*Phi+L_end*I={psi_ref:.6} Wb"
+    );
 }

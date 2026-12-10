@@ -1,5 +1,6 @@
 //! Rotating detonation engine (H2–air annulus): the detonation wave launched by the igniter kernel
-//! circles the annulus at the Chapman–Jouguet speed of the mixture.
+//! circles the annulus in the physical RDE velocity-deficit band (80–102 % of the equilibrium
+//! Chapman–Jouguet speed ≈ 1980 m/s for stoichiometric H2–air at 300 K, 2 bar).
 
 use crate::common::*;
 
@@ -8,12 +9,29 @@ fn rde_wave_runs_at_the_chapman_jouguet_speed() {
     let p = demo_id("gas_rde");
     let r = run(&p, 0);
     let wave = r.metrics.iter().find(|m| m.0 == "Annulus" && m.1 == "rotating wave speed").expect("rotating wave speed metric").2;
-    // CJ speed of the fresh mixture of the model (stoichiometric H2–air)
+    // CJ speed of the fresh mixture of the model (stoichiometric H2–air at 300 K, 2 bar)
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let y = mech.fuel_air("H2", "O2:1, N2:3.76", 1.0).unwrap();
-    let cj = omp::gas::chem::cj_speed(&mech, &y, 300.0, 2e5).unwrap();
-    assert!(cj > 1800.0 && cj < 2300.0, "CJ speed {cj} m/s");
-    assert!(wave > 0.7 * cj && wave < 1.3 * cj, "rotating wave speed {wave} m/s vs CJ {cj} m/s");
+    if omp::gas::cantera::available() {
+        let chem = omp::gas::chem::Chem::new(mech.clone(), true).unwrap();
+        let (cj_eq, is_eq) = chem.cj_speed(&y, 300.0, 2e5).unwrap();
+        assert!(is_eq, "Cantera is linked: expected equilibrium CJ speed");
+        assert!(
+            rel(cj_eq, 1980.0) < 0.02,
+            "equilibrium CJ speed {cj_eq:.1} m/s vs 1980 m/s"
+        );
+        assert!(
+            (0.80 * cj_eq..=1.02 * cj_eq).contains(&wave),
+            "rotating wave speed {wave:.1} m/s outside physical velocity-deficit range [0.80, 1.02] × CJ_eq ({cj_eq:.1} m/s)"
+        );
+    } else {
+        let cj = omp::gas::chem::cj_speed(&mech, &y, 300.0, 2e5).unwrap();
+        assert!(cj > 1980.0 && cj < 2250.0, "frozen CJ speed {cj:.1} m/s");
+        assert!(
+            (0.75 * cj..=1.02 * cj).contains(&wave),
+            "rotating wave speed {wave:.1} m/s vs frozen CJ {cj:.1} m/s"
+        );
+    }
     // the front is a real detonation: pressure probes see a peak well above the initial 2 bar
     let pk = channel(&r, "Annulus", "peak pressure").into_iter().fold(0.0_f64, f64::max);
     assert!(pk > 1.0e6, "peak pressure {pk} Pa");

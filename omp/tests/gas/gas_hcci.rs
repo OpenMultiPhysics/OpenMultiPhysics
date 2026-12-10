@@ -9,7 +9,7 @@ fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
 
 #[test]
 fn hcci_auto_ignition() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let p = demo_id("gas_hcci");

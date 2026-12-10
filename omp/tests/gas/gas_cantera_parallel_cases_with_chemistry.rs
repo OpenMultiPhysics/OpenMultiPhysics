@@ -14,7 +14,7 @@ use omp::run::{RunMsg, run_cases};
 
 #[test]
 fn parallel_cantera_cases_reach_their_uv_equilibrium() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut p = demo_id("gas_cv_ignition");

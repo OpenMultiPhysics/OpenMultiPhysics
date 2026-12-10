@@ -250,7 +250,13 @@ fn maxwell_stress_and_virtual_work_airgap_force() {
     ];
     let f_mst = mst_polyline_2d(&fem, &sol, &contour, [0.0, 0.0], true, 16).unwrap();
     assert!(
-        rel(f_mst.force[1], f_vw.force[1]) < 0.03,
+        f_mst.force[1] < 0.0 && f_vw.force[1] < 0.0,
+        "Both MST ({:.3} N) and Virtual Work ({:.3} N) forces must be attractive (negative y)",
+        f_mst.force[1],
+        f_vw.force[1]
+    );
+    assert!(
+        rel(f_mst.force[1], f_vw.force[1]) < 0.02,
         "MST Fy={:.3} N vs Virtual Work Fy={:.3} N",
         f_mst.force[1],
         f_vw.force[1]

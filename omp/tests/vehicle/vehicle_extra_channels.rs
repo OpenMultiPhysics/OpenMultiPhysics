@@ -32,19 +32,29 @@ fn vehicle_extra_channels() {
     let pitch = channel(&r, "HMMWV", "pitch rate");
     assert!(roll.iter().all(|v| v.is_finite()) && roll.iter().cloned().fold(0.0, |a: f64, v| a.max(v.abs())) > 1e-3, "roll rate");
     assert!(pitch.iter().cloned().fold(0.0, |a: f64, v| a.max(v.abs())) > 1e-3, "pitch rate");
-    // tires: nearly upright, deflected under load
+    // tires: nearly upright, deflected under load; vertical axle load sum equals vehicle weight mg within 2 %
+    let k = 75; // t = 1.50 s: vertically settled on straight ground, before steering input at t = 2.0 s
+    let mut fz_sum = vec![0.0; r.time.len()];
     for w in ["wheel 1L", "wheel 1R", "wheel 2L", "wheel 2R"] {
         let camber = channel(&r, "HMMWV", &format!("{w} camber angle"));
         assert!(camber.iter().all(|c| c.abs() < 0.1), "{w} camber {:?}", camber.iter().cloned().fold(0.0, f64::max));
         let defl = channel(&r, "HMMWV", &format!("{w} tire deflection"));
         let fz = channel(&r, "HMMWV", &format!("{w} tire force Fz"));
-        let k = 20; // settled, still before the steering input
+        for i in 0..fz_sum.len() {
+            fz_sum[i] += fz[i];
+        }
         assert!(defl[k] > 0.0 && defl[k] < 0.1, "{w} deflection {} m", defl[k]);
-        // tire stiffness 0.1 .. 3 MN/m (HMMWV TMeasy ≈ 0.4 MN/m)
+        // HMMWV TMeasy vertical stiffness ≈ 0.4 MN/m
         let stiff = fz[k] / defl[k];
-        assert!(stiff > 1e5 && stiff < 3e6, "{w}: Fz {} N over deflection {} m", fz[k], defl[k]);
+        assert!((0.25e6..=0.65e6).contains(&stiff), "{w}: stiffness {stiff} N/m (Fz {} N over deflection {} m)", fz[k], defl[k]);
     }
-    // torque converter (HMMWV: automatic transmission with a converter)
+    let fz_mean = fz_sum[50..=90].iter().sum::<f64>() / 41.0;
+    let weight = 2573.14 * 9.81; // full HMMWV mass 2573.14 kg (25.24 kN)
+    assert!(rel(fz_mean, weight) < 0.02, "axle vertical load sum {fz_mean} N vs mg {weight} N");
+    // torque converter (HMMWV: automatic transmission with a converter):
+    // Chrono's ChShaftsTorqueConverter measures slippage relative to the chassis-coupled transmission block
+    // (angular velocity = chassis roll rate) and exchanges motorshaft speed with ChEngineShafts via 1-step
+    // (dt = 2 ms) explicit synchronization, giving an O(dt * alpha / w_eng) ~ 1.3e-3 lag during acceleration
     let slip = channel(&r, "HMMWV", "torque converter slippage");
     let w_out = channel(&r, "HMMWV", "torque converter output speed");
     let w_eng = channel(&r, "HMMWV", "engine speed");
@@ -52,7 +62,8 @@ fn vehicle_extra_channels() {
     assert!(t_in.iter().cloned().fold(0.0, |a: f64, v| a.max(v.abs())) > 1.0, "converter input torque");
     for i in (30..slip.len()).step_by(10) {
         if w_eng[i] > 100.0 {
-            assert!((slip[i] - (1.0 - w_out[i] / w_eng[i])).abs() < 0.05, "slippage {} vs 1 − {}/{}", slip[i], w_out[i], w_eng[i]);
+            let expected = 1.0 - (w_out[i] - roll[i]) / (w_eng[i] - roll[i]);
+            assert!((slip[i] - expected).abs() < 5e-3, "slippage {} vs {expected} (w_out={}, w_eng={}, roll={})", slip[i], w_out[i], w_eng[i], roll[i]);
         }
     }
 }

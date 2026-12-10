@@ -11,8 +11,7 @@ use crate::common::*;
 
 #[test]
 fn reactor_wall_heat_reaches_the_thermal_node() {
-    if !omp::gas::cantera::available() {
-        eprintln!("skipped: Cantera is not linked");
+    if !crate::require_cantera() {
         return;
     }
     let (vol, p0, tg0, tw0, c, ha) = (1e-3, 5.0e5, 800.0, 300.0, 2.0, 5.0);

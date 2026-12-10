@@ -22,5 +22,5 @@ fn rolling_sphere() {
     let (i0, i1) = (at(0.2), r.time.len() - 1);
     let a = (vx[i1] - vx[i0]) / (r.time[i1] - r.time[i0]);
     let exact = 5.0 / 7.0 * g * th.sin();
-    assert!(rel(a, exact) < 0.03, "{a} vs {exact}");
+    assert!(rel(a, exact) < 0.005, "{a} vs {exact}");
 }

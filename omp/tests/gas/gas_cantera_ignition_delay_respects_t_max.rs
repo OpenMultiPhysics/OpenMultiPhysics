@@ -12,7 +12,7 @@ use crate::common::*;
 
 #[test]
 fn ignition_delay_window_respects_t_max() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();

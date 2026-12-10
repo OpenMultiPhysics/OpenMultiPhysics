@@ -13,7 +13,7 @@
 
 use crate::common::*;
 use omp::circuit::piezo::Params;
-use omp::hyd::fluid::{fluid, LiquidModel};
+use omp::hyd::fluid::fluid;
 
 #[test]
 fn piezo_injector_stroke() {

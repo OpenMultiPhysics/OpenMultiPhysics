@@ -8,6 +8,7 @@
 //! source and termination the insertion loss equals the transmission loss, and the chamber is the same whether it is
 //! a `Chamber` element or a duct between two area changes.
 
+use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
 
@@ -40,22 +41,82 @@ fn expansion_chamber_tl_matches_closed_form() {
 }
 
 #[test]
-fn small_mean_flow_leaves_the_chamber_tl_nearly_unchanged() {
-    // M = 0 limit: continuity of the flow model (the junction conserves mass and stagnation enthalpy), and the
-    // Myers energy flux through it
+fn mean_flow_convected_chamber_tl_and_pipe_phase_match_myers_theory() {
+    // Isentropic Myers / Munjal mean-flow model: continuity of stagnation enthalpy (1 ± M) p± and
+    // acoustic mass flux S/(ρc) [(1+M)p+ − (1−M)p−] across abrupt area changes preserves the zero-flow
+    // junction scattering in the convected wave variables a± = (1 ± M) p±, while propagation through the
+    // chamber shifts the effective wavenumber to k_c = k / (1 − M_c²) with M_c = M_in / m:
+    //   TL(f, M_in) = 10·log10(1 + ¼ (m − 1/m)² sin²(k L / (1 − M_c²))).
     let gas = Gas::air(293.15, 101325.0);
-    let pipe = |d: f64, len: f64| Element::Pipe { sec: Section::Circle { d }, len, loss: Loss::None };
-    let make = |mach: f64| Muffler { gas, mach_in: mach, elems: vec![pipe(0.04, 0.5), Element::Chamber { d_in: 0.04, d_c: 0.12, d_out: 0.04, len: 0.3, ext_in: 0.0, ext_out: 0.0, loss: Loss::None }, pipe(0.04, 0.5)], source: Source::Anechoic, end: EndKind::Anechoic };
-    for f in [100.0, 286.0, 400.0, 700.0] {
-        let tl0 = make(0.0).response(f).unwrap().tl;
-        let tl_eps = make(1e-7).response(f).unwrap().tl;
-        let tl_flow = make(0.1).response(f).unwrap().tl;
-        assert!((tl_eps - tl0).abs() < 1e-5, "{f} Hz: M = 1e-7: {tl_eps} vs {tl0}");
-        assert!((tl_flow - tl0).abs() < 0.05, "{f} Hz: M = 0.1 changes the TL by {} dB", (tl_flow - tl0).abs());
+    let make_pipe = |d: f64, len: f64| Element::Pipe { sec: Section::Circle { d }, len, loss: Loss::None };
+    let make_chamber = |d1: f64, d2: f64, len: f64, mach: f64| Muffler {
+        gas,
+        mach_in: mach,
+        elems: vec![
+            make_pipe(d1, 0.5),
+            Element::Chamber { d_in: d1, d_c: d2, d_out: d1, len, ext_in: 0.0, ext_out: 0.0, loss: Loss::None },
+            make_pipe(d1, 0.5),
+        ],
+        source: Source::Anechoic,
+        end: EndKind::Anechoic,
+    };
+
+    // 1. Exact signed Myers convected expansion-chamber TL (< 1e-9 dB) on both m = 9 and m = 2.25 chambers
+    for (d1, d2, len, mach) in [(0.04f64, 0.12f64, 0.3f64, 0.1f64), (0.04, 0.12, 0.3, 0.25), (0.04, 0.06, 0.3, 0.35)] {
+        let m = (d2 / d1).powi(2);
+        let mc = mach / m;
+        let m0 = make_chamber(d1, d2, len, 0.0);
+        let mf = make_chamber(d1, d2, len, mach);
+        let mut max_shift = 0.0f64;
+        for f in [100.0, 286.0, 400.0, 572.0, 700.0] {
+            let k = 2.0 * PI * f / gas.c;
+            let kc = k / (1.0 - mc * mc);
+            let tl_exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (kc * len).sin().powi(2)).log10();
+            let tl0 = m0.response(f).unwrap().tl;
+            let tl_flow = mf.response(f).unwrap().tl;
+            assert!((tl_flow - tl_exact).abs() < 1e-9, "m={m}, M={mach}, {f} Hz: got {tl_flow} dB vs exact {tl_exact} dB");
+            // signed shift relative to M = 0 must match theory
+            let shift_got = tl_flow - tl0;
+            let shift_exact = tl_exact - tl0;
+            assert!((shift_got - shift_exact).abs() < 1e-9, "m={m}, M={mach}, {f} Hz: signed shift {shift_got} vs {shift_exact} dB");
+            max_shift = max_shift.max(shift_got.abs());
+        }
+        // ignoring mach_in would produce zero shift and fail immediately
+        assert!(max_shift > 1e-3, "m={m}, M={mach}: expected measurable convected TL shift, got {max_shift} dB");
     }
-    // a straight duct transmits everything whatever the mean flow
+
+    // 2. Directly verify convected phase exp(-j k M L / (1 - M^2)) and k_c = k / (1 - M^2) in pipe()
+    let d = 0.05;
+    let s = PI * d * d / 4.0;
+    let len = 1.3;
+    let f = 517.0;
+    let w = 2.0 * PI * f;
+    let k = w / gas.c;
+    let z = gas.rho * gas.c / s;
+    let wv = wave(&gas, &Section::Circle { d }, Loss::None, w);
+    let t0 = pipe(&wv, s, len, 0.0);
+    for mach in [0.1, 0.3] {
+        let b = 1.0 - mach * mach;
+        let kc_l = k * len / b;
+        let ph = C::from_polar(1.0, -k * mach * len / b);
+        let j = C::new(0.0, 1.0);
+        let expect = [ph * kc_l.cos(), ph * j * z * kc_l.sin(), ph * j * kc_l.sin() / z, ph * kc_l.cos()];
+        let got = pipe(&wv, s, len, mach);
+        for idx in 0..4 {
+            assert!(
+                (got[idx] - expect[idx]).norm() <= 1e-12 * expect[idx].norm().max(1.0),
+                "M={mach} entry {idx}: {:?} vs {:?}",
+                got[idx],
+                expect[idx]
+            );
+        }
+        // convected phase and wavenumber shift clearly separate T(M) from T(0)
+        assert!((got[0] - t0[0]).norm() > 0.1, "M={mach}: pipe() entry A too close to M=0 ({:?} vs {:?})", got[0], t0[0]);
+    }
+
+    // 3. A straight duct with matched terminations transmits everything at any subsonic Mach number
     for mach in [0.0, 0.1, 0.3] {
-        let m = Muffler { gas, mach_in: mach, elems: vec![pipe(0.05, 1.3)], source: Source::Anechoic, end: EndKind::Anechoic };
+        let m = Muffler { gas, mach_in: mach, elems: vec![make_pipe(0.05, 1.3)], source: Source::Anechoic, end: EndKind::Anechoic };
         assert!(m.response(517.0).unwrap().tl.abs() < 1e-9, "M = {mach}: TL of a straight duct = {}", m.response(517.0).unwrap().tl);
     }
 }

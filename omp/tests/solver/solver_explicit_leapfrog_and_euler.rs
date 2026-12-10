@@ -9,12 +9,16 @@
 //! - Exact conserved total mechanical energy $E_0 = \tfrac{1}{2} k x_0^2 = 0.5\text{ J}$
 //!
 //! Over $t_{\text{end}} = 2.5\text{ s}$ ($\approx 3.98$ full periods) at $\Delta t = 5\times 10^{-4}\text{ s}$
-//! ($\omega_0 \Delta t = 0.005$):
+//! ($\omega_0 \Delta t = 0.005$), measuring zero crossings about the exact equilibrium $x_{\text{eq}} = 0$:
 //! 1. **Leapfrog (Velocity Verlet)**: 2nd-order symplectic. Theoretical phase error
-//!    $(\omega_0\Delta t)^2/24 \approx 10^{-6}$, bounded energy oscillation $\sim (\omega_0\Delta t)^2/4 \approx 6\times 10^{-6}$.
-//!    Checked against $T$ within `0.1%` and max $|E(t) - E_0|/E_0 < 0.5\%$.
+//!    $(\omega_0\Delta t)^2/24 \approx 1.04\times 10^{-6}$ (checked $< 5\times 10^{-5}$), bounded
+//!    energy oscillation $(\omega_0\Delta t)^2/4 \approx 6.25\times 10^{-6}$ (checked $< 10^{-4}$,
+//!    strictly separating it from 1st-order `EulerSemiImplicit`'s $\sim 2.5\times 10^{-3}$ energy
+//!    oscillation). Halving $\Delta t$ from $10^{-3}\text{ s}$ to $5\times 10^{-4}\text{ s}$ reduces
+//!    both trajectory error and energy oscillation by $4\times$ (checked $> 3.2\times$).
 //! 2. **EulerSemiImplicit (Symplectic Euler)** vs **EulerExplicitII (Forward Euler)**:
-//!    - Both reproduce $T$ within `1%` (phase errors $O((\omega_0\Delta t)^2) \sim 10^{-5}$).
+//!    - Both reproduce $T$ within $2\times 10^{-4}$ (theoretical errors $1.04\times 10^{-6}$ and
+//!      $8.33\times 10^{-6}$ respectively).
 //!    - Symplectic Euler preserves a shadow Hamiltonian with zero secular drift: bounded energy
 //!      oscillation $\le \omega_0\Delta t / 2 = 0.25\%$ (`< 0.5%`).
 //!    - Forward Euler amplifies energy every step by $1 + (\omega_0\Delta t)^2$, growing to
@@ -64,12 +68,28 @@ fn oscillator_project(integrator: Integrator, dt: f64, t_end: f64) -> Project {
     proj
 }
 
-/// Computes `(measured_period, max_relative_energy_drift)` for an oscillator run.
-fn measure_period_and_energy_drift(r: &CaseResult) -> (f64, f64) {
+/// Period from linear interpolation of zero crossings about the exact equilibrium `x_eq = 0.0`.
+fn zero_crossing_period(time: &[f64], x: &[f64]) -> f64 {
+    let cross: Vec<f64> = time
+        .iter()
+        .copied()
+        .zip(x.iter().copied())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0].1 * w[1].1 < 0.0)
+        .map(|w| w[0].0 + (w[1].0 - w[0].0) * (-w[0].1) / (w[1].1 - w[0].1))
+        .collect();
+    assert!(cross.len() >= 4, "too few zero crossings ({})", cross.len());
+    2.0 * (cross[cross.len() - 1] - cross[0]) / (cross.len() - 1) as f64
+}
+
+/// Computes `(measured_period, max_relative_energy_drift, max_position_error)` for an oscillator run.
+fn measure_period_energy_and_pos_err(r: &CaseResult) -> (f64, f64, f64) {
     let x = channel(r, "Mass", "position x");
     let vx = channel(r, "Mass", "velocity x");
-    let t_meas = period(&r.time, &x, 0.0);
+    let t_meas = zero_crossing_period(&r.time, &x);
     let e0 = 0.5 * STIFFNESS * X0 * X0;
+    let omega0 = (STIFFNESS / MASS).sqrt();
     let max_drift = x
         .iter()
         .zip(&vx)
@@ -78,25 +98,44 @@ fn measure_period_and_energy_drift(r: &CaseResult) -> (f64, f64) {
             (e - e0).abs() / e0
         })
         .fold(0.0_f64, f64::max);
-    (t_meas, max_drift)
+    let max_pos_err = r
+        .time
+        .iter()
+        .zip(&x)
+        .map(|(&ti, &xi)| (xi - X0 * (omega0 * ti).cos()).abs())
+        .fold(0.0_f64, f64::max);
+    (t_meas, max_drift, max_pos_err)
 }
 
 #[test]
 fn leapfrog_symplectic_energy_and_period() {
     let t_exact = 2.0 * PI * (MASS / STIFFNESS).sqrt();
-    let proj = oscillator_project(Integrator::Leapfrog, 5e-4, 2.5);
-    let r = run(&proj, 0);
-    let (t_meas, max_drift) = measure_period_and_energy_drift(&r);
+    let r_fine = run(&oscillator_project(Integrator::Leapfrog, 5e-4, 2.5), 0);
+    let (t_meas, max_drift, err_fine) = measure_period_energy_and_pos_err(&r_fine);
 
     assert!(
-        rel(t_meas, t_exact) < 1e-3,
-        "Leapfrog period: measured {t_meas:.6} s vs exact {t_exact:.6} s (rel err {:.4}%)",
-        100.0 * rel(t_meas, t_exact)
+        rel(t_meas, t_exact) < 5e-5,
+        "Leapfrog period: measured {t_meas:.8} s vs exact {t_exact:.8} s (rel err {:.3e})",
+        rel(t_meas, t_exact)
     );
     assert!(
-        max_drift < 5e-3,
-        "Leapfrog max mechanical energy drift over 3.98 periods: {:.4}% (limit 0.5%)",
-        100.0 * max_drift
+        max_drift < 1e-4,
+        "Leapfrog max mechanical energy drift over 3.98 periods: {:.3e} (limit 1e-4)",
+        max_drift
+    );
+
+    // 2-step order-of-accuracy check (dt = 1e-3 s vs dt/2 = 5e-4 s): 2nd-order Leapfrog scales as O(dt^2) -> 4x.
+    let r_coarse = run(&oscillator_project(Integrator::Leapfrog, 1e-3, 2.5), 0);
+    let (_, drift_coarse, err_coarse) = measure_period_energy_and_pos_err(&r_coarse);
+    let pos_ratio = err_coarse / err_fine.max(1e-15);
+    let drift_ratio = drift_coarse / max_drift.max(1e-15);
+    assert!(
+        pos_ratio > 3.2,
+        "Leapfrog 2nd-order trajectory error ratio err(dt)/err(dt/2) = {pos_ratio:.3} (expected ~4.0, > 3.2; coarse={err_coarse:.3e}, fine={err_fine:.3e})"
+    );
+    assert!(
+        drift_ratio > 3.2,
+        "Leapfrog 2nd-order energy drift ratio drift(dt)/drift(dt/2) = {drift_ratio:.3} (expected ~4.0, > 3.2; coarse={drift_coarse:.3e}, fine={max_drift:.3e})"
     );
 }
 
@@ -107,20 +146,20 @@ fn euler_explicit_ii_and_semi_implicit_oscillator() {
     let t_end = 2.5;
 
     let r_exp = run(&oscillator_project(Integrator::EulerExplicitII, dt, t_end), 0);
-    let (t_exp, drift_exp) = measure_period_and_energy_drift(&r_exp);
+    let (t_exp, drift_exp, _) = measure_period_energy_and_pos_err(&r_exp);
 
     let r_semi = run(&oscillator_project(Integrator::EulerSemiImplicit, dt, t_end), 0);
-    let (t_semi, drift_semi) = measure_period_and_energy_drift(&r_semi);
+    let (t_semi, drift_semi, _) = measure_period_energy_and_pos_err(&r_semi);
 
     assert!(
-        rel(t_exp, t_exact) < 0.01,
-        "EulerExplicitII period: measured {t_exp:.6} s vs exact {t_exact:.6} s (rel err {:.4}%)",
-        100.0 * rel(t_exp, t_exact)
+        rel(t_exp, t_exact) < 2e-4,
+        "EulerExplicitII period: measured {t_exp:.8} s vs exact {t_exact:.8} s (rel err {:.3e})",
+        rel(t_exp, t_exact)
     );
     assert!(
-        rel(t_semi, t_exact) < 0.01,
-        "EulerSemiImplicit period: measured {t_semi:.6} s vs exact {t_exact:.6} s (rel err {:.4}%)",
-        100.0 * rel(t_semi, t_exact)
+        rel(t_semi, t_exact) < 2e-4,
+        "EulerSemiImplicit period: measured {t_semi:.8} s vs exact {t_exact:.8} s (rel err {:.3e})",
+        rel(t_semi, t_exact)
     );
 
     // Symplectic Euler bounds energy oscillation to <= omega*dt/2 = 0.25% (< 0.5%), whereas

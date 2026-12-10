@@ -14,8 +14,7 @@ use crate::common::*;
 
 #[test]
 fn stirred_reactor_temperature_follows_the_energy_balance() {
-    if !omp::gas::cantera::available() {
-        eprintln!("skipped: Cantera is not linked");
+    if !crate::require_cantera() {
         return;
     }
     let mut p = demo_id("cfd_chem_reactor_wall_3d");

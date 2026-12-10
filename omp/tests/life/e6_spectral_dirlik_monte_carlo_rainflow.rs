@@ -1,9 +1,10 @@
 //! Monte-Carlo check of the spectral methods against rainflow counting of a simulated Gaussian history:
 //! 300 random-phase sinusoids with jittered frequencies in 60 ... 140 Hz (unit amplitude, so m0 = 150), sampled at 1 kHz for 100 s
 //! (about 11200 cycles), stress exponent k = 3. A Python replica of this generator and of the counting gives
-//! rainflow / Dirlik = 0.958 and rainflow / narrow band = 0.842 (Dirlik / narrow band = 0.878): Dirlik predicts the counted damage
-//! within the statistical scatter (8 %), the narrow-band value overshoots by 19 %. The Welch PSD route
-//! (`analyze_stress`, 8 segments) reproduces the Dirlik damage computed from the exact line spectrum within 3 % (replica: 0.998).
+//! rainflow / Dirlik = 0.958 and rainflow / Bendat narrow band = 0.920 (Dirlik / Bendat narrow band = 0.9596): Dirlik
+//! predicts the counted damage within the statistical scatter (8 %), while Bendat's E[0+] narrow-band bound overshoots
+//! by about 9 %. The Welch PSD route (`analyze_stress`, 8 segments) reproduces the Dirlik damage computed from the exact
+//! line spectrum within 3 % (replica: 0.998).
 
 use crate::common::*;
 use omp::life::monitor::*;
@@ -53,8 +54,10 @@ fn dirlik_matches_rainflow_of_a_simulated_wide_band_process() {
     let d_nb_pa = damage_narrow_band(&m_pa, k, kc, span);
     let (r_dk, r_nb) = (d_rf / d_dk_pa, d_rf / d_nb_pa);
     assert!((r_dk - 1.0).abs() < 0.08, "rainflow / Dirlik = {r_dk}");
-    assert!(r_nb < 0.92, "rainflow / narrow band = {r_nb}");
-    assert!((d_dk_pa / d_nb_pa - 0.878).abs() < 0.01, "Dirlik / NB = {}", d_dk_pa / d_nb_pa);
+    // Bendat's E[0+] narrow-band bound is conservative (rainflow < NB) and Dirlik is closer to rainflow than NB
+    assert!(r_nb > 0.85 && r_nb < 0.96, "rainflow / narrow band = {r_nb}");
+    assert!((r_dk - 1.0).abs() < (r_nb - 1.0).abs(), "Dirlik ({r_dk}) should track rainflow closer than NB ({r_nb})");
+    assert!((d_dk_pa / d_nb_pa - 0.9596).abs() < 0.005, "Dirlik / NB = {}", d_dk_pa / d_nb_pa);
 
     // the Welch PSD route of the monitor engine
     let t: Vec<f64> = (0..n).map(|i| i as f64 * dt).collect();

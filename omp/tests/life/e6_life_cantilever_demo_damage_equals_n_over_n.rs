@@ -12,12 +12,12 @@ fn rainflow_damage_equals_n_over_n() {
     let res = run_life(&demo_id("life_cantilever_fatigue"));
     let f = channel(&res, "Cantilever", "force");
     let fmax = f.iter().cloned().fold(0.0f64, |a, b| a.max(b.abs()));
-    assert!(rel(fmax, 19911.111 * 0.005) < 0.02, "force amplitude {fmax} N");
+    assert!(rel(fmax, 19911.111 * 0.005) < 5e-3, "force amplitude {fmax} N");
     let nf = 0.5 * (280e6f64 / 900e6).powf(-1.0 / 0.09);
     let d = metric(&res, "FatigueMonitor", "damage");
     assert!(rel(d, 19.5 / nf) < 0.01, "damage {d} vs {}", 19.5 / nf);
     let n = metric(&res, "FatigueMonitor", "cycles counted");
-    assert!((n - 20.5).abs() < 0.6, "cycles counted {n}");
-    assert!(rel(metric(&res, "FatigueMonitor", "max stress range"), 560e6) < 0.02);
+    assert!((n - 20.5).abs() <= 0.5, "cycles counted {n}");
+    assert!(rel(metric(&res, "FatigueMonitor", "max stress range"), 560e6) < 5e-3);
     assert!(rel(metric(&res, "FatigueMonitor", "life") * 3600.0, 2.0 / d) < 1e-6);
 }

@@ -434,9 +434,10 @@ pub mod pid_cutoff {
 
 // ---- PID example (pump flow, cruise control) helpers ----
 
-/// Index of the first sample of `t` at or after `t0`.
+/// Index of the first sample of `t` at or after `t0` (with relative 1e-9 tolerance for floating-point step rounding).
 pub fn index_at_time(t: &[f64], t0: f64) -> usize {
-    t.iter().position(|x| *x >= t0).unwrap()
+    let tol = 1e-9 * t0.abs().max(1e-12);
+    t.iter().position(|x| *x >= t0 - tol).unwrap()
 }
 
 // ---- propulsion nozzle helpers ----
@@ -586,9 +587,11 @@ pub mod block_drop {
             bld.set_geom_mesh(blk, solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03), el_shape, 0.03, 0.03, 1.3);
             let mut p = bld.p;
             p.study.kind = StudyKind::Transient;
-            p.study.t_end = 0.8;
+            // Sample at 500 Hz (out_dt = 2e-3) and average rest force over 0.8..1.0 s (10 full cycles of
+            // the ~50 Hz vertical breathing mode) to avoid aliasing the elastic contact oscillation.
+            p.study.t_end = 1.0;
             p.study.dt = 4e-4;
-            p.study.out_dt = 1e-2;
+            p.study.out_dt = 4e-4;
             let r = run(&p, 0);
             let what = format!("{physics}, {element}");
             let (uz, umax, fz) = (channel(&r, "Block", "part mean displacement z"), channel(&r, "Block", "part max displacement |u|"), channel(&r, "Floor", "contact force z"));
@@ -597,7 +600,7 @@ pub mod block_drop {
                 continue;
             }
             let (rise, reach) = (uz.iter().cloned().fold(f64::MIN, f64::max), umax.iter().cloned().fold(0.0, f64::max));
-            let from = r.time.iter().position(|t| *t >= 0.6).expect("time");
+            let from = r.time.iter().position(|t| *t >= 0.6 - 1e-9).expect("time");
             let rest = -fz[from..].iter().sum::<f64>() / (fz.len() - from) as f64;
             let down = -uz[uz.len() - 1];
             println!("{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m");

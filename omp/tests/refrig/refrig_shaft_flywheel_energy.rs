@@ -19,13 +19,10 @@ const J: f64 = 0.05;
 
 #[test]
 fn flywheel_energy_loss_is_the_compressor_shaft_work() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let w0 = 3000.0 * std::f64::consts::PI / 30.0;
     let mut b = B::new("flywheel on a compressor", "");
     let fw = b.add("shaft", "Flywheel", 0.0, 400.0, &[("inertia", n(J)), ("speed0", n(w0))]);
-    let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &[("fluid", ch("R-134a (HFC-134a)")), ("model", ch("Quasi-steady cycle")), ("disp", n(10.0)), ("eta_is", n(0.7)), ("f_loss", n(0.1)), ("drive", ch("Shaft (shaft interface)")), ("rpm_static", n(3000.0))]);
+    let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("model", ch("Quasi-steady cycle")), ("disp", n(10.0)), ("eta_is", n(0.7)), ("f_loss", n(0.1)), ("drive", ch("Shaft (shaft interface)")), ("rpm_static", n(3000.0))]);
     let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))]);
     let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
     let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(150.0)), ("flow", n(0.15)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))]);

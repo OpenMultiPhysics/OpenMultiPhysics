@@ -25,14 +25,17 @@
 //! of the second half of the run) is m·g + load; the force on the fixed body A is its negative.
 //!
 //! Tolerances.
-//! - SMC: rest distance d − δ with the Hertz penetration of Chrono's SMC law, F = 4/3·E_eff·√R_eff·δ^1.5,
-//!   E_eff = E/(2(1 − ν²)) (ν = 0.3, same material on both bodies) and the effective radius of curvature
-//!   of the contact, 1/R_eff = 1/R_A + 1/R_B, computed by Chrono from the shapes and the contact normal:
-//!   sphere and cylinder side r, ellipsoid a·b·c/(a²nₓ² + b²n_y² + c²n_z²) = a·b·c/h² with n the contact
-//!   normal in the body frame and h = |S·Rᵀ·n| the support height (the radius √(R₁·R₂) of the Gaussian
-//!   curvature; the exact elliptic Hertz contact differs by a few %, well inside the 15 % below).
-//!   Allowed: 15 % of δ plus 5e-4·d for the accuracy of the collision distance (GJK; cases that detect
-//!   correctly agree to 1e-5·d). Contact force: 0.5 %.
+//! - SMC: rest distance d − δ with the Hertz penetration of Chrono's isotropic SMC law,
+//!   F = 4/3·E_eff·√R_eff·δ^1.5, E_eff = E/(2(1 − ν²)) (ν = 0.3, same material on both bodies),
+//!   using Chrono's shape-based effective radius of curvature 1/R_eff = 1/R_A + 1/R_B: sphere and
+//!   cylinder side r, ellipsoid Gaussian curvature radius R = a·b·c/(a²nₓ² + b²n_y² + c²n_z²) =
+//!   a·b·c/h² with n the contact normal in the body frame and h = |S·Rᵀ·n| the support height.
+//!   Note: Chrono's SMC contact law uses this scalar isotropic R_eff = √(R₁·R₂) rather than the
+//!   anisotropic elliptic Hertz integral (Johnson 1985, §4.2), which differs by an eccentricity
+//!   factor F₁(e) of a few percent for general non-spherical contacts; this test checks Chrono's
+//!   isotropic R_eff Hertz law directly.
+//!   Allowed: 5 % of δ plus 1e-5·s_min (matching `ellipsoid_multicore_contact`, where s_min is the
+//!   smallest semi-axis of B; GJK collision distance agrees to ~1e-5·s_min). Contact force: 0.5 %.
 //! - NSC: no penetration, |z − d| ≤ 5e-4·d. The NSC contact force is the constraint multiplier
 //!   divided by the step (PSOR, stabilization terms), noisy by a few %: 5 % on the mean of the second
 //!   half of the run.
@@ -257,7 +260,8 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
         };
         let r_b = ellipsoid_radius(sb, omp::assemble::euler_quat(case.rot), case.axis);
         let dh = hertz(f_exp, young, 1.0 / (1.0 / r_a + 1.0 / r_b));
-        (d - dh, 0.15 * dh + 5e-4 * d)
+        let smin = sb.iter().copied().fold(f64::INFINITY, f64::min);
+        (d - dh, 0.05 * dh + 1e-5 * smin)
     };
     let f_tol = if nsc { 0.05 } else { 0.005 };
     let tag = format!("{} ({}, size x{scale})", case.name, if nsc { "NSC" } else { "SMC" });

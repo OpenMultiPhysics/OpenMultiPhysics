@@ -201,9 +201,14 @@ fn scorecard_electrical_subset_passes() {
         assert_eq!(
             outcome.status,
             BenchStatus::Pass,
-            "benchmark '{}' did not pass: {:?}",
+            "benchmark '{}' did not meet criterion: {:?}",
             outcome.id,
             outcome
         );
+        assert_eq!(outcome.status.label(), "MEETS");
     }
+    let txt = omp::scorecard::format_text(&report);
+    let md = omp::scorecard::format_markdown(&report);
+    assert!(txt.contains("MEETS") && !txt.contains("PASS"), "scorecard text should use MEETS, not PASS:\n{txt}");
+    assert!(md.contains("| **MEETS** |") && !md.contains("| **PASS** |"), "scorecard markdown should use MEETS, not PASS:\n{md}");
 }

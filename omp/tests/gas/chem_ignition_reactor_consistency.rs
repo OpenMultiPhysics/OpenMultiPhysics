@@ -33,7 +33,7 @@ fn ign(react: &str) -> Vec<(&'static str, Value)> {
 
 #[test]
 fn ignition_study_reactor_and_equilibrium_agree() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let mut b = B::new("H2–air ignition: study components", "");

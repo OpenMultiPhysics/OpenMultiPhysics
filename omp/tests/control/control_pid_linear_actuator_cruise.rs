@@ -1,9 +1,9 @@
 //! Cruise control of a mass with viscous drag through a Linear Actuator in force mode (ctl_pid → actuator `fn`, same law
 //! as the shaft speed control): m = 2 kg, drag c = 4 N·s/m (a damper to ground), speed reference r = 1 m/s, K_p = 20.
 //! Closed loop m·v' = K_p·(r − v) − c·v: v(t) = v_ss·(1 − e^(−t/τ)) with v_ss = K_p·r/(c + K_p) = 0.8333 m/s and
-//! τ = m/(c + K_p) = 0.0833 s; the actuator force balances the drag, F = c·v_ss = 3.333 N. Tolerances: 2 % of v_ss on
+//! τ = m/(c + K_p) = 0.0833 s; the actuator force balances the drag, F = c·v_ss = 3.333 N. Tolerances: 1 % of v_ss on
 //! the largest deviation from the first-order response (controller sampling at dt = 1 ms), 0.2 % on the final
-//! speed, 0.5 % on the force.
+//! speed, 0.5 % on the signed force.
 
 use crate::common::*;
 
@@ -34,8 +34,9 @@ fn cruise_control_with_a_linear_actuator_in_force_mode() {
     for (k, t) in res.time.iter().enumerate() {
         worst = worst.max((v[k] - v_ss * (1.0 - (-t / tau).exp())).abs());
     }
-    assert!(worst < 0.02 * v_ss, "largest deviation from the first-order response {worst} m/s");
+    assert!(worst < 0.01 * v_ss, "largest deviation from the first-order response {worst} m/s");
     assert!(rel(last(&res, "Actuator", "speed"), v_ss) < 2e-3);
-    // the actuator force balances the drag, F = c·v
-    assert!(rel(last(&res, "Actuator", "force").abs(), c * v_ss) < 5e-3, "force {}", last(&res, "Actuator", "force"));
+    // the signed actuator force along +x balances the drag, F = +c·v_ss
+    let f_act = last(&res, "Actuator", "force");
+    assert!(f_act > 0.0 && rel(f_act, c * v_ss) < 5e-3, "signed force {f_act} N vs +{} N", c * v_ss);
 }

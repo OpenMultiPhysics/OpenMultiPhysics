@@ -23,7 +23,7 @@ fn number_after(line: &str, key: &str, end: &str) -> f64 {
 
 #[test]
 fn native_kinetics_match_cantera_constant_volume_reactor() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let p = nozzle_fv(omp::gas::nozzle::MODEL_2D, omp::gas::nozzle::CHEM_KIN, true, 1197.0, 2e-5, 1e-5, (24, 6, 16));

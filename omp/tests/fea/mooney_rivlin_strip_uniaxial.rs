@@ -1,15 +1,14 @@
 //! Mooney-Rivlin multiphysics solid (ChMaterial3DStressOgden with α = (2, −2), μ = (2 C10, −2 C01)) in uniaxial
 //! tension, against the incompressible solution P = 2 (λ − λ⁻²)(C10 + C01/λ).
 //!
-//! A rubber strip (L = 0.1 m, 0.01 × 0.01 m, Hexa 8, C10 = 0.4 MPa, C01 = 0.1 MPa, bulk modulus 50 MPa = 50 times the
-//! shear modulus 2 (C10 + C01), ν ≈ 0.49) is clamped at one end and pulled by the nominal stress P in a nonlinear static
-//! study (dead load on the reference area):
+//! A rubber strip (L = 0.1 m, 0.01 × 0.01 m, Hexa 8, C10 = 0.4 MPa, C01 = 0.1 MPa, bulk modulus 200 MPa = 200 times the
+//! shear modulus 2 (C10 + C01), ν ≈ 0.4975) is clamped at one end and pulled by the nominal stress P in a nonlinear
+//! static study (dead load on the reference area):
 //! * P = 0.3 MPa: λ = 1.11320, tip displacement 11.32 mm;
 //! * P = 0.6 MPa: λ = 1.25777, tip displacement 25.78 mm.
 //!
-//! Tolerance 5 %: the clamped end prevents the lateral contraction (stiffer over about one strip width of the 10 widths),
-//! the material is slightly compressible and fully integrated Hexa 8 elements lock a little in near-incompressible
-//! deformation.
+//! Tolerance 2 %: with Q1P0 mean-dilatation Hexa 8 volumetric locking is eliminated, leaving only the clamped-end
+//! lateral restraint (~1 % over L / w = 10) and minor compressibility (K / G = 200).
 
 use crate::common::*;
 
@@ -44,7 +43,7 @@ fn mooney_rivlin_strip_uniaxial() {
                 ("min_size", n(0.0025)),
                 ("c10", n(c10)),
                 ("c01", n(c01)),
-                ("kappa", n(50e6)),
+                ("kappa", n(200e6)),
                 ("rho", n(1100.0)),
                 ("gravity", b(false)),
             ],
@@ -58,6 +57,6 @@ fn mooney_rivlin_strip_uniaxial() {
         let r = run(&pr, 0);
         let ux = last(&r, "Strip", "tip mean displacement x");
         let exact = (stretch(p, c10, c01) - 1.0) * l;
-        assert!(rel(ux, exact) < 0.05, "P = {p}: {ux} vs {exact}");
+        assert!(rel(ux, exact) < 0.02, "P = {p}: {ux} vs {exact}");
     }
 }

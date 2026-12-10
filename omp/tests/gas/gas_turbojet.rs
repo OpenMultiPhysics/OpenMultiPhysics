@@ -26,9 +26,13 @@ fn turbojet_runs_up_to_a_steady_spool_speed() {
     assert!(pr > 1.5 && pr < 6.0, "compressor pressure ratio {pr}");
     let tit = last(&r, "Combustor", "temperature");
     assert!(tit > 800.0 && tit < 1600.0, "turbine inlet temperature {tit} K");
-    // mass balance: nozzle flow ≈ compressor flow plus the fuel (< 3 %)
+    // mass conservation: nozzle flow = compressor air flow + injected CH4 fuel flow (0.004 kg/s)
     let (mc, mn) = (last(&r, "Compressor", "mass flow"), last(&r, "Nozzle", "mass flow"));
-    assert!(rel(mn, mc) < 0.05, "compressor {mc} kg/s vs nozzle {mn} kg/s");
+    assert!(
+        rel(mn, mc + 0.004) < 0.01,
+        "mass balance: nozzle {mn} kg/s vs compressor + fuel {} kg/s (mc = {mc})",
+        mc + 0.004
+    );
     // the load cell (spring 2·10⁴ N/m) reads the thrust
     let defl = last(&r, "LoadCell", "deflection");
     assert!(rel(defl * 2.0e4, thrust) < 0.05, "load cell {} N vs nozzle {thrust} N", defl * 2.0e4);

@@ -115,8 +115,8 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
     for d in diags {
         let q2 = d["q2_loo"].as_f64().expect("finite q2_loo");
         let nrmse = d["nrmse"].as_f64().expect("finite nrmse");
-        assert!(q2.is_finite(), "non-finite q2_loo in {d}");
-        assert!(nrmse.is_finite() && nrmse >= 0.0, "invalid nrmse in {d}");
+        assert!(q2.is_finite() && q2 > 0.7, "weak GP surrogate q2_loo={q2} in {d}");
+        assert!(nrmse.is_finite() && nrmse >= 0.0 && nrmse < 0.25, "high GP surrogate nrmse={nrmse} in {d}");
     }
 
     // 4. Screen 500 QMC surrogate samples -> top 4 unverified candidates with finite pred_std

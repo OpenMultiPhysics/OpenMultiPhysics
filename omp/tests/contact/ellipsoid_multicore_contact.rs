@@ -13,14 +13,14 @@
 //!   value (the ellipsoid used to gain energy, hop and tunnel through the floor) and the center does not
 //!   sink more than 5 % of the smallest semi-axis below its rest height.
 //!
-//! Tolerances: rest height within 5 % of δ_Hertz + 1e-5·(smallest semi-axis) (SMC; the standard system
-//! reproduces the Hertz value to 1e-9 m; the Chrono::Multicore MPR narrowphase, which is used for
-//! ellipsoids, does not compute the radius of curvature and leaves the default 0.1 m, so its penetration
-//! is wrong whenever the radius of the ellipsoid differs from 0.1 m: 6 % at 3 cm, a factor 2.3 at 30 cm), 5e-4 of the smallest semi-axis for NSC (no
-//! penetration: the collision distance accuracy of the narrowphase); force 0.5 % (SMC) and 5 % (NSC, the
-//! multiplier of the iterative APGD solver); energy gain 1 % of m·g·(smallest semi-axis).
+//! Tolerances: rest height within 5 % of δ_Hertz + 1e-5·(smallest semi-axis) (SMC; Chrono::Multicore's
+//! narrowphase computes the exact ellipsoid Gaussian curvature radius a·b·c / |a ⊙ n|² = a·b·c / h²),
+//! 5e-4 of the smallest semi-axis for NSC (no penetration: the collision distance accuracy of the
+//! narrowphase); force 0.5 % (SMC) and 5 % (NSC, the multiplier of the iterative APGD solver); energy
+//! gain 1 % of m·g·(smallest semi-axis).
 //!
-//! Skipped when the build has no Chrono::Multicore (`OMP_HAVE_MULTICORE`), like `multicore_settling`.
+//! Skipped when the build has no Chrono::Multicore (`OMP_HAVE_MULTICORE`), unless
+//! `OMP_REQUIRE_MULTICORE=1` is set (which fails fast), like `multicore_settling`.
 
 use crate::common::*;
 use omp::geom::v3_num;
@@ -95,7 +95,10 @@ fn model(semi: [f64; 3], rot: [f64; 3], scale: f64, nsc: bool, tilted: bool, t_e
 #[test]
 fn ellipsoid_multicore_contact() {
     if !omp::chrono::multicore_available() {
-        eprintln!("skipped: built without Chrono::Multicore");
+        if matches!(std::env::var("OMP_REQUIRE_MULTICORE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE")) {
+            panic!("OMP_REQUIRE_MULTICORE is set, but OpenMultiPhysics was built without Chrono::Multicore");
+        }
+        eprintln!("skipped: Chrono::Multicore unavailable");
         return;
     }
     let pi = std::f64::consts::PI;

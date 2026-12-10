@@ -6,8 +6,8 @@
 //! Also: the ply-table text equals the stacking notation (same plies, same ABD matrix), and a row with `yield=` carries the
 //! yield stress to the ply table.
 //!
-//! Tolerance 4 %: the 50 x 5 Reissner mesh stiffens a linear-moment cantilever by 1 / (4 nx^2) = 0.01 %; the rest is the
-//! transverse shear of the shell element (the 5/6 factor of the CLT is a convention).
+//! Tolerance 0.5 %: for this slender strip (L/h = 500), transverse shear P L / (b A_s,xz) is < 0.02 %
+//! of the bending deflection, and the 50 x 5 Reissner shell mesh reproduces CLT + FSDT within ~0.1 %.
 
 use crate::common::*;
 use omp::comp::{LaminateLayup, compute_abd};
@@ -32,7 +32,7 @@ fn laminate_strip_matches_clt() {
 
     let r = run(&pr, 0);
     let z = -last(&r, "Strip", "tip mean displacement z");
-    assert!(rel(z, exact) < 0.04, "tip deflection {z} vs CLT {exact}");
+    assert!(rel(z, exact) < 0.005, "tip deflection {z} vs CLT {exact}");
 }
 
 #[test]

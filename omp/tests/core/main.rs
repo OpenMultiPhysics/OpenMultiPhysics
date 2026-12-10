@@ -4,6 +4,7 @@
 mod common;
 
 mod a1_post_gltf_recorder_and_psycho;
+mod agent_trace;
 mod audit_param_vector_direction;
 mod base64_roundtrip;
 mod c1_sensor_and_fmi_capabilities;

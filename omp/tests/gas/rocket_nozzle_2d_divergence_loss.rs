@@ -21,7 +21,7 @@ use crate::common::*;
 
 #[test]
 fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let p = nozzle_fv(omp::gas::nozzle::MODEL_2D, omp::gas::nozzle::CHEM_FROZEN, true, 1197.0, 1.5e-3, 3e-4, (80, 12, 16));

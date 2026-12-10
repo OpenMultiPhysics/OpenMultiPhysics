@@ -18,8 +18,11 @@ fn support_reaction_sign() {
     bld.set_geom(blk2, box_asset("Slider", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let s2 = bld.add("fixed_support", "Roller", 0.0, 100.0, &[("cx", b(false)), ("cy", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
     bld.con(s2, "to", blk2, "frame");
-    let beam = bld.add("fe_line", "Beam", 200.0, 0.0, &[("element", ch("Euler beam"))]);
-    bld.set_geom(beam, line_asset(vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0]], vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)], 0.1));
+    let (l_beam, w_beam, rho_beam) = (1.0f64, 0.02f64, 7800.0f64);
+    let m_beam = rho_beam * w_beam * w_beam * l_beam;
+    // β = 0.01 s gives ζ₁ ≈ 0.53 on the 16.8 Hz first bending mode so the cantilever settles to static equilibrium within 0.5 s.
+    let beam = bld.add("fe_line", "Beam", 200.0, 0.0, &[("element", ch("Euler beam")), ("wy", n(w_beam)), ("wz", n(w_beam)), ("rho", n(rho_beam)), ("beta", n(0.01))]);
+    bld.set_geom(beam, line_asset(vec![[0.0, 2.0, 0.0], [l_beam, 2.0, 0.0]], vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)], 0.1));
     let s3 = bld.add("fixed_support", "Root", 200.0, 100.0, &[]);
     bld.con(s3, "to", beam, "end A");
     let mut p = bld.p;
@@ -33,5 +36,5 @@ fn support_reaction_sign() {
     let (x, z) = (last(&r, "Slider", "position x"), last(&r, "Slider", "position z"));
     assert!(rel(x - 1.0, 0.25) < 1e-3 && (z - 1.0).abs() < 1e-6, "roller: moves along world X ({x}) at constant height ({z})");
     let fz = last(&r, "Root", "reaction Fz");
-    assert!(fz > 0.0, "FE support: Fz = {fz} (expected the upward support force)");
+    assert!(rel(fz, m_beam * g) < 0.02, "FE support: Fz = {fz:.4} N vs +m·g = {:.4} N", m_beam * g);
 }

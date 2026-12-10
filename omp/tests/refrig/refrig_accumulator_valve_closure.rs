@@ -4,7 +4,7 @@
 
 use crate::common::*;
 
-const R134A: &str = "R-134a (HFC-134a)";
+const R134A: &str = "R-134a (Tillner-Roth EOS)";
 
 fn loop_with_accumulator_and_valve(mode: &str) -> Project {
     let mut b = B::new("accum valve conflict", "");
@@ -25,9 +25,6 @@ fn loop_with_accumulator_and_valve(mode: &str) -> Project {
 
 #[test]
 fn static_loop_with_accumulator_and_orifice_or_txv_fails_cleanly() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     for mode in ["Fixed orifice / capillary tube", "Thermostatic (superheat setpoint)"] {
         let p = loop_with_accumulator_and_valve(mode);
         let errs = validation_errors(&p);

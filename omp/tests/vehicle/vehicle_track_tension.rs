@@ -1,6 +1,10 @@
 //! Track shoe tension of a tracked vehicle (ChTrackAssembly::GetTrackShoeTension): the M113 at rest on flat
-//! ground has a pre-tensioned track on both sides with similar tension, and wheeled vehicles have no
-//! tension channel.
+//! ground has pre-tensioned tracks on both sides above the 20 kN idler tensioner preload
+//! (`M113_Idler::m_tensioner_f = 2e4 N`). In Chrono's M113 model (matching the real M113's staggered
+//! transverse torsion-bar hull), the left track has 63 track shoes and the right track has 64 shoes over the
+//! same 3.95 m sprocket-idler span (`M113_TrackAssemblySinglePin.cpp`), so the 1-shoe shorter left track
+//! compresses its 1 MN/m idler tensioner spring further and carries strictly higher static tension than the
+//! right track.
 
 use crate::common::*;
 
@@ -24,6 +28,9 @@ fn vehicle_track_tension() {
     p.study.solver = Some(omp::model::LinearSolver::BarzilaiBorwein);
     let r = run(&p, 0);
     let (l, rr) = (last(&r, "M113", "max. track shoe tension L"), last(&r, "M113", "max. track shoe tension R"));
-    assert!(l > 1e3 && rr > 1e3, "track tension L {l} N, R {rr} N");
-    assert!(l / rr < 3.0 && rr / l < 3.0, "tension L {l} N vs R {rr} N");
+    // Both tracks carry tension above the 20 kN idler tensioner preload and within physical tensioner spring bounds;
+    // the shorter 63-shoe left track develops strictly higher tension than the 64-shoe right track (~1.5-1.7x).
+    assert!(rr > 2e4 && l > rr, "expected L > R > 20 kN preload (63 vs 64 shoes): L {l} N, R {rr} N");
+    assert!(l < 2.5e5 && rr < 1.5e5, "track tensions out of physical range: L {l} N, R {rr} N");
+    assert!((1.2..=2.2).contains(&(l / rr)), "L/R tension ratio {:.3} outside expected 63-vs-64-shoe range [1.2, 2.2] (L {l} N, R {rr} N)", l / rr);
 }

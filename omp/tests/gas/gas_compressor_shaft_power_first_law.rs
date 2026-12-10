@@ -16,13 +16,6 @@
 //!   (floor 0.3), both from the component description. Tolerance 10⁻³.
 //! * Isentropic-efficiency definition: η = (h(T_2s) − h_1)/(h_2 − h_1) with T_2s the frozen isentropic temperature at
 //!   the delivered pressure, i.e. T_2/T_1 = 1 + (PR^((γ−1)/γ) − 1)/η for a constant γ.
-//!
-//! FINDING (see `compressor_temperature_ratio_follows_reported_pressure_ratio_and_efficiency`): the solver sizes the
-//! shaft power with the isentropic rise of the characteristic pressure ψ·ρU² and η, but the plenum receives that rise
-//! minus ¼·ρ·v² (dynamic head of the flow in the duct). The 'pressure ratio' channel is the delivered one, so the
-//! reported pair (PR, η) does not reproduce the measured temperature ratio: at the operating point above PR = 1.655,
-//! η = 0.746 predict T_2/T_1 = 1.207, the plenum has 1.236 (delivered-pressure efficiency 0.652). The strict
-//! assertion is kept; the first law (which holds to 10⁻⁵) is separate.
 
 use crate::common::*;
 

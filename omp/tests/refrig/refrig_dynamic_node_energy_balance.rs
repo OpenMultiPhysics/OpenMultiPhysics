@@ -15,10 +15,8 @@ use crate::common::*;
 
 #[test]
 fn evaporator_energy_is_the_room_energy_loss() {
-    if !omp::gas::cantera::available() {
-        return;
-    }
     let mut p = demo_id("ref_cold_room");
+    crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
     p.study.t_end = 3600.0;
     p.study.out_dt = 2.0;
     let r = run(&p, 0);

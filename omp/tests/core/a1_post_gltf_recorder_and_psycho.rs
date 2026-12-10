@@ -12,10 +12,12 @@
 //!    - Allemang & Brown MAC, Lieven & Ewins COMAC, and complex FRAC exact identities.
 //!    - `eval_mesh_field_expr` exact evaluation and summary statistics (`min`, `max`, `mean`, `rms`).
 //! 2. **G7/M13 Psychoacoustics, Order Tracking, FRF & Binaural HRTF (`omp::psychoacoustics`)**:
-//!    - Stationary Zwicker loudness (method of ISO 532-1 / DIN 45631) for 1 kHz free-field pure
-//!      tones, checked against the definition of the phon ($L$ dB SPL at 1 kHz $= L$ phon, so
-//!      $N = 2^{(L-40)/10}$ sone): 40 dB $\to 1.0 \pm 0.15\text{ sone}$, 60 dB $\to 4.0 \pm
-//!      0.2\text{ sone}$, 80 dB $\to 16.0 \pm 0.25\text{ sone}$, doubling per 10 dB, monotonic in level.
+//!    - Stationary Zwicker loudness (Zwicker, Fastl & Dallmayr 1984 / Zwicker et al. 1991;
+//!      Zwicker & Fastl, *Psychoacoustics*) for 1 kHz free-field pure tones, checked against the
+//!      definition of the phon and sone ($L$ dB SPL at 1 kHz $= L$ phon, $N = 2^{(L-40)/10}$ sone):
+//!      40 dB $\to 1.0 \pm 0.03\text{ sone}$ / $40.0 \pm 0.5\text{ phon}$, 60 dB $\to 4.0 \pm
+//!      0.10\text{ sone}$, 80 dB $\to 16.0 \pm 0.20\text{ sone}$, doubling per 10 dB within 3%,
+//!      monotonic in level (piecewise critical-band + Chebyshev-3 1/3-octave offset $\approx -1.8\%$).
 //!    - IEC 61672-1 A-weighting: $0.0\text{ dB}$ at 1 kHz and the closed-form equation (pole
 //!      frequencies 20.6, 107.7, 737.9, 12194 Hz) at 100 Hz, 4 kHz and 10 kHz to $0.01\text{ dB}$.
 //!    - DIN 45692 sharpness ($1.0 \pm 0.15\text{ acum}$ at 1 kHz 60 dB), Daniel & Weber roughness
@@ -92,6 +94,7 @@ fn synthetic_case(name: &str, values: Vec<f64>, metric_val: f64) -> CaseResult {
         pde_fields: Vec::new(),
         mag: None,
         mag_3d: None,
+        sensor_raw: Vec::new(),
         audit: None,
     }
 }
@@ -275,28 +278,29 @@ fn sine_tone(freq_hz: f64, spl_db: f64, fs: f64, duration_s: f64) -> Vec<f64> {
 fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let fs = 48_000.0;
 
-    // 1. Stationary Zwicker loudness (method of ISO 532-1) at 40, 60, 80 dB SPL (1 kHz free-field tone)
+    // 1. Stationary Zwicker loudness (Zwicker et al. 1991) at 40, 60, 80 dB SPL (1 kHz free-field tone):
+    //    by definition L dB SPL at 1 kHz = L phon and N = 2^((L - 40)/10) sone; piecewise critical-band
+    //    + Chebyshev-3 1/3-octave discretization yields ~-1.8% (-0.25 phon) at 40..60 dB and -0.4% at 80 dB.
     let l40 = zwicker_loudness(&sine_tone(1000.0, 40.0, fs, 0.5), fs, FieldType::Free);
     assert!(
-        (l40.loudness_sone - 1.0).abs() < 0.15,
-        "Zwicker 40 dB loudness: {:.4} sone vs 1.0 +/- 0.15",
+        (l40.loudness_sone - 1.0).abs() < 0.03,
+        "Zwicker 40 dB loudness: {:.4} sone vs 1.0 +/- 0.03",
         l40.loudness_sone
     );
     let l60 = zwicker_loudness(&sine_tone(1000.0, 60.0, fs, 0.5), fs, FieldType::Free);
     assert!(
-        (l60.loudness_sone - 4.0).abs() < 0.2,
-        "Zwicker 60 dB loudness: {:.4} sone vs 4.0 +/- 0.2",
+        (l60.loudness_sone - 4.0).abs() < 0.10,
+        "Zwicker 60 dB loudness: {:.4} sone vs 4.0 +/- 0.10",
         l60.loudness_sone
     );
     let l80 = zwicker_loudness(&sine_tone(1000.0, 80.0, fs, 0.5), fs, FieldType::Free);
     assert!(
-        (l80.loudness_sone - 16.0).abs() < 0.25,
-        "Zwicker 80 dB loudness: {:.4} sone vs 16.0 +/- 0.25",
+        (l80.loudness_sone - 16.0).abs() < 0.20,
+        "Zwicker 80 dB loudness: {:.4} sone vs 16.0 +/- 0.20",
         l80.loudness_sone
     );
-    // Doubling of loudness per +10 dB at 1 kHz above 40 dB (definition of the sone): the ratio
-    // of consecutive 10 dB steps is 2 within 15 %. The band-filter spectrum and the critical-band
-    // integration of the method leave a few percent of scatter around the pure power law.
+    // Doubling of loudness per +10 dB at 1 kHz above 40 dB (definition of the sone) and phon identity
+    // (L dB SPL = L phon within 0.5 phon across 40..80 dB; 10 dB ratio 2.0 within 3%, actual < 0.8%).
     let l50 = zwicker_loudness(&sine_tone(1000.0, 50.0, fs, 0.5), fs, FieldType::Free);
     let l70 = zwicker_loudness(&sine_tone(1000.0, 70.0, fs, 0.5), fs, FieldType::Free);
     let steps = [
@@ -306,13 +310,20 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
         (70.0, &l70),
         (80.0, &l80),
     ];
+    for &(lvl, res) in &steps {
+        assert!(
+            (res.loudness_phon - lvl).abs() < 0.5,
+            "1 kHz {lvl} dB = {:.3} phon vs {lvl} +/- 0.5 phon",
+            res.loudness_phon
+        );
+    }
     for w in steps.windows(2) {
         let (lo, n_lo) = (w[0].0, w[0].1.loudness_sone);
         let (hi, n_hi) = (w[1].0, w[1].1.loudness_sone);
         assert!(n_hi > n_lo, "loudness not increasing: N({hi} dB)={n_hi} <= N({lo} dB)={n_lo}");
         assert!(
-            (n_hi / n_lo / 2.0 - 1.0).abs() < 0.15,
-            "N({hi} dB)/N({lo} dB) = {:.3}, expected 2.0 +/- 15 %",
+            (n_hi / n_lo / 2.0 - 1.0).abs() < 0.03,
+            "N({hi} dB)/N({lo} dB) = {:.4}, expected 2.0 +/- 3%",
             n_hi / n_lo
         );
     }
@@ -322,7 +333,6 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
         assert!((r - 2.0).abs() < 1e-12, "sone ratio per 10 phon at {phon}: {r}");
     }
     assert!((sone_to_phon(1.0) - 40.0).abs() < 1e-12);
-    assert!((l40.loudness_phon - 40.0).abs() < 2.0, "1 kHz 40 dB = {} phon", l40.loudness_phon);
     // Band-level entry point: loudness increases monotonically with the 1 kHz band level.
     let mut bands = [-60.0f64; 28];
     let mut prev_n = 0.0;

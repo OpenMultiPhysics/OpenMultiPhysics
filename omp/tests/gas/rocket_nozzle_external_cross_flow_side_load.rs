@@ -48,7 +48,7 @@ fn max_abs(r: &CaseResult, name: &str) -> f64 {
 
 #[test]
 fn cross_flow_loads_the_nozzle_sideways_and_no_cross_flow_does_not() {
-    if !omp::gas::cantera::available() {
+    if !crate::require_cantera() {
         return;
     }
     let calm = cell_run([0.0, 0.0, 0.0]);

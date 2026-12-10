@@ -6,7 +6,6 @@
 //! within 1e-6 relative of it, within 1e-5 of `rms()`; it composes with scalar arithmetic (`user_kpi(...) / 3`); a module
 //! without `omp_kpi` and an unknown module are errors, and `user_kpi` is rejected by the adjoint (derivative-free methods only).
 
-use crate::common::*;
 use omp::opt::kpi::{check_measurement_expr, eval_measurement};
 use omp::run::{CaseResult, ChannelMeta};
 

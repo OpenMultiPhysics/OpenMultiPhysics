@@ -217,7 +217,7 @@ fn e2_wired_filter_delay_statespace_and_lut_end_to_end() {
     p.study.gravity = [0.0; 3];
     p.study.t_end = 50.0;
     p.study.dt = 0.05;
-    p.study.out_dt = 0.25;
+    p.study.out_dt = 0.05;
 
     let r = run(&p, 0);
 
@@ -229,6 +229,59 @@ fn e2_wired_filter_delay_statespace_and_lut_end_to_end() {
         assert!(
             (vt - vr).abs() < 1e-12,
             "wireless bus mismatch at sample {k}: Tx={vt} vs Rx={vr}"
+        );
+    }
+
+    // 1b. Transport delay (tau = 0.2 s, y0 = 0): strictly zero for t < 0.2 s, and equals LP1(t - 0.2 s) thereafter.
+    let sens_ch = channel(&r, "TempSens", "out");
+    let lp1_ch = channel(&r, "LP1", "out");
+    let delay_ch = channel(&r, "Delay", "out");
+    let ss_ch = channel(&r, "SS", "out1");
+    let mut n_pre_delay = 0usize;
+    for (k, &t) in r.time.iter().enumerate() {
+        if t < 0.2 - 1e-9 {
+            assert!(
+                delay_ch[k].abs() < 1e-12,
+                "Delay.out must equal y0 = 0 for t = {t} s < 0.2 s, got {}",
+                delay_ch[k]
+            );
+            n_pre_delay += 1;
+        }
+    }
+    assert!(n_pre_delay >= 4, "expected >= 4 samples before tau = 0.2 s, got {n_pre_delay}");
+    for t_chk in [0.5, 1.0, 2.0, 5.0] {
+        let k_now = index_at_time(&r.time, t_chk);
+        let k_lag = index_at_time(&r.time, t_chk - 0.2);
+        assert!(
+            (delay_ch[k_now] - lp1_ch[k_lag]).abs() < 1e-5,
+            "Delay.out({t_chk}) = {} vs LP1.out({}) = {}",
+            delay_ch[k_now],
+            t_chk - 0.2,
+            lp1_ch[k_lag]
+        );
+    }
+
+    // 1c. Early transient milestones for SS (tau = 0.2 s, exact step 400*(1 - exp(-5*t)) while Delay.out ≈ 0)
+    // and LP1 (tau = 0.5 s lags rising TempSens).
+    for t_chk in [0.25, 0.5] {
+        let k = index_at_time(&r.time, t_chk);
+        // Control blocks are sampled at t0 = t - dt at the start of each macro step before physics advances.
+        let t_ctl = (r.time[k] - p.study.dt).max(0.0);
+        let ss_ref = 400.0 * (1.0 - (-5.0 * t_ctl).exp());
+        assert!(
+            rel(ss_ch[k], ss_ref) < 0.02,
+            "SS.out1({} s, t_ctl={t_ctl} s) = {:.3} W vs 400*(1 - exp(-5*t_ctl)) = {ss_ref:.3} W",
+            r.time[k],
+            ss_ch[k]
+        );
+    }
+    for t_chk in [1.0, 2.0] {
+        let k = index_at_time(&r.time, t_chk);
+        assert!(
+            lp1_ch[k] > 0.0 && lp1_ch[k] < 0.75 * sens_ch[k],
+            "LP1(tau=0.5 s) should lag rising TempSens at t = {t_chk} s: LP1={}, TempSens={}",
+            lp1_ch[k],
+            sens_ch[k]
         );
     }
 
@@ -514,30 +567,52 @@ fn e2_swappable_fidelity_subassembly_per_case() {
     assert!(!flat1.project.components.iter().any(|c| c.name == "Block/Mid"));
     assert!(flat1.project.components.iter().any(|c| c.name == "Block/Bulk"));
 
-    // 2. Run both cases via `omp::run::run_case` and verify steady-state agreement < 0.5%.
+    // 2. Run both cases via `omp::run::run_case` and verify both transient separation and steady-state ΔT (< 0.5% of ΔT).
     let r0 = run(&p, 0);
     let r1 = run(&p, 1);
 
-    let t_hot_0 = last(&r0, "HotSide", "temperature");
-    let t_hot_1 = last(&r1, "HotSide", "temperature");
-    let t_mid_0 = last(&r0, "Block/Mid", "temperature");
-    let t_exact = 350.0; // T_sink (300 K) + P (50 W) * R_tot (1.0 K/W)
+    // Early transient (t = 20 s): detailed 2-node (21 J/K entry node) heats faster than lumped 1-node (41 J/K bulk).
+    let hot_0 = channel(&r0, "HotSide", "temperature");
+    let hot_1 = channel(&r1, "HotSide", "temperature");
+    let k20_0 = index_at_time(&r0.time, 20.0);
+    let k20_1 = index_at_time(&r1.time, 20.0);
+    let t_lump_exact_20 = 300.0 + 50.0 * (1.0 - (-r1.time[k20_1] / 41.0).exp());
+    assert!(
+        (hot_1[k20_1] - t_lump_exact_20).abs() < 0.5,
+        "Lumped transient HotSide(20 s) = {:.3} K vs exact 1-node {t_lump_exact_20:.3} K",
+        hot_1[k20_1]
+    );
+    assert!(
+        hot_0[k20_0] - hot_1[k20_1] > 5.0,
+        "Detailed HotSide(20 s) = {:.3} K should lead lumped {:.3} K by > 5 K during startup",
+        hot_0[k20_0],
+        hot_1[k20_1]
+    );
 
+    let t_hot_0 = *hot_0.last().unwrap();
+    let t_hot_1 = *hot_1.last().unwrap();
+    let t_mid_0 = last(&r0, "Block/Mid", "temperature");
+    let dt_hot_exact = 50.0; // P (50 W) * R_tot (1.0 K/W)
+    let dt_mid_exact = 25.0; // P (50 W) * R2 (0.5 K/W)
+
+    // Compare temperature rise ΔT = T - 300 K within 0.5% (0.25 K on HotSide, 0.125 K on Mid)
     assert!(
-        rel(t_hot_0, t_exact) < 0.005,
-        "Case 0 detailed steady T_hot = {t_hot_0} K vs exact {t_exact} K"
+        rel(t_hot_0 - 300.0, dt_hot_exact) < 0.005,
+        "Case 0 detailed steady ΔT_hot = {:.4} K vs exact {dt_hot_exact} K",
+        t_hot_0 - 300.0
     );
     assert!(
-        rel(t_hot_1, t_exact) < 0.005,
-        "Case 1 lumped steady T_hot = {t_hot_1} K vs exact {t_exact} K"
+        rel(t_hot_1 - 300.0, dt_hot_exact) < 0.005,
+        "Case 1 lumped steady ΔT_hot = {:.4} K vs exact {dt_hot_exact} K",
+        t_hot_1 - 300.0
     );
     assert!(
-        rel(t_hot_0, t_hot_1) < 0.005,
-        "Case 0 ({t_hot_0} K) vs Case 1 ({t_hot_1} K) differ by {:.4}% (> 0.5%)",
-        100.0 * rel(t_hot_0, t_hot_1)
+        (t_hot_0 - t_hot_1).abs() < 0.25,
+        "Case 0 ({t_hot_0:.4} K) vs Case 1 ({t_hot_1:.4} K) steady-state diff exceeds 0.25 K"
     );
     assert!(
-        rel(t_mid_0, 325.0) < 0.005,
-        "Case 0 detailed midpoint steady temperature {t_mid_0} K vs exact 325.0 K"
+        rel(t_mid_0 - 300.0, dt_mid_exact) < 0.005,
+        "Case 0 detailed midpoint steady ΔT_mid = {:.4} K vs exact {dt_mid_exact} K",
+        t_mid_0 - 300.0
     );
 }

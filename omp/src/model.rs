@@ -1032,6 +1032,175 @@ impl Default for ChemSettings {
     }
 }
 
+/// Co-simulation time-stepping strategy for transient studies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SteppingMode {
+    /// Legacy fixed global macro step (and optional static per-physics substeps).
+    #[default]
+    Fixed,
+    /// Physics-aware, event-driven adaptive multi-rate stepping across all domains.
+    AutoAdaptive,
+    /// User-controlled per-physics cadences with individually selectable adaptive features.
+    CustomMultiRate,
+}
+
+impl SteppingMode {
+    pub const ALL: [SteppingMode; 3] = [SteppingMode::Fixed, SteppingMode::AutoAdaptive, SteppingMode::CustomMultiRate];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SteppingMode::Fixed => "Fixed (legacy)",
+            SteppingMode::AutoAdaptive => "Auto-adaptive",
+            SteppingMode::CustomMultiRate => "Custom multi-rate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SteppingMode> {
+        let k: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        match k.as_str() {
+            "fixed" | "fixedlegacy" | "legacy" => Some(SteppingMode::Fixed),
+            "autoadaptive" | "adaptive" | "auto" => Some(SteppingMode::AutoAdaptive),
+            "custommultirate" | "custom" | "multirate" => Some(SteppingMode::CustomMultiRate),
+            _ => None,
+        }
+    }
+}
+
+/// Accuracy preset governing adaptive thermal, contact-impact, and power-bond tolerances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccuracyPreset {
+    Draft,
+    #[default]
+    Standard,
+    Tight,
+}
+
+impl AccuracyPreset {
+    pub const ALL: [AccuracyPreset; 3] = [AccuracyPreset::Draft, AccuracyPreset::Standard, AccuracyPreset::Tight];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AccuracyPreset::Draft => "Draft",
+            AccuracyPreset::Standard => "Standard",
+            AccuracyPreset::Tight => "Tight",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<AccuracyPreset> {
+        let k: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        match k.as_str() {
+            "draft" | "coarse" | "fast" => Some(AccuracyPreset::Draft),
+            "standard" | "default" | "normal" | "medium" => Some(AccuracyPreset::Standard),
+            "tight" | "fine" | "high" | "strict" => Some(AccuracyPreset::Tight),
+            _ => None,
+        }
+    }
+}
+
+/// Optional per-physics time steps [s] and adaptive multi-rate settings for co-simulation
+/// (0 = use Study `dt`). A value smaller than `Study::dt` sub-steps that physics domain within
+/// each macro step; a value larger than `Study::dt` advances that domain at a coarser exchange
+/// cadence (accumulating macro steps until the cadence is reached).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhysicsSteps {
+    /// Chrono mechanics, contacts, DEM particle clouds, and FEA time step [s] (0: Study `dt`).
+    pub mech_dt: f64,
+    /// CFD LBM exchange interval [s] (0: Study `dt`).
+    pub cfd_dt: f64,
+    /// Lumped thermal network step [s] (0: Study `dt`).
+    pub thermal_dt: f64,
+    /// 1D gas network step [s] (0: Study `dt`).
+    pub gas_dt: f64,
+    /// Hydraulics / liquid network step [s] (0: Study `dt`).
+    pub hyd_dt: f64,
+    /// Refrigerant loop step [s] (0: Study `dt`).
+    pub refrig_dt: f64,
+    /// Magnetics transient step [s] (0: Study `dt`).
+    pub mag_dt: f64,
+    /// Control blocks & PID sampling interval [s] (0: Study `dt`).
+    pub control_dt: f64,
+    /// Co-simulation stepping mode (`Fixed`, `AutoAdaptive`, or `CustomMultiRate`).
+    #[serde(default)]
+    pub mode: SteppingMode,
+    /// Tolerance tier for adaptive step controllers (`Draft`, `Standard`, `Tight`).
+    #[serde(default)]
+    pub accuracy: AccuracyPreset,
+    /// Enable activity-aware adaptive mechanics stepping, contact TOI gating, and FEA hibernation.
+    #[serde(default)]
+    pub adaptive_mech: bool,
+    /// Enable Söderlind H211b adaptive thermal stepping for Arrhenius reactions and PCM mushy zones.
+    #[serde(default)]
+    pub adaptive_thermal: bool,
+    /// Enable pipelined asynchronous CPU-Chrono / GPU-LBM execution overlap when weakly coupled.
+    #[serde(default)]
+    pub async_cfd: bool,
+    /// Enable Sadjina (2017) power-bond interface energy residual monitoring and order-drop protection.
+    #[serde(default)]
+    pub power_bond_monitor: bool,
+}
+
+impl PhysicsSteps {
+    pub fn is_default(&self) -> bool {
+        self.mech_dt == 0.0
+            && self.cfd_dt == 0.0
+            && self.thermal_dt == 0.0
+            && self.gas_dt == 0.0
+            && self.hyd_dt == 0.0
+            && self.refrig_dt == 0.0
+            && self.mag_dt == 0.0
+            && self.control_dt == 0.0
+            && self.mode == SteppingMode::Fixed
+            && self.accuracy == AccuracyPreset::Standard
+            && !self.adaptive_mech
+            && !self.adaptive_thermal
+            && !self.async_cfd
+            && !self.power_bond_monitor
+    }
+
+    /// True when any per-physics cadence, adaptive mode, or multi-rate feature is active.
+    pub fn any_active(&self) -> bool {
+        self.mech_dt > 0.0
+            || self.cfd_dt > 0.0
+            || self.thermal_dt > 0.0
+            || self.gas_dt > 0.0
+            || self.hyd_dt > 0.0
+            || self.refrig_dt > 0.0
+            || self.mag_dt > 0.0
+            || self.control_dt > 0.0
+            || self.mode != SteppingMode::Fixed
+            || self.adaptive_mech
+            || self.adaptive_thermal
+            || self.async_cfd
+            || self.power_bond_monitor
+    }
+
+    pub fn use_adaptive_mech(&self) -> bool {
+        self.mode == SteppingMode::AutoAdaptive || self.adaptive_mech
+    }
+
+    pub fn use_adaptive_thermal(&self) -> bool {
+        self.mode == SteppingMode::AutoAdaptive || self.adaptive_thermal
+    }
+
+    pub fn use_async_cfd(&self) -> bool {
+        self.mode == SteppingMode::AutoAdaptive || self.async_cfd
+    }
+
+    pub fn use_power_bond(&self) -> bool {
+        self.mode == SteppingMode::AutoAdaptive || self.power_bond_monitor
+    }
+
+    /// Adaptive tolerances `(dT_tol [K], v_imp [m/s], eps_E [-])` for the selected [`AccuracyPreset`].
+    pub fn accuracy_tols(&self) -> (f64, f64, f64) {
+        match self.accuracy {
+            AccuracyPreset::Draft => (5.0, 0.10, 0.02),
+            AccuracyPreset::Standard => (2.0, 0.05, 0.005),
+            AccuracyPreset::Tight => (0.5, 0.01, 0.001),
+        }
+    }
+}
+
 /// Run setup.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Study {
@@ -1040,6 +1209,9 @@ pub struct Study {
     pub dt: f64,
     /// output (plot/animation) interval
     pub out_dt: f64,
+    /// Per-physics time steps for multi-rate co-simulation (all 0 = single global `dt`).
+    #[serde(default, skip_serializing_if = "PhysicsSteps::is_default")]
+    pub substeps: PhysicsSteps,
     pub integrator: Integrator,
     pub max_iters: i32,
     pub tol: f64,
@@ -1224,6 +1396,7 @@ impl Default for Study {
             t_end: 2.0,
             dt: 1e-3,
             out_dt: 1e-2,
+            substeps: PhysicsSteps::default(),
             integrator: Integrator::EulerImplicitLinearized,
             max_iters: 10,
             tol: 0.0,
@@ -1832,7 +2005,7 @@ impl Project {
         Some(RemoveGeometryReport { name, unbound_components, affected_assets, pruned_connections })
     }
 
-    fn is_geometry_referenced(&self, asset_id: u32) -> bool {
+    pub(crate) fn is_geometry_referenced(&self, asset_id: u32) -> bool {
         let open: std::collections::BTreeSet<&str> = self.nav.iter().map(|f| f.def.as_str()).collect();
         if self.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)) {
             return true;
@@ -1904,7 +2077,10 @@ impl Project {
             material: None,
             table_links: Default::default(),
         });
-        if let Some((mut asset, profile)) = crate::geom::convert::default_asset_for(kind) {
+        // Do not auto-create an unused Geometry Asset on components whose default mode does not consume comp.geom.
+        if !matches!(kind, "cfd_body" | "gas_rocket_nozzle")
+            && let Some((mut asset, profile)) = crate::geom::convert::default_asset_for(kind)
+        {
             asset.name = format!("{name} Geometry");
             let aid = self.add_geometry(asset);
             self.bind_geometry(id, aid, None, profile);

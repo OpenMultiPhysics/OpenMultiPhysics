@@ -88,6 +88,8 @@ pub enum Probe {
     Gas(usize),
     /// output of the CFD domains (index into their output vector)
     Cfd(usize),
+    /// output of the SPH domains (index into their output vector)
+    Sph(usize),
     /// output of the refrigerant loops (index into their output vector)
     Refrig(usize),
     /// output of the liquid hydraulic network (index into its output vector)
@@ -236,6 +238,85 @@ pub struct AnalysisReq {
     pub fe: Option<u32>,
 }
 
+/// Accumulated elapsed time, adaptive step-size controller state, and diagnostic counters
+/// for multi-rate and adaptive co-simulation.
+#[derive(Clone, Debug)]
+pub struct MultiRateState {
+    pub cfd_acc: f64,
+    pub cfd_started: bool,
+    pub thermal_acc: f64,
+    pub gas_acc: f64,
+    pub hyd_acc: f64,
+    pub refrig_acc: f64,
+    pub mag_acc: f64,
+    pub control_acc: f64,
+    pub control_started: bool,
+    /// Current adaptive mechanics substep [s] (0.0 before initialization).
+    pub mech_dt_cur: f64,
+    /// Consecutive quiet mechanical substeps for hysteretic coarsening / hibernation dwell.
+    pub mech_quiet_steps: u32,
+    /// True while Chrono mechanics/FEA is hibernating via analytical coasting.
+    pub mech_hibernating: bool,
+    /// Total simulated time [s] advanced via analytical coasting while FEA/mechanics hibernated.
+    pub mech_hibernated_time: f64,
+    /// Total Chrono dynamics steps executed.
+    pub mech_steps_taken: u64,
+    /// Minimum Chrono step size [s] executed (`f64::INFINITY` before first step).
+    pub mech_dt_min: f64,
+    /// Maximum Chrono step size [s] executed.
+    pub mech_dt_max: f64,
+    /// Current adaptive thermal network step [s] (0.0 before initialization).
+    pub thermal_dt_cur: f64,
+    /// Total lumped thermal network steps executed.
+    pub thermal_steps_taken: u64,
+    /// Minimum thermal network step [s] executed (`f64::INFINITY` before first step).
+    pub thermal_dt_min: f64,
+    /// Maximum thermal network step [s] executed.
+    pub thermal_dt_max: f64,
+    /// Number of cross-domain zero-crossing events localized.
+    pub events_localized: u64,
+    /// Peak normalized Sadjina power-bond interface energy residual [-].
+    pub power_bond_max_eps: f64,
+    /// Cumulative sparse LU factorizations saved via modified-Newton frozen-Jacobian reuse.
+    pub lu_fact_saved: u64,
+    /// Number of pipelined asynchronous GPU CFD steps overlapped with CPU mechanics.
+    pub async_cfd_steps: u64,
+    /// Contact count after the previous Chrono step (for new-contact onset detection).
+    pub last_contacts: u64,
+}
+
+impl Default for MultiRateState {
+    fn default() -> Self {
+        Self {
+            cfd_acc: 0.0,
+            cfd_started: false,
+            thermal_acc: 0.0,
+            gas_acc: 0.0,
+            hyd_acc: 0.0,
+            refrig_acc: 0.0,
+            mag_acc: 0.0,
+            control_acc: 0.0,
+            control_started: false,
+            mech_dt_cur: 0.0,
+            mech_quiet_steps: 0,
+            mech_hibernating: false,
+            mech_hibernated_time: 0.0,
+            mech_steps_taken: 0,
+            mech_dt_min: f64::INFINITY,
+            mech_dt_max: 0.0,
+            thermal_dt_cur: 0.0,
+            thermal_steps_taken: 0,
+            thermal_dt_min: f64::INFINITY,
+            thermal_dt_max: 0.0,
+            events_localized: 0,
+            power_bond_max_eps: 0.0,
+            lu_fact_saved: 0,
+            async_cfd_steps: 0,
+            last_contacts: 0,
+        }
+    }
+}
+
 pub struct Built {
     pub sim: Sim,
     pub channels: Vec<Channel>,
@@ -275,6 +356,10 @@ pub struct Built {
     pub gas: Option<crate::gas::link::GasRt>,
     /// CFD domains (`cfd_*` components, `omp-lbm` helper process), coupled to bodies, shafts and the thermal network
     pub cfd: Option<crate::cfd::link::CfdRt>,
+    /// SPH fluid domains (`sph_*` components), coupled to Chrono bodies and the thermal network
+    pub sph: Option<crate::sph::link::SphRt>,
+    /// MLS-MPM continuum domains (`mpm_domain`, `omp-mpm` CubeCL GPU / Rayon CPU fallback), coupled two-way to Chrono bodies
+    pub mpm: Option<crate::mpm::link::MpmRt>,
     /// refrigerant loops (`ref_*` components), coupled to the thermal network and Chrono shafts
     pub refrig: Option<crate::refrig::link::RefRt>,
     /// liquid hydraulic and coolant networks (`hyd_*` components), coupled to the thermal network, shafts and bodies
@@ -285,6 +370,12 @@ pub struct Built {
     pub hydro: Option<crate::hydro::link::HydroRt>,
     /// body sensors (`sens_*`, Chrono::Sensor), sampled after each Chrono step
     pub sensors: Option<crate::sensors::link::SensorRt>,
+    /// pure-Rust routed spatial tendons (`spatial_tendon`) and kinematic mimic joint couplers (`mimic_joint`)
+    pub tendon: Option<crate::tendon::link::TendonRt>,
+    /// pure-Rust hydroelastic SDF + pressure-patch contact pairs (`hydroelastic_contact`)
+    pub hydroelastic: Option<crate::hydroelastic::link::HydroelasticRt>,
+    /// Unified Vertex Block Descent deformable bodies (`vbd_body`), `omp-vbd` CubeCL GPU or Rayon CPU fallback
+    pub vbd: Option<crate::vbd::link::VbdRt>,
     /// valvetrains (`vt_*` components): cams, followers, springs and valves, coupled to Chrono shafts and the gas network
     pub valvetrain: Option<crate::valvetrain::link::VtRt>,
     /// control blocks (`ctl_*` components) sampling channels and driving inputs of the other solvers
@@ -293,6 +384,10 @@ pub struct Built {
     pub live_vehicles: Vec<crate::realtime::LiveVehicle>,
     /// actuator / motor / load controls registered for interactive real-time driving (populated only by [`assemble_interactive`])
     pub live_controls: Vec<crate::realtime::LiveControl>,
+    /// Per-physics time steps for multi-rate co-simulation (all 0 = single global `dt`).
+    pub substeps: crate::model::PhysicsSteps,
+    /// Multi-rate accumulator and adaptive-stepping state across macro steps.
+    pub mr: MultiRateState,
 }
 
 /// A deformable terrain, sampled in tiles (see `run::TerrainTile`) within `reach` of a vehicle body.
@@ -1245,6 +1340,85 @@ fn filter_centers_by_geom(centers: &mut Vec<[f64; 3]>, regions: &[(u32, crate::f
     }
 }
 
+/// Generates non-overlapping sphere centers (radius `r`) for a `particle_cloud` strictly inside
+/// its bound geometry (or fallback axis-aligned box `[lo, hi]`), up to `max_n` particles.
+///
+/// For a single oriented box, the lattice is generated in the box's local frame and transformed
+/// into world coordinates so the particle cloud matches the box's tilt and every sphere stays
+/// completely inside `[-h, +h]`. For general 3D solids, candidate centers inside `[lo + r, hi - r]`
+/// are filtered with `sdf(pt) <= -r` so spheres do not protrude past the geometry bounds.
+pub fn particle_cloud_centers(
+    lo: [f64; 3],
+    hi: [f64; 3],
+    regions: &[(u32, crate::fe::geom::Solid)],
+    r: f64,
+    max_n: usize,
+    seed: u64,
+) -> Vec<[f64; 3]> {
+    if max_n == 0 || !(r > 0.0) {
+        return vec![];
+    }
+    let h_step = 2.1 * r;
+    let jit = 0.03 * r;
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(12345);
+    let mut rnd = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+    };
+    let mut fill_local = |b_lo: [f64; 3], b_hi: [f64; 3], limit: usize| -> Vec<[f64; 3]> {
+        let mut starts = [0.0; 3];
+        let mut counts = [0usize; 3];
+        for k in 0..3 {
+            let span = b_hi[k] - b_lo[k] - 2.0 * r;
+            if span < -1e-9 {
+                return vec![];
+            }
+            let span = span.max(0.0);
+            let c = (span / h_step).floor() as usize + 1;
+            let used = (c - 1) as f64 * h_step;
+            starts[k] = b_lo[k] + r + 0.5 * (span - used);
+            counts[k] = c;
+        }
+        let cap = counts[0].saturating_mul(counts[1]).saturating_mul(counts[2]).min(limit);
+        let mut out = Vec::with_capacity(cap);
+        for iz in 0..counts[2] {
+            for iy in 0..counts[1] {
+                for ix in 0..counts[0] {
+                    if out.len() >= limit {
+                        return out;
+                    }
+                    let px = (starts[0] + ix as f64 * h_step + jit * rnd()).clamp(b_lo[0] + r, b_hi[0] - r);
+                    let py = (starts[1] + iy as f64 * h_step + jit * rnd()).clamp(b_lo[1] + r, b_hi[1] - r);
+                    let pz = (starts[2] + iz as f64 * h_step).clamp(b_lo[2] + r, b_hi[2] - r);
+                    out.push([px, py, pz]);
+                }
+            }
+        }
+        out
+    };
+
+    if regions.len() == 1
+        && let Some((center, half, rot_w2l)) = regions[0].1.single_oriented_box()
+    {
+        let local_pts = fill_local([-half[0], -half[1], -half[2]], half, max_n);
+        return local_pts
+            .into_iter()
+            .map(|q| crate::fe::geom::add(center, crate::fe::geom::mat_t_vec(rot_w2l, q)))
+            .collect();
+    }
+
+    if !regions.is_empty() {
+        let candidates = fill_local(lo, hi, usize::MAX);
+        return candidates
+            .into_iter()
+            .filter(|&pt| regions.iter().any(|(_, s)| s.sdf(pt) <= -r + 1e-9))
+            .take(max_n)
+            .collect();
+    }
+
+    fill_local(lo, hi, max_n)
+}
+
 /// Sphere centers of a granular bed: a lattice of spacing 2.02 r filling the box [lo, hi] layer
 /// by layer from the bottom (at most `layers` layers, 0 = no limit), with small deterministic
 /// random offsets (as Chrono's utils::Generator) so the spheres do not stack symmetrically.
@@ -1276,7 +1450,7 @@ pub fn granular_centers(lo: [f64; 3], hi: [f64; 3], r: f64, layers: usize, seed:
 /// Kinds of components a Chrono::Multicore system handles (rigid bodies, contact, kinematic
 /// joints, speed motors, probes).
 const MULTICORE_KINDS: &[&str] = &[
-    "ground", "floor", "body", "granular", "fixed_joint", "revolute", "spherical", "prismatic", "cylindrical", "universal", "motor_rot", "motor_lin", "point_probe", "relative_probe", "energy_probe",
+    "ground", "floor", "heightfield", "body", "granular", "fixed_joint", "revolute", "spherical", "prismatic", "cylindrical", "universal", "motor_rot", "motor_lin", "point_probe", "relative_probe", "energy_probe",
 ];
 
 /// Whether any joint of the project has its limits (end stops) switched on.
@@ -1317,6 +1491,18 @@ pub fn needs_linearized_euler(project: &Project) -> Option<&'static str> {
     if project.components.iter().any(|c| c.kind == "peri_solid" && matches!(c.params.get("material"), Some(crate::model::Value::Choice(s)) if s == PERI_MATERIALS[1])) {
         return Some("implicit bond-based peridynamics (its compliant bonds assume one linearized solve per step)");
     }
+    // Matrix-free peridynamics (explicit bond-based, state-based linear elastic, springs, liquid):
+    // none of these models assemble K/R tangent stiffness matrices, so multi-iteration EulerImplicit
+    // reduces to undamped Picard iteration with contraction factor (h·ω_max)², which diverges for
+    // h·ω_max > 1 even inside the single-step CFL bound h·ω_max < 2.
+    if project.study.integrator == crate::model::Integrator::EulerImplicit
+        && project.components.iter().any(|c| {
+            c.kind == "peri_solid"
+                && !matches!(c.params.get("material"), Some(crate::model::Value::Choice(s)) if s == PERI_MATERIALS[1])
+        })
+    {
+        return Some("matrix-free peridynamics (no tangent stiffness matrix; Euler implicit Picard iteration diverges)");
+    }
     None
 }
 
@@ -1348,7 +1534,7 @@ pub fn multicore_compatible(project: &Project) -> Result<usize, String> {
             return Err(format!("{}: Chrono::Multicore does not enforce joint limits", c.name));
         }
         match c.kind.as_str() {
-            "floor" => colliders += 1,
+            "floor" | "heightfield" => colliders += 1,
             "body" if matches!(c.params.get("collide"), Some(crate::model::Value::Bool(true))) => colliders += 1,
             "granular" => {
                 let num = |k: &str, d: f64| match c.params.get(k) {
@@ -1394,9 +1580,11 @@ pub fn use_multicore(project: &Project) -> bool {
 /// curved shapes loses accuracy on long shapes; box-box contact is exact at any aspect ratio and needs no split).
 fn curved_contacts(project: &Project, case: usize) -> bool {
     project.components.iter().any(|c| match c.kind.as_str() {
+        "heightfield" => true,
         "body" => {
             let on = matches!(c.params.get("collide"), Some(Value::Bool(true)));
-            on && c.geom.is_some() && !is_single_origin_box(project, c, case)
+            let builtin_curved = matches!(c.params.get("shape"), Some(Value::Choice(s)) if matches!(s.as_str(), "Capsule" | "Cone"));
+            on && (builtin_curved || (c.geom.is_some() && !is_single_origin_box(project, c, case)))
         }
         "particle_cloud" | "granular" | "peri_solid" => true,
         k if crate::vehicle::is_vehicle(k) => true,
@@ -1675,6 +1863,110 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                 }
                 cx.ch(name, "contact force |F|", "N", Probe::BodyExt(id, 20));
             }
+            "heightfield" => {
+                let preset = p.choice("preset");
+                let lx = p.num("lx")?;
+                let ly = p.num("ly")?;
+                let amp = p.num("amplitude")?;
+                let wl = p.num("wavelength")?;
+                let pos = p.vec3("pos")?;
+                let quat = euler_quat(p.vec3("rot")?);
+                let fixed = p.boolean("fixed");
+                let mass = p.num("mass")?;
+                let swept_radius = p.num("swept_radius")?;
+                let (friction, restitution, young, rolling_friction, spinning_friction) = (
+                    p.num("friction")?,
+                    p.num("restitution")?,
+                    p.num("young")?,
+                    p.num("rolling_friction")?,
+                    p.num("spinning_friction")?,
+                );
+                let (nx, ny, heights) = if preset == "CSV Grid" {
+                    let path = p.text("csv_file");
+                    let raw = std::fs::read_to_string(&path).map_err(|e| format!("{name}: cannot read heightfield CSV '{path}': {e}"))?;
+                    let mut rows: Vec<Vec<f64>> = Vec::new();
+                    for line in raw.lines() {
+                        let t = line.trim();
+                        if t.is_empty() || t.starts_with('#') {
+                            continue;
+                        }
+                        let vals: Result<Vec<f64>, _> = t.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse::<f64>()).collect();
+                        let row = vals.map_err(|e| format!("{name}: invalid number in heightfield CSV: {e}"))?;
+                        if !row.is_empty() {
+                            rows.push(row);
+                        }
+                    }
+                    let ny = rows.len();
+                    let nx = rows.first().map(|r| r.len()).unwrap_or(0);
+                    if nx < 2 || ny < 2 || rows.iter().any(|r| r.len() != nx) {
+                        return Err(format!("{name}: CSV grid must be a rectangular matrix with at least 2x2 elevations"));
+                    }
+                    (nx, ny, rows.into_iter().flatten().collect::<Vec<f64>>())
+                } else {
+                    let nx = (p.int("nx")?.max(2)) as usize;
+                    let ny = (p.int("ny")?.max(2)) as usize;
+                    let mut h = Vec::with_capacity(nx * ny);
+                    let k = std::f64::consts::TAU / wl.max(1e-9);
+                    for iy in 0..ny {
+                        let y = -0.5 * ly + ly * (iy as f64) / ((ny - 1) as f64);
+                        for ix in 0..nx {
+                            let x = -0.5 * lx + lx * (ix as f64) / ((nx - 1) as f64);
+                            let z = match preset.as_str() {
+                                "Flat" => 0.0,
+                                "Sinusoidal" => amp * (k * x).sin() * (k * y).cos(),
+                                "Ridged" => amp * (1.0 - (k * x).sin().abs()) * (1.0 - (k * y).sin().abs()),
+                                "Bowl" => {
+                                    let rx = (2.0 * x / lx).clamp(-1.0, 1.0);
+                                    let ry = (2.0 * y / ly).clamp(-1.0, 1.0);
+                                    amp * (rx * rx + ry * ry)
+                                }
+                                "Ramp" => amp * (x / lx + 0.5),
+                                _ => 0.0,
+                            };
+                            h.push(z);
+                        }
+                    }
+                    (nx, ny, h)
+                };
+                let id = cx.sim.body_add_heightfield(&crate::chrono::HeightfieldSpec {
+                    nx, ny, lx, ly, heights: heights.clone(), pos, quat, fixed, mass, swept_radius,
+                    friction, restitution, young, rolling_friction, spinning_friction,
+                }).map_err(|e| format!("{name}: {e}"))?;
+                cx.note_body(id);
+                out.push(("frame".into(), Target::Body(id)));
+                let mut verts = Vec::with_capacity(nx * ny);
+                for iy in 0..ny {
+                    let y = -0.5 * ly + ly * (iy as f64) / ((ny - 1) as f64);
+                    for ix in 0..nx {
+                        let x = -0.5 * lx + lx * (ix as f64) / ((nx - 1) as f64);
+                        verts.push([x as f32, y as f32, heights[iy * nx + ix] as f32]);
+                    }
+                }
+                let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+                for iy in 0..(ny - 1) {
+                    for ix in 0..(nx - 1) {
+                        let v00 = (iy * nx + ix) as u32;
+                        let v10 = v00 + 1;
+                        let v01 = v00 + nx as u32;
+                        let v11 = v01 + 1;
+                        tris.push([v00, v10, v11]);
+                        tris.push([v00, v11, v01]);
+                    }
+                }
+                let surf = Arc::new(TriSurf { verts, tris });
+                let ext = lx.max(ly);
+                cx.visuals.push(Visual::Body {
+                    id, comp: comp.id, shape: 4, dims: [ext * 0.6, 0.0, 0.0], offset: [0.0; 3],
+                    color: [164, 174, 156], name: name.into(), surf: Some(surf),
+                });
+                for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                    cx.ch(name, &format!("contact force {l}"), "N", Probe::BodyExt(id, 3 + k));
+                }
+                cx.ch(name, "contact force |F|", "N", Probe::BodyExt(id, 20));
+                if !fixed {
+                    cx.body_channels(name, id);
+                }
+            }
             "peri_solid" => {
                 let mat = PERI_MATERIALS.iter().position(|m| *m == p.choice("material")).unwrap_or(0) as i32;
                 let pos = p.vec3("pos")?;
@@ -1758,11 +2050,22 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                 }
             }
             "particle_cloud" => {
-                let n = p.int("n")?.clamp(1, 100_000);
+                let n = p.int("n")?.clamp(1, 100_000) as usize;
                 let r = p.num("radius")?;
-                let (lo, hi, _) = geom_fill_bounds(project, comp, case, [-0.2, -0.2, 0.3], [0.2, 0.2, 0.8])?;
-                let cloud = cx.sim.particles_add(n, lo, hi, r, p.num("density")?, p.num("friction")?, p.num("young")?, p.int("seed")?, p.num("rolling_friction")?, p.num("spinning_friction")?)?;
-                cx.clouds.push((cloud, n as usize));
+                if r <= 0.0 {
+                    return Err(format!("{name}: the particle radius must be positive"));
+                }
+                let (lo, hi, outcome) = geom_fill_bounds(project, comp, case, [-0.2, -0.2, 0.3], [0.2, 0.2, 0.8])?;
+                let regions = outcome.as_ref().map(|o| o.regions_3d.as_slice()).unwrap_or(&[]);
+                let centers = particle_cloud_centers(lo, hi, regions, r, n, p.int("seed")? as u64);
+                if centers.is_empty() {
+                    return Err(format!("{name}: the fill volume is smaller than one particle (diameter {:.4} m)", 2.0 * r));
+                }
+                if centers.len() < n {
+                    cx.log.push(format!("{name}: placed {} of {n} requested particles (volume fits at most {} non-overlapping spheres of radius {r} m)", centers.len(), centers.len()));
+                }
+                let cloud = cx.sim.particles_add_positions(&centers, r, p.num("density")?, p.num("friction")?, p.num("young")?, p.num("rolling_friction")?, p.num("spinning_friction")?)?;
+                cx.clouds.push((cloud, centers.len()));
                 cx.pts.push(lo);
                 cx.pts.push(hi);
                 cx.visuals.push(Visual::Particles { comp: comp.id, cloud: cx.clouds.len() - 1, radius: r, color: palette(comp.id as usize), name: name.into() });
@@ -1866,6 +2169,29 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                 let mut extra_ifaces: Vec<(String, ([f64; 3], Option<[f64; 3]>))> = Vec::new();
                 let mut asset_iface_names: Vec<String> = Vec::new();
 
+                let shape_choice = p.choice("shape");
+                if matches!(shape_choice.as_str(), "Capsule" | "Cone") && mass_mode_str != "Point mass" {
+                    let r = p.num("radius")?;
+                    let h = p.num("height")?;
+                    let ax = match p.choice("axis").as_str() { "X" => 0.0, "Y" => 1.0, _ => 2.0 };
+                    spec.shape = if shape_choice == "Capsule" { 7 } else { 8 };
+                    spec.dims = [r, h, ax];
+                    spec.mass_mode = match mass_mode_str.as_str() {
+                        "Given mass (scaled inertia)" => 1,
+                        "Given mass and inertia" | "Given mass, COM and inertia" => 2,
+                        _ => 0,
+                    };
+                    spec.density = p.num("density")?;
+                    spec.mass = p.num("mass")?;
+                    let i1 = p.vec3("inertia")?;
+                    let i2 = p.vec3("inertia_xy")?;
+                    spec.inertia = [i1[0], i1[1], i1[2], i2[0], i2[1], i2[2]];
+                    let half_len = if spec.shape == 7 { 0.5 * h + r } else { 0.5 * h };
+                    half = [r; 3];
+                    half[ax as usize] = half_len;
+                    surf = Some(Arc::new(tessellate_capsule_or_cone(spec.shape == 7, r, h, ax as usize)));
+                    (vshape, vdims) = (4, [r.max(half_len), 0.0, 0.0]);
+                } else {
                 match comp.geom.as_ref().filter(|_| mass_mode_str != "Point mass") {
                     None => {
                         if comp.geom.is_none() && matches!(mass_mode_str.as_str(), "From density" | "Given mass (scaled inertia)") {
@@ -2081,6 +2407,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                         }
                     }
                     }
+                }
                 }
 
                 let id = cx.sim.body_add(&spec).map_err(|e| format!("{name}: {e}"))?;
@@ -2348,6 +2675,14 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     // CFD domains (omp-lbm), coupled to the bodies and shafts of their interfaces and to the thermal network
     let set_interfaces: HashMap<(u32, String), Arc<NodeSet>> = refs.iter().filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.clone())) } else { None }).collect();
     let cfd = crate::cfd::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &set_interfaces, &mut thermal)?;
+    // Lagrangian SPH fluid domains (pure-Rust DFSPH / δ-WCSPH), coupled to Chrono bodies and the thermal network
+    let sph = crate::sph::link::SphRt::build(&mut cx, project, case, &mech_interfaces, &mut thermal)?;
+    // MLS-MPM continuum domains (omp-mpm CubeCL GPU / Rayon CPU fallback), coupled two-way to Chrono bodies
+    let mpm = crate::mpm::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
+    if let Some(ref m) = mpm {
+        let mpm_cloud_base = cx.clouds.len();
+        cx.visuals.extend(m.visuals(mpm_cloud_base));
+    }
     // refrigerant loops, coupled to the thermal network (heat exchanger and sensor interfaces) and the compressor shafts
     let refrig = crate::refrig::link::build(&mut cx, project, case, &shaft_interfaces, &mut thermal)?;
     // liquid hydraulic and coolant networks, coupled to the thermal network, the pump / motor shafts and the cylinder bodies
@@ -2371,7 +2706,22 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     }
     // wave hydrodynamics (TDPF) of floating bodies and body sensors
     let hydro = crate::hydro::link::build(&mut cx, project, case, &mech_interfaces)?;
-    let sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces)?;
+    let sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
+    let mut tendon = crate::tendon::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &targets)?;
+    if let Some(td) = tendon.as_mut() {
+        td.pre_step(&mut cx.sim, 0.0)?;
+    }
+    let mut hydroelastic = crate::hydroelastic::link::build(&mut cx, project, case, &targets)?;
+    if let Some(he) = hydroelastic.as_mut() {
+        he.pre_step(&mut cx.sim, 0.0)?;
+    }
+    let mut vbd = crate::vbd::link::build(&mut cx, project, case, &targets)?;
+    if let Some(vb) = vbd.as_mut() {
+        vb.pre_step(&mut cx.sim, 0.0)?;
+        let mp_base = cx.mp_solids.len();
+        vb.set_mp_base(mp_base);
+        cx.visuals.extend(vb.visuals(mp_base));
+    }
     // control blocks (PID) across the solvers
     let control = crate::control::build(&mut cx, project, case)?;
     if cx.interactive {
@@ -2386,9 +2736,10 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
             refrig.as_ref(),
             valvetrain.as_ref(),
             cfd.as_ref(),
+            sph.as_ref(),
         );
     }
-    if (cfd.is_some() || refrig.is_some() || hyd.is_some() || valvetrain.is_some() || mag.is_some() || hydro.is_some() || sensors.is_some()) && cx.max_body < 0 {
+    if (cfd.is_some() || sph.is_some() || mpm.is_some() || refrig.is_some() || hyd.is_some() || valvetrain.is_some() || mag.is_some() || hydro.is_some() || sensors.is_some() || tendon.is_some() || hydroelastic.is_some() || vbd.is_some()) && cx.max_body < 0 {
         // keeps the Chrono clock running for a model without bodies
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
@@ -2408,6 +2759,31 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
             let d = if *shape == 0 || *shape == 3 { dims[0].max(dims[1]).max(dims[2]) } else { dims[0].max(dims[1]) };
             size = size.max(d * 2.0);
         }
+    }
+    if !project.study.substeps.is_default() {
+        let s = &project.study.substeps;
+        let parts: Vec<String> = [
+            ("mech", s.mech_dt),
+            ("cfd", s.cfd_dt),
+            ("thermal", s.thermal_dt),
+            ("gas", s.gas_dt),
+            ("hyd", s.hyd_dt),
+            ("refrig", s.refrig_dt),
+            ("mag", s.mag_dt),
+            ("control", s.control_dt),
+        ]
+        .into_iter()
+        .filter(|(_, v)| *v > 0.0)
+        .map(|(k, v)| format!("{k} = {} s", crate::model::fmt_num(v)))
+        .collect();
+        if !parts.is_empty() {
+            cx.log.push(format!("multi-rate time steps: {}", parts.join(", ")));
+        }
+    }
+    if project.study.substeps.use_adaptive_mech() && hydro.is_none() {
+        cx.sim.set_auto_jacobian(true);
+        cx.sim.set_step_control(true);
+        cx.sim.set_sleeping(true, 1e-3, 1e-3, 0.25);
     }
     Ok(Built {
         n_bodies: (cx.max_body + 1).max(0) as usize,
@@ -2432,16 +2808,23 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         thermal,
         gas,
         cfd,
+        sph,
+        mpm,
         refrig,
         hyd,
         rom,
         hydro,
         sensors,
+        tendon,
+        hydroelastic,
+        vbd,
         mag,
         valvetrain,
         control,
         live_vehicles: cx.live_vehicles,
         live_controls: cx.live_controls,
+        substeps: project.study.substeps.clone(),
+        mr: MultiRateState::default(),
     })
 }
 
@@ -4496,6 +4879,8 @@ pub struct EvalCache {
     pub gas: Vec<f64>,
     /// CFD outputs of the sample (filled from `Built::cfd`)
     pub cfd: Vec<f64>,
+    /// SPH outputs of the sample (filled from `Built::sph`)
+    pub sph: Vec<f64>,
     /// refrigerant loop outputs of the sample (filled from `Built::refrig`)
     pub refrig: Vec<f64>,
     /// liquid hydraulic network outputs of the sample (filled from `Built::hyd`)
@@ -4558,6 +4943,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Thermal(i) => cache.thermal.get(*i).copied().unwrap_or(0.0),
         Probe::Gas(i) => cache.gas.get(*i).copied().unwrap_or(0.0),
         Probe::Cfd(i) => cache.cfd.get(*i).copied().unwrap_or(0.0),
+        Probe::Sph(i) => cache.sph.get(*i).copied().unwrap_or(0.0),
         Probe::Refrig(i) => cache.refrig.get(*i).copied().unwrap_or(0.0),
         Probe::Hyd(i) => cache.hyd.get(*i).copied().unwrap_or(0.0),
         Probe::Mag(i) => cache.mag.get(*i).copied().unwrap_or(0.0),
@@ -4932,6 +5318,7 @@ fn register_domain_live_controls(
     refrig: Option<&crate::refrig::link::RefRt>,
     valvetrain: Option<&crate::valvetrain::link::VtRt>,
     cfd: Option<&crate::cfd::link::CfdRt>,
+    sph: Option<&crate::sph::link::SphRt>,
 ) {
     use crate::circuit::control::CtrlKind;
     use crate::circuit::engine::Kind as CircuitKind;
@@ -5618,4 +6005,115 @@ fn register_domain_live_controls(
             }
         }
     }
+
+    // 9. SPH emitter & heated immersed-body wall temperature controls
+    if let Some(sph) = sph {
+        for c in &project.components {
+            let p = P { comp: c, project, case };
+            match c.kind.as_str() {
+                "sph_inlet" => {
+                    if sph.has_live_input(&c.name, "speed") {
+                        let (init, min, max) = fn_live_bounds(&p.func("speed"), t_end, 0.0, 20.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Jet speed",
+                            "m/s",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Sph { comp: c.name.clone(), key: "speed".into() },
+                            false,
+                        );
+                    }
+                    if sph.has_live_input(&c.name, "T") {
+                        let (init, min, max) = fn_live_bounds(&p.func("T"), t_end, 250.0, 500.0);
+                        cx.push_live_control(
+                            c.id,
+                            &c.name,
+                            &c.kind,
+                            "Inflow temperature",
+                            "K",
+                            min,
+                            max,
+                            init,
+                            ControlTarget::Sph { comp: c.name.clone(), key: "T".into() },
+                            false,
+                        );
+                    }
+                }
+                "sph_body" if sph.has_live_input(&c.name, "T_wall") => {
+                    let (init, min, max) = fn_live_bounds(&p.func("T_wall"), t_end, 250.0, 600.0);
+                    cx.push_live_control(
+                        c.id,
+                        &c.name,
+                        &c.kind,
+                        "Wall temperature",
+                        "K",
+                        min,
+                        max,
+                        init,
+                        ControlTarget::Sph { comp: c.name.clone(), key: "T_wall".into() },
+                        false,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn tessellate_capsule_or_cone(is_capsule: bool, r: f64, h: f64, ax: usize) -> TriSurf {
+    let orient = |p: [f64; 3]| -> [f32; 3] {
+        match ax {
+            0 => [p[2] as f32, p[1] as f32, -p[0] as f32],
+            1 => [p[0] as f32, p[2] as f32, -p[1] as f32],
+            _ => [p[0] as f32, p[1] as f32, p[2] as f32],
+        }
+    };
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    let hh = 0.5 * h;
+    if is_capsule {
+        let (nu, nh) = (24usize, 6usize);
+        let nrings = 2 * nh + 1;
+        for j in 0..=nrings {
+            let (ph, zoff) = if j <= nh {
+                (std::f64::consts::FRAC_PI_2 * j as f64 / nh as f64, hh)
+            } else {
+                (std::f64::consts::FRAC_PI_2 * (1.0 + (j - nh - 1) as f64 / nh as f64), -hh)
+            };
+            let (sr, cz) = (r * ph.sin(), zoff + r * ph.cos());
+            for i in 0..=nu {
+                let th = std::f64::consts::TAU * i as f64 / nu as f64;
+                verts.push(orient([sr * th.cos(), sr * th.sin(), cz]));
+            }
+        }
+        for j in 0..nrings {
+            for i in 0..nu {
+                let a = (j * (nu + 1) + i) as u32;
+                let b = a + (nu + 1) as u32;
+                tris.push([a, b, b + 1]);
+                tris.push([a, b + 1, a + 1]);
+            }
+        }
+    } else {
+        let n = 32usize;
+        for i in 0..n {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            verts.push(orient([r * a.cos(), r * a.sin(), -hh]));
+        }
+        let apex = n as u32;
+        let bctr = (n + 1) as u32;
+        verts.push(orient([0.0, 0.0, hh]));
+        verts.push(orient([0.0, 0.0, -hh]));
+        for i in 0..n {
+            let a0 = i as u32;
+            let b0 = ((i + 1) % n) as u32;
+            tris.push([a0, b0, apex]);
+            tris.push([bctr, b0, a0]);
+        }
+    }
+    TriSurf { verts, tris }
 }

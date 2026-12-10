@@ -388,9 +388,15 @@ pub struct CaseResult {
     /// 3D magnetic fields (View3D)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_3d: Option<crate::mag::viz::Mag3dViz>,
+    /// Captured raw camera RGBA/depth frames and LiDAR point clouds for sensors with `store_raw = true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensor_raw: Vec<crate::sensors::SensorRawCapture>,
     /// Post-run physics conservation and numerical integrity audit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<crate::audit::PhysicsAudit>,
+    /// Topology optimization study archive, Pareto front, and morphing snapshots (`omp::topopt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topopt: Option<crate::topopt::TopOptStudyResult>,
 }
 
 /// What a running case has computed since the last live message (appended to its partial result by
@@ -512,12 +518,15 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
     let nn = b.sim.node_count();
     let pos = b.sim.nodes_pos(0, nn);
     let nodes = pos.chunks(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-    let mp = b
+    let mut mp: Vec<Vec<[f32; 4]>> = b
         .mp_solids
         .clone()
         .iter()
         .map(|s| b.sim.mp_nodes(*s).chunks(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]).collect())
         .collect();
+    if let Some(vb) = b.vbd.as_mut() {
+        mp.extend(vb.mesh_snapshots());
+    }
     let field = if b.has_field { b.sim.nodes_field(0, nn).into_iter().map(|v| v as f32).collect() } else { vec![] };
     let stress = b.stress_parts.clone().iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n).into_iter().map(|v| v as f32).collect()).collect();
     let arrows = b
@@ -536,8 +545,11 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
             }
         })
         .collect();
-    // particle clouds (id >= 0) and peridynamic matter (id = -(peri + 1))
-    let particles = b.clouds.clone().iter().map(|(c, n)| if *c >= 0 { b.sim.particles_get(*c, *n) } else { b.sim.peri_nodes(-c - 1) }).collect();
+    // particle clouds (id >= 0), peridynamic matter (id = -(peri + 1)), and MPM continuum domains
+    let mut particles: Vec<Vec<[f32; 3]>> = b.clouds.clone().iter().map(|(c, n)| if *c >= 0 { b.sim.particles_get(*c, *n) } else { b.sim.peri_nodes(-c - 1) }).collect();
+    if let Some(mpm_rt) = b.mpm.as_mut() {
+        particles.extend(mpm_rt.particle_snapshots());
+    }
     // deformable terrain: the tiles within reach of the vehicle, stored when their heights changed
     if b.soil.len() < b.terrains.len() {
         b.soil.resize_with(b.terrains.len(), HashMap::new);
@@ -595,6 +607,9 @@ pub(crate) fn record_sample(b: &mut Built) -> Vec<f64> {
     }
     if let Some(c) = &b.cfd {
         cache.cfd = c.out.clone();
+    }
+    if let Some(s) = &b.sph {
+        cache.sph = s.out.clone();
     }
     if let Some(r) = &b.refrig {
         cache.refrig = r.out.clone();
@@ -875,7 +890,9 @@ pub(crate) fn empty_result(project: &Project, case: usize) -> CaseResult {
         pde_fields: vec![],
         mag: None,
         mag_3d: None,
+        sensor_raw: vec![],
         audit: None,
+        topopt: None,
     }
 }
 
@@ -1414,6 +1431,100 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
         res.log = std::mem::take(&mut lg.lines);
         return res;
     }
+    // electrochemistry, exhaust aftertreatment & DAC studies (echem_*): no Chrono system needed
+    if crate::electrochem::comps::echem_only(project) {
+        lg.say("electrochemistry / aftertreatment / DAC studies …".into());
+        if let Err(e) = crate::electrochem::comps::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // liquid-metal MHD blanket duct & academic point kinetics (mhd_blanket_duct, th_point_kinetics): no Chrono system needed
+    if crate::mhd::comps::mhd_only(project) {
+        lg.say("MHD duct & point-kinetics / thermosyphon studies …".into());
+        if let Err(e) = crate::mhd::comps::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // 2D RF waveguide & 2D SIMP topology optimization (rf_waveguide_2d, topopt_simp_2d): no Chrono system needed
+    if crate::pde::rf_topopt_comps::rf_topopt_only(project) {
+        lg.say("RF waveguide & SIMP topology optimization studies …".into());
+        if let Err(e) = crate::pde::rf_topopt_comps::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // Implicit & multi-physics topology optimization studies (topopt_*): no Chrono system needed
+    if crate::topopt::comps::topopt_comp_only(project) {
+        lg.say("topology optimization studies …".into());
+        let prog_cell = std::cell::RefCell::new(progress);
+        let prog_fn = |f: f64, _msg: &str| (prog_cell.borrow_mut())(f as f32);
+        if let Err(e) = crate::topopt::comps::run(
+            project,
+            case,
+            &mut res,
+            cancel,
+            Some(&prog_fn),
+            &mut |s| lg.say(s.to_string()),
+        ) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
+    // soft pneumatic cavity & superelastic Nitinol stent studies (soft_*): no Chrono system needed
+    if crate::soft::cavity_link::soft_only(project) {
+        lg.say("soft pneumatic cavity & superelastic Nitinol stent studies …".into());
+        if let Err(e) = crate::soft::cavity_link::run(project, case, &mut res, cancel, progress, &mut |s| lg.say(s)) {
+            lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
+            res.error = Some(e);
+        }
+        finalize_audit(project, &mut res, &mut lg);
+        res.wall_time = t0.elapsed().as_secs_f64();
+        lg.say(match &res.error {
+            Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
+            Some(_) => format!("failed after {:.2} s", res.wall_time),
+            None => format!("finished in {:.2} s", res.wall_time),
+        });
+        res.log = std::mem::take(&mut lg.lines);
+        return res;
+    }
     // chemistry studies (chem_*): Cantera sweeps and reactors, no Chrono system needed
     if crate::chem::has_chem(project) {
         lg.say("chemistry studies (Cantera thermodynamics, equilibrium, transport, kinetics) …".into());
@@ -1679,15 +1790,41 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
         match st.kind {
             StudyKind::DcSweep => unreachable!("handled above"),
             StudyKind::Transient => {
-                let dt = st.dt.max(crate::scope::min_dt_for(project));
+                let min_dt = crate::scope::min_dt_for(project);
+                let dt = st.dt.max(min_dt);
+                let out_dt = st.out_dt.max(min_dt);
                 let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
-                let every = ((st.out_dt / dt).round() as usize).max(1);
-                lg.say(format!(
-                    "time stepping: dt = {} s, t_end = {} s → {nsteps} steps, a result frame every {every} step(s) (≈ {} frames)",
-                    crate::model::fmt_num(dt),
-                    crate::model::fmt_num(st.t_end),
-                    nsteps / every + 1
-                ));
+                let every = ((out_dt / dt).round() as usize).max(1);
+                let sub_output = !b.cfd_strong()
+                    && out_dt < dt * (1.0 - 1e-9)
+                    && st.substeps.mech_dt > 0.0
+                    && st.substeps.mech_dt < dt * (1.0 - 1e-9);
+                let dt_sub = if sub_output {
+                    dt / (dt / st.substeps.mech_dt).ceil().clamp(1.0, 10_000.0)
+                } else {
+                    dt
+                };
+                let out_tol = (1e-9 * out_dt)
+                    .max(1e-12 * st.t_end.abs())
+                    .min(0.01 * out_dt.min(dt_sub));
+                if sub_output {
+                    let eff_out_dt = out_dt.max(dt_sub);
+                    let est_frames = ((st.t_end.max(0.0) / eff_out_dt + 1e-9).floor() as usize) + 1;
+                    lg.say(format!(
+                        "time stepping: dt = {} s (mech substep {} s), t_end = {} s → {nsteps} macro steps, output every {} s (≈ {est_frames} frames)",
+                        crate::model::fmt_num(dt),
+                        crate::model::fmt_num(st.substeps.mech_dt),
+                        crate::model::fmt_num(st.t_end),
+                        crate::model::fmt_num(out_dt),
+                    ));
+                } else {
+                    lg.say(format!(
+                        "time stepping: dt = {} s, t_end = {} s → {nsteps} steps, a result frame every {every} step(s) (≈ {} frames)",
+                        crate::model::fmt_num(dt),
+                        crate::model::fmt_num(st.t_end),
+                        nsteps / every + 1
+                    ));
+                }
                 res.time.push(0.0);
                 // controller outputs at t = 0 in the initial frame
                 crate::control::sample(&mut b, 0.0)?;
@@ -1730,7 +1867,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     sent = res.time.len();
                 }
                 // acoustic signals at every study step (audio clips)
-                let mut rec = (!kpi_only).then(|| crate::audio::Recorder::new(&b, dt, st.out_dt, nsteps));
+                let mut rec = (!kpi_only).then(|| crate::audio::Recorder::new(&b, dt, out_dt, nsteps));
                 if let Some(rec) = rec.as_mut() {
                     rec.sample(&b, 0);
                 }
@@ -1742,79 +1879,286 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 } else {
                     None
                 };
-                for k in 1..=nsteps {
-                    if cancel.load(Ordering::Relaxed) {
-                        lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
-                        break;
-                    }
-                    let pred_cycle = periodic.as_ref().is_some_and(|pt| pt.will_cross(b.sim.time() + dt));
-                    if let Some(c) = b.cfd.as_mut() {
-                        c.want_field = !kpi_only && (k % every == 0 || k == nsteps || pred_cycle);
-                    }
-                    b.step(dt).map_err(|e| explicit_divergence_hint(e, k > 1 && (4..=6).contains(&st.integrator.code())))?;
-                    slog.add(b.sim.solver_stats());
-                    if let Some(rec) = rec.as_mut() {
-                        rec.sample(&b, k);
-                    }
-                    if tick.due(k as f64 / nsteps as f64) {
-                        let e = b.sim.energy();
-                        lg.say(format!(
-                            "t = {:.4} s, step {k}/{nsteps} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
-                            b.sim.time(),
-                            100.0 * k as f64 / nsteps as f64,
-                            eta(t_step, k as f64 / nsteps as f64),
-                            crate::model::fmt_num(e[0] + e[1]),
-                            crate::model::fmt_num(e[2]),
-                            e[3] as i64
-                        ));
-                    }
-                    let t_now = b.sim.time();
-                    let cycle_crossed = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_now));
-                    if k % every == 0 || k == nsteps || cycle_crossed {
-                        let t = t_now;
-                        res.time.push(t);
-                        record(&mut b, &mut res.data);
-                        if !kpi_only {
-                            res.frames.push(snapshot(&mut b, t));
-                            if let Some(g) = b.gas.as_mut() {
-                                res.flow_frames.push(g.net.flow_frame());
-                                g.record_fields(t);
-                            }
-                            if let Some(m) = b.mag.as_mut() {
-                                m.collect_viz_frame(t);
-                            }
-                            if let (Some(rec), Some(rt)) = (crec.as_mut(), b.circuit.as_ref()) {
-                                rec.sample(rt);
-                            }
-                            if let (Some(cm), Some(rt)) = (cmag.as_mut(), b.circuit.as_ref()) {
-                                cm.sample(rt, t, None);
-                            }
-                            energy.push(b.sim.energy());
+                let record_frame = |b_cur: &mut Built,
+                                    t: f64,
+                                    res: &mut CaseResult,
+                                    crec: &mut Option<crate::circuit::viz::Recorder>,
+                                    cmag: &mut Option<crate::circuit::link::CircuitMagRecorder>,
+                                    energy: &mut Vec<[f64; 4]>,
+                                    hist: &mut HashMap<i32, BodyHistory>,
+                                    flex: &mut HashMap<u32, FlexTrack>| {
+                    res.time.push(t);
+                    record(b_cur, &mut res.data);
+                    if !kpi_only {
+                        res.frames.push(snapshot(b_cur, t));
+                        if let Some(g) = b_cur.gas.as_mut() {
+                            let mut ff = g.net.flow_frame();
+                            ff.t = t;
+                            res.flow_frames.push(ff);
+                            g.record_fields(t);
                         }
-                        if has_analysis {
-                            sample_bodies(&mut b, &mut hist, t);
-                            sample_flex(&mut b, &mut flex, t);
+                        if let Some(m) = b_cur.mag.as_mut() {
+                            m.collect_viz_frame(t);
                         }
-                        progress(chrono_frac * k as f32 / nsteps as f32);
-                        if live_on && sent < res.time.len() && last_emit.elapsed().as_secs_f64() >= LIVE_EVERY {
-                            let mut upd = samples_since(&res, sent);
-                            if !kpi_only {
-                                let (lmv, lmv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
-                                let cm_live = cmag
-                                    .as_ref()
-                                    .zip(b.circuit.as_ref())
-                                    .and_then(|(cm, rt)| cm.snapshot_latest(rt, t));
-                                upd.mag = crate::mag::viz::merge_mag_viz(lmv, cm_live);
-                                upd.mag_3d = lmv3;
+                        if let (Some(rec), Some(rt)) = (crec.as_mut(), b_cur.circuit.as_ref()) {
+                            rec.sample_at(rt, Some(t));
+                        }
+                        if let (Some(cm), Some(rt)) = (cmag.as_mut(), b_cur.circuit.as_ref()) {
+                            cm.sample(rt, t, None);
+                        }
+                        energy.push(b_cur.sim.energy());
+                    }
+                    if has_analysis {
+                        sample_bodies(b_cur, hist, t);
+                        sample_flex(b_cur, flex, t);
+                    }
+                };
+                let mut next_out_t = out_dt;
+                let adaptive_macro = st.substeps.mode != crate::model::SteppingMode::Fixed && !b.has_fixed_grid_domain();
+                if st.substeps.mode != crate::model::SteppingMode::Fixed && b.has_fixed_grid_domain() {
+                    lg.say("multi-rate: fixed-grid domain active (MOC wave pipes or TDPF hydrodynamics) — keeping outer macro dt constant".into());
+                }
+                if adaptive_macro {
+                    let max_macro_steps = (nsteps.saturating_mul(20)).max(10_000);
+                    let mut step_idx: usize = 0;
+                    let end_tol = (1e-12 * st.t_end.abs()).max(1e-12 * dt);
+                    while b.sim.time() < st.t_end - end_tol && step_idx < max_macro_steps {
+                        step_idx += 1;
+                        if cancel.load(Ordering::Relaxed) {
+                            lg.say(format!("cancelled at t = {:.4} s (step {})", b.sim.time(), step_idx - 1));
+                            break;
+                        }
+                        let t_start = b.sim.time();
+                        let rem_end = (st.t_end - t_start).max(0.0);
+                        if rem_end <= end_tol {
+                            break;
+                        }
+                        let mut h = if rem_end <= dt * (1.0 + 1e-9) {
+                            rem_end
+                        } else if rem_end < 1.6 * dt {
+                            0.5 * rem_end
+                        } else {
+                            dt
+                        };
+                        // Scheduled breakpoint alignment (PID steps/pulses/samples, grid faults, FSM time/dwell guards)
+                        // with anti-sliver rule: rem <= h -> land on breakpoint; h < rem < 1.6*h -> split evenly.
+                        if let Some(tb) = b.control.as_ref().and_then(|c| c.next_breakpoint(t_start, t_start + 1.6 * h)) {
+                            let rem_bp = tb - t_start;
+                            if rem_bp > min_dt {
+                                if rem_bp <= h * (1.0 + 1e-9) {
+                                    h = rem_bp;
+                                } else if rem_bp < 1.6 * h {
+                                    h = (0.5 * rem_bp).max(min_dt);
+                                }
                             }
-                            emit(LiveMsg::Update(upd));
-                            sent = res.time.len();
-                            last_emit = Instant::now();
                         }
-                        if let Some(pt) = periodic.as_mut() {
-                            pt.observe_data(&res.data);
-                            if cycle_crossed
-                                && let Some((cycles, rel)) = pt.finish_cycle(t)
+                        // Proactive guard-approaching clamp for ctl_state_machine and el_thermostat crossings
+                        // (lands cleanly near threshold without rolling back GPU LBM).
+                        let min_guard_h = (0.05 * dt).max(min_dt);
+                        let mut dt_guard = b.control.as_ref().and_then(|c| c.guard_time_estimate());
+                        if let Some(dt_th_g) = b.thermostat_time_estimate() {
+                            dt_guard = Some(dt_guard.map_or(dt_th_g, |g| g.min(dt_th_g)));
+                        }
+                        if let Some(dt_c) = dt_guard
+                            && dt_c < h
+                            && dt_c > min_guard_h
+                        {
+                            h = (0.9 * dt_c).clamp(min_guard_h, h);
+                        }
+                        h = h.clamp(min_dt.min(rem_end), rem_end);
+
+                        let t_macro_end = t_start + h;
+                        let pred_cycle = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_macro_end));
+                        let at_end = t_macro_end >= st.t_end - end_tol;
+                        if let Some(c) = b.cfd.as_mut() {
+                            c.want_field = !kpi_only && (sub_output || t_macro_end >= next_out_t - out_tol || at_end || pred_cycle);
+                        }
+                        if let Some(s) = b.sph.as_mut() {
+                            s.want_field = !kpi_only && (sub_output || t_macro_end >= next_out_t - out_tol || at_end || pred_cycle);
+                        }
+                        let mut recorded_any = false;
+                        if sub_output {
+                            b.step_with(h, |b_sub, t_sub| {
+                                if t_sub >= next_out_t - out_tol && t_sub < t_macro_end - out_tol {
+                                    record_frame(b_sub, t_sub, &mut res, &mut crec, &mut cmag, &mut energy, &mut hist, &mut flex);
+                                    if let Some(pt) = periodic.as_mut() {
+                                        pt.observe_data(&res.data);
+                                    }
+                                    recorded_any = true;
+                                    while next_out_t <= t_sub + out_tol {
+                                        next_out_t += out_dt;
+                                    }
+                                }
+                            })
+                            .map_err(|e| explicit_divergence_hint(e, step_idx > 1 && (4..=6).contains(&st.integrator.code())))?;
+                        } else {
+                            b.step(h).map_err(|e| explicit_divergence_hint(e, step_idx > 1 && (4..=6).contains(&st.integrator.code())))?;
+                        }
+                        for l in std::mem::take(&mut b.log) {
+                            lg.say(l);
+                        }
+                        slog.add(b.sim.solver_stats());
+                        if let Some(rec) = rec.as_mut() {
+                            rec.sample(&b, step_idx.min(nsteps));
+                        }
+                        let t_now = b.sim.time();
+                        let frac = (t_now / st.t_end.max(1e-12)).clamp(0.0, 1.0);
+                        if tick.due(frac) {
+                            let e = b.sim.energy();
+                            lg.say(format!(
+                                "t = {:.4} s, step {step_idx} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
+                                t_now,
+                                100.0 * frac,
+                                eta(t_step, frac),
+                                crate::model::fmt_num(e[0] + e[1]),
+                                crate::model::fmt_num(e[2]),
+                                e[3] as i64
+                            ));
+                        }
+                        let cycle_crossed = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_now));
+                        let record_macro = t_now >= next_out_t - out_tol || t_now >= st.t_end - end_tol || cycle_crossed;
+                        if record_macro {
+                            record_frame(&mut b, t_now, &mut res, &mut crec, &mut cmag, &mut energy, &mut hist, &mut flex);
+                            while next_out_t <= t_now + out_tol {
+                                next_out_t += out_dt;
+                            }
+                            if let Some(pt) = periodic.as_mut() {
+                                pt.observe_data(&res.data);
+                            }
+                            recorded_any = true;
+                        }
+                        if recorded_any {
+                            progress(chrono_frac * frac as f32);
+                            if live_on && sent < res.time.len() && last_emit.elapsed().as_secs_f64() >= LIVE_EVERY {
+                                let mut upd = samples_since(&res, sent);
+                                if !kpi_only {
+                                    let (lmv, lmv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
+                                    let cm_live = cmag
+                                        .as_ref()
+                                        .zip(b.circuit.as_ref())
+                                        .and_then(|(cm, rt)| cm.snapshot_latest(rt, t_now));
+                                    upd.mag = crate::mag::viz::merge_mag_viz(lmv, cm_live);
+                                    upd.mag_3d = lmv3;
+                                }
+                                emit(LiveMsg::Update(upd));
+                                sent = res.time.len();
+                                last_emit = Instant::now();
+                            }
+                            if let Some(pt) = periodic.as_mut()
+                                && cycle_crossed
+                                && let Some((cycles, rel)) = pt.finish_cycle(t_now)
+                            {
+                                lg.say(format!(
+                                    "periodic steady state reached after {cycles} cycles (max rel Δ = {rel:.3e})"
+                                ));
+                                res.metrics.push((
+                                    "Study".into(),
+                                    "periodic steady state".into(),
+                                    cycles as f64,
+                                    "cycles".into(),
+                                ));
+                                res.metrics.push((
+                                    "Study".into(),
+                                    "periodic steady state residual".into(),
+                                    rel,
+                                    "-".into(),
+                                ));
+                                progress(chrono_frac);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for k in 1..=nsteps {
+                        if cancel.load(Ordering::Relaxed) {
+                            lg.say(format!("cancelled at t = {:.4} s (step {} of {nsteps})", b.sim.time(), k - 1));
+                            break;
+                        }
+                        let t_start = b.sim.time();
+                        let t_macro_end = t_start + dt;
+                        let pred_cycle = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_macro_end));
+                        if let Some(c) = b.cfd.as_mut() {
+                            c.want_field = !kpi_only && (sub_output || k % every == 0 || k == nsteps || pred_cycle);
+                        }
+                        if let Some(s) = b.sph.as_mut() {
+                            s.want_field = !kpi_only && (sub_output || k % every == 0 || k == nsteps || pred_cycle);
+                        }
+                        let mut recorded_any = false;
+                        if sub_output {
+                            b.step_with(dt, |b_sub, t_sub| {
+                                if t_sub >= next_out_t - out_tol && t_sub < t_macro_end - out_tol {
+                                    record_frame(b_sub, t_sub, &mut res, &mut crec, &mut cmag, &mut energy, &mut hist, &mut flex);
+                                    if let Some(pt) = periodic.as_mut() {
+                                        pt.observe_data(&res.data);
+                                    }
+                                    recorded_any = true;
+                                    while next_out_t <= t_sub + out_tol {
+                                        next_out_t += out_dt;
+                                    }
+                                }
+                            })
+                            .map_err(|e| explicit_divergence_hint(e, k > 1 && (4..=6).contains(&st.integrator.code())))?;
+                        } else {
+                            b.step(dt).map_err(|e| explicit_divergence_hint(e, k > 1 && (4..=6).contains(&st.integrator.code())))?;
+                        }
+                        for l in std::mem::take(&mut b.log) {
+                            lg.say(l);
+                        }
+                        slog.add(b.sim.solver_stats());
+                        if let Some(rec) = rec.as_mut() {
+                            rec.sample(&b, k);
+                        }
+                        if tick.due(k as f64 / nsteps as f64) {
+                            let e = b.sim.energy();
+                            lg.say(format!(
+                                "t = {:.4} s, step {k}/{nsteps} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
+                                b.sim.time(),
+                                100.0 * k as f64 / nsteps as f64,
+                                eta(t_step, k as f64 / nsteps as f64),
+                                crate::model::fmt_num(e[0] + e[1]),
+                                crate::model::fmt_num(e[2]),
+                                e[3] as i64
+                            ));
+                        }
+                        let t_now = b.sim.time();
+                        let cycle_crossed = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_now));
+                        let record_macro = if sub_output {
+                            t_now >= next_out_t - out_tol || k == nsteps || cycle_crossed
+                        } else {
+                            k % every == 0 || k == nsteps || cycle_crossed
+                        };
+                        if record_macro {
+                            record_frame(&mut b, t_now, &mut res, &mut crec, &mut cmag, &mut energy, &mut hist, &mut flex);
+                            if sub_output {
+                                while next_out_t <= t_now + out_tol {
+                                    next_out_t += out_dt;
+                                }
+                            }
+                            if let Some(pt) = periodic.as_mut() {
+                                pt.observe_data(&res.data);
+                            }
+                            recorded_any = true;
+                        }
+                        if recorded_any {
+                            progress(chrono_frac * k as f32 / nsteps as f32);
+                            if live_on && sent < res.time.len() && last_emit.elapsed().as_secs_f64() >= LIVE_EVERY {
+                                let mut upd = samples_since(&res, sent);
+                                if !kpi_only {
+                                    let (lmv, lmv3) = b.mag.as_ref().map(|m| m.finish_viz()).unwrap_or((None, None));
+                                    let cm_live = cmag
+                                        .as_ref()
+                                        .zip(b.circuit.as_ref())
+                                        .and_then(|(cm, rt)| cm.snapshot_latest(rt, t_now));
+                                    upd.mag = crate::mag::viz::merge_mag_viz(lmv, cm_live);
+                                    upd.mag_3d = lmv3;
+                                }
+                                emit(LiveMsg::Update(upd));
+                                sent = res.time.len();
+                                last_emit = Instant::now();
+                            }
+                            if let Some(pt) = periodic.as_mut()
+                                && cycle_crossed
+                                && let Some((cycles, rel)) = pt.finish_cycle(t_now)
                             {
                                 lg.say(format!(
                                     "periodic steady state reached after {cycles} cycles (max rel Δ = {rel:.3e})"
@@ -1855,8 +2199,24 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         res.cfd = c.viz();
                     }
                 }
+                if let Some(s) = b.sph.as_mut() {
+                    for l in s.take_console().into_iter().take(20) {
+                        lg.say(l);
+                    }
+                    if !kpi_only
+                        && let Some(mut sv) = s.viz()
+                    {
+                        match &mut res.cfd {
+                            Some(cv) => cv.domains.append(&mut sv.domains),
+                            None => res.cfd = Some(sv),
+                        }
+                    }
+                }
                 if let Some(rec) = rec {
                     res.audio = rec.finish();
+                }
+                if let Some(s) = b.sensors.as_mut() {
+                    res.sensor_raw = s.take_raw_captures();
                 }
                 if !res.audio.is_empty() {
                     lg.say(format!("{} acoustic signal(s) recorded at every study step for audio clips (Audio tab)", res.audio.len()));
@@ -1868,6 +2228,69 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                 }
                 for l in slog.summary() {
                     lg.say(l);
+                }
+                if st.substeps.any_active() || b.mr.mech_steps_taken > 0 {
+                    let t_sim = b.sim.time().max(1e-12);
+                    let hib_pct = (100.0 * b.mr.mech_hibernated_time / t_sim).clamp(0.0, 100.0);
+                    let mut parts: Vec<String> = Vec::new();
+                    parts.push(format!("mode {}", st.substeps.mode.name()));
+                    if st.substeps.mode != crate::model::SteppingMode::Fixed {
+                        parts.push(format!("accuracy {}", st.substeps.accuracy.name()));
+                    }
+                    if b.mr.mech_steps_taken > 0 {
+                        let dt_lo = if b.mr.mech_dt_min > 0.0 && b.mr.mech_dt_min.is_finite() {
+                            b.mr.mech_dt_min
+                        } else {
+                            b.mr.mech_dt_cur
+                        };
+                        let dt_hi = if b.mr.mech_dt_max > 0.0 && b.mr.mech_dt_max.is_finite() {
+                            b.mr.mech_dt_max
+                        } else {
+                            b.mr.mech_dt_cur
+                        };
+                        parts.push(format!(
+                            "mech {} steps (dt {}..{} s, {:.1}% FEA hibernated, {} LU fact. saved)",
+                            b.mr.mech_steps_taken,
+                            crate::model::fmt_num(dt_lo),
+                            crate::model::fmt_num(dt_hi),
+                            hib_pct,
+                            b.mr.lu_fact_saved,
+                        ));
+                    } else if b.mr.mech_hibernated_time > 0.0 || b.mr.lu_fact_saved > 0 {
+                        parts.push(format!(
+                            "mech {:.1}% FEA hibernated, {} LU fact. saved",
+                            hib_pct,
+                            b.mr.lu_fact_saved,
+                        ));
+                    }
+                    if b.mr.thermal_steps_taken > 0 {
+                        let th_lo = if b.mr.thermal_dt_min > 0.0 && b.mr.thermal_dt_min.is_finite() {
+                            b.mr.thermal_dt_min
+                        } else {
+                            b.mr.thermal_dt_cur
+                        };
+                        let th_hi = if b.mr.thermal_dt_max > 0.0 && b.mr.thermal_dt_max.is_finite() {
+                            b.mr.thermal_dt_max
+                        } else {
+                            b.mr.thermal_dt_cur
+                        };
+                        parts.push(format!(
+                            "thermal {} steps (dt {}..{} s)",
+                            b.mr.thermal_steps_taken,
+                            crate::model::fmt_num(th_lo),
+                            crate::model::fmt_num(th_hi),
+                        ));
+                    }
+                    if b.mr.async_cfd_steps > 0 {
+                        parts.push(format!("async CFD {} steps", b.mr.async_cfd_steps));
+                    }
+                    if b.mr.events_localized > 0 {
+                        parts.push(format!("events localized {}", b.mr.events_localized));
+                    }
+                    if st.substeps.use_power_bond() || b.mr.power_bond_max_eps > 0.0 {
+                        parts.push(format!("max power-bond residual {:.3e}", b.mr.power_bond_max_eps));
+                    }
+                    lg.say(format!("multi-rate summary: {}", parts.join("; ")));
                 }
                 if let Some(w) = violation_warning(b.sim.max_violation(), b.size) {
                     lg.say(w);
@@ -2451,6 +2874,9 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
         }
         if let Some(c) = &b.cfd {
             c.metrics(&mut res.metrics);
+        }
+        if let Some(s) = &b.sph {
+            s.metrics(&mut res.metrics);
         }
         if let Some(r) = &b.refrig {
             r.metrics(&mut res.metrics);

@@ -83,6 +83,8 @@ pub enum ControlTarget {
     Valvetrain { comp: String },
     /// CFD domain / rotor / inlet (`cfd_domain`, `cfd_rotor`, `cfd_inlet`).
     Cfd { comp: String, key: String },
+    /// SPH emitter / wall temperature (`sph_inlet`, `sph_body`).
+    Sph { comp: String, key: String },
     /// Magnetics open-circuit winding / MMF source (`mag_mmf`, `mag_winding`).
     Mag { comp: String, key: String },
 }
@@ -293,10 +295,12 @@ fn is_controllable_kind(kind: &str) -> bool {
             // Valvetrain
             | "vt_cam"
             | "vt_actuator"
-            // CFD
+            // CFD & SPH
             | "cfd_domain"
             | "cfd_rotor"
             | "cfd_inlet"
+            | "sph_inlet"
+            | "sph_body"
     )
 }
 
@@ -317,6 +321,7 @@ fn has_chrono_mechanics(proj: &Project) -> bool {
             && !crate::hyd::is_hyd(k)
             && !crate::control::is_control(k)
             && !crate::cfd::is_cfd(k)
+            && !crate::sph::is_sph(k)
             && !crate::valvetrain::is_vt(k)
     })
 }
@@ -350,6 +355,9 @@ fn active_domains(proj: &Project, has_chrono_mech: bool) -> Vec<String> {
     }
     if proj.components.iter().any(|c| crate::cfd::is_cfd(&c.kind)) {
         out.push("CFD".into());
+    }
+    if proj.components.iter().any(|c| crate::sph::is_sph(&c.kind)) {
+        out.push("SPH".into());
     }
     out
 }
@@ -800,6 +808,11 @@ pub(crate) fn apply_live_control(b: &mut Built, target: &ControlTarget, manual: 
         ControlTarget::Cfd { comp, key } => {
             if let Some(cfd) = b.cfd.as_mut() {
                 cfd.set_live(comp, key, opt);
+            }
+        }
+        ControlTarget::Sph { comp, key } => {
+            if let Some(sph) = b.sph.as_mut() {
+                sph.set_live(comp, key, opt);
             }
         }
         ControlTarget::Mag { comp, key } => {
@@ -1495,6 +1508,9 @@ fn realtime_worker(
                         }
                         if let Some(c) = &b.cfd {
                             c.metrics(&mut res.metrics);
+                        }
+                        if let Some(s) = &b.sph {
+                            s.metrics(&mut res.metrics);
                         }
                         if let Some(v) = &b.valvetrain {
                             v.metrics(&mut res.metrics);

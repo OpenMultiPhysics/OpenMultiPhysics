@@ -858,9 +858,12 @@ int omp_ct_psr_steady(int h, double T_in, double p, const double* Y_in, double t
     const size_t nsp = g->n;
     std::vector<double> Y_prev(nsp), Y_cur(nsp);
 
-    // Outer fixed-point loop keeps m_dot = rho_reactor * V / tau_res consistent with the reactor density.
+    // Outer fixed-point loop keeps both reactor volume == V and m_dot = rho_reactor * V / tau_res consistent.
     double mdot_prev = -1.0;
-    for (int outer = 0; outer < 8; ++outer) {
+    for (int outer = 0; outer < 12; ++outer) {
+      reactor->setInitialVolume(V);
+      reactor->syncState();
+      net->reinitialize();
       double mdot = th_r->density() * V / tau_res;
       mfc->setMassFlowRate(mdot);
 
@@ -891,8 +894,9 @@ int omp_ct_psr_steady(int h, double T_in, double p, const double* Y_in, double t
         }
       }
 
+      double v_cur = reactor->volume();
       double mdot_new = th_r->density() * V / tau_res;
-      if (mdot_prev > 0.0 && std::abs(mdot_new - mdot_prev) <= 1e-6 * mdot_new) break;
+      if (mdot_prev > 0.0 && std::abs(mdot_new - mdot_prev) <= 1e-7 * mdot_new && std::abs(v_cur - V) <= 1e-7 * V) break;
       mdot_prev = mdot_new;
     }
 

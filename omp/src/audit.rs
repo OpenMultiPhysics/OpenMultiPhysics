@@ -65,7 +65,7 @@ pub fn audit_case(project: &Project, res: &CaseResult) -> PhysicsAudit {
     let comp_by_name: HashMap<&str, &Component> = project.components.iter().map(|c| (c.name.as_str(), c)).collect();
 
     checks.push(check_numerical_integrity(res));
-    if let Some(c) = check_state_bounds(res) {
+    if let Some(c) = check_state_bounds(res, &comp_by_name) {
         checks.push(c);
     }
     if let Some(c) = check_static_mechanical_equilibrium(project, res, &comp_by_name) {
@@ -230,13 +230,15 @@ fn is_abs_pressure_channel(ch: &ChannelMeta) -> bool {
     if !n.contains("pressure") {
         return false;
     }
-    // the traction of a pressure load (negative: a pull) is not a thermodynamic state
+    // the traction of a pressure load (negative: a pull) and CFD/FVM surface/wall gauge pressures are not absolute thermodynamic states
     !(n.starts_with("applied")
         || n.contains("sound")
         || n.contains("acoustic")
         || n.contains("drop")
         || n.contains("delta")
         || n.contains("gauge")
+        || n.contains("surface pressure")
+        || n.contains("wall pressure")
         || n.contains("diff")
         || n.contains("error")
         || n.contains('Δ'))
@@ -259,7 +261,19 @@ fn is_cop_name(name: &str) -> bool {
     name.starts_with("COP") || name.contains("COP ")
 }
 
-fn check_state_bounds(res: &CaseResult) -> Option<AuditCheck> {
+/// Whether a COP channel/metric belongs to a thermoelectric (Peltier) module, where
+/// $Q_c = \alpha I T_c - \frac{1}{2} I^2 R - K \Delta T$ legitimately becomes negative
+/// under Joule-dominated overdrive ($I > I_{\max}$) or reversed current (heating mode),
+/// yielding finite negative cooling COP ($Q_c / P_{\text{el}} < 0$).
+fn is_thermoelectric_cop(comp: &str, name: &str, comp_by_name: &HashMap<&str, &Component>) -> bool {
+    if let Some(c) = comp_by_name.get(comp) {
+        return c.kind == "el_peltier";
+    }
+    let lo = comp.to_lowercase();
+    name == "COP" && (lo.contains("tec") || lo.contains("peltier"))
+}
+
+fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>) -> Option<AuditCheck> {
     let mut inspected = 0usize;
     let mut worst = AuditStatus::Pass;
     let mut problems: Vec<String> = Vec::new();
@@ -325,7 +339,13 @@ fn check_state_bounds(res: &CaseResult) -> Option<AuditCheck> {
                 continue;
             }
             inspected += 1;
-            if lo < -1e-3 || hi > 100.0 {
+            if is_thermoelectric_cop(&ch.comp, &ch.name, comp_by_name) {
+                if lo < -50.0 || hi > 100.0 {
+                    flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
+                } else if lo < -5.0 || hi > 30.0 {
+                    flag(AuditStatus::Warn, format!("{} | {} outside [-5, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+                }
+            } else if lo < -1e-3 || hi > 100.0 {
                 flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
             } else if lo < 0.0 || hi > 30.0 {
                 flag(AuditStatus::Warn, format!("{} | {} outside [0, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
@@ -347,7 +367,13 @@ fn check_state_bounds(res: &CaseResult) -> Option<AuditCheck> {
             }
         } else if is_cop_name(name) {
             inspected += 1;
-            if *val < -1e-3 || *val > 100.0 {
+            if is_thermoelectric_cop(comp, name, comp_by_name) {
+                if *val < -50.0 || *val > 100.0 {
+                    flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
+                } else if *val < -5.0 || *val > 30.0 {
+                    flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [-5, 30]"));
+                }
+            } else if *val < -1e-3 || *val > 100.0 {
                 flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
             } else if *val < 0.0 || *val > 30.0 {
                 flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [0, 30]"));
@@ -947,6 +973,19 @@ mod tests {
         let mut r_warn_soc = r.clone();
         r_warn_soc.data[2][1] = 110.0;
         assert_eq!(audit_case(&p, &r_warn_soc).status, AuditStatus::Warn);
+
+        // Vapor-compression negative COP remains a failure, whereas Peltier TEC negative cooling
+        // COP (Joule overdrive or reversed heating mode) is physically valid within [-5, 30].
+        let mut r_bad_cop = r.clone();
+        r_bad_cop.data[3][1] = -0.5;
+        assert_eq!(audit_case(&p, &r_bad_cop).status, AuditStatus::Fail);
+
+        let mut p_tec = Project::default();
+        p_tec.components.push(make_comp(1, "el_peltier", "TEC", &[]));
+        let mut r_tec = empty_result(&p_tec, 0);
+        r_tec.time = vec![0.0, 1.0];
+        push_ch(&mut r_tec, "TEC", "COP", "-", vec![-2.33, 0.75]);
+        assert_eq!(audit_case(&p_tec, &r_tec).status, AuditStatus::Pass);
     }
 
     #[test]

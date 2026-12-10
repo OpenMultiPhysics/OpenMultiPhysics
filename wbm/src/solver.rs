@@ -477,8 +477,8 @@ fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par) -> FeCou
     let w: Vec<f64> = pts.iter().map(|q| q.w).collect();
     let side = make_side(ctx, e, &pts);
     let one = C64::new(1.0, 0.0);
-    // interface node numbering
-    let mut map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    // interface node numbering (deterministic order via BTreeMap)
+    let mut map: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut nodes = Vec::new();
     for (q, _) in &shp {
         for &n in q {

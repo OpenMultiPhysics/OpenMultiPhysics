@@ -63,11 +63,22 @@ class AccelFactor {
     AccelFactor& operator=(const AccelFactor&) = delete;
 
     bool Factor(const Eigen::SparseMatrix<double, Eigen::RowMajor, int>& M, bool analyze) {
+        if (M.rows() == 0 || M.cols() == 0) {
+            Clear();
+            return true;
+        }
         if (m_ldlt)
             m_csc = M.triangularView<Eigen::Lower>();
         else
             m_csc = M;  // Eigen: row-major -> column-major
         m_csc.makeCompressed();
+        if (m_csc.nonZeros() == 0) {
+            Release();
+            m_n = (long)m_csc.rows();
+            m_nnz = 0;
+            m_status = SparseMatrixIsSingular;
+            return false;
+        }
         m_starts.assign(m_csc.outerIndexPtr(), m_csc.outerIndexPtr() + m_csc.cols() + 1);
         SparseAttributes_t att{};
         att.kind = m_ldlt ? SparseSymmetric : SparseOrdinary;
@@ -111,14 +122,28 @@ class AccelFactor {
         return true;
     }
 
-    // x = A⁻¹ b (b is copied: Accelerate takes non-const arrays)
-    void Solve(const double* b, double* x, int n) {
+    // x = A⁻¹ b (b is copied: Accelerate takes non-const arrays).
+    // Returns false without calling SparseSolve if no valid numeric factor exists.
+    bool Solve(const double* b, double* x, int n) {
+        if (n == 0)
+            return true;
+        if (!m_have_num || m_n != (long)n)
+            return false;
         m_b.assign(b, b + n);
         DenseVector_Double bb{n, m_b.data()};
         DenseVector_Double xx{n, x};
         SparseSolve(m_num, bb, xx);
+        return true;
     }
 
+    void Clear() {
+        Release();
+        m_n = 0;
+        m_nnz = 0;
+        m_status = SparseStatusOK;
+    }
+
+    bool HaveFactor() const { return m_have_num; }
     bool LDLT() const { return m_ldlt; }
     bool IsQR() const { return m_type == SparseFactorizationQR; }
     int Status() const { return (int)m_status; }
@@ -154,10 +179,22 @@ class ChSolverAccelerate : public chrono::ChDirectSolverLS {
     virtual Type GetType() const override { return Type::CUSTOM; }
 
   private:
-    virtual bool FactorizeMatrix(bool analyze) override { return m_f.Factor(m_mat, analyze); }
+    virtual bool FactorizeMatrix(bool analyze) override {
+        if (m_mat.rows() == 0 || m_mat.cols() == 0) {
+            m_f.Clear();
+            return true;
+        }
+        return m_f.Factor(m_mat, analyze);
+    }
     virtual bool SolveSystem() override {
-        m_sol.resize(m_rhs.size());
-        m_f.Solve(m_rhs.data(), m_sol.data(), (int)m_rhs.size());
+        const int n = (int)m_rhs.size();
+        m_sol.resize(n);
+        if (n == 0)
+            return true;
+        if (!m_f.HaveFactor() || !m_f.Solve(m_rhs.data(), m_sol.data(), n)) {
+            m_sol.setZero();
+            return false;
+        }
         return true;
     }
     virtual void PrintErrorMessage() override {
@@ -174,8 +211,14 @@ class AccelerateFactor : public OmpSparseFactor {
     explicit AccelerateFactor(int kind) : m_f(kind) {}
     virtual bool Factor(const chrono::ChSparseMatrix& A, bool analyze) override { return m_f.Factor(A, analyze); }
     virtual bool Solve(const chrono::ChVectorDynamic<double>& b, chrono::ChVectorDynamic<double>& x) override {
-        x.resize(b.size());
-        m_f.Solve(b.data(), x.data(), (int)b.size());
+        const int n = (int)b.size();
+        x.resize(n);
+        if (n == 0)
+            return true;
+        if (!m_f.HaveFactor() || !m_f.Solve(b.data(), x.data(), n)) {
+            x.setZero();
+            return false;
+        }
         return true;
     }
 

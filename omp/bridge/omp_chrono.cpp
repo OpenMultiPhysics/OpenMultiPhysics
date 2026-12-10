@@ -12,9 +12,12 @@
 #include <complex>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <list>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 
 #include <Eigen/SVD>
 #include <Eigen/QR>
@@ -67,6 +70,7 @@
 #include "chrono/functions/ChFunctionRotationAxis.h"
 #include "chrono/geometry/ChLineBSpline.h"
 #include "chrono/input_output/ChCheckpointASCII.h"
+#include "chrono/input_output/ChCheckpointBlock.h"
 #ifdef OMP_HAVE_PARDISOMKL
 #include "chrono_pardisomkl/ChSolverPardisoMKL.h"
 #endif
@@ -85,11 +89,16 @@
 #include "chrono/physics/ChLoadHydrodynamics.h"
 #include "chrono/physics/ChShaftsGear.h"
 #include "chrono/collision/ChCollisionShapeSphere.h"
+#include "chrono/collision/ChCollisionShapeCapsule.h"
+#include "chrono/collision/ChCollisionShapeCone.h"
+#include "chrono/collision/ChCollisionShapeTriangleMesh.h"
 #include "chrono/assets/ChVisualModel.h"
 #include "chrono/assets/ChVisualShapeTriangleMesh.h"
 #include "chrono/assets/ChVisualShapeModelFile.h"
 #include "chrono/assets/ChVisualShapeBox.h"
 #include "chrono/assets/ChVisualShapeCylinder.h"
+#include "chrono/assets/ChVisualShapeCapsule.h"
+#include "chrono/assets/ChVisualShapeCone.h"
 #include "chrono/assets/ChVisualShapeSphere.h"
 #include "chrono/assets/ChVisualShapeEllipsoid.h"
 #include "chrono/solver/ChDirectSolverLS.h"
@@ -165,6 +174,7 @@
 #include "chrono/fea/multiphysics/ChMaterial3DThermalLinear.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressStVenant.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressNeoHookean.h"
+#include "chrono/fea/multiphysics/ChMaterial3DStressPlasticJ2.h"
 #include "chrono/fea/multiphysics/ChFieldElementTetrahedron4.h"
 #include "chrono/fea/multiphysics/ChFieldElementTetrahedron4Face.h"
 #include "chrono/fea/multiphysics/ChFieldElementHexahedron8.h"
@@ -560,6 +570,128 @@ void OmpSys::ApplyTimeLoads(double t) {
         f(t);
 }
 
+namespace {
+
+// Fast in-memory binary checkpoint (ChState / ChStateDelta / reactions / internal state blocks)
+// replacing ASCII string serialization for strong-FSI sub-iterations.
+struct OmpFastState {
+    bool valid = false;
+    double time = 0.0;
+    unsigned int np = 0;
+    unsigned int nv = 0;
+    ChState x;
+    ChStateDelta v;
+    ChStateDelta a;
+    ChVectorDynamic<double> L_saved;
+    int ts_type = -1;
+    std::vector<ChCheckpointEntry> internal_entries;
+    std::vector<ChCheckpointEntry> ts_entries;
+};
+
+// Per-OmpSys adaptive-stepping, frozen-Jacobian, plasticity-tracking, and fast-checkpoint state.
+// Stored outside OmpSys so omp_internal.h ABI remains unchanged for sibling bridge units.
+struct OmpAdaptState {
+    bool auto_jacobian = false;
+    bool step_control = false;
+    double last_jac_h = 0.0;
+    uint64_t total_steps = 0;
+    uint64_t total_factorizations = 0;
+    double curr_max_peeq = 0.0;
+    double last_plastic_inc = 0.0;
+    std::map<int, double> mp_contact_radius;
+    OmpFastState fast_state;
+};
+
+std::mutex g_adapt_mu;
+std::unordered_map<const OmpSys*, std::shared_ptr<OmpAdaptState>> g_adapt;
+
+std::shared_ptr<OmpAdaptState> AdaptState(const OmpSys* s) {
+    if (!s)
+        return nullptr;
+    std::lock_guard<std::mutex> lk(g_adapt_mu);
+    auto& ptr = g_adapt[s];
+    if (!ptr)
+        ptr = std::make_shared<OmpAdaptState>();
+    return ptr;
+}
+
+void EraseAdaptState(const OmpSys* s) {
+    if (!s)
+        return;
+    std::lock_guard<std::mutex> lk(g_adapt_mu);
+    g_adapt.erase(s);
+}
+
+bool IsMultiIterImplicit(const std::shared_ptr<ChTimestepper>& ts) {
+    if (!ts)
+        return false;
+    auto ty = ts->GetType();
+    return ty == ChTimestepper::Type::HHT || ty == ChTimestepper::Type::EULER_IMPLICIT ||
+           ty == ChTimestepper::Type::NEWMARK;
+}
+
+void ApplyImplicitAdaptSettings(OmpSys* s, const OmpAdaptState& st) {
+    if (!s || s->multicore)
+        return;
+    auto ts = s->sys.GetTimestepper();
+    auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(ts);
+    if (!ti)
+        return;
+    if (IsMultiIterImplicit(ts)) {
+        ti->SetJacobianUpdateMethod(st.auto_jacobian ? ChTimestepperImplicit::JacobianUpdate::AUTOMATIC
+                                                     : ChTimestepperImplicit::JacobianUpdate::EVERY_STEP);
+    }
+    ti->SetStepControl(st.step_control);
+}
+
+// Maximum committed equivalent plastic strain across all material points of all multiphysics J2 solids.
+double ComputeMaxPlasticStrain(OmpSys* s) {
+    double max_peeq = 0.0;
+    if (!s)
+        return 0.0;
+    for (auto& ms : s->mp) {
+        auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+        auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+        if (!d && !td)
+            continue;
+        for (auto& el : ms.elems) {
+            std::vector<std::unique_ptr<ChFieldData>>* pts = nullptr;
+            if (d)
+                pts = &d->ElementData(el).matpoints_data;
+            else if (td)
+                pts = &td->ElementData(el).matpoints_data;
+            if (!pts)
+                continue;
+            for (auto& pt : *pts) {
+                if (auto* pd = dynamic_cast<ChFieldDataPlasticJ2*>(pt.get())) {
+                    double a = pd->GetAccumulatedPlasticStrain();
+                    if (std::isfinite(a))
+                        max_peeq = std::max(max_peeq, a);
+                }
+            }
+        }
+    }
+    return max_peeq;
+}
+
+// Contact normal closing-speed probe across all active contacts: max |(vA - vB) . n_c|.
+struct OmpContactVelProbe : public ChContactContainer::ReportContactCallback {
+    double max_vn = 0.0;
+    bool OnReportContact(const ChVector3d& pA, const ChVector3d& pB, const ChMatrix33<>& plane_coord, double, double,
+                         const ChVector3d&, const ChVector3d&, ChContactable* objA, ChContactable* objB,
+                         int) override {
+        ChVector3d n = plane_coord.GetAxisX();
+        ChVector3d vA = objA ? objA->GetContactPointSpeed(pA) : VNULL;
+        ChVector3d vB = objB ? objB->GetContactPointSpeed(pB) : VNULL;
+        double vn = std::abs((vA - vB).Dot(n));
+        if (std::isfinite(vn))
+            max_vn = std::max(max_vn, vn);
+        return true;
+    }
+};
+
+}  // namespace
+
 extern "C" {
 
 OmpSys* omp_create(int nsc) {
@@ -596,6 +728,7 @@ void omp_set_cancel(OmpSys* s, const unsigned char* flag) {
 }
 
 void omp_destroy(OmpSys* s) {
+    EraseAdaptState(s);
     delete s;
 }
 
@@ -819,6 +952,94 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
             b->SetMass(1.0);
             b->SetInertiaXX(ChVector3d(1e-3, 1e-3, 1e-3));
             break;
+        case 7: {
+            // Capsule: dims = [radius, cylindrical_height, axis (0=X, 1=Y, 2=Z)].
+            // Total end-to-end length is height + 2*radius; symmetric about COM at the origin.
+            // Volume V = pi*R^2*H + (4/3)*pi*R^3.
+            // Exact principal inertias about COM:
+            //   I_axis = (1/2)*m_cyl*R^2 + (2/5)*m_sph*R^2
+            //   I_orth = m_cyl*(R^2/4 + H^2/12) + m_sph*(2*R^2/5 + 3*R*H/8 + H^2/4)
+            double radius = dims[0];
+            double height = dims[1];
+            if (!(radius > 0.0) || !(height >= 0.0))
+                throw std::runtime_error("capsule requires radius > 0 and height >= 0");
+            ChAxis ax = dims[2] < 0.5 ? ChAxis::X : (dims[2] < 1.5 ? ChAxis::Y : ChAxis::Z);
+            double m_cyl = rho * CH_PI * radius * radius * height;
+            double m_sph = rho * (4.0 / 3.0) * CH_PI * radius * radius * radius;
+            double m_tot = m_cyl + m_sph;
+            double i_axis = 0.5 * m_cyl * radius * radius + 0.4 * m_sph * radius * radius;
+            double i_orth = m_cyl * (0.25 * radius * radius + (1.0 / 12.0) * height * height) +
+                            m_sph * (0.4 * radius * radius + 0.375 * radius * height + 0.25 * height * height);
+            ChQuaterniond rot = QUNIT;
+            b = chrono_types::make_shared<ChBody>();
+            b->SetMass(m_tot);
+            switch (ax) {
+                case ChAxis::X:
+                    rot = QuatFromAngleY(CH_PI_2);
+                    b->SetInertiaXX(ChVector3d(i_axis, i_orth, i_orth));
+                    break;
+                case ChAxis::Y:
+                    rot = QuatFromAngleX(-CH_PI_2);
+                    b->SetInertiaXX(ChVector3d(i_orth, i_axis, i_orth));
+                    break;
+                case ChAxis::Z:
+                    rot = QUNIT;
+                    b->SetInertiaXX(ChVector3d(i_orth, i_orth, i_axis));
+                    break;
+            }
+            b->AddVisualShape(chrono_types::make_shared<ChVisualShapeCapsule>(radius, height), ChFrame<>(VNULL, rot));
+            if (col) {
+                b->AddCollisionShape(chrono_types::make_shared<ChCollisionShapeCapsule>(mat, radius, height),
+                                     ChFrame<>(VNULL, rot));
+                b->EnableCollision(true);
+            }
+            hmin = radius;
+            break;
+        }
+        case 8: {
+            // Right circular cone: dims = [base_radius, height, axis (0=+X, 1=+Y, 2=+Z)].
+            // Reference frame is centered at the geometric midpoint (base at -height/2, apex at +height/2 along +axis),
+            // matching ChCone / ChCollisionShapeCone / ChVisualShapeCone. Because the true COM lies at h/4 from the
+            // base (-height/4 in the reference frame), we use ChBodyAuxRef so collision/visuals sit in REF while
+            // dynamics integrate about the exact physical COM:
+            //   V = (1/3)*pi*R^2*H,  M = rho*V
+            //   I_axis = (3/10)*M*R^2,  I_orth = (3/20)*M*R^2 + (3/80)*M*H^2
+            double radius = dims[0];
+            double height = dims[1];
+            if (!(radius > 0.0) || !(height > 0.0))
+                throw std::runtime_error("cone requires radius > 0 and height > 0");
+            ChAxis ax = dims[2] < 0.5 ? ChAxis::X : (dims[2] < 1.5 ? ChAxis::Y : ChAxis::Z);
+            double m_tot = rho * (CH_PI / 3.0) * radius * radius * height;
+            double i_axis = 0.3 * m_tot * radius * radius;
+            double i_orth = 0.15 * m_tot * radius * radius + 0.0375 * m_tot * height * height;
+            ChQuaterniond rot = QUNIT;
+            auto ar = chrono_types::make_shared<ChBodyAuxRef>();
+            ar->SetMass(m_tot);
+            switch (ax) {
+                case ChAxis::X:
+                    rot = QuatFromAngleY(CH_PI_2);
+                    ar->SetInertiaXX(ChVector3d(i_axis, i_orth, i_orth));
+                    break;
+                case ChAxis::Y:
+                    rot = QuatFromAngleX(-CH_PI_2);
+                    ar->SetInertiaXX(ChVector3d(i_orth, i_axis, i_orth));
+                    break;
+                case ChAxis::Z:
+                    rot = QUNIT;
+                    ar->SetInertiaXX(ChVector3d(i_orth, i_orth, i_axis));
+                    break;
+            }
+            ar->SetFrameCOMToRef(ChFrame<>(rot.Rotate(ChVector3d(0.0, 0.0, -0.25 * height)), QUNIT));
+            ar->AddVisualShape(chrono_types::make_shared<ChVisualShapeCone>(radius, height), ChFrame<>(VNULL, rot));
+            if (col) {
+                ar->AddCollisionShape(chrono_types::make_shared<ChCollisionShapeCone>(mat, radius, height),
+                                      ChFrame<>(VNULL, rot));
+                ar->EnableCollision(true);
+            }
+            b = ar;
+            hmin = std::min(radius, 0.5 * height);
+            break;
+        }
         default:
             throw std::runtime_error("unknown body shape");
     }
@@ -847,6 +1068,139 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
     // before the body is added: the collision shapes are populated (with the margin of the model) when it joins the system
     if (col)
         AutoCollisionSize(s, *b, hmin);
+    return s->AddBody(b);
+    OMP_CATCH(-1)
+}
+
+// Standalone rigid heightfield body (no Chrono::Vehicle dependency): builds a watertight
+// ChTriangleMeshConnected from the regular (nx, ny) elevation grid on [-lx/2, +lx/2] x [-ly/2, +ly/2]
+// with row-major heights[iy * nx + ix], CCW upward (+Z) face winding, averaged smooth vertex normals,
+// and ChCollisionShapeTriangleMesh with sphere-swept thickness `swept_radius` (< 0 defaults to 0.002 m).
+int omp_body_add_heightfield(OmpSys* s, int nx, int ny, double lx, double ly, const double* heights,
+                             const double pos[3], const double quat[4], int fixed, double mass, double swept_radius,
+                             double friction, double restitution, double young, double rolling, double spinning) {
+    OMP_TRY
+    if (!s)
+        throw std::runtime_error("null system");
+    if (nx < 2 || ny < 2)
+        throw std::runtime_error("heightfield requires nx >= 2 and ny >= 2");
+    if (!(lx > 0.0) || !(ly > 0.0))
+        throw std::runtime_error("heightfield requires lx > 0 and ly > 0");
+    if (!heights)
+        throw std::runtime_error("heightfield heights pointer is null");
+
+    const size_t n_verts = (size_t)nx * (size_t)ny;
+    const size_t n_faces = 2 * (size_t)(nx - 1) * (size_t)(ny - 1);
+    const double dx = lx / (double)(nx - 1);
+    const double dy = ly / (double)(ny - 1);
+    const double inv_nx = 1.0 / (double)(nx - 1);
+    const double inv_ny = 1.0 / (double)(ny - 1);
+
+    auto trimesh = chrono_types::make_shared<ChTriangleMeshConnected>();
+    auto& verts = trimesh->GetCoordsVertices();
+    auto& norms = trimesh->GetCoordsNormals();
+    auto& uvs = trimesh->GetCoordsUV();
+    auto& idx_v = trimesh->GetIndicesVertices();
+    auto& idx_n = trimesh->GetIndicesNormals();
+    auto& idx_uv = trimesh->GetIndicesUV();
+
+    verts.resize(n_verts);
+    norms.assign(n_verts, ChVector3d(0.0, 0.0, 0.0));
+    uvs.resize(n_verts);
+    idx_v.resize(n_faces);
+    idx_n.resize(n_faces);
+    idx_uv.resize(n_faces);
+
+    double z_min = std::numeric_limits<double>::infinity();
+    double z_max = -std::numeric_limits<double>::infinity();
+    for (int iy = 0; iy < ny; ++iy) {
+        const double y = -0.5 * ly + (double)iy * dy;
+        const double v_uv = (double)iy * inv_ny;
+        for (int ix = 0; ix < nx; ++ix) {
+            const size_t iv = (size_t)iy * (size_t)nx + (size_t)ix;
+            const double z = heights[iv];
+            if (!std::isfinite(z))
+                throw std::runtime_error("heightfield contains non-finite elevation");
+            const double x = -0.5 * lx + (double)ix * dx;
+            verts[iv] = ChVector3d(x, y, z);
+            uvs[iv] = ChVector2d((double)ix * inv_nx, v_uv);
+            z_min = std::min(z_min, z);
+            z_max = std::max(z_max, z);
+        }
+    }
+
+    // Two CCW triangles per grid cell sharing vertices (v00, v10, v01, v11) with outward +Z normals.
+    size_t it = 0;
+    for (int iy = 0; iy < ny - 1; ++iy) {
+        for (int ix = 0; ix < nx - 1; ++ix) {
+            const int v00 = iy * nx + ix;
+            const int v10 = v00 + 1;
+            const int v01 = v00 + nx;
+            const int v11 = v01 + 1;
+
+            const ChVector3i t1(v00, v10, v11);
+            idx_v[it] = t1;
+            idx_n[it] = t1;
+            idx_uv[it] = t1;
+            ChVector3d n1 = Vcross(verts[v10] - verts[v00], verts[v11] - verts[v00]);
+            double l1 = n1.Length();
+            if (l1 > 1e-18)
+                n1 /= l1;
+            norms[v00] += n1;
+            norms[v10] += n1;
+            norms[v11] += n1;
+            ++it;
+
+            const ChVector3i t2(v00, v11, v01);
+            idx_v[it] = t2;
+            idx_n[it] = t2;
+            idx_uv[it] = t2;
+            ChVector3d n2 = Vcross(verts[v11] - verts[v00], verts[v01] - verts[v00]);
+            double l2 = n2.Length();
+            if (l2 > 1e-18)
+                n2 /= l2;
+            norms[v00] += n2;
+            norms[v11] += n2;
+            norms[v01] += n2;
+            ++it;
+        }
+    }
+
+    for (size_t iv = 0; iv < n_verts; ++iv) {
+        double len = norms[iv].Length();
+        norms[iv] = len > 1e-18 ? (norms[iv] / len) : ChVector3d(0.0, 0.0, 1.0);
+    }
+
+    auto mat = s->Mat(friction, restitution, young, rolling, spinning);
+    const double r_sweep = swept_radius < 0.0 ? 0.002 : swept_radius;
+    const bool is_fixed = fixed != 0;
+
+    auto b = chrono_types::make_shared<ChBody>();
+    b->SetFixed(is_fixed);
+    if (!is_fixed) {
+        const double m = mass > 0.0 ? mass : 1.0;
+        const double lz = std::max(z_max - z_min, 1e-3);
+        b->SetMass(m);
+        b->SetInertiaXX(ChVector3d((1.0 / 12.0) * m * (ly * ly + lz * lz), (1.0 / 12.0) * m * (lx * lx + lz * lz),
+                                   (1.0 / 12.0) * m * (lx * lx + ly * ly)));
+    } else {
+        b->SetMass(1.0);
+        b->SetInertiaXX(ChVector3d(1.0, 1.0, 1.0));
+    }
+
+    b->SetPos(pos ? V(pos) : VNULL);
+    b->SetRot(quat ? ChQuaterniond(quat[0], quat[1], quat[2], quat[3]).GetNormalized() : QUNIT);
+
+    auto vshape = chrono_types::make_shared<ChVisualShapeTriangleMesh>();
+    vshape->SetMesh(trimesh);
+    vshape->SetName("heightfield");
+    b->AddVisualShape(vshape);
+
+    auto cshape = chrono_types::make_shared<ChCollisionShapeTriangleMesh>(mat, trimesh, is_fixed, false, r_sweep);
+    b->AddCollisionShape(cshape);
+    b->EnableCollision(true);
+
+    AutoCollisionSize(s, *b, 0.5 * std::min(dx, dy));
     return s->AddBody(b);
     OMP_CATCH(-1)
 }
@@ -978,15 +1332,82 @@ void omp_body_get_ext(OmpSys* s, int body, double out[12]) {
     }
 }
 
+// Concentrated body force or torque applied via ChLoadContainer so that global-frame forces
+// acting at global application points re-evaluate (point - pos(q)) x F and R(q)^T at every
+// Newton iterate q(T+h), rather than freezing the lever arm and body-local torque at q(T).
+class OmpLoadBody : public ChLoadCustom {
+  public:
+    OmpLoadBody(const OmpSys* sys, std::shared_ptr<ChBody> body, std::shared_ptr<ChFunction> fn,
+                const ChVector3d& dir, const ChVector3d& point, bool local, bool is_torque)
+        : ChLoadCustom(body),
+          m_sys(sys),
+          m_fn(std::move(fn)),
+          m_dir(dir),
+          m_point(point),
+          m_local(local),
+          m_is_torque(is_torque),
+          m_scale(1.0) {}
+
+    bool SupportsCheckpoint() const override { return true; }
+    OmpLoadBody* Clone() const override { return new OmpLoadBody(*this); }
+
+    void ComputeQ(ChState* state_x, ChStateDelta* state_w) override {
+        auto mbody = std::dynamic_pointer_cast<ChBody>(this->loadable);
+        if (!mbody || !mbody->Variables().IsActive()) {
+            load_Q.setZero();
+            return;
+        }
+        ChCoordsys<> bodycoord = mbody->GetCoordsys();
+        if (state_x && state_x->size() >= 7) {
+            bodycoord.pos = ChVector3d((*state_x)(0), (*state_x)(1), (*state_x)(2));
+            bodycoord.rot = ChQuaterniond((*state_x)(3), (*state_x)(4), (*state_x)(5), (*state_x)(6));
+        }
+
+        if (m_is_torque) {
+            const ChVector3d t_scaled = m_dir * m_scale;
+            const ChVector3d loc_torque = m_local ? t_scaled : bodycoord.rot.RotateBack(t_scaled);
+            load_Q.segment(0, 3).setZero();
+            load_Q.segment(3, 3) = loc_torque.eigen();
+        } else {
+            const ChVector3d f_scaled = m_dir * m_scale;
+            const ChVector3d abs_force = m_local ? bodycoord.rot.Rotate(f_scaled) : f_scaled;
+            const ChVector3d loc_torque =
+                m_local ? Vcross(m_point, f_scaled)
+                        : bodycoord.rot.RotateBack(Vcross(m_point - bodycoord.pos, abs_force));
+            load_Q.segment(0, 3) = abs_force.eigen();
+            load_Q.segment(3, 3) = loc_torque.eigen();
+        }
+    }
+
+  private:
+    bool IsStiff() override { return false; }
+
+    void Update(double time, UpdateFlags update_flags) override {
+        auto mbody = std::dynamic_pointer_cast<ChBody>(this->loadable);
+        if (!mbody || !mbody->Variables().IsActive())
+            return;
+        m_fn->Update(time);
+        m_scale = m_sys->load_scale * m_fn->GetVal(time);
+        ChLoadCustom::Update(time, update_flags);
+    }
+
+    const OmpSys* m_sys;
+    std::shared_ptr<ChFunction> m_fn;
+    ChVector3d m_dir;
+    ChVector3d m_point;
+    bool m_local;
+    bool m_is_torque;
+    double m_scale;
+};
+
 int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], const double dir[3], int local, int fn) {
     OMP_TRY
     auto b = s->Body(body);
-    unsigned int acc = b->AddAccumulator();
     auto f = s->Fn(fn);
     ChVector3d d = V(dir), pt = V(point);
     bool loc = local != 0;
     if (loc) {
-        // local vectors are given in the body's reference frame; ChBodyFrame accumulates them in the
+        // local vectors are given in the body's reference frame; ChBody coordinates are in the
         // COM frame, which differs for mesh bodies (ChBodyAuxRef)
         if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
             const auto& c2r = ar->GetFrameCOMToRef();
@@ -994,15 +1415,10 @@ int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], con
             d = c2r.TransformDirectionParentToLocal(d);
         }
     }
-    s->loads_fn.push_back([s, b, acc, f, d, pt, loc, is_torque](double t) {
-        b->EmptyAccumulator(acc);
-        double val = s->load_scale * f->GetVal(t);
-        if (is_torque)
-            b->AccumulateTorque(acc, d * val, loc);
-        else
-            b->AccumulateForce(acc, d * val, pt, loc);
-    });
-    return (int)s->loads_fn.size() - 1;
+    auto load = chrono_types::make_shared<OmpLoadBody>(s, b, f, d, pt, loc, is_torque != 0);
+    auto lc = s->Loads();
+    lc->Add(load);
+    return (int)lc->GetLoadList().size() - 1;
     OMP_CATCH(-1)
 }
 
@@ -2991,6 +3407,10 @@ int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double frictio
         c->AddFacesFromBoundary(m.model, radius);
         holder->AddContactSurface(c);
     }
+    if (auto ast = AdaptState(s)) {
+        double& r = ast->mp_contact_radius[solid];
+        r = std::max(r, std::max(0.0, radius));
+    }
     return 0;
     OMP_CATCH(-1)
 }
@@ -4334,7 +4754,7 @@ bool MpElementLoads(MpSolid& ms, const std::shared_ptr<ChFieldElement>& el, ChVe
 
 // Stress scalar of one multiphysics element (see StressScalar: 0 von Mises, 1 max / 2 min principal, 3 mean
 // hydrostatic), the most critical over its material points: the Cauchy stress σ = F·S·Fᵀ / det F from the
-// 2nd Piola-Kirchhoff stress S and the (mechanical) deformation gradient F stored at every material point by
+// 2nd Piola-Kirchhoff stress S and the deformation gradient F stored at every material point by
 // the internal-force evaluation, which is repeated here so that they belong to the current state. 0 for
 // purely thermal parts.
 double MpElementStressScalar(MpSolid& ms, const std::shared_ptr<ChFieldElement>& el, int what) {
@@ -4359,7 +4779,7 @@ double MpElementStressScalar(MpSolid& ms, const std::shared_ptr<ChFieldElement>&
     };
     if (auto m = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model)) {
         for (auto& a : m->ElementData(el).matpoints_data_aux)
-            take(a.F_m, a.S_pk2);
+            take(a.F, a.S_pk2);
     } else if (auto m = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
         for (auto& a : m->ElementData(el).matpoints_data_aux)
             take(a.F, a.S_pk2);
@@ -4464,6 +4884,73 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                     eval(sum);
                 if (!ok)
                     return 0;
+                if (m.kind == 1 && ms.df) {
+                    // External nodal loads on fixed monitored nodes are skipped by Chrono's residual assembly and
+                    // carried directly by the support: equilibrium Fi + F_ext + F_grav + R = 0 gives
+                    // R = -Fi - F_ext - F_grav (constant loads stay outside LinearEval).
+                    std::set<ChNodeFEAbase*> fixed_seen;
+                    for (size_t e = 0; e < m.fel.size(); e++) {
+                        for (int k : m.loc[e]) {
+                            auto nd = m.fel[e]->GetNode((unsigned int)k);
+                            auto& ndata = ms.df->NodeData(nd);
+                            if (!ndata.IsFixed())
+                                continue;
+                            if (fixed_seen.insert(nd.get()).second) {
+                                ChVector3d fl = ndata.GetLoad();
+                                sum[0] -= fl.x();
+                                sum[1] -= fl.y();
+                                sum[2] -= fl.z();
+                            }
+                        }
+                    }
+                    // Automatic gravity on fixed monitored nodes is skipped by LoadAutomaticGravity and carried
+                    // directly by the support.
+                    bool has_grav = false;
+                    double rho = 0.0;
+                    if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
+                        has_grav = md->GetAutomaticGravity();
+                        if (md->material)
+                            rho = md->material->GetDensity();
+                    } else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model)) {
+                        has_grav = mt->GetAutomaticGravity();
+                        if (mt->material_thermalstress)
+                            rho = mt->material_thermalstress->GetDensity();
+                    }
+                    ChVector3d G = s->sys.GetGravitationalAcceleration();
+                    if (has_grav && rho > 0.0 && G.Length2() > 0.0 && !fixed_seen.empty()) {
+                        auto loadable = chrono_types::make_shared<ChFieldElementLoadableVolume>(nullptr, ms.df);
+                        ChLoaderGravity grav_loader(nullptr, rho);
+                        grav_loader.SetGravitationalAcceleration(G);
+                        grav_loader.SetNumIntPoints(1);
+                        grav_loader.SetLoadable(loadable);
+                        for (size_t e = 0; e < m.fel.size(); e++) {
+                            auto vol = std::dynamic_pointer_cast<ChFieldElementVolume>(m.fel[e]);
+                            if (!vol)
+                                continue;
+                            bool any_fixed = false;
+                            for (int k : m.loc[e]) {
+                                if (fixed_seen.count(vol->GetNode((unsigned int)k).get())) {
+                                    any_fixed = true;
+                                    break;
+                                }
+                            }
+                            if (!any_fixed)
+                                continue;
+                            loadable->SetElement(vol);
+                            grav_loader.ComputeQ(nullptr, nullptr);
+                            for (int k : m.loc[e]) {
+                                if (!fixed_seen.count(vol->GetNode((unsigned int)k).get()))
+                                    continue;
+                                int o = 3 * k;
+                                if (o + 2 < grav_loader.Q.size()) {
+                                    sum[0] -= grav_loader.Q(o);
+                                    sum[1] -= grav_loader.Q(o + 1);
+                                    sum[2] -= grav_loader.Q(o + 2);
+                                }
+                            }
+                        }
+                    }
+                }
                 int nv = m.kind == 0 ? 1 : 3;
                 if (max < nv)
                     return 0;
@@ -4694,7 +5181,18 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
             hht->SetAlpha(-0.2);
         }
         if (auto nw = std::dynamic_pointer_cast<ChTimestepperNewmark>(s->sys.GetTimestepper())) {
-            nw->SetGammaBeta(0.5, 0.25);
+            // DAE-safe Newmark parameters (gamma = 0.6, beta = 0.32):
+            // - undamped average acceleration (0.5, 0.25) has a defective double eigenvalue -1 on
+            //   index-3 algebraic constraints, causing O(n) multiplier and acceleration blow-up;
+            // - (0.6, 0.3) still places one index-3 constraint root at z = -1.0 (marginal stability)
+            //   and sits slightly below the ODE stability threshold beta >= (gamma + 0.5)^2 / 4 = 0.3025;
+            // - (0.6, 0.32) satisfies both strict ODE unconditional stability and strict index-3
+            //   constraint contraction (|z| = sqrt((0.5 - gamma + beta) / beta) = 0.829 < 1).
+            nw->SetGammaBeta(0.6, 0.32);
+        }
+        if (auto ast = AdaptState(s)) {
+            ast->last_jac_h = 0.0;
+            ApplyImplicitAdaptSettings(s, *ast);
         }
     } catch (const std::exception& e) {
         s->err = e.what();
@@ -5476,10 +5974,16 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
     std::string m_core_note;
     std::string* m_note;
     int m_nvar = -1;
-    bool m_analyzed = false, m_use_core = false;
+    bool m_analyzed = false, m_use_core = false, m_empty = false;
     long m_n = 0, m_failed = 0;
 
     virtual bool FactorizeMatrix(bool analyze) override {
+        if (m_mat.rows() == 0) {
+            m_use_core = false;
+            m_empty = true;
+            return true;
+        }
+        m_empty = false;
         m_n++;
         if (analyze || !m_analyzed) {
             m_lu.analyzePattern(m_mat);
@@ -5507,6 +6011,10 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
         return ok;
     }
     virtual bool SolveSystem() override {
+        if (m_empty || m_rhs.size() == 0) {
+            m_sol.resize(0);
+            return true;
+        }
         if (m_use_core)
             return m_core->Solve(m_rhs, m_sol);
         m_sol = m_lu.solve(m_rhs);
@@ -5544,8 +6052,11 @@ void omp_set_solver(OmpSys* s, int kind) {
 #endif
 #if !defined(OMP_HAVE_PARDISOMKL) && defined(__APPLE__)
     if (kind == 6) {
-        // Apple Silicon: Accelerate's multithreaded sparse QR in place of Intel oneMKL Pardiso
-        auto solver = MakeAccelerateSolver();
+        // Apple Silicon: OmpSolverSparseQR runs OmpDirectCore backed by Apple Accelerate
+        // (Ruiz-equilibrated LDL^T for symmetric matrices, LU on macOS 15.5+ or QR otherwise)
+        // with empty-matrix guards, redundant-constraint elimination, iterative refinement,
+        // and Eigen SparseQR fallback on rank-deficient systems (e.g. step-0 zero-stiffness DOFs).
+        auto solver = chrono_types::make_shared<OmpSolverSparseQR>(&s->solver_note);
         solver->UseSparsityPatternLearner(true);
         solver->LockSparsityPattern(false);
         s->sys.SetSolver(solver);
@@ -5756,6 +6267,55 @@ static void StiffenSprings(OmpSys* s) {
     }
 }
 
+// Under first-order EulerImplicitLinearized on pure rigid-body systems, non-stiff explicit TSDA/RSDA
+// springs form Symplectic Euler (zero artificial damping, O(h^2) phase), whereas stiff springs/dampers
+// (omega*h > 0.25 or c*h/m > 0.25) exceed explicit stability and require exact implicit Jacobians.
+static void StiffenStiffSpringsForStep(OmpSys* s, double h) {
+    if (h <= 0.0 || (s->solver_kind >= 2 && s->solver_kind <= 4))
+        return;
+    bool changed = false;
+    auto body_inv_mass = [](ChBodyFrame* bf) -> double {
+        auto* b = dynamic_cast<ChBody*>(bf);
+        if (!b || b->IsFixed())
+            return 0.0;
+        double m = b->GetMass();
+        return (m > 0.0 && std::isfinite(m)) ? 1.0 / m : 0.0;
+    };
+    auto body_inv_inertia = [](ChBodyFrame* bf) -> double {
+        auto* b = dynamic_cast<ChBody*>(bf);
+        if (!b || b->IsFixed())
+            return 0.0;
+        auto I = b->GetInertiaXX();
+        double imin = std::min({I.x(), I.y(), I.z()});
+        return (imin > 0.0 && std::isfinite(imin)) ? 1.0 / imin : 0.0;
+    };
+    for (auto& l : s->sys.GetLinks()) {
+        if (auto t = std::dynamic_pointer_cast<ChLinkTSDA>(l)) {
+            double inv_m = body_inv_mass(t->GetBody1()) + body_inv_mass(t->GetBody2());
+            if (inv_m > 0.0) {
+                double k = std::abs(t->GetSpringCoefficient());
+                double c = std::abs(t->GetDampingCoefficient());
+                if (k * h * h * inv_m > 0.0625 || c * h * inv_m > 0.25) {
+                    t->IsStiff(true);
+                    changed = true;
+                }
+            }
+        } else if (auto r = std::dynamic_pointer_cast<ChLinkRSDA>(l)) {
+            double inv_I = body_inv_inertia(r->GetBody1()) + body_inv_inertia(r->GetBody2());
+            if (inv_I > 0.0) {
+                double k = std::abs(r->GetSpringCoefficient());
+                double c = std::abs(r->GetDampingCoefficient());
+                if (k * h * h * inv_I > 0.0625 || c * h * inv_I > 0.25) {
+                    r->IsStiff(true);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed)
+        s->sys.Setup();
+}
+
 static void ReduceModal(OmpSys* s) {
     bool any = false;
     for (auto& mm : s->modal)
@@ -5918,13 +6478,20 @@ int omp_initialize(OmpSys* s) {
     s->InitializeSystem();
     PeriSetup(s);
     ReduceModal(s);
-    // Springs and dampers load their Jacobians only when flagged stiff. An implicit integrator on a system with FE parts
-    // needs them: a stiff spring on a FE part otherwise acts as an explicit force, which the Newton iteration cannot
-    // converge and which is unstable above the explicit limit of the spring. Rigid systems keep the explicit forces (the
-    // VI solvers of the rigid-body systems cannot take stiffness matrices).
-    if (!s->meshes.empty() && (s->solver_kind < 2 || s->solver_kind > 4) &&
-        std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper()))
-        StiffenSprings(s);
+    // Springs and dampers load their Jacobians only when flagged stiff. Always stiffen on FE systems
+    // and second-order implicit integrators (HHT, Newmark, Trapezoidal) when using a KRM-capable solver;
+    // first-order EulerImplicitLinearized on rigid bodies stiffens per-spring in omp_step only when
+    // omega*h > 0.25 or c*h/m > 0.25 so non-stiff oscillators retain zero-damping Symplectic Euler.
+    if (s->solver_kind < 2 || s->solver_kind > 4) {
+        auto ts = s->sys.GetTimestepper();
+        auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(ts);
+        const bool second_order_imp = ts && (ts->GetType() == ChTimestepper::Type::HHT ||
+                                             ts->GetType() == ChTimestepper::Type::NEWMARK ||
+                                             ts->GetType() == ChTimestepper::Type::TRAPEZOIDAL ||
+                                             ts->GetType() == ChTimestepper::Type::TRAPEZOIDAL_LINEARIZED);
+        if (ti && (!s->meshes.empty() || second_order_imp))
+            StiffenSprings(s);
+    }
     s->sys.Setup();
     s->sys.Update(UpdateFlags::UPDATE_ALL);
     return 0;
@@ -5937,12 +6504,36 @@ int omp_state_save(OmpSys* s) {
         throw std::runtime_error("vehicles, peridynamics and particle clouds cannot be saved and restored");
     if (s->sys.GetContactContainer()->GetNumContacts() > 0)
         throw std::runtime_error("the model has contacts, which the strong coupling does not save yet");
-    // in-memory checkpoint: the strong coupling rolls the system back several times per step
-    ChCheckpointASCII cp(ChCheckpoint::Type::SYSTEM);
-    cp.Save(&s->sys);
-    std::ostringstream os;
-    cp.WriteStream(os);
-    s->state = os.str();
+    // Fast direct binary in-memory checkpoint (ChState / ChStateDelta / reactions / ChCheckpointWriter
+    // internal blocks): avoids ASCII formatting/parsing overhead across strong-FSI sub-iterations while
+    // preserving bit-exact doubles, timestepper history, and FEA/plasticity internal state.
+    s->sys.Setup();
+    if (!s->sys.SupportsCheckpoint())
+        throw std::runtime_error("system internal state cannot be checkpointed");
+    auto ast = AdaptState(s);
+    auto& fs = ast->fast_state;
+    fs.np = s->sys.GetNumCoordsPosLevel();
+    fs.nv = s->sys.GetNumCoordsVelLevel();
+    fs.x.setZero(fs.np, &s->sys);
+    fs.v.setZero(fs.nv, &s->sys);
+    s->sys.StateGather(fs.x, fs.v, fs.time);
+    fs.a.setZero(fs.nv, &s->sys);
+    s->sys.StateGatherAcceleration(fs.a);
+    ChVectorDynamic<> L(s->sys.GetNumConstraints());
+    s->sys.StateGatherReactions(L);
+    unsigned int cc_nc = s->sys.GetContactContainer() ? s->sys.GetContactContainer()->GetNumConstraints() : 0;
+    unsigned int nc = s->sys.GetNumConstraints() >= cc_nc ? (s->sys.GetNumConstraints() - cc_nc) : 0;
+    fs.L_saved = L.head(nc);
+    ChCheckpointWriter internal;
+    s->sys.SaveInternalState(internal);
+    fs.internal_entries = internal.GetEntries();
+    ChCheckpointWriter ts_writer;
+    auto ts = s->sys.GetTimestepper();
+    fs.ts_type = ts ? static_cast<int>(ts->GetType()) : -1;
+    if (ts)
+        ts->SaveInternalState(ts_writer);
+    fs.ts_entries = ts_writer.GetEntries();
+    fs.valid = true;
     s->state_saved = true;
     return 0;
     OMP_CATCH(-1)
@@ -5952,11 +6543,501 @@ int omp_state_restore(OmpSys* s) {
     OMP_TRY
     if (!s->state_saved)
         throw std::runtime_error("no saved state");
+    auto ast = AdaptState(s);
+    if (ast && ast->fast_state.valid) {
+        auto& fs = ast->fast_state;
+        s->sys.Setup();
+        if (s->sys.GetNumCoordsPosLevel() != fs.np || s->sys.GetNumCoordsVelLevel() != fs.nv)
+            throw std::runtime_error("inconsistent number of states in binary checkpoint");
+        unsigned int cc_nc = s->sys.GetContactContainer() ? s->sys.GetContactContainer()->GetNumConstraints() : 0;
+        unsigned int nc = s->sys.GetNumConstraints() >= cc_nc ? (s->sys.GetNumConstraints() - cc_nc) : 0;
+        if (static_cast<unsigned int>(fs.L_saved.size()) != nc)
+            throw std::runtime_error("inconsistent number of constraints in binary checkpoint");
+        auto ts = s->sys.GetTimestepper();
+        if (ts && static_cast<int>(ts->GetType()) == fs.ts_type) {
+            ChCheckpointReader ts_reader(fs.ts_entries);
+            ts->LoadInternalState(ts_reader);
+            ts_reader.CheckAtEnd();
+        }
+        s->sys.StateScatter(fs.x, fs.v, fs.time, UpdateFlags::UPDATE_ALL);
+        s->sys.StateScatterAcceleration(fs.a);
+        if (nc > 0 || s->sys.GetNumConstraints() > 0) {
+            ChVectorDynamic<> L(s->sys.GetNumConstraints());
+            s->sys.StateGatherReactions(L);
+            L.head(fs.L_saved.size()) = fs.L_saved;
+            s->sys.StateScatterReactions(L);
+        }
+        ChCheckpointReader internal_reader(fs.internal_entries);
+        s->sys.LoadInternalState(internal_reader);
+        internal_reader.CheckAtEnd();
+        s->sys.Update(UpdateFlags::UPDATE_ALL_NO_VISUAL);
+        s->sys.SetChTime(fs.time);
+        ast->last_jac_h = 0.0;
+        ast->curr_max_peeq = ComputeMaxPlasticStrain(s);
+        ast->last_plastic_inc = 0.0;
+        s->lin.on = false;
+        return 0;
+    }
+    // Fallback to ASCII checkpoint if present
     ChCheckpointASCII cp(ChCheckpoint::Type::SYSTEM);
     std::istringstream is(s->state);
     cp.ReadStream(is);
     cp.Load(&s->sys);
+    if (ast) {
+        ast->last_jac_h = 0.0;
+        ast->curr_max_peeq = ComputeMaxPlasticStrain(s);
+        ast->last_plastic_inc = 0.0;
+    }
     s->lin.on = false;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+void omp_set_auto_jacobian(OmpSys* s, int enable) {
+    if (!s)
+        return;
+    try {
+        auto ast = AdaptState(s);
+        ast->auto_jacobian = (enable != 0);
+        ast->last_jac_h = 0.0;
+        ApplyImplicitAdaptSettings(s, *ast);
+    } catch (const std::exception& e) {
+        s->err = e.what();
+    } catch (...) {
+        s->err = "unknown error in omp_set_auto_jacobian";
+    }
+}
+
+void omp_set_step_control(OmpSys* s, int enable) {
+    if (!s)
+        return;
+    try {
+        auto ast = AdaptState(s);
+        ast->step_control = (enable != 0);
+        ApplyImplicitAdaptSettings(s, *ast);
+    } catch (const std::exception& e) {
+        s->err = e.what();
+    } catch (...) {
+        s->err = "unknown error in omp_set_step_control";
+    }
+}
+
+void omp_lu_stats(OmpSys* s, uint64_t* total_steps, uint64_t* factorizations) {
+    if (total_steps)
+        *total_steps = 0;
+    if (factorizations)
+        *factorizations = 0;
+    if (!s)
+        return;
+    auto ast = AdaptState(s);
+    if (total_steps)
+        *total_steps = ast->total_steps;
+    if (factorizations)
+        *factorizations = ast->total_factorizations;
+}
+
+void omp_set_sleeping(OmpSys* s, int enable, double min_speed, double min_wvel, double sleep_time) {
+    if (!s)
+        return;
+    try {
+        bool en = (enable != 0);
+        s->sys.SetSleepingAllowed(en);
+        for (auto& b : s->bodies) {
+            if (!b || b->IsFixed())
+                continue;
+            b->SetSleepingAllowed(en);
+            if (en) {
+                if (min_speed > 0.0)
+                    b->SetSleepMinLinVel(static_cast<float>(min_speed));
+                if (min_wvel > 0.0)
+                    b->SetSleepMinAngVel(static_cast<float>(min_wvel));
+                if (sleep_time > 0.0)
+                    b->SetSleepTime(static_cast<float>(sleep_time));
+            } else if (b->IsSleeping()) {
+                b->SetSleeping(false);
+            }
+        }
+    } catch (const std::exception& e) {
+        s->err = e.what();
+    } catch (...) {
+        s->err = "unknown error in omp_set_sleeping";
+    }
+}
+
+void omp_activity_probe(OmpSys* s, OmpActivity* out) {
+    if (!out)
+        return;
+    out->n_contacts = 0;
+    out->active_bodies = 0;
+    out->max_v_contact_normal = 0.0;
+    out->broadphase_min_toi = std::numeric_limits<double>::infinity();
+    out->ke_bodies = 0.0;
+    out->ke_fe = 0.0;
+    out->max_plastic_inc = 0.0;
+    out->has_fe = 0;
+    out->fe_has_thermal = 0;
+    if (!s)
+        return;
+    try {
+        auto ast = AdaptState(s);
+        out->n_contacts = static_cast<uint64_t>(s->sys.GetNumContacts());
+        out->active_bodies = static_cast<uint64_t>(s->sys.GetNumBodiesActive());
+        out->max_plastic_inc = ast ? ast->last_plastic_inc : 0.0;
+
+        // 1. Active contact normal closing speed: max |(vA - vB) . n_c|
+        if (out->n_contacts > 0) {
+            if (auto cc = s->sys.GetContactContainer()) {
+                auto cb = chrono_types::make_shared<OmpContactVelProbe>();
+                cc->ReportAllContacts(cb);
+                out->max_v_contact_normal = cb->max_vn;
+            }
+        }
+
+        // 2. Rigid body & particle cloud kinetic energy [J]
+        double ke_b = 0.0;
+        for (auto& b : s->bodies) {
+            if (!b || b->IsFixed() || b->IsSleeping())
+                continue;
+            ChVector3d v = b->GetPosDt();
+            ChVector3d wl = b->GetAngVelLocal();
+            ke_b += 0.5 * b->GetMass() * v.Length2() + 0.5 * wl.eigen().dot((b->GetInertia() * wl).eigen());
+        }
+        for (auto& c : s->clouds) {
+            double m = c->GetMass();
+            ChVector3d J = c->GetInertiaXX();
+            for (unsigned int i = 0; i < c->GetNumParticles(); i++) {
+                auto& p = c->Particle(i);
+                auto wl = p.GetAngVelLocal();
+                ke_b += 0.5 * m * p.GetPosDt().Length2() +
+                        0.5 * (J.x() * wl.x() * wl.x() + J.y() * wl.y() * wl.y() + J.z() * wl.z() * wl.z());
+            }
+        }
+        out->ke_bodies = ke_b;
+
+        // 3. FEA flags and nodal kinetic energy [J]
+        out->has_fe = (!s->meshes.empty() || !s->mp.empty()) ? 1 : 0;
+        int fe_therm = 0;
+        for (auto& ms : s->mp) {
+            if (ms.mode == 0 || ms.mode == 1 || ms.tf != nullptr)
+                fe_therm = 1;
+        }
+        for (auto& pt : s->parts) {
+            if (pt.code == 47)
+                fe_therm = 1;
+        }
+        out->fe_has_thermal = fe_therm;
+
+        double ke_fe = 0.0;
+        for (auto& ms : s->mp) {
+            if (!ms.df)
+                continue;
+            for (auto& nd : ms.nodes) {
+                const auto& d = ms.df->NodeData(nd);
+                if (d.IsFixed())
+                    continue;
+                double m = d.GetLumpedMass();
+                if (m <= 0.0)
+                    m = 1e-3;
+                ke_fe += 0.5 * m * d.GetPosDt().Length2();
+            }
+        }
+        for (auto& nd : s->nodes) {
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nd)) {
+                if (nr->IsFixed())
+                    continue;
+                double m = nr->GetMass();
+                if (m <= 0.0)
+                    m = 1e-3;
+                ChVector3d v = nr->GetPosDt();
+                ChVector3d wl = nr->GetAngVelLocal();
+                ke_fe += 0.5 * m * v.Length2() + 0.5 * wl.eigen().dot((nr->GetInertia() * wl).eigen());
+                if (nr->GetInertia().norm() <= 0.0)
+                    ke_fe += 0.5 * 1e-6 * wl.Length2();
+            } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nd)) {
+                if (nx->IsFixed())
+                    continue;
+                double m = nx->GetMass();
+                if (m <= 0.0)
+                    m = 1e-3;
+                ke_fe += 0.5 * m * nx->GetPosDt().Length2();
+            }
+        }
+        out->ke_fe = ke_fe;
+
+        // 4. Conservative broadphase AABB time-to-impact across colliding rigid bodies and FEA domains:
+        //    t_TOI = min_{(A,B)} max(0, d_AABB(A,B)) / max(eps, (vA - vB) . d_hat + v_rot_A + v_rot_B).
+        struct CollBox {
+            ChAABB box;
+            ChVector3d vel;
+            double v_extra;
+            bool fixed;
+            std::shared_ptr<ChCollisionModel> cm;
+        };
+        std::vector<CollBox> cboxes;
+        if (s->bodies.size() <= 256) {
+            cboxes.reserve(s->bodies.size() + s->mp.size() + s->meshes.size());
+            for (auto& b : s->bodies) {
+                if (!b || !b->IsCollisionEnabled())
+                    continue;
+                ChAABB aabb = b->GetTotalAABB();
+                auto cm = b->GetCollisionModel();
+                if (aabb.IsInverted() && cm)
+                    aabb = cm->GetBoundingBox(false);
+                if (aabb.IsInverted())
+                    continue;
+                bool fx = b->IsFixed() || b->IsSleeping();
+                ChVector3d v = fx ? VNULL : b->GetPosDt();
+                double v_rot = fx ? 0.0 : b->GetAngVelParent().Length() * 0.5 * aabb.Size().Length();
+                cboxes.push_back({aabb, v, v_rot, fx, cm});
+            }
+            for (size_t i = 0; i < s->mp.size(); ++i) {
+                auto& ms = s->mp[i];
+                if (!ms.df || ms.nodes.empty())
+                    continue;
+                ChAABB aabb;
+                ChVector3d v_avg(0, 0, 0);
+                for (auto& nd : ms.nodes) {
+                    const auto& d = ms.df->NodeData(nd);
+                    aabb += d.GetPos();
+                    v_avg += d.GetPosDt();
+                }
+                v_avg *= (1.0 / static_cast<double>(ms.nodes.size()));
+                double v_dev = 0.0;
+                for (auto& nd : ms.nodes) {
+                    const auto& d = ms.df->NodeData(nd);
+                    v_dev = std::max(v_dev, (d.GetPosDt() - v_avg).Length());
+                }
+                double pad = 0.0;
+                if (ast) {
+                    auto it = ast->mp_contact_radius.find(static_cast<int>(i));
+                    if (it != ast->mp_contact_radius.end())
+                        pad = it->second;
+                }
+                if (pad > 0.0)
+                    aabb = aabb.Inflate(ChVector3d(pad, pad, pad));
+                if (!aabb.IsInverted())
+                    cboxes.push_back({aabb, v_avg, v_dev, false, nullptr});
+            }
+            for (auto& mesh : s->meshes) {
+                if (!mesh || mesh->GetNumContactSurfaces() == 0)
+                    continue;
+                ChAABB aabb;
+                ChVector3d v_avg(0, 0, 0);
+                size_t cnt = 0;
+                for (auto& nd : mesh->GetNodes()) {
+                    if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nd)) {
+                        aabb += nr->GetPos();
+                        v_avg += nr->GetPosDt();
+                        cnt++;
+                    } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nd)) {
+                        aabb += nx->GetPos();
+                        v_avg += nx->GetPosDt();
+                        cnt++;
+                    }
+                }
+                if (cnt == 0 || aabb.IsInverted())
+                    continue;
+                v_avg *= (1.0 / static_cast<double>(cnt));
+                double v_dev = 0.0;
+                for (auto& nd : mesh->GetNodes()) {
+                    if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nd))
+                        v_dev = std::max(v_dev, (nr->GetPosDt() - v_avg).Length());
+                    else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nd))
+                        v_dev = std::max(v_dev, (nx->GetPosDt() - v_avg).Length());
+                }
+                cboxes.push_back({aabb, v_avg, v_dev, false, nullptr});
+            }
+            double min_toi = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < cboxes.size(); ++i) {
+                for (size_t j = i + 1; j < cboxes.size(); ++j) {
+                    const auto& A = cboxes[i];
+                    const auto& B = cboxes[j];
+                    if (A.fixed && B.fixed)
+                        continue;
+                    if (A.cm && B.cm) {
+                        if (!A.cm->CollidesWith(B.cm->GetFamily()) || !B.cm->CollidesWith(A.cm->GetFamily()))
+                            continue;
+                    }
+                    ChVector3d sep(0, 0, 0);
+                    for (int k = 0; k < 3; ++k) {
+                        if (A.box.max[k] < B.box.min[k])
+                            sep[k] = B.box.min[k] - A.box.max[k];
+                        else if (B.box.max[k] < A.box.min[k])
+                            sep[k] = -(A.box.min[k] - B.box.max[k]);
+                    }
+                    double dist = sep.Length();
+                    if (dist <= 1e-12) {
+                        ChVector3d cd = B.box.Center() - A.box.Center();
+                        double cl = cd.Length();
+                        double v_close =
+                            (cl > 1e-12 ? (A.vel - B.vel).Dot(cd / cl) : (A.vel - B.vel).Length()) + A.v_extra +
+                            B.v_extra;
+                        if (v_close > 1e-9)
+                            min_toi = 0.0;
+                    } else {
+                        ChVector3d d_hat = sep / dist;
+                        double v_close = (A.vel - B.vel).Dot(d_hat) + A.v_extra + B.v_extra;
+                        if (v_close > 1e-9)
+                            min_toi = std::min(min_toi, dist / v_close);
+                    }
+                }
+            }
+            out->broadphase_min_toi = min_toi;
+        }
+    } catch (...) {
+    }
+}
+
+int omp_can_hibernate_mech(OmpSys* s) {
+    if (!s || s->multicore)
+        return 0;
+    try {
+        // Disallow hibernation if any active multi-body/driven/coupled subsystem is present
+        if (!s->vehicles.empty() || !s->peris.empty() || !s->clouds.empty() || !s->shafts.empty())
+            return 0;
+        if (!s->prestep.empty() || !s->loads_fn.empty() || !s->ext_force.empty() || !s->ext_torque.empty())
+            return 0;
+        if (s->loads && !s->loads->GetLoadList().empty())
+            return 0;
+        // Disallow thermal or thermo-elastic FEA (temperature field must keep advancing)
+        for (auto& ms : s->mp) {
+            if (ms.mode == 0 || ms.mode == 1 || ms.tf != nullptr)
+                return 0;
+        }
+        for (auto& pt : s->parts) {
+            if (pt.code == 47)
+                return 0;
+        }
+        // Disallow conveyors or feeders in other physics items
+        for (auto& it : s->sys.GetOtherPhysicsItems()) {
+            if (std::dynamic_pointer_cast<ChConveyor>(it) || std::dynamic_pointer_cast<ChFeeder>(it))
+                return 0;
+        }
+        // Inspect items: only passive joints / node links are allowed; non-prismatic/planar joints
+        // require their attached bodies to be at rest so analytical linear coasting preserves constraints.
+        auto body_moving = [](const ChBodyFrame* bf) -> bool {
+            if (!bf)
+                return false;
+            if (auto* b = dynamic_cast<const ChBody*>(bf)) {
+                if (b->IsFixed() || b->IsSleeping())
+                    return false;
+            }
+            return bf->GetPosDt().Length2() > 1e-18 || bf->GetAngVelParent().Length2() > 1e-18;
+        };
+        auto body_rotating = [](const ChBodyFrame* bf) -> bool {
+            if (!bf)
+                return false;
+            if (auto* b = dynamic_cast<const ChBody*>(bf)) {
+                if (b->IsFixed() || b->IsSleeping())
+                    return false;
+            }
+            return bf->GetAngVelParent().Length2() > 1e-18;
+        };
+        for (auto& it : s->items) {
+            if (it.kind == ItemKind::NodeLink) {
+                if (auto lnk = std::dynamic_pointer_cast<ChLink>(it.obj)) {
+                    if (body_moving(lnk->GetBody1()) || body_moving(lnk->GetBody2()))
+                        return 0;
+                }
+                continue;
+            }
+            if (it.kind != ItemKind::Joint)
+                return 0;
+            // Disallow imposed motion (21) and joints with unilateral limits (17, 18)
+            if (it.subtype == 21 || it.subtype == 17 || it.subtype == 18)
+                return 0;
+            if (auto lnk = std::dynamic_pointer_cast<ChLink>(it.obj)) {
+                if (it.subtype == 2 || it.subtype == 7) {
+                    // Prismatic (2) / Planar (7): pure translational coasting preserves constraint when w == 0
+                    if (body_rotating(lnk->GetBody1()) || body_rotating(lnk->GetBody2()))
+                        return 0;
+                } else {
+                    // Revolute, spherical, universal, fixed, etc.: require attached bodies at rest
+                    if (body_moving(lnk->GetBody1()) || body_moving(lnk->GetBody2()))
+                        return 0;
+                }
+            } else if (it.obj) {
+                // Non-ChLink joint (e.g. ChLinkDistance): disallow if any body is moving
+                for (auto& b : s->bodies) {
+                    if (b && !b->IsFixed() && !b->IsSleeping() &&
+                        (b->GetPosDt().Length2() > 1e-18 || b->GetAngVelParent().Length2() > 1e-18))
+                        return 0;
+                }
+            }
+        }
+        // Check gravity & per-body forces / torque-free nutation
+        const bool has_grav = s->sys.GetGravitationalAcceleration().Length2() > 1e-16;
+        if (has_grav) {
+            for (auto& ms : s->mp) {
+                if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
+                    if (md->GetAutomaticGravity())
+                        return 0;
+                }
+            }
+            for (auto& mesh : s->meshes) {
+                if (mesh && mesh->GetAutomaticGravity())
+                    return 0;
+            }
+        }
+        for (auto& b : s->bodies) {
+            if (!b || b->IsFixed() || b->IsSleeping())
+                continue;
+            if (has_grav)
+                return 0;
+            if (!b->GetForces().empty())
+                return 0;
+            // Constant-omega coasting is only exact when gyroscopic torque w x (J*w) vanishes
+            ChVector3d wl = b->GetAngVelLocal();
+            if (wl.Length() > 1e-9) {
+                ChVector3d Jw = b->GetInertia() * wl;
+                if (Vcross(wl, Jw).Length() > 1e-9 * std::max(1.0, Jw.Length() * wl.Length()))
+                    return 0;
+            }
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int omp_coast_step(OmpSys* s, double dt) {
+    OMP_TRY
+    if (!s || !(dt >= 0.0))
+        throw std::runtime_error("invalid arguments to omp_coast_step");
+    s->lin.on = false;
+    double t_new = s->sys.GetChTime() + dt;
+    s->sys.SetChTime(t_new);
+    for (auto& b : s->bodies) {
+        if (!b || b->IsFixed() || b->IsSleeping())
+            continue;
+        ChVector3d p = b->GetPos();
+        ChVector3d v = b->GetPosDt();
+        ChQuaterniond q = b->GetRot();
+        ChVector3d w = b->GetAngVelParent();
+        b->SetPos(p + v * dt);
+        double w_mag = w.Length();
+        if (w_mag * dt > 1e-12) {
+            double half_theta = 0.5 * w_mag * dt;
+            double s_ht = std::sin(half_theta) / w_mag;
+            ChQuaterniond dq(std::cos(half_theta), w.x() * s_ht, w.y() * s_ht, w.z() * s_ht);
+            q = (dq * q).GetNormalized();
+            b->SetRot(q);
+            b->SetAngVelParent(w);
+        } else if (w_mag > 0.0) {
+            ChQuaterniond dq(1.0, 0.5 * w.x() * dt, 0.5 * w.y() * dt, 0.5 * w.z() * dt);
+            q = (dq * q).GetNormalized();
+            b->SetRot(q);
+            b->SetAngVelParent(w);
+        }
+        b->SetPosDt(v);
+        b->SetPosDt2(VNULL);
+        b->SetAngAccParent(VNULL);
+        b->Update(t_new, UpdateFlags::UPDATE_ALL_NO_VISUAL);
+        b->SyncCollisionModels();
+    }
+    if (auto ast = AdaptState(s)) {
+        ast->last_plastic_inc = 0.0;
+    }
     return 0;
     OMP_CATCH(-1)
 }
@@ -5967,6 +7048,37 @@ void PrepareStepSolver(OmpSys* s) {
     WrapLimitSolver(s);
     SetViIterations(s);
 }
+
+namespace {
+// Load scaling callback for ChStaticNonLinearAnalysisIncremental fallback in omp_static:
+// scales all time-dependent nodal/body loads, system gravity, and multiphysics automatic gravity.
+class OmpIncrementalLoads : public ChStaticNonLinearAnalysisIncremental::LoadIncrementCallback {
+  public:
+    OmpIncrementalLoads(OmpSys* sys, const ChVector3d& g0, const std::vector<bool>& mp_grav)
+        : s(sys), g0(g0), mp_grav(mp_grav) {}
+    void OnLoadScaling(const double load_scaling, const int, ChStaticNonLinearAnalysisIncremental*) override {
+        if (s->Cancelled())
+            throw std::runtime_error("stopped");
+        s->load_scale = load_scaling;
+        s->ApplyTimeLoads(s->sys.GetChTime());
+        ChVector3d g = g0 * load_scaling;
+        s->sys.SetGravitationalAcceleration(g);
+        for (size_t i = 0; i < s->mp.size() && i < mp_grav.size(); ++i) {
+            if (!mp_grav[i])
+                continue;
+            if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(s->mp[i].model))
+                md->SetAutomaticGravity(true, g);
+            else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(s->mp[i].model))
+                mt->SetAutomaticGravity(true, g);
+        }
+    }
+
+  private:
+    OmpSys* s;
+    ChVector3d g0;
+    std::vector<bool> mp_grav;
+};
+}  // namespace
 
 extern "C" {
 
@@ -5986,13 +7098,51 @@ int omp_step(OmpSys* s, double h) {
     SetViIterations(s);
     // (the return value of DoStepDynamics is always true: Newton solves that hit the iteration limit
     // are counted by the implicit timestepper instead)
+    auto ast = AdaptState(s);
+    auto ts = s->sys.GetTimestepper();
+    auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(ts);
+    if (ti && s->meshes.empty() && ast && ast->total_steps == 0)
+        StiffenStiffSpringsForStep(s, h);
+    const bool multi_iter = ti && IsMultiIterImplicit(ts);
+    bool forced_jac_refresh = false;
+    if (ast && ast->auto_jacobian && multi_iter && ast->last_jac_h > 0.0 &&
+        std::abs(h - ast->last_jac_h) > 0.02 * ast->last_jac_h) {
+        // ChTimestepperImplicit::OnAdvance does not auto-invalidate the factored tangent matrix
+        // when the caller changes dt; temporarily switch to EVERY_STEP for this step only.
+        ti->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::EVERY_STEP);
+        forced_jac_refresh = true;
+    }
+    struct JacRestoreGuard {
+        std::shared_ptr<ChTimestepperImplicit> ti;
+        bool active;
+        ~JacRestoreGuard() {
+            if (active && ti)
+                ti->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::AUTOMATIC);
+        }
+    } jac_guard{ti, forced_jac_refresh};
+
+    const double peeq_before = ast ? ast->curr_max_peeq : 0.0;
     s->sys.DoStepDynamics(h);
+    if (forced_jac_refresh) {
+        ti->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::AUTOMATIC);
+        jac_guard.active = false;
+    }
+    if (ast) {
+        ast->total_steps++;
+        unsigned int step_setups = ti ? ti->GetNumStepSetupCalls() : s->sys.GetSolverSetupCount();
+        ast->total_factorizations += step_setups;
+        if (step_setups > 0 || ast->last_jac_h <= 0.0)
+            ast->last_jac_h = h;
+        double peeq_after = ComputeMaxPlasticStrain(s);
+        ast->last_plastic_inc = std::abs(peeq_after - peeq_before);
+        ast->curr_max_peeq = peeq_after;
+    }
     if (const OmpDirectCore* core = DirectCore(s))
         if (core->Refused())
             CheckFreeMotion(s);  // throws: the step was not solved
     // cumulative number of Newton solves accepted without convergence (0 for the other integrators)
     unsigned int terminated = 0;
-    if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper()))
+    if (ti)
         terminated = ti->GetNumTerminated();
     return (int)std::min<unsigned int>(terminated, 1000000000u);
     OMP_CATCH(-1)
@@ -6039,7 +7189,86 @@ int omp_static(OmpSys* s, int nonlinear) {
             x_prev = x;
         }
     } else if (nonlinear) {
+        s->sys.Setup();
+        ChState x0, x;
+        ChStateDelta v0, v;
+        double t0 = s->sys.GetChTime(), t_after = t0;
+        x0.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
+        v0.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+        s->sys.StateGather(x0, v0, t0);
+        // Reference applied-force scale at initial state x0 for convergence check
+        // (ChSystem::DoStaticNonlinear returns true even when Newton fails to converge).
+        ChVectorDynamic<> R0(s->sys.GetNumCoordsVelLevel());
+        R0.setZero();
+        s->sys.LoadResidual_F(R0, 1.0);
+        const double f0_inf = R0.size() > 0 ? R0.lpNorm<Eigen::Infinity>() : 0.0;
+        auto static_converged = [&](const ChState& xs) -> bool {
+            if (!xs.allFinite())
+                return false;
+            ChVectorDynamic<> R(s->sys.GetNumCoordsVelLevel());
+            ChVectorDynamic<> Qc(s->sys.GetNumConstraints());
+            ChVectorDynamic<> L(s->sys.GetNumConstraints());
+            R.setZero();
+            Qc.setZero();
+            L.setZero();
+            s->sys.StateGatherReactions(L);
+            s->sys.LoadResidual_F(R, 1.0);
+            s->sys.LoadResidual_CqL(R, L, 1.0);
+            s->sys.LoadConstraint_C(Qc, 1.0, 0.0);
+            const double r_inf = R.size() > 0 ? R.lpNorm<Eigen::Infinity>() : 0.0;
+            const double c_inf = Qc.size() > 0 ? Qc.lpNorm<Eigen::Infinity>() : 0.0;
+            const double l_inf = L.size() > 0 ? L.lpNorm<Eigen::Infinity>() : 0.0;
+            const double f_scale = std::max({1.0, f0_inf, l_inf});
+            return std::isfinite(r_inf) && std::isfinite(c_inf) && r_inf <= 1e-2 * f_scale && c_inf <= 1e-2;
+        };
         ok = s->sys.DoStaticNonlinear(20);
+        x.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
+        v.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+        s->sys.StateGather(x, v, t_after);
+        if (!ok || !static_converged(x)) {
+            // Single-step undamped Newton can overshoot J <= 0 on large-strain near-incompressible solids
+            // or diverge on highly flexible nonlinear beams; restore x0 and retry with incremental load
+            // ramping and adaptive Newton step halving.
+            s->sys.StateScatter(x0, v0, t0, UpdateFlags::UPDATE_ALL);
+            s->solver_note.clear();
+            const ChVector3d g0 = s->sys.GetGravitationalAcceleration();
+            const double prev_scale = s->load_scale;
+            std::vector<bool> mp_grav(s->mp.size(), false);
+            for (size_t i = 0; i < s->mp.size(); ++i) {
+                if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(s->mp[i].model))
+                    mp_grav[i] = md->GetAutomaticGravity();
+                else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(s->mp[i].model))
+                    mp_grav[i] = mt->GetAutomaticGravity();
+            }
+            auto restore_loads = [&]() {
+                s->load_scale = prev_scale;
+                s->sys.SetGravitationalAcceleration(g0);
+                for (size_t i = 0; i < s->mp.size(); ++i) {
+                    if (!mp_grav[i])
+                        continue;
+                    if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(s->mp[i].model))
+                        md->SetAutomaticGravity(true, g0);
+                    else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(s->mp[i].model))
+                        mt->SetAutomaticGravity(true, g0);
+                }
+                s->ApplyTimeLoads(s->sys.GetChTime());
+            };
+            try {
+                ChStaticNonLinearAnalysisIncremental inc;
+                inc.SetIncrementalSteps(8);
+                inc.SetMaxIterationsNewton(15);
+                inc.SetAdaptiveNewtonON(1, 1.5);
+                inc.SetCorrectionTolerance(1e-5, 1e-9);
+                inc.SetLoadIncrementCallback(chrono_types::make_shared<OmpIncrementalLoads>(s, g0, mp_grav));
+                ok = s->sys.DoStaticAnalysis(inc);
+            } catch (...) {
+                restore_loads();
+                throw;
+            }
+            restore_loads();
+            s->sys.StateGather(x, v, t_after);
+            ok = ok && static_converged(x);
+        }
     } else {
         // the state before and after the linear solve: element forces are read as K(x0)·(x1 − x0) afterwards
         // (LinearEval); cleared by every step and state change
@@ -6125,8 +7354,16 @@ static const int kDenseModalLimit = 2000;
 
 // Chooses between the dense and the iterative solution; `free` is the number of motions the
 // constraints leave (a lower bound when that is already enough to decide).
-static bool UseDenseModes(ChAssembly& assembly, int nmodes, int& free) {
+static bool UseDenseModes(ChAssembly& assembly, int nmodes, bool damped, int& free) {
     ModalDescriptor d(assembly);
+    // Damped FEA systems with Rayleigh stiffness damping (R = beta * K) have a dense cluster of
+    // non-oscillatory overdamped poles around lambda = -1/beta that stalls shift-and-invert
+    // Krylov-Schur even at moderate DOF counts (e.g. plate_modal n = 648, block_modal n = 540).
+    // Dense null-space reduction solves damped systems up to 800 variables reliably and cleanly.
+    if (damped && d.n <= 800) {
+        free = d.n - d.m;
+        return true;
+    }
     const long wanted = 3L * nmodes;
     auto many = [&](int f) { return f > 100 && wanted < f; };
     free = d.n - d.m;
@@ -6316,23 +7553,43 @@ static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, boo
     A.setZeroValues();
     B.setZeroValues();
     build(A, B);
-    // constraint rows and columns scaled to the stiffness level (conditioning)
-    double scaling = 0.0;
+    // Frequency-balanced state scaling (omega_s, s_M):
+    // With dimensionless eigenvalue lambda_tilde = lambda / omega_s and scaled velocity v_tilde = v / omega_s,
+    // the generalized eigenproblem A_tilde * [q; v_tilde; mu_tilde] = lambda_tilde * B_tilde * [q; v_tilde; mu_tilde]
+    // has blocks A_tilde_12 = s_M * I, B_tilde_11 = s_M * I, A_tilde_21 = -K / omega_s^2, A_tilde_22 = -R / omega_s,
+    // B_tilde_22 = M, and constraint rows/cols scaled to -c_scale * Cq so all blocks share O(s_M) magnitude.
+    double stiff_sum = 0.0;
     for (int k = 0; k < A.outerSize(); ++k)
         for (ChSparseMatrix::InnerIterator it(A, k); it; ++it)
-            if (it.row() >= n && it.col() == it.row() - n)
-                scaling -= it.value();
+            if (it.row() >= n && it.row() < 2 * n && it.col() == it.row() - n)
+                stiff_sum -= it.value();
     double mass = 0.0;
     for (int k = 0; k < B.outerSize(); ++k)
         for (ChSparseMatrix::InnerIterator it(B, k); it; ++it)
-            if (it.row() >= n && it.col() == it.row())
+            if (it.row() >= n && it.row() < 2 * n && it.col() == it.row())
                 mass += it.value();
-    const double scale = ModalFrequencyScale(scaling, mass);
-    scaling = n > 0 && scaling != 0 ? scaling / n : 1.0;
+    const double scale = ModalFrequencyScale(stiff_sum, mass);
+    const double omega_s = scale > 0.0 ? scale : 1.0;
+    const double s_M = (n > 0 && mass > 0.0) ? (mass / n) : 1.0;
+    const double inv_w = 1.0 / omega_s;
+    const double inv_w2 = inv_w * inv_w;
+    const double c_scale = mass > 0.0 ? s_M : (n > 0 && stiff_sum != 0.0 ? stiff_sum / n : 1.0);
     for (int k = 0; k < A.outerSize(); ++k)
-        for (ChSparseMatrix::InnerIterator it(A, k); it; ++it)
-            if (it.row() >= 2 * n || it.col() >= 2 * n)
-                it.valueRef() *= -scaling;
+        for (ChSparseMatrix::InnerIterator it(A, k); it; ++it) {
+            const int r = (int)it.row(), c = (int)it.col();
+            if (r >= 2 * n || c >= 2 * n)
+                it.valueRef() *= -c_scale;
+            else if (r < n && c >= n)
+                it.valueRef() *= s_M;
+            else if (r >= n && c < n)
+                it.valueRef() *= inv_w2;
+            else if (r >= n && c >= n)
+                it.valueRef() *= inv_w;
+        }
+    for (int k = 0; k < B.outerSize(); ++k)
+        for (ChSparseMatrix::InnerIterator it(B, k); it; ++it)
+            if (it.row() < n && it.col() < n)
+                it.valueRef() *= s_M;
     A.makeCompressed();
     B.makeCompressed();
     // redundant constraint rows make the shifted matrix singular: left out (same constrained motions)
@@ -6352,12 +7609,16 @@ static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, boo
     solver->SetVerbose(verbose);
     // two roots per oscillating mode, within the 2·free finite eigenvalues
     const int roots = std::max(1, std::min(2 * nmodes + 2, 2 * free));
-    const std::complex<double> shift(-std::max(1e-5 * CH_2PI, 1e-5 * scale), 0.0);
+    const std::complex<double> shift(-std::max(1e-5 * CH_2PI * inv_w, 1e-5), 0.0);
     std::list<std::pair<int, std::complex<double>>> request{{roots, shift}};
     ChMatrixDynamic<std::complex<double>> ev;
     ChVectorDynamic<std::complex<double>> ew;
     int found = SolveEigenProblem(*solver, A, B, ev, ew, request, false, n);
     found = std::min<int>(found, (int)ew.size());
+    for (int i = 0; i < found; i++)
+        ew(i) *= omega_s;
+    if (ev.rows() >= 2 * n)
+        ev.middleRows(n, n) *= omega_s;
     std::vector<ModeShape> modes;
     for (int i = 0; i < found; i++) {
         std::complex<double> w = ew(i);
@@ -6503,7 +7764,7 @@ int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* dam
     ChVectorDynamic<double> zeta;
     bool verbose = std::getenv("OMP_MODAL_VERBOSE") != nullptr;
     int free = 0;
-    if (UseDenseModes(assembly, nmodes, free)) {
+    if (UseDenseModes(assembly, nmodes, damped != 0, free)) {
         DenseModes(assembly, nmodes, damped != 0, s->eigvects, f, zeta);
     } else if (damped) {
         IterativeDampedModes(assembly, nmodes, free, verbose, s->eigvects, f, zeta);
@@ -7144,6 +8405,48 @@ static void BodyVisual(ChPhysicsItem* item, std::vector<ChVector3d>& V, std::vec
                 T.push_back(ChVector3i(base + 2 * n, b0, a0));
                 T.push_back(ChVector3i(base + 2 * n + 1, a1, b1));
             }
+        } else if (auto cap = std::dynamic_pointer_cast<ChVisualShapeCapsule>(sh)) {
+            double r = cap->GetRadius(), hh = cap->GetHeight() / 2;
+            const int nu = 24, nh = 6;
+            // latitude rings from north pole (+Z) to equator (+hh), then equator (-hh) to south pole (-Z)
+            const int nrings = 2 * nh + 1;
+            for (int j = 0; j <= nrings; j++) {
+                double ph, zoff;
+                if (j <= nh) {
+                    ph = (CH_PI_2 * j) / nh;
+                    zoff = hh;
+                } else {
+                    ph = CH_PI_2 + (CH_PI_2 * (j - nh - 1)) / nh;
+                    zoff = -hh;
+                }
+                double sr = r * std::sin(ph), cz = zoff + r * std::cos(ph);
+                for (int i = 0; i <= nu; i++) {
+                    double th = CH_2PI * i / nu;
+                    add(ChVector3d(sr * std::cos(th), sr * std::sin(th), cz));
+                }
+            }
+            for (int j = 0; j < nrings; j++)
+                for (int i = 0; i < nu; i++) {
+                    int a = base + j * (nu + 1) + i, b = a + nu + 1;
+                    T.push_back(ChVector3i(a, b, b + 1));
+                    T.push_back(ChVector3i(a, b + 1, a + 1));
+                }
+        } else if (auto cn = std::dynamic_pointer_cast<ChVisualShapeCone>(sh)) {
+            double r = cn->GetRadius(), hh = cn->GetHeight() / 2;
+            const int n = 32;
+            for (int i = 0; i < n; i++) {
+                double a = CH_2PI * i / n;
+                add(ChVector3d(r * std::cos(a), r * std::sin(a), -hh));
+            }
+            int apex = base + n;
+            int bctr = base + n + 1;
+            add(ChVector3d(0, 0, hh));
+            add(ChVector3d(0, 0, -hh));
+            for (int i = 0; i < n; i++) {
+                int a0 = base + i, b0 = base + ((i + 1) % n);
+                T.push_back(ChVector3i(a0, b0, apex));
+                T.push_back(ChVector3i(bctr, b0, a0));
+            }
         } else if (auto sp = std::dynamic_pointer_cast<ChVisualShapeSphere>(sh)) {
             double r = sp->GetRadius();
             ChVector3d ax(r, r, r);
@@ -7362,6 +8665,26 @@ int omp_particles_add(OmpSys* s, int n, const double lo[3], const double hi[3], 
     OMP_CATCH(-1)
 }
 
+int omp_particles_add_positions(OmpSys* s, int n, const double* positions, double radius, double density, double friction,
+                                double young, double rolling, double spinning) {
+    OMP_TRY
+    auto c = chrono_types::make_shared<ChParticleCloud>();
+    double m = density * 4.0 / 3.0 * CH_PI * radius * radius * radius;
+    c->SetMass(m);
+    c->SetInertiaXX(ChVector3d(1, 1, 1) * (0.4 * m * radius * radius));
+    auto mat = s->Mat(friction, 0.2, young, rolling, spinning);
+    c->AddCollisionShape(chrono_types::make_shared<ChCollisionShapeSphere>(mat, radius));
+    c->EnableCollision(true);
+    for (int i = 0; i < n; i++) {
+        ChVector3d q(positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]);
+        c->AddParticle(ChCoordsys<>(q, QUNIT));
+    }
+    s->sys.Add(c);
+    s->clouds.push_back(c);
+    return (int)s->clouds.size() - 1;
+    OMP_CATCH(-1)
+}
+
 int omp_particles_get(OmpSys* s, int cloud, double* out, int max) {
     if (cloud < 0 || cloud >= (int)s->clouds.size())
         return 0;
@@ -7374,6 +8697,35 @@ int omp_particles_get(OmpSys* s, int cloud, double* out, int max) {
         out[3 * i + 2] = p.z();
     }
     return n;
+}
+
+int omp_particles_get_vel(OmpSys* s, int cloud, double* out, int max) {
+    if (cloud < 0 || cloud >= (int)s->clouds.size())
+        return 0;
+    auto& c = s->clouds[cloud];
+    int n = std::min((int)c->GetNumParticles(), max);
+    for (int i = 0; i < n; i++) {
+        auto v = c->Particle(i).GetPosDt();
+        out[3 * i] = v.x();
+        out[3 * i + 1] = v.y();
+        out[3 * i + 2] = v.z();
+    }
+    return n;
+}
+
+int omp_particles_set_forces(OmpSys* s, int cloud, const double* forces, int n) {
+    if (cloud < 0 || cloud >= (int)s->clouds.size())
+        return 0;
+    auto& c = s->clouds[cloud];
+    int count = (int)c->GetNumParticles();
+    int k = std::min(count, std::max(0, n));
+    for (int i = 0; i < k; i++) {
+        static_cast<ChParticle&>(c->Particle(i)).UserForce = ChVector3d(forces[3 * i], forces[3 * i + 1], forces[3 * i + 2]);
+    }
+    for (int i = k; i < count; i++) {
+        static_cast<ChParticle&>(c->Particle(i)).UserForce = ChVector3d(0, 0, 0);
+    }
+    return k;
 }
 
 int omp_body_inertia_add(OmpSys* s, int body, const double offset[3], double mass, const double ixx[3], const double ixy[3]) {

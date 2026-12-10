@@ -46,7 +46,7 @@ fn owner_of(c: &crate::model::Component, interface: &str) -> Option<Owner> {
     };
     Some(match c.kind.as_str() {
         "ground" | "conveyor" => Owner::Ground,
-        "body" | "floor" => Owner::Body,
+        "body" | "floor" | "heightfield" => Owner::Body,
         "shaft" | "shaft_ground" => Owner::Shaft,
         k if crate::vehicle::is_vehicle(k) => {
             if interface == "chassis" { Owner::Body } else { Owner::Vehicle }
@@ -154,7 +154,7 @@ fn immovable_end(p: &Project, n: &Net, c: &crate::model::Component, interface: &
         let Some(o) = p.comp(*cid) else { continue };
         let fixed = match owner_of(o, pn) {
             Some(Owner::Ground) => Some(None),
-            Some(Owner::Body) if o.kind == "floor" || (o.kind == "body" && flag(o, "fixed")) => Some(Some(o.name.clone())),
+            Some(Owner::Body) if o.kind == "floor" || ((o.kind == "body" || o.kind == "heightfield") && flag(o, "fixed")) => Some(Some(o.name.clone())),
             _ => None,
         };
         match fixed {
@@ -213,7 +213,7 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
                 Some(&g) if n.members[g].len() > 1 => {
                     for (cid, pn) in &n.members[g] {
                         let Some(cc) = p.comp(*cid) else { continue };
-                        if cc.kind == "floor" || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
+                        if cc.kind == "floor" || (cc.kind == "heightfield" && flag(cc, "fixed")) || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
                             to_ground = true;
                         } else if *cid != c.id && is_part(cc) && owner_of(cc, pn).is_some() {
                             parts.push(*cid);
@@ -268,7 +268,7 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
             if !library::interfaces_of(cc).iter().any(|pd| pd.name == *pn && pd.domain == Domain::Mech) {
                 continue;
             }
-            if cc.kind == "floor" || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
+            if cc.kind == "floor" || (cc.kind == "heightfield" && flag(cc, "fixed")) || matches!(owner_of(cc, pn), Some(Owner::Ground)) {
                 to_ground = true;
             } else if is_part(cc) && owner_of(cc, pn).is_some() && !parts.contains(cid) {
                 parts.push(*cid);
@@ -425,6 +425,56 @@ fn asset_extents_2d_3d(
         GeomDim::D1 => return None,
     };
     out.iter().all(|x| x.is_finite() && *x > 0.0).then_some(out)
+}
+
+/// Characteristic half-extent or radius [m] of a rigid contact body, floor, or particle group,
+/// used to catch unphysical rolling/spinning friction lever arms (Chrono units: length [m]).
+fn contact_characteristic_half_extent(
+    p: &Project,
+    c: &crate::model::Component,
+    env: &crate::geom::ParamEnv,
+) -> Option<f64> {
+    match c.kind.as_str() {
+        "particle_cloud" | "granular" => num(c, "radius").filter(|r| r.is_finite() && *r > 0.0),
+        "body" | "floor" => {
+            if c.kind == "body" {
+                let sh = choice(c, "shape");
+                if sh == "Capsule" {
+                    return num(c, "radius").filter(|r| r.is_finite() && *r > 0.0);
+                }
+                if sh == "Cone" {
+                    let r = num(c, "radius").filter(|v| v.is_finite() && *v > 0.0)?;
+                    let h = num(c, "height").filter(|v| v.is_finite() && *v > 0.0)?;
+                    return Some(r.min(0.5 * h));
+                }
+            }
+            let asset = c.geom.as_ref().and_then(|g| p.geometry(g.asset_id))?;
+            let half = if let Ok(Some(prim)) = asset.single_primitive(env) {
+                match prim {
+                    crate::geom::eval::EvaluatedPrimitive::Box { size, .. } => 0.5 * size[0].min(size[1]).min(size[2]),
+                    crate::geom::eval::EvaluatedPrimitive::Sphere { radius, .. } => radius,
+                    crate::geom::eval::EvaluatedPrimitive::Cylinder { a, b, radius } => {
+                        radius.min(0.5 * crate::fe::geom::dist(a, b))
+                    }
+                    crate::geom::eval::EvaluatedPrimitive::Ellipsoid { semi, .. } => semi[0].min(semi[1]).min(semi[2]),
+                    crate::geom::eval::EvaluatedPrimitive::Rect { size, .. } => 0.5 * size[0].min(size[1]),
+                    crate::geom::eval::EvaluatedPrimitive::Circle { radius, .. } => radius,
+                    crate::geom::eval::EvaluatedPrimitive::PointsCsv { .. } => return None,
+                }
+            } else {
+                let exts = asset_extents_2d_3d(asset, env, None)?;
+                0.5 * exts.into_iter().fold(f64::INFINITY, f64::min)
+            };
+            // 2D floors are extruded to a 0.2 m slab during assembly (half-thickness 0.1 m)
+            let half = if c.kind == "floor" && asset.dim == crate::geom::GeomDim::D2 {
+                half.min(0.1)
+            } else {
+                half
+            };
+            (half.is_finite() && half > 0.0).then_some(half)
+        }
+        _ => None,
+    }
 }
 
 fn mesh_quad4_distortion(mesh: &crate::fe::Mesh) -> Option<(f64, f64, f64)> {
@@ -658,24 +708,37 @@ fn explicit_integration_checks(p: &Project, out: &mut Vec<Issue>) {
     }
 
     // (b), (c) FE parts: step against the stable-step estimate, stiffness-proportional damping
-    if st.dt > 0.0 {
+    let eff_mech_dt = if st.substeps.mech_dt > 0.0 && st.substeps.mech_dt < st.dt {
+        st.substeps.mech_dt
+    } else {
+        st.dt
+    };
+    if eff_mech_dt > 0.0 {
         for c in p.components.iter().filter(|c| is_fe(c)) {
-            let Some(e) = explicit_fe_estimate(p, c) else { continue };
+            let Some(e) = explicit_fe_estimate(p, c) else {
+                if eff_mech_dt > 5e-3 + 1e-9 {
+                    warn(Some(c.id), format!(
+                        "explicit integration with mechanics step dt = {} s is very coarse for FE parts and will likely diverge; use 'HHT-α' or set a smaller 'Time step' / 'Per-physics time steps → Mechanics / Contact / DEM'",
+                        fmt(eff_mech_dt)
+                    ));
+                }
+                continue;
+            };
             let id = Some(c.id);
             match e.dt0 {
                 Some(dt0) => {
                     let (h, w) = (e.h.unwrap_or(0.0), e.wave.unwrap_or(0.0));
-                    if st.dt > dt0 {
+                    if eff_mech_dt > dt0 {
                         warn(id, format!(
-                            "the step dt = {} s is above the estimated explicit stability limit ≈ {} s of this FE part ({}; smallest element h = {} m, wave speed {} m/s): the explicit run will probably diverge. Use dt ≲ {} s, a coarser mesh or a softer / heavier material (the estimate is approximate: keep a margin)",
-                            fmt(st.dt), fmt(dt0), e.rule, fmt(h), fmt(w), fmt(0.8 * dt0)
+                            "the step dt = {} s is above the estimated explicit stability limit ≈ {} s of this FE part ({}; smallest element h = {} m, wave speed {} m/s): the explicit run will probably diverge. Use dt ≲ {} s (or 'Per-physics time steps → Mechanics / Contact / DEM'), a coarser mesh or a softer / heavier material (the estimate is approximate: keep a margin)",
+                            fmt(eff_mech_dt), fmt(dt0), e.rule, fmt(h), fmt(w), fmt(0.8 * dt0)
                         ));
                     } else if e.beta > 0.0 {
                         let dtd = damped_stable_step(dt0, e.beta);
-                        if st.dt > dtd {
+                        if eff_mech_dt > dtd {
                             warn(id, format!(
                                 "stiffness-proportional damping β = {} s (Rayleigh β / ANCF damping) limits the explicit step of this FE part to ≈ {} s (undamped limit ≈ {} s, damped limit (2/ω)(√(1+ζ²)−ζ) with ζ = β·ω/2): dt = {} s will probably diverge. Set β = 0 for explicit runs (or use a step ≲ {} s)",
-                                fmt(e.beta), fmt(dtd), fmt(dt0), fmt(st.dt), fmt(0.8 * dtd)
+                                fmt(e.beta), fmt(dtd), fmt(dt0), fmt(eff_mech_dt), fmt(0.8 * dtd)
                             ));
                         }
                     }
@@ -686,7 +749,14 @@ fn explicit_integration_checks(p: &Project, out: &mut Vec<Issue>) {
                         fmt(e.beta)
                     ));
                 }
-                None => {}
+                None => {
+                    if eff_mech_dt > 5e-3 + 1e-9 {
+                        warn(id, format!(
+                            "explicit integration with mechanics step dt = {} s is very coarse for FE parts and will likely diverge; use 'HHT-α' or set a smaller 'Time step' / 'Per-physics time steps → Mechanics / Contact / DEM'",
+                            fmt(eff_mech_dt)
+                        ));
+                    }
+                }
             }
         }
     }
@@ -740,12 +810,12 @@ fn explicit_integration_checks(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             match m_min {
-                Some((m, part)) if st.dt > 0.0 => {
-                    let bound = 4.0 * m / (st.dt * st.dt);
+                Some((m, part)) if eff_mech_dt > 0.0 => {
+                    let bound = 4.0 * m / (eff_mech_dt * eff_mech_dt);
                     if ck > bound {
                         warn(None, format!(
                             "Run Setup → diagonal mass lumping: the penalty stiffness ck = {} N/m is above the explicit stability limit 4·m/dt² ≈ {} N/m of the lightest constrained mass ({} kg, {part}) at dt = {} s, so the penalty constraints ({}) will probably diverge. Rotational rows act with ck/4 N·m/rad on far smaller inertias and need a still smaller ck, while ck must stay ≫ the stiffness it holds. Lower ck or the step",
-                            fmt(ck), fmt(bound), fmt(m), fmt(st.dt), names(&who)
+                            fmt(ck), fmt(bound), fmt(m), fmt(eff_mech_dt), names(&who)
                         ));
                     }
                 }
@@ -855,11 +925,12 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                 continue;
             }
             let is_mp = ph.contains("multiphysics");
-            let is_linear_no_eas = info.code == 40 || info.code == 42 || info.code == 46;
+            // Multiphysics Hexa 8 (ChFieldElementHexahedron8) uses Q1P0 mean-dilatation integration against volumetric locking.
+            let is_linear_no_eas = info.code == 40 || (!is_mp && info.code == 42) || info.code == 46;
             if is_linear_no_eas && let Some(nu) = num(c, "nu") && nu >= 0.45 && nu < 0.5 {
                 let k_over_g = 2.0 * (1.0 + nu) / (3.0 * (1.0 - 2.0 * nu));
                 let fix = if is_mp {
-                    "use 'Hexa 8 (corotational)' with a finer mesh (or lower ν slightly if mild compressibility is acceptable)"
+                    "switch to 'Hexa 8 (corotational)' (uses mean-dilatation integration against volumetric locking)"
                 } else {
                     "switch to quadratic 'Tetra 10 (corotational)' / 'Hexa 20 (corotational)', or 'Hexa ANCF 3813' (9-parameter EAS on box geometry)"
                 };
@@ -944,7 +1015,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
             warn(
                 out,
                 None,
-                "Run Setup: Newmark (γ = 0.5, β = 0.25) has zero numerical damping at high frequencies (ρ_∞ = 1): unresolved FEA mesh modes and contact impacts can ring indefinitely with spurious acceleration and force oscillations. Choose 'HHT-α' (α = −0.2, second-order with high-frequency damping) in Run Setup, or add small Rayleigh stiffness damping β".into(),
+                "Run Setup: Newmark (γ = 0.6, β = 0.32) is first-order accurate (γ > 0.5) and introduces moderate low-frequency amplitude damping with limited high-frequency dissipation (ρ_∞ ≈ 0.83), so unresolved FEA mesh modes and contact impacts can still ring while resolved vibrations slowly decay. Choose 'HHT-α' (α = −0.2, second-order with stronger high-frequency damping) in Run Setup, or add small Rayleigh stiffness damping β".into(),
             );
         }
         if st.integrator != crate::model::Integrator::EulerImplicitLinearized && !linearized_forced {
@@ -987,7 +1058,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
         if st.contact_method == crate::model::ContactMethod::Smc && st.stiff_contact && eff_euler {
             let elastic_impact = p.components.iter().any(|c| {
                 let is_collider = (c.kind == "body" && flag(c, "collide"))
-                    || matches!(c.kind.as_str(), "floor" | "particle_cloud" | "granular");
+                    || matches!(c.kind.as_str(), "floor" | "heightfield" | "particle_cloud" | "granular");
                 let fe_collider = matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid") && choice(c, "contact") != "None";
                 (is_collider && num(c, "restitution").is_some_and(|e| e >= 0.5))
                     || (fe_collider && num(c, "contact_restitution").is_some_and(|e| e >= 0.5))
@@ -1021,10 +1092,16 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
         }
         // Undersampled harmonic or pulse mechanical excitations
         if st.dt > 0.0 {
+            let eff_mech_dt = if st.substeps.mech_dt > 0.0 && st.substeps.mech_dt < st.dt {
+                st.substeps.mech_dt
+            } else {
+                st.dt
+            };
             for c in &p.components {
                 if crate::circuit::is_circuit(&c.kind)
                     || crate::gas::is_gas(&c.kind)
                     || crate::cfd::defs::is_cfd(&c.kind)
+                    || crate::sph::is_sph(&c.kind)
                     || crate::thermal_net::is_thermal(&c.kind)
                     || crate::chem::is_chem(&c.kind)
                     || crate::acoustics1d::is_acoustics1d(&c.kind)
@@ -1068,6 +1145,338 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                             }
                         }
                         _ => {}
+                    }
+                }
+            }
+            // Physics-based Run Setup timestepping warnings (respecting Per-physics time steps)
+            let mut warned_dem_dt = false;
+            let has_dem = p.components.iter().any(|c| matches!(c.kind.as_str(), "particle_cloud" | "granular"));
+            if has_dem {
+                let r_min = p
+                    .components
+                    .iter()
+                    .filter(|c| matches!(c.kind.as_str(), "particle_cloud" | "granular"))
+                    .filter_map(|c| num(c, "radius").filter(|r| r.is_finite() && *r > 0.0))
+                    .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |x| x.min(r))));
+                let dem_lim = if st.contact_method == crate::model::ContactMethod::Nsc {
+                    0.01 + 1e-9
+                } else {
+                    5e-3 + 1e-9
+                };
+                let gravity_tunnel = eff_mech_dt > 5e-3 + 1e-9
+                    && r_min.is_some_and(|r| 0.5 * 9.81 * eff_mech_dt * eff_mech_dt > 0.25 * r);
+                if eff_mech_dt > dem_lim || gravity_tunnel {
+                    warned_dem_dt = true;
+                    warn(
+                        out,
+                        None,
+                        format!(
+                            "Run Setup: effective mechanics time step ({} s) is large for DEM / granular particle collisions (particles can tunnel through surfaces or bounce unstably); lower 'Time step' (typically ≤ 1–2 ms) or set 'Per-physics time steps → Mechanics / Contact / DEM' (e.g. 0.001 s) to sub-step collisions without slowing down CFD or other physics",
+                            crate::model::fmt_num(eff_mech_dt)
+                        ),
+                    );
+                }
+            }
+            if !warned_dem_dt {
+                let contact_count = p
+                    .components
+                    .iter()
+                    .filter(|c| {
+                        (c.kind == "body" && flag(c, "collide"))
+                            || matches!(c.kind.as_str(), "floor" | "heightfield" | "conveyor")
+                            || (matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid") && choice(c, "contact") != "None")
+                    })
+                    .count();
+                let contact_lim = match st.contact_method {
+                    crate::model::ContactMethod::Nsc => 0.02 + 1e-9,
+                    crate::model::ContactMethod::Smc => {
+                        if st.stiff_contact { 0.01 + 1e-9 } else { 5e-3 + 1e-9 }
+                    }
+                };
+                if contact_count >= 2 && eff_mech_dt > contact_lim {
+                    warn(
+                        out,
+                        None,
+                        format!(
+                            "Run Setup: effective mechanics time step ({} s) is large for {} contact ({contact_count} contact-enabled parts), which can cause interpenetration, tunneling or unphysical bounce; lower 'Time step' or set 'Per-physics time steps → Mechanics / Contact / DEM'",
+                            crate::model::fmt_num(eff_mech_dt),
+                            if st.contact_method == crate::model::ContactMethod::Nsc { "NSC" } else { "SMC" }
+                        ),
+                    );
+                }
+            }
+            for c in p.components.iter().filter(|c| c.kind == "motor_rot" && choice(c, "mode") == "Speed") {
+                let fn_spec = match c.params.get("fn") {
+                    Some(Value::Func(spec)) => Some(spec),
+                    None => library::def(&c.kind).and_then(|d| d.param("fn")).and_then(|d| match &d.default {
+                        Value::Func(spec) => Some(spec),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(crate::model::FnSpec::Const { v }) = fn_spec
+                    && v.is_finite()
+                    && v.abs() * eff_mech_dt > 1.0
+                {
+                    let step_rad = v.abs() * eff_mech_dt;
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "rotational motor turns {:.0}° ({:.2} rad) per mechanics step at |ω| = {} rad/s and dt = {} s (> 57°/step); use a smaller 'Time step' (≤ 10–15°/step) or set 'Per-physics time steps → Mechanics / Contact / DEM'",
+                            step_rad.to_degrees(),
+                            step_rad,
+                            crate::model::fmt_num(v.abs()),
+                            crate::model::fmt_num(eff_mech_dt)
+                        ),
+                    );
+                }
+            }
+            if st.t_end > 0.0 && st.t_end / st.dt < 5.0 {
+                warn(
+                    out,
+                    None,
+                    format!(
+                        "Run Setup: fewer than 5 time steps cover the transient (t_end / dt = {:.1} with t_end = {} s, dt = {} s); reduce 'Time step' or increase 'End time'",
+                        st.t_end / st.dt,
+                        crate::model::fmt_num(st.t_end),
+                        crate::model::fmt_num(st.dt)
+                    ),
+                );
+            }
+            if st.substeps.cfd_dt > 0.0 && st.out_dt > 0.0 && st.substeps.cfd_dt > st.out_dt * 2.0 {
+                warn(
+                    out,
+                    None,
+                    format!(
+                        "Run Setup → Per-physics time steps: CFD time step ({} s) is more than 2× the output interval ({} s), so fluid fields will appear stepped between CFD exchanges",
+                        crate::model::fmt_num(st.substeps.cfd_dt),
+                        crate::model::fmt_num(st.out_dt)
+                    ),
+                );
+            }
+            let eff_dt = |sub: f64| if sub > 0.0 { sub } else { st.dt };
+            let eff_cfd_dt = eff_dt(st.substeps.cfd_dt);
+            let eff_gas_dt = eff_dt(st.substeps.gas_dt);
+            let eff_hyd_dt = eff_dt(st.substeps.hyd_dt);
+            let eff_mag_dt = eff_dt(st.substeps.mag_dt);
+            let eff_ctl_dt = eff_dt(st.substeps.control_dt);
+            // A.1 Vehicles (wheeled tire models ≤ 5 ms, tracked shoes ≤ 2 ms)
+            let has_tracked = p.components.iter().any(|c| c.kind == "vehicle_tracked");
+            let has_wheeled = p.components.iter().any(|c| matches!(c.kind.as_str(), "vehicle_wheeled" | "vehicle_custom" | "vehicle_json"));
+            if has_tracked && eff_mech_dt > 2e-3 + 1e-9 {
+                warn(
+                    out,
+                    None,
+                    format!(
+                        "Run Setup: effective mechanics time step ({} s) is large for a tracked vehicle (recommended ≤ 2 ms for track-shoe contact and driveline stability); lower 'Time step' or set 'Per-physics time steps → Mechanics / Contact / DEM'",
+                        crate::model::fmt_num(eff_mech_dt)
+                    ),
+                );
+            } else if has_wheeled && eff_mech_dt > 5e-3 + 1e-9 {
+                warn(
+                    out,
+                    None,
+                    format!(
+                        "Run Setup: effective mechanics time step ({} s) is large for a wheeled vehicle tire model (recommended ≤ 5 ms for tire slip and suspension stability); lower 'Time step' or set 'Per-physics time steps → Mechanics / Contact / DEM'",
+                        crate::model::fmt_num(eff_mech_dt)
+                    ),
+                );
+            }
+            // A.3 Electrical circuit switching resolution & sampled-data controller stepping
+            // (fixed cs.step > 0 vs fsw/freq and BackwardEuler/Trapezoidal are already checked in circuit::link::validate)
+            let cs = &st.circuit;
+            if !cs.adaptive && cs.step == 0.0 && cs.sw_points < 5.0 {
+                let has_sw_conv = p.components.iter().any(|c| {
+                    c.kind == "el_pwm"
+                        || (matches!(c.kind.as_str(), "el_half_bridge" | "el_hbridge" | "el_inverter3")
+                            && choice(c, "model").starts_with("Switching"))
+                });
+                if has_sw_conv {
+                    warn(
+                        out,
+                        None,
+                        format!(
+                            "Run Setup → Electrical circuits: 'Steps per switching period' ({}) is below 5 with adaptive stepping off, which aliases switching ripple and duty cycle; raise it to ≥ 20 or enable 'Adaptive circuit step'",
+                            crate::model::fmt_num(cs.sw_points)
+                        ),
+                    );
+                }
+            }
+            if !cs.adaptive && cs.step > 0.0 {
+                for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl")) {
+                    if let Some(ts) = num(c, "ts").filter(|t| *t > 0.0)
+                        && cs.step > 0.5 * ts
+                    {
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "fixed circuit step ({} s) under-resolves controller sampling period ts = {} s; enable 'Adaptive circuit step' or set a smaller 'Circuit step' in Run Setup → Circuit",
+                                crate::model::fmt_sci(cs.step),
+                                crate::model::fmt_sci(ts)
+                            ),
+                        );
+                    }
+                }
+            }
+            // A.4 1D Gas Dynamics: high-speed engine cylinder crank-angle resolution
+            for c in p.components.iter().filter(|c| c.kind == "gas_cylinder") {
+                if let Some(rpm) = num(c, "rpm").filter(|r| r.is_finite() && *r > 0.0)
+                    && eff_gas_dt * rpm / 60.0 > 0.1
+                {
+                    let deg = eff_gas_dt * rpm * 6.0;
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "gas time step ({} s) spans {:.0}° of crank angle at {} rpm (> 36°/step), under-resolving valve events and combustion; lower 'Time step' or set 'Per-physics time steps → Gas dynamics'",
+                            crate::model::fmt_num(eff_gas_dt),
+                            deg,
+                            crate::model::fmt_num(rpm)
+                        ),
+                    );
+                }
+            }
+            // A.5 Hydraulics / Water Hammer: wave pipe step resolution
+            for c in p.components.iter().filter(|c| c.kind == "hyd_pipe" && choice(c, "mode") == crate::hyd::defs::PIPE_MODES[1]) {
+                if eff_hyd_dt > 0.05 + 1e-9 {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "hydraulics time step ({} s) is coarse for method-of-characteristics water-hammer wave propagation; lower 'Time step' or set 'Per-physics time steps → Hydraulics'",
+                            crate::model::fmt_num(eff_hyd_dt)
+                        ),
+                    );
+                }
+            }
+            // A.6 CFD strong coupling vs cfd_dt & resolved rotor angular step
+            if st.substeps.cfd_dt > 0.0
+                && p.components.iter().any(|c| c.kind == "cfd_domain" && num(c, "fsi_iter").is_some_and(|v| v > 1.0))
+            {
+                warn(
+                    out,
+                    None,
+                    "Run Setup → Per-physics time steps: strong FSI coupling (fsi_iter > 1) always exchanges at the macro Study time step, so 'CFD exchange' is ignored".into(),
+                );
+            }
+            for c in p.components.iter().filter(|c| c.kind == "cfd_rotor" && !choice(c, "model").starts_with("Actuator disk")) {
+                let shaft_wired = p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "shaft") || (x.b.comp == c.id && x.b.interface == "shaft"));
+                if shaft_wired {
+                    if let Some(rpm) = num(c, "rpm_max").filter(|r| r.is_finite() && *r > 0.0)
+                        && rpm / 60.0 * eff_cfd_dt > 0.25
+                    {
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "resolved rotor turns {:.0}° per CFD exchange step ({} s at {} rpm): shaft torque/speed exchange is coarse; lower 'Time step' or set 'Per-physics time steps → CFD exchange'",
+                                rpm * 6.0 * eff_cfd_dt,
+                                crate::model::fmt_num(eff_cfd_dt),
+                                crate::model::fmt_num(rpm)
+                            ),
+                        );
+                    }
+                } else {
+                    let rpm_spec = match c.params.get("rpm") {
+                        Some(Value::Func(spec)) => Some(spec),
+                        None => library::def(&c.kind).and_then(|d| d.param("rpm")).and_then(|d| match &d.default {
+                            Value::Func(spec) => Some(spec),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(crate::model::FnSpec::Const { v }) = rpm_spec
+                        && v.is_finite()
+                        && v.abs() / 60.0 * eff_cfd_dt > 0.5
+                    {
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "resolved rotor turns {:.0}° per CFD exchange step ({} s at {} rpm): lower 'Time step' or set 'Per-physics time steps → CFD exchange'",
+                                v.abs() * 6.0 * eff_cfd_dt,
+                                crate::model::fmt_num(eff_cfd_dt),
+                                crate::model::fmt_num(v.abs())
+                            ),
+                        );
+                    }
+                }
+            }
+            // A.7 Control blocks (ctl_filter, ctl_delay, ctl_pll)
+            for c in &p.components {
+                match c.kind.as_str() {
+                    "ctl_filter" if matches!(choice(c, "filter_type").as_str(), "1st-order LP" | "1st-order HP") => {
+                        if let Some(tau) = num(c, "tau").filter(|t| t.is_finite() && *t > 0.0)
+                            && eff_ctl_dt > 0.5 * tau
+                        {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "control sample step ({} s) exceeds 0.5·τ (τ = {} s), under-resolving the filter dynamics; lower 'Time step' or set 'Per-physics time steps → Control blocks'",
+                                    crate::model::fmt_num(eff_ctl_dt),
+                                    crate::model::fmt_num(tau)
+                                ),
+                            );
+                        }
+                    }
+                    "ctl_delay" => {
+                        if let Some(tau) = num(c, "tau").filter(|t| t.is_finite() && *t > 0.0)
+                            && eff_ctl_dt > tau
+                        {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "control sample step ({} s) exceeds the transport delay τ = {} s; lower 'Time step' or set 'Per-physics time steps → Control blocks'",
+                                    crate::model::fmt_num(eff_ctl_dt),
+                                    crate::model::fmt_num(tau)
+                                ),
+                            );
+                        }
+                    }
+                    "ctl_pll" => {
+                        if let Some(f_nom) = num(c, "f_nom").filter(|f| f.is_finite() && *f > 0.0)
+                            && eff_ctl_dt * f_nom > 0.2
+                        {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "control sample step ({} s) gives fewer than 5 samples per {} Hz AC cycle for the SRF-PLL (aliasing); lower 'Time step' or set 'Per-physics time steps → Control blocks'",
+                                    crate::model::fmt_num(eff_ctl_dt),
+                                    crate::model::fmt_num(f_nom)
+                                ),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A.8 Magnetics (mag_domain_* AC transient sinusoidal excitation)
+            let has_mag_dom = p.components.iter().any(|c| matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d"));
+            if has_mag_dom {
+                for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "mag_mmf" | "mag_winding")) {
+                    for key in ["i_src", "mmf"] {
+                        if let Some(Value::Func(crate::model::FnSpec::Sine { amp, freq, .. })) = c.params.get(key)
+                            && *freq > 0.0
+                            && amp.abs() > 0.0
+                            && freq * eff_mag_dt > 0.15
+                        {
+                            warn(
+                                out,
+                                Some(c.id),
+                                format!(
+                                    "magnetics time step ({} s) gives only {:.1} steps per {} Hz electrical cycle (< 7 steps/cycle); lower 'Time step' or set 'Per-physics time steps → Magnetics'",
+                                    crate::model::fmt_num(eff_mag_dt),
+                                    1.0 / (freq * eff_mag_dt),
+                                    crate::model::fmt_num(*freq)
+                                ),
+                            );
+                            break;
+                        }
                     }
                 }
             }
@@ -1125,6 +1534,11 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
 
     // 3. Peridynamics explicit CFL time-step limit
     if st.kind == StudyKind::Transient && st.dt > 0.0 {
+        let eff_mech_dt = if st.substeps.mech_dt > 0.0 && st.substeps.mech_dt < st.dt {
+            st.substeps.mech_dt
+        } else {
+            st.dt
+        };
         let q_env = first_case;
         for c in p.components.iter().filter(|c| c.kind == "peri_solid") {
             let mat = choice(c, "material");
@@ -1138,13 +1552,13 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                 {
                     let c_sound = pstiff.sqrt();
                     let h_lim = 0.4 * spacing / c_sound;
-                    if st.dt > h_lim {
+                    if eff_mech_dt > h_lim {
                         warn(
                             out,
                             Some(c.id),
                             format!(
-                                "explicit peridynamic liquid step dt = {} s exceeds the acoustic CFL stability limit 0.4·spacing/√pstiff ≈ {} s (c = {:.1} m/s, spacing = {} m), risking numerical blow-up or artificial pressure oscillations; use dt ≤ {} s, a larger particle spacing, or a smaller pressure stiffness",
-                                crate::model::fmt_num(st.dt),
+                                "explicit peridynamic liquid step dt = {} s exceeds the acoustic CFL stability limit 0.4·spacing/√pstiff ≈ {} s (c = {:.1} m/s, spacing = {} m), risking numerical blow-up or artificial pressure oscillations; use dt ≤ {} s (or 'Per-physics time steps → Mechanics / Contact / DEM'), a larger particle spacing, or a smaller pressure stiffness",
+                                crate::model::fmt_num(eff_mech_dt),
                                 crate::model::fmt_sci(h_lim),
                                 c_sound,
                                 crate::model::fmt_num(spacing),
@@ -1165,14 +1579,38 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                 {
                     let c_p = (e * (1.0 - nu) / (rho * (1.0 + nu) * (1.0 - 2.0 * nu))).sqrt();
                     let h_lim = 0.8 * spacing / c_p;
-                    if st.dt > h_lim {
+                    if eff_mech_dt > h_lim {
                         let h_rec = 0.5 * spacing / c_p;
                         warn(
                             out,
                             Some(c.id),
                             format!(
-                                "explicit peridynamic solid step dt = {} s exceeds the P-wave lattice CFL limit (~0.8·spacing/c_P ≈ {} s, c_P ≈ {:.0} m/s, spacing = {} m), which causes numerical instability; use dt ≤ {} s, larger particle spacing, softer modulus, or 'Bond-based implicit (ChMatterPeriBBimplicit)'",
-                                crate::model::fmt_num(st.dt),
+                                "explicit peridynamic solid step dt = {} s exceeds the P-wave lattice CFL limit (~0.8·spacing/c_P ≈ {} s, c_P ≈ {:.0} m/s, spacing = {} m), which causes numerical instability; use dt ≤ {} s (or 'Per-physics time steps → Mechanics / Contact / DEM'), larger particle spacing, softer modulus, or 'Bond-based implicit (ChMatterPeriBBimplicit)'",
+                                crate::model::fmt_num(eff_mech_dt),
+                                crate::model::fmt_sci(h_lim),
+                                c_p,
+                                crate::model::fmt_num(spacing),
+                                crate::model::fmt_sci(h_rec)
+                            ),
+                        );
+                    }
+                }
+            } else if mat.starts_with("Springs") || mat.starts_with("Breakable springs") {
+                if let (Some(rho), Ok(k_bond)) = (rho, q.num("k"))
+                    && k_bond > 0.0
+                {
+                    // For a cubic lattice with 18-neighbor horizon (~1.6·spacing), C11 = 3·k/spacing
+                    // gives P-wave speed c_P = sqrt(C11 / rho) = sqrt(3·k / (rho·spacing)).
+                    let c_p = (3.0 * k_bond / (rho * spacing)).sqrt();
+                    let h_lim = 0.8 * spacing / c_p;
+                    if eff_mech_dt > h_lim {
+                        let h_rec = 0.5 * spacing / c_p;
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "explicit peridynamic springs step dt = {} s exceeds the P-wave lattice CFL limit (~0.8·spacing/c_P ≈ {} s, c_P ≈ {:.0} m/s, spacing = {} m), which causes numerical instability; use dt ≤ {} s (or 'Per-physics time steps → Mechanics / Contact / DEM'), larger particle spacing, or softer bond stiffness k",
+                                crate::model::fmt_num(eff_mech_dt),
                                 crate::model::fmt_sci(h_lim),
                                 c_p,
                                 crate::model::fmt_num(spacing),
@@ -1557,7 +1995,10 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             let body_only = ["tsda", "rsda", "bushing", "bearing_rolling", "bearing_journal", "gear_3d", "pulley", "screw", "rack_pinion", "hydraulic_actuator", "rev_sph", "rev_trans", "universal", "point_line", "point_plane", "oldham", "rev_prismatic", "align"];
             if body_only.contains(&def.kind) {
                 for interface in [a, b] {
-                    if n.owners(p, c.id, interface).iter().any(|o| matches!(o, Owner::Set { .. })) {
+                    let owners = n.owners(p, c.id, interface);
+                    if owners.iter().any(|o| matches!(o, Owner::Set { .. }))
+                        && !owners.iter().any(|o| matches!(o, Owner::Body | Owner::Ground))
+                    {
                         warn(&mut out, id, format!("'{interface}' acts on FEA nodes through an automatic rigid connector frame"));
                     }
                 }
@@ -1619,7 +2060,11 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             && let Some(Some(part)) = immovable_end(p, &n, c, interface) {
                             warn(&mut out, id, format!("acts on the fixed part '{part}': it has no effect and carries no load (no constraint is created); remove it, or unfix the part."));
                         }
-                        if c.kind == "force" && choice(c, "type") == "Moment" && has(&|o| matches!(o, Owner::Set { .. })) {
+                        if c.kind == "force"
+                            && choice(c, "type") == "Moment"
+                            && has(&|o| matches!(o, Owner::Set { .. }))
+                            && !has(&|o| matches!(o, Owner::Body | Owner::Ground))
+                        {
                             warn(&mut out, id, "moments on FEA nodes act through an automatic rigid connector frame".into());
                         }
                         // a force whose (absolute) application point is left at the world origin while the
@@ -1663,9 +2108,28 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 if !matches!(p.study.kind, StudyKind::Transient | StudyKind::Frequency) {
                     err(&mut out, id, "radiation needs a transient study (the vibration is Fourier transformed) or a frequency-domain study".into());
                 }
+                if n.connected(c.id, "model") {
+                    warn(
+                        &mut out,
+                        id,
+                        "the 'model' interface is wired, but 'Analysis' is 'Radiation of the connected body (rigid or FE solid)' — 'model' is ignored (switch 'Analysis' to 'Acoustic model built on the map' to use it)".into(),
+                    );
+                }
             }
             "wbm_acoustics" if choice(c, "mode").contains("file") && choice(c, "file").is_empty() => err(&mut out, id, "choose a WBM model file".into()),
-            "vehicle_terrain" | "vehicle_driver" if !n.connected(c.id, "vehicle") => err(&mut out, id, "is not connected to a vehicle".into()),
+            "vehicle_terrain" | "vehicle_driver" | "vehicle_metrics" => {
+                if !n.connected(c.id, "vehicle") {
+                    err(&mut out, id, "is not connected to a vehicle".into());
+                } else if let Some(g) = n.group_of.get(&(c.id, "vehicle".to_string())) {
+                    let vehs: HashSet<u32> = n.members[*g]
+                        .iter()
+                        .filter_map(|(cid, _)| p.comp(*cid).filter(|o| crate::vehicle::is_vehicle(&o.kind)).map(|o| o.id))
+                        .collect();
+                    if vehs.len() > 1 {
+                        err(&mut out, id, "is connected to more than one vehicle: use a separate component per vehicle".into());
+                    }
+                }
+            }
             k if crate::vehicle::is_vehicle(k) => {
                 if k == "vehicle_tracked" && choice(c, "model") == "Marder" {
                     if choice(c, "driveline") != "Simple" {
@@ -1701,16 +2165,91 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     err(&mut out, id, "subsystem templates can only be wired to an Assembled Wheeled Vehicle".into());
                 }
             }
-            k if crate::vehicle::is_subsystem(k) && !n.connected(c.id, "vehicle") => err(&mut out, id, "is not connected to an assembled vehicle".into()),
-            "vehicle_metrics" if !n.connected(c.id, "vehicle") => err(&mut out, id, "is not connected to a vehicle".into()),
-            k if crate::wbm_link::is_acoustic(k) && k != "ac_domain" && !n.connected(c.id, "domain") => err(&mut out, id, "is not wired to an Acoustic Fluid Domain".into()),
-            "wbm_acoustics" if choice(c, "mode") == "Acoustic model built on the map" && !n.connected(c.id, "model") => err(&mut out, id, "wire the model interface to an Acoustic Fluid Domain".into()),
+            k if crate::vehicle::is_subsystem(k) => {
+                if !n.connected(c.id, "vehicle") {
+                    err(&mut out, id, "is not connected to an assembled vehicle".into());
+                } else if let Some(g) = n.group_of.get(&(c.id, "vehicle".to_string())) {
+                    let vehs: HashSet<u32> = n.members[*g]
+                        .iter()
+                        .filter_map(|(cid, _)| p.comp(*cid).filter(|o| crate::vehicle::is_vehicle(&o.kind)).map(|o| o.id))
+                        .collect();
+                    if vehs.len() > 1 {
+                        err(&mut out, id, "is connected to more than one vehicle: use a separate component per vehicle".into());
+                    }
+                }
+            }
+            k if crate::wbm_link::is_acoustic(k) && k != "ac_domain" => {
+                if !n.connected(c.id, "domain") {
+                    err(&mut out, id, "is not wired to an Acoustic Fluid Domain".into());
+                }
+                if k == "ac_wall" {
+                    let mut targets: HashSet<(u32, &str)> = HashSet::new();
+                    for con in &p.connections {
+                        if con.a.comp == c.id && con.a.interface == "domain" {
+                            targets.insert((con.b.comp, con.b.interface.as_str()));
+                        } else if con.b.comp == c.id && con.b.interface == "domain" {
+                            targets.insert((con.a.comp, con.a.interface.as_str()));
+                        }
+                    }
+                    if targets.len() > 1 {
+                        err(&mut out, id, "wire each Acoustic Wall to a single boundary/face interface".into());
+                    }
+                }
+            }
+            "wbm_acoustics" if choice(c, "mode") == "Acoustic model built on the map" => {
+                if !n.connected(c.id, "model") {
+                    err(&mut out, id, "wire the model interface to an Acoustic Fluid Domain".into());
+                }
+                if n.connected(c.id, "body") {
+                    warn(
+                        &mut out,
+                        id,
+                        "the 'body' interface is wired, but 'Analysis' is 'Acoustic model built on the map' — 'body' is ignored (switch 'Analysis' to 'Radiation of the connected body (rigid or FE solid)' to use it)".into(),
+                    );
+                }
+                let mut ac_seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                let mut ac_stack: Vec<u32> = vec![];
+                for con in &p.connections {
+                    if con.a.comp == c.id && con.a.interface == "model" {
+                        ac_stack.push(con.b.comp);
+                    }
+                    if con.b.comp == c.id && con.b.interface == "model" {
+                        ac_stack.push(con.a.comp);
+                    }
+                }
+                while let Some(aid) = ac_stack.pop() {
+                    if aid == c.id || !p.comp(aid).is_some_and(|x| crate::wbm_link::is_acoustic(&x.kind)) || !ac_seen.insert(aid) {
+                        continue;
+                    }
+                    for con in &p.connections {
+                        if con.a.comp == aid {
+                            ac_stack.push(con.b.comp);
+                        }
+                        if con.b.comp == aid {
+                            ac_stack.push(con.a.comp);
+                        }
+                    }
+                }
+                let ac_count = |kind: &str| ac_seen.iter().filter(|aid| p.comp(**aid).is_some_and(|x| x.kind == kind)).count();
+                if ac_count("ac_domain") > 1 {
+                    err(&mut out, id, "more than one Acoustic Fluid Domain is wired to this WBM model: use one domain per Acoustics (WBM) analysis".into());
+                }
+                if ac_count("ac_baffle") > 1 {
+                    err(&mut out, id, "more than one Acoustic Baffle is wired to this WBM model: at most one baffle plane is supported per domain".into());
+                }
+                if ac_count("ac_plane_wave") > 1 {
+                    err(&mut out, id, "more than one Plane Wave is wired to this WBM model: at most one incident plane wave is supported per domain".into());
+                }
+            }
             "cfd_rotor" if n.connected(c.id, "acoustic") => {
                 let members: Vec<(&crate::model::Component, &str)> = n.group_of.get(&(c.id, "acoustic".to_string())).map(|g| n.members[*g].iter().filter_map(|(cid, pn)| p.comp(*cid).map(|cc| (cc, pn.as_str()))).collect()).unwrap_or_default();
                 let doms: Vec<&crate::model::Component> = members.iter().filter(|(cc, pn)| cc.kind == "ac_domain" && *pn == "boundaries").map(|(cc, _)| *cc).collect();
                 if doms.is_empty() {
                     err(&mut out, id, "its 'acoustic' interface is wired to something other than the 'boundaries' interface of an Acoustic Fluid Domain".into());
                 } else {
+                    if doms.len() > 1 {
+                        err(&mut out, id, "is wired to more than one Acoustic Fluid Domain".into());
+                    }
                     if doms.iter().any(|d| choice(d, "adim") != "3D") {
                         err(&mut out, id, "radiates in three dimensions: set the dimension of the Acoustic Fluid Domain it is wired to to 3D".into());
                     }
@@ -1724,12 +2263,152 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             }
             _ => {}
         }
+        // Generalized non-owner Domain::Mech multi-part wiring warnings:
+        // (1) Wiring >1 rigid body directly to any non-owner Domain::Mech interface rigidly welds
+        //     them into one assembly (skip cfd_body / cfd_rotor / cfd_domain, handled in cfd::link).
+        // (2) Wiring >1 FE part directly to a single-target mechanical interface (skip intentional
+        //     multi-FE ties/BCs and vibroacoustic_cavity, which emits an error).
+        let skip_body_multi = matches!(c.kind.as_str(), "cfd_body" | "cfd_rotor" | "cfd_domain" | "sph_body" | "sph_domain");
+        let skip_fe_multi = matches!(
+            c.kind.as_str(),
+            "fe_tie"
+                | "node_face_tie"
+                | "fe_rbe2"
+                | "fe_rbe3"
+                | "fixed_support"
+                | "force"
+                | "pressure"
+                | "prescribed_motion"
+                | "temperature_bc"
+                | "heat_flux_bc"
+                | "convection_bc"
+                | "radiation_bc"
+                | "heat_source"
+                | "voltage_bc"
+                | "space_charge"
+                | "surface_charge"
+                | "dielectric_region"
+                | "bolt_pretension"
+                | "beam_sleeve"
+                | "vibroacoustic_cavity"
+        );
+        for iface in &mech_conn {
+            let mut seen_bodies: HashSet<u32> = HashSet::new();
+            let mut body_names: Vec<&str> = Vec::new();
+            let mut seen_fes: HashSet<u32> = HashSet::new();
+            let mut fe_names: Vec<&str> = Vec::new();
+            let check_fe = !skip_fe_multi
+                && matches!(
+                    iface.name.as_str(),
+                    "mount" | "housing" | "rod" | "piston" | "body" | "fe_part" | "at" | "mech"
+                );
+            for con in &p.connections {
+                let peer = if con.a.comp == c.id && con.a.interface == iface.name {
+                    Some(con.b.comp)
+                } else if con.b.comp == c.id && con.b.interface == iface.name {
+                    Some(con.a.comp)
+                } else {
+                    None
+                };
+                if let Some(pid) = peer
+                    && let Some(pc) = p.comp(pid)
+                {
+                    if !skip_body_multi && pc.kind == "body" && seen_bodies.insert(pid) {
+                        body_names.push(pc.name.as_str());
+                    }
+                    if check_fe
+                        && matches!(pc.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")
+                        && seen_fes.insert(pid)
+                    {
+                        fe_names.push(pc.name.as_str());
+                    }
+                }
+            }
+            if body_names.len() > 1 {
+                warn(
+                    &mut out,
+                    id,
+                    format!(
+                        "multiple rigid bodies ({}) are directly wired to '{}': wiring them to the same mechanical interface rigidly welds them into one assembly; if they should move separately or only one should connect here, join them with a joint (e.g. Fixed Joint) and wire only the target body",
+                        body_names.join(", "),
+                        iface.name
+                    ),
+                );
+            }
+            if fe_names.len() > 1 {
+                warn(
+                    &mut out,
+                    id,
+                    format!(
+                        "multiple FE parts ({}) are directly wired to single-target mechanical interface '{}': attach only one target FE part here (use a tie or rigid body if multiple FE parts should share a single connection frame)",
+                        fe_names.join(", "),
+                        iface.name
+                    ),
+                );
+            }
+        }
+        // Generalized non-owner Domain::Shaft >1 shaft warning across all components
+        // (skip el_pmsm / el_induction / el_dc_motor, already warned in circuit::link::validate).
+        if !matches!(c.kind.as_str(), "el_pmsm" | "el_induction" | "el_dc_motor") {
+            for iface in interfaces.iter().filter(|x| !x.owner && x.domain == Domain::Shaft) {
+                let mut seen_shafts: HashSet<u32> = HashSet::new();
+                let mut shaft_names: Vec<&str> = Vec::new();
+                for con in &p.connections {
+                    let peer = if con.a.comp == c.id && con.a.interface == iface.name {
+                        Some((con.b.comp, con.b.interface.as_str()))
+                    } else if con.b.comp == c.id && con.b.interface == iface.name {
+                        Some((con.a.comp, con.a.interface.as_str()))
+                    } else {
+                        None
+                    };
+                    if let Some((pid, piface)) = peer
+                        && let Some(pc) = p.comp(pid)
+                        && owner_of(pc, piface) == Some(Owner::Shaft)
+                        && seen_shafts.insert(pid)
+                    {
+                        shaft_names.push(pc.name.as_str());
+                    }
+                }
+                if shaft_names.len() > 1 {
+                    warn(
+                        &mut out,
+                        id,
+                        format!(
+                            "multiple shafts ({}) are wired to '{}': the connected shafts are rigidly tied together 1:1",
+                            shaft_names.join(", "),
+                            iface.name
+                        ),
+                    );
+                }
+            }
+        }
         // ------------------------------------------------ physical values
-        let pos = |k: &str| num(c, k).map(|v| v > 0.0).unwrap_or(true);
+        let pos = |k: &str| num(c, k).map(|v| v.is_finite() && v > 0.0).unwrap_or(true);
         match c.kind.as_str() {
             "body" => {
                 let mm = choice(c, "mass_mode");
-                let unbound = c.geom.is_none();
+                let sh = choice(c, "shape");
+                let has_builtin_shape = matches!(sh.as_str(), "Capsule" | "Cone");
+                let unbound = c.geom.is_none() && !has_builtin_shape;
+                if has_builtin_shape {
+                    if !pos("radius") {
+                        err(&mut out, id, format!("{sh} radius must be positive"));
+                    }
+                    if sh == "Capsule" {
+                        if num(c, "height").is_some_and(|v| v < 0.0) {
+                            err(&mut out, id, "Capsule height cannot be negative".into());
+                        }
+                    } else if !pos("height") {
+                        err(&mut out, id, "Cone height must be positive".into());
+                    }
+                }
+                if mm == "Point mass" && c.geom.is_some() {
+                    warn(
+                        &mut out,
+                        id,
+                        "a Geometry Asset is bound to this body, but 'Mass properties' is 'Point mass' — the bound geometry is ignored for mass, inertia, collision and visuals (switch 'Mass properties' or unbind the asset)".into(),
+                    );
+                }
                 if mm == "From density" {
                     if unbound {
                         err(&mut out, id, "mass mode 'From density' requires a bound 3D Geometry Asset (or choose 'Point mass' / 'Given mass and inertia')".into());
@@ -1778,6 +2457,36 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             let _ = aspect;
                         }
                     }
+                }
+            }
+            "heightfield" => {
+                if !pos("lx") || !pos("ly") {
+                    err(&mut out, id, "heightfield extents lx and ly must be positive".into());
+                }
+                let preset = choice(c, "preset");
+                if preset == "CSV Grid" {
+                    let csv = match c.params.get("csv_file") {
+                        Some(Value::Text(s)) => s.trim(),
+                        _ => "",
+                    };
+                    if csv.is_empty() {
+                        err(&mut out, id, "heightfield preset 'CSV Grid' requires a CSV file path".into());
+                    }
+                } else {
+                    let nx_bad = matches!(c.params.get("nx"), Some(Value::Int(v)) if *v < 2);
+                    let ny_bad = matches!(c.params.get("ny"), Some(Value::Int(v)) if *v < 2);
+                    if nx_bad || ny_bad {
+                        err(&mut out, id, "heightfield grid samples nx and ny must be at least 2".into());
+                    }
+                    if matches!(preset.as_str(), "Sinusoidal" | "Ridged") && !pos("wavelength") {
+                        err(&mut out, id, "wavelength must be positive".into());
+                    }
+                }
+                if num(c, "swept_radius").is_some_and(|v| v < 0.0) {
+                    err(&mut out, id, "collision swept radius cannot be negative".into());
+                }
+                if !flag(c, "fixed") && !pos("mass") {
+                    err(&mut out, id, "movable heightfield mass must be positive".into());
                 }
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
@@ -1930,6 +2639,43 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
             "shaft" if !pos("inertia") => err(&mut out, id, "inertia must be positive".into()),
+            "gas_volume" | "gas_combustor" | "chem_reactor" => {
+                if !pos("v") {
+                    err(&mut out, id, "volume must be positive".into());
+                }
+                if let Some(t0) = num(c, "T0") {
+                    if !t0.is_finite() || t0 < 100.0 {
+                        err(&mut out, id, format!("initial temperature T0 = {} K is below the 100 K validity floor of the ideal-gas / NASA-7 equation of state", crate::model::fmt_num(t0)));
+                    }
+                } else {
+                    for &ci in &active_cases {
+                        let q = crate::assemble::P { comp: c, project: p, case: ci };
+                        if let Ok(t0) = q.num("T0") && (!t0.is_finite() || t0 < 100.0) {
+                            err(&mut out, id, format!("case {}: initial temperature T0 = {} K is below the 100 K validity floor of the ideal-gas / NASA-7 equation of state", ci + 1, crate::model::fmt_num(t0)));
+                            break;
+                        }
+                    }
+                }
+            }
+            "gas_helmholtz" => {
+                if !pos("v") {
+                    err(&mut out, id, "cavity volume must be positive".into());
+                }
+                if !pos("neck_l") || !pos("neck_d") {
+                    err(&mut out, id, "neck length and diameter must be positive".into());
+                }
+            }
+            "gas_quarter_wave" | "gas_muffler" => {
+                if !pos("length") || !pos("d") {
+                    err(&mut out, id, "length and diameter must be positive".into());
+                }
+            }
+            "gas_orifice" | "gas_valve" | "gas_throttle" if !pos("d") => {
+                err(&mut out, id, "diameter must be positive".into());
+            }
+            "gas_nozzle" if !pos("a_t") || !pos("a_e") => {
+                err(&mut out, id, "throat and exit areas must be positive".into());
+            }
             _ => {}
         }
         // ------------------------------------------------ unified GeometryAsset binding checks
@@ -2124,11 +2870,110 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         if !st.dt.is_finite() || st.dt < min_dt {
             err(&mut out, None, format!("Run Setup: time step must be at least {} s (negative, zero and smaller values are not allowed)", crate::model::fmt_sci(min_dt)));
         }
+        let mut finest_dt = st.dt;
+        for v in [
+            st.substeps.mech_dt,
+            st.substeps.cfd_dt,
+            st.substeps.thermal_dt,
+            st.substeps.gas_dt,
+            st.substeps.hyd_dt,
+            st.substeps.refrig_dt,
+            st.substeps.mag_dt,
+            st.substeps.control_dt,
+            st.circuit.step,
+        ] {
+            if v.is_finite() && v > 0.0 && v < st.dt {
+                finest_dt = finest_dt.min(v);
+            }
+        }
         if !st.out_dt.is_finite() || st.out_dt < min_dt {
             err(&mut out, None, format!("Run Setup: output interval must be at least {} s", crate::model::fmt_sci(min_dt)));
-        } else if st.out_dt < st.dt {
-            warn(&mut out, None, "Run Setup: output interval is smaller than the time step".into());
+        } else if st.out_dt < finest_dt * (1.0 - 1e-9) {
+            if finest_dt < st.dt * (1.0 - 1e-9) {
+                warn(
+                    &mut out,
+                    None,
+                    format!(
+                        "Run Setup: output interval is smaller than the finest active substep ({} s)",
+                        crate::model::fmt_num(finest_dt)
+                    ),
+                );
+            } else {
+                warn(&mut out, None, "Run Setup: output interval is smaller than the time step".into());
+            }
+        } else if st.t_end > 0.0 && st.t_end / st.out_dt < 2.0 {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Run Setup: output interval ({} s) produces fewer than 3 frames across the run (t_end = {} s); reduce 'Output interval'",
+                    crate::model::fmt_num(st.out_dt),
+                    crate::model::fmt_num(st.t_end)
+                ),
+            );
         }
+        let sub = &st.substeps;
+        for (label, val) in [
+            ("Mechanics / Contact", sub.mech_dt),
+            ("CFD", sub.cfd_dt),
+            ("Thermal", sub.thermal_dt),
+            ("Gas", sub.gas_dt),
+            ("Hydraulics", sub.hyd_dt),
+            ("Refrigerant", sub.refrig_dt),
+            ("Magnetics", sub.mag_dt),
+            ("Control", sub.control_dt),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                err(&mut out, None, format!("Run Setup → Per-physics time steps: {label} time step must be >= 0 (0 = use Study time step)"));
+            } else if val > 0.0 && st.t_end > 0.0 && val > st.t_end {
+                warn(
+                    &mut out,
+                    None,
+                    format!(
+                        "Run Setup → Per-physics time steps: {label} time step ({} s) exceeds End time ({} s)",
+                        crate::model::fmt_num(val),
+                        crate::model::fmt_num(st.t_end)
+                    ),
+                );
+            }
+        }
+    }
+    // Non-timestep Run Setup checks: gravity on gravity-driven physics, solver vs FEA
+    let g_norm = (st.gravity[0] * st.gravity[0] + st.gravity[1] * st.gravity[1] + st.gravity[2] * st.gravity[2]).sqrt();
+    if g_norm < 1e-6 {
+        let grav_comps: Vec<&str> = p
+            .components
+            .iter()
+            .filter(|c| {
+                crate::vehicle::is_vehicle(&c.kind)
+                    || matches!(c.kind.as_str(), "hydro_body" | "granular")
+                    || (c.kind == "cfd_domain" && flag(c, "free_surface") && flag(c, "gravity"))
+                    || (c.kind == "sph_domain" && flag(c, "gravity"))
+            })
+            .map(|c| c.name.as_str())
+            .collect();
+        if !grav_comps.is_empty() {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Run Setup → Gravity is zero, but this model contains gravity-driven components ({}); verify whether gravity (e.g. [0, 0, -9.81] m/s²) should be enabled",
+                    grav_comps.join(", ")
+                ),
+            );
+        }
+    }
+    if p.components.iter().any(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid"))
+        && let Some(sol @ (crate::model::LinearSolver::Psor | crate::model::LinearSolver::BarzilaiBorwein)) = st.solver
+    {
+        warn(
+            &mut out,
+            None,
+            format!(
+                "Run Setup → Solver: iterative complementarity solver ({}) converges poorly on stiff FEA meshes; use a direct solver (SparseQR, SparseLU, or PardisoMKL) for models with FE parts",
+                sol.name()
+            ),
+        );
     }
     if st.kind == StudyKind::DcSweep {
         let dc = &st.dc_sweep;
@@ -2137,8 +2982,13 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         }
         if !dc.start.is_finite() || !dc.stop.is_finite() {
             err(&mut out, None, "DC Sweep: start and stop values must be finite".into());
-        } else if dc.log && (dc.start <= 0.0 || dc.stop <= 0.0) {
-            err(&mut out, None, "DC Sweep: logarithmic sweep requires positive start and stop values".into());
+        } else {
+            if dc.log && (dc.start <= 0.0 || dc.stop <= 0.0) {
+                err(&mut out, None, "DC Sweep: logarithmic sweep requires positive start and stop values".into());
+            }
+            if (dc.start - dc.stop).abs() < 1e-15 {
+                warn(&mut out, None, "DC Sweep: start and stop values are equal (zero sweep span)".into());
+            }
         }
     }
     if matches!(st.kind, StudyKind::Modal | StudyKind::Buckling) && st.n_modes == 0 {
@@ -2336,10 +3186,34 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         if st.f_min <= 0.0 || st.f_max < st.f_min {
             err(&mut out, None, "frequency-domain study: the frequency range must satisfy 0 < f_min ≤ f_max".into());
         }
+        if st.n_freq == 0 {
+            err(&mut out, None, "frequency-domain study: number of frequency points must be ≥ 1".into());
+        } else if st.f_max > st.f_min && st.n_freq < 5 && !p.components.iter().any(|c| c.kind == "mag_domain_3d") {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Run Setup: frequency sweep has only {} points across {}–{} Hz, which may miss narrow resonance peaks; increase 'Number of frequencies'",
+                    st.n_freq,
+                    crate::model::fmt_num(st.f_min),
+                    crate::model::fmt_num(st.f_max)
+                ),
+            );
+        } else if (st.f_max - st.f_min).abs() < 1e-15 && st.n_freq > 1 {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Run Setup: f_min equals f_max ({} Hz) with {} frequency points (all points evaluate the same frequency)",
+                    crate::model::fmt_num(st.f_min),
+                    st.n_freq
+                ),
+            );
+        }
         for c in &p.components {
             let msg = match c.kind.as_str() {
                 "prescribed_motion" | "motor_rot" | "motor_lin" | "motor_speed" | "motor_angle" => Some("imposed motions are held at their initial state in the frequency-domain study (they are constraints, not harmonic inputs)"),
-                "floor" | "conveyor" | "particle_cloud" | "granular" => Some("contact is not part of the linearized frequency-domain model"),
+                "floor" | "heightfield" | "conveyor" | "particle_cloud" | "granular" => Some("contact is not part of the linearized frequency-domain model"),
                 "peri_solid" => Some("peridynamic matter is not linearized in the frequency-domain study"),
                 k if crate::vehicle::is_vehicle(k) => Some("vehicles (tires, terrain contact, drivers) are not linearized in the frequency-domain study"),
                 _ => None,
@@ -2414,7 +3288,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             // Shafts brake carries no torque, but any braking input makes its clutch a rigid lock
             warn(&mut out, Some(c.id), "Shafts brakes: with the direct solvers and ADMM that wheeled vehicles use, any braking input locks the wheels (the brake clutch cannot slip); use the Simple brake for partial braking".into());
         } else if slip && solver.is_direct() && st.kind == StudyKind::Transient {
-            warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD or PSOR in the Run Setup for slipping clutches and brakes (rigid / shaft systems)".into());
+            warn(&mut out, Some(c.id), "direct solvers treat clutch / brake friction limits as rigid (no slip): choose ChSolverBB, APGD, PSOR (rigid / shaft systems) or ChSolverADMM (also with FEA / compliant parts) in the Run Setup for slipping clutches and brakes".into());
         }
         // the clearance contact is a one-sided (unilateral) constraint: a direct solver treats it as an equality,
         // reports contradicting redundant constraints and blows up at the first contact
@@ -2428,9 +3302,6 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         let stiff = matches!(c.kind.as_str(), "elastic_gear" | "bushing" | "bearing_rolling" | "bearing_journal" | "fe_line" | "fe_shell" | "fe_solid") || (crate::vehicle::is_vehicle(&c.kind) && !veh_rigid);
         if rigid_vi && stiff {
             err(&mut out, Some(c.id), "this component has stiffness matrices (FEA, compliant loads, vehicle tires): ChSolverBB / APGD / PSOR handle rigid systems only — use a direct solver or ChSolverADMM".into());
-        }
-        if c.kind != "vehicle_wheeled" && slip && solver == crate::model::LinearSolver::Admm && st.kind == StudyKind::Transient {
-            warn(&mut out, Some(c.id), "ChSolverADMM does not enforce clutch / brake friction limits (they stay locked); ChSolverBB, APGD or PSOR do, for systems without FEA".into());
         }
         if crate::vehicle::is_vehicle(&c.kind) && c.kind != "vehicle_tracked" && solver == crate::model::LinearSolver::SparseLU {
             err(&mut out, Some(c.id), "Chrono::Vehicle models contain redundant constraints: use the SparseQR solver or an iterative solver (Run Setup)".into());
@@ -2462,7 +3333,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 let mut s: Option<f64> = None;
                 for (cid, pn) in &n.members[*g] {
                     let Some(o) = p.comp(*cid) else { continue };
-                    if o.kind != "floor" && matches!(owner_of(o, pn), Some(Owner::Body) | Some(Owner::Set { .. })) {
+                    if o.kind != "floor" && o.kind != "heightfield" && matches!(owner_of(o, pn), Some(Owner::Body) | Some(Owner::Set { .. })) {
                         s = Some(s.unwrap_or(0.0).max(initial_speed(p, o)?));
                     }
                 }
@@ -2474,11 +3345,36 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             }
         }
     }
-    // rolling / spinning friction coefficients of contact materials are lengths ≥ 0
+    // rolling / spinning friction coefficients of contact materials are lengths ≥ 0;
+    // in Chrono both have units of length [m] (maximum resisting torque τ_max = μ · F_n),
+    // so a value exceeding the body's characteristic half-extent / radius creates an
+    // unphysical lever arm (often from entering a dimensionless friction ratio) and can
+    // inject energy or destabilize contact.
+    let env_rf = crate::geom::eval::case_env(&p.cases, first_case);
     for c in &p.components {
         for key in ["rolling_friction", "spinning_friction", "contact_rolling_friction", "contact_spinning_friction"] {
             if num(c, key).is_some_and(|v| v < 0.0) {
                 err(&mut out, Some(c.id), format!("{} must be ≥ 0 (a length in m; 0 switches it off)", key.replace('_', " ")));
+            }
+        }
+        let check_lever = matches!(c.kind.as_str(), "floor" | "particle_cloud" | "granular")
+            || (c.kind == "body" && flag(c, "collide"));
+        if check_lever
+            && let Some(half) = contact_characteristic_half_extent(p, c, &env_rf)
+        {
+            for key in ["rolling_friction", "spinning_friction"] {
+                if let Some(v) = num(c, key).filter(|v| v.is_finite() && *v > half) {
+                    warn(
+                        &mut out,
+                        Some(c.id),
+                        format!(
+                            "{} ({} m) exceeds this component's characteristic half-extent / radius ({} m): Chrono rolling/spinning friction has units of length [m] (lever arm τ_max = μ·F_n, typically 1e-4–1e-2 m, not a dimensionless coefficient); an oversized lever arm can blow up contact energy",
+                            key.replace('_', " "),
+                            crate::model::fmt_num(v),
+                            crate::model::fmt_num(half),
+                        ),
+                    );
+                }
             }
         }
     }
@@ -2494,7 +3390,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     }
     if st.contact_method == crate::model::ContactMethod::Smc {
         if st.stiff_contact && matches!(solver, crate::model::LinearSolver::BarzilaiBorwein | crate::model::LinearSolver::Apgd | crate::model::LinearSolver::Psor) {
-            warn(&mut out, None, "Run Setup: stiff (implicit) contact needs a direct solver: ChSolverBB / APGD / PSOR ignore the contact Jacobians (stiffness blocks), so the setting has no effect".into());
+            err(&mut out, None, "Run Setup: stiff (implicit) SMC contact adds contact stiffness/damping blocks (KRM) that Schur-complement VI solvers (ChSolverBB / APGD / PSOR) do not support — choose a direct solver or ChSolverADMM, or disable stiff contact".into());
         }
         for c in p.components.iter().filter(|c| c.kind == "feeder") {
             err(&mut out, Some(c.id), "ChFeeder works with NSC contact only: select NSC in the Run Setup".into());
@@ -2538,13 +3434,13 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         // iteration x ← x_pred + β·h²·(1 + α)·M⁻¹·F(x), which converges only when (1 + α)·β·h²·k/m < 1 (k: tangent
         // stiffness of the contact, m: mass it acts on). Euler implicit: β = 1, α = 0 → h²·k/m < 1 (ω·h < 1); HHT-α
         // with the α = −0.2 of the Run Setup, β = (1 − α)²/4 = 0.36 → h²·k/m < 1/(0.8·0.36) ≈ 3.5; Newmark with
-        // (γ = 0.5, β = 0.25) → h²·k/m < 1/0.25 = 4.0. Contact damping adds to the iteration factor and
-        // is not included. With stiff contact the Jacobian makes the Newton iteration converge at any step.
+        // DAE-safe parameters (γ = 0.6, β = 0.32) → h²·k/m < 1/0.32 ≈ 3.125. Contact damping adds to the iteration
+        // factor and is not included. With stiff contact the Jacobian makes the Newton iteration converge at any step.
         let newton_limit = match st.integrator {
             _ if linearized => None,
             crate::model::Integrator::EulerImplicit => Some(1.0),
             crate::model::Integrator::Hht => Some(1.0 / (0.8 * 0.36)),
-            crate::model::Integrator::Newmark => Some(1.0 / 0.25),
+            crate::model::Integrator::Newmark => Some(1.0 / 0.32),
             crate::model::Integrator::EulerImplicitLinearized
             | crate::model::Integrator::Leapfrog
             | crate::model::Integrator::EulerExplicitII
@@ -2564,7 +3460,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             // ((4/3)·E_eff·√R·δ^1.5 = m·g; a faster impact penetrates deeper, so this is a lower bound), against a partner
             // of the same material (the floor's if there is one) and of infinite mass; R is the sphere radius, else the
             // 0.1 m of flat contact faces as for FE parts. ν = 0.3 (Chrono's default).
-            let floor_e = p.components.iter().filter(|c| c.kind == "floor").filter_map(|c| num(c, "young")).fold(None, |a: Option<f64>, e| Some(a.map_or(e, |x| x.max(e))));
+            let floor_e = p.components.iter().filter(|c| matches!(c.kind.as_str(), "floor" | "heightfield")).filter_map(|c| num(c, "young")).fold(None, |a: Option<f64>, e| Some(a.map_or(e, |x| x.max(e))));
             let env0 = crate::geom::eval::case_env(&p.cases, first_case);
             for c in p.components.iter().filter(|c| c.kind == "body" && flag(c, "collide") && !flag(c, "fixed")) {
                 let Some(e_b) = num(c, "young").filter(|e| *e > 0.0) else { continue };
@@ -2656,12 +3552,18 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     crate::pde::fvm::model::validate(p, &mut out);
     crate::pde::fvm::twofluid_model::validate(p, &mut out);
     crate::pde::solid::model::validate(p, &mut out);
+    crate::pde::rf_topopt_comps::validate(p, &mut out);
+    crate::topopt::comps::validate(p, &mut out);
+    crate::electrochem::comps::validate(p, &mut out);
+    crate::mhd::comps::validate(p, &mut out);
+    crate::soft::cavity_link::validate(p, &mut out);
     crate::control::validate(p, &mut out);
     crate::life::validate(p, &mut out);
     crate::control_blocks::validate_blocks(p, &mut out);
     crate::gas::link::validate(p, &mut out);
     crate::gas::nozzle::validate(p, &mut out);
     crate::cfd::link::validate(p, &mut out);
+    crate::sph::validate(p, &mut out);
     crate::bearing::validate(p, &mut out);
     housing_checks(p, &mut out);
     opt_and_mc_checks(p, &mut out);
@@ -2678,6 +3580,10 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     crate::valvetrain::validate(p, &mut out);
     crate::hydro::validate(p, &mut out);
     crate::sensors::validate(p, &mut out);
+    crate::tendon::validate(p, &mut out);
+    crate::hydroelastic::validate(p, &mut out);
+    crate::mpm::validate(p, &mut out);
+    crate::vbd::validate(p, &mut out);
     crate::mag::link::validate(p, &mut out);
     crate::chem::check(p, &mut out);
     crate::acoustics1d::validate(p, &mut out);

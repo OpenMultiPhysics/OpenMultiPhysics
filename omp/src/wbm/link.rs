@@ -53,15 +53,24 @@ fn amp_params(group: &'static str, key: &'static str, label: &'static str, unit:
     let mut s = choice(src, "Amplitude from", group, AMP_SOURCES, "Constant amplitude")
         .help("Transient study: the excitation of every analysis frequency is the complex Fourier coefficient (amplitude and phase) of a time history — a time function, or an output channel of the transient study such as a body velocity or a load — over the window set on the Acoustics (WBM) component. Other studies use the constant amplitude.");
     let mut a = num(key, label, group, unit, v);
+    let mut fn_p = crate::library::func(f, "Time history", group, "t [s]", unit, default_fn)
+        .when("@study", TRANSIENT_STUDY)
+        .when(src, &["Time history (Fourier transform)"]);
+    let mut ch_p = text(ch, "Output channel", group, "")
+        .when("@study", TRANSIENT_STUDY)
+        .when(src, &["Study output channel (Fourier transform)"])
+        .help("an output channel of the study as 'Component | channel', as listed in the Plots tab (e.g. 'Box | velocity z'); the part after '|' may be shortened as long as it is unique");
     if let Some((k, vals)) = when {
         s = s.when(k, vals);
         a = a.when(k, vals);
+        fn_p = fn_p.when(k, vals);
+        ch_p = ch_p.when(k, vals);
     }
     vec![
         s.when("@study", TRANSIENT_STUDY),
         a.when(src, &["Constant amplitude"]),
-        crate::library::func(f, "Time history", group, "t [s]", unit, default_fn).when(src, &["Time history (Fourier transform)"]),
-        text(ch, "Output channel", group, "").when(src, &["Study output channel (Fourier transform)"]).help("an output channel of the study as 'Component | channel', as listed in the Plots tab (e.g. 'Box | velocity z'); the part after '|' may be shortened as long as it is unique"),
+        fn_p,
+        ch_p,
     ]
 }
 
@@ -133,9 +142,9 @@ fn acoustic_defs() -> Vec<CompDef> {
                 choice("region", "Region", "Main", REGIONS, REGION_UNBOUNDED).help("Unbounded: free space around the obstacles. Unbounded with FE near field: 3D hybrid FE–WB model, the obstacles are meshed with finite elements inside a core box and coupled to the outgoing waves on the truncation sphere. Bounded: a cavity (Geometry Asset on the domain or wired Acoustic Blocks)."),
                 vec3("center", "Center", "Main", "m", [0.0; 3]).when("region", UNBOUNDED),
                 num("radius", "Truncation radius (0: automatic)", "Main", "m", 0.0).when("region", UNBOUNDED).help("circle / sphere around the obstacles; outgoing wave functions outside"),
-                crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &[REGION_UNBOUNDED]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
-                choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the partition of Bergen (2010) into one sector per obstacle edge (one convex obstacle containing the center)"),
-                num("span", "Largest sector angle", "Main", "deg", 30.0).when("partition", &[PARTITION_SECTORS]).help("sectors spanning more are subdivided; also used for the sectors around each obstacle of a multi-level model"),
+                crate::library::int("segments", "Truncation circle segments (2D)", "Main", 24).when("region", &[REGION_UNBOUNDED]).when("adim", &["2D"]).help("the fluid inside the truncation circle is partitioned into convex subdomains bounded by this many arcs"),
+                choice("partition", "Partition of the near field (2D)", "Main", &[PARTITION_AUTO, PARTITION_SECTORS], PARTITION_AUTO).when("region", &[REGION_UNBOUNDED]).when("adim", &["2D"]).help("Automatic: ear clipping and merging into convex subdomains. Sectors: the partition of Bergen (2010) into one sector per obstacle edge (one convex obstacle containing the center)"),
+                num("span", "Largest sector angle", "Main", "deg", 30.0).when("region", &[REGION_UNBOUNDED]).when("adim", &["2D"]).when("partition", &[PARTITION_SECTORS]).help("sectors spanning more are subdivided; also used for the sectors around each obstacle of a multi-level model"),
                 choice("levels", "Levels", "Main", &[LEVELS_AUTO, LEVELS_MULTI], LEVELS_AUTO).when("region", &[REGION_UNBOUNDED]).help("Automatic: one truncation around all obstacles (3D spheres are always separate levels). One level per obstacle: every obstacle (and every Transparent Level) has its own truncation circle / sphere and outgoing expansion; the field between them is the superposition (multi-level WBM, no partitioning of the space in between)."),
                 vec3("fe_core", "FE core half extents", "FE near field", "m", [0.5, 0.5, 0.5]).when("region", &[REGION_FE]).help("half sizes of the voxel core box around the center that is meshed with finite elements"),
                 num("fe_h", "FE element size", "FE near field", "m", 0.05).when("region", &[REGION_FE]),
@@ -306,6 +315,7 @@ fn defs_main() -> Vec<CompDef> {
                 help: "",
                 show: Some(("mode", &["WBM example model"])),
                 show2: None,
+                show_extra: Vec::new(),
             },
             file("file", "WBM model file", "Main", "WBM model", &["json"]).when("mode", &["WBM model file (JSON)"]),
             num("f_min", "Lowest frequency", "Frequencies", "Hz", 50.0).when("@study", TRANSIENT_STUDY).help("transient study: the acoustic frequencies are set here (the vibration and the acoustic excitations are Fourier transformed at them); other studies use the frequency sweep of the Run Setup. With a CFD rotor wired to the acoustic domain there is no sweep: the blade passing harmonics of the rotor inside the range from the lowest to the highest frequency are solved (one frequency each)."),

@@ -80,7 +80,8 @@ void omp_function_set_override(OmpSys* s, int fn, int enable, double v, double d
 // ---- rigid bodies -------------------------------------------------------------
 // shape 0 box [lx, ly, lz]; 1 sphere [r]; 2 cylinder [r, length, axis 0/1/2];
 //       3 ellipsoid [a, b, c]; 4 convex hull (pts); 5 triangle mesh (OBJ path, dims[0] = scale);
-//       6 point mass (no geometry)
+//       6 point mass (no geometry); 7 capsule [r, height, axis 0/1/2] (total length = height + 2*r);
+//       8 cone [r, height, axis 0/1/2] (base at -height/2, apex at +height/2 along +axis; ChBodyAuxRef COM at -height/4)
 // mass_mode 0 from density; 1 given mass, inertia scaled from the shape; 2 given mass and
 //       inertia [Ixx, Iyy, Izz, Ixy, Ixz, Iyz]
 // rolling / spinning: rolling and spinning friction coefficients [m] of the contact material (resistance torque =
@@ -89,6 +90,13 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
                  int mass_mode, double density, double mass, const double inertia[6], const double pos[3],
                  const double quat[4], const double vel[3], const double angvel[3], int fixed, int collide,
                  double friction, double restitution, double young, double rolling, double spinning);
+// Standalone rigid heightfield body (ChBody + watertight ChTriangleMeshConnected collision & visual, no Chrono::Vehicle).
+// Regular grid: nx >= 2 samples in [-lx/2, +lx/2], ny >= 2 samples in [-ly/2, +ly/2], row-major heights[iy * nx + ix] [m].
+// swept_radius [m]: outward sphere-swept collision thickness (< 0 defaults to 0.002 m).
+// fixed != 0: immovable terrain body; fixed == 0: movable body with mass [kg] and AABB inertia.
+int omp_body_add_heightfield(OmpSys* s, int nx, int ny, double lx, double ly, const double* heights,
+                             const double pos[3], const double quat[4], int fixed, double mass, double swept_radius,
+                             double friction, double restitution, double young, double rolling, double spinning);
 // out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
 void omp_body_get(OmpSys* s, int body, double out[16]);
 // Collision model of a body as applied: out = envelope [m], safe margin [m], number of collision shapes (a long cylinder or
@@ -352,6 +360,35 @@ int omp_step(OmpSys* s, double h);
 int omp_state_save(OmpSys* s);
 /// Returns the system to the state of the last omp_state_save. 0, or -1.
 int omp_state_restore(OmpSys* s);
+// ---- adaptive stepping, frozen-Jacobian reuse, sleeping & quiescence --------
+// Enables/disables JacobianUpdate::AUTOMATIC on multi-iteration implicit integrators
+// (HHT, Euler implicit, Newmark). When enabled, omp_step forces a Jacobian refresh
+// whenever |h - last_jac_h| > 0.02 * last_jac_h.
+void omp_set_auto_jacobian(OmpSys* s, int enable);
+// Enables/disables Chrono's inner Newton-failure step-size control on implicit integrators.
+void omp_set_step_control(OmpSys* s, int enable);
+// Cumulative dynamics steps and sparse matrix Setup/factorization calls since creation.
+void omp_lu_stats(OmpSys* s, uint64_t* total_steps, uint64_t* factorizations);
+// Rigid-body sleeping control (ChSystem::SetSleepingAllowed + per-body thresholds [m/s, rad/s, s]).
+void omp_set_sleeping(OmpSys* s, int enable, double min_speed, double min_wvel, double sleep_time);
+// Activity snapshot for event-driven adaptive mechanics stepping and FEA quiescence hibernation.
+typedef struct OmpActivity {
+    uint64_t n_contacts;
+    uint64_t active_bodies;
+    double max_v_contact_normal;  // max |(vA - vB) . n_c| across active contacts [m/s]
+    double broadphase_min_toi;    // conservative AABB time-to-impact across colliding objects [s], INFINITY if none
+    double ke_bodies;             // rigid body + particle cloud kinetic energy [J]
+    double ke_fe;                 // finite-element nodal kinetic energy [J]
+    double max_plastic_inc;       // max element equivalent plastic strain increment of the last step [-]
+    int has_fe;                   // 1 if system contains FEA meshes or multiphysics FEA solids
+    int fe_has_thermal;           // 1 if any FEA part has a thermal/scalar field
+} OmpActivity;
+void omp_activity_probe(OmpSys* s, OmpActivity* out);
+// Returns 1 if mechanical hibernation / analytical coasting is provably safe for this system.
+int omp_can_hibernate_mech(OmpSys* s);
+// Advances system time by dt [s] and analytically coasts free / prismatic rigid bodies
+// (pos += v*dt, rot = exp(0.5*w*dt)*rot) without calling DoStepDynamics. Returns 0 on success, -1 on error.
+int omp_coast_step(OmpSys* s, double dt);
 int omp_static(OmpSys* s, int nonlinear);
 double omp_time(OmpSys* s);
 int omp_num_coords(OmpSys* s, int* npos, int* nvel, int* ncon);
@@ -498,10 +535,16 @@ int omp_motor_driveline_add(OmpSys* s, int linear, int ka, int ia, int kb, int i
                             int s1, int s2, int s3);
 // ChFeeder on a body: vibration v[0..2] translational, v[3..5] rotational amplitudes.
 int omp_feeder_add(OmpSys* s, int body, const double pos[3], const double v[6]);
-// ChParticleCloud of n spheres placed randomly in a box. Returns a cloud id.
+// ChParticleCloud of n spheres placed in a box or at explicit positions (3*n doubles). Returns a cloud id.
 int omp_particles_add(OmpSys* s, int n, const double lo[3], const double hi[3], double radius, double density, double friction,
                       double young, int seed, double rolling, double spinning);
+int omp_particles_add_positions(OmpSys* s, int n, const double* positions, double radius, double density, double friction,
+                                double young, double rolling, double spinning);
 int omp_particles_get(OmpSys* s, int cloud, double* out, int max);
+// Particle linear velocities (absolute frame, 3 per particle). Returns count written.
+int omp_particles_get_vel(OmpSys* s, int cloud, double* out, int max);
+// Sets per-particle external force UserForce (absolute frame, 3 per particle); zeros any remaining particles.
+int omp_particles_set_forces(OmpSys* s, int cloud, const double* forces, int n);
 // ChLoadBodyInertia (added mass / inertia) and ChLoadHydrodynamics (6x6 diagonal added mass).
 int omp_body_inertia_add(OmpSys* s, int body, const double offset[3], double mass, const double ixx[3], const double ixy[3]);
 int omp_added_mass_add(OmpSys* s, int body, const double diag[6], int body_frame);
@@ -580,10 +623,13 @@ int omp_sensor_add_gps(OmpSys* s, int body_id, float update_rate, const double o
                        const double offset_quat[4], const double gps_ref[3], const double noise_stdev[3]);
 int omp_sensor_update(OmpSys* s);
 int omp_sensor_get_camera_summary(OmpSys* s, int sid, double out[8]);
+int omp_sensor_get_camera_rgba(OmpSys* s, int sid, uint8_t* rgba_out, int max_bytes, int* width, int* height, double* timestamp);
+int omp_sensor_get_camera_depth(OmpSys* s, int sid, float* depth_out, int max_pixels, int* width, int* height, double* timestamp);
 int omp_sensor_get_lidar(OmpSys* s, int sid, float* xyzi_out, int max_pts, double* timestamp);
 int omp_sensor_get_radar(OmpSys* s, int sid, float* targets_out, int max_targets, double* timestamp);
 int omp_sensor_get_imu(OmpSys* s, int sid, double out[4]);
 int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]);
+int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]);
 
 // Chrono::FMI (ChExternalFmu model-exchange FMU 2.0 / 3.0 import)
 int omp_fmi_available(void);

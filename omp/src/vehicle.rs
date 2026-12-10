@@ -250,6 +250,7 @@ fn dynfile(key: &'static str, label: &'static str, list: fn() -> Vec<&'static st
         help,
         show: None,
         show2: None,
+        show_extra: Vec::new(),
     }
 }
 
@@ -495,8 +496,8 @@ fn defs_main() -> Vec<CompDef> {
                     .help("speed the path follower holds (PI speed controller: throttle or brake from the speed error; a vehicle that starts from rest accelerates at full throttle until it is within 2 m/s of the target). A very large value (e.g. 1000 m/s) means full throttle"),
                 choice("path", "Path", "Path", PATHS, "Straight line").when("type", &["Path follower"]),
                 num("path_length", "Straight / run-in length", "Path", "m", 100.0).when("type", &["Path follower"]).help("length of the straight path, or of the initial run of the circle and of the initial and final run of the double lane change. A path that is too short for the run (highest target speed, capped at 70 m/s, times the study time, plus 30 m) is extended automatically so that the driver never reaches its end: the straight line is made longer, the double lane change gets a longer final run, the circle more laps"),
-                num("radius", "Circle radius", "Path", "m", 20.0).when("type", &["Path follower"]),
-                num("offset", "Lane offset (− = right turn)", "Path", "m", 4.0).when("type", &["Path follower"]),
+                num("radius", "Circle radius", "Path", "m", 20.0).when("type", &["Path follower"]).when("path", &["Circle"]),
+                num("offset", "Lane offset (− = right turn)", "Path", "m", 4.0).when("type", &["Path follower"]).when("path", &["Circle", "Double lane change"]),
                 file("file", "Driver data file", "Main", "driver data", &["txt", "csv", "dat"]).when("type", &["Data file (t, steering, throttle, braking)"]),
             ],
         },

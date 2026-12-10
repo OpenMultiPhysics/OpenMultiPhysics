@@ -10,7 +10,7 @@
 use crate::geom::{FaceGeom, V3};
 use crate::model::{Bc, Face, Subdomain};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 type P2 = [f64; 2];
@@ -499,8 +499,8 @@ fn hertel_mehlhorn(tris: Vec<Tri>, c: P2) -> Vec<Vec<RV>> {
     let mut polys: Vec<Option<Vec<RV>>> = tris.into_iter().map(|t| Some(t.to_vec())).collect();
     let key = |p: P2| ((p[0] * 1e8).round() as i64, (p[1] * 1e8).round() as i64);
     loop {
-        // collect internal edges with their owners
-        let mut edge_map: HashMap<((i64, i64), (i64, i64)), (usize, usize)> = HashMap::new();
+        // collect internal edges with their owners in deterministic order
+        let mut edge_map: BTreeMap<((i64, i64), (i64, i64)), (usize, usize)> = BTreeMap::new();
         let mut cands: Vec<(f64, usize, usize, usize, usize)> = Vec::new();
         for (pi, p) in polys.iter().enumerate() {
             let Some(p) = p else { continue };
@@ -521,7 +521,13 @@ fn hertel_mehlhorn(tris: Vec<Tri>, c: P2) -> Vec<Vec<RV>> {
                     cands.push((len, pi, i, qi, j));
                 }
         }
-        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        cands.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        });
         let mut merged_any = false;
         for (_, pi, i, qi, j) in cands {
             let (Some(p), Some(q)) = (&polys[pi], &polys[qi]) else { continue };

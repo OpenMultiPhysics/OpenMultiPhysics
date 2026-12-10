@@ -1584,6 +1584,110 @@ int omp_sensor_get_camera_summary(OmpSys* s, int sid, double out[8]) {
     OMP_CATCH(-1)
 }
 
+int omp_sensor_get_camera_rgba(OmpSys* s,
+                               int sid,
+                               uint8_t* rgba_out,
+                               int max_bytes,
+                               int* width,
+                               int* height,
+                               double* timestamp) {
+    if (width)
+        *width = 0;
+    if (height)
+        *height = 0;
+    if (timestamp)
+        *timestamp = std::numeric_limits<double>::quiet_NaN();
+    if (!s || !s->sensor)
+        return -1;
+    OMP_TRY
+#ifdef CHRONO_HAS_SENSOR_RENDER
+    if (sid < 0 || sid >= static_cast<int>(s->sensor->sensors.size()))
+        throw std::out_of_range("omp_sensor_get_camera_rgba: invalid sensor id");
+    const auto& entry = s->sensor->sensors[sid];
+    if (entry.kind != omp::SensorState::Kind::Camera)
+        throw std::invalid_argument("omp_sensor_get_camera_rgba: sensor is not a color RGBA camera");
+    auto buf = entry.sensor->GetMostRecentBuffer<chrono::sensor::UserRGBA8BufferPtr>();
+    if (!buf || !buf->Buffer || buf->Width == 0 || buf->Height == 0)
+        return 0;
+    if (width)
+        *width = static_cast<int>(buf->Width);
+    if (height)
+        *height = static_cast<int>(buf->Height);
+    if (timestamp)
+        *timestamp = static_cast<double>(buf->TimeStamp);
+    const size_t npix = static_cast<size_t>(buf->Width) * static_cast<size_t>(buf->Height);
+    const size_t total_bytes = npix * 4;
+    if (!rgba_out)
+        return static_cast<int>(total_bytes);
+    const size_t max_pix = max_bytes > 0 ? static_cast<size_t>(max_bytes) / 4 : 0;
+    const size_t n = std::min(npix, max_pix);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& px = buf->Buffer[i];
+        rgba_out[4 * i + 0] = px.R;
+        rgba_out[4 * i + 1] = px.G;
+        rgba_out[4 * i + 2] = px.B;
+        rgba_out[4 * i + 3] = px.A;
+    }
+    return static_cast<int>(n * 4);
+#else
+    (void)sid;
+    (void)rgba_out;
+    (void)max_bytes;
+    s->err = "Chrono::Sensor camera requires a ray-tracing render backend";
+    return -1;
+#endif
+    OMP_CATCH(-1)
+}
+
+int omp_sensor_get_camera_depth(OmpSys* s,
+                                int sid,
+                                float* depth_out,
+                                int max_pixels,
+                                int* width,
+                                int* height,
+                                double* timestamp) {
+    if (width)
+        *width = 0;
+    if (height)
+        *height = 0;
+    if (timestamp)
+        *timestamp = std::numeric_limits<double>::quiet_NaN();
+    if (!s || !s->sensor)
+        return -1;
+    OMP_TRY
+#ifdef CHRONO_HAS_SENSOR_RENDER
+    if (sid < 0 || sid >= static_cast<int>(s->sensor->sensors.size()))
+        throw std::out_of_range("omp_sensor_get_camera_depth: invalid sensor id");
+    const auto& entry = s->sensor->sensors[sid];
+    if (entry.kind != omp::SensorState::Kind::DepthCamera)
+        throw std::invalid_argument("omp_sensor_get_camera_depth: sensor is not a depth camera");
+    auto buf = entry.sensor->GetMostRecentBuffer<chrono::sensor::UserDepthBufferPtr>();
+    if (!buf || !buf->Buffer || buf->Width == 0 || buf->Height == 0)
+        return 0;
+    if (width)
+        *width = static_cast<int>(buf->Width);
+    if (height)
+        *height = static_cast<int>(buf->Height);
+    if (timestamp)
+        *timestamp = static_cast<double>(buf->TimeStamp);
+    const size_t npix = static_cast<size_t>(buf->Width) * static_cast<size_t>(buf->Height);
+    if (!depth_out)
+        return static_cast<int>(npix);
+    const size_t n = max_pixels > 0 ? std::min(npix, static_cast<size_t>(max_pixels)) : 0;
+    for (size_t i = 0; i < n; ++i) {
+        depth_out[i] = buf->Buffer[i].depth;
+    }
+    return static_cast<int>(n);
+#else
+    (void)sid;
+    (void)depth_out;
+    (void)max_pixels;
+    s->err = "Chrono::Sensor depth camera requires a ray-tracing render backend";
+    return -1;
+#endif
+    OMP_CATCH(-1)
+}
+
 int omp_sensor_get_lidar(OmpSys* s, int sid, float* xyzi_out, int max_pts, double* timestamp) {
     if (!s || !s->sensor)
         return -1;
@@ -1758,12 +1862,146 @@ int omp_sensor_add_gps(OmpSys* s, int, float, const double[3], const double[4], 
 }
 int omp_sensor_update(OmpSys* s) { return sensor_unavailable(s); }
 int omp_sensor_get_camera_summary(OmpSys* s, int, double[8]) { return sensor_unavailable(s); }
+int omp_sensor_get_camera_rgba(OmpSys* s, int, uint8_t*, int, int* w, int* h, double* ts) {
+    if (w)
+        *w = 0;
+    if (h)
+        *h = 0;
+    if (ts)
+        *ts = std::numeric_limits<double>::quiet_NaN();
+    return sensor_unavailable(s);
+}
+int omp_sensor_get_camera_depth(OmpSys* s, int, float*, int, int* w, int* h, double* ts) {
+    if (w)
+        *w = 0;
+    if (h)
+        *h = 0;
+    if (ts)
+        *ts = std::numeric_limits<double>::quiet_NaN();
+    return sensor_unavailable(s);
+}
 int omp_sensor_get_lidar(OmpSys* s, int, float*, int, double*) { return sensor_unavailable(s); }
 int omp_sensor_get_radar(OmpSys* s, int, float*, int, double*) { return sensor_unavailable(s); }
 int omp_sensor_get_imu(OmpSys* s, int, double[4]) { return sensor_unavailable(s); }
 int omp_sensor_get_gps(OmpSys* s, int, double[4]) { return sensor_unavailable(s); }
 
 #endif  // OMP_HAVE_SENSOR
+
+// -----------------------------------------------------------------------------
+// 4b. Per-body and per-pair contact wrench readout (always available; no Chrono::Sensor needed)
+// -----------------------------------------------------------------------------
+//
+// Governing equations (SI units):
+//   For each active contact i involving `body` (and `counterpart_body` when >= 0):
+//     Contact frame A_i has X = normal (from objA to objB), Y/Z = tangential plane.
+//     Local contact force f_loc,i = [f_n, f_u, f_v] [N], rolling/spinning torque tau_loc,i [N*m].
+//     Sign s_i = -1 if target == objA, +1 if target == objB (Chrono convention).
+//     World contact force on target:      F_i   = s_i * (A_i * f_loc,i)               [N]
+//     Lever arm from target CoM:          r_i   = p_target,i - x_CoM(target)          [m]
+//     World contact torque about CoM:     tau_i = r_i x F_i + s_i * (A_i * tau_loc,i) [N*m]
+//     fn = sum_i |f_n,i|                                                              [N]
+//     ft = sum_i hypot(f_u,i, f_v,i)                                                  [N]
+//     F  = sum_i F_i,   T = sum_i tau_i,   n_contacts = active contact count (|f_loc| > 0 or |tau_loc| > 0)
+//
+// out[9] = [fn, ft, fx, fy, fz, tx, ty, tz, n_contacts]
+
+int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]) {
+    if (out) {
+        for (int i = 0; i < 9; ++i)
+            out[i] = 0.0;
+    }
+    if (!s || !out)
+        return -1;
+    OMP_TRY
+    if (body < 0 || body >= static_cast<int>(s->bodies.size()))
+        throw std::out_of_range("omp_contact_wrench: invalid body id");
+    if (counterpart_body >= static_cast<int>(s->bodies.size()))
+        throw std::out_of_range("omp_contact_wrench: invalid counterpart body id");
+
+    auto cc = s->sys.GetContactContainer();
+    if (!cc)
+        return 0;
+
+    struct ContactWrenchCallback : public ChContactContainer::ReportContactCallback {
+        const ChContactable* target = nullptr;
+        const ChContactable* other = nullptr;
+        ChVector3d com = VNULL;
+        double sum_fn = 0.0;
+        double sum_ft = 0.0;
+        ChVector3d sum_f = VNULL;
+        ChVector3d sum_t = VNULL;
+        int n_active = 0;
+
+        bool OnReportContact(const ChVector3d& pA,
+                             const ChVector3d& pB,
+                             const ChMatrix33<>& plane_coord,
+                             double,
+                             double,
+                             const ChVector3d& react_forces,
+                             const ChVector3d& react_torques,
+                             ChContactable* objA,
+                             ChContactable* objB,
+                             int) override {
+            double sign = 0.0;
+            ChVector3d pt = VNULL;
+            if (other) {
+                if (objA == target && objB == other) {
+                    sign = -1.0;
+                    pt = pA;
+                } else if (objB == target && objA == other) {
+                    sign = 1.0;
+                    pt = pB;
+                } else {
+                    return true;
+                }
+            } else {
+                if (objA == target && objB != target) {
+                    sign = -1.0;
+                    pt = pA;
+                } else if (objB == target && objA != target) {
+                    sign = 1.0;
+                    pt = pB;
+                } else {
+                    return true;
+                }
+            }
+            if (react_forces.Length2() == 0.0 && react_torques.Length2() == 0.0)
+                return true;
+
+            const double fn = std::abs(react_forces.x());
+            const double ft = std::hypot(react_forces.y(), react_forces.z());
+            const ChVector3d f_world = (plane_coord * react_forces) * sign;
+            const ChVector3d t_roll = (plane_coord * react_torques) * sign;
+            const ChVector3d t_world = Vcross(pt - com, f_world) + t_roll;
+
+            sum_fn += fn;
+            sum_ft += ft;
+            sum_f += f_world;
+            sum_t += t_world;
+            ++n_active;
+            return true;
+        }
+    };
+
+    auto cb = chrono_types::make_shared<ContactWrenchCallback>();
+    cb->target = static_cast<const ChContactable*>(s->bodies[body].get());
+    cb->com = s->bodies[body]->GetPos();
+    if (counterpart_body >= 0)
+        cb->other = static_cast<const ChContactable*>(s->bodies[counterpart_body].get());
+
+    cc->ReportAllContacts(cb);
+    out[0] = cb->sum_fn;
+    out[1] = cb->sum_ft;
+    out[2] = cb->sum_f.x();
+    out[3] = cb->sum_f.y();
+    out[4] = cb->sum_f.z();
+    out[5] = cb->sum_t.x();
+    out[6] = cb->sum_t.y();
+    out[7] = cb->sum_t.z();
+    out[8] = static_cast<double>(cb->n_active);
+    return 0;
+    OMP_CATCH(-1)
+}
 
 // -----------------------------------------------------------------------------
 // 5. Chrono::FMI ChExternalFmu Model-Exchange FMU import wrapper

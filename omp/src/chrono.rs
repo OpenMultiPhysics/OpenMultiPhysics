@@ -16,6 +16,44 @@ struct OmpCadMesh {
     _private: [u8; 0],
 }
 
+/// Activity probe snapshot returned by [`Sim::activity_probe`], matching `OmpActivity` in `omp_chrono.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Activity {
+    pub n_contacts: u64,
+    pub active_bodies: u64,
+    /// Maximum normal closing speed `|(vA - vB) . n_c|` across active contacts [m/s].
+    pub max_v_contact_normal: f64,
+    /// Conservative lower bound on time-to-impact across colliding AABBs [s] (`f64::INFINITY` if separating/none).
+    pub broadphase_min_toi: f64,
+    /// Rigid-body + particle-cloud kinetic energy [J].
+    pub ke_bodies: f64,
+    /// Finite-element nodal kinetic energy [J].
+    pub ke_fe: f64,
+    /// Maximum element equivalent plastic strain increment of the last dynamics step [-].
+    pub max_plastic_inc: f64,
+    /// Nonzero if the Chrono system contains FEA meshes or multiphysics FEA solids.
+    pub has_fe: c_int,
+    /// Nonzero if any FEA part has a thermal or scalar field.
+    pub fe_has_thermal: c_int,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            n_contacts: 0,
+            active_bodies: 0,
+            max_v_contact_normal: 0.0,
+            broadphase_min_toi: f64::INFINITY,
+            ke_bodies: 0.0,
+            ke_fe: 0.0,
+            max_plastic_inc: 0.0,
+            has_fe: 0,
+            fe_has_thermal: 0,
+        }
+    }
+}
+
 type D = *const c_double;
 
 unsafe extern "C" {
@@ -60,6 +98,24 @@ unsafe extern "C" {
         angvel: D,
         fixed: c_int,
         collide: c_int,
+        friction: c_double,
+        restitution: c_double,
+        young: c_double,
+        rolling: c_double,
+        spinning: c_double,
+    ) -> c_int;
+    fn omp_body_add_heightfield(
+        s: *mut OmpSys,
+        nx: c_int,
+        ny: c_int,
+        lx: c_double,
+        ly: c_double,
+        heights: D,
+        pos: D,
+        quat: D,
+        fixed: c_int,
+        mass: c_double,
+        swept_radius: c_double,
         friction: c_double,
         restitution: c_double,
         young: c_double,
@@ -125,7 +181,10 @@ unsafe extern "C" {
     fn omp_motor_driveline_add(s: *mut OmpSys, linear: c_int, ka: c_int, ia: c_int, kb: c_int, ib: c_int, pos: *const c_double, axis: *const c_double, s1: c_int, s2: c_int, s3: c_int) -> c_int;
     fn omp_feeder_add(s: *mut OmpSys, body: c_int, pos: *const c_double, v: *const c_double) -> c_int;
     fn omp_particles_add(s: *mut OmpSys, n: c_int, lo: *const c_double, hi: *const c_double, radius: c_double, density: c_double, friction: c_double, young: c_double, seed: c_int, rolling: c_double, spinning: c_double) -> c_int;
+    fn omp_particles_add_positions(s: *mut OmpSys, n: c_int, positions: *const c_double, radius: c_double, density: c_double, friction: c_double, young: c_double, rolling: c_double, spinning: c_double) -> c_int;
     fn omp_particles_get(s: *mut OmpSys, cloud: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_particles_get_vel(s: *mut OmpSys, cloud: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_particles_set_forces(s: *mut OmpSys, cloud: c_int, forces: *const c_double, n: c_int) -> c_int;
     fn omp_body_inertia_add(s: *mut OmpSys, body: c_int, offset: *const c_double, mass: c_double, ixx: *const c_double, ixy: *const c_double) -> c_int;
     fn omp_added_mass_add(s: *mut OmpSys, body: c_int, diag: *const c_double, body_frame: c_int) -> c_int;
     fn omp_peri_add(s: *mut OmpSys, material: c_int, mp: *const c_double, nmp: c_int, shape: c_int, size: *const c_double, pos: *const c_double, quat: *const c_double, spacing: c_double, density: c_double, horizon: c_double, collision: c_double, fix_lo: *const c_double, fix_hi: *const c_double, fix: c_int, vel: *const c_double, friction: c_double, young: c_double, gravity: c_int) -> c_int;
@@ -221,6 +280,13 @@ unsafe extern "C" {
     fn omp_step(s: *mut OmpSys, h: c_double) -> c_int;
     fn omp_state_save(s: *mut OmpSys) -> c_int;
     fn omp_state_restore(s: *mut OmpSys) -> c_int;
+    fn omp_set_auto_jacobian(s: *mut OmpSys, enable: c_int);
+    fn omp_set_step_control(s: *mut OmpSys, enable: c_int);
+    fn omp_lu_stats(s: *mut OmpSys, total_steps: *mut u64, factorizations: *mut u64);
+    fn omp_set_sleeping(s: *mut OmpSys, enable: c_int, min_speed: c_double, min_wvel: c_double, sleep_time: c_double);
+    fn omp_activity_probe(s: *mut OmpSys, out: *mut Activity);
+    fn omp_can_hibernate_mech(s: *mut OmpSys) -> c_int;
+    fn omp_coast_step(s: *mut OmpSys, dt: c_double) -> c_int;
     fn omp_static(s: *mut OmpSys, nonlinear: c_int) -> c_int;
     fn omp_time(s: *mut OmpSys) -> c_double;
     fn omp_num_coords(s: *mut OmpSys, npos: *mut c_int, nvel: *mut c_int, ncon: *mut c_int) -> c_int;
@@ -279,6 +345,7 @@ unsafe extern "C" {
     fn omp_tdpf_wave_velocity(s: *mut OmpSys, x: c_double, y: c_double, z: c_double, out: *mut c_double) -> c_int;
 
     fn omp_sensor_available() -> c_int;
+    fn omp_contact_wrench(s: *mut OmpSys, body: c_int, counterpart_body: c_int, out: *mut c_double) -> c_int;
     fn omp_sensor_manager_init(s: *mut OmpSys, max_engines: c_int, verbose: c_int) -> c_int;
     fn omp_sensor_add_point_light(s: *mut OmpSys, pos: D, color: D, max_range: c_double) -> c_int;
     fn omp_sensor_add_camera(
@@ -301,6 +368,8 @@ unsafe extern "C" {
     ) -> c_int;
     fn omp_sensor_update(s: *mut OmpSys) -> c_int;
     fn omp_sensor_get_camera_summary(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
+    fn omp_sensor_get_camera_rgba(s: *mut OmpSys, sid: c_int, rgba_out: *mut u8, max_bytes: c_int, width: *mut c_int, height: *mut c_int, timestamp: *mut c_double) -> c_int;
+    fn omp_sensor_get_camera_depth(s: *mut OmpSys, sid: c_int, depth_out: *mut f32, max_pixels: c_int, width: *mut c_int, height: *mut c_int, timestamp: *mut c_double) -> c_int;
     fn omp_sensor_get_lidar(s: *mut OmpSys, sid: c_int, out: *mut f32, max_pts: c_int, ts: *mut c_double) -> c_int;
     fn omp_sensor_get_radar(s: *mut OmpSys, sid: c_int, out: *mut f32, max_targets: c_int, ts: *mut c_double) -> c_int;
     fn omp_sensor_get_imu(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
@@ -431,6 +500,50 @@ impl Default for BodySpec {
     }
 }
 
+/// Specification for a standalone rigid heightfield body (`omp_body_add_heightfield`).
+#[derive(Clone, Debug)]
+pub struct HeightfieldSpec {
+    pub nx: usize,
+    pub ny: usize,
+    pub lx: f64,
+    pub ly: f64,
+    /// Row-major elevations `heights[iy * nx + ix]` [m] over `[-lx/2, lx/2] x [-ly/2, ly/2]`.
+    pub heights: Vec<f64>,
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+    pub fixed: bool,
+    pub mass: f64,
+    /// Sphere-swept mesh collision thickness [m] (`< 0` defaults to 0.002 m).
+    pub swept_radius: f64,
+    pub friction: f64,
+    pub restitution: f64,
+    pub young: f64,
+    pub rolling_friction: f64,
+    pub spinning_friction: f64,
+}
+
+impl Default for HeightfieldSpec {
+    fn default() -> Self {
+        Self {
+            nx: 2,
+            ny: 2,
+            lx: 10.0,
+            ly: 10.0,
+            heights: vec![0.0; 4],
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            fixed: true,
+            mass: 100.0,
+            swept_radius: 0.002,
+            friction: 0.6,
+            restitution: 0.2,
+            young: 2e7,
+            rolling_friction: 0.0,
+            spinning_friction: 0.0,
+        }
+    }
+}
+
 /// A Chrono `ChSystemSMC` with everything created through the bridge.
 pub struct Sim {
     p: *mut OmpSys,
@@ -466,8 +579,11 @@ impl Sim {
         if p.is_null() {
             return Err("could not create the Chrono system".into());
         }
-        let d = cs(&data_dir());
-        unsafe { omp_set_data_path(d.as_ptr()) };
+        static INIT_DATA_PATH: std::sync::Once = std::sync::Once::new();
+        INIT_DATA_PATH.call_once(|| {
+            let d = cs(&data_dir());
+            unsafe { omp_set_data_path(d.as_ptr()) };
+        });
         Ok(Sim { p, terminated: 0 })
     }
 
@@ -615,6 +731,37 @@ impl Sim {
         self.check(r)
     }
 
+    /// Adds a standalone rigid heightfield terrain body (`ChBody` + connected triangle mesh).
+    pub fn body_add_heightfield(&mut self, h: &HeightfieldSpec) -> R<i32> {
+        if h.nx < 2 || h.ny < 2 {
+            return Err("heightfield requires nx >= 2 and ny >= 2".into());
+        }
+        if h.heights.len() != h.nx * h.ny {
+            return Err(format!("heightfield expects {} heights ({}x{}), got {}", h.nx * h.ny, h.nx, h.ny, h.heights.len()));
+        }
+        let r = unsafe {
+            omp_body_add_heightfield(
+                self.p,
+                h.nx as c_int,
+                h.ny as c_int,
+                h.lx,
+                h.ly,
+                h.heights.as_ptr(),
+                h.pos.as_ptr(),
+                h.quat.as_ptr(),
+                h.fixed as c_int,
+                h.mass,
+                h.swept_radius,
+                h.friction,
+                h.restitution,
+                h.young,
+                h.rolling_friction,
+                h.spinning_friction,
+            )
+        };
+        self.check(r)
+    }
+
     /// Collision model of a body as applied: [envelope, safe margin, number of collision shapes, 1 if enabled].
     pub fn body_collision(&mut self, body: i32) -> [f64; 4] {
         let mut o = [0.0; 4];
@@ -671,6 +818,14 @@ impl Sim {
         let mut o = vec![0.0f64; 6 * cap];
         let n = unsafe { omp_contacts(self.p, cap as c_int, o.as_mut_ptr()) };
         o.as_chunks::<6>().0.iter().take(n.max(0) as usize).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32, c[5] as f32]).collect()
+    }
+
+    /// Net contact wrench `[fn, ft, fx, fy, fz, tx, ty, tz, n_contacts]` acting on `body`
+    /// (filtered to `counterpart >= 0` when specified, or all counterparts if `-1`).
+    pub fn contact_wrench(&self, body: i32, counterpart: i32) -> R<[f64; 9]> {
+        let mut o = [0.0; 9];
+        let r = unsafe { omp_contact_wrench(self.p, body as c_int, counterpart as c_int, o.as_mut_ptr()) };
+        self.check(r).map(|_| o)
     }
 
     /// kinetic energy of bodies, of shafts, gravitational potential energy, number of contacts
@@ -949,10 +1104,37 @@ impl Sim {
         self.check(r)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn particles_add_positions(&mut self, positions: &[[f64; 3]], radius: f64, density: f64, friction: f64, young: f64, rolling: f64, spinning: f64) -> R<i32> {
+        let mut flat = Vec::with_capacity(positions.len() * 3);
+        for p in positions {
+            flat.extend_from_slice(p);
+        }
+        let r = unsafe { omp_particles_add_positions(self.p, positions.len() as c_int, flat.as_ptr(), radius, density, friction, young, rolling, spinning) };
+        self.check(r)
+    }
+
     pub fn particles_get(&mut self, cloud: i32, n: usize) -> Vec<[f32; 3]> {
         let mut o = vec![0.0; 3 * n];
         let k = unsafe { omp_particles_get(self.p, cloud, o.as_mut_ptr(), n as c_int) }.max(0) as usize;
         o.chunks(3).take(k).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect()
+    }
+
+    pub fn particles_get_f64(&mut self, cloud: i32, n: usize) -> Vec<[f64; 3]> {
+        let mut o = vec![0.0; 3 * n];
+        let k = unsafe { omp_particles_get(self.p, cloud, o.as_mut_ptr(), n as c_int) }.max(0) as usize;
+        o.chunks_exact(3).take(k).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    pub fn particles_get_vel(&mut self, cloud: i32, n: usize) -> Vec<[f64; 3]> {
+        let mut o = vec![0.0; 3 * n];
+        let k = unsafe { omp_particles_get_vel(self.p, cloud, o.as_mut_ptr(), n as c_int) }.max(0) as usize;
+        o.chunks_exact(3).take(k).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    pub fn particles_set_forces(&mut self, cloud: i32, forces: &[[f64; 3]]) {
+        let flat: Vec<f64> = forces.iter().flat_map(|f| *f).collect();
+        unsafe { omp_particles_set_forces(self.p, cloud, flat.as_ptr(), forces.len() as c_int) };
     }
 
     pub fn body_inertia_add(&mut self, body: i32, offset: [f64; 3], mass: f64, ixx: [f64; 3], ixy: [f64; 3]) -> R<()> {
@@ -1246,6 +1428,47 @@ impl Sim {
     pub fn state_restore(&mut self) -> R<i32> {
         let r = unsafe { omp_state_restore(self.p) };
         self.check(r)
+    }
+
+    /// Enables or disables modified-Newton `JacobianUpdate::AUTOMATIC` on multi-iteration implicit integrators
+    /// (HHT, Euler implicit, Newmark), with an automatic Jacobian refresh guard whenever `|h - h_last| > 0.02 * h_last`.
+    pub fn set_auto_jacobian(&mut self, enable: bool) {
+        unsafe { omp_set_auto_jacobian(self.p, enable as c_int) }
+    }
+
+    /// Enables or disables Chrono's inner Newton-failure step-size control on implicit integrators.
+    pub fn set_step_control(&mut self, enable: bool) {
+        unsafe { omp_set_step_control(self.p, enable as c_int) }
+    }
+
+    /// Returns cumulative `(total_steps, factorizations)` since system creation.
+    pub fn lu_stats(&self) -> (u64, u64) {
+        let (mut steps, mut facts) = (0u64, 0u64);
+        unsafe { omp_lu_stats(self.p, &mut steps, &mut facts) };
+        (steps, facts)
+    }
+
+    /// Enables or disables rigid-body sleeping with thresholds `(min_speed [m/s], min_wvel [rad/s], sleep_time [s])`.
+    pub fn set_sleeping(&mut self, enable: bool, min_speed: f64, min_wvel: f64, sleep_time: f64) {
+        unsafe { omp_set_sleeping(self.p, enable as c_int, min_speed, min_wvel, sleep_time) }
+    }
+
+    /// Probes active contacts, closing speed, conservative broadphase TOI, kinetic energies, and plasticity activity.
+    pub fn activity_probe(&self) -> Activity {
+        let mut out = Activity::default();
+        unsafe { omp_activity_probe(self.p, &mut out) };
+        out
+    }
+
+    /// Returns `true` when mechanical hibernation and analytical rigid-body coasting are provably safe for this system.
+    pub fn can_hibernate_mech(&self) -> bool {
+        unsafe { omp_can_hibernate_mech(self.p) != 0 }
+    }
+
+    /// Advances Chrono system time by `dt` [s] and analytically coasts uncoupled rigid bodies without calling `DoStepDynamics`.
+    pub fn coast_step(&mut self, dt: f64) -> R<()> {
+        let r = unsafe { omp_coast_step(self.p, dt) };
+        self.check(r).map(|_| ())
     }
 
     /// Number of Newton solves of the implicit integrator (Euler implicit, HHT, Newmark) that hit the
@@ -1898,6 +2121,28 @@ impl Sim {
         let mut out = [0.0; 8];
         let r = unsafe { omp_sensor_get_camera_summary(self.p, sid, out.as_mut_ptr()) };
         self.check(r).map(|v| if v == 0 { None } else { Some(out) })
+    }
+
+    pub fn sensor_get_camera_rgba(&self, sid: i32, max_bytes: usize) -> R<Option<(u32, u32, f64, Vec<u8>)>> {
+        let mut buf = vec![0u8; max_bytes];
+        let (mut w, mut h, mut ts) = (0 as c_int, 0 as c_int, f64::NAN);
+        let n = self.check(unsafe { omp_sensor_get_camera_rgba(self.p, sid, buf.as_mut_ptr(), max_bytes as c_int, &mut w, &mut h, &mut ts) })?;
+        if n == 0 || w <= 0 || h <= 0 {
+            return Ok(None);
+        }
+        buf.truncate(n as usize);
+        Ok(Some((w as u32, h as u32, ts, buf)))
+    }
+
+    pub fn sensor_get_camera_depth(&self, sid: i32, max_pixels: usize) -> R<Option<(u32, u32, f64, Vec<f32>)>> {
+        let mut buf = vec![0.0f32; max_pixels];
+        let (mut w, mut h, mut ts) = (0 as c_int, 0 as c_int, f64::NAN);
+        let n = self.check(unsafe { omp_sensor_get_camera_depth(self.p, sid, buf.as_mut_ptr(), max_pixels as c_int, &mut w, &mut h, &mut ts) })?;
+        if n == 0 || w <= 0 || h <= 0 {
+            return Ok(None);
+        }
+        buf.truncate(n as usize);
+        Ok(Some((w as u32, h as u32, ts, buf)))
     }
 
     pub fn sensor_get_imu(&self, sid: i32) -> R<Option<[f64; 4]>> {

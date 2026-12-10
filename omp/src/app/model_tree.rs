@@ -3,10 +3,10 @@
 //! non-matching ones on the map canvas), hierarchical folders for Geometries, Subassemblies,
 //! component categories, Connections, and Notes.
 
-use super::canvas::{Canvas, Selection, comp_matches_search};
+use super::canvas::{Canvas, Selection, comp_color_and_tag, comp_matches_search, comp_rect, components_bounds};
 use super::icons::{self, ui as ic};
 use super::theme;
-use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::geom::GeomDim;
 use omp::library::{self, Cat};
 use omp::model::Project;
@@ -226,8 +226,9 @@ fn clip_text(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> Str
     out
 }
 
-fn folder_open_state(ctx: &egui::Context, id: egui::Id, default_open: bool, force_open: bool) -> bool {
-    if force_open {
+fn folder_open_state(ctx: &egui::Context, id: egui::Id, default_open: bool, auto_expand: bool) -> bool {
+    if auto_expand {
+        ctx.data_mut(|d| d.insert_temp(id, true));
         return true;
     }
     ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open)
@@ -237,8 +238,219 @@ fn toggle_folder(ctx: &egui::Context, id: egui::Id, cur: bool) {
     ctx.data_mut(|d| d.insert_temp(id, !cur));
 }
 
-/// Draws the collapsible Model Tree overlay anchored to the left side of the
-/// Model Map viewport (`canvas.last_rect`), including the live component search bar.
+fn floating_panel_frame(dark: bool) -> egui::Frame {
+    let panel_bg = if dark {
+        Color32::from_rgba_unmultiplied(34, 37, 45, 236)
+    } else {
+        Color32::from_rgba_unmultiplied(252, 253, 255, 240)
+    };
+    let panel_stroke = Stroke::new(
+        1.0,
+        if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 24) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 26) },
+    );
+    let shadow = egui::Shadow {
+        offset: [0, 3],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 90 } else { 32 }),
+    };
+    egui::Frame::new()
+        .fill(panel_bg)
+        .stroke(panel_stroke)
+        .corner_radius(CornerRadius::same(7))
+        .shadow(shadow)
+        .inner_margin(egui::Margin::symmetric(7, 6))
+}
+
+/// Draws the floating Navigator (minimap) overlay above the Model Tree in the same visual style.
+/// Returns the bottom screen-Y coordinate of the rendered Navigator window.
+fn show_navigator(
+    ctx: &egui::Context,
+    doc_id: u64,
+    canvas: &mut Canvas,
+    project: &Project,
+    issues: &[Issue],
+    map_rect: Rect,
+    anchor: Pos2,
+    panel_w: f32,
+    query_lc: &str,
+) -> f32 {
+    let searching = !query_lc.is_empty();
+    let zoom_pct = format!("{:.0}%", canvas.zoom * 100.0);
+    let area = egui::Area::new(egui::Id::unique(("map_navigator_overlay", doc_id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .constrain_to(map_rect.shrink(4.0))
+        .show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            floating_panel_frame(dark).show(ui, |ui| {
+                if !canvas.nav_open {
+                    ui.set_max_width(panel_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let toggle = ui
+                            .add(
+                                egui::Button::new((
+                                    icons::atom_sized(ic::CHEVRON_RIGHT, 12.0),
+                                    RichText::new("Navigator").strong().size(12.0),
+                                    RichText::new(&zoom_pct).small().weak(),
+                                ))
+                                .frame_when_inactive(false),
+                            )
+                            .on_hover_text("Expand the Model Map Navigator");
+                        if toggle.clicked() {
+                            canvas.nav_open = true;
+                        }
+                    });
+                    return;
+                }
+
+                ui.set_width(panel_w);
+                ui.set_max_width(panel_w);
+
+                // Header bar matching the Model Tree header style
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add(
+                            egui::Button::new((
+                                icons::atom_sized(ic::CHEVRON_DOWN, 12.0),
+                                RichText::new("Navigator").strong().size(12.0),
+                            ))
+                            .frame_when_inactive(false),
+                        )
+                        .on_hover_text("Collapse Navigator")
+                        .clicked()
+                    {
+                        canvas.nav_open = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .add(egui::Button::new(icons::atom_sized(ic::FIT, 12.0)).frame_when_inactive(false))
+                            .on_hover_text("Fit entire model in view")
+                            .clicked()
+                        {
+                            canvas.fit_request = true;
+                        }
+                        ui.label(RichText::new(&zoom_pct).small().weak());
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                let mini_h = (map_rect.height() * 0.22).clamp(64.0, 124.0);
+                let (resp, painter) = ui.allocate_painter(Vec2::new(panel_w, mini_h), Sense::click_and_drag());
+                let mini_rect = resp.rect;
+
+                let mini_bg = if dark {
+                    Color32::from_gray(22)
+                } else {
+                    Color32::from_rgb(238, 241, 246)
+                };
+                let mini_border = if dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 24)
+                };
+                painter.rect_filled(mini_rect, CornerRadius::same(4), mini_bg);
+                painter.rect_stroke(mini_rect, CornerRadius::same(4), Stroke::new(1.0, mini_border), StrokeKind::Inside);
+
+                let view_world = canvas.view_world_rect(map_rect);
+                let world = if let Some(b) = components_bounds(project) {
+                    let pad = Vec2::new((b.width() * 0.12).max(40.0), (b.height() * 0.12).max(40.0));
+                    b.expand2(pad).union(view_world)
+                } else {
+                    view_world.expand(40.0)
+                };
+
+                let inner = mini_rect.shrink(5.0);
+                let scale = (inner.width() / world.width().max(1.0)).min(inner.height() / world.height().max(1.0));
+                let world_center = world.center();
+                let inner_center = inner.center();
+                let to_mini = |p: Pos2| -> Pos2 { inner_center + (p - world_center) * scale };
+                let to_world = |s: Pos2| -> Pos2 { world_center + (s - inner_center) / scale.max(1e-6) };
+
+                let cpainter = painter.with_clip_rect(mini_rect.shrink(1.0));
+
+                // Faint connection lines for topology context
+                let conn_col = if dark {
+                    Color32::from_rgba_unmultiplied(180, 192, 210, 75)
+                } else {
+                    Color32::from_rgba_unmultiplied(80, 95, 118, 85)
+                };
+                for conn in &project.connections {
+                    if let (Some(ca), Some(cb)) = (project.comp(conn.a.comp), project.comp(conn.b.comp)) {
+                        let pa = to_mini(Pos2::new(ca.pos[0], ca.pos[1]));
+                        let pb = to_mini(Pos2::new(cb.pos[0], cb.pos[1]));
+                        cpainter.line_segment([pa, pb], Stroke::new(0.8, conn_col));
+                    }
+                }
+
+                // Component rectangles
+                let sel_accent = theme::tree_accent();
+                for c in &project.components {
+                    let cr = comp_rect(c);
+                    let p0 = to_mini(cr.min);
+                    let p1 = to_mini(cr.max);
+                    let raw = Rect::from_min_max(p0, p1);
+                    let sz = Vec2::new(raw.width().max(3.0), raw.height().max(2.2));
+                    let mr = Rect::from_center_size(raw.center(), sz);
+
+                    let mut col = if c.sub.is_some() {
+                        Color32::from_rgb(100, 145, 210)
+                    } else if let Some(def) = library::def(&c.kind) {
+                        comp_color_and_tag(canvas.color_mode, c, def, project, issues).0
+                    } else {
+                        Color32::from_gray(130)
+                    };
+                    if searching && !comp_matches_search(c, project, query_lc) {
+                        col = col.gamma_multiply(0.28);
+                    }
+                    cpainter.rect_filled(mr, CornerRadius::same(1), col);
+
+                    let is_sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
+                    if is_sel {
+                        cpainter.rect_stroke(mr.expand(0.5), CornerRadius::same(1), Stroke::new(1.0, sel_accent), StrokeKind::Outside);
+                    }
+                }
+
+                // Current user viewport rectangle
+                let v0 = to_mini(view_world.min);
+                let v1 = to_mini(view_world.max);
+                let vraw = Rect::from_min_max(v0, v1);
+                let vsz = Vec2::new(vraw.width().max(6.0), vraw.height().max(6.0));
+                let vrect = Rect::from_center_size(vraw.center(), vsz);
+                let vp_fill = Color32::from_rgba_unmultiplied(
+                    sel_accent.r(),
+                    sel_accent.g(),
+                    sel_accent.b(),
+                    if dark { 42 } else { 34 },
+                );
+                cpainter.rect_filled(vrect, CornerRadius::same(2), vp_fill);
+                cpainter.rect_stroke(vrect, CornerRadius::same(2), Stroke::new(1.5, sel_accent), StrokeKind::Inside);
+
+                // Click or drag to pan the map
+                if resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if (resp.clicked() || resp.dragged())
+                    && let Some(p) = resp.interact_pointer_pos()
+                {
+                    canvas.center_on_world(to_world(p), project, map_rect);
+                }
+                resp.on_hover_text("Click or drag to navigate the Model Map");
+            });
+        });
+
+    area.response.rect.bottom()
+}
+
+/// Draws the collapsible Model Tree overlay (with the floating Navigator window directly above it)
+/// anchored to the left side of the Model Map viewport (`canvas.last_rect`), including the live
+/// component search bar.
 pub fn show(
     ctx: &egui::Context,
     doc_id: u64,
@@ -259,11 +471,15 @@ pub fn show(
         focus_search = true;
     }
 
-    let anchor = map_rect.left_top() + Vec2::new(10.0, 10.0);
-    let max_h = (map_rect.height() - 52.0).max(90.0);
-
     let query_lc = canvas.search.trim().to_lowercase();
     let searching = !query_lc.is_empty();
+    let last_q_id = egui::Id::unique(("mt_last_search", doc_id));
+    let prev_q: Option<String> = ctx.data(|d| d.get_temp(last_q_id));
+    let search_changed = prev_q.as_deref() != Some(query_lc.as_str());
+    if search_changed {
+        ctx.data_mut(|d| d.insert_temp(last_q_id, query_lc.clone()));
+    }
+    let auto_expand = searching && search_changed;
     let total_comps = project.components.len();
     let matched_count = if searching {
         project.components.iter().filter(|c| comp_matches_search(c, project, &query_lc)).count()
@@ -271,36 +487,22 @@ pub fn show(
         total_comps
     };
 
+    let nav_anchor = map_rect.left_top() + Vec2::new(10.0, 10.0);
+    let tree_w = 240.0_f32.min((map_rect.width() - 28.0).max(160.0));
+    let nav_bottom = show_navigator(ctx, doc_id, canvas, project, issues, map_rect, nav_anchor, tree_w, &query_lc);
+
+    let anchor = Pos2::new(nav_anchor.x, nav_bottom + 8.0);
+    let max_h = (map_rect.bottom() - anchor.y - 42.0).max(90.0);
+
     egui::Area::new(egui::Id::unique(("model_tree_overlay", doc_id)))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .constrain_to(map_rect.shrink(4.0))
         .show(ctx, |ui| {
             let dark = ui.visuals().dark_mode;
-            let panel_bg = if dark {
-                Color32::from_rgba_unmultiplied(34, 37, 45, 236)
-            } else {
-                Color32::from_rgba_unmultiplied(252, 253, 255, 240)
-            };
-            let panel_stroke = Stroke::new(
-                1.0,
-                if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 24) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 26) },
-            );
-            let shadow = egui::Shadow {
-                offset: [0, 3],
-                blur: 10,
-                spread: 0,
-                color: Color32::from_black_alpha(if dark { 90 } else { 32 }),
-            };
-            let frame = egui::Frame::new()
-                .fill(panel_bg)
-                .stroke(panel_stroke)
-                .corner_radius(CornerRadius::same(7))
-                .shadow(shadow)
-                .inner_margin(egui::Margin::symmetric(7, 6));
+            let frame = floating_panel_frame(dark);
 
             frame.show(ui, |ui| {
-                let tree_w = 240.0_f32.min((map_rect.width() - 28.0).max(160.0));
                 if !canvas.tree_open {
                     // Compact collapsed pill on the top-left of the map
                     ui.set_max_width(tree_w);
@@ -504,7 +706,7 @@ pub fn show(
                         if !matching_geoms.is_empty() {
                             any_shown = true;
                             let fid = egui::Id::unique(("mt_geoms", doc_id));
-                            let open = folder_open_state(ctx, fid, true, searching);
+                            let open = folder_open_state(ctx, fid, true, auto_expand);
                             let cnt = format!("{}", matching_geoms.len());
                             let fr = tree_row(
                                 ui,
@@ -568,7 +770,7 @@ pub fn show(
                         if !sub_comps.is_empty() {
                             any_shown = true;
                             let fid = egui::Id::unique(("mt_subs", doc_id));
-                            let open = folder_open_state(ctx, fid, true, searching);
+                            let open = folder_open_state(ctx, fid, true, auto_expand);
                             let sub_col = theme::subassembly(dark);
                             let cnt = format!("{}", sub_comps.len());
                             let fr = tree_row(
@@ -667,7 +869,7 @@ pub fn show(
                             any_shown = true;
 
                             let fid = egui::Id::unique(("mt_cat", doc_id, cat));
-                            let open = folder_open_state(ctx, fid, true, searching);
+                            let open = folder_open_state(ctx, fid, true, auto_expand);
                             let folder_col = items
                                 .first()
                                 .map(|(c, d)| super::canvas::comp_color_and_tag(canvas.color_mode, c, d, project, issues).0)

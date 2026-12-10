@@ -1,24 +1,40 @@
 //! The assistant window: chat with a language model that edits the open model through the tool
-//! layer, provider settings, and the setup instructions (Info tab). Tool edits arrive as jobs that the
-//! app runs on the UI thread (`OmpApp::run_mcp_jobs`), so they go through the normal change /
-//! undo path.
+//! layer, searchable Agent Traces, Engineering Design Log, provider settings, and the setup
+//! instructions (Info tab). Tool edits arrive as jobs that the app runs on the UI thread
+//! (`OmpApp::run_mcp_jobs`), so they go through the normal change / undo path.
 
 use super::icons::{self, ui as ic};
-use eframe::egui::{self, Color32, RichText};
+use super::theme;
+use eframe::egui::{self, Color32, RichText, Stroke};
 use omp::mcp::acp;
 use omp::mcp::attach::{self, Attachment, File, Image};
 use omp::mcp::bridge::{Bridge, UiAccess, UiJob, ui_channel};
 use omp::mcp::config::{self, ANTHROPIC_MODELS, AcpAgent, AcpCfg, AcpOption, CLAUDE_THINKING_MEDIUM, DEFAULT_MCP_PORT, OPENAI_EFFORTS, Provider, Settings};
 use omp::mcp::llm::{self, Event, Turn};
 use omp::mcp::setup::{self, Item};
+use omp::mcp::trace::{
+    self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, PlanStatus, PlanStep, TraceHit, TraceQuery, TraceStatus, TraceStepKind, TraceSummary,
+};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Lightweight borrow of the currently active model tab passed from `OmpApp::update`.
+pub struct ActiveModelCtx<'a> {
+    pub doc_id: u64,
+    pub geom_rev: u64,
+    pub project: &'a omp::model::Project,
+    pub path: Option<&'a Path>,
+    pub design_log: &'a [omp::opt::DesignLogEntry],
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Chat,
+    Traces,
     DesignLog,
     Settings,
     /// setup instructions: ACP, API keys, MCP clients
@@ -38,8 +54,8 @@ const EXAMPLES: &[&str] = &[
     "Find the first five natural frequencies of a 1 m steel cantilever beam.",
 ];
 
-/// State of one chat tab: its conversation, draft message, attachments, worker channel and ACP
-/// agent process.
+/// State of one chat tab: its conversation, draft message, attachments, worker channel, ACP
+/// agent process, and linked durable Agent Trace state.
 struct ChatSession {
     id: u64,
     title: String,
@@ -61,6 +77,27 @@ struct ChatSession {
     attach_msg: Option<String>,
     /// what the running agent process was started for: provider, ACP agent, command line
     agent_key: (Provider, AcpAgent, String),
+    /// durable agent trace ID backing this chat conversation
+    trace_id: Option<String>,
+    /// live execution plan reported by the agent (`trace_plan`)
+    plan: Vec<PlanStep>,
+    /// whether the live plan card is expanded
+    plan_open: bool,
+    /// document ID of the open model when the last assistant turn ended
+    last_agent_doc_id: Option<u64>,
+    /// canonical model snapshot at the end of the last assistant turn
+    last_agent_snap: Option<ModelSnapshot>,
+    /// cached manual engineer edits detected since `last_agent_snap`
+    pending_diff: Vec<String>,
+    /// SHA-256 of the model state corresponding to `pending_diff`
+    pending_diff_sha: Option<String>,
+    /// SHA-256 for which the manual-edit banner was dismissed (still auto-logged on next send)
+    dismissed_diff_sha: Option<String>,
+    /// inline quick note form for logging detected manual edits
+    inline_note_open: bool,
+    inline_note_text: String,
+    /// whether the currently running worker is a prompt turn (as opposed to ACP option discovery)
+    is_prompt_turn: bool,
 }
 
 impl ChatSession {
@@ -80,6 +117,17 @@ impl ChatSession {
             thumbs: HashMap::new(),
             attach_msg: None,
             agent_key,
+            trace_id: None,
+            plan: vec![],
+            plan_open: true,
+            last_agent_doc_id: None,
+            last_agent_snap: None,
+            pending_diff: vec![],
+            pending_diff_sha: None,
+            dismissed_diff_sha: None,
+            inline_note_open: false,
+            inline_note_text: String::new(),
+            is_prompt_turn: false,
         }
     }
 
@@ -90,11 +138,13 @@ impl ChatSession {
         }
         self.rx = None;
         self.busy = false;
+        self.is_prompt_turn = false;
     }
 
     fn finish(&mut self, err: Option<String>) {
         self.busy = false;
         self.rx = None;
+        self.is_prompt_turn = false;
         if let Some(e) = err {
             self.history.push(Turn::Note(format!("error: {e}")));
         }
@@ -105,10 +155,29 @@ impl ChatSession {
         acp::close(&self.agent);
         self.rx = None;
         self.busy = false;
+        self.is_prompt_turn = false;
     }
 
-    fn poll(&mut self, settings: &mut Settings, listed: &mut HashSet<String>) {
-        let Some(rx) = &self.rx else { return };
+    fn clear_pending_diff(&mut self) {
+        self.pending_diff.clear();
+        self.pending_diff_sha = None;
+        self.dismissed_diff_sha = None;
+        self.inline_note_open = false;
+        self.inline_note_text.clear();
+    }
+
+    fn clear_trace_tracking(&mut self) {
+        self.trace_id = None;
+        self.plan.clear();
+        self.plan_open = true;
+        self.last_agent_doc_id = None;
+        self.last_agent_snap = None;
+        self.clear_pending_diff();
+    }
+
+    /// Polls worker events. Returns `true` when a prompt turn just finished or failed.
+    fn poll(&mut self, settings: &mut Settings, listed: &mut HashSet<String>) -> bool {
+        let Some(rx) = &self.rx else { return false };
         let mut done: Option<Option<String>> = None;
         loop {
             match rx.try_recv() {
@@ -123,6 +192,14 @@ impl ChatSession {
                     }
                     settings.acp.offered.insert(a.label().into(), o);
                 }
+                Ok(Event::Plan(steps)) => {
+                    self.plan = steps;
+                    self.plan_open = true;
+                    self.stick = true;
+                }
+                Ok(Event::Trace(id)) => {
+                    self.trace_id = Some(id);
+                }
                 Ok(Event::Done) => done = Some(None),
                 Ok(Event::Failed(e)) => done = Some(Some(e)),
                 Err(TryRecvError::Empty) => break,
@@ -133,8 +210,11 @@ impl ChatSession {
             }
         }
         if let Some(e) = done {
+            let was_prompt = self.is_prompt_turn;
             self.finish(e);
+            return was_prompt;
         }
+        false
     }
 
     /// Applies a change of mode or agent to the next message: the agent process of the old
@@ -190,6 +270,218 @@ impl ChatSession {
     }
 }
 
+/// Inline editing / confirmation UI state inside the Traces detail panel (separated from cached
+/// trace data so borrows stay clean without cloning).
+struct TraceDetailEdit {
+    tag_draft: String,
+    delete_confirm_id: Option<String>,
+    resolving_problem: Option<(usize, String)>,
+    corr_form_open: bool,
+    corr_summary: String,
+    corr_rationale: String,
+    corr_include_diff: bool,
+    status_msg: Option<(bool, String)>,
+}
+
+impl Default for TraceDetailEdit {
+    fn default() -> Self {
+        TraceDetailEdit {
+            tag_draft: String::new(),
+            delete_confirm_id: None,
+            resolving_problem: None,
+            corr_form_open: false,
+            corr_summary: String::new(),
+            corr_rationale: String::new(),
+            corr_include_diff: true,
+            status_msg: None,
+        }
+    }
+}
+
+/// Cached disk index, search filters, and detail view state for the Traces tab.
+/// Disk reads are strictly gated on [`trace::trace_revision`] or filter changes.
+struct TraceBrowser {
+    count_rev: u64,
+    total_count: usize,
+    search_rev: u64,
+    last_filter_key: String,
+    hits: Vec<TraceHit>,
+    selected_id: Option<String>,
+    loaded: Option<(String, u64, Option<AgentTrace>)>,
+    chat_badge: Option<(String, u64, Option<TraceSummary>)>,
+    search: String,
+    filter_this_model: bool,
+    filter_problems: bool,
+    filter_corrections: bool,
+    filter_runs: bool,
+    filter_pinned: bool,
+    edit: TraceDetailEdit,
+}
+
+impl Default for TraceBrowser {
+    fn default() -> Self {
+        TraceBrowser {
+            count_rev: 0,
+            total_count: 0,
+            search_rev: 0,
+            last_filter_key: String::new(),
+            hits: vec![],
+            selected_id: None,
+            loaded: None,
+            chat_badge: None,
+            search: String::new(),
+            filter_this_model: false,
+            filter_problems: false,
+            filter_corrections: false,
+            filter_runs: false,
+            filter_pinned: false,
+            edit: TraceDetailEdit::default(),
+        }
+    }
+}
+
+impl TraceBrowser {
+    /// Refreshes total trace file count only when [`trace::trace_revision`] changes (zero file reads).
+    fn sync_count(&mut self) {
+        let rev = trace::trace_revision();
+        if self.count_rev == rev {
+            return;
+        }
+        let dir = trace::traces_dir();
+        let count = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        let p = e.path();
+                        p.extension().and_then(|x| x.to_str()) == Some("json")
+                            && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        self.total_count = count;
+        self.count_rev = rev;
+    }
+
+    /// Returns a cached [`TraceSummary`] for a chat tab's active trace, caching negative lookups
+    /// too so a missing/deleted trace does not hit disk on every frame.
+    fn badge_for(&mut self, tid: &str) -> Option<TraceSummary> {
+        let rev = trace::trace_revision();
+        if let Some((id, r, summary)) = &self.chat_badge
+            && id == tid
+            && *r == rev
+        {
+            return summary.clone();
+        }
+        let summary = trace::load_trace(&trace::traces_dir(), tid).ok().map(|t| t.summary());
+        self.chat_badge = Some((tid.to_string(), rev, summary.clone()));
+        summary
+    }
+
+    /// Reloads search hits from disk only when `trace_revision()` or query/filters changed.
+    fn ensure_search(&mut self, active_snap: Option<&ModelSnapshot>) {
+        let rev = trace::trace_revision();
+        let use_model = self.filter_this_model && active_snap.is_some();
+        let model_key = if use_model {
+            active_snap
+                .map(|s| format!("{}|{}|{}", s.model_name, s.model_path.as_deref().unwrap_or(""), s.sha256))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.search.trim(),
+            use_model,
+            self.filter_problems,
+            self.filter_corrections,
+            self.filter_runs,
+            self.filter_pinned,
+            model_key
+        );
+        if self.search_rev == rev && self.last_filter_key == key {
+            return;
+        }
+        let mut q = TraceQuery {
+            query: self.search.trim().to_string(),
+            model_name: None,
+            model_path: None,
+            model_sha256: None,
+            tag: None,
+            only_with_problems: self.filter_problems,
+            only_with_corrections: self.filter_corrections,
+            only_with_runs: self.filter_runs,
+            only_pinned: self.filter_pinned,
+            limit: 200,
+        };
+        if use_model
+            && let Some(s) = active_snap
+        {
+            if !s.model_name.trim().is_empty() {
+                q.model_name = Some(s.model_name.clone());
+            }
+            q.model_path = s.model_path.clone();
+            if !s.sha256.is_empty() {
+                q.model_sha256 = Some(s.sha256.clone());
+            }
+        }
+        self.hits = trace::search_traces(&trace::traces_dir(), &q);
+        self.search_rev = rev;
+        self.last_filter_key = key;
+    }
+
+    /// Ensures `self.loaded` holds the currently selected trace (or cached miss) at the latest revision.
+    fn ensure_loaded(&mut self) {
+        let Some(sel) = self.selected_id.clone() else {
+            self.loaded = None;
+            return;
+        };
+        let rev = trace::trace_revision();
+        if let Some((id, r, _)) = &self.loaded
+            && *id == sel
+            && *r == rev
+        {
+            return;
+        }
+        let prev_missing_same = matches!(&self.loaded, Some((id, _, None)) if *id == sel);
+        match trace::load_trace(&trace::traces_dir(), &sel) {
+            Ok(t) => self.loaded = Some((sel, rev, Some(t))),
+            Err(e) => {
+                self.loaded = Some((sel, rev, None));
+                if !prev_missing_same {
+                    self.edit.status_msg = Some((false, e));
+                }
+            }
+        }
+    }
+
+    fn loaded_trace(&self) -> Option<&AgentTrace> {
+        self.loaded.as_ref().and_then(|(_, _, t)| t.as_ref())
+    }
+
+    fn select(&mut self, id: Option<String>) {
+        if self.selected_id != id {
+            self.selected_id = id;
+            self.edit.delete_confirm_id = None;
+            self.edit.resolving_problem = None;
+            self.edit.corr_form_open = false;
+            self.edit.corr_summary.clear();
+            self.edit.corr_rationale.clear();
+            self.edit.tag_draft.clear();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.count_rev = 0;
+        self.search_rev = 0;
+        self.loaded = None;
+        self.chat_badge = None;
+    }
+}
+
+/// Cache key for [`ModelSnapshot`] so hashing only runs when the active document actually changed.
+type SnapCache = (u64, u64, Option<PathBuf>, String, usize, usize, ModelSnapshot);
+
 pub struct Assistant {
     pub open: bool,
     view: View,
@@ -216,6 +508,12 @@ pub struct Assistant {
     tabs_scroll: f32,
     tabs_max_scroll: f32,
     tabs_scroll_to: Option<f32>,
+    /// Agent Traces browser and detail inspector state
+    traces: TraceBrowser,
+    /// cached canonical snapshot of the active document (avoid per-frame SHA-256)
+    cached_snap: Option<SnapCache>,
+    /// throttles periodic manual-edit detection while the assistant window is open
+    last_diff_check: Instant,
 }
 
 impl Assistant {
@@ -228,6 +526,7 @@ impl Assistant {
         let mut a = Assistant {
             open: std::env::var("OMP_ASSISTANT").is_ok(),
             view: match std::env::var("OMP_ASSISTANT").as_deref() {
+                Ok("traces") => View::Traces,
                 Ok("settings") => View::Settings,
                 Ok("setup" | "info") => View::Info,
                 _ => View::Chat,
@@ -251,9 +550,85 @@ impl Assistant {
             tabs_scroll: 0.0,
             tabs_max_scroll: 0.0,
             tabs_scroll_to: None,
+            traces: TraceBrowser::default(),
+            cached_snap: None,
+            last_diff_check: Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now),
         };
         a.sync_bridge();
         a
+    }
+
+    /// Computes or returns a cached [`ModelSnapshot`] for the currently active model.
+    fn snapshot_for(&mut self, active: Option<&ActiveModelCtx<'_>>) -> Option<ModelSnapshot> {
+        let doc = active?;
+        let path_buf = doc.path.map(Path::to_path_buf);
+        let n_comp = doc.project.components.len();
+        let n_conn = doc.project.connections.len();
+        if let Some((id, rev, p, name, nc, ncn, snap)) = &self.cached_snap
+            && *id == doc.doc_id
+            && *rev == doc.geom_rev
+            && *p == path_buf
+            && *name == doc.project.name
+            && *nc == n_comp
+            && *ncn == n_conn
+        {
+            return Some(snap.clone());
+        }
+        let snap = ModelSnapshot::from_project(doc.project, doc.path);
+        self.cached_snap = Some((doc.doc_id, doc.geom_rev, path_buf, doc.project.name.clone(), n_comp, n_conn, snap.clone()));
+        Some(snap)
+    }
+
+    /// Periodically detects manual engineer edits to the open model since the last assistant turn
+    /// (at most once every 500 ms while the window is open and the active chat is idle).
+    fn check_manual_edits(&mut self, active: Option<&ActiveModelCtx<'_>>) {
+        if self.last_diff_check.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let idx = self.active_chat;
+        let should_check = {
+            let chat = &self.chats[idx];
+            !chat.busy && chat.trace_id.is_some() && chat.last_agent_snap.is_some()
+        };
+        if !should_check {
+            return;
+        }
+        self.last_diff_check = Instant::now();
+        let active_doc_id = active.map(|d| d.doc_id);
+        let same_doc = self.chats[idx].last_agent_doc_id == active_doc_id && active_doc_id.is_some();
+        if !same_doc {
+            self.chats[idx].pending_diff.clear();
+            self.chats[idx].pending_diff_sha = None;
+            return;
+        }
+        let Some(cur) = self.snapshot_for(active) else {
+            return;
+        };
+        let chat = &mut self.chats[idx];
+        let Some(before) = chat.last_agent_snap.as_ref() else {
+            return;
+        };
+        if cur.sha256 == before.sha256 {
+            chat.pending_diff.clear();
+            chat.pending_diff_sha = None;
+            return;
+        }
+        if chat.dismissed_diff_sha.as_deref() == Some(cur.sha256.as_str()) {
+            chat.pending_diff.clear();
+            chat.pending_diff_sha = Some(cur.sha256);
+            return;
+        }
+        if chat.pending_diff_sha.as_deref() != Some(cur.sha256.as_str()) {
+            chat.pending_diff = trace::diff_snapshots(before, &cur);
+            chat.pending_diff_sha = Some(cur.sha256);
+        }
+    }
+
+    /// Switches to the Traces tab and selects trace `id`.
+    fn open_trace(&mut self, id: String) {
+        self.view = View::Traces;
+        self.traces.select(Some(id));
+        self.traces.edit.status_msg = None;
     }
 
     /// Opens a new chat tab and switches to it.
@@ -319,38 +694,83 @@ impl Assistant {
         self.bridge = None;
     }
 
-    fn send(&mut self, ctx: &egui::Context) {
+    fn send(&mut self, ctx: &egui::Context, active: Option<&ActiveModelCtx<'_>>) {
         let idx = self.active_chat;
-        let chat = &mut self.chats[idx];
-        let text = chat.input.trim().to_string();
-        if (text.is_empty() && chat.pending.is_empty()) || chat.busy {
+        let can_send = {
+            let chat = &self.chats[idx];
+            (!chat.input.trim().is_empty() || !chat.pending.is_empty()) && !chat.busy
+        };
+        if !can_send {
             return;
         }
+        let current_snap = self.snapshot_for(active);
+        let active_doc_id = active.map(|d| d.doc_id);
+        let provider_label = self.model_label();
+
+        // Automatically record any manual engineer edits made to the open model since the last
+        // assistant turn before sending the follow-up message.
+        if let (Some(tid), Some(before), Some(cur)) = (self.chats[idx].trace_id.clone(), self.chats[idx].last_agent_snap.clone(), current_snap.as_ref())
+            && self.chats[idx].last_agent_doc_id == active_doc_id
+            && cur.sha256 != before.sha256
+        {
+            let diff = trace::diff_snapshots(&before, cur);
+            if !diff.is_empty() {
+                let summary = format!("Engineer edited model ({} change{})", diff.len(), if diff.len() == 1 { "" } else { "s" });
+                let before_sha = Some(before.sha256.clone());
+                let after_sha = Some(cur.sha256.clone());
+                let _ = trace::update_trace(&tid, |t| {
+                    t.record_correction(CorrectionSource::AutoDetected, summary, "", diff.clone(), before_sha, after_sha);
+                    t.link_model(ModelLinkRole::Modified, cur);
+                });
+            }
+        }
+
+        let chat = &mut self.chats[idx];
+        chat.clear_pending_diff();
+        let text = chat.input.trim().to_string();
         chat.input.clear();
         let attachments = std::mem::take(&mut chat.pending);
         chat.attach_msg = None;
         let text = if text.is_empty() { "See the attached file(s).".to_string() } else { text };
+
+        // Pre-create a durable trace if this chat does not yet have one so the UI badge and
+        // Traces tab reflect it immediately.
+        if chat.trace_id.is_none() {
+            let t = AgentTrace::new(&text, &provider_label, current_snap.as_ref());
+            if trace::save_trace(&trace::traces_dir(), &t).is_ok() {
+                chat.trace_id = Some(t.id);
+            }
+        }
+        let trace_id = chat.trace_id.clone();
+
         chat.history.push(Turn::User { text, attachments });
         chat.stick = true;
         let (history, access) = (chat.history.clone(), self.access.clone());
-        self.spawn(idx, ctx, move |settings, cancel, tx, wake, agent| llm::run_agent(settings, history, access, cancel, tx, wake, agent));
+        self.spawn(idx, ctx, true, move |settings, cancel, tx, wake, agent| llm::run_agent(settings, history, access, cancel, tx, wake, agent, trace_id));
     }
 
     /// Starts the ACP agent to list the models and thinking levels it offers.
     fn load_options(&mut self, ctx: &egui::Context) {
         let idx = self.active_chat;
         if !self.chats[idx].busy {
-            self.spawn(idx, ctx, |settings, cancel, tx, wake, agent| acp::connect(&settings, &agent, &cancel, &tx, &wake));
+            self.spawn(idx, ctx, false, |settings, cancel, tx, wake, agent| acp::connect(&settings, &agent, &cancel, &tx, &wake));
         }
     }
 
     /// Runs `work` on a worker thread that reports to chat tab `idx`.
-    fn spawn(&mut self, idx: usize, ctx: &egui::Context, work: impl FnOnce(Settings, Arc<AtomicBool>, Sender<Event>, Box<dyn Fn()>, acp::Slot) + Send + 'static) {
+    fn spawn(
+        &mut self,
+        idx: usize,
+        ctx: &egui::Context,
+        is_prompt_turn: bool,
+        work: impl FnOnce(Settings, Arc<AtomicBool>, Sender<Event>, Box<dyn Fn()>, acp::Slot) + Send + 'static,
+    ) {
         // a change of agent settings not yet applied would end the process started here
         self.sync_agent();
         let settings = self.settings.clone();
         let chat = &mut self.chats[idx];
         chat.busy = true;
+        chat.is_prompt_turn = is_prompt_turn;
         chat.status = "starting…".into();
         chat.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
@@ -363,9 +783,22 @@ impl Assistant {
         }
     }
 
-    fn poll(&mut self) {
-        for c in &mut self.chats {
-            c.poll(&mut self.settings, &mut self.listed);
+    fn poll(&mut self, active: Option<&ActiveModelCtx<'_>>) {
+        let mut finished: Vec<usize> = vec![];
+        for (i, c) in self.chats.iter_mut().enumerate() {
+            if c.poll(&mut self.settings, &mut self.listed) {
+                finished.push(i);
+            }
+        }
+        if !finished.is_empty() {
+            let snap = self.snapshot_for(active);
+            let doc_id = active.map(|d| d.doc_id);
+            for i in finished {
+                let chat = &mut self.chats[i];
+                chat.last_agent_doc_id = doc_id;
+                chat.last_agent_snap = snap.clone();
+                chat.clear_pending_diff();
+            }
         }
     }
 
@@ -386,24 +819,28 @@ impl Assistant {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, design_log: &[omp::opt::DesignLogEntry]) {
-        self.poll();
+    pub fn show(&mut self, ctx: &egui::Context, active_doc: Option<ActiveModelCtx<'_>>) {
+        self.poll(active_doc.as_ref());
         if self.chats.iter().any(|c| c.busy) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
         if !self.open {
             return;
         }
+        self.traces.sync_count();
+        self.check_manual_edits(active_doc.as_ref());
+        let design_log = active_doc.as_ref().map(|d| d.design_log).unwrap_or(&[]);
         let mut open = true;
         // a native OS window (an egui window when viewports are embedded); repaints go through the
         // window's own context
         super::detach::native_window(ctx, "assistant", "Assistant", [540.0, 680.0], &mut open, |ui| {
             let ctx = ui.ctx().clone();
             let ctx = &ctx;
-            self.top_bar(ui, design_log.len());
+            self.top_bar(ui, design_log.len(), self.traces.total_count);
             ui.separator();
             match self.view {
-                View::Chat => self.chat(ui, ctx),
+                View::Chat => self.chat(ui, ctx, active_doc.as_ref()),
+                View::Traces => self.traces_tab(ui, ctx, active_doc.as_ref()),
                 View::DesignLog => self.design_log_tab(ui, design_log),
                 View::Settings => self.settings_tab(ui),
                 View::Info => self.info_tab(ui, ctx),
@@ -416,8 +853,8 @@ impl Assistant {
     }
 
     /// Top bar: chat tabs (scrollable with left/right arrows when overflowing) and `+` on the left;
-    /// Design Log, Settings and Info buttons in the upper right.
-    fn top_bar(&mut self, ui: &mut egui::Ui, log_count: usize) {
+    /// Traces, Design Log, Settings and Info buttons in the upper right.
+    fn top_bar(&mut self, ui: &mut egui::Ui, log_count: usize, trace_count: usize) {
         let mut close_idx: Option<usize> = None;
         let mut add_chat = false;
         let mut start_rename: Option<(u64, String)> = None;
@@ -427,8 +864,20 @@ impl Assistant {
         let overflow = self.tabs_max_scroll > 1.0;
         const SCROLL_STEP: f32 = 120.0;
 
+        let log_label = if log_count > 0 { format!("Design Log ({log_count})") } else { "Design Log".to_string() };
+        let traces_label = if trace_count > 0 { format!("Traces ({trace_count})") } else { "Traces".to_string() };
+
         ui.horizontal(|ui| {
-            let right_w = if log_count > 0 { 184.0 } else { 158.0 };
+            let measure_btn = |text: &str| -> f32 {
+                let tw = egui::WidgetText::from(RichText::new(text).size(12.5))
+                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+                    .size()
+                    .x;
+                let sp = ui.spacing();
+                (tw + 13.0 + sp.icon_spacing + 2.0 * sp.button_padding.x).ceil() + 4.0
+            };
+            let icon_btn_w = (icons::SIZE + 2.0 * ui.spacing().button_padding.x).ceil() + 4.0;
+            let right_w = measure_btn(&traces_label) + measure_btn(&log_label) + 2.0 * icon_btn_w + 3.0 * ui.spacing().item_spacing.x + 8.0;
             let plus_w = 28.0;
             let arrows_w = if overflow { 52.0 } else { 0.0 };
             let tabs_w = (ui.available_width() - right_w - plus_w - arrows_w).max(60.0);
@@ -535,13 +984,20 @@ impl Assistant {
                     self.view = if settings_on { View::Chat } else { View::Settings };
                 }
                 let log_on = self.view == View::DesignLog;
-                let log_label = if log_count > 0 { format!("Design Log ({log_count})") } else { "Design Log".to_string() };
                 if ui
-                    .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
+                    .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(&log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
                     .on_hover_text("Engineering Design Log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
                     .clicked()
                 {
                     self.view = if log_on { View::Chat } else { View::DesignLog };
+                }
+                let traces_on = self.view == View::Traces;
+                if ui
+                    .add(egui::Button::new((icons::atom_sized(ic::LINK, 13.0), RichText::new(&traces_label).size(12.5))).selected(traces_on).frame_when_inactive(traces_on))
+                    .on_hover_text("Searchable Agent Traces (prompts, plans, decisions, problems, engineer corrections, linked models & runs)")
+                    .clicked()
+                {
+                    self.view = if traces_on { View::Chat } else { View::Traces };
                 }
             });
         });
@@ -578,23 +1034,61 @@ impl Assistant {
         format!("{p} · {}", c.model)
     }
 
-    fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, active: Option<&ActiveModelCtx<'_>>) {
         let ready = self.settings.ready();
         let idx = self.active_chat;
+        let dark = ui.visuals().dark_mode;
         self.chats[idx].take_attachments(ui);
         self.mode_bar(ui, ctx);
         let model_label = self.model_label();
-        ui.horizontal(|ui| {
+        let trace_id = self.chats[idx].trace_id.clone();
+        let trace_summary = trace_id.as_deref().and_then(|tid| self.traces.badge_for(tid));
+        let mut open_trace_id: Option<String> = None;
+
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(model_label).weak().small());
             if let Some(b) = &self.bridge {
                 ui.label(RichText::new(format!("· MCP on :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Antigravity, Cursor) can edit this model; see Info (ⓘ)");
             }
+            if let Some(tid) = &trace_id {
+                let badge_text = if let Some(s) = &trace_summary {
+                    let mut parts = vec![format!("Trace · {} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" })];
+                    if s.open_problem_count > 0 {
+                        parts.push(format!("{} open", s.open_problem_count));
+                    } else if s.problem_count > 0 {
+                        parts.push(format!("{} issue{}", s.problem_count, if s.problem_count == 1 { "" } else { "s" }));
+                    }
+                    if s.run_count > 0 {
+                        parts.push(format!("{} run{}", s.run_count, if s.run_count == 1 { "" } else { "s" }));
+                    }
+                    parts.join(" · ")
+                } else {
+                    "Trace".to_string()
+                };
+                let tint = if trace_summary.as_ref().is_some_and(|s| s.open_problem_count > 0) {
+                    theme::warn(dark)
+                } else {
+                    theme::info(dark)
+                };
+                if ui
+                    .add(egui::Button::new((icons::atom_colored(ic::LINK, 12.0, tint), RichText::new(badge_text).small().color(tint))).frame_when_inactive(false))
+                    .on_hover_text(format!("Open Agent Trace {tid} in the Traces tab"))
+                    .clicked()
+                {
+                    open_trace_id = Some(tid.clone());
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let chat = &mut self.chats[idx];
-                if ui.add_enabled(!chat.history.is_empty(), icons::button(ic::TRASH, "Clear")).on_hover_text("Clear this conversation").clicked() {
+                if ui
+                    .add_enabled(!chat.history.is_empty() || chat.trace_id.is_some(), icons::button(ic::TRASH, "Clear"))
+                    .on_hover_text("Clear this conversation (the saved Agent Trace remains in the Traces tab)")
+                    .clicked()
+                {
                     chat.stop();
                     chat.history.clear();
                     chat.thumbs.clear();
+                    chat.clear_trace_tracking();
                     acp::close(&chat.agent);
                 }
             });
@@ -623,8 +1117,23 @@ impl Assistant {
         }
         let chat = &mut self.chats[idx];
         let chat_id = chat.id;
-        // the conversation takes the space above the input box
-        let input_h = 92.0 + if chat.pending.is_empty() { 0.0 } else { 88.0 } + if chat.attach_msg.is_some() { 18.0 } else { 0.0 };
+        // Reserve height below the conversation scroll area for plan card, edit banner, attachments, and input box.
+        let plan_h = if chat.plan.is_empty() {
+            0.0
+        } else if chat.plan_open {
+            32.0 + (chat.plan.len().min(5) as f32 * 22.0) + 10.0
+        } else {
+            32.0
+        };
+        let show_edit_banner = !chat.busy && !chat.pending_diff.is_empty();
+        let edit_h = if !show_edit_banner {
+            0.0
+        } else if chat.inline_note_open {
+            98.0
+        } else {
+            38.0
+        };
+        let input_h = 92.0 + plan_h + edit_h + if chat.pending.is_empty() { 0.0 } else { 88.0 } + if chat.attach_msg.is_some() { 18.0 } else { 0.0 };
         let h = (ui.available_height() - input_h).max(80.0);
         // results of tool calls by id
         let results: HashMap<&str, (&str, bool)> = chat.history.iter().filter_map(|t| if let Turn::Tool { id, content, is_error, .. } = t { Some((id.as_str(), (content.as_str(), *is_error))) } else { None }).collect();
@@ -690,8 +1199,91 @@ impl Assistant {
         if let Some(p) = pick {
             chat.input = p;
         }
+
+        // Live Plan Progress Card
+        if !chat.plan.is_empty() {
+            let done_count = chat.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
+            let total_count = chat.plan.len();
+            let card_bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(245, 247, 251) };
+            let card_border = theme::card_stroke(dark);
+            egui::Frame::new()
+                .fill(card_bg)
+                .stroke(Stroke::new(1.0, card_border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let arrow = if chat.plan_open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT };
+                        let hdr = format!("Plan ({done_count}/{total_count} done)");
+                        if ui.add(egui::Button::new((icons::atom_sized(arrow, 12.0), RichText::new(hdr).small().strong())).frame_when_inactive(false)).clicked() {
+                            chat.plan_open = !chat.plan_open;
+                        }
+                        if chat.plan.iter().any(|s| s.status == PlanStatus::InProgress) && !chat.plan_open {
+                            ui.spinner();
+                        }
+                    });
+                    if chat.plan_open {
+                        egui::ScrollArea::vertical().id_salt(("chat_plan", chat_id)).max_height(112.0).auto_shrink([false, true]).show(ui, |ui| {
+                            render_plan_rows(ui, &chat.plan, dark);
+                        });
+                    }
+                });
+        }
+
+        // Manual Engineer Edit Banner
+        let mut save_inline_note = false;
+        if show_edit_banner {
+            let n = chat.pending_diff.len();
+            let banner_bg = if dark { Color32::from_rgb(56, 44, 22) } else { Color32::from_rgb(254, 246, 226) };
+            let banner_border = if dark { Color32::from_rgb(125, 92, 36) } else { Color32::from_rgb(225, 185, 105) };
+            let banner_fg = theme::warn(dark);
+            let diff_tip = chat.pending_diff.join("\n");
+            egui::Frame::new()
+                .fill(banner_bg)
+                .stroke(Stroke::new(1.0, banner_border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, ic::EDIT, 13.0, banner_fg);
+                        ui.label(
+                            RichText::new(format!("Engineer edits detected ({n} change{} since last assistant turn)", if n == 1 { "" } else { "s" }))
+                                .small()
+                                .color(banner_fg),
+                        )
+                        .on_hover_text(format!("{diff_tip}\n\nEdits are also logged automatically when you send your next message."));
+                        if ui.small_button(if chat.inline_note_open { "Hide note" } else { "Record note" }).clicked() {
+                            chat.inline_note_open = !chat.inline_note_open;
+                        }
+                        if ui.small_button("Dismiss").on_hover_text("Hide this banner (changes will still auto-log on your next message)").clicked() {
+                            chat.dismissed_diff_sha = chat.pending_diff_sha.clone();
+                            chat.pending_diff.clear();
+                            chat.inline_note_open = false;
+                        }
+                    });
+                    if chat.inline_note_open {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 96.0).max(120.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut chat.inline_note_text)
+                                    .desired_width(w)
+                                    .hint_text("Why did you make this edit? (optional rationale)"),
+                            );
+                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui.small_button("Save to trace").clicked() || enter {
+                                save_inline_note = true;
+                            }
+                        });
+                    }
+                });
+        }
+
         ui.separator();
         let mut send = false;
+        let mut stopped = false;
         if !chat.pending.is_empty() {
             let mut remove: Option<usize> = None;
             ui.horizontal_wrapped(|ui| {
@@ -740,7 +1332,7 @@ impl Assistant {
                 }
                 if chat.busy {
                     if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
-                        chat.stop();
+                        stopped = true;
                     }
                 } else if ui.add_enabled(!chat.input.trim().is_empty() || !chat.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
                     send = true;
@@ -754,8 +1346,56 @@ impl Assistant {
                 }
             });
         });
+
+        if save_inline_note {
+            let snap = self.snapshot_for(active);
+            let doc_id = active.map(|d| d.doc_id);
+            let chat = &mut self.chats[idx];
+            if let Some(tid) = chat.trace_id.clone() {
+                let note_text = chat.inline_note_text.trim().to_string();
+                let diff = chat.pending_diff.clone();
+                let summary = if !note_text.is_empty() {
+                    note_text.lines().next().unwrap_or("Engineer edit").trim().to_string()
+                } else {
+                    format!("Engineer edited model ({} change{})", diff.len(), if diff.len() == 1 { "" } else { "s" })
+                };
+                let rationale = if note_text.lines().count() > 1 { note_text } else { String::new() };
+                let before_sha = chat.last_agent_snap.as_ref().map(|s| s.sha256.clone());
+                let after_sha = snap.as_ref().map(|s| s.sha256.clone());
+                let snap_ref = snap.as_ref();
+                if trace::update_trace(&tid, |t| {
+                    t.record_correction(CorrectionSource::EngineerNote, summary, rationale, diff, before_sha, after_sha);
+                    if let Some(s) = snap_ref {
+                        t.link_model(ModelLinkRole::Modified, s);
+                    }
+                })
+                .is_ok()
+                {
+                    chat.last_agent_doc_id = doc_id;
+                    chat.last_agent_snap = snap;
+                    chat.clear_pending_diff();
+                    chat.history.push(Turn::Note("recorded engineer edit to agent trace".into()));
+                    chat.stick = true;
+                }
+            }
+        }
+        if stopped {
+            let was_prompt = self.chats[idx].is_prompt_turn;
+            let snap = if was_prompt { self.snapshot_for(active) } else { None };
+            let doc_id = active.map(|d| d.doc_id);
+            let chat = &mut self.chats[idx];
+            chat.stop();
+            if was_prompt {
+                chat.last_agent_doc_id = doc_id;
+                chat.last_agent_snap = snap;
+                chat.clear_pending_diff();
+            }
+        }
         if send {
-            self.send(ctx);
+            self.send(ctx, active);
+        }
+        if let Some(tid) = open_trace_id {
+            self.open_trace(tid);
         }
     }
 
@@ -1058,6 +1698,404 @@ impl Assistant {
         });
     }
 
+    /// Searchable Agent Traces tab: list & filter across projects, inspect decisions, problems,
+    /// engineer corrections, linked models/runs, timeline, and export / inject into Chat.
+    fn traces_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, active: Option<&ActiveModelCtx<'_>>) {
+        let dark = ui.visuals().dark_mode;
+        let has_active = active.is_some();
+
+        // Only compute/fetch ModelSnapshot when "This model" filter or correction form needs it.
+        let active_snap = if has_active && (self.traces.filter_this_model || self.traces.edit.corr_form_open) {
+            self.snapshot_for(active)
+        } else {
+            None
+        };
+        self.traces.ensure_search(active_snap.as_ref());
+        self.traces.ensure_loaded();
+
+        // Top controls bar: search + clear + Import + Refresh
+        let mut do_import = false;
+        let mut do_refresh = false;
+        ui.horizontal(|ui| {
+            let clear_w = if self.traces.search.is_empty() { 0.0 } else { 26.0 };
+            let right_btns_w = 66.0;
+            let search_w = (ui.available_width() - clear_w - right_btns_w - 8.0).max(120.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.traces.search)
+                    .desired_width(search_w)
+                    .hint_text("Search traces: prompts, decisions, problems, corrections, models, tags…"),
+            );
+            if !self.traces.search.is_empty()
+                && ui
+                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame_when_inactive(false))
+                    .on_hover_text("Clear search")
+                    .clicked()
+            {
+                self.traces.search.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(icons::atom_sized(ic::RELOAD, 14.0)).frame_when_inactive(false))
+                    .on_hover_text("Refresh traces from disk")
+                    .clicked()
+                {
+                    do_refresh = true;
+                }
+                if ui
+                    .add(egui::Button::new(icons::atom_sized(ic::IMPORT, 14.0)).frame_when_inactive(false))
+                    .on_hover_text("Import an exported Agent Trace (.json)")
+                    .clicked()
+                {
+                    do_import = true;
+                }
+            });
+        });
+
+        // Filter chips row + count
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let model_tip = if has_active {
+                "Only show traces linked to the currently open model (by name, path, or SHA-256)"
+            } else {
+                "Open a model to filter traces for it"
+            };
+            if ui
+                .add_enabled(has_active, egui::Button::new(RichText::new("This model").small()).selected(has_active && self.traces.filter_this_model))
+                .on_hover_text(model_tip)
+                .clicked()
+            {
+                self.traces.filter_this_model = !self.traces.filter_this_model;
+            }
+            for (flag, label, tip) in [
+                (&mut self.traces.filter_problems, "Problems", "Only traces with recorded problems or errors"),
+                (&mut self.traces.filter_corrections, "Corrections", "Only traces with auto-detected or manual engineer corrections"),
+                (&mut self.traces.filter_runs, "Runs", "Only traces linked to simulation or study runs"),
+                (&mut self.traces.filter_pinned, "Pinned", "Only pinned traces"),
+            ] {
+                if ui.add(egui::Button::new(RichText::new(label).small()).selected(*flag)).on_hover_text(tip).clicked() {
+                    *flag = !*flag;
+                }
+            }
+            let shown = self.traces.hits.len();
+            let total = self.traces.total_count;
+            let count_txt = if shown == total {
+                format!("{total} trace{}", if total == 1 { "" } else { "s" })
+            } else {
+                format!("{shown} of {total} traces")
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(count_txt).small().weak());
+            });
+        });
+
+        // Transient status feedback banner
+        let mut clear_status = false;
+        if let Some((ok, msg)) = &self.traces.edit.status_msg {
+            let col = if *ok { theme::success(dark) } else { theme::error(dark) };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(msg).small().color(col));
+                if ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 11.0)).frame(false)).clicked() {
+                    clear_status = true;
+                }
+            });
+        }
+        if clear_status {
+            self.traces.edit.status_msg = None;
+        }
+
+        if do_import {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).pick_file() {
+                match trace::import_trace(&trace::traces_dir(), &path) {
+                    Ok(t) => {
+                        let id = t.id.clone();
+                        self.traces.select(Some(id.clone()));
+                        self.traces.edit.status_msg = Some((true, format!("Imported trace {id}.")));
+                    }
+                    Err(e) => self.traces.edit.status_msg = Some((false, e)),
+                }
+            }
+        }
+        if do_refresh {
+            self.traces.invalidate();
+            self.traces.sync_count();
+            self.traces.ensure_search(active_snap.as_ref());
+            self.traces.ensure_loaded();
+        }
+
+        ui.separator();
+
+        // Compute optional model-diff hint for the inline correction form in detail view.
+        let active_doc_id = active.map(|d| d.doc_id);
+        let model_diff_label = if self.traces.edit.corr_form_open
+            && let (Some(trace_ref), Some(cur)) = (self.traces.loaded_trace(), active_snap.as_ref())
+        {
+            let before = self
+                .chats
+                .iter()
+                .find(|c| c.trace_id.as_deref() == Some(trace_ref.id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some())
+                .and_then(|c| c.last_agent_snap.as_ref());
+            if let Some(b) = before
+                && b.sha256 != cur.sha256
+            {
+                let n = trace::diff_snapshots(b, cur).len();
+                Some(format!("Include current model diff ({n} change{})", if n == 1 { "" } else { "s" }))
+            } else if trace_ref.model_links.last().map(|m| m.model_sha256.as_str()) != Some(cur.sha256.as_str()) {
+                Some(format!("Link current model snapshot ({})", short_sha(&cur.sha256)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let avail_w = ui.available_width();
+        let wide = avail_w >= 820.0;
+        let mut select_id: Option<Option<String>> = None;
+        let mut clear_filters = false;
+        let mut action: Option<TraceAction> = None;
+
+        if wide {
+            let left_w = (avail_w * 0.40).clamp(300.0, 420.0);
+            let right_w = (avail_w - left_w - 14.0).max(320.0);
+            let h = ui.available_height().max(120.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_min_height(h);
+                    render_trace_list(
+                        ui,
+                        &self.traces.hits,
+                        self.traces.total_count,
+                        self.traces.selected_id.as_deref(),
+                        !self.traces.search.trim().is_empty(),
+                        dark,
+                        &mut select_id,
+                        &mut clear_filters,
+                    );
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.set_min_height(h);
+                    if let Some((_, _, Some(t))) = &self.traces.loaded {
+                        render_trace_detail(ui, t, &mut self.traces.edit, model_diff_label.as_deref(), dark, &mut action);
+                    } else {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("Select a trace to inspect").strong());
+                            ui.label(RichText::new("View prompts, plans, decisions, problems, engineer corrections, linked models, runs, and timeline.").small().weak());
+                        });
+                    }
+                });
+            });
+        } else if self.traces.selected_id.is_some() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new((icons::atom_sized(ic::CHEVRON_LEFT, 13.0), RichText::new("All traces").small())).frame_when_inactive(false))
+                    .clicked()
+                {
+                    select_id = Some(None);
+                }
+            });
+            ui.add_space(2.0);
+            if let Some((_, _, Some(t))) = &self.traces.loaded {
+                render_trace_detail(ui, t, &mut self.traces.edit, model_diff_label.as_deref(), dark, &mut action);
+            } else {
+                ui.label(RichText::new("Trace could not be loaded.").weak());
+            }
+        } else {
+            render_trace_list(
+                ui,
+                &self.traces.hits,
+                self.traces.total_count,
+                None,
+                !self.traces.search.trim().is_empty(),
+                dark,
+                &mut select_id,
+                &mut clear_filters,
+            );
+        }
+
+        if clear_filters {
+            self.traces.search.clear();
+            self.traces.filter_this_model = false;
+            self.traces.filter_problems = false;
+            self.traces.filter_corrections = false;
+            self.traces.filter_runs = false;
+            self.traces.filter_pinned = false;
+        }
+        if let Some(new_sel) = select_id {
+            self.traces.select(new_sel);
+        }
+        if let Some(act) = action {
+            self.handle_trace_action(act, ctx, active);
+        }
+    }
+
+    fn handle_trace_action(&mut self, action: TraceAction, ctx: &egui::Context, active: Option<&ActiveModelCtx<'_>>) {
+        match action {
+            TraceAction::UseInChat(id) => {
+                if let Some(t) = self.traces.loaded_trace()
+                    && t.id == id
+                {
+                    let brief = trace::context_brief(t);
+                    let chat = &mut self.chats[self.active_chat];
+                    if chat.input.trim().is_empty() {
+                        chat.input = format!("{brief}\nUsing the prior trace above, ");
+                    } else {
+                        chat.input.push_str("\n\n");
+                        chat.input.push_str(&brief);
+                    }
+                    self.view = View::Chat;
+                }
+            }
+            TraceAction::TogglePin(id) => {
+                if let Err(e) = trace::update_trace(&id, |t| t.pinned = !t.pinned) {
+                    self.traces.edit.status_msg = Some((false, e));
+                }
+            }
+            TraceAction::CopyMarkdown(id) => {
+                if let Some(t) = self.traces.loaded_trace()
+                    && t.id == id
+                {
+                    ctx.copy_text(trace::render_markdown(t));
+                    self.traces.edit.status_msg = Some((true, "Copied Markdown to clipboard.".into()));
+                }
+            }
+            TraceAction::ExportMarkdown(id) => {
+                if let Some(t) = self.traces.loaded_trace()
+                    && t.id == id
+                {
+                    let md = trace::render_markdown(t);
+                    let dflt = format!("trace_{}.md", t.id);
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(dflt).save_file() {
+                        match std::fs::write(&path, md.as_bytes()) {
+                            Ok(()) => self.traces.edit.status_msg = Some((true, format!("Exported Markdown to {}.", path.display()))),
+                            Err(e) => self.traces.edit.status_msg = Some((false, format!("{}: {e}", path.display()))),
+                        }
+                    }
+                }
+            }
+            TraceAction::ExportJson(id) => {
+                if let Some(t) = self.traces.loaded_trace()
+                    && t.id == id
+                {
+                    let dflt = format!("trace_{}.json", t.id);
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).set_file_name(dflt).save_file() {
+                        let res = serde_json::to_string_pretty(t)
+                            .map_err(|e| format!("serialize trace: {e}"))
+                            .and_then(|json| std::fs::write(&path, json.as_bytes()).map_err(|e| format!("{}: {e}", path.display())));
+                        match res {
+                            Ok(()) => self.traces.edit.status_msg = Some((true, format!("Exported JSON to {}.", path.display()))),
+                            Err(e) => self.traces.edit.status_msg = Some((false, e)),
+                        }
+                    }
+                }
+            }
+            TraceAction::Delete(id) => match trace::delete_trace(&trace::traces_dir(), &id) {
+                Ok(()) => {
+                    for c in &mut self.chats {
+                        if c.trace_id.as_deref() == Some(id.as_str()) {
+                            c.clear_trace_tracking();
+                        }
+                    }
+                    self.traces.select(None);
+                    self.traces.loaded = None;
+                    self.traces.edit.status_msg = Some((true, format!("Deleted trace {id}.")));
+                }
+                Err(e) => self.traces.edit.status_msg = Some((false, e)),
+            },
+            TraceAction::AddTag(id, tag) => {
+                let trimmed = tag.trim().to_string();
+                if !trimmed.is_empty() {
+                    match trace::update_trace(&id, |t| {
+                        t.add_tags(&[trimmed]);
+                        t.updated_utc = now_utc();
+                    }) {
+                        Ok(_) => self.traces.edit.tag_draft.clear(),
+                        Err(e) => self.traces.edit.status_msg = Some((false, e)),
+                    }
+                }
+            }
+            TraceAction::RemoveTag(id, tag) => {
+                if let Err(e) = trace::update_trace(&id, |t| {
+                    t.tags.retain(|x| x != &tag);
+                    t.updated_utc = now_utc();
+                }) {
+                    self.traces.edit.status_msg = Some((false, e));
+                }
+            }
+            TraceAction::ResolveProblem(id, idx, res) => {
+                let res_trimmed = res.trim().to_string();
+                if !res_trimmed.is_empty() {
+                    match trace::update_trace(&id, |t| {
+                        if let Some(p) = t.problems.get_mut(idx) {
+                            p.resolution = Some(res_trimmed);
+                            p.resolved = true;
+                            t.updated_utc = now_utc();
+                        }
+                    }) {
+                        Ok(_) => {
+                            self.traces.edit.resolving_problem = None;
+                            self.traces.edit.status_msg = Some((true, "Saved problem resolution.".into()));
+                        }
+                        Err(e) => self.traces.edit.status_msg = Some((false, e)),
+                    }
+                }
+            }
+            TraceAction::RecordCorrection { id, summary, rationale, include_diff } => {
+                let sum = summary.trim().to_string();
+                if sum.is_empty() {
+                    return;
+                }
+                let rat = rationale.trim().to_string();
+                let active_doc_id = active.map(|d| d.doc_id);
+                let cur_snap = if include_diff { self.snapshot_for(active) } else { None };
+                let before_snap = self
+                    .chats
+                    .iter()
+                    .find(|c| c.trace_id.as_deref() == Some(id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some())
+                    .and_then(|c| c.last_agent_snap.clone());
+                let diff_lines = match (&before_snap, &cur_snap) {
+                    (Some(b), Some(a)) if b.sha256 != a.sha256 => trace::diff_snapshots(b, a),
+                    _ => vec![],
+                };
+                let before_sha = before_snap
+                    .as_ref()
+                    .map(|s| s.sha256.clone())
+                    .or_else(|| self.traces.loaded_trace().and_then(|t| t.model_links.last().map(|m| m.model_sha256.clone())));
+                let after_sha = cur_snap.as_ref().map(|s| s.sha256.clone());
+                let snap_ref = cur_snap.as_ref();
+                match trace::update_trace(&id, |t| {
+                    t.record_correction(CorrectionSource::EngineerNote, sum, rat, diff_lines, before_sha, after_sha);
+                    if let Some(s) = snap_ref {
+                        t.link_model(ModelLinkRole::Modified, s);
+                    }
+                }) {
+                    Ok(_) => {
+                        self.traces.edit.corr_form_open = false;
+                        self.traces.edit.corr_summary.clear();
+                        self.traces.edit.corr_rationale.clear();
+                        self.traces.edit.status_msg = Some((true, "Recorded engineer correction.".into()));
+                        if let Some(snap) = cur_snap {
+                            for c in &mut self.chats {
+                                if c.trace_id.as_deref() == Some(id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some() {
+                                    c.last_agent_snap = Some(snap.clone());
+                                    c.clear_pending_diff();
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.traces.edit.status_msg = Some((false, e)),
+                }
+            }
+            TraceAction::CopyText(text, label) => {
+                ctx.copy_text(text);
+                self.traces.edit.status_msg = Some((true, format!("Copied {label}.")));
+            }
+        }
+    }
+
     /// Immutable Engineering Design Log timeline (DOE, Optimization, Surrogate, Verify, MC, Apply).
     fn design_log_tab(&mut self, ui: &mut egui::Ui, log: &[omp::opt::DesignLogEntry]) {
         let dark = ui.visuals().dark_mode;
@@ -1265,4 +2303,886 @@ fn thumb(thumbs: &mut HashMap<usize, (Arc<Vec<u8>>, egui::TextureHandle)>, ctx: 
 /// `size` scaled down to a height of at most `max_h`.
 fn fit(size: egui::Vec2, max_h: f32) -> egui::Vec2 {
     size * (max_h / size.y.max(1.0)).min(1.0)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Agent Trace UI helpers
+// -------------------------------------------------------------------------------------------------
+
+enum TraceAction {
+    UseInChat(String),
+    TogglePin(String),
+    CopyMarkdown(String),
+    ExportMarkdown(String),
+    ExportJson(String),
+    Delete(String),
+    AddTag(String, String),
+    RemoveTag(String, String),
+    ResolveProblem(String, usize, String),
+    RecordCorrection { id: String, summary: String, rationale: String, include_diff: bool },
+    CopyText(String, String),
+}
+
+fn now_utc() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    omp::attest::utc_string(secs)
+}
+
+fn short_sha(s: &str) -> String {
+    s.chars().take(10).collect()
+}
+
+fn relative_time(created_unix: u64, created_utc: &str) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if created_unix > 0 && now >= created_unix {
+        let dt = now - created_unix;
+        if dt < 60 {
+            return "just now".into();
+        }
+        if dt < 3600 {
+            return format!("{}m ago", dt / 60);
+        }
+        if dt < 86_400 {
+            return format!("{}h ago", dt / 3600);
+        }
+        if dt < 7 * 86_400 {
+            return format!("{}d ago", dt / 86_400);
+        }
+    }
+    created_utc.chars().take(10).collect()
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().strong().color(fg));
+        });
+}
+
+fn status_colors(status: TraceStatus, dark: bool) -> (Color32, Color32) {
+    match (status, dark) {
+        (TraceStatus::Active, true) => (Color32::from_rgb(145, 200, 255), Color32::from_rgb(28, 52, 82)),
+        (TraceStatus::Active, false) => (Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
+        (TraceStatus::Completed, true) => (Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
+        (TraceStatus::Completed, false) => (Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
+        (TraceStatus::Failed, true) => (Color32::from_rgb(245, 130, 115), Color32::from_rgb(76, 32, 28)),
+        (TraceStatus::Failed, false) => (Color32::from_rgb(168, 32, 24), Color32::from_rgb(252, 224, 220)),
+        (TraceStatus::Stopped, true) => (Color32::from_gray(185), Color32::from_gray(54)),
+        (TraceStatus::Stopped, false) => (Color32::from_gray(85), Color32::from_gray(232)),
+    }
+}
+
+fn role_colors(role: ModelLinkRole, dark: bool) -> (Color32, Color32) {
+    match (role, dark) {
+        (ModelLinkRole::Initial, true) => (Color32::from_gray(200), Color32::from_gray(56)),
+        (ModelLinkRole::Initial, false) => (Color32::from_gray(72), Color32::from_gray(230)),
+        (ModelLinkRole::Modified, true) => (Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
+        (ModelLinkRole::Modified, false) => (Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
+        (ModelLinkRole::Run, true) => (Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
+        (ModelLinkRole::Run, false) => (Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
+        (ModelLinkRole::Saved, true) => (Color32::from_rgb(145, 200, 255), Color32::from_rgb(28, 52, 82)),
+        (ModelLinkRole::Saved, false) => (Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
+        (ModelLinkRole::Loaded, true) => (Color32::from_rgb(195, 165, 245), Color32::from_rgb(54, 40, 82)),
+        (ModelLinkRole::Loaded, false) => (Color32::from_rgb(98, 54, 165), Color32::from_rgb(236, 228, 252)),
+    }
+}
+
+fn step_kind_badge(kind: TraceStepKind, dark: bool) -> (&'static str, Color32, Color32) {
+    match (kind, dark) {
+        (TraceStepKind::Prompt, true) => ("Prompt", Color32::from_rgb(155, 205, 255), Color32::from_rgb(30, 52, 82)),
+        (TraceStepKind::Prompt, false) => ("Prompt", Color32::from_rgb(22, 88, 172), Color32::from_rgb(222, 236, 254)),
+        (TraceStepKind::Reasoning, true) => ("Reasoning", Color32::from_rgb(198, 168, 248), Color32::from_rgb(54, 40, 82)),
+        (TraceStepKind::Reasoning, false) => ("Reasoning", Color32::from_rgb(102, 56, 168), Color32::from_rgb(238, 230, 252)),
+        (TraceStepKind::ToolCall, true) => ("Tool", Color32::from_gray(205), Color32::from_gray(54)),
+        (TraceStepKind::ToolCall, false) => ("Tool", Color32::from_gray(70), Color32::from_gray(232)),
+        (TraceStepKind::AssistantReply, true) => ("Reply", Color32::from_rgb(135, 220, 155), Color32::from_rgb(28, 60, 38)),
+        (TraceStepKind::AssistantReply, false) => ("Reply", Color32::from_rgb(22, 118, 50), Color32::from_rgb(220, 244, 226)),
+        (TraceStepKind::Run, true) => ("Run", Color32::from_rgb(125, 215, 225), Color32::from_rgb(24, 58, 66)),
+        (TraceStepKind::Run, false) => ("Run", Color32::from_rgb(16, 108, 122), Color32::from_rgb(216, 242, 246)),
+        (TraceStepKind::EngineerEdit, true) => ("Edit", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
+        (TraceStepKind::EngineerEdit, false) => ("Edit", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
+        (TraceStepKind::Note, true) => ("Note", Color32::from_gray(190), Color32::from_gray(50)),
+        (TraceStepKind::Note, false) => ("Note", Color32::from_gray(85), Color32::from_gray(235)),
+    }
+}
+
+/// Renders an ordered execution plan checklist (shared between the live Chat Plan card and Trace Detail).
+fn render_plan_rows(ui: &mut egui::Ui, steps: &[PlanStep], dark: bool) {
+    let ok_col = theme::success(dark);
+    let err_col = theme::error(dark);
+    let dim_col = ui.visuals().weak_text_color();
+    for step in steps {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            match step.status {
+                PlanStatus::InProgress => {
+                    ui.spinner();
+                    ui.label(RichText::new(&step.title).small().strong());
+                }
+                PlanStatus::Done => {
+                    icons::show(ui, ic::CHECK, 13.0, ok_col);
+                    ui.label(RichText::new(&step.title).small());
+                }
+                PlanStatus::Failed => {
+                    icons::show(ui, ic::ERROR, 13.0, err_col);
+                    ui.label(RichText::new(&step.title).small().color(err_col));
+                }
+                PlanStatus::Pending => {
+                    icons::show(ui, ic::DOT, 10.0, dim_col);
+                    ui.label(RichText::new(&step.title).small());
+                }
+                PlanStatus::Skipped => {
+                    icons::show(ui, ic::MINUS, 12.0, dim_col);
+                    ui.label(RichText::new(&step.title).small().weak());
+                }
+            }
+            if !step.note.is_empty() {
+                ui.label(RichText::new(format!("— {}", step.note)).small().weak());
+            }
+        });
+    }
+}
+
+/// Renders the scrollable list of matching Agent Traces.
+#[allow(clippy::too_many_arguments)]
+fn render_trace_list(
+    ui: &mut egui::Ui,
+    hits: &[TraceHit],
+    total_count: usize,
+    selected_id: Option<&str>,
+    has_query: bool,
+    dark: bool,
+    select_id: &mut Option<Option<String>>,
+    clear_filters: &mut bool,
+) {
+    if hits.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if total_count == 0 {
+                ui.label(RichText::new("No Agent Traces saved yet.").strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Agent Traces automatically record prompts, execution plans, design decisions & alternatives considered, problems & resolutions, auto-detected engineer corrections, linked models (SHA-256), and simulation runs.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("Start a conversation in Chat (or connect an MCP client) and traces will accumulate here automatically.").small().weak());
+            } else {
+                ui.label(RichText::new("No traces match the current search or filters.").weak());
+                if ui.small_button("Clear search & filters").clicked() {
+                    *clear_filters = true;
+                }
+            }
+        });
+        return;
+    }
+
+    let tag_bg = if dark { Color32::from_gray(48) } else { Color32::from_gray(234) };
+    let tag_fg = if dark { Color32::from_gray(205) } else { Color32::from_gray(70) };
+    let warn_bg = if dark { Color32::from_rgb(72, 46, 24) } else { Color32::from_rgb(252, 232, 206) };
+    let warn_fg = theme::warn(dark);
+
+    let list_h = ui.available_height().max(80.0);
+    egui::ScrollArea::vertical().id_salt("traces_list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        for hit in hits {
+            let s = &hit.summary;
+            let is_selected = selected_id == Some(s.id.as_str());
+            let card_id = ui.scope_id().with(("trace_card", &s.id));
+            let hovered = ui.data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
+            let fill = if is_selected {
+                if dark { Color32::from_rgb(36, 52, 76) } else { Color32::from_rgb(228, 238, 252) }
+            } else {
+                theme::card_fill(dark, hovered)
+            };
+            let stroke = if is_selected {
+                Stroke::new(1.5, theme::accent(dark))
+            } else {
+                Stroke::new(1.0, theme::card_stroke(dark))
+            };
+
+            let resp = egui::Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // Row 1: pin + title + status badge + timestamp
+                    ui.horizontal(|ui| {
+                        let (sfg, sbg) = status_colors(s.status, dark);
+                        if s.pinned {
+                            ui.label(RichText::new("★").small().color(theme::warn(dark)));
+                        }
+                        let title = if s.title.is_empty() { "Agent session" } else { s.title.as_str() };
+                        ui.add(egui::Label::new(RichText::new(clip(title, 62)).strong()).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(relative_time(s.created_unix, &s.created_utc)).small().weak())
+                                .on_hover_text(&s.created_utc);
+                            pill(ui, s.status.label(), sfg, sbg);
+                        });
+                    });
+
+                    // Row 2: linked model name(s) + short SHA chip + provider
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if !s.model_names.is_empty() {
+                            ui.label(RichText::new(clip(&s.model_names.join(", "), 48)).small());
+                        }
+                        if let Some(sha) = s.model_sha256s.last() {
+                            ui.label(RichText::new(short_sha(sha)).monospace().small().weak());
+                        }
+                        if !s.provider.is_empty() {
+                            ui.label(RichText::new(format!("· {}", clip(&s.provider, 34))).small().weak());
+                        }
+                    });
+
+                    // Row 3: metric badges + tags
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        pill(ui, &format!("{} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" }), tag_fg, tag_bg);
+                        if s.decision_count > 0 {
+                            pill(
+                                ui,
+                                &format!("{} decision{}", s.decision_count, if s.decision_count == 1 { "" } else { "s" }),
+                                theme::info(dark),
+                                if dark { Color32::from_rgb(28, 46, 70) } else { Color32::from_rgb(224, 236, 252) },
+                            );
+                        }
+                        if s.problem_count > 0 {
+                            let label = if s.open_problem_count > 0 {
+                                format!("{} problem{} ({} open)", s.problem_count, if s.problem_count == 1 { "" } else { "s" }, s.open_problem_count)
+                            } else {
+                                format!("{} problem{}", s.problem_count, if s.problem_count == 1 { "" } else { "s" })
+                            };
+                            let (fg, bg) = if s.open_problem_count > 0 { (warn_fg, warn_bg) } else { (tag_fg, tag_bg) };
+                            pill(ui, &label, fg, bg);
+                        }
+                        if s.correction_count > 0 {
+                            pill(
+                                ui,
+                                &format!("{} correction{}", s.correction_count, if s.correction_count == 1 { "" } else { "s" }),
+                                warn_fg,
+                                warn_bg,
+                            );
+                        }
+                        if s.run_count > 0 {
+                            pill(
+                                ui,
+                                &format!("{} run{}", s.run_count, if s.run_count == 1 { "" } else { "s" }),
+                                theme::success(dark),
+                                if dark { Color32::from_rgb(28, 56, 36) } else { Color32::from_rgb(220, 244, 226) },
+                            );
+                        }
+                        for tag in s.tags.iter().take(4) {
+                            pill(ui, &format!("#{tag}"), tag_fg, tag_bg);
+                        }
+                    });
+
+                    // Row 4: matching snippets when searching (or concise highlights)
+                    if has_query && !hit.snippets.is_empty() {
+                        ui.add_space(2.0);
+                        let snip_col = theme::info(dark);
+                        for sn in hit.snippets.iter().take(2) {
+                            ui.add(egui::Label::new(RichText::new(format!("↳ {}", clip(sn, 110))).small().color(snip_col)).wrap());
+                        }
+                    }
+                })
+                .response;
+
+            let click = ui.interact(resp.rect, card_id, egui::Sense::click());
+            ui.data_mut(|d| d.insert_temp(card_id, click.hovered()));
+            if click.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if click.clicked() {
+                *select_id = Some(Some(s.id.clone()));
+            }
+            ui.add_space(5.0);
+        }
+    });
+}
+
+/// Renders the full Agent Trace inspector with inline editing, export, and "Use in Chat".
+fn render_trace_detail(
+    ui: &mut egui::Ui,
+    trace: &AgentTrace,
+    edit: &mut TraceDetailEdit,
+    model_diff_label: Option<&str>,
+    dark: bool,
+    action: &mut Option<TraceAction>,
+) {
+    let tid = &trace.id;
+    let tag_bg = if dark { Color32::from_gray(50) } else { Color32::from_gray(232) };
+    let tag_fg = if dark { Color32::from_gray(210) } else { Color32::from_gray(64) };
+    let sub_card_bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(247, 249, 252) };
+
+    // Header
+    ui.horizontal_wrapped(|ui| {
+        if trace.pinned {
+            ui.label(RichText::new("★").color(theme::warn(dark)));
+        }
+        ui.label(RichText::new(&trace.title).size(15.0).strong());
+        let (sfg, sbg) = status_colors(trace.status, dark);
+        pill(ui, trace.status.label(), sfg, sbg);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Created: {}", trace.created_utc)).small().weak());
+        if trace.updated_utc != trace.created_utc && !trace.updated_utc.is_empty() {
+            ui.label(RichText::new(format!("· Updated: {}", trace.updated_utc)).small().weak());
+        }
+        if !trace.provider.is_empty() {
+            ui.label(RichText::new(format!("· {}", trace.provider)).small().weak());
+        }
+        if ui
+            .add(egui::Button::new(RichText::new(tid).monospace().small().weak()).frame(false))
+            .on_hover_text("Click to copy trace ID")
+            .clicked()
+        {
+            *action = Some(TraceAction::CopyText(tid.clone(), "trace ID".into()));
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // Action Toolbar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if ui
+            .add(egui::Button::new((icons::atom_sized(ic::CHAT, 13.0), RichText::new("Use in Chat").small().strong())))
+            .on_hover_text("Inject a concise engineering brief of this trace into the active Chat input")
+            .clicked()
+        {
+            *action = Some(TraceAction::UseInChat(tid.clone()));
+        }
+        let pin_label = if trace.pinned { "Unpin" } else { "Pin" };
+        if ui.add(egui::Button::new(RichText::new(pin_label).small()).selected(trace.pinned)).clicked() {
+            *action = Some(TraceAction::TogglePin(tid.clone()));
+        }
+        if ui
+            .add(egui::Button::new((icons::atom_sized(ic::COPY, 13.0), RichText::new("Copy").small())))
+            .on_hover_text("Copy Markdown engineering record to clipboard")
+            .clicked()
+        {
+            *action = Some(TraceAction::CopyMarkdown(tid.clone()));
+        }
+        if ui
+            .add(egui::Button::new((icons::atom_sized(ic::EXPORT, 13.0), RichText::new("Export .md").small())))
+            .clicked()
+        {
+            *action = Some(TraceAction::ExportMarkdown(tid.clone()));
+        }
+        if ui
+            .add(egui::Button::new((icons::atom_sized(ic::EXPORT, 13.0), RichText::new("Export .json").small())))
+            .clicked()
+        {
+            *action = Some(TraceAction::ExportJson(tid.clone()));
+        }
+        let confirming = edit.delete_confirm_id.as_deref() == Some(tid.as_str());
+        if confirming {
+            let err_col = theme::error(dark);
+            if ui
+                .add(egui::Button::new((icons::atom_colored(ic::TRASH, 13.0, err_col), RichText::new("Confirm delete").small().strong().color(err_col))))
+                .clicked()
+            {
+                edit.delete_confirm_id = None;
+                *action = Some(TraceAction::Delete(tid.clone()));
+            }
+            if ui.small_button("Cancel").clicked() {
+                edit.delete_confirm_id = None;
+            }
+        } else if ui
+            .add(egui::Button::new((icons::atom_sized(ic::TRASH, 13.0), RichText::new("Delete").small())))
+            .on_hover_text("Delete this trace from disk")
+            .clicked()
+        {
+            edit.delete_confirm_id = Some(tid.clone());
+        }
+    });
+
+    // Tags Row
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for tag in &trace.tags {
+            egui::Frame::new()
+                .fill(tag_bg)
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("#{tag}")).small().color(tag_fg));
+                        if ui
+                            .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 9.0)).frame(false))
+                            .on_hover_text(format!("Remove tag #{tag}"))
+                            .clicked()
+                        {
+                            *action = Some(TraceAction::RemoveTag(tid.clone(), tag.clone()));
+                        }
+                    });
+                });
+        }
+        let resp = ui.add(egui::TextEdit::singleline(&mut edit.tag_draft).desired_width(86.0).hint_text("+ tag"));
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (ui.small_button("Add").clicked() || enter) && !edit.tag_draft.trim().is_empty() {
+            *action = Some(TraceAction::AddTag(tid.clone(), edit.tag_draft.clone()));
+        }
+    });
+
+    ui.separator();
+
+    let detail_h = ui.available_height().max(80.0);
+    egui::ScrollArea::vertical().id_salt(("trace_detail", tid)).max_height(detail_h).auto_shrink([false, false]).show(ui, |ui| {
+        // 1. Prompt / Goal
+        if !trace.prompt.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Prompt / Goal").small().strong().weak());
+                ui.add(egui::Label::new(trace.prompt.as_str()).wrap().selectable(true));
+            });
+            ui.add_space(6.0);
+        }
+
+        // 2. Plan Checklist
+        if !trace.plan.is_empty() {
+            let done = trace.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
+            egui::CollapsingHeader::new(RichText::new(format!("Execution Plan ({done}/{} done)", trace.plan.len())).strong())
+                .id_salt(("trace_plan", tid))
+                .default_open(true)
+                .show(ui, |ui| {
+                    render_plan_rows(ui, &trace.plan, dark);
+                });
+            ui.add_space(4.0);
+        }
+
+        // 3. Decisions & Options Considered
+        egui::CollapsingHeader::new(RichText::new(format!("Decisions & Options ({})", trace.decisions.len())).strong())
+            .id_salt(("trace_decisions", tid))
+            .default_open(!trace.decisions.is_empty())
+            .show(ui, |ui| {
+                if trace.decisions.is_empty() {
+                    ui.label(RichText::new("No design decisions recorded.").small().weak());
+                }
+                for d in &trace.decisions {
+                    egui::Frame::new()
+                        .fill(sub_card_bg)
+                        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&d.title).strong());
+                                if !d.timestamp.is_empty() {
+                                    ui.label(RichText::new(&d.timestamp).monospace().small().weak());
+                                }
+                                if let Some(sha) = &d.linked_sha256 {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new(short_sha(sha)).monospace().small().color(theme::info(dark))).frame(false))
+                                        .on_hover_text(format!("Click to copy full SHA-256: {sha}"))
+                                        .clicked()
+                                    {
+                                        *action = Some(TraceAction::CopyText(sha.clone(), "model SHA-256".into()));
+                                    }
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Chosen:").small().strong());
+                                ui.add(egui::Label::new(RichText::new(&d.chosen).small()).wrap().selectable(true));
+                            });
+                            if !d.alternatives.is_empty() {
+                                ui.label(RichText::new("Alternatives considered:").small().strong().weak());
+                                for alt in &d.alternatives {
+                                    ui.add(egui::Label::new(RichText::new(format!("• {alt}")).small()).wrap().selectable(true));
+                                }
+                            }
+                            if !d.rationale.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Rationale:").small().strong().weak());
+                                    ui.add(egui::Label::new(RichText::new(&d.rationale).small()).wrap().selectable(true));
+                                });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(4.0);
+
+        // 4. Problems Encountered & Resolutions
+        let open_probs = trace.problems.iter().filter(|p| !p.resolved).count();
+        let prob_hdr = if open_probs > 0 {
+            format!("Problems & Resolutions ({} · {open_probs} open)", trace.problems.len())
+        } else {
+            format!("Problems & Resolutions ({})", trace.problems.len())
+        };
+        egui::CollapsingHeader::new(RichText::new(prob_hdr).strong())
+            .id_salt(("trace_problems", tid))
+            .default_open(!trace.problems.is_empty())
+            .show(ui, |ui| {
+                if trace.problems.is_empty() {
+                    ui.label(RichText::new("No problems recorded.").small().weak());
+                }
+                for (pi, p) in trace.problems.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(sub_card_bg)
+                        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let (st_txt, fg, bg) = if p.resolved {
+                                    (
+                                        "Resolved",
+                                        theme::success(dark),
+                                        if dark { Color32::from_rgb(28, 60, 36) } else { Color32::from_rgb(218, 244, 224) },
+                                    )
+                                } else {
+                                    (
+                                        "Open",
+                                        theme::error(dark),
+                                        if dark { Color32::from_rgb(76, 32, 28) } else { Color32::from_rgb(252, 224, 220) },
+                                    )
+                                };
+                                pill(ui, st_txt, fg, bg);
+                                if !p.source.is_empty() {
+                                    pill(ui, &p.source, tag_fg, tag_bg);
+                                }
+                                if let Some(tool) = &p.tool_name {
+                                    ui.label(RichText::new(tool).monospace().small().weak());
+                                }
+                                if !p.timestamp.is_empty() {
+                                    ui.label(RichText::new(&p.timestamp).monospace().small().weak());
+                                }
+                            });
+                            ui.add(egui::Label::new(RichText::new(&p.summary).small().strong()).wrap().selectable(true));
+                            if !p.details.is_empty() {
+                                egui::CollapsingHeader::new(RichText::new("Details").small().weak())
+                                    .id_salt(("trace_prob_det", tid, pi))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&p.details).monospace().small()).wrap().selectable(true));
+                                    });
+                            }
+                            if let Some(res) = &p.resolution {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Resolution:").small().strong().color(theme::success(dark)));
+                                    ui.add(egui::Label::new(RichText::new(res).small()).wrap().selectable(true));
+                                });
+                            }
+                            if !p.resolved {
+                                let is_editing = edit.resolving_problem.as_ref().is_some_and(|(idx, _)| *idx == pi);
+                                if is_editing {
+                                    if let Some((_, buf)) = &mut edit.resolving_problem {
+                                        ui.add_space(3.0);
+                                        ui.add(
+                                            egui::TextEdit::multiline(buf)
+                                                .desired_rows(2)
+                                                .desired_width(ui.available_width())
+                                                .hint_text("Describe how this problem was resolved…"),
+                                        );
+                                        let mut cancel_res = false;
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(!buf.trim().is_empty(), egui::Button::new(RichText::new("Save resolution").small())).clicked() {
+                                                *action = Some(TraceAction::ResolveProblem(tid.clone(), pi, buf.clone()));
+                                            }
+                                            if ui.small_button("Cancel").clicked() {
+                                                cancel_res = true;
+                                            }
+                                        });
+                                        if cancel_res {
+                                            edit.resolving_problem = None;
+                                        }
+                                    }
+                                } else if ui.small_button("Resolve…").clicked() {
+                                    edit.resolving_problem = Some((pi, String::new()));
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(4.0);
+
+        // 5. Engineer Corrections
+        egui::CollapsingHeader::new(RichText::new(format!("Engineer Corrections ({})", trace.corrections.len())).strong())
+            .id_salt(("trace_corrections", tid))
+            .default_open(!trace.corrections.is_empty())
+            .show(ui, |ui| {
+                if trace.corrections.is_empty() && !edit.corr_form_open {
+                    ui.label(RichText::new("No engineer corrections logged yet.").small().weak());
+                }
+                for c in &trace.corrections {
+                    egui::Frame::new()
+                        .fill(sub_card_bg)
+                        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let (src_txt, fg, bg) = match (c.source, dark) {
+                                    (CorrectionSource::AutoDetected, true) => ("Auto-detected", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
+                                    (CorrectionSource::AutoDetected, false) => ("Auto-detected", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
+                                    (CorrectionSource::EngineerNote, true) => ("Engineer note", Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
+                                    (CorrectionSource::EngineerNote, false) => ("Engineer note", Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
+                                    (CorrectionSource::AgentLogged, true) => ("Agent logged", Color32::from_rgb(155, 205, 255), Color32::from_rgb(28, 52, 82)),
+                                    (CorrectionSource::AgentLogged, false) => ("Agent logged", Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
+                                };
+                                pill(ui, src_txt, fg, bg);
+                                if !c.timestamp.is_empty() {
+                                    ui.label(RichText::new(&c.timestamp).monospace().small().weak());
+                                }
+                                if let (Some(b), Some(a)) = (&c.before_sha256, &c.after_sha256) {
+                                    ui.label(RichText::new(format!("{} → {}", short_sha(b), short_sha(a))).monospace().small().weak());
+                                } else if let Some(a) = &c.after_sha256 {
+                                    ui.label(RichText::new(short_sha(a)).monospace().small().weak());
+                                }
+                            });
+                            ui.add(egui::Label::new(RichText::new(&c.summary).small().strong()).wrap().selectable(true));
+                            if !c.rationale.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&c.rationale).small()).wrap().selectable(true));
+                            }
+                            if !c.diff_lines.is_empty() {
+                                ui.add_space(2.0);
+                                egui::Frame::new()
+                                    .fill(if dark { Color32::from_gray(22) } else { Color32::from_gray(242) })
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        for line in &c.diff_lines {
+                                            let col = if line.starts_with('+') {
+                                                theme::success(dark)
+                                            } else if line.starts_with('-') {
+                                                theme::error(dark)
+                                            } else if line.starts_with('~') {
+                                                theme::warn(dark)
+                                            } else {
+                                                ui.visuals().weak_text_color()
+                                            };
+                                            ui.add(egui::Label::new(RichText::new(line).monospace().small().color(col)).wrap().selectable(true));
+                                        }
+                                    });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+
+                // Inline "+ Record correction / engineering note" form
+                if !edit.corr_form_open {
+                    if ui
+                        .add(egui::Button::new((icons::atom_sized(ic::PLUS, 12.0), RichText::new("Record correction / engineering note").small())))
+                        .clicked()
+                    {
+                        edit.corr_form_open = true;
+                        edit.corr_include_diff = true;
+                    }
+                } else {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Record correction / engineering note").small().strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut edit.corr_summary)
+                                .desired_width(ui.available_width())
+                                .hint_text("Summary (what changed or should be remembered)"),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut edit.corr_rationale)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width())
+                                .hint_text("Engineering rationale (optional)"),
+                        );
+                        if let Some(lbl) = model_diff_label {
+                            ui.checkbox(&mut edit.corr_include_diff, lbl);
+                        }
+                        ui.horizontal(|ui| {
+                            let ok = !edit.corr_summary.trim().is_empty();
+                            if ui.add_enabled(ok, egui::Button::new(RichText::new("Save note").small())).clicked() {
+                                *action = Some(TraceAction::RecordCorrection {
+                                    id: tid.clone(),
+                                    summary: edit.corr_summary.clone(),
+                                    rationale: edit.corr_rationale.clone(),
+                                    include_diff: model_diff_label.is_some() && edit.corr_include_diff,
+                                });
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                edit.corr_form_open = false;
+                                edit.corr_summary.clear();
+                                edit.corr_rationale.clear();
+                            }
+                        });
+                    });
+                }
+            });
+        ui.add_space(4.0);
+
+        // 6. Linked Designs & Simulation Runs
+        let links_hdr = format!("Linked Designs ({}) & Runs ({})", trace.model_links.len(), trace.run_links.len());
+        egui::CollapsingHeader::new(RichText::new(links_hdr).strong())
+            .id_salt(("trace_links", tid))
+            .default_open(!trace.model_links.is_empty() || !trace.run_links.is_empty())
+            .show(ui, |ui| {
+                if trace.model_links.is_empty() && trace.run_links.is_empty() {
+                    ui.label(RichText::new("No linked models or simulation runs.").small().weak());
+                }
+                if !trace.model_links.is_empty() {
+                    ui.label(RichText::new("Designs").small().strong().weak());
+                    egui::ScrollArea::horizontal().id_salt(("trace_models_scroll", tid)).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::Grid::new(("trace_models_grid", tid)).striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Role").small().strong());
+                            ui.label(RichText::new("Model").small().strong());
+                            ui.label(RichText::new("SHA-256").small().strong());
+                            ui.label(RichText::new("Study").small().strong());
+                            ui.label(RichText::new("Size").small().strong());
+                            ui.end_row();
+                            for m in &trace.model_links {
+                                let (fg, bg) = role_colors(m.role, dark);
+                                pill(ui, m.role.label(), fg, bg);
+                                let name = if m.model_name.is_empty() { "(untitled)" } else { m.model_name.as_str() };
+                                let lbl = ui.label(RichText::new(name).small());
+                                if let Some(path) = &m.model_path {
+                                    lbl.on_hover_text(format!("{path}\n{}", m.timestamp));
+                                } else if !m.timestamp.is_empty() {
+                                    lbl.on_hover_text(&m.timestamp);
+                                }
+                                if ui
+                                    .add(egui::Button::new(RichText::new(short_sha(&m.model_sha256)).monospace().small().color(theme::info(dark))).frame(false))
+                                    .on_hover_text(format!("Click to copy full SHA-256:\n{}", m.model_sha256))
+                                    .clicked()
+                                {
+                                    *action = Some(TraceAction::CopyText(m.model_sha256.clone(), "full SHA-256".into()));
+                                }
+                                ui.label(RichText::new(&m.study_kind).small().weak());
+                                ui.label(RichText::new(format!("{}c · {}g", m.component_count, m.geometry_count)).small().weak());
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                if !trace.run_links.is_empty() {
+                    ui.label(RichText::new("Simulation Runs").small().strong().weak());
+                    for r in &trace.run_links {
+                        egui::Frame::new()
+                            .fill(sub_card_bg)
+                            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let failed = r.status.eq_ignore_ascii_case("failed") || r.status.eq_ignore_ascii_case("error");
+                                    let (fg, bg) = if failed {
+                                        (theme::error(dark), if dark { Color32::from_rgb(76, 32, 28) } else { Color32::from_rgb(252, 224, 220) })
+                                    } else {
+                                        (theme::success(dark), if dark { Color32::from_rgb(28, 60, 36) } else { Color32::from_rgb(218, 244, 224) })
+                                    };
+                                    pill(ui, &r.status, fg, bg);
+                                    ui.label(RichText::new(&r.tool_name).monospace().small().strong());
+                                    if !r.study_kind.is_empty() {
+                                        ui.label(RichText::new(&r.study_kind).small());
+                                    }
+                                    ui.label(RichText::new(format!("{} case{} · {:.2}s", r.case_count, if r.case_count == 1 { "" } else { "s" }, r.duration_ms as f64 / 1000.0)).small().weak());
+                                    if !r.model_sha256.is_empty()
+                                        && ui
+                                            .add(egui::Button::new(RichText::new(short_sha(&r.model_sha256)).monospace().small().color(theme::info(dark))).frame(false))
+                                            .on_hover_text(format!("Click to copy full SHA-256:\n{}", r.model_sha256))
+                                            .clicked()
+                                    {
+                                        *action = Some(TraceAction::CopyText(r.model_sha256.clone(), "run model SHA-256".into()));
+                                    }
+                                    if !r.timestamp.is_empty() {
+                                        ui.label(RichText::new(&r.timestamp).monospace().small().weak());
+                                    }
+                                });
+                                if !r.summary.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(&r.summary).small()).wrap().selectable(true));
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+        ui.add_space(4.0);
+
+        // 7. Step-by-Step Execution Timeline
+        let steps_default_open = !trace.steps.is_empty() && trace.steps.len() <= 12;
+        egui::CollapsingHeader::new(RichText::new(format!("Execution Timeline ({} step{})", trace.steps.len(), if trace.steps.len() == 1 { "" } else { "s" })).strong())
+            .id_salt(("trace_steps", tid))
+            .default_open(steps_default_open)
+            .show(ui, |ui| {
+                if trace.steps.is_empty() {
+                    ui.label(RichText::new("No timeline steps recorded.").small().weak());
+                }
+                for step in &trace.steps {
+                    let has_body = !step.detail.is_empty()
+                        || step.args_preview.as_deref().is_some_and(|s| !s.is_empty())
+                        || step.output_preview.as_deref().is_some_and(|s| !s.is_empty());
+                    let step_id = ui.make_persistent_id(("trace_step_open", tid, step.seq));
+                    let mut open = has_body && ui.data(|d| d.get_temp::<bool>(step_id)).unwrap_or(false);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if has_body {
+                            let arrow = if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT };
+                            if ui.add(egui::Button::new(icons::atom_sized(arrow, 11.0)).frame(false)).clicked() {
+                                open = !open;
+                                ui.data_mut(|d| d.insert_temp(step_id, open));
+                            }
+                        }
+                        ui.label(RichText::new(format!("#{}", step.seq)).monospace().small().weak());
+                        let (klabel, kfg, kbg) = step_kind_badge(step.kind, dark);
+                        pill(ui, klabel, kfg, kbg);
+                        match step.ok {
+                            Some(true) => {
+                                icons::show(ui, ic::CHECK, 12.0, theme::success(dark));
+                            }
+                            Some(false) => {
+                                icons::show(ui, ic::ERROR, 12.0, theme::error(dark));
+                            }
+                            None => {}
+                        }
+                        let title_resp = ui.add(egui::Label::new(RichText::new(&step.title).small()).wrap());
+                        if !step.timestamp.is_empty() {
+                            title_resp.on_hover_text(&step.timestamp);
+                        }
+                        if let Some(ms) = step.duration_ms {
+                            ui.label(RichText::new(format!("{:.2}s", ms as f64 / 1000.0)).monospace().small().weak());
+                        }
+                    });
+                    if open {
+                        ui.indent(step_id, |ui| {
+                            if let Some(args) = step.args_preview.as_deref().filter(|s| !s.is_empty()) {
+                                ui.label(RichText::new("Args").small().strong().weak());
+                                ui.add(egui::Label::new(RichText::new(args).monospace().small()).wrap().selectable(true));
+                            }
+                            if !step.detail.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&step.detail).small()).wrap().selectable(true));
+                            }
+                            if let Some(out) = step.output_preview.as_deref().filter(|s| !s.is_empty()) {
+                                ui.label(RichText::new("Output").small().strong().weak());
+                                ui.add(egui::Label::new(RichText::new(out).monospace().small()).wrap().selectable(true));
+                            }
+                        });
+                    }
+                }
+            });
+
+        // 8. Final Summary
+        if !trace.final_summary.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Final Summary").small().strong().weak());
+                ui.add(egui::Label::new(trace.final_summary.as_str()).wrap().selectable(true));
+            });
+        }
+        ui.add_space(10.0);
+    });
 }

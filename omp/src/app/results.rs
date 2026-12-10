@@ -851,6 +851,20 @@ impl ResultsView {
         if super::chem_view::has_data(results) && r.flow.is_none() && r.visuals.is_empty() && !super::cfd_view::has_data(r) && !super::circuit_view::has_data(r) {
             self.tab = RTab::Chemistry;
         }
+        // topology optimization studies: open straight to the Topology Morph inspector
+        if let Some((ti, study)) = results
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| c.topopt.as_ref().map(|t| (i, t)))
+        {
+            self.opt_view.sync_topopt(Some(study));
+            if r.flow.is_none() && r.visuals.is_empty() {
+                self.anim_case = ti;
+                self.tab = RTab::DesignSpace;
+            }
+        } else {
+            self.opt_view.sync_topopt(None);
+        }
         self.fields.view.fitted = false;
         if self.tab != RTab::DesignSpace && !tab_available(self.tab, results) {
             self.tab = fallback_tab(results);
@@ -863,6 +877,7 @@ impl ResultsView {
         self.playing = false;
         self.export.cancel();
         self.audio.stop();
+        self.opt_view.topopt.pause();
     }
 
     pub fn show(
@@ -872,14 +887,16 @@ impl ResultsView {
         running: bool,
         opt_result: Option<&OptimizationResult>,
         mc_result: Option<&MonteCarloResult>,
+        topopt_result: Option<&omp::topopt::TopOptStudyResult>,
     ) -> Option<super::opt_view::DesignSpaceAction> {
         self.running = running;
         self.export.render_ok = false;
+        self.export.view_3d = false;
         // a frame export follows its playback bar: when another tab (without one) opens, it stops
         if self.export.active() && !std::mem::take(&mut self.export.touched) {
             self.export.cancel();
         }
-        let has_opt_mc = opt_result.is_some() || mc_result.is_some();
+        let has_opt_mc = opt_result.is_some() || mc_result.is_some() || topopt_result.is_some();
         if running && results.is_empty() && !has_opt_mc {
             self.live_view(ui);
             return None;
@@ -914,7 +931,10 @@ impl ResultsView {
             });
         }
         if self.tab != RTab::DesignSpace || self.ds_tree {
-            egui::Panel::left("res_tree").default_size(290.0).resizable(true).show(ui, |ui| self.tree(ui, results, opt_result, mc_result));
+            egui::Panel::left("res_tree")
+                .default_size(290.0)
+                .resizable(true)
+                .show(ui, |ui| self.tree(ui, results, opt_result, mc_result, topopt_result));
         }
         ui.horizontal_wrapped(|ui| {
             for (t, icon, name) in [
@@ -986,7 +1006,7 @@ impl ResultsView {
                     .on_disabled_hover_text(ee_tip)
                     .on_hover_text(ee_tip);
             }
-            if ((self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
+            if (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
                 || matches!(
                     self.tab,
                     RTab::Spectra
@@ -1002,7 +1022,7 @@ impl ResultsView {
                         | RTab::Thermal
                         | RTab::Vehicle
                         | RTab::DesignSpace
-                ))
+                )
             {
                 viewkit::legend_checkbox(ui);
             }
@@ -1058,7 +1078,49 @@ impl ResultsView {
             }
             RTab::Table => self.table(ui, results),
             RTab::Log => self.log(ui, results),
-            RTab::DesignSpace => ds_action = self.opt_view.show(ui, opt_result, mc_result),
+            RTab::DesignSpace => {
+                let topopt_cases: Vec<(usize, String)> = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| {
+                        r.topopt.as_ref().map(|t| {
+                            let label = if !r.case_name.trim().is_empty() {
+                                r.case_name.clone()
+                            } else if !t.problem_name.trim().is_empty() {
+                                t.problem_name.clone()
+                            } else {
+                                format!("Case {}", i + 1)
+                            };
+                            (i, label)
+                        })
+                    })
+                    .collect();
+                let mut active_topopt = topopt_result;
+                if topopt_cases.len() > 1 {
+                    let eff_case = if results
+                        .get(self.anim_case)
+                        .is_some_and(|r| r.topopt.is_some())
+                    {
+                        self.anim_case
+                    } else {
+                        topopt_cases[0].0
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Case:").small().strong().weak());
+                        for (ci, label) in &topopt_cases {
+                            let selected = eff_case == *ci;
+                            if ui.selectable_label(selected, label).clicked() && !selected {
+                                self.anim_case = *ci;
+                                let study = results[*ci].topopt.as_ref();
+                                self.opt_view.sync_topopt(study);
+                                active_topopt = study;
+                            }
+                        }
+                    });
+                    ui.separator();
+                }
+                ds_action = self.opt_view.show(ui, opt_result, mc_result, active_topopt);
+            }
         }
         // the render export dialog stays on screen (and its job is followed) whichever tab is open
         if std::mem::take(&mut self.export.render_req) {
@@ -1084,10 +1146,11 @@ impl ResultsView {
         results: &[CaseResult],
         opt_result: Option<&OptimizationResult>,
         mc_result: Option<&MonteCarloResult>,
+        topopt_result: Option<&omp::topopt::TopOptStudyResult>,
     ) {
         if self.tab == RTab::DesignSpace {
             egui::ScrollArea::vertical().id_salt("ds_tree_scroll").show(ui, |ui| {
-                self.opt_view.tree_summary(ui, opt_result, mc_result);
+                self.opt_view.tree_summary(ui, opt_result, mc_result, topopt_result);
             });
             return;
         }
@@ -2811,6 +2874,7 @@ impl ResultsView {
             return;
         }
         self.export.render_ok = true;
+        self.export.view_3d = true;
         self.anim_controls(ui, results);
         let mag_times = if has_m3d || has_mag_ov {
             super::mag_view::times(r)
@@ -2857,7 +2921,8 @@ impl ResultsView {
                     .and_then(|d| d.frames.get(self.frame.min(d.frames.len().saturating_sub(1))))
                     .and_then(|f| f.freq)
             });
-        let m3d_harm_anim = self.view.mag3d.animate_harmonic
+        let m3d_harm_anim = !self.export.full_quality_active()
+            && self.view.mag3d.animate_harmonic
             && r.mag_3d.as_ref().is_some_and(|m| {
                 m.domains.iter().any(|d| {
                     d.frames
@@ -2931,7 +2996,8 @@ impl ResultsView {
         let o = DrawOpts {
             reference: Some(ref_snap),
             t_range: self.t_range(r),
-            animating: self.playing,
+            animating: self.playing && !self.export.active(),
+            full_quality_export: self.export.full_quality_active(),
             overlay,
             arrows,
             field_label: r.field_name.clone(),
@@ -2946,6 +3012,7 @@ impl ResultsView {
                 .chain(if had_base_legend { mag_out.legend } else { None })
                 .collect(),
             meshes: std::mem::take(&mut cfd.meshes).into_iter().chain(mag_out.meshes).collect(),
+            liquids: std::mem::take(&mut cfd.liquids),
             dots: std::mem::take(&mut cfd.dots).into_iter().chain(mag_out.dots).collect(),
             spheres: std::mem::take(&mut cfd.spheres),
             values: if hide_primary { None } else { cfd.values.as_ref() },
@@ -2992,7 +3059,8 @@ impl ResultsView {
         }
         self.export.touched = true;
         self.export.cyclic = false;
-        match self.export.pre(ui.ctx()) {
+        let live_state = self.export.view_3d.then(|| self.view.live_export_state());
+        match self.export.pre(ui.ctx(), live_state) {
             anim_export::Step::Frame(k) => {
                 self.frame = k.min(n - 1);
                 self.playing = false;
@@ -3023,7 +3091,9 @@ impl ResultsView {
             1.0
         };
         ui.horizontal(|ui| {
-            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).clicked() {
+            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).on_hover_text("Play / Pause (Space)").clicked()
+                || (!exporting && viewkit::playback_space_pressed(ui))
+            {
                 self.playing = !self.playing;
                 if self.frame + 1 >= n {
                     self.frame = 0;
@@ -3037,7 +3107,8 @@ impl ResultsView {
             viewkit::loop_toggle(ui, &mut self.loop_play);
             ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed").max_decimals(2)).on_hover_text(if uniform_idx { format!("at 1× playback advances at {} frames/s", viewkit::fmt2(rate)) } else if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", viewkit::fmt2(rate)) } else { "1× = real time".into() });
             let mut f = self.frame;
-            ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(100.0);
+            let reserve = if self.export.active() || self.export.is_encoding() { 340.0 } else { 260.0 };
+            ui.spacing_mut().slider_width = (ui.available_width() - reserve).max(80.0);
             if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
                 self.frame = f;
                 self.playing = false;
@@ -3307,17 +3378,22 @@ impl ResultsView {
     fn harmonic_animation(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         use super::harmonic::{self, HField};
         let r = &results[self.anim_case];
+        self.export.view_3d = true;
         self.anim_controls(ui, results);
         let nf = r.harmonics.len();
         self.harm.freq = self.harm.freq.min(nf - 1);
         // an export of one cycle steps the phase
-        if let Some(f) = self.export.cycle_pre(ui.ctx()) {
+        let live_state = Some(self.view.live_export_state());
+        if let Some(f) = self.export.cycle_pre(ui.ctx(), live_state) {
             self.harm.phase = f * std::f64::consts::TAU;
         }
+        let exporting = self.export.active();
         ui.horizontal_wrapped(|ui| {
             harmonic::freq_slider(ui, &mut self.harm, &r.harmonics);
             let h = &mut self.harm;
-            if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked() {
+            if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period (Space): the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked()
+                || (!exporting && viewkit::playback_space_pressed(ui))
+            {
                 h.animate = !h.animate;
             }
             ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
@@ -3382,7 +3458,7 @@ impl ResultsView {
         }
         let colored = h.field != HField::None;
         let legend = colored.then(|| (h.quantity.label(&harmonic::unit(h.field, r), h.color_animating()), lo as f32, hi as f32));
-        let o = DrawOpts { reference: r.frames.first(), t_range: self.t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), animating: self.harm.animate, ..Default::default() };
+        let o = DrawOpts { reference: r.frames.first(), t_range: self.t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), animating: self.harm.animate && !self.export.active(), full_quality_export: self.export.full_quality_active(), ..Default::default() };
         // meshes are colored by the harmonic values only (no coloring of their own)
         let own = self.view.field;
         self.view.field = Field::None;
@@ -3461,13 +3537,18 @@ impl ResultsView {
             ui.label(RichText::new("No deformed shape frames stored for this mode — see the mode table on the left.").weak());
             return;
         }
+        self.export.view_3d = true;
         self.anim_controls(ui, results);
         // an export of one cycle steps the phase
-        if let Some(f) = self.export.cycle_pre(ui.ctx()) {
+        let live_state = Some(self.view.live_export_state());
+        if let Some(f) = self.export.cycle_pre(ui.ctx(), live_state) {
             self.mode_phase = f;
         }
+        let exporting = self.export.active();
         ui.horizontal(|ui| {
-            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).clicked() {
+            if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).on_hover_text("Play / Pause (Space)").clicked()
+                || (!exporting && viewkit::playback_space_pressed(ui))
+            {
                 self.playing = !self.playing;
             }
             ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed").max_decimals(2));
@@ -3489,7 +3570,7 @@ impl ResultsView {
         } else {
             format!("{} · mode {} · {} Hz · ζ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq), viewkit::fmt2(m.damping))
         };
-        let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing, ..Default::default() };
+        let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing && !self.export.active(), full_quality_export: self.export.full_quality_active(), ..Default::default() };
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
@@ -4794,9 +4875,8 @@ pub fn freq_groups(r: &CaseResult) -> Vec<FreqGroup> {
 /// encoded on a worker thread at the end from the frames kept in a temporary folder.
 pub(super) mod anim_export {
     use eframe::egui::{self, ColorImage, Rect};
-    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4816,6 +4896,8 @@ pub(super) mod anim_export {
     enum Stage {
         /// show the next frame
         Set,
+        /// wait for the live 3D renderer to converge at full quality before capturing
+        Refine,
         /// the frame has been drawn once: ask for the screenshot
         Rendered,
         /// waiting for the screenshot (passes waited)
@@ -4848,6 +4930,8 @@ pub(super) mod anim_export {
         /// pixel size of the frames (the first capture decides; even for video)
         size: Option<[usize; 2]>,
         fps: f32,
+        full_quality: bool,
+        refine_spp: Option<(u32, u32)>,
         restore: (usize, bool),
         pending: Arc<AtomicUsize>,
         written: usize,
@@ -4877,6 +4961,10 @@ pub(super) mod anim_export {
         job: Option<Job>,
         /// the render export can start from this tab (set by the animation tab each pass)
         pub render_ok: bool,
+        /// the active tab renders a 3D view that supports full-quality per-frame refinement
+        pub view_3d: bool,
+        /// wait for each frame to finish refining at full render quality before capturing
+        pub full_quality: bool,
         /// the "Render export…" menu entry was chosen
         pub render_req: bool,
         /// the playback bar was drawn this pass (the export stops when no bar follows it)
@@ -4884,6 +4972,7 @@ pub(super) mod anim_export {
         /// area below the playback bar of the last pass: what is captured
         pub rect: Rect,
         pub status: Arc<Mutex<Status>>,
+        encode_cancel: Option<Arc<AtomicBool>>,
         ffmpeg: Option<Option<PathBuf>>,
         /// the bar of the last pass belongs to a cyclic (phase) animation: one cycle is exported
         pub cyclic: bool,
@@ -4907,10 +4996,13 @@ pub(super) mod anim_export {
                 range_key: None,
                 job: None,
                 render_ok: false,
+                view_3d: false,
+                full_quality: false,
                 render_req: false,
                 touched: false,
                 rect: Rect::NOTHING,
                 status: Default::default(),
+                encode_cancel: None,
                 ffmpeg: None,
                 cyclic: false,
                 cycle_n: 48,
@@ -5022,6 +5114,22 @@ pub(super) mod anim_export {
             self.job.is_some()
         }
 
+        pub fn full_quality_active(&self) -> bool {
+            self.job.as_ref().is_some_and(|j| j.full_quality)
+        }
+
+        pub fn is_encoding(&self) -> bool {
+            self.status.lock().is_ok_and(|s| s.busy)
+        }
+
+        /// Stops background GIF/MP4 encoding if running.
+        pub fn cancel_encoding(&mut self) {
+            if let Some(flag) = &self.encode_cancel {
+                flag.store(true, Ordering::Relaxed);
+                say(&self.status, true, "stopping export …");
+            }
+        }
+
         /// (frames done, frames in total) of the running export.
         pub fn progress(&self) -> Option<(usize, usize)> {
             self.job.as_ref().map(|j| (j.pos, j.frames.len()))
@@ -5086,18 +5194,45 @@ pub(super) mod anim_export {
                 return;
             }
             say(&self.status, false, "");
-            self.job = Some(Job { fmt: self.fmt, dest, dir, frames, pos: 0, stage: Stage::Set, slot: Default::default(), rect: self.rect, ppp: 1.0, size: None, fps: self.fps, restore: (frame, playing), pending: Default::default(), written: 0 });
+            self.job = Some(Job { fmt: self.fmt, dest, dir, frames, pos: 0, stage: Stage::Set, slot: Default::default(), rect: self.rect, ppp: 1.0, size: None, fps: self.fps, full_quality: self.full_quality && self.view_3d, refine_spp: None, restore: (frame, playing), pending: Default::default(), written: 0 });
         }
 
         /// Called at the start of the playback bar: which frame to show while exporting.
-        pub fn pre(&mut self, ctx: &egui::Context) -> Step {
+        pub fn pre(&mut self, ctx: &egui::Context, live_state: Option<super::super::view3d::LiveExportState>) -> Step {
+            if self.job.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                let restore = self.cancel().unwrap_or((0, false));
+                return Step::Done(restore.0, restore.1);
+            }
             let Some(job) = self.job.as_mut() else { return Step::Idle };
             ctx.request_repaint();
             job.rect = self.rect;
             let cur = job.frames[job.pos.min(job.frames.len() - 1)];
             match job.stage {
                 Stage::Set => {
-                    job.stage = Stage::Rendered;
+                    job.refine_spp = None;
+                    job.stage = if job.full_quality { Stage::Refine } else { Stage::Rendered };
+                    Step::Frame(cur)
+                }
+                Stage::Refine => {
+                    if let Some(ls) = live_state
+                        && ls.live_active
+                        && !ls.converged
+                    {
+                        job.refine_spp = Some((ls.spp, ls.max_spp));
+                        return Step::Frame(cur);
+                    }
+                    job.refine_spp = None;
+                    if let Ok(mut g) = job.slot.lock() {
+                        *g = None;
+                    }
+                    let slot = job.slot.clone();
+                    job.ppp = ctx.pixels_per_point();
+                    ctx.request_screenshot(move |img| {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(img);
+                        }
+                    });
+                    job.stage = Stage::Wait(0);
                     Step::Frame(cur)
                 }
                 Stage::Rendered => {
@@ -5136,8 +5271,9 @@ pub(super) mod anim_export {
                         pending.fetch_sub(1, Ordering::SeqCst);
                     });
                     job.pos += 1;
+                    job.refine_spp = None;
                     if job.pos < job.frames.len() {
-                        job.stage = Stage::Rendered;
+                        job.stage = if job.full_quality { Stage::Refine } else { Stage::Rendered };
                         return Step::Frame(job.frames[job.pos]);
                     }
                     let job = self.job.take().unwrap();
@@ -5158,20 +5294,33 @@ pub(super) mod anim_export {
         fn finish(&mut self, job: Job) {
             let status = self.status.clone();
             let ffmpeg = if job.fmt == Fmt::Mp4 { self.ffmpeg.get_or_insert_with(find_ffmpeg).clone() } else { None };
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.encode_cancel = Some(cancel.clone());
             say(&status, true, "encoding the export …");
             std::thread::spawn(move || {
                 while job.pending.load(Ordering::SeqCst) > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 let n = job.written;
-                let result = match job.fmt {
-                    Fmt::Png => Ok(format!("{n} PNG frame(s) written to {}", job.dest.display())),
-                    Fmt::Gif => write_gif(&job.dir, n, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
-                    Fmt::Mp4 => match ffmpeg {
-                        Some(f) => run_ffmpeg(&f, &job.dir, job.fps, &job.dest).map(|_| format!("saved {} ({n} frames)", job.dest.display())),
-                        None => Err(NO_FFMPEG.to_string()),
-                    },
+                let was_cancelled = || cancel.load(Ordering::Relaxed);
+                let result = if was_cancelled() {
+                    Ok(None)
+                } else {
+                    match job.fmt {
+                        Fmt::Png => Ok(Some(format!("{n} PNG frame(s) written to {}", job.dest.display()))),
+                        Fmt::Gif => write_gif(&job.dir, n, job.fps, &job.dest, &cancel)
+                            .map(|done| done.then(|| format!("saved {} ({n} frames)", job.dest.display()))),
+                        Fmt::Mp4 => match ffmpeg {
+                            Some(f) => run_ffmpeg(&f, &job.dir, job.fps, &job.dest, &cancel)
+                                .map(|done| done.then(|| format!("saved {} ({n} frames)", job.dest.display()))),
+                            None => Err(NO_FFMPEG.to_string()),
+                        },
+                    }
                 };
+                let cancelled = matches!(result, Ok(None));
+                if cancelled && job.fmt != Fmt::Png {
+                    let _ = std::fs::remove_file(&job.dest);
+                }
                 if job.fmt != Fmt::Png {
                     // keep the frames of a failed video export: they can be encoded by hand
                     if result.is_ok() || job.fmt == Fmt::Gif {
@@ -5179,7 +5328,8 @@ pub(super) mod anim_export {
                     }
                 }
                 match result {
-                    Ok(m) => say(&status, false, m),
+                    Ok(Some(m)) => say(&status, false, m),
+                    Ok(None) => say(&status, false, "export cancelled"),
                     Err(e) => say(&status, false, format!("export failed: {e}{}", if job.fmt == Fmt::Mp4 { format!(" (the PNG frames are in {})", job.dir.display()) } else { String::new() })),
                 }
             });
@@ -5188,12 +5338,12 @@ pub(super) mod anim_export {
         /// Cyclic (phase) animations: call before the animation state is used. While an export runs, or
         /// in the pass it ends, returns the phase (fraction of a cycle, 0..1) to show; the caller then
         /// does not advance its own animation while [`active`](Self::active).
-        pub fn cycle_pre(&mut self, ctx: &egui::Context) -> Option<f64> {
+        pub fn cycle_pre(&mut self, ctx: &egui::Context, live_state: Option<super::super::view3d::LiveExportState>) -> Option<f64> {
             self.touched = true;
             self.cyclic = true;
             self.cycle_n = self.cycle_n.clamp(4, 360);
             let n = self.cycle_n as f64;
-            match self.pre(ctx) {
+            match self.pre(ctx, live_state) {
                 Step::Frame(k) => Some(k as f64 / n),
                 Step::Done(..) => Some(self.restore_phase),
                 Step::Idle => None,
@@ -5221,17 +5371,38 @@ pub(super) mod anim_export {
         pub fn controls(&mut self, ui: &mut egui::Ui, n: usize, times: &[f64], frame: usize, playing: bool) -> Option<(usize, bool)> {
             let mut back = None;
             if let Some((k, total)) = self.progress() {
-                ui.add(egui::ProgressBar::new(k as f32 / total.max(1) as f32).desired_width(110.0).text(format!("export {k}/{total}")));
-                if ui.button("Cancel").clicked() {
+                if ui.button("Stop").on_hover_text("Stop export immediately (Esc)").clicked() {
                     back = self.cancel();
                 }
+                let (bar_w, label) = match self.job.as_ref().and_then(|j| j.refine_spp) {
+                    Some((spp, max_spp)) => (175.0, format!("export {k}/{total} ({spp}/{max_spp} spp)")),
+                    None => (110.0, format!("export {k}/{total}")),
+                };
+                ui.add(egui::ProgressBar::new(k as f32 / total.max(1) as f32).desired_width(bar_w).text(label));
                 return back;
             }
+            if self.is_encoding() {
+                if ui.button("Stop").on_hover_text("Stop video encoding (Esc)").clicked()
+                    || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    self.cancel_encoding();
+                }
+                ui.spinner();
+                if let Ok(s) = self.status.lock() {
+                    ui.label(egui::RichText::new(s.text.clone()).small().weak());
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                return back;
+            }
+            self.encode_cancel = None;
             let ffmpeg = self.has_ffmpeg();
             if !ffmpeg && self.fmt == Fmt::Mp4 {
                 self.fmt = Fmt::Gif;
             }
-            ui.menu_button("Export…", |ui| {
+            let menu = egui::containers::menu::MenuButton::new("Export…").config(
+                egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            );
+            menu.ui(ui, |ui| {
                 ui.label(egui::RichText::new("Export the animation").strong());
                 if ui
                     .add_enabled(self.render_ok, egui::Button::new("Render export…"))
@@ -5376,6 +5547,11 @@ pub(super) mod anim_export {
                         crate::app::numfield::bounded_drag(ui, &mut self.fps, (1.0) as f64, (60.0) as f64, |dv| dv.suffix(" frames/s"));
                     });
                 }
+                if self.view_3d {
+                    ui.checkbox(&mut self.full_quality, "Full render quality per frame").on_hover_text(
+                        "Wait for each frame to finish refining at full resolution (up to max samples/px in Render settings) before capturing it. Applies to Enhanced and Path traced modes; Raster already renders at full quality in one pass.",
+                    );
+                }
                 ui.label(egui::RichText::new("keep the window size and the animation tab unchanged while exporting").small().weak());
                 if ui.button("Start…").clicked() {
                     ui.close();
@@ -5397,7 +5573,7 @@ pub(super) mod anim_export {
         }
     }
 
-    fn run_ffmpeg(ffmpeg: &Path, dir: &Path, fps: f32, dest: &Path) -> Result<(), String> {
+    fn run_ffmpeg(ffmpeg: &Path, dir: &Path, fps: f32, dest: &Path, cancel: &AtomicBool) -> Result<bool, String> {
         let input = dir.join("frame_%05d.png");
         let mut last = String::new();
         // H.264 from libx264 or, without it, the hardware / OS encoder of the platform (VideoToolbox, Media
@@ -5410,6 +5586,9 @@ pub(super) mod anim_export {
             &["-pix_fmt", "yuv420p", "-q:v", "3"],
         ];
         for codec in CODECS {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             let mut c = std::process::Command::new(ffmpeg);
             c.args(["-y", "-loglevel", "error", "-framerate", &format!("{fps}"), "-i"]).arg(&input).args(codec).arg(dest).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
             #[cfg(windows)]
@@ -5417,11 +5596,31 @@ pub(super) mod anim_export {
                 use std::os::windows::process::CommandExt;
                 c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
-            match c.output() {
-                Ok(o) if o.status.success() => return Ok(()),
-                Ok(o) => last = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("ffmpeg failed").to_string(),
+            let mut child = match c.spawn() {
+                Ok(ch) => ch,
                 Err(e) => return Err(format!("could not start {}: {e}", ffmpeg.display())),
+            };
+            let status = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(false);
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(e) => return Err(format!("ffmpeg wait failed: {e}")),
+                }
+            };
+            if status.success() {
+                return Ok(true);
             }
+            let mut err = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err);
+            }
+            last = err.lines().last().unwrap_or("ffmpeg failed").to_string();
         }
         Err(format!("ffmpeg failed: {last}"))
     }
@@ -5429,8 +5628,8 @@ pub(super) mod anim_export {
     // ---------------------------------------------------------------------------------- GIF
 
     /// Writes the frame files `frame_00000.png ...` of `dir` as an animated GIF ([`omp::render::gif::write_gif`]).
-    fn write_gif(dir: &Path, n: usize, fps: f32, dest: &Path) -> Result<(), String> {
+    fn write_gif(dir: &Path, n: usize, fps: f32, dest: &Path, cancel: &AtomicBool) -> Result<bool, String> {
         let frames: Vec<std::path::PathBuf> = (0..n).map(|i| dir.join(format!("frame_{i:05}.png"))).collect();
-        omp::render::gif::write_gif(&frames, fps, dest, &mut || true).map(|_| ())
+        omp::render::gif::write_gif(&frames, fps, dest, &mut || !cancel.load(Ordering::Relaxed))
     }
 }

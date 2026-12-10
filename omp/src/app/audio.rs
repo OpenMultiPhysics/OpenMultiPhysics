@@ -453,11 +453,12 @@ impl AudioView {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            let space = viewkit::playback_space_pressed(ui);
             if playing {
-                if ui.add(icons::button(ui::STOP, "Stop")).clicked() {
+                if ui.add(icons::button(ui::STOP, "Stop")).on_hover_text("Stop playback (Space)").clicked() || space {
                     self.stop();
                 }
-            } else if ui.add(icons::button(ui::PLAY, "Play")).on_hover_text("Render the clip and play it with the system audio player").clicked()
+            } else if (ui.add(icons::button(ui::PLAY, "Play")).on_hover_text("Render the clip and play it with the system audio player (Space)").clicked() || space)
                 && let Some(clip) = self.render(results, case) {
                     let p = tmp_path();
                     let looped = self.set.looped;

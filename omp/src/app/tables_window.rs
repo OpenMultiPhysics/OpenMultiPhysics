@@ -12,15 +12,15 @@ use omp::materials::{TableAsset, TableAxis, TableExtrap, TableInterp};
 use omp::model::{Project, Value};
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_tables_window_open")
+    egui::Id::unique("omp_tables_window_open")
 }
 
 fn state_id() -> egui::Id {
-    egui::Id::new("omp_tables_window_state")
+    egui::Id::unique("omp_tables_window_state")
 }
 
 fn req_id() -> egui::Id {
-    egui::Id::new("omp_tables_window_request")
+    egui::Id::unique("omp_tables_window_request")
 }
 
 /// Requests made from other parts of the app, handled by [`show`] on the next frame.

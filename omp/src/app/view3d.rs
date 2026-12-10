@@ -18,8 +18,8 @@ use omp::render::export::{VolumeChoice, VolumeSetting};
 use omp::render::live::{LivePreset, LiveSettings, LiveStatus};
 use omp::render::project::{Cam, project};
 pub use omp::render::project::Scene;
-pub use omp::render::scene::{BG_ID, BodyPaint, CadPreview, Field, Mag3dField, Mag3dOpts, NodeValues, PickEntityKind, PickSubId, anchor_point, bbox, colormap};
-use omp::render::scene::{RenderScene, SceneCache, SceneOpts, add, bbox_iter, dot, scale, sub};
+pub use omp::render::scene::{BG_ID, BodyPaint, CadPreview, Field, LiquidSurfaceSet, Mag3dField, Mag3dOpts, NodeValues, PickEntityKind, PickSubId, anchor_point, bbox, colormap};
+use omp::render::scene::{RenderScene, SceneCache, SceneOpts, add, append_liquid_cpu_tris, bbox_iter, dot, project_liquids, scale, sub};
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -184,6 +184,8 @@ pub struct View3D {
     pub(super) live_prev: LivePreset,
     /// revision counter of `live_scene`
     pub(super) live_rev: u64,
+    /// actual screen rect of the top-right live render overlay on the last frame (if drawn)
+    pub(super) live_ui_rect: Option<Rect>,
 }
 
 /// The world-space scene of the live renderer: the hash of its inputs (without the camera), the scene, the field legend and the
@@ -233,6 +235,7 @@ impl Default for View3D {
             live_status: None,
             live_prev: LivePreset::Raster,
             live_rev: 0,
+            live_ui_rect: None,
         }
     }
 }
@@ -295,6 +298,8 @@ pub struct DrawOpts<'a> {
     pub bounds: Option<([f64; 3], [f64; 3])>,
     /// smooth-shaded surfaces (e.g. isosurfaces): vertices, triangles, per-vertex colors and normals
     pub meshes: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, Vec<[f64; 3]>)>,
+    /// smooth free-surface liquid meshes (VOF LBM and SPH) with physical optical shading
+    pub liquids: Vec<LiquidSurfaceSet>,
     /// depth-tested, blended dots (tracer particles, point clouds): position, color (alpha blends), diameter px
     pub dots: Vec<([f64; 3], Color32, f32)>,
     /// spheres of a physical size (Lagrangian particles at their diameter): center, radius [world units], color
@@ -322,6 +327,17 @@ pub struct DrawOpts<'a> {
     pub mag_3d_phase: Option<f32>,
     /// scalar volume (CFD / magnetics panels) for the traced presets; the raster ignores it
     pub media: Option<MediaInput>,
+    /// capturing an animation frame at full render quality: trace at full resolution and suppress interactive throttling
+    pub full_quality_export: bool,
+}
+
+/// Convergence status of the live 3D renderer for full-quality screen-capture export.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveExportState {
+    pub live_active: bool,
+    pub converged: bool,
+    pub spp: u32,
+    pub max_spp: u32,
 }
 
 fn bbox_opts_valid(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> Option<([f64; 3], [f64; 3])> {
@@ -571,13 +587,35 @@ impl View3D {
     }
 
     /// Sets or overrides the visual material appearance for a single component ID.
+    #[allow(dead_code)]
     pub fn set_comp_appearance(&mut self, comp_id: u32, appearance: omp::materials::MaterialAppearance) {
         self.comp_appearances.insert(comp_id, appearance);
     }
 
     /// Clears all per-component visual material appearances.
+    #[allow(dead_code)]
     pub fn clear_comp_appearances(&mut self) {
         self.comp_appearances.clear();
+    }
+
+    /// Screen rectangle occupied by the top-right live render preset selector and status line,
+    /// or `None` when hidden. Other overlays in the same viewport (legends, orientation gizmo)
+    /// position themselves below this rect and exclude it from viewport camera input.
+    pub fn live_ui_rect(&self, rect: Rect) -> Option<Rect> {
+        if !(self.live_ui && view3d_gpu::available() && rect.width() > 220.0) {
+            return None;
+        }
+        if let Some(r) = self.live_ui_rect
+            && rect.intersects(r)
+        {
+            return Some(r);
+        }
+        let has_status = self.live_err.is_some() || (self.live_status.is_some() && self.live.preset != LivePreset::Raster);
+        let h = if has_status { 48.0 } else { 28.0 };
+        Some(Rect::from_min_max(
+            Pos2::new(rect.right() - 340.0_f32.min(rect.width() - 16.0), rect.top() + 4.0),
+            Pos2::new(rect.right() - 8.0, rect.top() + 4.0 + h),
+        ))
     }
 
     /// Camera mode menu: fixed, following the whole model, or following one part.
@@ -648,6 +686,7 @@ impl View3D {
             bounds: o.bounds,
             surfaces: &o.surfaces,
             meshes: &o.meshes,
+            liquids: &o.liquids,
             lines3d: &o.lines3d,
             polylines: &o.polylines,
             dots: &o.dots,
@@ -686,6 +725,31 @@ impl View3D {
     /// Hash of everything the image (and the overlay built with it) depends on; without `with_cam` the camera and the viewport
     /// are left out (the key of the world-space scene).
     #[allow(clippy::too_many_arguments)]
+    /// Reports whether the live path tracer (Enhanced / Path traced) is active and has converged on the latest scene revision.
+    pub fn live_export_state(&self) -> LiveExportState {
+        let max_spp = self.live.max_spp.max(1);
+        let live_on = view3d_gpu::available() && self.live.preset != LivePreset::Raster && self.live_err.is_none();
+        if !live_on {
+            return LiveExportState { live_active: false, converged: true, spp: 0, max_spp };
+        }
+        let (Some(ls), Some(lv)) = (&self.live_scene, &self.live_view) else {
+            return LiveExportState { live_active: true, converged: false, spp: 0, max_spp };
+        };
+        let (st, err, rendered_rev) = lv.status_with_rev();
+        if err.is_some() {
+            return LiveExportState { live_active: false, converged: true, spp: 0, max_spp };
+        }
+        match st {
+            Some(s) if rendered_rev == Some(ls.rev) => LiveExportState {
+                live_active: true,
+                converged: s.converged,
+                spp: s.spp,
+                max_spp,
+            },
+            _ => LiveExportState { live_active: true, converged: false, spp: 0, max_spp },
+        }
+    }
+
     fn frame_key(&self, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, rect: Rect, px: (usize, usize), dark: bool, gpu: bool, with_cam: bool) -> u64 {
         let mut k = KeyHasher { h: 0x243F_6A88_85A3_08D3, seen: HashSet::new() };
         if with_cam {
@@ -773,6 +837,18 @@ impl View3D {
             k.pod(t);
             k.pod(c);
             k.pod(n);
+        }
+        k.u64(o.liquids.len() as u64);
+        for l in &o.liquids {
+            k.pod(&l.verts);
+            k.pod(&l.tris);
+            k.pod(&l.normals);
+            k.pod(&l.foam);
+            k.pod(&l.field_colors);
+            k.u64(l.style as u64);
+            k.f32(l.opacity);
+            k.f32(l.foam_strength);
+            k.f32(l.field_blend);
         }
         k.u64(o.paint.map_or(0, |p| p.key ^ 0x9E37_79B9_7F4A_7C15));
         k.u64(o.dots.len() as u64);
@@ -964,13 +1040,13 @@ impl View3D {
         } else {
             self.live_scene = None;
         }
-        let interacting = moved || resp.dragged() || o.animating || now - self.last_motion < 0.2;
+        let interacting = !o.full_quality_export && (moved || resp.dragged() || o.animating || now - self.last_motion < 0.2);
 
         // resolution: full on the GPU; the software renderer caps the pixel count, lower while the
         // camera moves or an animation plays
         let ppp = ui.ctx().pixels_per_point();
         let use_gpu = !self.gpu_failed && view3d_gpu::available();
-        let low_res = !use_gpu && !live_on && (o.animating || now - self.last_motion < 0.25);
+        let low_res = !o.full_quality_export && !use_gpu && !live_on && (o.animating || now - self.last_motion < 0.25);
         let budget = if low_res { 1.5e6 } else { 4.0e6 };
         let px_scale = if use_gpu { ppp } else { ppp.min((budget / (rect.width() * rect.height()).max(1.0)).sqrt()).max(0.5) };
         let (wpx, hpx) = ((rect.width() * px_scale).round().max(1.0) as usize, (rect.height() * px_scale).round().max(1.0) as usize);
@@ -995,11 +1071,12 @@ impl View3D {
                     self.frame = Some(Frame { key, cam, labels, anchors, legend: ls.legend, overlay, tex: egui::TextureId::default(), on_gpu: false, low_res: false, live: true });
                 }
             } else {
-                let (sc, legend) = self.build_scene(&cam, visuals, snap, reference, o, dark);
+                let (mut sc, legend) = self.build_scene(&cam, visuals, snap, reference, o, dark);
                 let mut shown = None;
                 if use_gpu {
+                    let liquid_tris = project_liquids(&o.liquids, &cam);
                     let gv = self.gpu.get_or_insert_with(GpuView::default);
-                    match gv.render(&sc, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
+                    match gv.render(&sc, &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
                         Ok(id) => shown = Some((id, true)),
                         Err(e) => {
                             eprintln!("3D view: GPU rendering failed, switching to the software renderer: {e}");
@@ -1011,6 +1088,9 @@ impl View3D {
                 let (tex, on_gpu) = match shown {
                     Some(s) => s,
                     None => {
+                        if !o.liquids.is_empty() {
+                            append_liquid_cpu_tris(&mut sc, &o.liquids, &cam);
+                        }
                         // z-buffered software rasterization, shown as a texture
                         let (img, pick) = zbuffer_image(&sc, rect.min, wpx, hpx, px_scale, bg, true);
                         self.cpu_pick = pick;
@@ -1140,6 +1220,9 @@ impl View3D {
         if fr.live {
             if let Some(ls) = &self.live_scene {
                 let mut settings = self.live.clone();
+                if o.full_quality_export {
+                    settings.resolution_scale = 1.0;
+                }
                 settings.volume = match &o.media {
                     Some(m) => m.setting.clone(),
                     None => VolumeSetting { choice: VolumeChoice::None, ..Default::default() },
@@ -1192,6 +1275,22 @@ impl View3D {
         if !o.overlay.is_empty() {
             painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &o.overlay, FontId::monospace(13.0), tc);
         }
+        // render preset selector and status over the top right corner (drawn before legends so
+        // legends can sit strictly below its actual height without overlapping it)
+        self.live_ui_rect = None;
+        if self.live_ui && view3d_gpu::available() && rect.width() > 220.0 {
+            let bar = Rect::from_min_max(Pos2::new(rect.right() - 340.0f32.min(rect.width() - 16.0), rect.top() + 4.0), Pos2::new(rect.right() - 8.0, rect.top() + 80.0));
+            let salt = format!("v3d_live_{:p}", self as *const Self);
+            let mut changed = false;
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Max)), |ui| {
+                let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+                changed = render_panel::overlay(ui, &mut self.live, info, &salt);
+            });
+            self.live_ui_rect = Some(resp.response.rect);
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        }
         let cmap = self.cmap;
         let cm = move |t: f32| -> Color32 {
             match cmap {
@@ -1202,17 +1301,28 @@ impl View3D {
                 None => colormap(t),
             }
         };
+        let mut all_legends: Vec<(Rect, String, f32, f32)> = Vec::new();
         for (i, (lab, lo, hi)) in o.legends.iter().enumerate() {
             // to the left of the main legend, one column per legend
             let r2 = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 84.0 * (i + 1) as f32, rect.bottom()));
-            draw_legend(&painter, r2, lab, *lo, *hi, tc, &cm);
+            all_legends.push((r2, lab.clone(), *lo, *hi));
         }
         if let Some((lab, lo, hi)) = &o.legend {
-            draw_legend(&painter, rect, lab, *lo, *hi, tc, &cm);
+            all_legends.push((rect, lab.clone(), *lo, *hi));
         } else if let Some((lab, lo, hi)) = fr.legend {
             // the scalar field's legend carries the field's own name
             let lab = if lab == "\u{1}field" { if o.field_label.is_empty() { "field" } else { o.field_label.as_str() } } else { lab };
-            draw_legend(&painter, rect, lab, lo, hi, tc, &cm);
+            all_legends.push((rect, lab.to_string(), lo, hi));
+        }
+        if !all_legends.is_empty() {
+            let legend_top = self.live_ui_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 8.0);
+            let galleys: Vec<Arc<egui::Galley>> = all_legends.iter().map(|(_, lab, _, _)| painter.layout(lab.clone(), FontId::proportional(11.0), tc, 78.0)).collect();
+            let max_label_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
+            let bar_top = legend_top + max_label_h + 4.0;
+            let bar_h = 160.0_f32.min((rect.bottom() - bar_top - 26.0).max(40.0));
+            for ((col_rect, _, lo, hi), g) in all_legends.into_iter().zip(galleys) {
+                draw_legend(&painter, col_rect, bar_top, bar_h, g, lo, hi, tc, &cm);
+            }
         }
         // value tags: stacked boxes at the component, the rest listed in the corner
         let mut stack: HashMap<u32, f32> = Default::default();
@@ -1242,19 +1352,6 @@ impl View3D {
         }
         let hint = o.hint.clone().unwrap_or_else(|| "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit".into());
         painter.text(rect.left_bottom() + Vec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, hint, FontId::proportional(11.0), Color32::GRAY);
-        // render preset selector and status over the top right corner (drawn last: above the traced image)
-        if self.live_ui && view3d_gpu::available() && rect.width() > 220.0 {
-            let bar = Rect::from_min_max(Pos2::new(rect.right() - 340.0f32.min(rect.width() - 16.0), rect.top() + 4.0), Pos2::new(rect.right() - 8.0, rect.top() + 64.0));
-            let salt = format!("v3d_live_{:p}", self as *const Self);
-            let mut changed = false;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Max)), |ui| {
-                let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-                changed = render_panel::overlay(ui, &mut self.live, info, &salt);
-            });
-            if changed {
-                ui.ctx().request_repaint();
-            }
-        }
         ev
     }
 
@@ -1277,9 +1374,9 @@ fn project_overlay(rs: &RenderScene, cam: &Cam) -> (Vec<(Pos2, String, Color32)>
     (labels, anchors, overlay)
 }
 
-fn draw_legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
-    let h = 160.0;
-    let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, rect.top() + 30.0), Vec2::new(14.0, h));
+#[allow(clippy::too_many_arguments)]
+fn draw_legend(painter: &egui::Painter, rect: Rect, bar_top: f32, h: f32, g: Arc<egui::Galley>, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
+    let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, bar_top), Vec2::new(14.0, h));
     let n = 32;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
@@ -1291,7 +1388,6 @@ fn draw_legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f3
     painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
     painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
     // the label over the bar, wrapped to the width of a legend column and kept inside the view
-    let g = painter.layout(label.to_string(), FontId::proportional(11.0), tc, 78.0);
     let x = (bar.center().x - 0.5 * g.size().x).min(rect.right() - 4.0 - g.size().x);
     painter.galley(Pos2::new(x, bar.top() - 4.0 - g.size().y), g, tc);
 }

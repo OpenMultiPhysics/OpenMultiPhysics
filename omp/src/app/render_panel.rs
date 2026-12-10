@@ -192,7 +192,7 @@ fn settings(ui: &mut egui::Ui, st: &mut LiveSettings) {
         });
     }
     ui.separator();
-    ui.label(RichText::new("Volumes are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
+    ui.label(RichText::new("Volumes and liquid optical clarity are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
 }
 
 fn env_label(p: &EnvPreset) -> String {
@@ -290,6 +290,8 @@ pub struct VolumeUi {
     pub opacity: Vec<[f32; 2]>,
     /// factor on the extinction
     pub scale: f32,
+    /// multiplier on free-surface liquid Beer-Lambert absorption in Enhanced and Path traced modes (1.0 = physical preset)
+    pub liquid_absorption: f32,
     pub shadows: bool,
     /// shape the curve was made for (the curve follows the quantity until the user edits it)
     shape: Option<TfShape>,
@@ -298,7 +300,7 @@ pub struct VolumeUi {
 
 impl Default for VolumeUi {
     fn default() -> Self {
-        VolumeUi { on: false, colormap: "auto".into(), auto_range: true, range: [0.0, 1.0], opacity: TransferFunction::default().opacity, scale: 1.0, shadows: false, shape: None, edited: false }
+        VolumeUi { on: false, colormap: "auto".into(), auto_range: true, range: [0.0, 1.0], opacity: TransferFunction::default().opacity, scale: 1.0, liquid_absorption: 1.0, shadows: false, shape: None, edited: false }
     }
 }
 
@@ -324,7 +326,8 @@ impl VolumeUi {
 
     /// The setting of the live renderer for `choice`.
     pub fn setting(&self, choice: VolumeChoice, shape: TfShape) -> VolumeSetting {
-        VolumeSetting { choice, opacity: self.scale, tf: Some(self.tf(shape)), liquid: None, liquid_absorption: 1.0, shadows: self.shadows }
+        let liq_abs = if self.liquid_absorption.is_finite() { self.liquid_absorption.max(0.0) } else { 1.0 };
+        VolumeSetting { choice, opacity: self.scale, tf: Some(self.tf(shape)), liquid: None, liquid_absorption: liq_abs, shadows: self.shadows }
     }
 
     /// Hash of everything that changes the volume (not its data).
@@ -332,7 +335,8 @@ impl VolumeUi {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.colormap.hash(&mut h);
         (self.auto_range, self.shadows, shape as u8).hash(&mut h);
-        for x in self.range.iter().chain(std::iter::once(&self.scale)).chain(self.opacity.iter().flatten()) {
+        let scalars = [self.scale, self.liquid_absorption];
+        for x in self.range.iter().chain(scalars.iter()).chain(self.opacity.iter().flatten()) {
             x.to_bits().hash(&mut h);
         }
         h.finish()
@@ -382,7 +386,7 @@ impl VolumeUi {
         }
         ui.label(RichText::new("opacity over the range (drag the points; double-click adds, right-click removes)").small().weak());
         let cm = self.color_fn(shape);
-        if curve_editor(ui, egui::Id::new((salt, "vol_curve")), &mut self.opacity, &*cm) {
+        if curve_editor(ui, egui::Id::unique((salt, "vol_curve")), &mut self.opacity, &*cm) {
             self.edited = true;
         }
         ui.horizontal(|ui| {
@@ -392,9 +396,31 @@ impl VolumeUi {
             }
         });
         ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("opacity scale")).on_hover_text("Factor on the density of the volume");
+        if salt.starts_with("cfd") || shape == TfShape::Fraction {
+            liquid_absorption_ui(ui, &mut self.liquid_absorption);
+        }
         ui.checkbox(&mut self.shadows, "volume casts shadows");
         *self != before
     }
+}
+
+/// Compact control for tuning the Beer-Lambert optical absorption multiplier of free-surface liquids
+/// (water, oil, coolant, etc.) in Enhanced and Path traced modes. Returns `true` when changed.
+pub fn liquid_absorption_ui(ui: &mut egui::Ui, scale: &mut f32) -> bool {
+    let before = *scale;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Slider::new(scale, 0.05..=10.0)
+                .logarithmic(true)
+                .max_decimals(2)
+                .text("liquid absorption"),
+        )
+        .on_hover_text("Multiplier on Beer-Lambert optical absorption for free-surface liquids in Enhanced and Path traced modes (lower = clearer, higher = deeper tint)");
+        if (*scale - 1.0).abs() > 1e-3 && ui.small_button("1×").on_hover_text("Reset liquid absorption to physical preset (1.0×)").clicked() {
+            *scale = 1.0;
+        }
+    });
+    *scale != before
 }
 
 /// A small plot of the opacity curve with draggable control points over the colormap strip. True when the curve changed.
@@ -479,10 +505,22 @@ pub fn media_from_grid(grid: VolumeGrid, shape: TfShape, setting: &VolumeSetting
     let cmap = tf.colormap(signed)?;
     let range = tf.auto_range(&grid, shape);
     let vol = MediumVolume { grid: Arc::new(grid), tf, range, cmap, shadows: setting.shadows };
-    Ok(SceneMedia { volume: Some(vol), ..empty_media() })
+    let scale = if setting.liquid_absorption.is_finite() { setting.liquid_absorption.max(0.0) } else { 1.0 };
+    Ok(SceneMedia {
+        volume: Some(vol),
+        liquid_ior: omp::render::volume::WATER_IOR,
+        liquid_absorption: omp::render::volume::WATER_ABSORPTION.map(|a| a * scale),
+        liquid_absorption_scale: scale,
+        ..Default::default()
+    })
 }
 
 /// Scene media without a volume (the carrier of liquid surfaces).
 pub fn empty_media() -> SceneMedia {
-    SceneMedia { liquid_ior: omp::render::volume::WATER_IOR, liquid_absorption: omp::render::volume::WATER_ABSORPTION, ..Default::default() }
+    SceneMedia {
+        liquid_ior: omp::render::volume::WATER_IOR,
+        liquid_absorption: omp::render::volume::WATER_ABSORPTION,
+        liquid_absorption_scale: 1.0,
+        ..Default::default()
+    }
 }

@@ -2,12 +2,14 @@
 //! and Monte Carlo uncertainty quantification (`RTab::DesignSpace`).
 
 use super::theme;
+use super::topopt_view::{TopOptInspectorView, TopOptViewAction};
 use super::viewkit::{self, fmt2, fmt_time, fmt_unit};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Vec2};
 use egui_plot::{Bar, BarChart, GridMark, Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points, Polygon};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::mc::pearson_r;
 use omp::opt::schema::{Candidate, EvalStatus, KpiStats, MonteCarloResult, OptimizationResult, SurrogateDiagnostics};
+use omp::topopt::TopOptStudyResult;
 
 /// User actions emitted from the Design Space candidate action bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +17,7 @@ pub enum DesignSpaceAction {
     ApplyToModel(usize),
     AddAsCase(usize),
     InspectFull(usize),
+    TopOpt(TopOptViewAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -27,10 +30,11 @@ pub enum DsTab {
     Sensitivity,
     ResponseSurface,
     MonteCarlo,
+    TopologyMorph,
 }
 
 impl DsTab {
-    const ALL: [DsTab; 7] = [
+    const ALL: [DsTab; 8] = [
         DsTab::Convergence,
         DsTab::Pareto,
         DsTab::Parallel,
@@ -38,6 +42,7 @@ impl DsTab {
         DsTab::Sensitivity,
         DsTab::ResponseSurface,
         DsTab::MonteCarlo,
+        DsTab::TopologyMorph,
     ];
 
     fn label(self) -> &'static str {
@@ -49,6 +54,7 @@ impl DsTab {
             DsTab::Sensitivity => "Sensitivity",
             DsTab::ResponseSurface => "Response Surface",
             DsTab::MonteCarlo => "Monte Carlo",
+            DsTab::TopologyMorph => "Topology Morph",
         }
     }
 }
@@ -89,6 +95,7 @@ pub struct DesignSpaceView {
     rs_2d: bool,
     rs_fixed: Vec<f64>,
     gp_cache: Option<GpCache>,
+    pub topopt: TopOptInspectorView,
 }
 
 impl Default for DesignSpaceView {
@@ -112,6 +119,7 @@ impl Default for DesignSpaceView {
             rs_2d: false,
             rs_fixed: Vec::new(),
             gp_cache: None,
+            topopt: TopOptInspectorView::default(),
         }
     }
 }
@@ -120,6 +128,14 @@ impl DesignSpaceView {
     /// Resets the bounds of all Design Space plots back to their data.
     pub fn reset_views(&mut self) {
         self.reset = true;
+        self.topopt.reset_views();
+    }
+
+    pub fn sync_topopt(&mut self, study: Option<&TopOptStudyResult>) {
+        self.topopt.sync_study(study);
+        if study.is_some() {
+            self.tab = DsTab::TopologyMorph;
+        }
     }
 
     pub fn sync_opt(&mut self, opt: Option<&OptimizationResult>) {
@@ -191,8 +207,62 @@ impl DesignSpaceView {
         ui: &mut egui::Ui,
         opt: Option<&OptimizationResult>,
         mc: Option<&MonteCarloResult>,
+        topopt: Option<&TopOptStudyResult>,
     ) {
         ui.label(RichText::new("Design Space").strong());
+        if let Some(study) = topopt {
+            let n_feas = study.candidates.iter().filter(|c| c.feasible).count();
+            egui::CollapsingHeader::new(RichText::new("Topology Optimization").strong())
+                .id_salt("ds_tree_topopt")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if !study.problem_name.trim().is_empty() {
+                        ui.label(RichText::new(&study.problem_name).small().strong());
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Evaluations: {} ({n_feas} feasible)",
+                            study.total_evals.max(study.candidates.len())
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!("Pareto points: {}", study.pareto_indices.len()))
+                            .small(),
+                    );
+                    if study.total_elapsed_ms > 0.0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Wall time: {}",
+                                fmt_time(study.total_elapsed_ms * 1e-3)
+                            ))
+                            .small(),
+                        );
+                    }
+                    if let Some(bi) = study.best_feasible_index
+                        && let Some(c) = study.candidates.get(bi)
+                    {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Best: #{}", c.id)).strong().small());
+                            if ui.small_button("Select").clicked() {
+                                self.topopt.selected_idx = Some(bi);
+                                self.tab = DsTab::TopologyMorph;
+                            }
+                        });
+                        for (k, (name, _, unit)) in study.objective_specs.iter().enumerate() {
+                            if let Some(&v) = c.objectives.get(k)
+                                && v.is_finite()
+                            {
+                                ui.label(
+                                    RichText::new(format!("  {name} = {}", fmt_unit(v, unit)))
+                                        .small(),
+                                );
+                            }
+                        }
+                    }
+                });
+        }
         if let Some(opt) = opt {
             let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
             let n_feas = opt
@@ -263,9 +333,10 @@ impl DesignSpaceView {
         ui: &mut egui::Ui,
         opt: Option<&OptimizationResult>,
         mc: Option<&MonteCarloResult>,
+        topopt: Option<&TopOptStudyResult>,
     ) -> Option<DesignSpaceAction> {
         let mut action = None;
-        if opt.is_none() && mc.is_none() {
+        if opt.is_none() && mc.is_none() && topopt.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("No optimization or Monte Carlo results yet — configure and run from Cases.").weak());
             });
@@ -276,9 +347,16 @@ impl DesignSpaceView {
         let tab_ok = |t: DsTab| match t {
             DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => opt.is_some(),
             DsTab::Sensitivity | DsTab::MonteCarlo => mc.is_some(),
+            DsTab::TopologyMorph => topopt.is_some(),
         };
         if !tab_ok(self.tab) {
-            self.tab = if opt.is_some() { DsTab::Convergence } else { DsTab::MonteCarlo };
+            self.tab = if opt.is_some() {
+                DsTab::Convergence
+            } else if topopt.is_some() {
+                DsTab::TopologyMorph
+            } else {
+                DsTab::MonteCarlo
+            };
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -305,7 +383,8 @@ impl DesignSpaceView {
         ui.separator();
 
         // Direct Action Bar when a candidate is selected in opt_result
-        if let Some(opt) = opt
+        if self.tab != DsTab::TopologyMorph
+            && let Some(opt) = opt
             && let Some(idx) = self.selected_cand
             && let Some(cand) = opt.candidates.get(idx)
         {
@@ -342,6 +421,11 @@ impl DesignSpaceView {
             DsTab::ResponseSurface => {
                 if let Some(opt) = opt {
                     self.show_response_surface(ui, opt);
+                }
+            }
+            DsTab::TopologyMorph => {
+                if let Some(study) = topopt {
+                    action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
                 }
             }
             DsTab::MonteCarlo => {

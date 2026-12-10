@@ -97,6 +97,8 @@ pub struct Doc {
     pub issues: Vec<Issue>,
     pub changed_at: Option<Instant>,
     pub preview: Option<Preview>,
+    /// monotonically bumped whenever `preview` is replaced or cleared
+    pub preview_rev: u64,
     pub preview_rx: Option<Receiver<Preview>>,
     pub preview_view: View3D,
     pub geom_editor: GeomEditorState,
@@ -152,6 +154,7 @@ impl Doc {
             desc_edit: None,
             changed_at: Some(Instant::now() - Duration::from_secs(10)),
             preview: None,
+            preview_rev: 0,
             preview_rx: None,
             preview_view: View3D { field: view3d::Field::None, ..Default::default() },
             geom_editor: GeomEditorState::default(),
@@ -433,6 +436,7 @@ impl Doc {
             self.canvas.show_info = true;
             self.canvas.fit_request = true;
             self.preview = None;
+            self.preview_rev = self.preview_rev.wrapping_add(1);
             self.preview_view.fitted = false;
             self.geom_editor.cancel_jobs();
             self.geom_editor.selected_asset = None;
@@ -822,6 +826,13 @@ impl Doc {
         self.messages.push((false, format!("inspecting candidate #{cand_id} in full 3D/CFD mode …")));
     }
 
+    /// Schedules a background 3D model preview build if none is currently available or in flight.
+    pub fn ensure_preview(&mut self) {
+        if self.preview.is_none() && self.preview_rx.is_none() && self.changed_at.is_none() {
+            self.changed_at = Some(Instant::now() - Duration::from_secs(1));
+        }
+    }
+
     /// Collects the run's messages and the background preview. `active`: the tab is shown
     /// (hidden tabs do not rebuild their preview).
     pub fn poll(&mut self, active: bool) {
@@ -833,6 +844,7 @@ impl Doc {
                         self.preview_view.fitted = false;
                     }
                     self.preview = Some(p);
+                    self.preview_rev = self.preview_rev.wrapping_add(1);
                     self.preview_rx = None;
                 }
                 // the worker died (a panic while assembling an odd intermediate model): without this the
@@ -844,11 +856,16 @@ impl Doc {
             }
         }
         // the preview also resolves joint locations for the attribute editor, so it is rebuilt
-        // on the model map even when its window is closed
+        // on the model map even when its window is closed (and whenever the Geometry Editor has
+        // the full 3D model preview overlay enabled)
         // (not while a run is in progress: the run works on its own snapshot of the model, and the
         // preview of an edited / undone model would assemble a second Chrono system next to it;
         // `changed_at` stays set, so the preview follows once the run is done)
-        if active && self.preview_rx.is_none() && !self.running() && !self.rt_running() && self.view == View::Map
+        if active
+            && self.preview_rx.is_none()
+            && !self.running()
+            && !self.rt_running()
+            && (self.view == View::Map || self.geom_editor.show_model_preview)
             && let Some(t) = self.changed_at
                 && t.elapsed() > Duration::from_millis(350) {
                     self.changed_at = None;

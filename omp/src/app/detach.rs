@@ -8,7 +8,7 @@ const NATIVE_CUSTOM_TITLEBAR_KEY: &str = "omp_native_custom_titlebar";
 /// Returns `true` when `ctx` is currently rendering inside a native OS window created by
 /// [`native_window_custom_titlebar`] (as opposed to an embedded `egui::Window` fallback).
 pub fn is_native_custom_titlebar(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new((NATIVE_CUSTOM_TITLEBAR_KEY, ctx.viewport_id()))).unwrap_or(false))
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ctx.viewport_id()))).unwrap_or(false))
 }
 
 /// Invisible edge/corner resize handles and hairline border for frameless custom-titlebar windows
@@ -127,7 +127,7 @@ pub fn native_window_custom_titlebar(
             .default_size(size)
             .resizable(true)
             .show(ctx, |ui| {
-                let flag_id = egui::Id::new((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
+                let flag_id = egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
                 ui.ctx().data_mut(|d| d.insert_temp(flag_id, false));
                 add_contents(ui);
             });
@@ -145,7 +145,7 @@ pub fn native_window_custom_titlebar(
     let mut close = false;
     ctx.show_viewport_immediate(ViewportId::from_hash_of(("detached", id)), builder, |ui, class| {
         let is_native = class != ViewportClass::EmbeddedWindow;
-        let flag_id = egui::Id::new((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
+        let flag_id = egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
         ui.ctx().data_mut(|d| d.insert_temp(flag_id, is_native));
         add_contents(ui);
         if is_native {

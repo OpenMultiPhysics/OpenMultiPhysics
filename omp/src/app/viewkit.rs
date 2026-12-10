@@ -136,6 +136,17 @@ pub fn loop_toggle(ui: &mut egui::Ui, looping: &mut bool) {
     }
 }
 
+/// True when Spacebar was pressed (without modifiers) to toggle playback in a result viewer,
+/// ignoring presses while typing, while a widget holds keyboard focus, or while a popup is open.
+pub fn playback_space_pressed(ui: &egui::Ui) -> bool {
+    let ctx = ui.ctx();
+    ui.is_enabled()
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+}
+
 /// Tooltip box at the pointer.
 pub fn tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: bool) {
     let (_, tc, wall) = theme(dark);
@@ -909,6 +920,7 @@ pub const ZERO_VALUE_HOVER: &str = "Quantities whose values are zero or within 1
 
 /// Returns true when `vals` has at least one finite sample and every finite sample satisfies
 /// `|v| <= NEAR_ZERO_TOL` (1e-9). Empty slices return `false`.
+#[allow(dead_code)]
 pub fn is_near_zero(vals: &[f64]) -> bool {
     is_near_zero_slice(vals)
 }

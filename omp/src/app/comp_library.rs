@@ -107,7 +107,7 @@ struct LibState {
 impl OmpApp {
     /// Collapsible "CMOS Standard Cells" palette in the Component Library sidebar (shown when
     /// Electrical or All physics is selected).
-    fn stdcells_library_section(ui: &mut egui::Ui, doc: &mut Doc, filter: &str, phys: &BTreeSet<Physics>, filtering: bool) {
+    fn stdcells_library_section(ui: &mut egui::Ui, doc: &mut Doc, filter: &str, phys: &BTreeSet<Physics>, auto_expand: bool) {
         if !phys.is_empty() && !phys.contains(&Physics::Electric) {
             return;
         }
@@ -126,12 +126,17 @@ impl OmpApp {
         let accent = super::theme::subassembly(ui.visuals().dark_mode);
         egui::CollapsingHeader::new(RichText::new(format!("CMOS Standard Cells ({})", entries.len())).strong().color(accent))
             .id_salt("lib_cmos_stdcells")
-            .default_open(filtering)
-            .open(filtering.then_some(true))
+            .default_open(auto_expand)
+            .open(auto_expand.then_some(true))
             .show(ui, |ui| {
                 for (name, label, summary) in entries {
-                    let tip = format!("{label} ({name})\n{summary}\n\nClick to load this CMOS standard cell and place an instance on the model map.");
-                    let title_clicked = ui.selectable_label(false, (icons::atom(icons::physics(Physics::Electric)), label)).on_hover_text(&tip).clicked();
+                    let tip = format!("{label} ({name})\n{summary}\n\nDrag onto the map, or click to place a CMOS standard-cell instance on the model map.");
+                    let dnd_id = ui.make_persistent_id(("lib_dnd_stdcell", name));
+                    let title_dnd = ui.dnd_drag_source(dnd_id, super::canvas::StdCellDrag(name), |ui| {
+                        ui.selectable_label(false, (icons::atom(icons::physics(Physics::Electric)), label))
+                    });
+                    let title_clicked = title_dnd.inner.clicked();
+                    title_dnd.response.on_hover_text(&tip);
                     let desc_clicked = ui
                         .horizontal(|ui| {
                             ui.add_space(20.0);
@@ -146,20 +151,24 @@ impl OmpApp {
     }
 
     /// One draggable / clickable library entry.
-    fn library_item(ui: &mut egui::Ui, doc: &mut Doc, d: &'static CompDef) {
+    /// `branch` distinguishes components that appear under multiple open physics or dimension groups
+    /// (especially when search or filters expand every branch) so their drag-source IDs never collide.
+    fn library_item(ui: &mut egui::Ui, doc: &mut Doc, branch: &str, d: &'static CompDef) {
         let sel = doc.canvas.placing == Some(d.kind);
-        let r = ui
-            .dnd_drag_source(egui::Id::unique(("lib_dnd", d.kind)), d.kind, |ui| ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name)))
-            .inner
-            .on_hover_text(format!("{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.", d.description, d.physics_ref()));
-        if r.clicked() {
+        let dnd_id = ui.make_persistent_id(("lib_dnd", branch, d.kind));
+        let dnd = ui.dnd_drag_source(dnd_id, d.kind, |ui| {
+            ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name))
+        });
+        let clicked = dnd.inner.clicked();
+        dnd.response.on_hover_text(format!("{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.", d.description, d.physics_ref()));
+        if clicked {
             doc.canvas.placing = if sel { None } else { Some(d.kind) };
             doc.view = View::Map;
         }
     }
 
     /// The components of one tree node, grouped by component type (alphabetical inside a group).
-    fn library_types(ui: &mut egui::Ui, doc: &mut Doc, node: &str, items: &[&Entry], filtering: bool) {
+    fn library_types(ui: &mut egui::Ui, doc: &mut Doc, node: &str, items: &[&Entry], auto_expand: bool) {
         for ty in CompType::ALL {
             let sub: Vec<&&Entry> = items.iter().filter(|e| e.ty == ty).collect();
             if sub.is_empty() {
@@ -167,18 +176,18 @@ impl OmpApp {
             }
             egui::CollapsingHeader::new(RichText::new(format!("{} ({})", ty.name(), sub.len())).strong())
                 .id_salt(format!("lct_{node}_{ty:?}"))
-                .default_open(filtering)
-                .open(filtering.then_some(true))
+                .default_open(auto_expand)
+                .open(auto_expand.then_some(true))
                 .show(ui, |ui| {
                     for e in sub {
-                        Self::library_item(ui, doc, e.def);
+                        Self::library_item(ui, doc, node, e.def);
                     }
                 });
         }
     }
 
     pub(super) fn library_panel(ui: &mut egui::Ui, doc: &mut Doc, lib_filter: &mut String, lib_physics: &mut BTreeSet<Physics>, lib_open: &mut bool) {
-        let state_id = egui::Id::new("comp_library_state");
+        let state_id = egui::Id::unique("comp_library_state");
         let mut st: LibState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -246,9 +255,18 @@ impl OmpApp {
                 && (f.is_empty() || e.hay.contains(&f))
         };
         let filtering = !f.is_empty() || dims != 0 || !phys.is_empty();
+        // Auto-expand matching levels once when a search/filter changes, then allow manual collapsing.
+        let last_filter_id = egui::Id::unique("comp_library_last_filter");
+        let filter_key = (by_dim_tree, f.clone(), dims, phys.clone());
+        let prev_key: Option<(bool, String, u8, BTreeSet<Physics>)> = ui.data(|d| d.get_temp(last_filter_id));
+        let filter_changed = prev_key.as_ref() != Some(&filter_key);
+        if filter_changed {
+            ui.data_mut(|d| d.insert_temp(last_filter_id, filter_key));
+        }
+        let auto_expand = filtering && filter_changed;
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
             subasm::library_section(ui, doc);
-            Self::stdcells_library_section(ui, doc, &f, &phys, filtering);
+            Self::stdcells_library_section(ui, doc, &f, &phys, auto_expand);
             let items: Vec<&Entry> = idx.iter().filter(|e| e.def.cat != Cat::Vehicle && matches(e)).collect();
             if by_dim_tree {
                 for dim in Dim::ALL {
@@ -259,9 +277,9 @@ impl OmpApp {
                     let c = dim.color();
                     egui::CollapsingHeader::new(RichText::new(dim.name()).color(Color32::from_rgb(c[0], c[1], c[2])).strong())
                         .id_salt(format!("dim_{}", dim.short()))
-                        .default_open(dim == Dim::D3 || filtering)
-                        .open(filtering.then_some(true))
-                        .show(ui, |ui| Self::library_types(ui, doc, dim.short(), &of_dim, filtering));
+                        .default_open(dim == Dim::D3 || auto_expand)
+                        .open(auto_expand.then_some(true))
+                        .show(ui, |ui| Self::library_types(ui, doc, dim.short(), &of_dim, auto_expand));
                 }
             } else {
                 for ph in Physics::ALL {
@@ -271,9 +289,9 @@ impl OmpApp {
                     }
                     egui::CollapsingHeader::new(RichText::new(format!("{} ({})", ph.name(), of_ph.len())).strong())
                         .id_salt(format!("phys_{ph:?}"))
-                        .default_open(ph == Physics::Mechanics || filtering)
-                        .open(filtering.then_some(true))
-                        .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, filtering));
+                        .default_open(ph == Physics::Mechanics || auto_expand)
+                        .open(auto_expand.then_some(true))
+                        .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, auto_expand));
                 }
             }
             // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
@@ -281,10 +299,15 @@ impl OmpApp {
             if !veh.is_empty() {
                 let vcol = Color32::from_rgb(110, 200, 140);
                 let vid = ui.make_persistent_id("veh_group_open");
-                let vopen = filtering || ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
+                let mut vopen = ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
+                if auto_expand {
+                    vopen = true;
+                    ui.data_mut(|d| d.insert_temp(vid, true));
+                }
                 let head = (icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol), icons::atom_colored(ic::VEHICLE, 16.0, vcol), RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong());
-                if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() && !filtering {
-                    ui.data_mut(|d| d.insert_temp(vid, !vopen));
+                if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+                    vopen = !vopen;
+                    ui.data_mut(|d| d.insert_temp(vid, vopen));
                 }
                 if vopen {
                     ui.indent("veh_group_body", |ui| {
@@ -293,9 +316,9 @@ impl OmpApp {
                             if sub.is_empty() {
                                 continue;
                             }
-                            egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(filtering || g == "Vehicles").open(filtering.then_some(true)).show(ui, |ui| {
+                            egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(auto_expand || g == "Vehicles").open(auto_expand.then_some(true)).show(ui, |ui| {
                                 for e in sub {
-                                    Self::library_item(ui, doc, e.def);
+                                    Self::library_item(ui, doc, g, e.def);
                                 }
                             });
                         }

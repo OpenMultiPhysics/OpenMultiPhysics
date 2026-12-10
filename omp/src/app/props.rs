@@ -813,7 +813,8 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                     _ => opts.first().map(|s| s.to_string()).unwrap_or_default(),
                 };
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt(id).selected_text(&cur).width(220.0).show_ui(ui, |ui| {
+                    let combo_w = (cur.chars().count() as f32 * 7.2 + 34.0).clamp(96.0, 210.0);
+                    egui::ComboBox::from_id_salt(id).selected_text(&cur).width(combo_w).show_ui(ui, |ui| {
                         for o in opts.iter() {
                             if ui.selectable_label(cur == *o, *o).clicked() {
                                 *val = Value::Choice(o.to_string());
@@ -868,7 +869,7 @@ fn value_edit(ui: &mut egui::Ui, id: &str, kind: &ParamKind, val: &mut Value, pr
                 Value::Text(s) | Value::Choice(s) => s.clone(),
                 other => other.display(),
             };
-            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(220.0)).changed() {
+            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0)).changed() {
                 *val = Value::Text(s);
                 changed = true;
             }
@@ -1215,14 +1216,13 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         let c = def.dim.color();
         super::icons::show(ui, super::icons::kind(def.kind), 26.0, Color32::from_rgb(c[0], c[1], c[2]));
         ui.vertical(|ui| {
-            // the side panel title shows the component's name; the body only tells what kind it is
-            let kind_name = if comp.name == def.name { String::new() } else { format!("{} · ", def.name) };
-            ui.label(RichText::new(format!("{kind_name}{} · {} · {}", def.dim.short(), def.cat.name(), def.physics_ref())).small().weak());
+            // the side panel title shows the component's type and dimensionality; the body adds category and physics
+            ui.label(RichText::new(format!("{} · {}", def.cat.name(), def.physics_ref())).small().weak());
         });
     });
     ui.horizontal(|ui| {
         ui.label("Name");
-        changed |= ui.text_edit_singleline(&mut comp.name).changed();
+        changed |= ui.add(egui::TextEdit::singleline(&mut comp.name).desired_width(160.0)).changed();
     });
     if !def.description.is_empty() {
         egui::CollapsingHeader::new(RichText::new("Description").small().weak()).id_salt(format!("desc_{id}")).default_open(false).show(ui, |ui| {
@@ -1248,69 +1248,171 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     for (_, what, pos) in ctx.resolved.iter().filter(|r| r.0 == id) {
         ui.label(RichText::new(format!("↳ {what}: ({:.4}, {:.4}, {:.4}) m", pos[0], pos[1], pos[2])).small().color(Color32::from_rgb(120, 200, 255)));
     }
-    changed |= component_geometry_section(ui, project, &mut comp, ctx);
-    changed |= material_preset_section(ui, id, project, &mut comp);
-    changed |= semiconductor_import_section(ui, id, &mut comp);
+    let search_id = egui::Id::unique(("comp_props_search", id));
+    let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
+    let last_q_id = egui::Id::unique(("comp_props_search_last", id));
+    let prev_q: Option<String> = ui.data(|d| d.get_temp(last_q_id));
+    let has_any_inputs = !def.params.is_empty() || geom_binding_spec(&comp).is_some() || comp.geom.is_some() || is_material_accepting_kind(&comp.kind);
+    if has_any_inputs {
+        ui.horizontal(|ui| {
+            icons::show(ui, ic::SEARCH, 13.0, ui.visuals().weak_text_color());
+            let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
+            let te_w = (ui.available_width() - clear_w - 6.0).max(80.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search inputs…").desired_width(te_w));
+            if !search.is_empty()
+                && (ui.small_button("×").on_hover_text("Clear input search").clicked()
+                    || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))))
+            {
+                search.clear();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
+    }
+    let q = search.trim().to_lowercase();
+    let search_changed = prev_q.as_deref() != Some(q.as_str());
+    if search_changed {
+        ui.data_mut(|d| d.insert_temp(last_q_id, q.clone()));
+    }
+    let auto_expand = !q.is_empty() && search_changed;
+    let mut any_input_shown = false;
+
+    let has_geom_group = def.groups().iter().any(|g| *g == "Geometry");
+    let geom_confirm_id = egui::Id::unique(("props_geom_rebind", id));
+    let geom_matches = q.is_empty() || "geometry".contains(&q);
+    if !has_geom_group && geom_matches {
+        if geom_binding_spec(&comp).is_some() || comp.geom.is_some() {
+            any_input_shown = true;
+        }
+        changed |= component_geometry_section(ui, project, &mut comp, ctx);
+    }
+    if q.is_empty() || "material".contains(&q) {
+        if is_material_accepting_kind(&comp.kind) {
+            any_input_shown = true;
+        }
+        changed |= material_preset_section(ui, id, project, &mut comp);
+    }
+    if q.is_empty() || "spice model datasheet import".contains(&q) {
+        changed |= semiconductor_import_section(ui, id, &mut comp);
+    }
+    let hide_mag_regions = matches!(comp.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d");
     for group in def.groups() {
-        let visible: Vec<&library::ParamDef> = def.params.iter().filter(|p| p.group == group && p.visible_in_cases(&comp, Some(project.study.kind), Some(&project.cases))).collect();
-        if visible.is_empty() {
+        let is_geom_group = group == "Geometry";
+        let group_lc = group.to_lowercase();
+        let visible: Vec<&library::ParamDef> = def
+            .params
+            .iter()
+            .filter(|p| {
+                p.group == group
+                    && !(hide_mag_regions && p.key == "regions")
+                    && p.visible_in_cases(&comp, Some(project.study.kind), Some(&project.cases))
+                    && (q.is_empty()
+                        || p.label.to_lowercase().contains(&q)
+                        || p.key.to_lowercase().contains(&q)
+                        || group_lc.contains(&q))
+            })
+            .collect();
+        let geom_extra = is_geom_group
+            && geom_matches
+            && (geom_binding_spec(&comp).is_some()
+                || comp.geom.is_some()
+                || (comp.kind == "cfd_body" && str_param(&comp, "source") == "Wired body")
+                || (comp.kind == "sph_body" && str_param(&comp, "source") == "Wired body"));
+        if visible.is_empty() && !geom_extra {
             continue;
         }
-        egui::CollapsingHeader::new(RichText::new(group).strong()).id_salt(format!("grp_{id}_{group}")).default_open(true).show(ui, |ui| {
-            egui::Grid::new(format!("g_{id}_{group}")).num_columns(2).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
-                for p in visible {
-                    label_info(ui, p.label, &omp::docs::param_help(def.kind, p.key));
-                    // the potential of an electrode is ignored while its circuit pin is wired
-                    let pin_wired = comp.kind == "voltage_bc"
-                        && p.key == "V"
-                        && project.connections.iter().any(|c| (c.a.comp == id && c.a.interface == "pin") || (c.b.comp == id && c.b.interface == "pin"));
-                    let mut val = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
-                    // display unit of this attribute (empty = the definition's unit), kept in the component
-                    let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
-                    let disp_before = disp.clone();
-                    let auto_hint = super::auto_hint::resolve(project, &comp, p, &val, &ex, ctx.resolved, &disp);
-                    let res = ui.add_enabled_ui(!pin_wired, |ui| {
-                        ui.horizontal(|ui| {
-                            let ed = super::tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
-                                value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
-                            });
-                            if let Some((short, detail)) = &auto_hint {
-                                let dark = ui.visuals().dark_mode;
-                                let col = if dark { Color32::from_rgb(130, 195, 245) } else { Color32::from_rgb(25, 100, 175) };
-                                ui.label(RichText::new(format!("→ {short}")).small().monospace().color(col))
-                                    .on_hover_text(detail);
-                            }
-                            ed
-                        })
-                        .inner
-                    });
-                    let edited = res.inner;
-                    if pin_wired {
-                        res.response.on_hover_text("Ignored: the 'pin' interface is wired, the potential is the voltage of the circuit node.");
-                    }
-                    if edited {
-                        comp.params.insert(p.key.to_string(), val);
-                        changed = true;
-                    }
-                    if disp != disp_before {
-                        if disp.is_empty() {
-                            comp.units.remove(p.key);
-                        } else {
-                            comp.units.insert(p.key.to_string(), disp);
+        any_input_shown = true;
+        let had_rows = !visible.is_empty();
+        egui::CollapsingHeader::new(RichText::new(group).strong())
+            .id_salt(format!("grp_{id}_{group}"))
+            .default_open(true)
+            .open(auto_expand.then_some(true))
+            .show(ui, |ui| {
+            if had_rows {
+                egui::Grid::new(format!("g_{id}_{group}")).num_columns(2).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
+                    for p in visible {
+                        label_info(ui, p.label, &omp::docs::param_help(def.kind, p.key));
+                        let wired_iface = wired_override_ifaces(&comp.kind, p.key).iter().copied().find(|&iface| {
+                            project.connections.iter().any(|c| {
+                                (c.a.comp == id && c.a.interface == iface) || (c.b.comp == id && c.b.interface == iface)
+                            })
+                        });
+                        let mut val = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
+                        // display unit of this attribute (empty = the definition's unit), kept in the component
+                        let mut disp = comp.units.get(p.key).cloned().unwrap_or_default();
+                        let disp_before = disp.clone();
+                        let auto_hint = super::auto_hint::resolve(project, &comp, p, &val, &ex, ctx.resolved, &disp);
+                        let res = ui.add_enabled_ui(wired_iface.is_none(), |ui| {
+                            ui.horizontal(|ui| {
+                                let ed = super::tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
+                                    value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
+                                });
+                                if let Some((short, detail)) = &auto_hint {
+                                    let dark = ui.visuals().dark_mode;
+                                    let col = if dark { Color32::from_rgb(130, 195, 245) } else { Color32::from_rgb(25, 100, 175) };
+                                    ui.label(RichText::new(format!("→ {short}")).small().monospace().color(col))
+                                        .on_hover_text(detail);
+                                }
+                                ed
+                            })
+                            .inner
+                        });
+                        let edited = res.inner;
+                        if let Some(iface) = wired_iface {
+                            let tip = format!("Ignored: the '{iface}' interface is wired.");
+                            res.response.on_hover_text(&tip).on_disabled_hover_text(&tip);
                         }
-                        changed = true;
+                        if edited {
+                            comp.params.insert(p.key.to_string(), val);
+                            changed = true;
+                        }
+                        if disp != disp_before {
+                            if disp.is_empty() {
+                                comp.units.remove(p.key);
+                            } else {
+                                comp.units.insert(p.key.to_string(), disp);
+                            }
+                            changed = true;
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
+                });
+            }
+            if is_geom_group {
+                let cfd_body_wired = (comp.kind == "cfd_body" || comp.kind == "sph_body") && str_param(&comp, "source") == "Wired body";
+                let geom_spec = geom_binding_spec(&comp);
+                let has_stale_geom = geom_spec.is_none() && comp.geom.is_some();
+                if cfd_body_wired {
+                    if had_rows {
+                        ui.add_space(4.0);
+                    }
+                    cfd_body_wired_notice(ui, project, id);
                 }
-            });
+                if let Some(ref spec) = geom_spec {
+                    if had_rows || cfd_body_wired {
+                        ui.add_space(4.0);
+                    }
+                    changed |= component_geometry_controls(ui, project, &mut comp, spec, ctx, geom_confirm_id);
+                } else if has_stale_geom {
+                    if had_rows || cfd_body_wired {
+                        ui.add_space(4.0);
+                    }
+                    changed |= stale_geometry_notice(ui, project, &mut comp, geom_confirm_id);
+                }
+            }
         });
+        if is_geom_group {
+            pending_geom_rebind_modal(ui, &mut comp, geom_confirm_id, &mut changed);
+        }
     }
-    if matches!(comp.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d") {
+    if matches!(comp.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d")
+        && (q.is_empty() || "inline magnetic regions json".contains(&q))
+    {
+        any_input_shown = true;
         egui::CollapsingHeader::new(RichText::new("Inline magnetic regions (JSON)").strong())
             .id_salt(format!("mag_regs_{id}"))
             .default_open(comp.mag_regions.is_some())
             .show(ui, |ui| {
-                ui.label(RichText::new("Multi-region shapes & materials (overrides 'Inline regions JSON' when non-empty).").small().weak());
+                ui.label(RichText::new("Multi-region shapes & materials (used when no Geometry Asset is bound).").small().weak());
                 let fallback = match comp.params.get("regions") {
                     Some(Value::Text(s)) => s.clone(),
                     _ => String::new(),
@@ -1344,8 +1446,10 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                         buf = pretty;
                         edited = true;
                     }
-                    if comp.mag_regions.is_some() && ui.small_button("Clear").clicked() {
+                    if (comp.mag_regions.is_some() || !buf.trim().is_empty()) && ui.small_button("Clear").clicked() {
                         comp.mag_regions = None;
+                        comp.params.remove("regions");
+                        buf.clear();
                         changed = true;
                     }
                 });
@@ -1361,10 +1465,18 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                     }
                 }
                 if ui.add(egui::TextEdit::multiline(&mut buf).code_editor().desired_rows(6).desired_width(f32::INFINITY)).changed() || edited {
-                    comp.mag_regions = if buf.trim().is_empty() { None } else { Some(buf) };
+                    if buf.trim().is_empty() {
+                        comp.mag_regions = None;
+                        comp.params.remove("regions");
+                    } else {
+                        comp.mag_regions = Some(buf);
+                    }
                     changed = true;
                 }
             });
+    }
+    if !q.is_empty() && !any_input_shown {
+        ui.label(RichText::new(format!("No inputs match \"{}\".", search.trim())).small().weak());
     }
     if !project.nav.is_empty() {
         // inside a subassembly: interfaces and attributes can be exposed on its block
@@ -1418,6 +1530,58 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
 
 fn is_material_accepting_kind(kind: &str) -> bool {
     super::materials_editor::accepts_material(kind)
+}
+
+/// Tight preferred width for the component properties side panel based on the selected
+/// component's visible attributes and sections, avoiding excess blank space.
+pub fn preferred_panel_width(project: &Project, id: u32) -> f32 {
+    let Some(comp) = project.comp(id) else {
+        return 260.0;
+    };
+    if comp.sub.is_some() {
+        return 300.0;
+    }
+    let Some(def) = library::def(&comp.kind) else {
+        return 260.0;
+    };
+    let mut w: f32 = 34.0 + def.name.chars().count() as f32 * 7.8 + 64.0;
+    w = w.max(216.0);
+    if comp.geom.is_some() || geom_binding_spec(comp).is_some() {
+        w = w.max(290.0);
+    }
+    if is_material_accepting_kind(&comp.kind) {
+        w = w.max(260.0);
+    }
+    let mut max_left: f32 = 0.0;
+    let mut max_right: f32 = 0.0;
+    for p in &def.params {
+        if !p.visible_in_cases(comp, Some(project.study.kind), Some(&project.cases)) {
+            continue;
+        }
+        let lw = p.label.chars().count() as f32 * 7.2 + 22.0;
+        let rw = match &p.kind {
+            ParamKind::Bool => 32.0,
+            ParamKind::Int => 120.0,
+            ParamKind::Num(u) => if u.is_empty() { 110.0 } else { 152.0 },
+            ParamKind::Vec3(u) => if u.is_empty() { 185.0 } else { 228.0 },
+            ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
+                let cur_len = match comp.params.get(p.key) {
+                    Some(Value::Choice(s) | Value::Text(s) | Value::Param(s)) => s.chars().count(),
+                    _ => p.default.display().chars().count(),
+                };
+                (cur_len as f32 * 7.2 + 34.0).clamp(96.0, 210.0) + 34.0
+            }
+            ParamKind::Text => 185.0,
+            ParamKind::File(_, _) => 205.0,
+            ParamKind::Func(_, _) => 215.0,
+        };
+        max_left = max_left.max(lw);
+        max_right = max_right.max(rw);
+    }
+    if max_left > 0.0 {
+        w = w.max(max_left + 10.0 + max_right);
+    }
+    (w + 32.0).clamp(240.0, 440.0)
 }
 
 /// Material dropdown at the top of Properties for components with material fields: the model's materials and the
@@ -1654,8 +1818,8 @@ fn semiconductor_import_section(ui: &mut egui::Ui, id: u32, comp: &mut Component
     }
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
-    let msg_id = egui::Id::new(("semi_device_import_msg", id));
-    let tdb_open_id = egui::Id::new(("semi_tdb_info_open", id));
+    let msg_id = egui::Id::unique(("semi_device_import_msg", id));
+    let tdb_open_id = egui::Id::unique(("semi_tdb_info_open", id));
     let mut tdb_open = ui.ctx().data(|d| d.get_temp::<bool>(tdb_open_id)).unwrap_or(false);
     let tdb_flag = tdb_cli_kind_flag(&comp.kind);
     let tdb_cmd = format!("python3 scripts/import_tdb.py <tdb_export.json> --kind {tdb_flag} -o device_omp.json");
@@ -1751,43 +1915,158 @@ fn semiconductor_import_section(ui: &mut egui::Ui, id: u32, comp: &mut Component
     changed
 }
 
+/// Fallback attributes that are ignored while one of the returned interfaces is wired.
+fn wired_override_ifaces(kind: &str, key: &str) -> &'static [&'static str] {
+    match (kind, key) {
+        ("voltage_bc", "V") => &["pin"],
+        ("cfd_body", "T_wall") => &["heat"],
+        ("sph_body", "T_wall") => &["heat"],
+        ("cfd_rotor", "rpm") => &["shaft"],
+        ("cfd_inlet", "flow" | "T" | "x_in") => &["gas"],
+        ("th_convection", "Tf") => &["fluid"],
+        ("th_radiation", "Tenv") => &["env"],
+        ("gas_volume" | "gas_combustor" | "gas_cylinder" | "gas_pipe", "T_wall") => &["heat"],
+        ("gas_cylinder", "rpm") => &["crank", "piston"],
+        ("gas_compressor" | "gas_turbine", "rpm") => &["shaft"],
+        ("mag_mmf" | "mag_winding", "i_src") => &["p", "n"],
+        ("ref_condenser" | "ref_evaporator", "T_in") => &["heat"],
+        ("el_pv", "T_cell") => &["heat"],
+        ("chem_reactor", "T_wall" | "t_end" | "n_out") => &["heat"],
+        _ => &[],
+    }
+}
+
+/// Reads a `Choice` or `Text` parameter from `comp`, falling back to its library default.
+fn str_param(comp: &Component, k: &str) -> String {
+    match comp.params.get(k) {
+        Some(Value::Choice(s)) | Some(Value::Text(s)) => s.clone(),
+        _ => library::def(&comp.kind)
+            .and_then(|d| d.param(k))
+            .map(|p| match &p.default {
+                Value::Choice(s) | Value::Text(s) => s.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct GeomBindingSpec {
     dims: &'static [GeomDim],
     optional: bool,
     show_profile: bool,
+    hint: Option<&'static str>,
 }
 
 fn geom_binding_spec(comp: &Component) -> Option<GeomBindingSpec> {
-    let text_param = |k: &str| -> &str {
-        match comp.params.get(k) {
-            Some(Value::Text(s)) => s.as_str(),
-            _ => "",
-        }
-    };
     let spec = match comp.kind.as_str() {
-        "fe_line" => GeomBindingSpec { dims: &[GeomDim::D1], optional: false, show_profile: false },
-        "fe_shell" | "mag_domain_2d" | "mag_domain_axi" => GeomBindingSpec { dims: &[GeomDim::D2], optional: comp.kind != "fe_shell", show_profile: false },
-        "gas_rocket_nozzle" => GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: true },
-        "pde_field_2d" => GeomBindingSpec { dims: &[GeomDim::D2], optional: true, show_profile: false },
-        "fvm_flow_2d" => GeomBindingSpec { dims: &[GeomDim::D2], optional: true, show_profile: false },
-        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" => GeomBindingSpec { dims: &[GeomDim::D3], optional: false, show_profile: false },
-        "mag_domain_3d" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
-        "body" | "floor" | "vehicle_terrain" | "cfd_rotor" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false },
-        "ac_domain" => GeomBindingSpec {
-            dims: if text_param("adim") == "3D" { &[GeomDim::D3] } else { &[GeomDim::D2] },
-            optional: true,
-            show_profile: false,
-        },
-        "ac_obstacle" | "ac_block" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false },
-        "ac_baffle" | "ac_level" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
+        "fe_line" => GeomBindingSpec { dims: &[GeomDim::D1], optional: false, show_profile: false, hint: None },
+        "fe_shell" | "mag_domain_2d" | "mag_domain_axi" => {
+            GeomBindingSpec { dims: &[GeomDim::D2], optional: comp.kind != "fe_shell", show_profile: false, hint: None }
+        }
+        "gas_rocket_nozzle" => {
+            if str_param(comp, "geom_src") == "2D geometry (profile 'wall')" {
+                GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: true, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "pde_field_2d" | "fvm_flow_2d" => {
+            if str_param(comp, "shape") == "Geometry" {
+                GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" => {
+            GeomBindingSpec { dims: &[GeomDim::D3], optional: false, show_profile: false, hint: None }
+        }
+        "mag_domain_3d" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None },
+        "body" => {
+            if str_param(comp, "mass_mode") == "Point mass" {
+                return None;
+            }
+            GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None }
+        }
+        "floor" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None },
+        "vehicle_terrain" => {
+            if str_param(comp, "type") == "Rigid mesh (OBJ)" {
+                GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "cfd_rotor" => {
+            let is_disk = str_param(comp, "model").starts_with("Actuator disk");
+            GeomBindingSpec {
+                dims: &[GeomDim::D3],
+                optional: true,
+                show_profile: false,
+                hint: is_disk.then_some("Visual preview only in Actuator disk mode; physics uses blade parameters above."),
+            }
+        }
+        "ac_domain" => {
+            if str_param(comp, "region") == "Bounded (cavity)" {
+                GeomBindingSpec {
+                    dims: if str_param(comp, "adim") == "3D" { &[GeomDim::D3] } else { &[GeomDim::D2] },
+                    optional: true,
+                    show_profile: false,
+                    hint: None,
+                }
+            } else {
+                return None;
+            }
+        }
+        "ac_obstacle" | "ac_block" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None },
+        "ac_baffle" | "ac_level" => return None,
         "cfd_domain" => GeomBindingSpec {
-            dims: if text_param("dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
+            dims: if str_param(comp, "dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
             optional: false,
             show_profile: false,
+            hint: None,
         },
-        "cfd_body" | "cfd_liquid" | "cfd_particles" => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: true, show_profile: false },
-        "cfd_inlet" => GeomBindingSpec { dims: &[GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
-        _ if comp.geom.is_some() => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2, GeomDim::D1], optional: true, show_profile: false },
+        "cfd_body" => {
+            if str_param(comp, "source") == "Geometry asset" {
+                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "cfd_liquid" => {
+            if str_param(comp, "source") == "Geometry asset" {
+                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "cfd_particles" => {
+            if str_param(comp, "region") == "Geometry asset" {
+                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        "cfd_inlet" => GeomBindingSpec { dims: &[GeomDim::D2, GeomDim::D1], optional: true, show_profile: false, hint: None },
+        "sph_domain" => {
+            if str_param(comp, "wall_mode") == "Geometry asset" {
+                GeomBindingSpec {
+                    dims: if str_param(comp, "dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
+                    optional: false,
+                    show_profile: false,
+                    hint: None,
+                }
+            } else {
+                return None;
+            }
+        }
+        "sph_liquid" | "sph_body" => {
+            if str_param(comp, "source") == "Geometry asset" {
+                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
+            } else {
+                return None;
+            }
+        }
+        _ if comp.geom.is_some() => GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2, GeomDim::D1], optional: true, show_profile: false, hint: None },
         _ => return None,
     };
     Some(spec)
@@ -1859,145 +2138,201 @@ fn try_geom_rebind(
     }
 }
 
-fn component_geometry_section(ui: &mut egui::Ui, project: &mut Project, comp: &mut Component, ctx: &mut EditorCtx) -> bool {
-    let Some(spec) = geom_binding_spec(comp) else {
+fn cfd_body_wired_notice(ui: &mut egui::Ui, project: &Project, id: u32) {
+    let mut wired_names: Vec<String> = project
+        .connections
+        .iter()
+        .filter_map(|cn| {
+            let other_id = if cn.a.comp == id && cn.a.interface == "body" {
+                Some(cn.b.comp)
+            } else if cn.b.comp == id && cn.b.interface == "body" {
+                Some(cn.a.comp)
+            } else {
+                None
+            }?;
+            project.comp(other_id).map(|c| c.name.clone())
+        })
+        .collect();
+    wired_names.sort_by_key(|n| n.to_lowercase());
+    wired_names.dedup();
+    if !wired_names.is_empty() {
+        let dark = ui.visuals().dark_mode;
+        ui.label(RichText::new(format!("Using geometry from wired part(s): {}", wired_names.join(", "))).small().color(theme::info(dark)));
+    } else {
+        ui.label(RichText::new("Wire a rigid body or FE part to the 'body' interface.").small().weak());
+    }
+}
+
+fn stale_geometry_notice(ui: &mut egui::Ui, project: &Project, comp: &mut Component, confirm_id: egui::Id) -> bool {
+    let Some(ref gr) = comp.geom else {
         return false;
     };
     let mut changed = false;
+    let dark = ui.visuals().dark_mode;
+    let asset_name = project
+        .geometry(gr.asset_id)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| format!("#{}", gr.asset_id));
+    ui.horizontal_wrapped(|ui| {
+        let col = theme::warn(dark);
+        icons::show(ui, ic::WARNING, 13.0, col);
+        ui.label(RichText::new(format!("Bound asset '{asset_name}' is ignored in this mode.")).small().color(col));
+        if ui.small_button("Unbind").clicked() {
+            try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
+        }
+    });
+    changed
+}
+
+fn component_geometry_controls(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    comp: &mut Component,
+    spec: &GeomBindingSpec,
+    ctx: &mut EditorCtx,
+    confirm_id: egui::Id,
+) -> bool {
+    let mut changed = false;
     let id = comp.id;
     let dark = ui.visuals().dark_mode;
-    let confirm_id = egui::Id::unique(("props_geom_rebind", id));
 
-    egui::CollapsingHeader::new(RichText::new("Geometry").strong()).id_salt(format!("geo_{id}")).default_open(true).show(ui, |ui| {
-        let mut candidates: Vec<(u32, String, GeomDim)> = project
-            .geometries
-            .iter()
-            .filter(|a| spec.dims.contains(&a.dim))
-            .map(|a| (a.id, a.name.clone(), a.dim))
-            .collect();
-        candidates.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    let mut candidates: Vec<(u32, String, GeomDim)> = project
+        .geometries
+        .iter()
+        .filter(|a| spec.dims.contains(&a.dim))
+        .map(|a| (a.id, a.name.clone(), a.dim))
+        .collect();
+    candidates.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
 
-        let cur_label = match &comp.geom {
-            Some(gr) => project
-                .geometry(gr.asset_id)
-                .map(|a| format!("[{}] {}", theme::dim_badge(a.dim, dark).0, a.name))
-                .unwrap_or_else(|| format!("Missing asset #{}", gr.asset_id)),
-            None => "(none)".to_string(),
-        };
+    let cur_label = match &comp.geom {
+        Some(gr) => project
+            .geometry(gr.asset_id)
+            .map(|a| format!("[{}] {}", theme::dim_badge(a.dim, dark).0, a.name))
+            .unwrap_or_else(|| format!("Missing asset #{}", gr.asset_id)),
+        None => "(none)".to_string(),
+    };
 
-        ui.horizontal(|ui| {
-            ui.label("Asset");
-            egui::ComboBox::from_id_salt(format!("geom_asset_{id}")).selected_text(&cur_label).width(190.0).show_ui(ui, |ui| {
-                if spec.optional && ui.selectable_label(comp.geom.is_none(), "(none / unbound)").clicked() {
-                    try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
-                }
-                for (aid, aname, adim) in &candidates {
-                    let sel = comp.geom.as_ref().is_some_and(|g| g.asset_id == *aid);
-                    let lbl = format!("[{}] {}", theme::dim_badge(*adim, dark).0, aname);
-                    if ui.selectable_label(sel, &lbl).clicked() {
-                        try_geom_rebind(ui, project, comp, confirm_id, Some(*aid), lbl, &mut changed);
-                    }
-                }
-            });
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("+ New…").on_hover_text("Create a new Geometry Asset and bind it to this component").clicked() {
-                let (mut asset, prof) = omp::geom::convert::default_asset_for(&comp.kind).unwrap_or_else(|| {
-                    let a = match spec.dims[0] {
-                        GeomDim::D1 => omp::geom::convert::line1d("Line", [0.0; 3], [1.0, 0.0, 0.0]),
-                        GeomDim::D2 => omp::geom::convert::rect2d("Sketch2D", [0.0, 0.0], [1.0, 0.5], 0.0),
-                        GeomDim::D3 => omp::geom::convert::box3d("Solid3D", [0.0; 3], [0.2, 0.1, 0.1], [0.0; 3]),
-                    };
-                    (a, None)
-                });
-                asset.name = project.unique_geometry_name(&format!("{} Geometry", comp.name));
-                let aid = project.add_geometry(asset);
-                comp.geom = Some(GeomRef {
-                    asset_id: aid,
-                    region: None,
-                    profile: prof,
-                    interfaces: Vec::new(),
-                });
-                *ctx.open_geom_editor = Some(aid);
-                changed = true;
-            }
-            if let Some(ref gr) = comp.geom
-                && ui.add(icons::button(ic::EDIT, "Edit geometry…")).on_hover_text("Open the Geometry Editor focused on this asset").clicked()
-            {
-                *ctx.open_geom_editor = Some(gr.asset_id);
-            }
-            if spec.optional && comp.geom.is_some() && ui.button("Unbind").clicked() {
+    ui.horizontal(|ui| {
+        ui.label("Asset");
+        egui::ComboBox::from_id_salt(format!("geom_asset_{id}")).selected_text(&cur_label).width(160.0).show_ui(ui, |ui| {
+            if spec.optional && ui.selectable_label(comp.geom.is_none(), "(none / unbound)").clicked() {
                 try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
             }
+            for (aid, aname, adim) in &candidates {
+                let sel = comp.geom.as_ref().is_some_and(|g| g.asset_id == *aid);
+                let lbl = format!("[{}] {}", theme::dim_badge(*adim, dark).0, aname);
+                if ui.selectable_label(sel, &lbl).clicked() {
+                    try_geom_rebind(ui, project, comp, confirm_id, Some(*aid), lbl, &mut changed);
+                }
+            }
         });
+    });
 
-        if let Some(gr) = comp.geom.as_mut()
-            && let Some(asset) = project.geometry(gr.asset_id).cloned()
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("+ New…").on_hover_text("Create a new Geometry Asset and bind it to this component").clicked() {
+            let (mut asset, prof) = omp::geom::convert::default_asset_for(&comp.kind).unwrap_or_else(|| {
+                let a = match spec.dims[0] {
+                    GeomDim::D1 => omp::geom::convert::line1d("Line", [0.0; 3], [1.0, 0.0, 0.0]),
+                    GeomDim::D2 => omp::geom::convert::rect2d("Sketch2D", [0.0, 0.0], [1.0, 0.5], 0.0),
+                    GeomDim::D3 => omp::geom::convert::box3d("Solid3D", [0.0; 3], [0.2, 0.1, 0.1], [0.0; 3]),
+                };
+                (a, None)
+            });
+            asset.name = project.unique_geometry_name(&format!("{} Geometry", comp.name));
+            let aid = project.add_geometry(asset);
+            comp.geom = Some(GeomRef {
+                asset_id: aid,
+                region: None,
+                profile: prof,
+                interfaces: Vec::new(),
+            });
+            *ctx.open_geom_editor = Some(aid);
+            changed = true;
+        }
+        if let Some(ref gr) = comp.geom
+            && ui.add(icons::button(ic::EDIT, "Edit geometry…")).on_hover_text("Open the Geometry Editor focused on this asset").clicked()
         {
-            let eff_regs = asset.effective_regions();
-            if eff_regs.len() > 1 || gr.region.is_some() {
-                ui.horizontal(|ui| {
-                    ui.label("Region");
-                    let cur_r = gr.region.clone().unwrap_or_else(|| "(all regions)".into());
-                    egui::ComboBox::from_id_salt(format!("geom_reg_{id}")).selected_text(cur_r).show_ui(ui, |ui| {
-                        if ui.selectable_label(gr.region.is_none(), "(all regions)").clicked() {
-                            gr.region = None;
-                            changed = true;
-                        }
-                        for (_, rn) in &eff_regs {
-                            if ui.selectable_label(gr.region.as_deref() == Some(rn.as_str()), rn).clicked() {
-                                gr.region = Some(rn.clone());
-                                changed = true;
-                            }
-                        }
-                    });
-                });
-            }
-
-            let open_profiles: Vec<String> = asset
-                .features
-                .iter()
-                .filter(|f| f.enabled && matches!(&f.shape, GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }))
-                .map(|f| f.name.clone())
-                .collect();
-            if spec.show_profile || gr.profile.is_some() || (!open_profiles.is_empty() && asset.dim == GeomDim::D2) {
-                ui.horizontal(|ui| {
-                    ui.label("Profile");
-                    let cur_p = gr.profile.clone().unwrap_or_else(|| "(auto)".into());
-                    egui::ComboBox::from_id_salt(format!("geom_prof_{id}")).selected_text(cur_p).show_ui(ui, |ui| {
-                        if ui.selectable_label(gr.profile.is_none(), "(auto)").clicked() {
-                            gr.profile = None;
-                            changed = true;
-                        }
-                        for pn in &open_profiles {
-                            if ui.selectable_label(gr.profile.as_deref() == Some(pn.as_str()), pn).clicked() {
-                                gr.profile = Some(pn.clone());
-                                changed = true;
-                            }
-                        }
-                    });
-                });
-            }
-
-            let mesh_txt = match &asset.mesh_spec {
-                Some(ms) if ms.enabled => format!("Meshed ({:?}, h={} m)", ms.shape, omp::model::fmt_num(ms.size)),
-                _ => "Unmeshed".to_string(),
-            };
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} feature(s) · {} interface(s) · {}",
-                    theme::dim_badge(asset.dim, dark).0,
-                    asset.features.len(),
-                    asset.interfaces.len(),
-                    mesh_txt
-                ))
-                .small()
-                .weak(),
-            );
+            *ctx.open_geom_editor = Some(gr.asset_id);
+        }
+        if spec.optional && comp.geom.is_some() && ui.button("Unbind").clicked() {
+            try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
         }
     });
 
+    if let Some(hint) = spec.hint {
+        ui.label(RichText::new(hint).small().weak());
+    }
+
+    if let Some(gr) = comp.geom.as_mut()
+        && let Some(asset) = project.geometry(gr.asset_id).cloned()
+    {
+        let eff_regs = asset.effective_regions();
+        if eff_regs.len() > 1 || gr.region.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Region");
+                let cur_r = gr.region.clone().unwrap_or_else(|| "(all regions)".into());
+                egui::ComboBox::from_id_salt(format!("geom_reg_{id}")).selected_text(cur_r).show_ui(ui, |ui| {
+                    if ui.selectable_label(gr.region.is_none(), "(all regions)").clicked() {
+                        gr.region = None;
+                        changed = true;
+                    }
+                    for (_, rn) in &eff_regs {
+                        if ui.selectable_label(gr.region.as_deref() == Some(rn.as_str()), rn).clicked() {
+                            gr.region = Some(rn.clone());
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        let open_profiles: Vec<String> = asset
+            .features
+            .iter()
+            .filter(|f| f.enabled && matches!(&f.shape, GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }))
+            .map(|f| f.name.clone())
+            .collect();
+        if spec.show_profile || gr.profile.is_some() || (!open_profiles.is_empty() && asset.dim == GeomDim::D2) {
+            ui.horizontal(|ui| {
+                ui.label("Profile");
+                let cur_p = gr.profile.clone().unwrap_or_else(|| "(auto)".into());
+                egui::ComboBox::from_id_salt(format!("geom_prof_{id}")).selected_text(cur_p).show_ui(ui, |ui| {
+                    if ui.selectable_label(gr.profile.is_none(), "(auto)").clicked() {
+                        gr.profile = None;
+                        changed = true;
+                    }
+                    for pn in &open_profiles {
+                        if ui.selectable_label(gr.profile.as_deref() == Some(pn.as_str()), pn).clicked() {
+                            gr.profile = Some(pn.clone());
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        let mesh_txt = match &asset.mesh_spec {
+            Some(ms) if ms.enabled => format!("Meshed ({:?}, h={} m)", ms.shape, omp::model::fmt_num(ms.size)),
+            _ => "Unmeshed".to_string(),
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} · {} feature(s) · {} interface(s) · {}",
+                theme::dim_badge(asset.dim, dark).0,
+                asset.features.len(),
+                asset.interfaces.len(),
+                mesh_txt
+            ))
+            .small()
+            .weak(),
+        );
+    }
+
+    changed
+}
+
+fn pending_geom_rebind_modal(ui: &egui::Ui, comp: &mut Component, confirm_id: egui::Id, changed: &mut bool) {
+    let id = comp.id;
     if let Some(pending) = ui.ctx().data(|d| d.get_temp::<PendingGeomRebind>(confirm_id)) {
         let mut clear_pending = false;
         egui::Modal::new(egui::Id::unique(("props_geom_rebind_modal", id))).show(ui.ctx(), |ui| {
@@ -2010,7 +2345,7 @@ fn component_geometry_section(ui: &mut egui::Ui, project: &mut Project, comp: &m
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Continue").strong()).clicked() {
-                    apply_geom_rebind(comp, pending.next_asset, &mut changed);
+                    apply_geom_rebind(comp, pending.next_asset, changed);
                     clear_pending = true;
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2022,6 +2357,26 @@ fn component_geometry_section(ui: &mut egui::Ui, project: &mut Project, comp: &m
             ui.ctx().data_mut(|d| d.remove::<PendingGeomRebind>(confirm_id));
         }
     }
+}
+
+fn component_geometry_section(ui: &mut egui::Ui, project: &mut Project, comp: &mut Component, ctx: &mut EditorCtx) -> bool {
+    let spec = geom_binding_spec(comp);
+    if spec.is_none() && comp.geom.is_none() {
+        return false;
+    }
+    let mut changed = false;
+    let id = comp.id;
+    let confirm_id = egui::Id::unique(("props_geom_rebind", id));
+
+    egui::CollapsingHeader::new(RichText::new("Geometry").strong()).id_salt(format!("geo_{id}")).default_open(true).show(ui, |ui| {
+        if let Some(ref spec) = spec {
+            changed |= component_geometry_controls(ui, project, comp, spec, ctx, confirm_id);
+        } else {
+            changed |= stale_geometry_notice(ui, project, comp, confirm_id);
+        }
+    });
+
+    pending_geom_rebind_modal(ui, comp, confirm_id, &mut changed);
 
     changed
 }
@@ -2133,6 +2488,33 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             (c.name.clone(), c.kind.clone(), attrs)
         })
         .collect();
+    let has_cfd = project.components.iter().any(|c| omp::cfd::is_cfd(&c.kind) || omp::sph::is_sph(&c.kind));
+    let has_thermal = scope.thermal;
+    let has_gas = scope.gas;
+    let has_hyd = project.components.iter().any(|c| omp::hyd::is_hyd(&c.kind));
+    let has_refrig = project.components.iter().any(|c| omp::refrig::is_refrig(&c.kind));
+    let has_mag = scope.magnetic;
+    let has_control = project.components.iter().any(|c| omp::control::is_control(&c.kind));
+    let has_mech = project.components.iter().any(|c| {
+        let k = c.kind.as_str();
+        !omp::circuit::is_circuit(k)
+            && !k.starts_with("mag_")
+            && !omp::thermal_net::is_thermal(k)
+            && !omp::gas::is_gas(k)
+            && !omp::cfd::is_cfd(k)
+            && !omp::sph::is_sph(k)
+            && !omp::hyd::is_hyd(k)
+            && !omp::refrig::is_refrig(k)
+            && !omp::control::is_control(k)
+            && !omp::chem::is_chem(k)
+            && !omp::wbm_link::is_wbm(k)
+            && !omp::wbm_link::is_acoustic(k)
+            && !omp::electrochem::comps::is_echem(k)
+            && !omp::mhd::comps::is_mhd(k)
+            && !omp::pde::rf_topopt_comps::is_rf_topopt(k)
+            && !omp::topopt::comps::is_topopt_comp(k)
+            && !omp::soft::cavity_link::is_soft(k)
+    });
     let st = &mut project.study;
     ui.heading("Run Setup");
     ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases. Only the settings of the physics placed on the model map are shown.").weak());
@@ -2172,9 +2554,24 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                             ui.label("");
                             ui.label(RichText::new(format!("Scientific notation is accepted (1e-6); the smallest time step is {} s.", omp::model::fmt_sci(min_dt))).small().weak());
                             ui.end_row();
-                            let n = (st.t_end / st.dt.max(min_dt)).ceil();
+                            let dt_macro = st.dt.max(min_dt);
+                            let n = (st.t_end / dt_macro).ceil().max(1.0);
+                            let sub_mech = st.substeps.mech_dt > 0.0 && st.substeps.mech_dt < dt_macro * (1.0 - 1e-9);
+                            let out_eff = if sub_mech {
+                                let n_sub = (dt_macro / st.substeps.mech_dt).ceil().clamp(1.0, 10_000.0);
+                                st.out_dt.max(dt_macro / n_sub)
+                            } else {
+                                let every = (st.out_dt / dt_macro).round().max(1.0);
+                                every * dt_macro
+                            };
+                            let n_frames = (st.t_end.max(0.0) / out_eff.max(min_dt) + 1e-9).floor() + 1.0;
+                            let summary = if sub_mech && st.out_dt < dt_macro * (1.0 - 1e-9) {
+                                format!("{n:.0} macro steps, ≈ {n_frames:.0} output frames (sub-macro via Mechanics/DEM substep)")
+                            } else {
+                                format!("{n:.0} steps, ≈ {n_frames:.0} output frames")
+                            };
                             ui.label("");
-                            ui.label(RichText::new(format!("{n:.0} steps, {:.0} output frames", (st.t_end / st.out_dt.max(min_dt)).ceil())).weak());
+                            ui.label(RichText::new(summary).weak());
                             ui.end_row();
                         }
                         StudyKind::Static => {
@@ -2363,6 +2760,133 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
                         }
                     }
                 });
+                if st.kind == StudyKind::Transient
+                    && (has_mech || has_cfd || has_thermal || has_gas || has_hyd || has_refrig || has_mag || has_control || !st.substeps.is_default())
+                {
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new(RichText::new("Per-physics time steps (multi-rate)").strong())
+                        .id_salt("rs_multirate_hdr")
+                        .default_open(!st.substeps.is_default())
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Choose Fixed (legacy), Auto-adaptive (physics-aware multi-rate stepping, FEA hibernation, H211b thermal control, async CFD overlap and power-bond monitoring), or Custom multi-rate with explicit per-physics cadences.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new("rs_multirate_mode").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Stepping mode");
+                                egui::ComboBox::from_id_salt("rs_stepping_mode")
+                                    .selected_text(st.substeps.mode.name())
+                                    .show_ui(ui, |ui| {
+                                        for m in omp::model::SteppingMode::ALL {
+                                            if ui.selectable_label(st.substeps.mode == m, m.name()).clicked() && st.substeps.mode != m {
+                                                st.substeps.mode = m;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+                                if st.substeps.mode != omp::model::SteppingMode::Fixed {
+                                    ui.label("Accuracy preset");
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("rs_accuracy_preset")
+                                            .selected_text(st.substeps.accuracy.name())
+                                            .show_ui(ui, |ui| {
+                                                for a in omp::model::AccuracyPreset::ALL {
+                                                    if ui.selectable_label(st.substeps.accuracy == a, a.name()).clicked() && st.substeps.accuracy != a {
+                                                        st.substeps.accuracy = a;
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        let (dt_tol, v_imp, eps_e) = st.substeps.accuracy_tols();
+                                        ui.label(
+                                            RichText::new(format!("ΔT ≤ {dt_tol} K, v_imp = {v_imp} m/s, ε_E ≤ {:.1}%", eps_e * 100.0))
+                                                .small()
+                                                .weak(),
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                            if st.substeps.mode == omp::model::SteppingMode::CustomMultiRate {
+                                ui.add_space(4.0);
+                                changed |= ui
+                                    .checkbox(&mut st.substeps.adaptive_mech, "Adaptive mechanics / hibernation")
+                                    .on_hover_text("Activity-aware contact TOI / normal-velocity step adaptation and FEA quiescence hibernation.")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut st.substeps.adaptive_thermal, "Adaptive thermal (H211b)")
+                                    .on_hover_text("Söderlind H211b adaptive thermal substepping for Arrhenius reactions and PCM mushy zones.")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut st.substeps.async_cfd, "Async CPU/GPU CFD overlap")
+                                    .on_hover_text("Pipeline GPU LBM steps concurrently with CPU Chrono substeps when weakly coupled (added-mass ratio < 0.8).")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut st.substeps.power_bond_monitor, "Power-bond energy monitor")
+                                    .on_hover_text("Sadjina (2017) interface energy residual monitor with automatic ZOH order-drop guardrail.")
+                                    .changed();
+                            }
+                            ui.add_space(4.0);
+                            let dt_macro = st.dt.max(min_dt);
+                            egui::Grid::new("rs_multirate").num_columns(2).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
+                                let rows: [(bool, bool, &str, &mut f64); 8] = [
+                                    (has_mech || st.substeps.mech_dt > 0.0, false, "Mechanics / Contact / DEM", &mut st.substeps.mech_dt),
+                                    (has_cfd || st.substeps.cfd_dt > 0.0, true, "CFD exchange", &mut st.substeps.cfd_dt),
+                                    (has_thermal || st.substeps.thermal_dt > 0.0, true, "Thermal network", &mut st.substeps.thermal_dt),
+                                    (has_gas || st.substeps.gas_dt > 0.0, true, "Gas dynamics", &mut st.substeps.gas_dt),
+                                    (has_hyd || st.substeps.hyd_dt > 0.0, true, "Hydraulics", &mut st.substeps.hyd_dt),
+                                    (has_refrig || st.substeps.refrig_dt > 0.0, true, "Refrigerant", &mut st.substeps.refrig_dt),
+                                    (has_mag || st.substeps.mag_dt > 0.0, true, "Magnetics", &mut st.substeps.mag_dt),
+                                    (has_control || st.substeps.control_dt > 0.0, true, "Control blocks", &mut st.substeps.control_dt),
+                                ];
+                                for (show_row, allow_coarse, label, val) in rows {
+                                    if !show_row {
+                                        continue;
+                                    }
+                                    ui.label(label);
+                                    ui.horizontal(|ui| {
+                                        let speed = (val.abs() * 0.01).max(1e-4);
+                                        let dv = egui::DragValue::new(&mut *val)
+                                            .speed(speed)
+                                            .range(0.0..=f64::MAX)
+                                            .suffix(" s")
+                                            .custom_formatter(|n, _| omp::model::fmt_sci(n))
+                                            .custom_parser(omp::model::parse_sci);
+                                        changed |= ui.add(dv).changed();
+                                        let badge = if *val <= 0.0 {
+                                            "auto (Study dt)".to_string()
+                                        } else if *val < dt_macro * (1.0 - 1e-9) {
+                                            let n = (dt_macro / *val).ceil().clamp(1.0, 10_000.0) as usize;
+                                            format!("{n} substeps / step")
+                                        } else if *val > dt_macro * (1.0 + 1e-9) {
+                                            if allow_coarse {
+                                                let k = (*val / dt_macro).ceil().max(1.0) as usize;
+                                                format!("every {k} steps")
+                                            } else {
+                                                "follows Study dt (1 step)".to_string()
+                                            }
+                                        } else {
+                                            "1 step / macro step".to_string()
+                                        };
+                                        ui.label(RichText::new(badge).small().weak());
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                            if !st.substeps.is_default() {
+                                ui.add_space(4.0);
+                                if ui.button("Reset all to Study dt").clicked() {
+                                    st.substeps = omp::model::PhysicsSteps::default();
+                                    changed = true;
+                                }
+                            }
+                        });
+                }
                 if st.kind == StudyKind::Frequency {
                     ui.add_space(4.0);
                     let mut hints: Vec<&str> = vec![];
@@ -5237,4 +5761,162 @@ pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_comp(kind: &str) -> Component {
+        let mut p = Project::default();
+        let id = p.add(kind, [0.0, 0.0]);
+        p.comp(id).unwrap().clone()
+    }
+
+    #[test]
+    fn geom_binding_spec_mode_and_dim_filtering() {
+        // cfd_body
+        let mut c = mk_comp("cfd_body");
+        c.params.insert("source".into(), Value::Choice("Wired body".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        // Even with a stale geom binding in Wired body mode, spec stays None
+        c.geom = Some(GeomRef { asset_id: 1, region: None, profile: None, interfaces: vec![] });
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("source".into(), Value::Choice("Porous / fan blockage".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("source".into(), Value::Choice("Geometry asset".into()));
+        let spec = geom_binding_spec(&c).expect("cfd_body Geometry asset spec");
+        assert!(!spec.optional);
+        assert_eq!(spec.dims, [GeomDim::D3, GeomDim::D2].as_slice());
+
+        // cfd_liquid
+        let mut c = mk_comp("cfd_liquid");
+        c.params.insert("source".into(), Value::Choice("Box / rectangle".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("source".into(), Value::Choice("Geometry asset".into()));
+        let spec = geom_binding_spec(&c).expect("cfd_liquid Geometry asset spec");
+        assert!(!spec.optional);
+
+        // cfd_particles
+        let mut c = mk_comp("cfd_particles");
+        c.params.insert("region".into(), Value::Choice("Box / rectangle".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("region".into(), Value::Choice("Geometry asset".into()));
+        let spec = geom_binding_spec(&c).expect("cfd_particles Geometry asset spec");
+        assert!(!spec.optional);
+
+        // cfd_domain (Choice dim filtering)
+        let mut c = mk_comp("cfd_domain");
+        c.params.insert("dim".into(), Value::Choice("2D (D2Q9, x–y plane)".into()));
+        let spec2 = geom_binding_spec(&c).expect("cfd_domain 2D spec");
+        assert_eq!(spec2.dims, [GeomDim::D2].as_slice());
+        assert!(!spec2.optional);
+        c.params.insert("dim".into(), Value::Choice("3D (D3Q19)".into()));
+        let spec3 = geom_binding_spec(&c).expect("cfd_domain 3D spec");
+        assert_eq!(spec3.dims, [GeomDim::D3].as_slice());
+
+        // ac_domain (Choice adim + Bounded cavity gating)
+        let mut c = mk_comp("ac_domain");
+        c.params.insert("adim".into(), Value::Choice("3D".into()));
+        c.params.insert("region".into(), Value::Choice("Unbounded (radiation / scattering)".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("region".into(), Value::Choice("Bounded (cavity)".into()));
+        let spec = geom_binding_spec(&c).expect("ac_domain 3D cavity spec");
+        assert_eq!(spec.dims, [GeomDim::D3].as_slice());
+        assert!(spec.optional);
+        c.params.insert("adim".into(), Value::Choice("2D".into()));
+        let spec = geom_binding_spec(&c).expect("ac_domain 2D cavity spec");
+        assert_eq!(spec.dims, [GeomDim::D2].as_slice());
+
+        // gas_rocket_nozzle
+        let mut c = mk_comp("gas_rocket_nozzle");
+        c.params.insert("geom_src".into(), Value::Choice("Built-in bell or cone".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("geom_src".into(), Value::Choice("2D geometry (profile 'wall')".into()));
+        let spec = geom_binding_spec(&c).expect("gas_rocket_nozzle 2D geom spec");
+        assert_eq!(spec.dims, [GeomDim::D2].as_slice());
+        assert!(!spec.optional);
+        assert!(spec.show_profile);
+
+        // pde_field_2d & fvm_flow_2d
+        for kind in ["pde_field_2d", "fvm_flow_2d"] {
+            let mut c = mk_comp(kind);
+            assert_eq!(geom_binding_spec(&c), None);
+            c.params.insert("shape".into(), Value::Choice("Geometry".into()));
+            let spec = geom_binding_spec(&c).expect("2D field/FVM Geometry spec");
+            assert_eq!(spec.dims, [GeomDim::D2].as_slice());
+            assert!(!spec.optional);
+        }
+
+        // ac_baffle & ac_level removed (dead pickers)
+        for kind in ["ac_baffle", "ac_level"] {
+            let mut c = mk_comp(kind);
+            assert_eq!(geom_binding_spec(&c), None);
+            c.geom = Some(GeomRef { asset_id: 9, region: None, profile: None, interfaces: vec![] });
+            assert_eq!(geom_binding_spec(&c), None);
+        }
+
+        // body
+        let mut c = mk_comp("body");
+        c.params.insert("mass_mode".into(), Value::Choice("Point mass".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("mass_mode".into(), Value::Choice("From density".into()));
+        let spec = geom_binding_spec(&c).expect("body From density spec");
+        assert_eq!(spec.dims, [GeomDim::D3].as_slice());
+        assert!(spec.optional);
+
+        // vehicle_terrain
+        let mut c = mk_comp("vehicle_terrain");
+        c.params.insert("type".into(), Value::Choice("Flat rigid".into()));
+        assert_eq!(geom_binding_spec(&c), None);
+        c.params.insert("type".into(), Value::Choice("Rigid mesh (OBJ)".into()));
+        let spec = geom_binding_spec(&c).expect("vehicle_terrain OBJ spec");
+        assert_eq!(spec.dims, [GeomDim::D3].as_slice());
+        assert!(spec.optional);
+
+        // cfd_rotor hint
+        let mut c = mk_comp("cfd_rotor");
+        let spec = geom_binding_spec(&c).expect("cfd_rotor actuator disk spec");
+        assert!(spec.optional);
+        assert!(spec.hint.is_some());
+        c.params.insert("model".into(), Value::Choice("Resolved blades (re-voxelized mesh)".into()));
+        let spec = geom_binding_spec(&c).expect("cfd_rotor resolved spec");
+        assert!(spec.hint.is_none());
+    }
+
+    #[test]
+    fn multi_when_three_conditions_and_wired_overrides() {
+        // 3rd .when() condition on mag_reluctance.window_len
+        let def = library::def("mag_reluctance").unwrap();
+        let p = def.param("window_len").unwrap();
+        let mut c = mk_comp("mag_reluctance");
+        c.params.insert("model".into(), Value::Choice("Direct reluctance".into()));
+        c.params.insert("fringing".into(), Value::Bool(true));
+        c.params.insert("fringing_model".into(), Value::Choice("McLyman".into()));
+        assert!(!p.visible(&c));
+        c.params.insert("model".into(), Value::Choice("Geometry".into()));
+        assert!(p.visible(&c));
+
+        // 3rd .when() condition on fvm_flow_2d.rad_eps_left
+        let def = library::def("fvm_flow_2d").unwrap();
+        let p = def.param("rad_eps_left").unwrap();
+        let mut c = mk_comp("fvm_flow_2d");
+        c.params.insert("shape".into(), Value::Choice("Geometry".into()));
+        c.params.insert("energy".into(), Value::Bool(true));
+        c.params.insert("radiation".into(), Value::Choice("None".into()));
+        assert!(!p.visible(&c));
+        c.params.insert("radiation".into(), Value::Choice("Discrete ordinates (gray)".into()));
+        assert!(p.visible(&c));
+
+        // Wired override lookup
+        assert_eq!(wired_override_ifaces("voltage_bc", "V"), ["pin"].as_slice());
+        assert_eq!(wired_override_ifaces("cfd_body", "T_wall"), ["heat"].as_slice());
+        assert_eq!(wired_override_ifaces("cfd_rotor", "rpm"), ["shaft"].as_slice());
+        assert_eq!(wired_override_ifaces("cfd_inlet", "x_in"), ["gas"].as_slice());
+        assert_eq!(wired_override_ifaces("gas_cylinder", "rpm"), ["crank", "piston"].as_slice());
+        assert_eq!(wired_override_ifaces("mag_winding", "i_src"), ["p", "n"].as_slice());
+        assert_eq!(wired_override_ifaces("el_pv", "T_cell"), ["heat"].as_slice());
+        assert_eq!(wired_override_ifaces("chem_reactor", "T_wall"), ["heat"].as_slice());
+        assert!(wired_override_ifaces("cfd_body", "source").is_empty());
+    }
 }

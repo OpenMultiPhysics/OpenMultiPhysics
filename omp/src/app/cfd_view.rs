@@ -10,9 +10,9 @@
 
 use super::viewkit::{self, fmt2, Cam, FieldVis, QSel, Qty, Trace};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
-use omp::cfd::viz::{DomainViz, FieldFrame};
-use std::borrow::Cow;
+use omp::cfd::viz::{DomainViz, FieldFrame, LiquidAppearance};
 use omp::run::CaseResult;
+use std::borrow::Cow;
 use wbm::render::Colormap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,11 +78,52 @@ pub enum Overlay {
     Streamlines,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LiquidMode {
+    Realistic,
+    FieldInLiquid,
+    FullField,
+}
+
+impl LiquidMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            LiquidMode::Realistic => "Realistic liquid",
+            LiquidMode::FieldInLiquid => "Field in liquid",
+            LiquidMode::FullField => "Full field (all cells)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartColorMode {
+    Speed,
+    Pressure,
+    Temperature,
+    LiquidTint,
+    BySet,
+}
+
+impl PartColorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PartColorMode::Speed => "Speed",
+            PartColorMode::Pressure => "Pressure",
+            PartColorMode::Temperature => "Temperature",
+            PartColorMode::LiquidTint => "Liquid",
+            PartColorMode::BySet => "Set",
+        }
+    }
+}
+
 /// Streamlines of one frame (or of the mean field) in pixel coordinates of the frame.
 pub type Lines = Vec<Vec<[f32; 2]>>;
 
 /// The plane shown: 0 for the stored output plane, else 1 + the cut axis, and the bits of the cut position.
 type PlaneKey = (usize, u64);
+type TexKey = ((usize, usize, usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), (LiquidMode, Option<LiquidAppearance>, bool));
+type RangeKey = (usize, usize, usize, usize, CField, bool, PlaneKey, LiquidMode);
+type LinesKey = (usize, usize, usize, usize, usize, PlaneKey, bool);
 
 pub struct CfdView {
     pub domain: usize,
@@ -101,10 +142,18 @@ pub struct CfdView {
     pub plane_pos: f64,
     /// draw φ = 0.5 VOF free-surface contour over the field map when available
     pub free_surface: bool,
-    /// draw projected Lagrangian particles (`FieldFrame::particles`)
+    /// display mode for free-surface liquid domains (VOF LBM and SPH)
+    pub liquid_mode: LiquidMode,
+    /// optional manual override for the liquid optical appearance preset (None: auto from `DomainViz::liquid_style`)
+    pub liquid_preset: Option<LiquidAppearance>,
+    /// draw projected Lagrangian / SPH particles (`FieldFrame::particles`)
     pub particles: bool,
-    /// color Lagrangian particles by speed (false: by particle set)
-    pub part_by_speed: bool,
+    /// coloring mode for Lagrangian / SPH particles
+    pub part_color: PartColorMode,
+    /// draw subtle velocity-direction tail streaks behind moving particles
+    pub part_trails: bool,
+    /// for SPH domains with splash data, show only free-surface crest / spray droplets (`splash > 0.35`)
+    pub part_splash_only: bool,
     /// draw Cartesian sub-domain partition boxes and labels
     pub subdomains: bool,
     /// the field map can be hidden (streamlines, arrows, probes and solids stay)
@@ -114,13 +163,13 @@ pub struct CfdView {
     sel: Option<usize>,
     /// (case, domain, domains ptr, frames len) the defaults were chosen for
     init: Option<(usize, usize, usize, usize)>,
-    tex: Option<((usize, usize, usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), egui::TextureHandle)>,
-    /// (case, domain, frames ptr, frames len, field, mean, plane) → run-wide range
-    range: Option<((usize, usize, usize, usize, CField, bool, PlaneKey), (f32, f32))>,
+    tex: Option<(TexKey, egui::TextureHandle)>,
+    /// (case, domain, frames ptr, frames len, field, mean, plane, liquid_mode) → run-wide range
+    range: Option<(RangeKey, (f32, f32))>,
     /// (case, domain, frames ptr, frames len, plane) → mean frame over the second half of the run
     avg: Option<((usize, usize, usize, usize, PlaneKey), FieldFrame)>,
-    /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → streamlines
-    lines: Option<((usize, usize, usize, usize, usize, PlaneKey), Lines)>,
+    /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane, mask_air) → streamlines
+    lines: Option<(LinesKey, Lines)>,
     /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → φ = 0.5 contour segments
     contour: Option<((usize, usize, usize, usize, usize, PlaneKey), Vec<([f32; 2], [f32; 2])>)>,
 }
@@ -139,8 +188,12 @@ impl Default for CfdView {
             plane: None,
             plane_pos: 0.5,
             free_surface: true,
+            liquid_mode: LiquidMode::Realistic,
+            liquid_preset: None,
             particles: true,
-            part_by_speed: true,
+            part_color: PartColorMode::Speed,
+            part_trails: false,
+            part_splash_only: false,
             subdomains: false,
             vis: FieldVis::default(),
             cam: Cam::default(),
@@ -220,16 +273,33 @@ pub fn values(f: CField, fr: &FieldFrame, d: &DomainViz) -> Vec<f32> {
 
 /// Range of the fluid values (solid pixels left out); symmetric for signed fields.
 pub fn range_of(v: &[f32], solid: &[u8], signed: bool) -> (f32, f32) {
+    finalize_range(minmax_masked(v, solid, None), signed)
+}
+
+fn minmax_masked(v: &[f32], solid: &[u8], phi: Option<&[f32]>) -> Option<(f32, f32)> {
     let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (x, s) in v.iter().zip(solid) {
-        if *s < 128 && x.is_finite() {
-            a = a.min(*x);
-            b = b.max(*x);
+    if let Some(phi) = phi.filter(|p| p.len() == v.len()) {
+        for ((x, s), p) in v.iter().zip(solid).zip(phi) {
+            if *s < 128 && p.is_finite() && *p >= 0.45 && x.is_finite() {
+                a = a.min(*x);
+                b = b.max(*x);
+            }
+        }
+    } else {
+        for (x, s) in v.iter().zip(solid) {
+            if *s < 128 && x.is_finite() {
+                a = a.min(*x);
+                b = b.max(*x);
+            }
         }
     }
-    if !a.is_finite() {
+    if a.is_finite() { Some((a, b)) } else { None }
+}
+
+fn finalize_range(mm: Option<(f32, f32)>, signed: bool) -> (f32, f32) {
+    let Some((a, b)) = mm else {
         return (0.0, 1.0);
-    }
+    };
     if signed {
         let m = a.abs().max(b.abs()).max(1e-12);
         (-m, m)
@@ -238,6 +308,230 @@ pub fn range_of(v: &[f32], solid: &[u8], signed: bool) -> (f32, f32) {
     } else {
         (a, b)
     }
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 * (1.0 - t) + b as f32 * t).round().clamp(0.0, 255.0) as u8
+}
+
+/// Builds a 2D realistic free-surface liquid texture with Beer-Lambert depth tinting, surface slope shading,
+/// flow-driven sheen, whitewater crest foam highlights, anti-aliased φ = 0.5 boundary, and crisp neutral air/solids.
+fn build_realistic_liquid_image(fr: &FieldFrame, d: &DomainViz, phi: &[f32], style: LiquidAppearance, dark: bool) -> egui::ColorImage {
+    let (w, h) = (fr.w, fr.h);
+    let np = w * h;
+    let air_bg = if dark { [24u8, 27, 34] } else { [236u8, 240, 246] };
+    let solid_c = if dark { [76u8, 80, 88] } else { [138u8, 142, 150] };
+    let mut img = egui::ColorImage {
+        size: [w, h],
+        pixels: vec![Color32::from_rgb(air_bg[0], air_bg[1], air_bg[2]); np],
+        source_size: Vec2::new(w as f32, h as f32),
+    };
+    if np == 0 || fr.solid.len() != np || phi.len() != np {
+        return img;
+    }
+    let has_vel = fr.ua.len() == np && fr.ub.len() == np;
+    let has_un = fr.un.len() == np;
+    let air_f = [air_bg[0] as f32 / 255.0, air_bg[1] as f32 / 255.0, air_bg[2] as f32 / 255.0];
+    let shallow = style.shallow_rgb();
+    let deep = style.deep_rgb();
+    let foam = style.foam_rgb();
+    let is_metal = matches!(style, LiquidAppearance::LiquidMetal);
+
+    // 2-pass Chamfer distance to nearest air cell (phi < 0.5) so thin jets, droplets and bulk depth all shade smoothly
+    let big = (w + h) as f32 + 1.0;
+    let mut dist = vec![big; np];
+    let mut has_air = false;
+    for n in 0..np {
+        let p = phi[n];
+        if fr.solid[n] < 128 && (!p.is_finite() || p < 0.5) {
+            dist[n] = 0.0;
+            has_air = true;
+        }
+    }
+    if has_air {
+        for j in 0..h {
+            for i in 0..w {
+                let n = j * w + i;
+                let mut dv = dist[n];
+                if i > 0 {
+                    dv = dv.min(dist[n - 1] + 1.0);
+                }
+                if j > 0 {
+                    dv = dv.min(dist[n - w] + 1.0);
+                    if i > 0 {
+                        dv = dv.min(dist[n - w - 1] + 1.414);
+                    }
+                    if i + 1 < w {
+                        dv = dv.min(dist[n - w + 1] + 1.414);
+                    }
+                }
+                dist[n] = dv;
+            }
+        }
+        for j in (0..h).rev() {
+            for i in (0..w).rev() {
+                let n = j * w + i;
+                let mut dv = dist[n];
+                if i + 1 < w {
+                    dv = dv.min(dist[n + 1] + 1.0);
+                }
+                if j + 1 < h {
+                    dv = dv.min(dist[n + w] + 1.0);
+                    if i + 1 < w {
+                        dv = dv.min(dist[n + w + 1] + 1.414);
+                    }
+                    if i > 0 {
+                        dv = dv.min(dist[n + w - 1] + 1.414);
+                    }
+                }
+                dist[n] = dv;
+            }
+        }
+    }
+
+    // Vertical distance below the local free surface (top of liquid column)
+    let mut vdepth = vec![0.0f32; np];
+    if has_air {
+        for i in 0..w {
+            let mut d_down = 0.0f32;
+            let mut seen_air = false;
+            for j in (0..h).rev() {
+                let n = j * w + i;
+                let p = phi[n];
+                if fr.solid[n] < 128 && (!p.is_finite() || p < 0.5) {
+                    seen_air = true;
+                    d_down = 0.0;
+                } else if fr.solid[n] < 128 {
+                    d_down = if seen_air { d_down + 1.0 } else { dist[n] };
+                    vdepth[n] = d_down;
+                }
+            }
+        }
+    }
+
+    let max_d = dist.iter().copied().filter(|&x| x < big * 0.5).fold(0.0f32, f32::max);
+    let char_depth = if has_air && max_d > 0.5 {
+        max_d.max(0.16 * h as f32).min(0.85 * h as f32)
+    } else {
+        (h.max(1) as f32) * 0.65
+    };
+
+    let vort = if has_vel { fr.vorticity(d.extent) } else { vec![] };
+    let mut u_max_liq = 0.0f32;
+    let mut vort_max_liq = 0.0f32;
+    if has_vel {
+        for n in 0..np {
+            let p = phi[n];
+            if fr.solid[n] < 128 && p.is_finite() && p >= 0.45 {
+                let sp = if has_un {
+                    (fr.ua[n] * fr.ua[n] + fr.ub[n] * fr.ub[n] + fr.un[n] * fr.un[n]).sqrt()
+                } else {
+                    fr.ua[n].hypot(fr.ub[n])
+                };
+                if sp.is_finite() {
+                    u_max_liq = u_max_liq.max(sp);
+                }
+                let va = vort[n].abs();
+                if va.is_finite() {
+                    vort_max_liq = vort_max_liq.max(va);
+                }
+            }
+        }
+    }
+    let u_scale = u_max_liq.max((d.u_ref as f32).abs() * 0.5).max(1e-4);
+    let min_ext = (d.extent[0].min(d.extent[1]) as f32).max(1e-4);
+    let vort_scale = vort_max_liq.max(u_scale / (0.12 * min_ext)).max(1e-3);
+
+    for j in 0..h {
+        let j0 = j.saturating_sub(1);
+        let j1 = (j + 1).min(h - 1);
+        for i in 0..w {
+            let n = j * w + i;
+            let p = if phi[n].is_finite() { phi[n] } else { 0.0 };
+            let alpha = smoothstep(0.38, 0.62, p);
+            let c = if alpha > 0.0 {
+                let depth_t = if has_air {
+                    let d_eff = 0.60 * dist[n].min(big * 0.5) + 0.40 * vdepth[n].min(big * 0.5);
+                    (1.0 - (-2.3 * d_eff / char_depth).exp()).clamp(0.0, 1.0)
+                } else {
+                    ((h - 1 - j) as f32 / (h.max(1) as f32)).clamp(0.0, 1.0)
+                };
+                let mut rgb = [
+                    shallow[0] + (deep[0] - shallow[0]) * depth_t,
+                    shallow[1] + (deep[1] - shallow[1]) * depth_t,
+                    shallow[2] + (deep[2] - shallow[2]) * depth_t,
+                ];
+                // Surface slope specular / shading cue from ∇φ
+                let i0 = i.saturating_sub(1);
+                let i1 = (i + 1).min(w - 1);
+                let p_x0 = if phi[j * w + i0].is_finite() { phi[j * w + i0] } else { 0.0 };
+                let p_x1 = if phi[j * w + i1].is_finite() { phi[j * w + i1] } else { 0.0 };
+                let p_y0 = if phi[j0 * w + i].is_finite() { phi[j0 * w + i] } else { 0.0 };
+                let p_y1 = if phi[j1 * w + i].is_finite() { phi[j1 * w + i] } else { 0.0 };
+                let gx = p_x1 - p_x0;
+                let gy = p_y1 - p_y0;
+                let gmag = gx.hypot(gy);
+                if gmag > 0.02 {
+                    let nx = -gx / gmag;
+                    let ny = -gy / gmag;
+                    let ndotl = (nx * -0.42 + ny * 0.91).clamp(-1.0, 1.0);
+                    let spec = ndotl.max(0.0).powi(3) * (if is_metal { 0.34 } else { 0.22 }) * gmag.min(1.0);
+                    let shade = if ndotl < 0.0 { ndotl * 0.10 * gmag.min(1.0) } else { 0.0 };
+                    for ch in 0..3 {
+                        rgb[ch] = (rgb[ch] * (1.0 + shade) + spec * (foam[ch] - rgb[ch])).clamp(0.0, 1.0);
+                    }
+                }
+                // Velocity-driven internal sheen & whitewater foam highlights near fast free-surface crests
+                if has_vel {
+                    let sp = if has_un {
+                        (fr.ua[n] * fr.ua[n] + fr.ub[n] * fr.ub[n] + fr.un[n] * fr.un[n]).sqrt()
+                    } else {
+                        fr.ua[n].hypot(fr.ub[n])
+                    };
+                    let u_norm = if sp.is_finite() { (sp / u_scale).clamp(0.0, 1.5) } else { 0.0 };
+                    let v_norm = if vort[n].is_finite() { (vort[n].abs() / vort_scale).clamp(0.0, 1.5) } else { 0.0 };
+                    let sheen_gain = if is_metal { 0.16 } else { 0.10 };
+                    let flow_sheen = (sheen_gain * u_norm.min(1.0) + 0.07 * v_norm.min(1.0)) * (1.0 - 0.50 * depth_t);
+                    for ch in 0..3 {
+                        rgb[ch] = (rgb[ch] + flow_sheen * (foam[ch] - rgb[ch]) * 0.60).clamp(0.0, 1.0);
+                    }
+                    let crest_phi = if (0.42..=0.92).contains(&p) {
+                        1.0 - ((p - 0.62).abs() / 0.30).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let crest_dist = if has_air { (1.0 - dist[n] / 2.6).clamp(0.0, 1.0) } else { 0.0 };
+                    let near_crest = crest_phi.max(crest_dist * 0.72);
+                    if near_crest > 0.01 {
+                        let speed_ag = ((u_norm - 0.28) / 0.58).clamp(0.0, 1.0);
+                        let vort_ag = ((v_norm - 0.35) / 0.65).clamp(0.0, 1.0);
+                        let agitation = (speed_ag * 0.80 + vort_ag * 0.35).clamp(0.0, 1.0);
+                        let foam_w = (near_crest * agitation * 0.86).clamp(0.0, 0.88);
+                        for ch in 0..3 {
+                            rgb[ch] = rgb[ch] * (1.0 - foam_w) + foam[ch] * foam_w;
+                        }
+                    }
+                }
+                [
+                    ((air_f[0] * (1.0 - alpha) + rgb[0] * alpha) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((air_f[1] * (1.0 - alpha) + rgb[1] * alpha) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((air_f[2] * (1.0 - alpha) + rgb[2] * alpha) * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]
+            } else {
+                air_bg
+            };
+            let s = fr.solid[n] as f32 / 255.0;
+            img.pixels[(h - 1 - j) * w + i] = Color32::from_rgb(lerp_u8(c[0], solid_c[0], s), lerp_u8(c[1], solid_c[1], s), lerp_u8(c[2], solid_c[2], s));
+        }
+    }
+    img
 }
 
 /// Frame of the domain nearest to time `t`.
@@ -393,11 +687,25 @@ fn phi_contour(fr: &FieldFrame, phi: &[f32]) -> Vec<([f32; 2], [f32; 2])> {
 /// grid; a line stops in solids, at stagnation, at the border or when it runs into a cell another line
 /// already passed).
 pub fn streamlines(fr: &FieldFrame) -> Lines {
+    streamlines_masked(fr, None)
+}
+
+fn streamlines_masked(fr: &FieldFrame, phi: Option<&[f32]>) -> Lines {
     let (w, h) = (fr.w, fr.h);
     if w < 4 || h < 4 || fr.ua.len() != w * h {
         return vec![];
     }
-    let umax = fr.ua.iter().zip(&fr.ub).map(|(a, b)| a.hypot(*b)).fold(0.0f32, f32::max);
+    let phi = phi.filter(|p| p.len() == w * h);
+    let umax = fr
+        .ua
+        .iter()
+        .zip(&fr.ub)
+        .enumerate()
+        .filter(|&(n, _)| {
+            fr.solid.get(n).is_none_or(|s| *s < 128) && phi.is_none_or(|p| p[n].is_finite() && p[n] >= 0.5)
+        })
+        .map(|(_, (a, b))| a.hypot(*b))
+        .fold(0.0f32, f32::max);
     if umax <= 0.0 {
         return vec![];
     }
@@ -412,6 +720,12 @@ pub fn streamlines(fr: &FieldFrame) -> Lines {
             return None;
         }
         let bil = |v: &[f32]| v[n] * (1.0 - fx) * (1.0 - fy) + v[n + 1] * fx * (1.0 - fy) + v[n + w] * (1.0 - fx) * fy + v[n + w + 1] * fx * fy;
+        if let Some(pv) = phi {
+            let p = bil(pv);
+            if !p.is_finite() || p < 0.5 {
+                return None;
+            }
+        }
         Some([bil(&fr.ua), bil(&fr.ub)])
     };
     // occupancy at half the seed spacing
@@ -517,7 +831,22 @@ impl CfdView {
         self.cam.fitted = false;
     }
 
-    /// Defaults for a domain shown for the first time: temperature for heat transfer, the main loads plotted.
+    fn apply_domain_liquid_defaults(&mut self, d: &DomainViz) {
+        let has_phi = d.free_surface || d.extras.iter().any(|m| m.name == "fill fraction φ");
+        let has_liq_parts = d.is_sph || d.part_sets.iter().any(|s| s.is_liquid);
+        if has_phi {
+            self.liquid_mode = LiquidMode::Realistic;
+            self.liquid_preset = None;
+        }
+        if has_liq_parts {
+            self.part_color = PartColorMode::LiquidTint;
+            self.part_splash_only = false;
+        } else if self.part_color == PartColorMode::LiquidTint {
+            self.part_color = PartColorMode::Speed;
+        }
+    }
+
+    /// Defaults for a domain shown for the first time: temperature for heat transfer, realistic liquid for free-surface, the main loads plotted.
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
         let Some(c) = &r.cfd else { return };
         let Some(d) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
@@ -533,6 +862,7 @@ impl CfdView {
         if d.thermal {
             self.field = CField::Temperature;
         }
+        self.apply_domain_liquid_defaults(d);
         // the stored plane misses the bodies (e.g. a horizontal plane above a body standing on the floor): open on a
         // plane cut from the volume output through them
         if let Some((axis, pos)) = super::cfd3d::body_slice(std::slice::from_ref(d)) {
@@ -563,20 +893,28 @@ impl CfdView {
             if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {}, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx), viewkit::fmt_time(d.dt), fmt2(d.u_ref), d.frames.len())).clicked() {
                 self.domain = i;
                 self.tex = None;
+                self.range = None;
+                self.avg = None;
+                self.lines = None;
                 self.contour = None;
                 self.cam.fitted = false;
                 self.qs.reset();
                 self.sel = None;
+                self.apply_domain_liquid_defaults(d);
             }
         }
         self.domain = self.domain.min(c.domains.len().saturating_sub(1));
         let Some(d) = c.domains.get(self.domain) else { return };
+        let has_phi = d.free_surface || d.extras.iter().any(|m| m.name == "fill fraction φ");
         ui.label(RichText::new(format!("{} · {}×{}×{} cells, Δx = {} m", d.plane, d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx))).small().weak());
         ui.separator();
         ui.label(RichText::new("Field").strong());
         for f in CField::ALL {
             if f.available(d) && ui.radio(self.field == f, format!("{} [{}]", f.name(d), f.unit(d))).clicked() {
                 self.field = f;
+                if has_phi && self.liquid_mode == LiquidMode::Realistic {
+                    self.liquid_mode = LiquidMode::FieldInLiquid;
+                }
             }
         }
         // further scalar fields of the domain (chemistry: species fractions, heat release rate, ...), by group
@@ -591,6 +929,9 @@ impl CfdView {
             let f = CField::Extra(i);
             if ui.radio(self.field == f, format!("{} [{}]", m.name, m.unit)).clicked() {
                 self.field = f;
+                if has_phi && self.liquid_mode == LiquidMode::Realistic {
+                    self.liquid_mode = if m.name == "fill fraction φ" { LiquidMode::FullField } else { LiquidMode::FieldInLiquid };
+                }
             }
         }
         if !self.field.available(d) {
@@ -637,20 +978,100 @@ impl CfdView {
             ui.selectable_value(&mut self.overlay, Overlay::Streamlines, "streamlines");
         });
         ui.checkbox(&mut self.probes, "Probes (with their values)");
-        let has_phi = d.free_surface || d.extras.iter().any(|m| m.name == "fill fraction φ");
+        let has_parts = !d.part_sets.is_empty() || d.frames.iter().any(|f| !f.particles.is_empty());
+        let has_liq_parts = d.is_sph || d.part_sets.iter().any(|s| s.is_liquid);
         if has_phi {
+            ui.horizontal(|ui| {
+                ui.label("Liquid display");
+                egui::ComboBox::from_id_salt("cfd_liquid_mode")
+                    .selected_text(self.liquid_mode.label())
+                    .width(134.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.liquid_mode, LiquidMode::Realistic, LiquidMode::Realistic.label());
+                        ui.selectable_value(&mut self.liquid_mode, LiquidMode::FieldInLiquid, LiquidMode::FieldInLiquid.label());
+                        ui.selectable_value(&mut self.liquid_mode, LiquidMode::FullField, LiquidMode::FullField.label());
+                    });
+            });
+            if self.liquid_mode == LiquidMode::Realistic || (has_liq_parts && self.particles && self.part_color == PartColorMode::LiquidTint) {
+                let auto_lbl = format!("Auto ({})", d.liquid_style.label());
+                let cur_lbl = self.liquid_preset.map(|p| p.label().to_string()).unwrap_or_else(|| auto_lbl.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Liquid style");
+                    egui::ComboBox::from_id_salt("cfd_liquid_style")
+                        .selected_text(cur_lbl)
+                        .width(138.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.liquid_preset, None, auto_lbl);
+                            for preset in LiquidAppearance::ALL {
+                                ui.selectable_value(&mut self.liquid_preset, Some(preset), preset.label());
+                            }
+                        });
+                });
+            }
             ui.checkbox(&mut self.free_surface, "Free surface (φ = 0.5)");
         }
-        let has_parts = !d.part_sets.is_empty() || d.frames.iter().any(|f| !f.particles.is_empty());
         if has_parts {
-            ui.checkbox(&mut self.particles, "Lagrangian particles");
+            let has_part_p = d.frames.iter().any(|f| f.particles.iter().any(|pf| !pf.pressure.is_empty()));
+            let has_part_t = d.frames.iter().any(|f| f.particles.iter().any(|pf| !pf.temp.is_empty()));
+            let has_part_splash = d.frames.iter().any(|f| f.particles.iter().any(|pf| !pf.splash.is_empty()));
+            if (self.part_color == PartColorMode::Pressure && !has_part_p)
+                || (self.part_color == PartColorMode::Temperature && !has_part_t)
+                || (self.part_color == PartColorMode::LiquidTint && !has_liq_parts && !has_phi)
+            {
+                self.part_color = PartColorMode::Speed;
+            }
+            let part_lbl = if d.is_sph { "SPH fluid particles" } else { "Lagrangian particles" };
+            ui.checkbox(&mut self.particles, part_lbl);
             if self.particles {
                 ui.horizontal(|ui| {
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
                     ui.label("Color");
-                    ui.selectable_value(&mut self.part_by_speed, true, "by speed");
-                    ui.selectable_value(&mut self.part_by_speed, false, "by set");
+                    egui::ComboBox::from_id_salt("cfd_part_color")
+                        .selected_text(self.part_color.label())
+                        .width(115.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.part_color, PartColorMode::Speed, PartColorMode::Speed.label());
+                            if has_part_p {
+                                ui.selectable_value(&mut self.part_color, PartColorMode::Pressure, PartColorMode::Pressure.label());
+                            }
+                            if has_part_t {
+                                ui.selectable_value(&mut self.part_color, PartColorMode::Temperature, PartColorMode::Temperature.label());
+                            }
+                            if has_liq_parts || has_phi {
+                                ui.selectable_value(&mut self.part_color, PartColorMode::LiquidTint, PartColorMode::LiquidTint.label());
+                            }
+                            ui.selectable_value(&mut self.part_color, PartColorMode::BySet, PartColorMode::BySet.label());
+                        });
                 });
+                if !has_phi && has_liq_parts && self.part_color == PartColorMode::LiquidTint {
+                    let auto_lbl = format!("Auto ({})", d.liquid_style.label());
+                    let cur_lbl = self.liquid_preset.map(|p| p.label().to_string()).unwrap_or_else(|| auto_lbl.clone());
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label("Style");
+                        egui::ComboBox::from_id_salt("cfd_part_liquid_style")
+                            .selected_text(cur_lbl)
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.liquid_preset, None, auto_lbl);
+                                for preset in LiquidAppearance::ALL {
+                                    ui.selectable_value(&mut self.liquid_preset, Some(preset), preset.label());
+                                }
+                            });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut self.part_trails, "Velocity tails")
+                        .on_hover_text("Draw subtle velocity-direction streaks behind moving particles");
+                });
+                if has_part_splash {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.checkbox(&mut self.part_splash_only, "Splash droplets only")
+                            .on_hover_text("Show only free-surface crest and spray particles (splash > 0.35)");
+                    });
+                }
             }
         }
         if !d.subdomains.is_empty() {
@@ -728,11 +1149,21 @@ impl CfdView {
         let signed = field.signed(d);
         let unit = field.unit(d);
         let cmap = self.cmap.unwrap_or(if signed { Colormap::Diverging } else { Colormap::Turbo });
+        let phi_idx = d.extras.iter().position(|m| m.name == "fill fraction φ");
+        let phi_slice: Option<&[f32]> = phi_idx
+            .and_then(|idx| fr.extra.get(idx))
+            .map(|e| e.v.as_slice())
+            .filter(|v| v.len() == fr.w * fr.h && v.iter().any(|x| x.is_finite()));
+        let has_free_surface = d0.free_surface || phi_idx.is_some();
+        let eff_liquid_mode = if has_free_surface && phi_slice.is_some() { Some(self.liquid_mode) } else { None };
+        let cache_liquid_mode = eff_liquid_mode.unwrap_or(LiquidMode::FullField);
+        let style = self.liquid_preset.unwrap_or(d0.liquid_style);
         let vals = values(field, fr, d);
+        let mask_range_phi = if eff_liquid_mode == Some(LiquidMode::FieldInLiquid) { phi_slice } else { None };
         let (lo, hi) = if mean {
-            range_of(&vals, &fr.solid, signed)
+            finalize_range(minmax_masked(&vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(&vals, &fr.solid, None)), signed)
         } else if self.fixed {
-            let key = (case, self.domain, fptr, flen, field, false, pkey);
+            let key: RangeKey = (case, self.domain, fptr, flen, field, false, pkey, cache_liquid_mode);
             match &self.range {
                 Some((k2, rg)) if *k2 == key => *rg,
                 _ => {
@@ -743,40 +1174,69 @@ impl CfdView {
                     // a cut plane takes at most a dozen frames of the run (a cut of every frame at each move of the
                     // position slider would be slow)
                     let step = if cut.is_some() { ((nf - skip) / 12).max(1) } else { 1 };
+                    let use_liq_mask = eff_liquid_mode == Some(LiquidMode::FieldInLiquid);
                     for f2 in (skip..nf).step_by(step) {
                         let Some(f) = frame_view(d0, f2, cut) else { continue };
-                        let (x, y) = range_of(&values(field, &f, d), &f.solid, signed);
-                        a = a.min(x);
-                        b = b.max(y);
+                        let f_phi = if use_liq_mask {
+                            phi_idx.and_then(|pi| f.extra.get(pi)).map(|e| e.v.as_slice()).filter(|v| v.len() == f.w * f.h)
+                        } else {
+                            None
+                        };
+                        if let Some((x, y)) = minmax_masked(&values(field, &f, d), &f.solid, f_phi) {
+                            a = a.min(x);
+                            b = b.max(y);
+                        }
                     }
-                    let rg = if a.is_finite() { (a, b) } else { (0.0, 1.0) };
+                    let rg = if a.is_finite() { finalize_range(Some((a, b)), signed) } else { range_of(&vals, &fr.solid, signed) };
                     self.range = Some((key, rg));
                     rg
                 }
             }
         } else {
-            range_of(&vals, &fr.solid, signed)
+            finalize_range(minmax_masked(&vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(&vals, &fr.solid, None)), signed)
         };
         let dark = ui.visuals().dark_mode;
         let primary = self.vis.primary;
         // texture
-        let key = (case, self.domain, fptr, flen, fi, field, cmap as u8, self.fixed, mean, primary, pkey);
+        let key: TexKey = ((case, self.domain, fptr, flen, fi, field, cmap as u8, self.fixed, mean, primary, pkey), (cache_liquid_mode, self.liquid_preset, dark));
         if self.tex.as_ref().is_none_or(|(k2, _)| *k2 != key) {
-            let solid_c = if dark { [70u8, 72, 78] } else { [150, 152, 158] };
-            // the field map hidden: a plain ground, the solids stay
-            let ground = if dark { [28u8, 30, 36] } else { [238, 239, 242] };
-            let mut img = egui::ColorImage { size: [fr.w, fr.h], pixels: vec![Color32::BLACK; fr.w * fr.h], source_size: Vec2::new(fr.w as f32, fr.h as f32) };
-            for j in 0..fr.h {
-                for i in 0..fr.w {
-                    let n = j * fr.w + i;
-                    let tv = ((vals[n] - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
-                    let c = if primary { cmap.eval(tv as f64) } else { ground };
-                    let s = fr.solid[n] as f32 / 255.0;
-                    let mixc = |a: u8, b: u8| (a as f32 * (1.0 - s) + b as f32 * s).round() as u8;
-                    // image rows run top-down, the plane's vertical axis bottom-up
-                    img.pixels[(fr.h - 1 - j) * fr.w + i] = Color32::from_rgb(mixc(c[0], solid_c[0]), mixc(c[1], solid_c[1]), mixc(c[2], solid_c[2]));
+            let img = if primary
+                && eff_liquid_mode == Some(LiquidMode::Realistic)
+                && let Some(phi) = phi_slice
+            {
+                build_realistic_liquid_image(fr, d, phi, style, dark)
+            } else {
+                let field_mask_phi = if primary && eff_liquid_mode == Some(LiquidMode::FieldInLiquid) { phi_slice } else { None };
+                let air_bg = if dark { [24u8, 27, 34] } else { [236u8, 240, 246] };
+                let solid_c = if field_mask_phi.is_some() {
+                    if dark { [76u8, 80, 88] } else { [138, 142, 150] }
+                } else if dark {
+                    [70u8, 72, 78]
+                } else {
+                    [150, 152, 158]
+                };
+                // the field map hidden: a plain ground, the solids stay
+                let ground = if dark { [28u8, 30, 36] } else { [238, 239, 242] };
+                let mut img = egui::ColorImage { size: [fr.w, fr.h], pixels: vec![Color32::BLACK; fr.w * fr.h], source_size: Vec2::new(fr.w as f32, fr.h as f32) };
+                for j in 0..fr.h {
+                    for i in 0..fr.w {
+                        let n = j * fr.w + i;
+                        let tv = ((vals[n] - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
+                        let raw = if primary { cmap.eval(tv as f64) } else { ground };
+                        let c = if let Some(phi) = field_mask_phi {
+                            let p = if phi[n].is_finite() { phi[n] } else { 0.0 };
+                            let a = smoothstep(0.38, 0.62, p);
+                            [lerp_u8(air_bg[0], raw[0], a), lerp_u8(air_bg[1], raw[1], a), lerp_u8(air_bg[2], raw[2], a)]
+                        } else {
+                            raw
+                        };
+                        let s = fr.solid[n] as f32 / 255.0;
+                        // image rows run top-down, the plane's vertical axis bottom-up
+                        img.pixels[(fr.h - 1 - j) * fr.w + i] = Color32::from_rgb(lerp_u8(c[0], solid_c[0], s), lerp_u8(c[1], solid_c[1], s), lerp_u8(c[2], solid_c[2], s));
+                    }
                 }
-            }
+                img
+            };
             let tex = ui.ctx().load_texture("cfd_field", img, egui::TextureOptions::LINEAR);
             self.tex = Some((key, tex));
         }
@@ -785,7 +1245,12 @@ impl CfdView {
             if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
                 self.cam.fitted = false;
             }
-            ui.label(RichText::new(format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane)).strong());
+            let title = if primary && eff_liquid_mode == Some(LiquidMode::Realistic) {
+                format!("{} — {} ({}), {} ({})", d.comp, style.label(), if d0.is_sph { "SPH liquid" } else { "free surface" }, when, d.plane)
+            } else {
+                format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane)
+            };
+            ui.label(RichText::new(title).strong());
         });
         let bpf_rows = collect_bpf_bars(r, d, t);
         let bpf_h = if !bpf_rows.is_empty() && self.plot { 72.0 } else { 0.0 };
@@ -813,11 +1278,28 @@ impl CfdView {
         cp.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
         cp.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt2(fr.origin[1])), FontId::proportional(11.0), tc);
         cp.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
-        let line_c = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(150) };
+        let mask_air = matches!(eff_liquid_mode, Some(LiquidMode::Realistic | LiquidMode::FieldInLiquid)) && phi_slice.is_some();
+        let line_c = if eff_liquid_mode == Some(LiquidMode::Realistic) {
+            Color32::from_white_alpha(185)
+        } else if dark {
+            Color32::from_white_alpha(170)
+        } else {
+            Color32::from_black_alpha(150)
+        };
         match self.overlay {
-            Overlay::Arrows if fr.w > 4 && fr.h > 4 => {
+            Overlay::Arrows if fr.w > 4 && fr.h > 4 && fr.ua.len() == fr.w * fr.h && fr.ub.len() == fr.w * fr.h && fr.solid.len() == fr.w * fr.h => {
                 let step = ((fr.w.max(fr.h)) / 28).max(2);
-                let umax = fr.ua.iter().zip(&fr.ub).map(|(a, b)| a.hypot(*b)).fold(1e-12f32, f32::max);
+                let umax = fr
+                    .ua
+                    .iter()
+                    .zip(&fr.ub)
+                    .enumerate()
+                    .filter(|&(n, _)| {
+                        fr.solid.get(n).is_none_or(|s| *s <= 100)
+                            && (!mask_air || phi_slice.is_none_or(|p| p[n].is_finite() && p[n] >= 0.5))
+                    })
+                    .map(|(_, (a, b))| a.hypot(*b))
+                    .fold(1e-12f32, f32::max);
                 let cell = img_r.width() / fr.w as f32;
                 let len = cell * step as f32 * 0.9;
                 let stroke = Stroke::new(1.0, line_c);
@@ -825,6 +1307,9 @@ impl CfdView {
                     for i in (step / 2..fr.w).step_by(step) {
                         let n = j * fr.w + i;
                         if fr.solid[n] > 100 {
+                            continue;
+                        }
+                        if mask_air && phi_slice.is_some_and(|p| !p[n].is_finite() || p[n] < 0.5) {
                             continue;
                         }
                         let (a, b) = (fr.ua[n] / umax, fr.ub[n] / umax);
@@ -838,9 +1323,9 @@ impl CfdView {
                 }
             }
             Overlay::Streamlines => {
-                let lk = (case, self.domain, fptr, flen, fi, pkey);
+                let lk: LinesKey = (case, self.domain, fptr, flen, fi, pkey, mask_air);
                 if self.lines.as_ref().is_none_or(|(k2, _)| *k2 != lk) {
-                    self.lines = Some((lk, streamlines(fr)));
+                    self.lines = Some((lk, streamlines_masked(fr, if mask_air { phi_slice } else { None })));
                 }
                 if let Some((_, ls)) = &self.lines {
                     let stroke = Stroke::new(1.1, line_c);
@@ -862,20 +1347,38 @@ impl CfdView {
             _ => {}
         }
         if self.free_surface
-            && let Some(phi_idx) = d.extras.iter().position(|m| m.name == "fill fraction φ")
-            && fr.extra.get(phi_idx).is_some_and(|e| e.v.len() == fr.w * fr.h)
+            && let Some(phi) = phi_slice
         {
             let ck = (case, self.domain, fptr, flen, fi, pkey);
             if self.contour.as_ref().is_none_or(|(k2, _)| *k2 != ck) {
-                self.contour = Some((ck, phi_contour(fr, &fr.extra[phi_idx].v)));
+                self.contour = Some((ck, phi_contour(fr, phi)));
             }
             if let Some((_, segs)) = &self.contour {
-                let halo = Stroke::new(2.6, Color32::from_black_alpha(135));
-                let stroke = Stroke::new(1.5, Color32::from_rgb(235, 250, 255));
+                let foam = style.foam_rgb();
+                let deep = style.deep_rgb();
+                let under_c = Color32::from_rgba_unmultiplied(
+                    (deep[0] * 105.0).round() as u8,
+                    (deep[1] * 105.0).round() as u8,
+                    (deep[2] * 105.0).round() as u8,
+                    if dark { 155 } else { 135 },
+                );
+                let rim_c = Color32::from_rgba_unmultiplied(
+                    (foam[0] * 255.0).round() as u8,
+                    (foam[1] * 255.0).round() as u8,
+                    (foam[2] * 255.0).round() as u8,
+                    235,
+                );
+                let under_stroke = Stroke::new(3.2, under_c);
+                let rim_stroke = Stroke::new(1.7, rim_c);
+                let spec_stroke = Stroke::new(0.8, Color32::from_white_alpha(190));
                 for &(a, b) in segs {
-                    let (pa, pb) = (px(a), px(b));
-                    cp.line_segment([pa, pb], halo);
-                    cp.line_segment([pa, pb], stroke);
+                    cp.line_segment([px(a), px(b)], under_stroke);
+                }
+                for &(a, b) in segs {
+                    cp.line_segment([px(a), px(b)], rim_stroke);
+                }
+                for &(a, b) in segs {
+                    cp.line_segment([px(a), px(b)], spec_stroke);
                 }
             }
         }
@@ -912,20 +1415,63 @@ impl CfdView {
         }
         if self.particles && !fr.particles.is_empty() {
             let part_cmap = self.cmap.unwrap_or(Colormap::Turbo);
-            let v_max = if self.part_by_speed {
+            let need_vel = self.part_trails || matches!(self.part_color, PartColorMode::Speed | PartColorMode::LiquidTint);
+            let v_max = if need_vel {
                 fr.particles
                     .iter()
                     .flat_map(|pf| pf.vel.iter())
                     .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                    .filter(|s| s.is_finite())
                     .fold(0.0_f32, f32::max)
                     .max(1e-6)
             } else {
                 1.0
             };
-            let outline = Stroke::new(0.8, Color32::from_black_alpha(180));
+            let (p_lo, p_hi, p_cmap) = if self.part_color == PartColorMode::Pressure {
+                let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
+                for pv in fr.particles.iter().flat_map(|pf| pf.pressure.iter()).copied().filter(|x| x.is_finite()) {
+                    a = a.min(pv);
+                    b = b.max(pv);
+                }
+                if !a.is_finite() {
+                    (0.0, 1.0, part_cmap)
+                } else if a < 0.0 && b > 0.0 {
+                    let m = a.abs().max(b.abs()).max(1e-6);
+                    (-m, m, self.cmap.unwrap_or(Colormap::Diverging))
+                } else {
+                    (a, if b - a < 1e-6 { a + 1.0 } else { b }, part_cmap)
+                }
+            } else {
+                (0.0, 1.0, part_cmap)
+            };
+            let (t_lo, t_hi) = if self.part_color == PartColorMode::Temperature {
+                let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
+                for tv in fr.particles.iter().flat_map(|pf| pf.temp.iter()).copied().filter(|x| x.is_finite()) {
+                    a = a.min(tv);
+                    b = b.max(tv);
+                }
+                if !a.is_finite() { (0.0, 1.0) } else { (a, if b - a < 1e-6 { a + 1.0 } else { b }) }
+            } else {
+                (0.0, 1.0)
+            };
+            let shallow = style.shallow_rgb();
+            let deep = style.deep_rgb();
+            let foam = style.foam_rgb();
+            let solid_outline = Stroke::new(0.8, Color32::from_black_alpha(180));
+            let liq_tint_outline = Stroke::new(
+                0.7,
+                Color32::from_rgba_unmultiplied(
+                    (deep[0] * 140.0).round() as u8,
+                    (deep[1] * 140.0).round() as u8,
+                    (deep[2] * 140.0).round() as u8,
+                    145,
+                ),
+            );
+            let liq_scalar_outline = Stroke::new(0.7, Color32::from_black_alpha(120));
             let px_per_m = (to_screen([1.0, 0.0]).x - to_screen([0.0, 0.0]).x).abs();
             for (idx, pf) in fr.particles.iter().enumerate() {
                 let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+                let is_liq_set = d0.is_sph || set_meta.is_some_and(|s| s.is_liquid);
                 let set_col = match set_meta {
                     Some(s) if d.part_sets.len() <= 2 => {
                         if s.coupled { Color32::from_rgb(245, 195, 65) } else { Color32::from_rgb(80, 210, 175) }
@@ -934,8 +1480,19 @@ impl CfdView {
                 };
                 // physical radius on screen (at least 2 px so that tiny particles stay visible)
                 let rad_px = set_meta.filter(|s| s.diameter > 0.0).map_or(3.0, |s| (0.5 * s.diameter as f32 * px_per_m).clamp(2.0, 60.0));
+                let outline = if !is_liq_set {
+                    solid_outline
+                } else if self.part_color == PartColorMode::LiquidTint {
+                    liq_tint_outline
+                } else {
+                    liq_scalar_outline
+                };
                 for (k, pos) in pf.pos.iter().enumerate() {
                     if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                        continue;
+                    }
+                    let splash_v = pf.splash.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+                    if self.part_splash_only && !pf.splash.is_empty() && splash_v <= 0.35 {
                         continue;
                     }
                     let pa = pos[d.axes[0]] as f64 - fr.origin[0];
@@ -944,17 +1501,75 @@ impl CfdView {
                     if !img_r.expand(4.0).contains(s) {
                         continue;
                     }
-                    let col = if self.part_by_speed
+                    let col = match self.part_color {
+                        PartColorMode::Speed => {
+                            if let Some(v) = pf.vel.get(k) {
+                                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                let tv = if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 };
+                                let c = part_cmap.eval(tv as f64);
+                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+                            } else {
+                                set_col
+                            }
+                        }
+                        PartColorMode::Pressure => {
+                            if let Some(&pv) = pf.pressure.get(k).filter(|x| x.is_finite()) {
+                                let tv = ((pv - p_lo) / (p_hi - p_lo).max(1e-12)).clamp(0.0, 1.0);
+                                let c = p_cmap.eval(tv as f64);
+                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+                            } else {
+                                set_col
+                            }
+                        }
+                        PartColorMode::Temperature => {
+                            if let Some(&tv_k) = pf.temp.get(k).filter(|x| x.is_finite()) {
+                                let tv = ((tv_k - t_lo) / (t_hi - t_lo).max(1e-12)).clamp(0.0, 1.0);
+                                let c = part_cmap.eval(tv as f64);
+                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+                            } else {
+                                set_col
+                            }
+                        }
+                        PartColorMode::LiquidTint => {
+                            let sp_frac = pf.vel.get(k).map_or(0.0, |v| {
+                                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 }
+                            });
+                            let shallow_w = (0.45 + 0.55 * splash_v).clamp(0.0, 1.0);
+                            let foam_t = (splash_v * 0.65 + sp_frac * 0.25 * splash_v).clamp(0.0, 0.90);
+                            let base = [
+                                deep[0] * (1.0 - shallow_w) + shallow[0] * shallow_w,
+                                deep[1] * (1.0 - shallow_w) + shallow[1] * shallow_w,
+                                deep[2] * (1.0 - shallow_w) + shallow[2] * shallow_w,
+                            ];
+                            let r = ((base[0] * (1.0 - foam_t) + foam[0] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let g = ((base[1] * (1.0 - foam_t) + foam[1] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let b = ((base[2] * (1.0 - foam_t) + foam[2] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let a = ((0.64 + 0.30 * style.base_alpha().max(foam_t)) * 255.0).round().clamp(145.0, 240.0) as u8;
+                            Color32::from_rgba_unmultiplied(r, g, b, a)
+                        }
+                        PartColorMode::BySet => set_col,
+                    };
+                    if self.part_trails
                         && let Some(v) = pf.vel.get(k)
                     {
-                        let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                        let c = part_cmap.eval((sp / v_max).clamp(0.0, 1.0) as f64);
-                        Color32::from_rgb(c[0], c[1], c[2])
-                    } else {
-                        set_col
-                    };
+                        let va = v[d.axes[0]];
+                        let vb = v[d.axes[1]];
+                        let sp2 = va.hypot(vb);
+                        if sp2.is_finite() && sp2 > 0.08 * v_max {
+                            let dir = Vec2::new(va / sp2, -vb / sp2);
+                            let tail_len = (rad_px * 3.8 * (sp2 / v_max).min(1.0)).clamp(3.0, 24.0);
+                            let tail_w = (rad_px * 0.72).clamp(1.0, 3.0);
+                            cp.line_segment([s - dir * tail_len, s], Stroke::new(tail_w, col.gamma_multiply(0.45)));
+                        }
+                    }
                     cp.circle_filled(s, rad_px, col);
                     cp.circle_stroke(s, rad_px, outline);
+                    if is_liq_set && rad_px >= 2.6 {
+                        let spec_pos = s + Vec2::new(-0.30 * rad_px, -0.32 * rad_px);
+                        let spec_r = (rad_px * 0.28).clamp(0.75, 3.5);
+                        cp.circle_filled(spec_pos, spec_r, Color32::from_white_alpha(185));
+                    }
                 }
             }
         }
@@ -994,7 +1609,7 @@ impl CfdView {
             }
         }
         // color bar pinned to the right edge of `rect` so it never clips or pans off-screen
-        if primary {
+        if primary && eff_liquid_mode != Some(LiquidMode::Realistic) {
             let bar_h = (rect.height() - 60.0).clamp(60.0, 200.0);
             let bar = Rect::from_min_size(Pos2::new(rect.right() - 82.0, rect.top() + 26.0), Vec2::new(14.0, bar_h));
             let bg_bar = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
@@ -1026,6 +1641,19 @@ impl CfdView {
             }
             if fr.solid[n] > 127 {
                 text += "\n(solid)";
+            } else if let Some(phi) = phi_slice {
+                let pv = phi[n];
+                if pv.is_finite() {
+                    if pv >= 0.5 {
+                        text += &format!("\n(liquid, φ = {:.2})", pv.clamp(0.0, 1.0));
+                    } else if pv > 0.01 {
+                        text += &format!("\n(air, φ = {:.2})", pv.clamp(0.0, 1.0));
+                    } else {
+                        text += "\n(air)";
+                    }
+                } else {
+                    text += "\n(air)";
+                }
             }
             viewkit::tip(&painter, rect, p, &text, dark);
         }

@@ -48,6 +48,7 @@ pub struct SavedNamedView {
 ///
 /// `host` is the part being edited; every other open part waits in `parked` with its own CAD
 /// document, so each part keeps its own feature timeline, parameters and undo history.
+#[allow(dead_code)]
 pub struct SolidCraftWorkspace {
     pub host: SolidCraftHost,
     /// Name of the part in `host` (also the name of its project assembly when synced).
@@ -840,7 +841,9 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
     let dark = ui.visuals().dark_mode;
     sync_theme(dark);
 
-    let Doc { project, geom_editor, .. } = d;
+    let Doc { project, geom_editor, preview: model_preview, .. } = d;
+    let show_model_preview = geom_editor.show_model_preview;
+    let preview_bounds = geom_editor.preview_bounds;
     let sc = &mut geom_editor.solidcraft;
     let view3d = &mut geom_editor.view3d;
     view3d.ext_nav = true;
@@ -915,7 +918,9 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             viewport_rect = geom_nav::viewport_rect(ui);
-            if sc.cached_preview.is_none() {
+            let active_preview = show_model_preview.then_some(model_preview.as_ref()).flatten();
+            let has_preview_geom = active_preview.is_some_and(|p| !p.visuals.is_empty() || !p.cfd.edges.is_empty());
+            if sc.cached_preview.is_none() && !has_preview_geom {
                 ui.centered_and_justified(|ui| {
                     ui.label("Create a Sketch (S) or Solid primitive from the ribbon above.");
                 });
@@ -924,8 +929,13 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
             if !had_bodies && !sc.cached_bodies.is_empty() {
                 view3d.fitted = false;
             }
+            let nav_bounds = if active_preview.is_some() {
+                super::geom_editor::union_bounds(sc.bounds, preview_bounds)
+            } else {
+                sc.bounds
+            };
             if !view3d.fitted
-                && let Some(b) = sc.bounds
+                && let Some(b) = nav_bounds
             {
                 geom_nav::fit(view3d, b);
             }
@@ -939,7 +949,7 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                 .cached_bodies
                 .get(sc.selected_body)
                 .map(|b| (b.bbox_min_m, b.bbox_max_m));
-            geom_nav::begin(ui, view3d, &mut sc.nav, rect, sc.bounds, false);
+            geom_nav::begin(ui, view3d, &mut sc.nav, rect, nav_bounds, false);
             let gizmo_hit = if sc.gizmo_on
                 && let Some((gname, gc)) = sc
                     .cached_bodies
@@ -969,8 +979,7 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
             };
 
             let mut ev = {
-                let Some(preview) = sc.cached_preview.as_ref() else { return };
-                let cad_prev = CadPreview {
+                let cad_prev = sc.cached_preview.as_ref().map(|preview| CadPreview {
                     mesh: preview,
                     base_color,
                     face_colors: &[],
@@ -980,17 +989,30 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                     pick_mode,
                     show_edges: sf.edges,
                     show_vertices: sf.vertices,
+                });
+                let mut lines3d = Vec::new();
+                let mut surfaces = Vec::new();
+                if let Some(p) = active_preview {
+                    super::geom_editor::append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
+                }
+                let empty_snap = Snapshot::default();
+                let (vis_slice, snap_ref, extra_bounds) = if let Some(p) = active_preview {
+                    (p.visuals.as_slice(), &p.snap, p.cfd.bounds)
+                } else {
+                    (&[][..], &empty_snap, None)
                 };
-                let snap = Snapshot::default();
                 let opts = DrawOpts {
-                    cad_preview: Some(&cad_prev),
+                    cad_preview: cad_prev.as_ref(),
+                    lines3d,
+                    surfaces,
+                    bounds: extra_bounds,
                     hint: Some(String::new()),
                     ..Default::default()
                 };
-                view3d.show(ui, &[], &snap, &opts)
+                view3d.show(ui, vis_slice, snap_ref, &opts)
             };
             geom_nav::gizmo_draw(ui, &mut sc.nav, rect);
-            geom_nav::finish(ui, view3d, &mut sc.nav, rect, sc.bounds, sel_bounds);
+            geom_nav::finish(ui, view3d, &mut sc.nav, rect, nav_bounds, sel_bounds.or(sc.bounds));
             if sc.nav.claimed() {
                 ev.clicked = None;
                 ev.clicked_sub = None;
@@ -1104,7 +1126,7 @@ fn draw_floating_part_tree(
     let max_h = (viewport_rect.height() - 68.0).max(120.0);
     let anchor_pos = viewport_rect.left_top() + vec2(10.0, 10.0);
 
-    egui::Area::new(egui::Id::new("omp_solidcraft_floating_browser"))
+    egui::Area::new(egui::Id::unique("omp_solidcraft_floating_browser"))
         .order(egui::Order::Middle)
         .fixed_pos(anchor_pos)
         .show(ctx, |ui| {
@@ -1155,7 +1177,7 @@ fn draw_floating_part_tree(
                         let units_str = sc.host.session.doc.units.clone();
                         let ds_resp = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_doc_settings"),
+                            egui::Id::unique("sc_tree_doc_settings"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_doc_settings),
@@ -1206,7 +1228,7 @@ fn draw_floating_part_tree(
                         let nv_count = (7 + sc.saved_views.len()).to_string();
                         let nv_resp = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_named_views"),
+                            egui::Id::unique("sc_tree_named_views"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_named_views),
@@ -1231,7 +1253,7 @@ fn draw_floating_part_tree(
                             ] {
                                 let r = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_nv_std", key)),
+                                    egui::Id::unique(("sc_tree_nv_std", key)),
                                     &ScTreeRow {
                                         depth: 1,
                                         icon: "view",
@@ -1252,7 +1274,7 @@ fn draw_floating_part_tree(
                             for (vi, sv) in sc.saved_views.iter().enumerate() {
                                 let r = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_nv_usr", vi)),
+                                    egui::Id::unique(("sc_tree_nv_usr", vi)),
                                     &ScTreeRow {
                                         depth: 1,
                                         icon: "view",
@@ -1280,7 +1302,7 @@ fn draw_floating_part_tree(
                         // ---- 3. Origin (XY/YZ/XZ planes, X/Y/Z axes, Origin point) ----
                         let orig_resp = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_origin"),
+                            egui::Id::unique("sc_tree_origin"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_origin),
@@ -1311,7 +1333,7 @@ fn draw_floating_part_tree(
                                 let vis = sc.origin_visible && sc.origin_vis[oi];
                                 let r = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_origin_item", oi)),
+                                    egui::Id::unique(("sc_tree_origin_item", oi)),
                                     &ScTreeRow {
                                         depth: 1,
                                         eye: Some(vis),
@@ -1349,7 +1371,7 @@ fn draw_floating_part_tree(
                         let any_body_vis = sc.cached_bodies.iter().any(|b| !sc.hidden_bodies.contains(&b.name));
                         let b_hdr = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_bodies"),
+                            egui::Id::unique("sc_tree_bodies"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_bodies),
@@ -1396,7 +1418,7 @@ fn draw_floating_part_tree(
                                 let mass_str = format!("{mass:.3} kg");
                                 let rr = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_body", bi, name.as_str())),
+                                    egui::Id::unique(("sc_tree_body", bi, name.as_str())),
                                     &ScTreeRow {
                                         depth: 1,
                                         eye: Some(vis),
@@ -1524,7 +1546,7 @@ fn draw_floating_part_tree(
                         let sk_count = sketches.len().to_string();
                         let sk_hdr = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_sketches"),
+                            egui::Id::unique("sc_tree_sketches"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_sketches),
@@ -1552,7 +1574,7 @@ fn draw_floating_part_tree(
                                 let sel = sc.ribbon.selected_feature == Some(f.id);
                                 let rr = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_sk", f.id)),
+                                    egui::Id::unique(("sc_tree_sk", f.id)),
                                     &ScTreeRow {
                                         depth: 1,
                                         eye: Some(!f.suppressed),
@@ -1604,7 +1626,7 @@ fn draw_floating_part_tree(
                         let cn_count = constr.len().to_string();
                         let cn_hdr = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_construction"),
+                            egui::Id::unique("sc_tree_construction"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_construction),
@@ -1634,7 +1656,7 @@ fn draw_floating_part_tree(
                                 };
                                 let rr = sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_cn", f.id)),
+                                    egui::Id::unique(("sc_tree_cn", f.id)),
                                     &ScTreeRow {
                                         depth: 1,
                                         eye: Some(!f.suppressed),
@@ -1666,7 +1688,7 @@ fn draw_floating_part_tree(
                         let j_count = joints.len().to_string();
                         let j_hdr = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_joints"),
+                            egui::Id::unique("sc_tree_joints"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_joints),
@@ -1683,7 +1705,7 @@ fn draw_floating_part_tree(
                             for c in &comps {
                                 sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_comp", c.id)),
+                                    egui::Id::unique(("sc_tree_comp", c.id)),
                                     &ScTreeRow {
                                         depth: 1,
                                         icon: "component",
@@ -1696,7 +1718,7 @@ fn draw_floating_part_tree(
                             for j in &joints {
                                 sc_tree_row(
                                     ui,
-                                    egui::Id::new(("sc_tree_jnt", j.id)),
+                                    egui::Id::unique(("sc_tree_jnt", j.id)),
                                     &ScTreeRow {
                                         depth: 1,
                                         icon: "joint",
@@ -1721,7 +1743,7 @@ fn draw_floating_part_tree(
                         // ---- 8. Parameters & OMP Material summary ----
                         let pm_hdr = sc_tree_row(
                             ui,
-                            egui::Id::new("sc_tree_params_mat"),
+                            egui::Id::unique("sc_tree_params_mat"),
                             &ScTreeRow {
                                 depth: 0,
                                 fold: Some(sc.fold_params_mat),
@@ -1744,7 +1766,7 @@ fn draw_floating_part_tree(
                             let rho_str = format!("{density:.0} kg/m³");
                             let mat_r = sc_tree_row(
                                 ui,
-                                egui::Id::new("sc_tree_mat_row"),
+                                egui::Id::unique("sc_tree_mat_row"),
                                 &ScTreeRow {
                                     depth: 1,
                                     icon: "material",
@@ -1761,7 +1783,7 @@ fn draw_floating_part_tree(
                             let p_cnt = format!("{} param(s)", params.len());
                             let par_r = sc_tree_row(
                                 ui,
-                                egui::Id::new("sc_tree_params_row"),
+                                egui::Id::unique("sc_tree_params_row"),
                                 &ScTreeRow {
                                     depth: 1,
                                     icon: "params",
@@ -1803,7 +1825,7 @@ fn draw_floating_tool_dialog(
     );
     let mut open = true;
     egui::Window::new(format!("Tool · {tool_id}"))
-        .id(egui::Id::new("omp_solidcraft_tool_dialog"))
+        .id(egui::Id::unique("omp_solidcraft_tool_dialog"))
         .open(&mut open)
         .collapsible(true)
         .resizable(true)
@@ -1843,7 +1865,7 @@ fn draw_floating_edit_feature_dialog(
     );
     let mut open = true;
     egui::Window::new(format!("Edit · {} ({})", f.name, f.kind))
-        .id(egui::Id::new("omp_solidcraft_edit_feature_dialog"))
+        .id(egui::Id::unique("omp_solidcraft_edit_feature_dialog"))
         .open(&mut open)
         .collapsible(true)
         .resizable(true)
@@ -1875,7 +1897,7 @@ fn show_timeline_menu(ctx: &egui::Context, sc: &mut SolidCraftWorkspace) {
         return;
     };
     let mut close = false;
-    let area = egui::Area::new(egui::Id::new("sc_timeline_menu"))
+    let area = egui::Area::new(egui::Id::unique("sc_timeline_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {

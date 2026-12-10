@@ -429,6 +429,10 @@ impl OmpApp {
             ui.close();
             self.open_dialog();
         }
+        if ui.button("Import Robot (MJCF / URDF / UsdPhysics)…").clicked() {
+            ui.close();
+            self.import_robot_dialog();
+        }
         let recent = self.recent.clone();
         ui.add_enabled_ui(!recent.is_empty(), |ui| {
             ui.menu_button("Open recent", |ui| {
@@ -517,7 +521,9 @@ impl OmpApp {
                         super::rom_explorer::set_open(ui.ctx(), !rom_open);
                     }
                 } else {
-                    if ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new("3D preview").size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked() {
+                    if d.view == View::Map
+                        && ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new("3D preview").size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked()
+                    {
                         self.show_preview = !self.show_preview;
                     }
                     if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), RichText::new("Geometry").size(14.0))).on_hover_text("Open the Geometry Editor window to build, import, partition, and mesh 1D / 2D / 3D geometries").clicked() {

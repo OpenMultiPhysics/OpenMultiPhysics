@@ -49,7 +49,7 @@ fn new_state() -> St {
 }
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_reliability_window_open")
+    egui::Id::unique("omp_reliability_window_open")
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
@@ -231,7 +231,7 @@ fn show_reliability(ui: &mut egui::Ui, r: &ReliabilityResult) {
     ui.separator();
     ui.label(RichText::new(format!("{} on '{}': {} model run(s), {:.1} s", r.method, r.constraint, r.n_evals, r.wall_time)).strong());
     egui::Grid::new("rel_res").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-        let mut l = |ui: &mut egui::Ui, k: &str, v: String| {
+        let l = |ui: &mut egui::Ui, k: &str, v: String| {
             ui.label(k);
             ui.label(RichText::new(v).monospace());
             ui.end_row();

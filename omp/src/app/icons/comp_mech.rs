@@ -21,7 +21,7 @@ pub const ALL: &[Icon] = &[
     Icon("screw"), Icon("rack_pinion"), Icon("motor_m"), Icon("linear_motor"), Icon("joint_brake"), Icon("clearance"), Icon("linear_actuator"),
     Icon("point_spline"), Icon("trajectory"), Icon("driveline_motor"), Icon("driveline_linear_motor"), Icon("node_tie"), Icon("node_rigid"),
     // boundary conditions and loads
-    Icon("ground"), Icon("floor"), Icon("conveyor"), Icon("fixed_support"), Icon("prescribed_motion"), Icon("force"), Icon("thermometer_bc"),
+    Icon("ground"), Icon("floor"), Icon("heightfield"), Icon("conveyor"), Icon("fixed_support"), Icon("prescribed_motion"), Icon("force"), Icon("thermometer_bc"),
     Icon("heat_flux"), Icon("convection_wall"), Icon("radiation_sun"), Icon("flame"), Icon("voltage_bolt"), Icon("space_charge"), Icon("surface_charge"), Icon("dielectric_region"), Icon("feeder"), Icon("weight"), Icon("added_mass"),
     // analysis and acoustics
     Icon("point_probe"), Icon("relative_probe"), Icon("energy_probe"), Icon("speaker_waves"), Icon("ac_domain"), Icon("ac_obstacle"), Icon("ac_wall"),
@@ -106,6 +106,7 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("node_face_tie", Icon("node_tie")),
     ("ground", Icon("ground")),
     ("floor", Icon("floor")),
+    ("heightfield", Icon("heightfield")),
     ("conveyor", Icon("conveyor")),
     ("fixed_support", Icon("fixed_support")),
     ("prescribed_motion", Icon("prescribed_motion")),
@@ -128,6 +129,12 @@ pub const BY_KIND: &[(&str, Icon)] = &[
     ("sens_camera", Icon("point_probe")),
     ("sens_lidar", Icon("point_probe")),
     ("sens_radar", Icon("point_probe")),
+    ("sensor_contact", Icon("point_probe")),
+    ("spatial_tendon", Icon("pulley")),
+    ("mimic_joint", Icon("gear_pair")),
+    ("hydroelastic_contact", Icon("clearance")),
+    ("mpm_domain", Icon("granular")),
+    ("vbd_body", Icon("fe_solid")),
     ("point_probe", Icon("point_probe")),
     ("relative_probe", Icon("relative_probe")),
     ("energy_probe", Icon("energy_probe")),
@@ -715,6 +722,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "floor" => {
             p.circle([12.0, 10.5], 4.5);
+            p.line([2.0, 15.0], [22.0, 15.0]);
+            hatch(p, 6.0, 22.0, 15.0, 4.0, 3.5);
+        }
+        "heightfield" => {
+            p.poly(&[[2.0, 15.0], [6.5, 10.5], [11.0, 13.5], [16.5, 8.0], [22.0, 15.0]]);
             p.line([2.0, 15.0], [22.0, 15.0]);
             hatch(p, 6.0, 22.0, 15.0, 4.0, 3.5);
         }

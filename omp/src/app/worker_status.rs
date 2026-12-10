@@ -118,7 +118,7 @@ pub fn active_line(ctx: &egui::Context) -> Option<String> {
 }
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_worker_status_open")
+    egui::Id::unique("omp_worker_status_open")
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {

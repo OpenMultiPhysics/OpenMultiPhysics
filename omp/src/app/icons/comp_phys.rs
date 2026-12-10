@@ -40,6 +40,7 @@ kinds! {
     "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
     // computational fluid dynamics
     "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
+    "sph_domain", "sph_liquid", "sph_body", "sph_inlet", "sph_probe",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
     // liquid hydraulic and coolant networks
@@ -49,6 +50,7 @@ kinds! {
     "ctl_sensor",
     "ctl_rom",
     "ctl_wasm",
+    "ctl_onnx",
     "rom_thermal",
     "rom_shaft",
     "ctl_actuator",
@@ -74,6 +76,9 @@ kinds! {
     "ctl_grid_fault",
     "ctl_wireless_tx",
     "ctl_wireless_rx",
+    "ctl_ik",
+    "ctl_diff_ik",
+    "ctl_osc",
     "ctl_life_fatigue",
     "ctl_life_solder",
     "ctl_life_bondwire",
@@ -106,6 +111,11 @@ kinds! {
     "th_delphi",
     // valvetrains
     "vt_cam", "vt_tappet", "vt_pushrod", "vt_rocker", "vt_desmo", "vt_hydraulic", "vt_valve", "vt_spring", "vt_actuator",
+    // electrochemistry, aftertreatment, DAC, MHD, RF, topology optimization, soft mechanics
+    "echem_p2d_cell", "echem_fuel_cell", "echem_catalyst_brick", "echem_dac_sorbent",
+    "mhd_blanket_duct", "th_point_kinetics",
+    "rf_waveguide_2d", "topopt_simp_2d",
+    "soft_pneumatic_actuator", "soft_nitinol_stent",
 }
 
 /// Small box with a diagonal blade: one power switch of a converter leg.
@@ -812,6 +822,52 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
                 p.line([12.8, 19.2], [14.5, 18.7]);
             });
         }
+        "sph_domain" => {
+            // open-top tank with wavy liquid surface and SPH particles inside
+            p.line([3.0, 5.0], [3.0, 20.0]);
+            p.line([3.0, 20.0], [21.0, 20.0]);
+            p.line([21.0, 20.0], [21.0, 5.0]);
+            p.wave(3.0, 21.0, 11.0, 1.4, 2.0);
+            p.dot([7.0, 15.0], 1.3);
+            p.dot([12.0, 14.5], 1.3);
+            p.dot([17.0, 15.2], 1.3);
+            p.dot([9.5, 17.8], 1.3);
+            p.dot([14.5, 17.8], 1.3);
+        }
+        "sph_liquid" => {
+            p.rect(3.0, 4.0, 21.0, 20.0, 1.5);
+            p.wave(3.0, 21.0, 10.5, 1.4, 2.0);
+            p.dot([7.5, 14.5], 1.2);
+            p.dot([12.0, 14.5], 1.2);
+            p.dot([16.5, 14.5], 1.2);
+            p.dot([9.8, 17.5], 1.2);
+            p.dot([14.2, 17.5], 1.2);
+        }
+        "sph_body" => {
+            p.ellipse([13.0, 12.5], 4.8, 3.4);
+            p.dot([5.0, 8.0], 1.2);
+            p.dot([6.0, 13.0], 1.2);
+            p.dot([5.2, 17.5], 1.2);
+            p.dot([19.8, 9.0], 1.2);
+            p.dot([20.2, 15.5], 1.2);
+        }
+        "sph_inlet" => {
+            p.line([7.5, 3.0], [7.5, 8.5]);
+            p.line([7.5, 15.5], [7.5, 21.0]);
+            p.arrow([2.5, 12.0], [13.0, 12.0], 2.8);
+            p.dot([16.0, 10.0], 1.2);
+            p.dot([18.5, 12.0], 1.3);
+            p.dot([16.2, 14.2], 1.2);
+            p.dot([20.5, 14.8], 1.1);
+        }
+        "sph_probe" => {
+            p.circle([12.0, 12.0], 6.5);
+            p.line([12.0, 2.5], [12.0, 7.0]);
+            p.line([12.0, 17.0], [12.0, 21.5]);
+            p.line([2.5, 12.0], [7.0, 12.0]);
+            p.line([17.0, 12.0], [21.5, 12.0]);
+            p.dot([12.0, 12.0], 1.5);
+        }
 
         // ---------------------------------------------------------------- refrigeration (ISO 1219-style cycle symbols)
         "ref_compressor" => {
@@ -1154,6 +1210,25 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.rect(3.5, 3.5, 20.5, 20.5, 2.0);
             p.poly(&[[6.5, 8.5], [9.0, 16.5], [12.0, 10.0], [15.0, 16.5], [17.5, 8.5]]);
         }
+        "ctl_onnx" => {
+            // small 3-layer MLP / policy network inside a control block frame
+            p.rect(2.5, 3.5, 21.5, 20.5, 2.0);
+            p.thin(|p| {
+                p.line([6.5, 8.0], [12.0, 7.5]);
+                p.line([6.5, 8.0], [12.0, 12.0]);
+                p.line([6.5, 16.0], [12.0, 12.0]);
+                p.line([6.5, 16.0], [12.0, 16.5]);
+                p.line([12.0, 7.5], [17.5, 12.0]);
+                p.line([12.0, 12.0], [17.5, 12.0]);
+                p.line([12.0, 16.5], [17.5, 12.0]);
+            });
+            p.dot([6.5, 8.0], 1.3);
+            p.dot([6.5, 16.0], 1.3);
+            p.dot([12.0, 7.5], 1.3);
+            p.dot([12.0, 12.0], 1.3);
+            p.dot([12.0, 16.5], 1.3);
+            p.dot([17.5, 12.0], 1.4);
+        }
         "rom_thermal" => {
             // thermometer feeding a reduced model block
             p.rect(11.5, 5.0, 21.0, 19.0, 1.5);
@@ -1330,6 +1405,32 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.arc([17.0, 9.0], 5.0, 130.0, 230.0);
             p.arc([17.0, 9.0], 9.0, 130.0, 230.0);
             p.arc([17.0, 9.0], 13.0, 135.0, 225.0);
+        }
+        "ctl_ik" => {
+            // two-link articulated arm reaching a target point
+            p.line([4.0, 18.0], [10.0, 10.0]);
+            p.line([10.0, 10.0], [18.5, 7.5]);
+            p.dot([4.0, 18.0], 1.6);
+            p.dot([10.0, 10.0], 1.5);
+            p.circle([18.5, 7.5], 2.2);
+        }
+        "ctl_diff_ik" => {
+            // two-link arm with velocity arrow at end-effector
+            p.line([4.0, 18.0], [10.0, 11.0]);
+            p.line([10.0, 11.0], [15.5, 9.0]);
+            p.dot([4.0, 18.0], 1.5);
+            p.dot([10.0, 11.0], 1.4);
+            p.arrow([15.5, 9.0], [21.5, 6.0], 2.0);
+        }
+        "ctl_osc" => {
+            // end-effector pressing on a surface with normal force arrow
+            p.line([3.5, 19.0], [20.5, 19.0]);
+            p.line([5.0, 6.0], [11.0, 11.5]);
+            p.line([11.0, 11.5], [13.0, 16.0]);
+            p.dot([5.0, 6.0], 1.4);
+            p.dot([11.0, 11.5], 1.4);
+            p.arrow([13.0, 16.0], [13.0, 19.0], 1.8);
+            p.arrow([17.5, 11.0], [21.5, 11.0], 1.8);
         }
 
         // ---------------------------------------------------------------- life monitors
@@ -1563,6 +1664,81 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
                 p.line([3.5, v], [7.0, v]);
                 p.line([17.0, v], [20.5, v]);
             }
+        }
+        "echem_p2d_cell" => {
+            // Li-ion cell electrodes + separator + porous particles
+            p.rect(3.5, 5.0, 20.5, 19.0, 1.5);
+            p.line([12.0, 5.0], [12.0, 19.0]);
+            p.circle([7.5, 9.5], 1.6);
+            p.circle([7.5, 14.5], 1.6);
+            p.circle([16.5, 9.5], 1.6);
+            p.circle([16.5, 14.5], 1.6);
+        }
+        "echem_fuel_cell" => {
+            // stacked bipolar plates with H2/O2 arrows
+            p.rect(6.0, 4.0, 18.0, 20.0, 1.0);
+            p.line([10.0, 4.0], [10.0, 20.0]);
+            p.line([14.0, 4.0], [14.0, 20.0]);
+            p.arrow([2.0, 9.0], [6.0, 9.0], 1.6);
+            p.arrow([22.0, 15.0], [18.0, 15.0], 1.6);
+        }
+        "echem_catalyst_brick" => {
+            // honeycomb monolith channels with exhaust flow arrow
+            p.rect(5.0, 5.0, 19.0, 19.0, 1.5);
+            p.thin(|p| {
+                p.line([5.0, 9.5], [19.0, 9.5]);
+                p.line([5.0, 14.5], [19.0, 14.5]);
+                p.line([9.5, 5.0], [9.5, 19.0]);
+                p.line([14.5, 5.0], [14.5, 19.0]);
+            });
+            p.arrow([1.5, 12.0], [5.0, 12.0], 1.5);
+        }
+        "echem_dac_sorbent" => {
+            // packed sorbent bed column with CO2 capture flow
+            p.rect(6.5, 3.0, 17.5, 21.0, 1.5);
+            for (x, y) in [(9.5, 8.0), (14.5, 8.0), (12.0, 12.0), (9.5, 16.0), (14.5, 16.0)] {
+                p.circle([x, y], 1.4);
+            }
+            p.arrow([2.5, 12.0], [6.5, 12.0], 1.6);
+        }
+        "mhd_blanket_duct" => {
+            // liquid-metal duct with transverse B-field arrow
+            p.rect(3.0, 6.5, 21.0, 17.5, 1.0);
+            p.arrow([5.0, 12.0], [19.0, 12.0], 2.0);
+            p.thin(|p| p.arrow([12.0, 2.5], [12.0, 21.5], 1.8));
+        }
+        "th_point_kinetics" => {
+            // natural-circulation thermosyphon loop with thermal power source
+            p.rect(5.0, 4.0, 19.0, 20.0, 3.0);
+            p.arrow([5.0, 15.0], [5.0, 9.0], 1.8);
+            p.arrow([19.0, 9.0], [19.0, 15.0], 1.8);
+            p.circle([12.0, 12.0], 2.4);
+        }
+        "rf_waveguide_2d" => {
+            // rectangular waveguide with standing/propagating wave & dielectric slab
+            p.rect(2.5, 6.0, 21.5, 18.0, 0.8);
+            p.thin(|p| p.rect(10.0, 6.0, 14.0, 18.0, 0.0));
+            p.wave(3.5, 20.5, 12.0, 3.2, 2.0);
+        }
+        "topopt_simp_2d" => {
+            // truss-like optimized MBB beam silhouette inside design box
+            p.rect(2.5, 6.5, 21.5, 17.5, 0.8);
+            p.poly(&[[3.5, 16.5], [8.5, 7.5], [13.5, 16.5], [18.5, 7.5], [20.5, 16.5]]);
+            p.line([3.5, 7.5], [20.5, 7.5]);
+        }
+        "soft_pneumatic_actuator" => {
+            // curved bellows bending finger
+            p.arc([14.0, 18.0], 9.0, 180.0, 320.0);
+            p.arc([14.0, 18.0], 5.5, 180.0, 320.0);
+            p.line([5.0, 18.0], [8.5, 18.0]);
+            p.arrow([2.0, 20.5], [6.5, 18.0], 1.5);
+        }
+        "soft_nitinol_stent" => {
+            // self-expanding diamond-mesh vascular stent
+            p.poly(&[[3.0, 8.0], [7.5, 16.0], [12.0, 8.0], [16.5, 16.0], [21.0, 8.0]]);
+            p.poly(&[[3.0, 16.0], [7.5, 8.0], [12.0, 16.0], [16.5, 8.0], [21.0, 16.0]]);
+            p.line([3.0, 5.5], [21.0, 5.5]);
+            p.line([3.0, 18.5], [21.0, 18.5]);
         }
         _ => return false,
     }

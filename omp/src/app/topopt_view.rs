@@ -1,0 +1,2937 @@
+//! Interactive Topology & Pareto Morph Inspector (`TopOptInspectorView`).
+//!
+//! Designed to embed cleanly as a tab or panel inside [`super::opt_view::DesignSpaceView`] and
+//! [`super::results::ResultsView`] whenever an [`omp::topopt::TopOptStudyResult`] is present.
+//!
+//! # Layout
+//! * **Top KPI & Telemetry Strip:** problem summary, evaluation & Pareto counts, lights-out
+//!   rebuild reliability badge, generic baseline-vs-best objective deltas, optional Tier-3 UQ
+//!   reliability badge, and stage cascade funnel summary.
+//! * **Left Pane (~52% width):** live 2D topology morph viewport rendering the selected
+//!   candidate's [`TopologySnapshot`] scalar heatmap (`primary_field` or any key in
+//!   `overlay_fields`) with a vertical color-bar legend, region-colored [`ContourPoly`] overlays,
+//!   physical coordinate hover probe, scale bar, and morph timeline scrubber with Play/Pause
+//!   playback.
+//! * **Right Pane (~48% width):** synchronized multi-objective decision dashboard combining an
+//!   interactive Pareto scatter plot (click any candidate to update the morph viewport), a
+//!   convergence history plot with dashed baseline reference line, active/binding constraint
+//!   margin bars sorted most-binding first, and an export / high-fidelity verification action bar.
+
+use super::icons;
+use super::theme;
+use super::viewkit::{self, fmt2, fmt_length, fmt_time, fmt_unit, nice_length};
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Vec2, epaint::PathShape,
+};
+use egui_plot::{Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points};
+use omp::topopt::{
+    ConstraintMargin, ContourPoly, SurfaceMeshPreview, ToleranceUqReport, TopOptCandidate,
+    TopOptStudyResult, TopologySnapshot,
+};
+
+/// User actions emitted from the Topology & Pareto Morph Inspector action bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopOptViewAction {
+    /// Export the selected candidate's 2D contour geometry to DXF.
+    ExportDxf(usize),
+    /// Export the selected candidate's 3D/extruded surface mesh to STL.
+    ExportStl(usize),
+    /// Export the selected candidate's multiphysics field snapshot to VTU.
+    ExportVtu(usize),
+    /// Launch a full high-fidelity verification solve for the selected candidate.
+    RunHighFidelity(usize),
+}
+
+/// Color ramp selection for 2D scalar field heatmaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ColorRamp {
+    /// Automatically selects Coolwarm for signed / temperature / margin fields, Plasma for
+    /// magnitude fields (stress, flux density, velocity), and Viridis otherwise.
+    #[default]
+    Auto,
+    Viridis,
+    Plasma,
+    Coolwarm,
+}
+
+impl ColorRamp {
+    const ALL: [ColorRamp; 4] = [
+        ColorRamp::Auto,
+        ColorRamp::Viridis,
+        ColorRamp::Plasma,
+        ColorRamp::Coolwarm,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ColorRamp::Auto => "Auto",
+            ColorRamp::Viridis => "Viridis",
+            ColorRamp::Plasma => "Plasma",
+            ColorRamp::Coolwarm => "Coolwarm",
+        }
+    }
+
+    fn resolve(self, field_key: &str) -> ResolvedRamp {
+        match self {
+            ColorRamp::Viridis => ResolvedRamp::Viridis,
+            ColorRamp::Plasma => ResolvedRamp::Plasma,
+            ColorRamp::Coolwarm => ResolvedRamp::Coolwarm,
+            ColorRamp::Auto => auto_ramp_for_field(field_key),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ResolvedRamp {
+    Viridis,
+    Plasma,
+    Coolwarm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TexCacheKey {
+    study_ptr: usize,
+    cand_idx: usize,
+    cand_id: usize,
+    overlay_key: String,
+    ramp: ResolvedRamp,
+    nx: usize,
+    ny: usize,
+    len: usize,
+    first_bits: u64,
+    last_bits: u64,
+}
+
+struct SnapshotTexCache {
+    key: TexCacheKey,
+    tex: TextureHandle,
+    lo: f64,
+    hi: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeshBoundsKey {
+    study_ptr: usize,
+    cand_idx: usize,
+    cand_id: usize,
+    n_verts: usize,
+    n_tris: usize,
+    first_bits: [u32; 3],
+    last_bits: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeshBoundsCache {
+    key: MeshBoundsKey,
+    center: [f32; 3],
+    radius: f32,
+}
+
+const DEFAULT_YAW: f32 = 0.65;
+const DEFAULT_PITCH: f32 = 0.42;
+const DEFAULT_ZOOM: f32 = 1.0;
+
+/// Interactive Topology & Pareto Morph Inspector.
+pub struct TopOptInspectorView {
+    /// Currently selected candidate index into `study.candidates`.
+    pub selected_idx: Option<usize>,
+    /// True while morph timeline playback is advancing.
+    pub playing: bool,
+    /// Morph animation playback rate in frames (candidates) per second.
+    pub play_fps: f32,
+    /// Last egui input time `[s]` at which playback stepped to the next candidate.
+    pub last_step_t: f64,
+    /// `"Primary"` or any key from `snapshot.overlay_fields`.
+    pub overlay_mode: String,
+    /// Draw extracted 2D region contours over the scalar field.
+    pub show_contours: bool,
+    /// Show infeasible candidates in the Pareto scatter plot.
+    pub show_infeasible: bool,
+    /// Restrict timeline scrubbing / playback to Pareto-optimal candidates only.
+    pub show_only_pareto: bool,
+    /// Objective index plotted on the Pareto scatter X axis.
+    pub x_obj: usize,
+    /// Objective index plotted on the Pareto scatter Y axis.
+    pub y_obj: usize,
+    /// Display interactive 3D surface mesh when `snapshot.mesh_3d` is available.
+    pub view_3d: bool,
+    /// 3D orbit camera azimuth angle [rad].
+    pub yaw: f32,
+    /// 3D orbit camera elevation angle [rad].
+    pub pitch: f32,
+    /// 3D orbit camera zoom factor.
+    pub zoom: f32,
+    /// Overlay subtle triangle wireframe strokes in 3D view.
+    pub show_wireframe: bool,
+    /// Wrap playback to the first candidate after reaching the end.
+    looping: bool,
+    /// Color ramp override for the 2D scalar field viewport.
+    ramp: ColorRamp,
+    /// One-shot plot bounds reset triggered by `reset_views`.
+    reset_plots: bool,
+    /// Pointer of the last rendered study for automatic state synchronization on case/study switch.
+    last_study_ptr: usize,
+    /// Cached GPU texture for the currently displayed snapshot field.
+    tex_cache: Option<SnapshotTexCache>,
+    /// Cached bounding sphere for the active candidate's 3D preview mesh.
+    mesh_bounds_cache: Option<MeshBoundsCache>,
+    /// Reusable vertex projection scratch buffer `[screen_x, screen_y, z_cam]`.
+    proj_verts: Vec<[f32; 3]>,
+    /// Reusable depth-sorted triangle buffer `(z_cam, tri_idx, shaded_color)`.
+    tri_order: Vec<(f32, usize, Color32)>,
+}
+
+impl Default for TopOptInspectorView {
+    fn default() -> Self {
+        Self {
+            selected_idx: None,
+            playing: false,
+            play_fps: 4.0,
+            last_step_t: 0.0,
+            overlay_mode: "Primary".to_string(),
+            show_contours: true,
+            show_infeasible: true,
+            show_only_pareto: false,
+            x_obj: 0,
+            y_obj: 1,
+            view_3d: false,
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            zoom: DEFAULT_ZOOM,
+            show_wireframe: false,
+            looping: true,
+            ramp: ColorRamp::Auto,
+            reset_plots: false,
+            last_study_ptr: 0,
+            tex_cache: None,
+            mesh_bounds_cache: None,
+            proj_verts: Vec::new(),
+            tri_order: Vec::new(),
+        }
+    }
+}
+
+impl TopOptInspectorView {
+    /// Resets the bounds of the Pareto and convergence plots (and the 3D orbit camera) back to defaults.
+    pub fn reset_views(&mut self) {
+        self.reset_plots = true;
+        self.yaw = DEFAULT_YAW;
+        self.pitch = DEFAULT_PITCH;
+        self.zoom = DEFAULT_ZOOM;
+    }
+
+    /// Synchronizes selection, 2D/3D view mode, and axis state when a new [`TopOptStudyResult`] is loaded.
+    pub fn sync_study(&mut self, study: Option<&TopOptStudyResult>) {
+        self.playing = false;
+        self.last_step_t = 0.0;
+        self.tex_cache = None;
+        self.mesh_bounds_cache = None;
+        self.overlay_mode = "Primary".to_string();
+        self.yaw = DEFAULT_YAW;
+        self.pitch = DEFAULT_PITCH;
+        self.zoom = DEFAULT_ZOOM;
+        let Some(study) = study else {
+            self.selected_idx = None;
+            self.view_3d = false;
+            self.last_study_ptr = 0;
+            return;
+        };
+        self.last_study_ptr = study as *const TopOptStudyResult as usize;
+        self.selected_idx = default_candidate_index(study);
+        self.view_3d = study_prefers_3d(study, self.selected_idx);
+        self.x_obj = 0;
+        self.y_obj = if study.objective_specs.len() >= 2 { 1 } else { 0 };
+        self.reset_plots = true;
+    }
+
+    /// Stops morph timeline playback (e.g. when leaving the Results view).
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    /// Renders the interactive Topology & Pareto Morph Inspector.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+    ) -> Option<TopOptViewAction> {
+        let study_ptr = study as *const TopOptStudyResult as usize;
+        if self.last_study_ptr != study_ptr {
+            self.sync_study(Some(study));
+        }
+        if study.candidates.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(
+                        "No topology optimization candidates recorded yet — run a TopOpt study to inspect morph evolution.",
+                    )
+                    .weak(),
+                );
+            });
+            return None;
+        }
+
+        // Clamp / initialize selected candidate index safely.
+        let n_cands = study.candidates.len();
+        let sel_idx = match self.selected_idx {
+            Some(i) if i < n_cands => i,
+            _ => default_candidate_index(study).unwrap_or(n_cands - 1),
+        };
+        self.selected_idx = Some(sel_idx);
+
+        let n_obj = study.objective_specs.len();
+        if n_obj == 0 {
+            self.x_obj = 0;
+            self.y_obj = 0;
+        } else if n_obj == 1 {
+            self.x_obj = 0;
+            // Index 1 serves as a synthetic "Max violation" axis for single-objective studies.
+            self.y_obj = self.y_obj.min(1);
+        } else {
+            self.x_obj = self.x_obj.min(n_obj - 1);
+            self.y_obj = self.y_obj.min(n_obj - 1);
+        }
+
+        // Handle Spacebar toggle and playback stepping before painting so both panes stay in sync.
+        let seq = self.timeline_sequence(study);
+        if seq.len() < 2 {
+            self.playing = false;
+        }
+        if viewkit::playback_space_pressed(ui) && seq.len() >= 2 {
+            self.playing = !self.playing;
+            self.last_step_t = ui.input(|i| i.time);
+        }
+        if self.playing && seq.len() >= 2 {
+            let now = ui.input(|i| i.time);
+            let fps = self.play_fps.clamp(0.5, 30.0) as f64;
+            let dt = 1.0 / fps;
+            if self.last_step_t <= 0.0 || now < self.last_step_t {
+                self.last_step_t = now;
+            } else if now - self.last_step_t >= dt {
+                let cur_pos = seq
+                    .iter()
+                    .position(|&idx| idx == sel_idx)
+                    .unwrap_or(0);
+                let next_pos = if cur_pos + 1 < seq.len() {
+                    cur_pos + 1
+                } else if self.looping {
+                    0
+                } else {
+                    self.playing = false;
+                    cur_pos
+                };
+                self.selected_idx = Some(seq[next_pos]);
+                self.last_step_t = now;
+            }
+            if self.playing {
+                let rem = (dt - (now - self.last_step_t)).clamp(0.016, 0.25);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(rem));
+            }
+        }
+
+        let active_idx = self.selected_idx.unwrap_or(0).min(n_cands - 1);
+
+        // 1. Top KPI & Telemetry Strip.
+        self.show_kpi_strip(ui, study);
+        ui.add_space(6.0);
+
+        // 2. Responsive 2-Pane Split (~52% Left Viewport | ~48% Right Dashboard).
+        let mut action: Option<TopOptViewAction> = None;
+        let avail = ui.available_size();
+        let gap = 10.0_f32;
+        if avail.x >= 680.0 {
+            let left_w = ((avail.x - gap) * 0.52).max(280.0);
+            let right_w = (avail.x - gap - left_w).max(260.0);
+            let pane_h = avail.y.max(420.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, pane_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        self.show_left_morph_pane(ui, study, active_idx, &seq);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, pane_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        action = self.show_right_dashboard_pane(ui, study, active_idx);
+                    },
+                );
+            });
+        } else {
+            // Narrow-window fallback: stack vertically inside a scroll area.
+            egui::ScrollArea::vertical()
+                .id_salt("topopt_narrow_scroll")
+                .show(ui, |ui| {
+                    self.show_left_morph_pane(ui, study, active_idx, &seq);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    action = self.show_right_dashboard_pane(ui, study, active_idx);
+                });
+        }
+
+        self.reset_plots = false;
+        action
+    }
+
+    fn timeline_sequence(&self, study: &TopOptStudyResult) -> Vec<usize> {
+        if self.show_only_pareto && !study.pareto_indices.is_empty() {
+            study
+                .pareto_indices
+                .iter()
+                .copied()
+                .filter(|&i| i < study.candidates.len())
+                .collect()
+        } else {
+            (0..study.candidates.len()).collect()
+        }
+    }
+
+    // =========================================================================
+    // Top KPI & Telemetry Strip
+    // =========================================================================
+
+    fn show_kpi_strip(&self, ui: &mut egui::Ui, study: &TopOptStudyResult) {
+        let dark = ui.visuals().dark_mode;
+        let fill = theme::card_fill(dark, false);
+        let stroke = theme::card_stroke(dark);
+
+        let n_total = study.total_evals.max(study.candidates.len());
+        let n_feas = study.candidates.iter().filter(|c| c.feasible).count();
+        let n_pareto = study.pareto_indices.len();
+        let rebuild_pct = if n_total > 0 {
+            100.0 * (study.rebuild_success_count.min(n_total) as f64) / (n_total as f64)
+        } else {
+            0.0
+        };
+        let rebuild_col = if rebuild_pct >= 99.95 {
+            theme::success(dark)
+        } else if rebuild_pct >= 95.0 {
+            theme::warn(dark)
+        } else {
+            theme::error(dark)
+        };
+
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let title = if study.problem_name.trim().is_empty() {
+                        "Topology Optimization Study"
+                    } else {
+                        study.problem_name.as_str()
+                    };
+                    ui.label(RichText::new(title).strong());
+                    ui.separator();
+
+                    // Evaluations, feasible count, Pareto count.
+                    let wall_suffix = if study.total_elapsed_ms > 0.0 {
+                        format!(" ({})", fmt_time(study.total_elapsed_ms * 1e-3))
+                    } else {
+                        String::new()
+                    };
+                    kpi_pill(
+                        ui,
+                        dark,
+                        &format!("Evals: {n_total}{wall_suffix}"),
+                        None,
+                        "Total cascade evaluations completed and elapsed wall-clock time",
+                    );
+                    kpi_pill(
+                        ui,
+                        dark,
+                        &format!("Feasible: {n_feas} / {}", study.candidates.len()),
+                        Some(if n_feas > 0 {
+                            theme::success(dark)
+                        } else {
+                            theme::warn(dark)
+                        }),
+                        "Candidates satisfying all physics and manufacturing constraints",
+                    );
+                    kpi_pill(
+                        ui,
+                        dark,
+                        &format!("Pareto: {n_pareto}"),
+                        Some(theme::subassembly(dark)),
+                        "Non-dominated feasible designs on the Pareto frontier",
+                    );
+
+                    // Lights-Out Rebuild Reliability badge.
+                    let rebuild_txt = format!(
+                        "Exact builds: {} / {} ({}%)",
+                        study.rebuild_success_count,
+                        n_total,
+                        fmt2(rebuild_pct)
+                    );
+                    kpi_pill(
+                        ui,
+                        dark,
+                        &rebuild_txt,
+                        Some(rebuild_col),
+                        "Lights-out geometry rebuild reliability across evaluated designs (Stage 0 exact_build)",
+                    );
+
+                    // Baseline-vs-Best objective delta pill (generic over study.objective_specs).
+                    if let (Some(base), Some(best)) = (
+                        study.baseline_candidate.as_ref(),
+                        study
+                            .best_feasible_index
+                            .and_then(|i| study.candidates.get(i)),
+                    ) {
+                        let deltas = format_study_deltas(study, base, best);
+                        if !deltas.is_empty() {
+                            let all_improved = deltas.iter().all(|d| d.improved != Some(false));
+                            let any_improved = deltas.iter().any(|d| d.improved == Some(true));
+                            let col = if any_improved && all_improved {
+                                theme::success(dark)
+                            } else if any_improved {
+                                theme::info(dark)
+                            } else {
+                                theme::warn(dark)
+                            };
+                            let combined = deltas
+                                .iter()
+                                .map(|d| d.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("  |  ");
+                            kpi_pill(
+                                ui,
+                                dark,
+                                &combined,
+                                Some(col),
+                                "Baseline vs best feasible design delta across study objectives",
+                            );
+                        }
+                    }
+
+                    // Optional Tier-3 Manufacturing Tolerance UQ badge.
+                    if let Some(uq) = &study.uq_report {
+                        let uq_col = if uq.feasible_rate >= 0.95 {
+                            theme::success(dark)
+                        } else if uq.feasible_rate >= 0.80 {
+                            theme::warn(dark)
+                        } else {
+                            theme::error(dark)
+                        };
+                        let uq_txt = format!(
+                            "UQ P_feas = {}%, β = {}",
+                            fmt2(uq.feasible_rate * 100.0),
+                            fmt2(uq.reliability_beta)
+                        );
+                        let tip = format_uq_tooltip(study, uq);
+                        kpi_pill(ui, dark, &uq_txt, Some(uq_col), &tip);
+                    }
+                });
+
+                // Stage cascade funnel summary strip.
+                if !study.stage_eval_counts.is_empty() {
+                    ui.add_space(4.0);
+                    let funnel = format_stage_cascade_funnel(
+                        &study.stage_eval_counts,
+                        &study.stage_pass_counts,
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Cascade funnel:").small().strong().weak());
+                        ui.label(RichText::new(funnel).small().weak());
+                    });
+                }
+            });
+    }
+
+    // =========================================================================
+    // Left Pane (~52%): Live 2D Topology Morph Viewport + Timeline Scrubber
+    // =========================================================================
+
+    fn show_left_morph_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+        seq: &[usize],
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let cand = &study.candidates[active_idx];
+        let is_pareto = study.pareto_indices.contains(&active_idx);
+        let has_mesh_3d = cand
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.mesh_3d.as_ref())
+            .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty());
+        let active_3d = has_mesh_3d && self.view_3d;
+
+        // Viewport toolbar: [3D Geometry | 2D Slice] toggle (when 3D mesh exists), view controls, candidate badge.
+        ui.horizontal_wrapped(|ui| {
+            if has_mesh_3d {
+                ui.selectable_value(&mut self.view_3d, true, "3D Geometry")
+                    .on_hover_text("Interactive 3D shaded orbit view of the optimized surface mesh");
+                ui.selectable_value(&mut self.view_3d, false, "2D Slice")
+                    .on_hover_text("2D scalar field slice and extracted contour preview");
+                ui.separator();
+            }
+
+            if active_3d {
+                ui.checkbox(&mut self.show_wireframe, "Wireframe")
+                    .on_hover_text("Overlay triangle edges on the 3D surface mesh");
+                if ui
+                    .button("Reset Cam")
+                    .on_hover_text("Reset 3D orbit orientation and zoom")
+                    .clicked()
+                {
+                    self.yaw = DEFAULT_YAW;
+                    self.pitch = DEFAULT_PITCH;
+                    self.zoom = DEFAULT_ZOOM;
+                }
+            } else {
+                ui.label(RichText::new("Field:").small().weak());
+                let snap_primary_label = cand
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.primary_label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Primary");
+                let selected_overlay_text = if self.overlay_mode == "Primary" {
+                    format!("Primary ({snap_primary_label})")
+                } else {
+                    self.overlay_mode.clone()
+                };
+
+                // Collect all overlay keys available on the selected candidate (sorted alphabetically
+                // via BTreeMap) so switching candidates preserves selection smoothly.
+                let overlay_keys: Vec<String> = cand
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.overlay_fields.keys().cloned().collect())
+                    .unwrap_or_default();
+
+                egui::ComboBox::from_id_salt("topopt_overlay_mode")
+                    .selected_text(selected_overlay_text)
+                    .width(165.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.overlay_mode,
+                            "Primary".to_string(),
+                            format!("Primary ({snap_primary_label})"),
+                        );
+                        for k in &overlay_keys {
+                            ui.selectable_value(&mut self.overlay_mode, k.clone(), k);
+                        }
+                    });
+
+                ui.label(RichText::new("Ramp:").small().weak());
+                egui::ComboBox::from_id_salt("topopt_color_ramp")
+                    .selected_text(self.ramp.label())
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        for r in ColorRamp::ALL {
+                            ui.selectable_value(&mut self.ramp, r, r.label());
+                        }
+                    });
+
+                ui.checkbox(&mut self.show_contours, "Contours")
+                    .on_hover_text(
+                        "Overlay extracted 2D region contours color-coded by material/region",
+                    );
+            }
+
+            ui.separator();
+            ui.label(RichText::new(format!("#{}", cand.id)).strong());
+            if cand.feasible {
+                ui.colored_label(theme::success(dark), RichText::new("Feasible").small());
+            } else {
+                ui.colored_label(
+                    theme::error(dark),
+                    RichText::new(format!("Viol {}", fmt2(cand.max_violation))).small(),
+                );
+            }
+            if is_pareto {
+                ui.colored_label(theme::subassembly(dark), RichText::new("★ Pareto").small());
+            }
+            ui.label(
+                RichText::new(format!("Stage {}", cand.highest_stage_reached))
+                    .small()
+                    .weak(),
+            );
+        });
+
+        ui.add_space(4.0);
+
+        // Main Topology Morph Canvas (3D Orbit Mesh or 2D Scalar/Contour Viewport).
+        let timeline_reserve = 74.0_f32;
+        let canvas_h = (ui.available_height() - timeline_reserve).max(240.0);
+        let canvas_w = ui.available_width().max(240.0);
+        let sense = if active_3d {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), sense);
+
+        if active_3d
+            && let Some(snap) = cand.snapshot.as_ref()
+            && let Some(mesh) = snap.mesh_3d.as_ref()
+        {
+            self.paint_topology_3d_canvas(ui, study, active_idx, cand, snap, mesh, rect, &resp);
+        } else {
+            self.paint_topology_canvas(ui, study, active_idx, cand, rect, &resp);
+        }
+
+        ui.add_space(6.0);
+
+        // Bottom Morph Timeline Scrubber & Playback Bar.
+        self.show_timeline_bar(ui, study, active_idx, seq);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_topology_3d_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        cand_idx: usize,
+        cand: &TopOptCandidate,
+        snap: &TopologySnapshot,
+        mesh: &SurfaceMeshPreview,
+        rect: Rect,
+        resp: &egui::Response,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let (bg, tc, wall) = viewkit::theme(dark);
+        let painter = ui.painter_at(rect);
+
+        // Orbit with primary mouse drag, zoom with scroll wheel or +/-, double-click to reset.
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            let delta = resp.drag_delta();
+            self.yaw += delta.x * 0.01;
+            self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.45, 1.45);
+        }
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y + (i.zoom_delta() - 1.0) * 200.0);
+            if scroll_y.abs() > 0.0 {
+                let factor = (1.0 + scroll_y * 0.002).clamp(0.5, 2.0);
+                self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
+            }
+            if !ui.ctx().egui_wants_keyboard_input() {
+                if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                    self.zoom = (self.zoom * 1.12).clamp(0.25, 6.0);
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Minus)) {
+                    self.zoom = (self.zoom / 1.12).clamp(0.25, 6.0);
+                }
+            }
+        }
+        if resp.double_clicked() {
+            self.yaw = DEFAULT_YAW;
+            self.pitch = DEFAULT_PITCH;
+            self.zoom = DEFAULT_ZOOM;
+        }
+
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, wall.gamma_multiply(0.35)),
+            StrokeKind::Inside,
+        );
+
+        let nv = mesh.verts.len();
+        let nt = mesh.tris.len();
+        if nv == 0 || nt == 0 {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "3D surface mesh is empty for this candidate",
+                FontId::proportional(12.5),
+                ui.visuals().weak_text_color(),
+            );
+            return;
+        }
+
+        // Cache mesh bounding sphere across frames so orbiting does zero redundant scans.
+        let first_v = mesh.verts[0];
+        let last_v = mesh.verts[nv - 1];
+        let bkey = MeshBoundsKey {
+            study_ptr: study as *const TopOptStudyResult as usize,
+            cand_idx,
+            cand_id: cand.id,
+            n_verts: nv,
+            n_tris: nt,
+            first_bits: [first_v[0].to_bits(), first_v[1].to_bits(), first_v[2].to_bits()],
+            last_bits: [last_v[0].to_bits(), last_v[1].to_bits(), last_v[2].to_bits()],
+        };
+        let (center, radius) = match self.mesh_bounds_cache {
+            Some(c) if c.key == bkey => (c.center, c.radius),
+            _ => {
+                let (center, radius) = compute_mesh_bounds(&mesh.verts);
+                self.mesh_bounds_cache = Some(MeshBoundsCache {
+                    key: bkey,
+                    center,
+                    radius,
+                });
+                (center, radius)
+            }
+        };
+
+        let cam = OrbitCam3D {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            zoom: self.zoom,
+        };
+        let draw_rect = rect.shrink2(Vec2::new(12.0, 22.0));
+
+        // Project all vertices once into reusable scratch buffer.
+        self.proj_verts.clear();
+        self.proj_verts.reserve(nv);
+        for &v in &mesh.verts {
+            self.proj_verts
+                .push(project_point_3d(v, center, radius, &cam, draw_rect));
+        }
+
+        // Shade and collect visible triangles for painter's-algorithm depth sort.
+        self.tri_order.clear();
+        self.tri_order.reserve(nt);
+        for (ti, tri) in mesh.tris.iter().enumerate() {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let v0 = mesh.verts[i0];
+            let v1 = mesh.verts[i1];
+            let v2 = mesh.verts[i2];
+            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            let n = cross3_f32(e1, e2);
+            if dot3_f32(n, n) <= 1e-24 {
+                continue;
+            }
+            let p0 = self.proj_verts[i0];
+            let p1 = self.proj_verts[i1];
+            let p2 = self.proj_verts[i2];
+            if !p0[0].is_finite() || !p1[0].is_finite() || !p2[0].is_finite() {
+                continue;
+            }
+            let z_cam = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+            let col = shade_triangle_3d(n, mesh.color, &cam);
+            self.tri_order.push((z_cam, ti, col));
+        }
+
+        // Sort farthest first (smaller z_cam) to closest last (larger z_cam).
+        self.tri_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let clip_painter = ui.painter_at(rect.shrink(1.0));
+        if self.show_wireframe && self.tri_order.len() <= 8_000 {
+            let wire_col = if dark {
+                Color32::from_rgba_unmultiplied(18, 22, 30, 125)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 30, 42, 115)
+            };
+            let wire = Stroke::new(0.65, wire_col);
+            for &(_, ti, col) in &self.tri_order {
+                let tri = mesh.tris[ti];
+                let p0 = self.proj_verts[tri[0] as usize];
+                let p1 = self.proj_verts[tri[1] as usize];
+                let p2 = self.proj_verts[tri[2] as usize];
+                clip_painter.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(p0[0], p0[1]),
+                        Pos2::new(p1[0], p1[1]),
+                        Pos2::new(p2[0], p2[1]),
+                    ],
+                    col,
+                    wire,
+                ));
+            }
+        } else {
+            // Single-batch egui::Mesh keeps 5k-20k+ triangles at smooth 60 FPS with zero seams.
+            let mut egui_mesh = egui::Mesh::default();
+            egui_mesh.vertices.reserve(self.tri_order.len() * 3);
+            egui_mesh.indices.reserve(self.tri_order.len() * 3);
+            for &(_, ti, col) in &self.tri_order {
+                let tri = mesh.tris[ti];
+                let p0 = self.proj_verts[tri[0] as usize];
+                let p1 = self.proj_verts[tri[1] as usize];
+                let p2 = self.proj_verts[tri[2] as usize];
+                let base = egui_mesh.vertices.len() as u32;
+                egui_mesh.colored_vertex(Pos2::new(p0[0], p0[1]), col);
+                egui_mesh.colored_vertex(Pos2::new(p1[0], p1[1]), col);
+                egui_mesh.colored_vertex(Pos2::new(p2[0], p2[1]), col);
+                egui_mesh.add_triangle(base, base + 1, base + 2);
+            }
+            clip_painter.add(Shape::mesh(egui_mesh));
+
+            if self.show_wireframe {
+                let wire_col = if dark {
+                    Color32::from_rgba_unmultiplied(18, 22, 30, 75)
+                } else {
+                    Color32::from_rgba_unmultiplied(24, 30, 42, 70)
+                };
+                let wire = Stroke::new(0.5, wire_col);
+                let (_, _, eye_dir) = cam.basis();
+                for &(_, ti, _) in &self.tri_order {
+                    let tri = mesh.tris[ti];
+                    let v0 = mesh.verts[tri[0] as usize];
+                    let v1 = mesh.verts[tri[1] as usize];
+                    let v2 = mesh.verts[tri[2] as usize];
+                    let n = cross3_f32(
+                        [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]],
+                        [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]],
+                    );
+                    if dot3_f32(n, eye_dir) >= 0.0 {
+                        let p0 = self.proj_verts[tri[0] as usize];
+                        let p1 = self.proj_verts[tri[1] as usize];
+                        let p2 = self.proj_verts[tri[2] as usize];
+                        let a = Pos2::new(p0[0], p0[1]);
+                        let b = Pos2::new(p1[0], p1[1]);
+                        let c = Pos2::new(p2[0], p2[1]);
+                        clip_painter.line_segment([a, b], wire);
+                        clip_painter.line_segment([b, c], wire);
+                        clip_painter.line_segment([c, a], wire);
+                    }
+                }
+            }
+        }
+
+        // Top-left label & vertex/triangle count readout.
+        let title = if !mesh.label.trim().is_empty() {
+            mesh.label.as_str()
+        } else if !snap.primary_label.trim().is_empty() {
+            snap.primary_label.as_str()
+        } else {
+            "3D Surface Mesh"
+        };
+        painter.text(
+            Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
+            Align2::LEFT_TOP,
+            format!("{title}  ({nv} verts · {nt} tris)"),
+            FontId::proportional(11.5),
+            tc.gamma_multiply(0.9),
+        );
+
+        // Generic tri-axis orientation gizmo in the bottom-left corner.
+        paint_tri_axis_gizmo(
+            &painter,
+            Pos2::new(rect.left() + 36.0, rect.bottom() - 36.0),
+            21.0,
+            &cam,
+            dark,
+        );
+
+        // Bottom-right summary metrics and compact orbit hint.
+        let mut bottom_parts: Vec<String> = snap
+            .summary_metrics
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{k}: {}", fmt2(*v)))
+            .collect();
+        bottom_parts.push("Drag: orbit · Scroll/±: zoom".to_string());
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.bottom() - 12.0),
+            Align2::RIGHT_CENTER,
+            bottom_parts.join(" · "),
+            FontId::proportional(10.5),
+            ui.visuals().weak_text_color(),
+        );
+    }
+
+    fn paint_topology_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        cand_idx: usize,
+        cand: &TopOptCandidate,
+        rect: Rect,
+        resp: &egui::Response,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let (bg, tc, wall) = viewkit::theme(dark);
+        let painter = ui.painter_at(rect);
+
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, wall.gamma_multiply(0.35)),
+            StrokeKind::Inside,
+        );
+
+        let Some(snap) = cand.snapshot.as_ref() else {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                format!(
+                    "No 2D topology snapshot stored for Candidate #{}\n(short-circuited at Stage {} or snapshots disabled)",
+                    cand.id, cand.highest_stage_reached
+                ),
+                FontId::proportional(12.5),
+                ui.visuals().weak_text_color(),
+            );
+            return;
+        };
+
+        // Resolve which scalar field to display (overlay key or primary fallback).
+        let (active_key, active_label, active_field, fallback_note): (&str, &str, &[f64], bool) =
+            if self.overlay_mode != "Primary" {
+                if let Some(ov) = snap.overlay_fields.get(&self.overlay_mode) {
+                    (
+                        self.overlay_mode.as_str(),
+                        self.overlay_mode.as_str(),
+                        ov.as_slice(),
+                        false,
+                    )
+                } else {
+                    let lbl = if snap.primary_label.is_empty() {
+                        "Primary"
+                    } else {
+                        snap.primary_label.as_str()
+                    };
+                    ("Primary", lbl, snap.primary_field.as_slice(), true)
+                }
+            } else {
+                let lbl = if snap.primary_label.is_empty() {
+                    "Primary"
+                } else {
+                    snap.primary_label.as_str()
+                };
+                ("Primary", lbl, snap.primary_field.as_slice(), false)
+            };
+
+        let nx = snap.grid_nx;
+        let ny = snap.grid_ny;
+        let has_grid = nx >= 2 && ny >= 2 && active_field.len() == nx * ny;
+        let resolved_ramp = self.ramp.resolve(active_label);
+
+        // Compute world bounding box (preferring snap.bbox_2d, falling back to contour extents).
+        let (bmin, bmax) = effective_bbox(snap);
+        let wx = (bmax[0] - bmin[0]).abs().max(1e-9);
+        let wy = (bmax[1] - bmin[1]).abs().max(1e-9);
+
+        let pad_l = 16.0_f32;
+        let pad_r = if has_grid { 84.0_f32 } else { 16.0_f32 };
+        let pad_t = 28.0_f32;
+        let pad_b = 30.0_f32;
+        let avail_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+            Pos2::new(
+                (rect.right() - pad_r).max(rect.left() + pad_l + 20.0),
+                (rect.bottom() - pad_b).max(rect.top() + pad_t + 20.0),
+            ),
+        );
+
+        let scale = ((avail_rect.width() as f64) / wx)
+            .min((avail_rect.height() as f64) / wy)
+            .max(1e-9);
+        let draw_w = (wx * scale) as f32;
+        let draw_h = (wy * scale) as f32;
+        let draw_rect = Rect::from_center_size(avail_rect.center(), Vec2::new(draw_w, draw_h));
+
+        let world_to_screen = |x: f64, y: f64| -> Pos2 {
+            let u = ((x - bmin[0]) / wx) as f32;
+            let v = ((y - bmin[1]) / wy) as f32;
+            Pos2::new(
+                draw_rect.left() + u * draw_rect.width(),
+                draw_rect.bottom() - v * draw_rect.height(),
+            )
+        };
+
+        // 1. Render scalar field heatmap via cached TextureHandle.
+        let mut field_range: Option<(f64, f64)> = None;
+        if has_grid {
+            let key = TexCacheKey {
+                study_ptr: study as *const TopOptStudyResult as usize,
+                cand_idx,
+                cand_id: cand.id,
+                overlay_key: active_key.to_string(),
+                ramp: resolved_ramp,
+                nx,
+                ny,
+                len: active_field.len(),
+                first_bits: active_field.first().copied().unwrap_or(0.0).to_bits(),
+                last_bits: active_field.last().copied().unwrap_or(0.0).to_bits(),
+            };
+            let need_rebuild = self
+                .tex_cache
+                .as_ref()
+                .is_none_or(|c| c.key != key);
+            if need_rebuild {
+                let (lo, hi) = field_min_max(active_field);
+                let span = (hi - lo).abs();
+                let mut rgba = vec![0u8; nx * ny * 4];
+                for j in 0..ny {
+                    // Snapshot row j=0 is y_min (bottom); ColorImage row 0 is top.
+                    let img_row = ny - 1 - j;
+                    for i in 0..nx {
+                        let v = active_field[j * nx + i];
+                        let off = (img_row * nx + i) * 4;
+                        if v.is_finite() {
+                            let t = if span > 1e-15 {
+                                ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.5
+                            };
+                            let c = sample_ramp(resolved_ramp, t);
+                            rgba[off] = c.r();
+                            rgba[off + 1] = c.g();
+                            rgba[off + 2] = c.b();
+                            rgba[off + 3] = 255;
+                        } else {
+                            rgba[off] = 0;
+                            rgba[off + 1] = 0;
+                            rgba[off + 2] = 0;
+                            rgba[off + 3] = 0;
+                        }
+                    }
+                }
+                let ci = ColorImage::from_rgba_unmultiplied([nx, ny], &rgba);
+                let tex = ui.ctx().load_texture(
+                    "omp_topopt_morph_field",
+                    ci,
+                    TextureOptions::LINEAR,
+                );
+                self.tex_cache = Some(SnapshotTexCache { key, tex, lo, hi });
+            }
+
+            if let Some(cache) = &self.tex_cache {
+                field_range = Some((cache.lo, cache.hi));
+                painter.image(
+                    cache.tex.id(),
+                    draw_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    draw_rect,
+                    0.0,
+                    Stroke::new(1.0, wall.gamma_multiply(0.45)),
+                    StrokeKind::Outside,
+                );
+            }
+        } else {
+            // Subtle frame around contour-only geometry.
+            painter.rect_stroke(
+                draw_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0, wall.gamma_multiply(0.3)),
+                StrokeKind::Outside,
+            );
+        }
+
+        // 2. Overlay smooth extracted 2D contours color-coded by region name.
+        if self.show_contours && !snap.contours.is_empty() {
+            let clip_painter = ui.painter_at(draw_rect.expand(2.0));
+            for poly in &snap.contours {
+                paint_contour_poly(&clip_painter, poly, has_grid, dark, &world_to_screen);
+            }
+        }
+
+        // 3. Vertical colorbar legend on the right edge when a scalar field is drawn.
+        if let Some((lo, hi)) = field_range {
+            let span = (hi - lo).abs();
+            viewkit::legend(
+                &painter,
+                rect,
+                active_label,
+                lo as f32,
+                hi as f32,
+                tc,
+                &|v| {
+                    let t = if span > 1e-15 {
+                        ((v as f64 - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.5
+                    };
+                    sample_ramp(resolved_ramp, t)
+                },
+            );
+        }
+
+        // 4. Region contour legend pill (top-left, sorted alphabetically).
+        if self.show_contours && !snap.contours.is_empty() {
+            let mut regions: Vec<&str> = snap.contours.iter().map(|c| c.region.as_str()).collect();
+            regions.sort_unstable();
+            regions.dedup();
+            let mut x_cursor = rect.left() + 10.0;
+            let y_center = rect.top() + 14.0;
+            for region in regions.into_iter().take(6) {
+                let st = contour_region_style(region, dark);
+                painter.line_segment(
+                    [
+                        Pos2::new(x_cursor, y_center),
+                        Pos2::new(x_cursor + 12.0, y_center),
+                    ],
+                    Stroke::new(2.4, st.stroke),
+                );
+                let g = painter.layout_no_wrap(
+                    region.to_string(),
+                    FontId::proportional(11.0),
+                    tc.gamma_multiply(0.9),
+                );
+                let gw = g.size().x;
+                painter.galley(Pos2::new(x_cursor + 16.0, y_center - g.size().y * 0.5), g, tc);
+                x_cursor += 24.0 + gw;
+                if x_cursor > rect.right() - pad_r - 20.0 {
+                    break;
+                }
+            }
+        }
+
+        if fallback_note {
+            painter.text(
+                Pos2::new(rect.left() + 10.0, rect.top() + 26.0),
+                Align2::LEFT_TOP,
+                format!(
+                    "'{}' unavailable on #{} — showing Primary",
+                    self.overlay_mode, cand.id
+                ),
+                FontId::proportional(10.5),
+                theme::warn(dark),
+            );
+        }
+
+        // 5. Physical scale bar (bottom-left) + compact summary metrics (bottom-right of canvas).
+        let target_px = (draw_rect.width() * 0.25).clamp(42.0, 110.0) as f64;
+        let bar_world = nice_length(target_px / scale);
+        let bar_px = (bar_world * scale) as f32;
+        if bar_px.is_finite() && bar_px >= 16.0 && bar_px <= draw_rect.width() * 0.7 {
+            let y_bar = rect.bottom() - 12.0;
+            let x0 = rect.left() + 14.0;
+            let x1 = x0 + bar_px;
+            let bar_stroke = Stroke::new(2.0, tc.gamma_multiply(0.8));
+            painter.line_segment([Pos2::new(x0, y_bar), Pos2::new(x1, y_bar)], bar_stroke);
+            painter.line_segment(
+                [Pos2::new(x0, y_bar - 3.5), Pos2::new(x0, y_bar + 3.5)],
+                bar_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(x1, y_bar - 3.5), Pos2::new(x1, y_bar + 3.5)],
+                bar_stroke,
+            );
+            painter.text(
+                Pos2::new(x1 + 6.0, y_bar),
+                Align2::LEFT_CENTER,
+                fmt_length(bar_world),
+                FontId::proportional(11.0),
+                tc.gamma_multiply(0.85),
+            );
+        }
+
+        if !snap.summary_metrics.is_empty() {
+            let summary_txt = snap
+                .summary_metrics
+                .iter()
+                .take(3)
+                .map(|(k, v)| format!("{k}: {}", fmt2(*v)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            painter.text(
+                Pos2::new(rect.right() - 10.0, rect.bottom() - 12.0),
+                Align2::RIGHT_CENTER,
+                summary_txt,
+                FontId::proportional(10.5),
+                ui.visuals().weak_text_color(),
+            );
+        }
+
+        // 6. Interactive hover probe showing physical (x, y) and sampled scalar value.
+        if let Some(p) = resp.hover_pos()
+            && draw_rect.contains(p)
+        {
+            let u = ((p.x - draw_rect.left()) / draw_rect.width()).clamp(0.0, 1.0) as f64;
+            let v = ((draw_rect.bottom() - p.y) / draw_rect.height()).clamp(0.0, 1.0) as f64;
+            let x_m = bmin[0] + u * wx;
+            let y_m = bmin[1] + v * wy;
+            let mut tip_lines = vec![format!("x = {},  y = {}", fmt_length(x_m), fmt_length(y_m))];
+            if has_grid {
+                let ix = ((u * (nx - 1) as f64).round() as usize).min(nx - 1);
+                let iy = ((v * (ny - 1) as f64).round() as usize).min(ny - 1);
+                let val = active_field[iy * nx + ix];
+                tip_lines.push(format!("{active_label} = {}", fmt2(val)));
+            }
+            painter.circle_stroke(p, 4.0, Stroke::new(1.2, tc));
+            viewkit::tip(&painter, rect, p, &tip_lines.join("\n"), dark);
+        }
+    }
+
+    fn show_timeline_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+        seq: &[usize],
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let fill = theme::card_fill(dark, false);
+        let stroke = theme::card_stroke(dark);
+
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                let seq_len = seq.len().max(1);
+                let mut pos = seq
+                    .iter()
+                    .position(|&idx| idx == active_idx)
+                    .unwrap_or(0);
+
+                ui.horizontal_wrapped(|ui| {
+                    // Skip to start.
+                    if ui
+                        .add_enabled(
+                            seq_len > 1,
+                            egui::Button::new(icons::atom(icons::views::SKIP_START)),
+                        )
+                        .on_hover_text("Jump to first candidate in timeline")
+                        .clicked()
+                    {
+                        self.playing = false;
+                        if let Some(&first) = seq.first() {
+                            self.selected_idx = Some(first);
+                        }
+                    }
+
+                    // Step back.
+                    if ui
+                        .add_enabled(pos > 0, egui::Button::new(icons::atom(icons::ui::CHEVRON_LEFT)))
+                        .on_hover_text("Previous candidate")
+                        .clicked()
+                    {
+                        self.playing = false;
+                        self.selected_idx = Some(seq[pos - 1]);
+                    }
+
+                    // Play / Pause button.
+                    let play_icon = if self.playing {
+                        icons::ui::PAUSE
+                    } else {
+                        icons::ui::PLAY
+                    };
+                    let play_tip = if self.playing {
+                        "Pause topology morph playback (Space)"
+                    } else {
+                        "Animate topology morphing across optimization iterations (Space)"
+                    };
+                    if ui
+                        .add_enabled(seq_len > 1, egui::Button::new(icons::atom(play_icon)))
+                        .on_hover_text(play_tip)
+                        .clicked()
+                    {
+                        self.playing = !self.playing;
+                        self.last_step_t = ui.input(|i| i.time);
+                    }
+
+                    // Step forward.
+                    if ui
+                        .add_enabled(
+                            pos + 1 < seq_len,
+                            egui::Button::new(icons::atom(icons::ui::CHEVRON_RIGHT)),
+                        )
+                        .on_hover_text("Next candidate")
+                        .clicked()
+                    {
+                        self.playing = false;
+                        self.selected_idx = Some(seq[pos + 1]);
+                    }
+
+                    viewkit::loop_toggle(ui, &mut self.looping);
+
+                    ui.separator();
+
+                    // Morph timeline scrubber slider.
+                    let max_pos = seq_len.saturating_sub(1);
+                    let cand_id = study.candidates[active_idx].id;
+                    let slider_w = (ui.available_width() - 230.0).clamp(90.0, 320.0);
+                    ui.spacing_mut().slider_width = slider_w;
+                    let slider_resp = ui.add_enabled(
+                        seq_len > 1,
+                        egui::Slider::new(&mut pos, 0..=max_pos)
+                            .show_value(false),
+                    );
+                    if slider_resp.changed() {
+                        self.playing = false;
+                        if let Some(&new_idx) = seq.get(pos) {
+                            self.selected_idx = Some(new_idx);
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("{}/{seq_len} (#{cand_id})", pos + 1))
+                            .monospace()
+                            .small(),
+                    );
+
+                    ui.separator();
+
+                    // Playback FPS control.
+                    ui.label(RichText::new("FPS:").small().weak());
+                    ui.add(
+                        egui::DragValue::new(&mut self.play_fps)
+                            .range(0.5..=20.0)
+                            .speed(0.25)
+                            .max_decimals(1),
+                    )
+                    .on_hover_text("Morph animation playback rate (candidates per second)");
+
+                    // Pareto-only timeline filter toggle.
+                    let has_pareto = !study.pareto_indices.is_empty();
+                    let pareto_cb = ui
+                        .add_enabled(
+                            has_pareto,
+                            egui::Checkbox::new(&mut self.show_only_pareto, "Pareto only"),
+                        )
+                        .on_hover_text(
+                            "Scrub and animate strictly along the non-dominated Pareto front",
+                        )
+                        .on_disabled_hover_text("No feasible Pareto candidates available");
+                    if pareto_cb.changed()
+                        && self.show_only_pareto
+                        && !study.pareto_indices.contains(&active_idx)
+                        && let Some(&first_p) = study.pareto_indices.first()
+                    {
+                        self.selected_idx = Some(first_p);
+                    }
+                });
+            });
+    }
+
+    // =========================================================================
+    // Right Pane (~48%): Synchronized Multi-Objective Decision Dashboard
+    // =========================================================================
+
+    fn show_right_dashboard_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+    ) -> Option<TopOptViewAction> {
+        let total_h = ui.available_height().max(420.0);
+        let pareto_h = (total_h * 0.37).clamp(155.0, 290.0);
+        let conv_h = (total_h * 0.25).clamp(120.0, 200.0);
+
+        // Top Chart: Interactive Pareto Scatter Plot.
+        self.show_pareto_plot(ui, study, active_idx, pareto_h);
+        ui.add_space(6.0);
+
+        // Middle Chart: Optimization Convergence Curve with dashed baseline reference.
+        self.show_convergence_plot(ui, study, active_idx, conv_h);
+        ui.add_space(6.0);
+
+        // Bottom Panel: Active / Binding Constraint Margin Bars + Export Action Bar.
+        self.show_constraints_and_actions(ui, study, active_idx)
+    }
+
+    fn show_pareto_plot(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+        plot_h: f32,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let n_obj = study.objective_specs.len();
+
+        let axis_info = |idx: usize| -> (String, String) {
+            if let Some((name, _min, unit)) = study.objective_specs.get(idx) {
+                (name.clone(), unit.clone())
+            } else {
+                ("Max violation".to_string(), String::new())
+            }
+        };
+        let axis_val = |c: &TopOptCandidate, idx: usize| -> f64 {
+            if idx < n_obj {
+                c.objectives.get(idx).copied().unwrap_or(f64::NAN)
+            } else {
+                c.max_violation
+            }
+        };
+
+        // Compact header & axis selectors.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Pareto Front").strong());
+            if n_obj >= 2 {
+                let axis_lbl = |i: usize| {
+                    let (n, u) = axis_info(i);
+                    if u.is_empty() { n } else { format!("{n} [{u}]") }
+                };
+                ui.label(RichText::new("X:").small().weak());
+                egui::ComboBox::from_id_salt("topopt_pareto_x")
+                    .selected_text(axis_lbl(self.x_obj))
+                    .width(115.0)
+                    .show_ui(ui, |ui| {
+                        for i in 0..n_obj {
+                            ui.selectable_value(&mut self.x_obj, i, axis_lbl(i));
+                        }
+                    });
+                ui.label(RichText::new("Y:").small().weak());
+                egui::ComboBox::from_id_salt("topopt_pareto_y")
+                    .selected_text(axis_lbl(self.y_obj))
+                    .width(115.0)
+                    .show_ui(ui, |ui| {
+                        for i in 0..n_obj {
+                            ui.selectable_value(&mut self.y_obj, i, axis_lbl(i));
+                        }
+                    });
+            }
+            ui.checkbox(&mut self.show_infeasible, "Infeasible")
+                .on_hover_text("Show infeasible candidates as muted gray points");
+            ui.label(RichText::new("Click point to morph").small().weak());
+        });
+
+        let (x_name, x_unit) = axis_info(self.x_obj);
+        let (y_name, y_unit) = axis_info(self.y_obj);
+        let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
+        let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
+
+        let mut plotted: Vec<(usize, [f64; 2], bool, bool)> = Vec::with_capacity(study.candidates.len());
+        for (i, c) in study.candidates.iter().enumerate() {
+            if !self.show_infeasible && !c.feasible {
+                continue;
+            }
+            let rx = axis_val(c, self.x_obj);
+            let ry = axis_val(c, self.y_obj);
+            if !rx.is_finite() || !ry.is_finite() {
+                continue;
+            }
+            let is_p = study.pareto_indices.contains(&i);
+            plotted.push((i, [xs.v(rx), ys.v(ry)], c.feasible, is_p));
+        }
+
+        let infeas_pts: Vec<[f64; 2]> = plotted
+            .iter()
+            .filter(|p| !p.2)
+            .map(|p| p.1)
+            .collect();
+        let feas_dom_pts: Vec<[f64; 2]> = plotted
+            .iter()
+            .filter(|p| p.2 && !p.3)
+            .map(|p| p.1)
+            .collect();
+        let mut pareto_pts: Vec<[f64; 2]> = plotted
+            .iter()
+            .filter(|p| p.3)
+            .map(|p| p.1)
+            .collect();
+        pareto_pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+        let base_pt: Vec<[f64; 2]> = study
+            .baseline_candidate
+            .as_ref()
+            .and_then(|b| {
+                let rx = axis_val(b, self.x_obj);
+                let ry = axis_val(b, self.y_obj);
+                (rx.is_finite() && ry.is_finite()).then_some(vec![[xs.v(rx), ys.v(ry)]])
+            })
+            .unwrap_or_default();
+
+        let sel_pt: Vec<[f64; 2]> = plotted
+            .iter()
+            .find(|p| p.0 == active_idx)
+            .map(|p| vec![p.1])
+            .or_else(|| {
+                let c = study.candidates.get(active_idx)?;
+                let rx = axis_val(c, self.x_obj);
+                let ry = axis_val(c, self.y_obj);
+                (rx.is_finite() && ry.is_finite()).then_some(vec![[xs.v(rx), ys.v(ry)]])
+            })
+            .unwrap_or_default();
+
+        // Theme-aware marker colors matching requirements.
+        let infeas_col = if dark {
+            Color32::from_gray(110)
+        } else {
+            Color32::from_gray(165)
+        };
+        let feas_dom_col = if dark {
+            Color32::from_rgb(105, 145, 185)
+        } else {
+            Color32::from_rgb(75, 115, 160)
+        };
+        let pareto_line_col = if dark {
+            Color32::from_rgb(70, 220, 235)
+        } else {
+            Color32::from_rgb(15, 145, 175)
+        };
+        let pareto_dot_col = if dark {
+            Color32::from_rgb(175, 125, 255)
+        } else {
+            Color32::from_rgb(125, 60, 215)
+        };
+        let base_col = if dark {
+            Color32::from_rgb(255, 220, 95)
+        } else {
+            Color32::from_rgb(195, 130, 0)
+        };
+        let sel_col = if dark {
+            Color32::from_rgb(255, 65, 195)
+        } else {
+            Color32::from_rgb(215, 25, 145)
+        };
+
+        let mut plot = viewkit::with_legend(
+            ui,
+            viewkit::plot(("topopt_pareto_plot", self.x_obj, self.y_obj, &xs.shown, &ys.shown))
+                .height(plot_h),
+        );
+        if self.reset_plots {
+            plot = plot.reset();
+        }
+
+        let resp = plot.show(ui, |pu| {
+            viewkit::axis_input(pu, [true, true]);
+            if !infeas_pts.is_empty() {
+                pu.points(
+                    Points::new("Infeasible", infeas_pts)
+                        .shape(MarkerShape::Circle)
+                        .radius(3.4)
+                        .color(infeas_col),
+                );
+            }
+            if !feas_dom_pts.is_empty() {
+                pu.points(
+                    Points::new("Feasible", feas_dom_pts)
+                        .shape(MarkerShape::Circle)
+                        .radius(4.2)
+                        .color(feas_dom_col),
+                );
+            }
+            if pareto_pts.len() >= 2 {
+                pu.line(
+                    Line::new("Pareto front", pareto_pts.clone())
+                        .color(pareto_line_col)
+                        .width(2.0),
+                );
+            }
+            if !pareto_pts.is_empty() {
+                pu.points(
+                    Points::new("Pareto optimal", pareto_pts)
+                        .shape(MarkerShape::Circle)
+                        .radius(5.4)
+                        .color(pareto_dot_col),
+                );
+            }
+            if !base_pt.is_empty() {
+                pu.points(
+                    Points::new("Baseline", base_pt)
+                        .shape(MarkerShape::Asterisk)
+                        .radius(7.5)
+                        .color(base_col),
+                );
+            }
+            if !sel_pt.is_empty() {
+                pu.points(
+                    Points::new("Selected", sel_pt)
+                        .shape(MarkerShape::Diamond)
+                        .radius(8.2)
+                        .color(sel_col),
+                );
+            }
+        });
+
+        let frame = *resp.transform.frame();
+        // Paint crisp halo around selected candidate so it stands out in dense clouds.
+        if let Some(c) = study.candidates.get(active_idx) {
+            let rx = axis_val(c, self.x_obj);
+            let ry = axis_val(c, self.y_obj);
+            if rx.is_finite() && ry.is_finite() {
+                let s = resp
+                    .transform
+                    .position_from_point(&PlotPoint::new(xs.v(rx), ys.v(ry)));
+                if frame.contains(s) {
+                    ui.painter_at(frame)
+                        .circle_stroke(s, 9.5, Stroke::new(1.8, sel_col));
+                }
+            }
+        }
+
+        // Synchronized click-to-select & hover tooltip.
+        let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
+        let nearest = ptr.and_then(|p| {
+            let screen_pts: Vec<(usize, [f32; 2])> = plotted
+                .iter()
+                .map(|&(idx, pt, _, _)| {
+                    let s = resp
+                        .transform
+                        .position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                    (idx, [s.x, s.y])
+                })
+                .collect();
+            pick_nearest_screen_point([p.x, p.y], &screen_pts, 18.0)
+        });
+
+        if resp.response.clicked()
+            && !resp.response.dragged()
+            && let Some(idx) = nearest
+        {
+            self.selected_idx = Some(idx);
+            self.playing = false;
+        }
+
+        if let Some(idx) = nearest
+            && let Some(p) = ptr
+            && let Some(c) = study.candidates.get(idx)
+        {
+            let txt = format_candidate_tooltip(ui.ctx(), study, idx, c);
+            viewkit::tip(
+                &ui.painter_at(frame.expand(200.0)),
+                ui.ctx().content_rect(),
+                p,
+                &txt,
+                dark,
+            );
+        }
+
+        viewkit::axis_chips(
+            ui,
+            &resp.response,
+            &resp.transform,
+            Some((&x_name, &x_unit)),
+            Some((&y_name, &y_unit)),
+        );
+    }
+
+    fn show_convergence_plot(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+        plot_h: f32,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let (obj0_name, obj0_unit) = study
+            .objective_specs
+            .first()
+            .map(|(n, _, u)| (n.as_str(), u.as_str()))
+            .unwrap_or(("Primary objective", ""));
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Optimization Convergence").strong());
+            ui.label(RichText::new(format!("({obj0_name})")).small().weak());
+        });
+
+        let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
+        let pts: Vec<[f64; 2]> = study
+            .convergence_best_obj0
+            .iter()
+            .filter(|(_, y)| y.is_finite())
+            .map(|&(ev, y)| [ev as f64, ys.v(y)])
+            .collect();
+
+        let base_y = study
+            .baseline_candidate
+            .as_ref()
+            .and_then(|b| b.objectives.first().copied())
+            .filter(|v| v.is_finite())
+            .map(|v| ys.v(v));
+
+        if pts.is_empty() && base_y.is_none() {
+            ui.label(
+                RichText::new("No feasible convergence history recorded yet.").weak(),
+            );
+            return;
+        }
+
+        let x_lo = pts
+            .first()
+            .map(|p| p[0])
+            .unwrap_or(1.0)
+            .min(1.0);
+        let x_hi = pts
+            .last()
+            .map(|p| p[0])
+            .unwrap_or(study.candidates.len().max(1) as f64)
+            .max(study.candidates.len().max(1) as f64)
+            .max(x_lo + 1.0);
+
+        let curve_col = theme::accent(dark);
+        let base_col = if dark {
+            Color32::from_rgb(245, 200, 80)
+        } else {
+            Color32::from_rgb(185, 120, 0)
+        };
+        let cursor_col = if dark {
+            Color32::from_rgb(255, 65, 195).gamma_multiply(0.75)
+        } else {
+            Color32::from_rgb(215, 25, 145).gamma_multiply(0.75)
+        };
+
+        let mut plot = viewkit::with_legend(
+            ui,
+            viewkit::plot(("topopt_conv_plot", &ys.shown)).height(plot_h),
+        );
+        if self.reset_plots {
+            plot = plot.reset();
+        }
+
+        let resp = plot.show(ui, |pu| {
+            let mut hv = viewkit::Hover::begin(pu, None);
+            if let Some(by) = base_y {
+                pu.line(
+                    Line::new("Baseline", PlotPoints::from(vec![[x_lo, by], [x_hi, by]]))
+                        .color(base_col)
+                        .width(1.5)
+                        .style(LineStyle::dashed_dense()),
+                );
+            }
+            if !pts.is_empty() {
+                hv.line(
+                    pu,
+                    "Best feasible",
+                    curve_col,
+                    2.2,
+                    LineStyle::Solid,
+                    &ys.shown,
+                    pts.clone(),
+                );
+                pu.points(Points::new("Improvements", pts).radius(3.2).color(curve_col));
+            }
+            hv
+        });
+
+        // Paint subtle vertical marker showing where the selected candidate sits along eval count.
+        viewkit::now_line(ui, &resp.transform, (active_idx + 1) as f64, cursor_col);
+        resp.inner.paint(ui, &resp.transform, "Evaluation", "");
+        viewkit::axis_chips(
+            ui,
+            &resp.response,
+            &resp.transform,
+            Some(("Evaluation", "")),
+            Some((obj0_name, obj0_unit)),
+        );
+    }
+
+    fn show_constraints_and_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        study: &TopOptStudyResult,
+        active_idx: usize,
+    ) -> Option<TopOptViewAction> {
+        let dark = ui.visuals().dark_mode;
+        let cand = &study.candidates[active_idx];
+        let mut action: Option<TopOptViewAction> = None;
+
+        let n_viol = cand.constraints.iter().filter(|c| !c.is_feasible()).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Constraint Margins (Candidate #{})", cand.id)).strong(),
+            );
+            if cand.constraints.is_empty() {
+                ui.label(RichText::new("unconstrained").small().weak());
+            } else if n_viol == 0 {
+                ui.colored_label(
+                    theme::success(dark),
+                    RichText::new(format!("all {} satisfied", cand.constraints.len())).small(),
+                );
+            } else {
+                ui.colored_label(
+                    theme::error(dark),
+                    RichText::new(format!("{n_viol} / {} violated", cand.constraints.len())).small(),
+                );
+            }
+        });
+
+        let order = sorted_constraint_indices(&cand.constraints);
+        let max_scroll_h = (ui.available_height() - 42.0).clamp(64.0, 155.0);
+        egui::Frame::NONE
+            .fill(theme::card_fill(dark, false))
+            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                if order.is_empty() {
+                    ui.label(RichText::new("No scalar constraints recorded for this candidate.").small().weak());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("topopt_constraint_scroll")
+                        .max_height(max_scroll_h)
+                        .show(ui, |ui| {
+                            for ci in order {
+                                draw_constraint_margin_row(ui, &cand.constraints[ci], dark);
+                            }
+                        });
+                }
+            });
+
+        ui.add_space(6.0);
+
+        // Action Bar emitting TopOptViewAction.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Export DXF")
+                .on_hover_text("Export the selected candidate's 2D contour profile to DXF")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::ExportDxf(active_idx));
+            }
+            if ui
+                .button("Export STL")
+                .on_hover_text("Export the selected candidate's solid surface mesh to STL")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::ExportStl(active_idx));
+            }
+            if ui
+                .button("Export VTU")
+                .on_hover_text("Export the selected candidate's multiphysics field snapshot to VTU")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::ExportVtu(active_idx));
+            }
+            ui.separator();
+            let hf_btn = egui::Button::new((
+                icons::atom_colored(icons::ui::PLAY, 14.0, Color32::WHITE),
+                RichText::new("Run High-Fidelity")
+                    .color(Color32::WHITE)
+                    .strong(),
+            ))
+            .fill(theme::accent(dark));
+            if ui
+                .add(hf_btn)
+                .on_hover_text(
+                    "Launch a full high-fidelity coupled verification simulation for the selected candidate",
+                )
+                .clicked()
+            {
+                action = Some(TopOptViewAction::RunHighFidelity(active_idx));
+            }
+        });
+
+        action
+    }
+}
+
+// =============================================================================
+// Pure-Rust Helpers (UI Widgets, Color Ramps, Contour Styling, Picking, Deltas)
+// =============================================================================
+
+fn paint_contour_poly(
+    painter: &egui::Painter,
+    poly: &ContourPoly,
+    has_grid: bool,
+    dark: bool,
+    world_to_screen: &dyn Fn(f64, f64) -> Pos2,
+) {
+    if poly.pts.len() < 2 {
+        return;
+    }
+    let style = contour_region_style(&poly.region, dark);
+    let screen_pts: Vec<Pos2> = poly
+        .pts
+        .iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .map(|p| world_to_screen(p[0], p[1]))
+        .collect();
+    if screen_pts.len() < 2 {
+        return;
+    }
+    // Contrast halo behind thin contour lines when drawn over bright heatmaps.
+    if has_grid {
+        let halo_col = if dark {
+            Color32::from_rgba_unmultiplied(10, 12, 16, 150)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+        };
+        let halo_stroke = Stroke::new(style.width + 1.8, halo_col);
+        painter.add(if poly.closed {
+            PathShape::closed_line(screen_pts.clone(), halo_stroke)
+        } else {
+            PathShape::line(screen_pts.clone(), halo_stroke)
+        });
+    }
+    let stroke = Stroke::new(style.width, style.stroke);
+    painter.add(if poly.closed {
+        PathShape::closed_line(screen_pts, stroke)
+    } else {
+        PathShape::line(screen_pts, stroke)
+    });
+}
+
+fn study_prefers_3d(study: &TopOptStudyResult, selected_idx: Option<usize>) -> bool {
+    let selected_has = selected_idx
+        .and_then(|i| study.candidates.get(i))
+        .and_then(|c| c.snapshot.as_ref())
+        .and_then(|s| s.mesh_3d.as_ref())
+        .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty());
+    selected_has
+        || study.candidates.iter().any(|c| {
+            c.snapshot
+                .as_ref()
+                .and_then(|s| s.mesh_3d.as_ref())
+                .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
+        })
+}
+
+/// 3D orbit camera state for inspecting [`SurfaceMeshPreview`] geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OrbitCam3D {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+}
+
+impl OrbitCam3D {
+    /// Returns orthonormal right-handed camera basis `(right, up, eye_dir)` in Z-up world coordinates,
+    /// where `eye_dir` points from the model origin toward the camera (`right × up = eye_dir`).
+    pub(crate) fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let cy = self.yaw.cos();
+        let sy = self.yaw.sin();
+        let cp = self.pitch.cos();
+        let sp = self.pitch.sin();
+        let eye_dir = [cp * cy, cp * sy, sp];
+        let right = [-sy, cy, 0.0];
+        let up = [-sp * cy, -sp * sy, cp];
+        (right, up, eye_dir)
+    }
+}
+
+#[inline]
+fn dot3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3_f32(v: [f32; 3]) -> [f32; 3] {
+    let l = dot3_f32(v, v).sqrt();
+    if l > 1e-12 && l.is_finite() {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Computes an axis-aligned bounding-box center and enclosing sphere radius for a 3D mesh.
+pub(crate) fn compute_mesh_bounds(verts: &[[f32; 3]]) -> ([f32; 3], f32) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for &v in verts {
+        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        return ([0.0, 0.0, 0.0], 1.0);
+    }
+    let center = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (lo[2] + hi[2]),
+    ];
+    let mut r2 = 0.0_f32;
+    for &v in verts {
+        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+            let dx = v[0] - center[0];
+            let dy = v[1] - center[1];
+            let dz = v[2] - center[2];
+            r2 = r2.max(dx * dx + dy * dy + dz * dz);
+        }
+    }
+    (center, r2.sqrt().max(1e-6))
+}
+
+/// Projects a world-space 3D vertex into viewport screen coordinates `[screen_x, screen_y, z_cam]`,
+/// where larger `z_cam` is closer to the camera for painter's-algorithm depth sorting.
+pub(crate) fn project_point_3d(
+    p: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+    cam: &OrbitCam3D,
+    viewport: Rect,
+) -> [f32; 3] {
+    let inv_r = 1.0 / radius.max(1e-6);
+    let q = [
+        (p[0] - center[0]) * inv_r,
+        (p[1] - center[1]) * inv_r,
+        (p[2] - center[2]) * inv_r,
+    ];
+    let (right, up, eye_dir) = cam.basis();
+    let cx = dot3_f32(q, right);
+    let cy = dot3_f32(q, up);
+    let cz = dot3_f32(q, eye_dir);
+    let cam_dist = 3.2_f32;
+    let depth = (cam_dist - cz).max(0.25);
+    let persp = cam_dist / depth;
+    let half = 0.42 * viewport.width().min(viewport.height()).max(1.0);
+    let scale = half * cam.zoom.max(0.05) * persp;
+    let c = viewport.center();
+    [c.x + cx * scale, c.y - cy * scale, cz]
+}
+
+/// Computes two-sided Lambert + key/fill/rim shaded color for a triangle face normal in world space.
+pub(crate) fn shade_triangle_3d(
+    normal_world: [f32; 3],
+    base_rgba: [u8; 4],
+    cam: &OrbitCam3D,
+) -> Color32 {
+    let n = normalize3_f32(normal_world);
+    let (right, up, eye_dir) = cam.basis();
+    let mut n_cam = [dot3_f32(n, right), dot3_f32(n, up), dot3_f32(n, eye_dir)];
+    // Two-sided illumination so thin shells and TPMS sheets stay readable from both sides.
+    if n_cam[2] < 0.0 {
+        n_cam = [-n_cam[0], -n_cam[1], -n_cam[2]];
+    }
+    let key_dir = normalize3_f32([0.45, 0.55, 0.70]);
+    let fill_dir = normalize3_f32([-0.65, -0.25, 0.55]);
+    let key = dot3_f32(n_cam, key_dir).max(0.0);
+    let fill = dot3_f32(n_cam, fill_dir).max(0.0);
+    let rim = (1.0 - n_cam[2].clamp(0.0, 1.0)).powi(2) * 0.12;
+    let lit = (0.22 + 0.68 * key + 0.25 * fill + rim).clamp(0.0, 1.35);
+
+    let (r0, g0, b0, a0) = if base_rgba[3] == 0 {
+        (145u8, 175u8, 205u8, 255u8)
+    } else {
+        (base_rgba[0], base_rgba[1], base_rgba[2], base_rgba[3])
+    };
+    let scale_c = |c: u8| ((c as f32 * lit).round().clamp(0.0, 255.0)) as u8;
+    Color32::from_rgba_unmultiplied(scale_c(r0), scale_c(g0), scale_c(b0), a0)
+}
+
+fn paint_tri_axis_gizmo(
+    painter: &egui::Painter,
+    origin: Pos2,
+    arm_len: f32,
+    cam: &OrbitCam3D,
+    dark: bool,
+) {
+    let disc_fill = if dark {
+        Color32::from_rgba_unmultiplied(24, 28, 36, 175)
+    } else {
+        Color32::from_rgba_unmultiplied(246, 248, 252, 195)
+    };
+    let disc_stroke = if dark {
+        Color32::from_gray(75)
+    } else {
+        Color32::from_gray(185)
+    };
+    painter.circle_filled(origin, arm_len + 8.0, disc_fill);
+    painter.circle_stroke(origin, arm_len + 8.0, Stroke::new(1.0, disc_stroke));
+
+    let (right, up, eye_dir) = cam.basis();
+    let axes = [
+        (
+            [1.0_f32, 0.0, 0.0],
+            "X",
+            if dark {
+                Color32::from_rgb(235, 95, 95)
+            } else {
+                Color32::from_rgb(195, 45, 45)
+            },
+        ),
+        (
+            [0.0_f32, 1.0, 0.0],
+            "Y",
+            if dark {
+                Color32::from_rgb(95, 215, 120)
+            } else {
+                Color32::from_rgb(35, 145, 65)
+            },
+        ),
+        (
+            [0.0_f32, 0.0, 1.0],
+            "Z",
+            if dark {
+                Color32::from_rgb(95, 165, 245)
+            } else {
+                Color32::from_rgb(40, 105, 200)
+            },
+        ),
+    ];
+    let mut drawn: Vec<(f32, Pos2, &str, Color32)> = axes
+        .iter()
+        .map(|&(axis, lbl, col)| {
+            let x = dot3_f32(axis, right);
+            let y = dot3_f32(axis, up);
+            let z = dot3_f32(axis, eye_dir);
+            let tip = Pos2::new(origin.x + x * arm_len, origin.y - y * arm_len);
+            (z, tip, lbl, col)
+        })
+        .collect();
+    drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    for (z, tip, lbl, col) in drawn {
+        let alpha_col = if z < -0.15 {
+            col.gamma_multiply(0.55)
+        } else {
+            col
+        };
+        painter.line_segment([origin, tip], Stroke::new(1.8, alpha_col));
+        painter.circle_filled(tip, 2.3, alpha_col);
+        let dir = (tip - origin).normalized();
+        let lbl_pos = tip + dir * 7.0;
+        painter.text(
+            lbl_pos,
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(9.5),
+            alpha_col,
+        );
+    }
+}
+
+fn default_candidate_index(study: &TopOptStudyResult) -> Option<usize> {
+    if study.candidates.is_empty() {
+        return None;
+    }
+    study
+        .best_feasible_index
+        .filter(|&i| i < study.candidates.len())
+        .or_else(|| {
+            study
+                .pareto_indices
+                .first()
+                .copied()
+                .filter(|&i| i < study.candidates.len())
+        })
+        .or_else(|| study.candidates.len().checked_sub(1))
+}
+
+fn kpi_pill(ui: &mut egui::Ui, dark: bool, text: &str, color: Option<Color32>, hover: &str) {
+    let base_fill = if dark {
+        Color32::from_gray(42)
+    } else {
+        Color32::from_gray(238)
+    };
+    let stroke_col = color
+        .map(|c| c.gamma_multiply(0.55))
+        .unwrap_or_else(|| theme::card_stroke(dark));
+    let resp = egui::Frame::NONE
+        .fill(base_fill)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            let mut rt = RichText::new(text).small();
+            if let Some(c) = color {
+                rt = rt.color(c).strong();
+            }
+            ui.label(rt);
+        })
+        .response;
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
+    }
+}
+
+fn draw_constraint_margin_row(ui: &mut egui::Ui, c: &ConstraintMargin, dark: bool) {
+    let feasible = c.is_feasible();
+    let bar_col = if feasible {
+        theme::success(dark)
+    } else {
+        theme::error(dark)
+    };
+    let frac = constraint_bar_fraction(c);
+
+    ui.horizontal(|ui| {
+        let name_w = (ui.available_width() * 0.34).clamp(90.0, 165.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(name_w, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(RichText::new(&c.name).small().strong())
+                    .on_hover_text(format!(
+                        "{}: measured {} vs limit {} (violation {})",
+                        c.name,
+                        fmt_unit(c.measured, &c.unit),
+                        fmt_unit(c.limit, &c.unit),
+                        fmt_unit(c.violation, &c.unit)
+                    ));
+            },
+        );
+
+        // Compact horizontal margin / violation bar.
+        let bar_w = (ui.available_width() - 145.0).clamp(56.0, 180.0);
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), egui::Sense::hover());
+        let p = ui.painter_at(bar_rect);
+        let track_col = if dark {
+            Color32::from_gray(46)
+        } else {
+            Color32::from_gray(225)
+        };
+        p.rect_filled(bar_rect, CornerRadius::same(3), track_col);
+        let fill_w = (bar_rect.width() * frac).clamp(3.0, bar_rect.width());
+        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+        p.rect_filled(fill_rect, CornerRadius::same(3), bar_col);
+        p.rect_stroke(
+            bar_rect,
+            CornerRadius::same(3),
+            Stroke::new(0.8, theme::card_stroke(dark)),
+            StrokeKind::Inside,
+        );
+
+        let status_txt = if feasible {
+            format!(
+                "{} / {} (+{})",
+                fmt_unit(c.measured, &c.unit),
+                fmt_unit(c.limit, &c.unit),
+                fmt_unit(-c.violation, &c.unit)
+            )
+        } else {
+            format!(
+                "{} / {} (viol +{})",
+                fmt_unit(c.measured, &c.unit),
+                fmt_unit(c.limit, &c.unit),
+                fmt_unit(c.violation, &c.unit)
+            )
+        };
+        ui.label(RichText::new(status_txt).small().color(bar_col));
+    });
+}
+
+/// Computes normalized fill fraction `[0.06, 1.0]` for a [`ConstraintMargin`] bar.
+///
+/// Feasible bars represent relative headroom `(-violation) / scale`; violated bars represent
+/// relative violation severity `violation / scale`.
+pub(crate) fn constraint_bar_fraction(c: &ConstraintMargin) -> f32 {
+    if !c.violation.is_finite() {
+        return 1.0;
+    }
+    let scale = c
+        .limit
+        .abs()
+        .max(c.measured.abs())
+        .max(c.violation.abs())
+        .max(1e-6);
+    if c.is_feasible() {
+        let headroom = (-c.violation / scale).clamp(0.0, 1.0) as f32;
+        (0.08 + 0.92 * headroom).clamp(0.08, 1.0)
+    } else {
+        let sev = (c.violation / scale).clamp(0.0, 1.0) as f32;
+        (0.15 + 0.85 * sev).clamp(0.15, 1.0)
+    }
+}
+
+/// Returns indices into `constraints` sorted most-binding first:
+/// highest positive violation first, then tightest feasible constraints (violation nearest `0`),
+/// breaking ties alphabetically by constraint name.
+pub(crate) fn sorted_constraint_indices(constraints: &[ConstraintMargin]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..constraints.len()).collect();
+    order.sort_by(|&a, &b| {
+        let va = constraints[a].violation;
+        let vb = constraints[b].violation;
+        let ka = if va.is_finite() { va } else { f64::INFINITY };
+        let kb = if vb.is_finite() { vb } else { f64::INFINITY };
+        kb.total_cmp(&ka)
+            .then_with(|| constraints[a].name.cmp(&constraints[b].name))
+    });
+    order
+}
+
+/// Formatted single-objective baseline-vs-best comparison pill segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectiveDelta {
+    pub text: String,
+    /// `Some(true)` = improved, `Some(false)` = regressed, `None` = unchanged or non-finite.
+    pub improved: Option<bool>,
+}
+
+/// Formats a single baseline-vs-best objective comparison string.
+///
+/// * Percentage units (`"%"`) report signed percentage-point deltas (`+0.6 pp`).
+/// * All other units report relative percent change (`-13.6%`) when `|base| > 1e-12`, or an
+///   absolute signed delta otherwise.
+pub(crate) fn format_objective_delta(
+    name: &str,
+    unit: &str,
+    minimize: bool,
+    base: f64,
+    best: f64,
+) -> ObjectiveDelta {
+    if !base.is_finite() || !best.is_finite() {
+        return ObjectiveDelta {
+            text: format!("{name}: –"),
+            improved: None,
+        };
+    }
+    let diff = best - base;
+    let improved = if diff.abs() <= 1e-12 * base.abs().max(1.0) {
+        None
+    } else if minimize {
+        Some(diff < 0.0)
+    } else {
+        Some(diff > 0.0)
+    };
+
+    let sign = if diff > 0.0 { "+" } else { "" };
+    let u_trim = unit.trim();
+    let delta_str = if u_trim == "%" {
+        format!("{sign}{} pp", fmt2(diff))
+    } else if base.abs() > 1e-12 {
+        let rel_pct = 100.0 * diff / base.abs();
+        let rsign = if rel_pct > 0.0 { "+" } else { "" };
+        format!("{rsign}{}%", fmt2(rel_pct))
+    } else {
+        format!("{sign}{}", fmt_unit(diff, unit))
+    };
+
+    let best_str = fmt_unit(best, unit);
+    let text = format!("{name}: {} -> {best_str} ({delta_str})", fmt2(base));
+    ObjectiveDelta { text, improved }
+}
+
+fn format_study_deltas(
+    study: &TopOptStudyResult,
+    base: &TopOptCandidate,
+    best: &TopOptCandidate,
+) -> Vec<ObjectiveDelta> {
+    study
+        .objective_specs
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (name, minimize, unit))| {
+            let b0 = base.objectives.get(k).copied()?;
+            let b1 = best.objectives.get(k).copied()?;
+            (b0.is_finite() && b1.is_finite())
+                .then(|| format_objective_delta(name, unit, *minimize, b0, b1))
+        })
+        .collect()
+}
+
+/// Formats the stage cascade funnel telemetry line showing early-exit compute savings.
+pub(crate) fn format_stage_cascade_funnel(eval_counts: &[usize], pass_counts: &[usize]) -> String {
+    if eval_counts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = eval_counts
+        .iter()
+        .enumerate()
+        .map(|(s, &n)| {
+            if let Some(&p) = pass_counts.get(s) {
+                format!("Stage {s}: {n} ({p} pass)")
+            } else {
+                format!("Stage {s}: {n}")
+            }
+        })
+        .collect();
+    let mut line = parts.join("  →  ");
+    if eval_counts.len() >= 2 && eval_counts[0] > 0 {
+        let first = eval_counts[0] as f64;
+        let last = *eval_counts.last().unwrap_or(&0) as f64;
+        let saved_pct = ((1.0 - last / first) * 100.0).clamp(0.0, 100.0);
+        if saved_pct > 0.05 {
+            line.push_str(&format!("  ({}% gated before final stage)", fmt2(saved_pct)));
+        }
+    }
+    line
+}
+
+fn format_uq_tooltip(study: &TopOptStudyResult, uq: &ToleranceUqReport) -> String {
+    let mut lines = vec![
+        format!("Tier-3 Manufacturing Tolerance UQ ({} LHS samples)", uq.n_samples),
+        format!(
+            "Feasibility rate P_feas = {}%  (reliability β = {})",
+            fmt2(uq.feasible_rate * 100.0),
+            fmt2(uq.reliability_beta)
+        ),
+    ];
+    for (k, (name, _, unit)) in study.objective_specs.iter().enumerate() {
+        if let (Some(&m), Some(&s), Some(&p95)) = (
+            uq.obj_mean.get(k),
+            uq.obj_std.get(k),
+            uq.obj_p95.get(k),
+        ) {
+            lines.push(format!(
+                "  {name}: {} ± {} (P95 = {})",
+                fmt_unit(m, unit),
+                fmt2(s),
+                fmt_unit(p95, unit)
+            ));
+        }
+    }
+    if !uq.worst_constraint.is_empty() {
+        lines.push(format!(
+            "  Tightest P95 constraint: {} (viol = {})",
+            uq.worst_constraint,
+            fmt2(uq.worst_p95_violation)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_candidate_tooltip(
+    ctx: &egui::Context,
+    study: &TopOptStudyResult,
+    idx: usize,
+    c: &TopOptCandidate,
+) -> String {
+    let mut lines = Vec::new();
+    let tag = if study.pareto_indices.contains(&idx) {
+        " ★ Pareto"
+    } else {
+        ""
+    };
+    let feas = if c.feasible { "feasible" } else { "infeasible" };
+    lines.push(format!(
+        "Candidate #{} ({feas}{tag}, Stage {})",
+        c.id, c.highest_stage_reached
+    ));
+    for (k, (name, _, unit)) in study.objective_specs.iter().enumerate() {
+        if let Some(&v) = c.objectives.get(k)
+            && v.is_finite()
+        {
+            let us = viewkit::UnitSel::get(ctx, unit);
+            lines.push(format!("  {name}: {}", fmt_unit(us.v(v), &us.shown)));
+        }
+    }
+    if !c.feasible {
+        lines.push(format!("  max violation: {}", fmt2(c.max_violation)));
+    }
+    if c.elapsed_ms > 0.0 {
+        lines.push(format!("  eval time: {}", fmt_time(c.elapsed_ms * 1e-3)));
+    }
+    lines.join("\n")
+}
+
+/// Picks the candidate index whose projected screen position is closest to `cursor_px`
+/// within `max_dist_px`. Returns `None` if no finite point lies within the radius.
+pub(crate) fn pick_nearest_screen_point(
+    cursor_px: [f32; 2],
+    screen_pts: &[(usize, [f32; 2])],
+    max_dist_px: f32,
+) -> Option<usize> {
+    if !cursor_px[0].is_finite() || !cursor_px[1].is_finite() || max_dist_px < 0.0 {
+        return None;
+    }
+    let max_d2 = max_dist_px * max_dist_px;
+    let mut best: Option<(usize, f32)> = None;
+    for &(idx, pt) in screen_pts {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            continue;
+        }
+        let dx = pt[0] - cursor_px[0];
+        let dy = pt[1] - cursor_px[1];
+        let d2 = dx * dx + dy * dy;
+        if d2 <= max_d2 && best.is_none_or(|(_, bd2)| d2 < bd2) {
+            best = Some((idx, d2));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Auto-selects a perceptually suitable color ramp based on the field's name.
+pub(crate) fn auto_ramp_for_field(field_key: &str) -> ResolvedRamp {
+    let low = field_key.to_ascii_lowercase();
+    if low.contains("sdf")
+        || low.contains("temp")
+        || low.contains("margin")
+        || low.contains("phi")
+        || low.contains("pressure")
+    {
+        ResolvedRamp::Coolwarm
+    } else if low.contains("stress")
+        || low.contains("mises")
+        || low.contains("b_mag")
+        || low.contains("flux")
+        || low.contains("vel")
+        || low.contains("loss")
+    {
+        ResolvedRamp::Plasma
+    } else {
+        ResolvedRamp::Viridis
+    }
+}
+
+/// Samples a clean Viridis, Plasma, or Coolwarm color ramp at normalized `t in [0, 1]`.
+pub(crate) fn sample_ramp(ramp: ResolvedRamp, t: f32) -> Color32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    const VIRIDIS: [[u8; 3]; 6] = [
+        [68, 1, 84],
+        [65, 68, 135],
+        [42, 120, 142],
+        [34, 168, 132],
+        [122, 209, 81],
+        [253, 231, 37],
+    ];
+    const PLASMA: [[u8; 3]; 6] = [
+        [13, 8, 135],
+        [106, 0, 168],
+        [177, 42, 144],
+        [225, 100, 98],
+        [252, 166, 54],
+        [240, 249, 33],
+    ];
+    const COOLWARM: [[u8; 3]; 5] = [
+        [59, 76, 192],
+        [125, 160, 240],
+        [221, 221, 221],
+        [235, 130, 100],
+        [180, 4, 38],
+    ];
+    match ramp {
+        ResolvedRamp::Viridis => sample_lut(&VIRIDIS, t),
+        ResolvedRamp::Plasma => sample_lut(&PLASMA, t),
+        ResolvedRamp::Coolwarm => sample_lut(&COOLWARM, t),
+    }
+}
+
+fn sample_lut(stops: &[[u8; 3]], t: f32) -> Color32 {
+    let n = stops.len() - 1;
+    let scaled = t * n as f32;
+    let i = (scaled.floor() as usize).min(n - 1);
+    let f = (scaled - i as f32).clamp(0.0, 1.0);
+    let a = stops[i];
+    let b = stops[i + 1];
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    Color32::from_rgb(lerp(a[0], b[0]), lerp(a[1], b[1]), lerp(a[2], b[2]))
+}
+
+/// Visual stroke styling for an extracted [`ContourPoly`] region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ContourStyle {
+    pub stroke: Color32,
+    pub width: f32,
+}
+
+/// Maps a semantic region name (case-insensitive substring match) to a crisp contour color.
+pub(crate) fn contour_region_style(region: &str, dark: bool) -> ContourStyle {
+    let low = region.to_ascii_lowercase();
+    if low.contains("magnet") || low == "pm" || low.contains("_pm") {
+        // Violet / magenta for permanent magnets.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(225, 95, 245)
+            } else {
+                Color32::from_rgb(165, 30, 190)
+            },
+            width: 2.2,
+        }
+    } else if low.contains("rotor") || low.contains("iron") || low.contains("steel") || low.contains("stator") {
+        // Steel blue-gray for electrical steel / iron laminations.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(145, 185, 225)
+            } else {
+                Color32::from_rgb(55, 90, 130)
+            },
+            width: 2.0,
+        }
+    } else if low.contains("air") || low.contains("pocket") || low.contains("barrier") || low.contains("void") {
+        // Dark navy cutout for air pockets & flux barriers.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(75, 110, 175)
+            } else {
+                Color32::from_rgb(20, 38, 82)
+            },
+            width: 1.8,
+        }
+    } else if low.contains("fluid") || low.contains("channel") || low.contains("coolant") || low.contains("flow") {
+        // Bright cyan for fluid / cooling channels.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(65, 225, 240)
+            } else {
+                Color32::from_rgb(10, 145, 165)
+            },
+            width: 2.1,
+        }
+    } else if low.contains("housing") || low.contains("aluminum") || low.contains("casing") || low.contains("gearbox") {
+        // Aluminum silver for housings / structural shells.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(205, 212, 222)
+            } else {
+                Color32::from_rgb(95, 105, 120)
+            },
+            width: 2.0,
+        }
+    } else if low.contains("copper") || low.contains("winding") || low.contains("coil") {
+        // Warm copper for windings / coils.
+        ContourStyle {
+            stroke: if dark {
+                Color32::from_rgb(235, 150, 85)
+            } else {
+                Color32::from_rgb(175, 85, 25)
+            },
+            width: 2.0,
+        }
+    } else {
+        // Deterministic theme-aware palette fallback for custom regions.
+        let hash = low
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        ContourStyle {
+            stroke: theme::iface_palette(hash, dark),
+            width: 1.9,
+        }
+    }
+}
+
+fn field_min_max(field: &[f64]) -> (f64, f64) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in field {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        (0.0, 1.0)
+    } else {
+        (lo, hi)
+    }
+}
+
+fn effective_bbox(snap: &TopologySnapshot) -> ([f64; 2], [f64; 2]) {
+    let (a, b) = snap.bbox_2d;
+    let valid = a[0].is_finite()
+        && a[1].is_finite()
+        && b[0].is_finite()
+        && b[1].is_finite()
+        && (b[0] - a[0]).abs() > 1e-12
+        && (b[1] - a[1]).abs() > 1e-12;
+    if valid {
+        (
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        )
+    } else {
+        let mut lo = [f64::INFINITY, f64::INFINITY];
+        let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for c in &snap.contours {
+            for p in &c.pts {
+                if p[0].is_finite() && p[1].is_finite() {
+                    lo[0] = lo[0].min(p[0]);
+                    lo[1] = lo[1].min(p[1]);
+                    hi[0] = hi[0].max(p[0]);
+                    hi[1] = hi[1].max(p[1]);
+                }
+            }
+        }
+        if lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1] {
+            (lo, hi)
+        } else {
+            ([0.0, 0.0], [1.0, 1.0])
+        }
+    }
+}
+
+// =============================================================================
+// Unit Tests (Pure-Rust Helpers)
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_ramps_clamp_and_produce_distinct_endpoints() {
+        for ramp in [
+            ResolvedRamp::Viridis,
+            ResolvedRamp::Plasma,
+            ResolvedRamp::Coolwarm,
+        ] {
+            let c0 = sample_ramp(ramp, 0.0);
+            let cm = sample_ramp(ramp, 0.5);
+            let c1 = sample_ramp(ramp, 1.0);
+            assert_eq!(sample_ramp(ramp, -2.5), c0);
+            assert_eq!(sample_ramp(ramp, 3.0), c1);
+            assert_eq!(sample_ramp(ramp, f32::NAN), c0);
+            assert_ne!(c0, c1);
+            assert_ne!(c0, cm);
+        }
+        // Coolwarm midpoint should be neutral light gray (R ~= G ~= B).
+        let mid = sample_ramp(ResolvedRamp::Coolwarm, 0.5);
+        assert!((mid.r() as i32 - mid.g() as i32).abs() <= 2);
+        assert!((mid.g() as i32 - mid.b() as i32).abs() <= 2);
+
+        // Auto ramp dispatch covers stress, SDF, and density keys cleanly.
+        assert_eq!(auto_ramp_for_field("rotor_sdf_m"), ResolvedRamp::Coolwarm);
+        assert_eq!(auto_ramp_for_field("temp_k"), ResolvedRamp::Coolwarm);
+        assert_eq!(auto_ramp_for_field("von_mises_mpa"), ResolvedRamp::Plasma);
+        assert_eq!(auto_ramp_for_field("b_mag_t"), ResolvedRamp::Plasma);
+        assert_eq!(auto_ramp_for_field("fluid_density"), ResolvedRamp::Viridis);
+    }
+
+    #[test]
+    fn contour_region_colors_distinguish_materials() {
+        let iron = contour_region_style("rotor_iron", true);
+        let mag = contour_region_style("magnets", true);
+        let air = contour_region_style("air_pocket", true);
+        let fluid = contour_region_style("cooling_channel", true);
+        let housing = contour_region_style("gearbox_housing", true);
+
+        assert_ne!(iron.stroke, mag.stroke);
+        assert_ne!(mag.stroke, air.stroke);
+        assert_ne!(fluid.stroke, housing.stroke);
+        // Magnet should have strong red+blue (violet/magenta), fluid strong green+blue (cyan).
+        assert!(mag.stroke.r() > 180 && mag.stroke.b() > 200);
+        assert!(fluid.stroke.g() > 180 && fluid.stroke.b() > 200);
+    }
+
+    #[test]
+    fn pareto_nearest_point_picking_handles_radius_and_nan() {
+        let pts = vec![
+            (0, [10.0_f32, 20.0]),
+            (1, [50.0, 50.0]),
+            (2, [54.0, 53.0]),
+            (3, [f32::NAN, 50.0]),
+        ];
+        // Empty input returns None.
+        assert_eq!(pick_nearest_screen_point([50.0, 50.0], &[], 18.0), None);
+        // Picks exact/closest candidate within 18 px radius.
+        assert_eq!(pick_nearest_screen_point([53.0, 52.5], &pts, 18.0), Some(2));
+        assert_eq!(pick_nearest_screen_point([49.0, 49.0], &pts, 18.0), Some(1));
+        // Returns None when cursor is farther than max_dist_px.
+        assert_eq!(pick_nearest_screen_point([200.0, 200.0], &pts, 18.0), None);
+        // Non-finite cursor returns None.
+        assert_eq!(pick_nearest_screen_point([f32::NAN, 20.0], &pts, 18.0), None);
+    }
+
+    #[test]
+    fn objective_delta_formatting_handles_percent_and_units() {
+        // Minimize mass: 1.62 -> 1.40 kg (-13.58%) is an improvement.
+        let mass = format_objective_delta("Magnet mass", "kg", true, 1.62, 1.40);
+        assert_eq!(mass.improved, Some(true));
+        assert!(mass.text.contains("Magnet mass: 1.62 -> 1.4 kg"));
+        assert!(mass.text.contains("-13.58%"));
+
+        // Maximize efficiency [%]: 95.0 -> 95.6 % (+0.6 pp) is an improvement.
+        let eff = format_objective_delta("WLTC eff", "%", false, 95.0, 95.6);
+        assert_eq!(eff.improved, Some(true));
+        assert_eq!(eff.text, "WLTC eff: 95 -> 95.6 % (+0.6 pp)");
+
+        // Regressing a minimize objective marks improved = Some(false).
+        let worse = format_objective_delta("Loss", "W", true, 100.0, 112.0);
+        assert_eq!(worse.improved, Some(false));
+        assert!(worse.text.contains("+12%"));
+
+        // Zero baseline falls back cleanly to signed absolute delta.
+        let zero = format_objective_delta("Residual", "N", true, 0.0, 2.5);
+        assert_eq!(zero.improved, Some(false));
+        assert!(zero.text.contains("+2.5 N"));
+    }
+
+    #[test]
+    fn constraints_sort_most_binding_first_and_scale_bars() {
+        let cons = vec![
+            ConstraintMargin::le("stress_mpa", 240.0, 400.0, "MPa"), // viol = -160 (headroom)
+            ConstraintMargin::le("ripple_pct", 8.5, 5.0, "%"),       // viol = +3.5 (violated)
+            ConstraintMargin::ge("demag_pct", 11.0, 10.0, "%"),      // viol = -1.0 (tight feasible)
+            ConstraintMargin::le("temp_c", 165.0, 150.0, "°C"),      // viol = +15.0 (most violated)
+        ];
+        let order = sorted_constraint_indices(&cons);
+        assert_eq!(order, vec![3, 1, 2, 0]);
+        for c in &cons {
+            let f = constraint_bar_fraction(c);
+            assert!((0.05..=1.0).contains(&f));
+        }
+    }
+
+    #[test]
+    fn stage_cascade_funnel_reports_early_exit_savings() {
+        let s = format_stage_cascade_funnel(&[48, 22, 12], &[22, 12, 9]);
+        assert!(s.contains("Stage 0: 48 (22 pass)"));
+        assert!(s.contains("Stage 1: 22 (12 pass)"));
+        assert!(s.contains("Stage 2: 12 (9 pass)"));
+        assert!(s.contains("75% gated before final stage"));
+    }
+
+    #[test]
+    fn orbit_cam_basis_and_projection_preserve_orthonormality_and_depth() {
+        let cam = OrbitCam3D {
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            zoom: 1.0,
+        };
+        let (r, u, e) = cam.basis();
+        assert!((dot3_f32(r, r) - 1.0).abs() < 1e-5);
+        assert!((dot3_f32(u, u) - 1.0).abs() < 1e-5);
+        assert!((dot3_f32(e, e) - 1.0).abs() < 1e-5);
+        assert!(dot3_f32(r, u).abs() < 1e-5);
+        assert!(dot3_f32(r, e).abs() < 1e-5);
+        assert!(dot3_f32(u, e).abs() < 1e-5);
+        // Right-handed frame: right x up == eye_dir.
+        let rxu = cross3_f32(r, u);
+        for k in 0..3 {
+            assert!((rxu[k] - e[k]).abs() < 1e-5);
+        }
+
+        let vp = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0));
+        // Mesh center projects exactly to viewport center with z_cam = 0.
+        let pc = project_point_3d([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 2.0, &cam, vp);
+        assert!((pc[0] - 200.0).abs() < 1e-4);
+        assert!((pc[1] - 150.0).abs() < 1e-4);
+        assert!(pc[2].abs() < 1e-5);
+
+        // A point shifted toward eye_dir has larger z_cam (closer) than one shifted away.
+        let p_near = project_point_3d(
+            [1.0 + e[0], 2.0 + e[1], 3.0 + e[2]],
+            [1.0, 2.0, 3.0],
+            2.0,
+            &cam,
+            vp,
+        );
+        let p_far = project_point_3d(
+            [1.0 - e[0], 2.0 - e[1], 3.0 - e[2]],
+            [1.0, 2.0, 3.0],
+            2.0,
+            &cam,
+            vp,
+        );
+        assert!(p_near[2] > p_far[2]);
+
+        // Zooming in moves an off-center point further from the viewport center.
+        let cam_zoomed = OrbitCam3D { zoom: 2.0, ..cam };
+        let p1 = project_point_3d([2.0, 2.0, 3.0], [1.0, 2.0, 3.0], 2.0, &cam, vp);
+        let p2 = project_point_3d([2.0, 2.0, 3.0], [1.0, 2.0, 3.0], 2.0, &cam_zoomed, vp);
+        let d1 = (p1[0] - 200.0).hypot(p1[1] - 150.0);
+        let d2 = (p2[0] - 200.0).hypot(p2[1] - 150.0);
+        assert!((d2 / d1 - 2.0).abs() < 1e-4);
+
+        // Mesh bounds auto-center and compute positive radius.
+        let (ctr, rad) = compute_mesh_bounds(&[[-1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
+        assert!((ctr[0] - 1.0).abs() < 1e-5);
+        assert!((rad - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn triangle_3d_shading_is_two_sided_and_directional() {
+        let cam = OrbitCam3D {
+            yaw: 0.0,
+            pitch: 0.0,
+            zoom: 1.0,
+        };
+        let (right, up, eye) = cam.basis();
+        let base = [180u8, 180, 180, 255];
+        // Normal pointing directly toward the key light in camera space is brightest.
+        let key_cam = normalize3_f32([0.45, 0.55, 0.70]);
+        let key_world = [
+            key_cam[0] * right[0] + key_cam[1] * up[0] + key_cam[2] * eye[0],
+            key_cam[0] * right[1] + key_cam[1] * up[1] + key_cam[2] * eye[1],
+            key_cam[0] * right[2] + key_cam[1] * up[2] + key_cam[2] * eye[2],
+        ];
+        let dark_side_world = [
+            -right[0] * 0.1 - up[0] * 0.99,
+            -right[1] * 0.1 - up[1] * 0.99,
+            -right[2] * 0.1 - up[2] * 0.99,
+        ];
+        let c_key = shade_triangle_3d(key_world, base, &cam);
+        let c_grazing = shade_triangle_3d(dark_side_world, base, &cam);
+        assert!(c_key.r() > c_grazing.r());
+        // Two-sided illumination: flipping the normal produces the identical shaded color.
+        let c_flip = shade_triangle_3d([-key_world[0], -key_world[1], -key_world[2]], base, &cam);
+        assert_eq!(c_key, c_flip);
+        // Zero-alpha fallback produces a visible non-black metallic tone.
+        let c_fallback = shade_triangle_3d(key_world, [0, 0, 0, 0], &cam);
+        assert!(c_fallback.a() == 255 && c_fallback.b() > 100);
+    }
+}

@@ -17,15 +17,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_materials_editor_open")
+    egui::Id::unique("omp_materials_editor_open")
 }
 
 fn state_id() -> egui::Id {
-    egui::Id::new("omp_materials_editor_state")
+    egui::Id::unique("omp_materials_editor_state")
 }
 
 fn req_id() -> egui::Id {
-    egui::Id::new("omp_materials_editor_request")
+    egui::Id::unique("omp_materials_editor_request")
 }
 
 #[derive(Clone, Default)]
@@ -123,6 +123,7 @@ struct MatUi {
     asg_sel: Vec<u32>,
     asg_pick: Option<String>,
     asg_filter: String,
+    asg_inspect: Option<u32>,
 }
 
 impl Default for MatUi {
@@ -141,6 +142,7 @@ impl Default for MatUi {
             asg_sel: Vec::new(),
             asg_pick: None,
             asg_filter: String::new(),
+            asg_inspect: None,
         }
     }
 }
@@ -444,7 +446,7 @@ fn preview_state() -> &'static Mutex<Preview> {
 }
 
 fn model_dir_id() -> egui::Id {
-    egui::Id::new("mat_ed_model_dir")
+    egui::Id::unique("mat_ed_model_dir")
 }
 
 /// Tells the Materials editor the folder of the open model: texture paths inside it are stored relative to it, and relative
@@ -469,7 +471,7 @@ fn model_dir(ctx: &egui::Context) -> Option<std::path::PathBuf> {
 fn appearance_preview(ui: &mut egui::Ui, app: &MaterialAppearance, size: f32) {
     let ctx = ui.ctx().clone();
     let base = model_dir(&ctx);
-    let mut busy = false;
+    let busy;
     let mut tex = None;
     let mut err = None;
     {
@@ -1421,6 +1423,506 @@ pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut 
     changed
 }
 
+/// Material-relevant parameter keys for each component kind accepted by [`accepts_material`].
+fn material_param_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "body" => &["density", "young", "friction", "restitution", "rolling_friction", "spinning_friction"],
+        "peri_solid" => &["material", "density", "E", "nu", "young", "damping", "max_stretch", "k", "r", "viscosity", "pstiff"],
+        "fe_line" => &["E", "nu", "rho", "alpha", "beta", "damping"],
+        "fe_shell" => &["material", "E", "nu", "Ex", "Ey", "nuxy", "Gxy", "Gxz", "Gyz", "rho", "beta", "damping"],
+        "fe_solid" => &[
+            "E", "nu", "rho", "k", "cp", "alpha", "eps", "sigma", "yield", "hardening_slope", "beta", "ray_alpha",
+            "sy", "h_iso", "sigma_inf", "voce_delta", "h_kin", "c10", "c01", "kappa",
+            "ogden_mu1", "ogden_a1", "ogden_mu2", "ogden_a2", "ogden_mu3", "ogden_a3",
+        ],
+        "dielectric_region" => &["eps", "sigma"],
+        "th_mass" => &["cp"],
+        "th_conduction" => &["k"],
+        "th_radiation" | "radiation_bc" => &["emissivity"],
+        "mag_core" => &["material", "bh_curve", "loss_model", "ks", "alpha", "beta"],
+        "mag_pm" | "mag_magnet" => &["grade", "Br", "mu_rec"],
+        "mag_winding" => &["sigma"],
+        _ => &[],
+    }
+}
+
+/// Evaluates whether `p`'s visibility conditions (`show`, `show2`, `show_extra`) hold on `comp`.
+fn param_cond_matches(cond: (&str, &[&str]), comp: &Component, def: &omp::library::CompDef) -> bool {
+    let val = comp.params.get(cond.0).or_else(|| def.param(cond.0).map(|d| &d.default));
+    match val {
+        Some(Value::Choice(s) | Value::Text(s)) => cond.1.iter().any(|&v| v == s),
+        Some(Value::Bool(b)) => {
+            let s = if *b { "true" } else { "false" };
+            cond.1.iter().any(|&v| v == s)
+        }
+        _ => false,
+    }
+}
+
+fn param_visible(p: &omp::library::ParamDef, comp: &Component, def: &omp::library::CompDef) -> bool {
+    if let Some(c) = p.show
+        && !param_cond_matches(c, comp, def)
+    {
+        return false;
+    }
+    if let Some(c) = p.show2
+        && !param_cond_matches(c, comp, def)
+    {
+        return false;
+    }
+    p.show_extra.iter().all(|&c| param_cond_matches(c, comp, def))
+}
+
+/// Creates a new user [`MaterialDef`] seeded from `comp`'s current custom material attributes.
+fn material_from_component(comp: &Component, project: &Project) -> MaterialDef {
+    let mut m = comp
+        .material
+        .as_deref()
+        .and_then(|id| materials::find_material(&project.materials, id))
+        .map(|base| base.duplicate(&project.materials))
+        .unwrap_or_else(|| materials::new_user_material(&project.materials));
+    let base_name = format!("{} material", comp.name.trim());
+    let mut name = base_name.clone();
+    let mut k = 2usize;
+    while project.materials.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+        name = format!("{base_name} ({k})");
+        k += 1;
+    }
+    m.name = name;
+    m.description = format!("Custom material extracted from component '{}'.", comp.name);
+    let num = |key: &str| match comp.params.get(key) {
+        Some(Value::Num(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    };
+    if let Some(v) = num("rho").or_else(|| num("density")) {
+        m.rho = PropLaw::Const(v);
+    }
+    if let Some(v) = num("E").or_else(|| num("young")) {
+        m.youngs = PropLaw::Const(v);
+    }
+    if let Some(v) = num("nu") {
+        m.poisson = PropLaw::Const(v);
+    }
+    if let Some(v) = num("k") {
+        m.k_th = PropLaw::Const(v);
+    }
+    if let Some(v) = num("cp") {
+        m.cp = PropLaw::Const(v);
+    }
+    if comp.kind != "fe_line" && comp.kind != "mag_core" && let Some(v) = num("alpha") {
+        m.alpha_cte = PropLaw::Const(v);
+    }
+    if let Some(v) = num("emissivity") {
+        m.emissivity = PropLaw::Const(v);
+    }
+    if let Some(v) = num("sigma") {
+        m.sigma_el = PropLaw::Const(v);
+    }
+    if let Some(v) = num("eps") {
+        m.eps_r = PropLaw::Const((v / materials::EPS0).max(1e-12));
+    }
+    if let Some(v) = num("yield").or_else(|| num("sy")) {
+        m.yield_stress = Some(PropLaw::Const(v));
+    }
+    if let Some(v) = num("hardening_slope").or_else(|| num("h_iso")) {
+        m.hardening_modulus = Some(PropLaw::Const(v));
+    }
+    if let Some(v) = num("Br") {
+        m.br_remanence = Some(PropLaw::Const(v));
+    }
+    if let Some(v) = num("mu_rec") {
+        m.mu_r = PropLaw::Const(v);
+    }
+    if comp.kind == "mag_core"
+        && let (Some(ks), Some(alpha), Some(beta)) = (num("ks"), num("alpha"), num("beta"))
+    {
+        m.steinmetz = Some([ks, alpha, beta]);
+    }
+    if comp.kind == "mag_core"
+        && let Some(Value::Func(omp::model::FnSpec::Table { pts })) = comp.params.get("bh_curve")
+        && pts.len() >= 2
+    {
+        m.bh_inline = Some(pts.clone());
+        m.bh_table = None;
+    }
+    if comp.kind == "fe_shell"
+        && matches!(comp.params.get("material"), Some(Value::Choice(s)) if s == "Orthotropic")
+        && let (Some(e1), Some(e2), Some(nu12), Some(g12)) = (num("Ex"), num("Ey"), num("nuxy"), num("Gxy"))
+    {
+        let g13 = num("Gxz").unwrap_or(g12);
+        let g23 = num("Gyz").unwrap_or(g12);
+        m.orthotropic = Some(materials::OrthotropicMech {
+            e1: PropLaw::Const(e1),
+            e2: PropLaw::Const(e2),
+            e3: PropLaw::Const(e2),
+            nu12: PropLaw::Const(nu12),
+            nu13: PropLaw::Const(nu12),
+            nu23: PropLaw::Const(nu12),
+            g12: PropLaw::Const(g12),
+            g13: PropLaw::Const(g13),
+            g23: PropLaw::Const(g23),
+        });
+    }
+    m
+}
+
+/// Renders one editable material parameter row on a component assignment. Returns true when modified.
+fn edit_assignment_param(
+    ui: &mut egui::Ui,
+    comp_id: u32,
+    p: &omp::library::ParamDef,
+    comp: &mut Component,
+    inactive_note: Option<&str>,
+) -> bool {
+    use omp::library::ParamKind;
+    use omp::model::FnSpec;
+    let mut changed = false;
+
+    let lbl = ui.label(p.label);
+    let mut tip = p.help.to_string();
+    if let Some(note) = inactive_note {
+        if !tip.is_empty() {
+            tip.push_str("\n\n");
+        }
+        tip.push_str(note);
+    }
+    if !tip.is_empty() {
+        lbl.on_hover_text(tip);
+    }
+
+    let cur = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
+    match &p.kind {
+        ParamKind::Num(unit) => {
+            ui.horizontal(|ui| match cur {
+                Value::Param(mut expr) => {
+                    if ui.add(egui::TextEdit::singleline(&mut expr).desired_width(130.0).hint_text("parameter name")).changed() {
+                        comp.params.insert(p.key.to_string(), Value::Param(expr));
+                        changed = true;
+                    }
+                    if ui.small_button("123").on_hover_text("Switch to a constant number").clicked() {
+                        let v = match &p.default {
+                            Value::Num(d) => *d,
+                            _ => 0.0,
+                        };
+                        comp.params.insert(p.key.to_string(), Value::Num(v));
+                        changed = true;
+                    }
+                }
+                Value::Num(mut v) => {
+                    if sci(ui, &mut v) {
+                        comp.params.insert(p.key.to_string(), Value::Num(v));
+                        changed = true;
+                    }
+                    if ui.small_button("fx").on_hover_text("Bind to a model parameter / expression").clicked() {
+                        comp.params.insert(p.key.to_string(), Value::Param(String::new()));
+                        changed = true;
+                    }
+                }
+                _ => {
+                    let mut v = match &p.default {
+                        Value::Num(d) => *d,
+                        _ => 0.0,
+                    };
+                    if sci(ui, &mut v) {
+                        comp.params.insert(p.key.to_string(), Value::Num(v));
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if !unit.is_empty() && *unit != "-" {
+                    ui.label(RichText::new(*unit).small().weak());
+                }
+                if let Some(note) = inactive_note {
+                    ui.label(RichText::new("(inactive)").small().weak()).on_hover_text(note);
+                }
+            });
+        }
+        ParamKind::Int => {
+            let mut v = match cur {
+                Value::Int(i) => i,
+                _ => match &p.default {
+                    Value::Int(d) => *d,
+                    _ => 0,
+                },
+            };
+            if ui.add(egui::DragValue::new(&mut v).speed(1.0)).changed() {
+                comp.params.insert(p.key.to_string(), Value::Int(v));
+                changed = true;
+            }
+            ui.label("");
+        }
+        ParamKind::Bool => {
+            let mut b = match cur {
+                Value::Bool(v) => v,
+                _ => match &p.default {
+                    Value::Bool(d) => *d,
+                    _ => false,
+                },
+            };
+            if ui.checkbox(&mut b, "").changed() {
+                comp.params.insert(p.key.to_string(), Value::Bool(b));
+                changed = true;
+            }
+            ui.label("");
+        }
+        ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
+            let opts = p.kind.choice_options().unwrap_or_default();
+            let mut s = match cur {
+                Value::Choice(v) | Value::Text(v) => v,
+                _ => match &p.default {
+                    Value::Choice(d) | Value::Text(d) => d.clone(),
+                    _ => String::new(),
+                },
+            };
+            let prev = s.clone();
+            egui::ComboBox::from_id_salt(("mat_asg_choice", comp_id, p.key))
+                .selected_text(&s)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for opt in &opts {
+                        ui.selectable_value(&mut s, (*opt).to_string(), *opt);
+                    }
+                });
+            if s != prev {
+                comp.params.insert(p.key.to_string(), Value::Choice(s));
+                changed = true;
+            }
+            ui.label("");
+        }
+        ParamKind::Func(x_lbl, y_lbl) => {
+            let mut spec = match cur {
+                Value::Func(f) => f,
+                _ => match &p.default {
+                    Value::Func(d) => d.clone(),
+                    _ => FnSpec::Const { v: 0.0 },
+                },
+            };
+            match &mut spec {
+                FnSpec::Table { pts } => {
+                    let mut del: Option<usize> = None;
+                    let mut ed = false;
+                    egui::CollapsingHeader::new(RichText::new(format!("{} points ({x_lbl}, {y_lbl})", pts.len())).small())
+                        .id_salt(("mat_asg_tbl", comp_id, p.key))
+                        .show(ui, |ui| {
+                            let can_del = pts.len() > 2;
+                            for (k, pt) in pts.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ed |= sci(ui, &mut pt[0]);
+                                    ed |= sci(ui, &mut pt[1]);
+                                    if ui.add_enabled(can_del, egui::Button::new("×").small()).clicked() {
+                                        del = Some(k);
+                                    }
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("+ point").clicked() {
+                                    let last = pts.last().copied().unwrap_or([0.0, 0.0]);
+                                    pts.push([last[0] + 100.0, last[1]]);
+                                    ed = true;
+                                }
+                                if ui.small_button("sort").clicked() {
+                                    pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                                    ed = true;
+                                }
+                            });
+                        });
+                    if let Some(k) = del
+                        && pts.len() > 2
+                    {
+                        pts.remove(k);
+                        ed = true;
+                    }
+                    if ed {
+                        comp.params.insert(p.key.to_string(), Value::Func(spec));
+                        changed = true;
+                    }
+                }
+                FnSpec::Const { v } => {
+                    if sci(ui, v) {
+                        comp.params.insert(p.key.to_string(), Value::Func(spec));
+                        changed = true;
+                    }
+                }
+                _ => {
+                    ui.label(RichText::new("defined in component properties").small().weak());
+                }
+            }
+            ui.label(RichText::new(*y_lbl).small().weak());
+        }
+        ParamKind::Text => {
+            let mut s = match cur {
+                Value::Text(v) | Value::Choice(v) => v,
+                _ => String::new(),
+            };
+            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(160.0)).changed() {
+                comp.params.insert(p.key.to_string(), Value::Text(s));
+                changed = true;
+            }
+            ui.label("");
+        }
+        _ => {
+            ui.label(RichText::new("edit in component properties").small().weak());
+            ui.label("");
+        }
+    }
+    ui.end_row();
+    changed
+}
+
+/// Detail panel on the right of the Assignments tab: edits custom material properties directly on one component.
+fn assignment_detail(
+    ui: &mut egui::Ui,
+    st: &mut MatUi,
+    project: &mut Project,
+    comp_id: u32,
+    row_apply: &mut Option<(u32, MaterialDef)>,
+) -> bool {
+    let mut changed = false;
+    let Some(idx) = project.components.iter().position(|c| c.id == comp_id) else {
+        ui.label(RichText::new("Select a component on the left to inspect or edit its material properties.").weak());
+        return false;
+    };
+    let comp_name = project.components[idx].name.clone();
+    let comp_kind = project.components[idx].kind.clone();
+    let kind_label = omp::library::def(&comp_kind).map(|d| d.name).unwrap_or(comp_kind.as_str());
+    let matched_mat = current_material_name(&comp_kind, &project.components[idx].params, &project.components[idx].material, project);
+    let base_mat = project.components[idx]
+        .material
+        .as_deref()
+        .and_then(|id| materials::find_material(&project.materials, id));
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&comp_name).strong().size(15.0));
+        ui.label(RichText::new(kind_label).small().weak());
+    });
+    ui.horizontal_wrapped(|ui| {
+        if let Some(m) = &base_mat {
+            paint_swatch_dot(ui, &m.effective_appearance());
+        }
+        match (&matched_mat, &base_mat) {
+            (Some(name), _) => {
+                ui.label(RichText::new(format!("Assigned: {name}")).small());
+                if ui.small_button("Open in library").clicked() {
+                    request_open(ui.ctx(), Some(name.as_str()));
+                }
+            }
+            (None, Some(base)) => {
+                ui.label(RichText::new(format!("Custom values (modified from {})", base.name)).small().strong());
+                if ui.small_button(format!("Reset to {}", base.name)).on_hover_text("Re-apply the material's values to this component").clicked() {
+                    *row_apply = Some((comp_id, base.clone()));
+                }
+                if ui.small_button("Open in library").clicked() {
+                    request_open(ui.ctx(), Some(base.name.as_str()));
+                }
+            }
+            (None, None) => {
+                ui.label(RichText::new("Custom values").small().strong());
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let pick_text = matched_mat.clone().unwrap_or_else(|| "(custom values)".into());
+        egui::ComboBox::from_id_salt(("mat_ed_asg_detail_pick", comp_id))
+            .selected_text(pick_text)
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                if let Some(m) = material_menu(ui, &project.materials) {
+                    *row_apply = Some((comp_id, m));
+                }
+            });
+        if ui
+            .button("Save as new material…")
+            .on_hover_text("Create a reusable user material in the Library from this component's current property values")
+            .clicked()
+        {
+            let m = material_from_component(&project.components[idx], project);
+            let new_id = m.id.clone();
+            let new_name = m.name.clone();
+            project.materials.push(m);
+            project.components[idx].material = Some(new_id);
+            st.sel = Sel::User(project.materials.len() - 1);
+            st.status = format!("Saved '{new_name}' to My materials from '{comp_name}'");
+            changed = true;
+        }
+        let other_sel: Vec<u32> = st.asg_sel.iter().copied().filter(|&id| id != comp_id).collect();
+        if !other_sel.is_empty()
+            && ui
+                .button(format!("Copy values to {} selected", other_sel.len()))
+                .on_hover_text("Copy these custom material property values onto every other checked component that shares the same property keys")
+                .clicked()
+        {
+            let keys = material_param_keys(&comp_kind);
+            let src_vals: Vec<(String, Value)> = keys
+                .iter()
+                .filter_map(|&k| project.components[idx].params.get(k).map(|v| (k.to_string(), v.clone())))
+                .collect();
+            let src_mat = project.components[idx].material.clone();
+            let mut n_updated = 0usize;
+            for target_id in other_sel {
+                if let Some(tc) = project.components.iter_mut().find(|c| c.id == target_id) {
+                    let tkeys = material_param_keys(&tc.kind);
+                    let mut touched = false;
+                    for (k, v) in &src_vals {
+                        if tkeys.contains(&k.as_str()) {
+                            tc.params.insert(k.clone(), v.clone());
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        tc.material = src_mat.clone();
+                        n_updated += 1;
+                    }
+                }
+            }
+            if n_updated > 0 {
+                st.status = format!("Copied custom material properties to {n_updated} component(s)");
+                changed = true;
+            }
+        }
+    });
+    ui.separator();
+    ui.label(RichText::new("Material properties (editing directly sets custom values on this component)").small().weak());
+    ui.add_space(4.0);
+
+    let Some(def) = omp::library::def(&comp_kind) else {
+        ui.label(RichText::new("Unknown component type.").weak());
+        return changed;
+    };
+    let keys = material_param_keys(&comp_kind);
+    let comp = &mut project.components[idx];
+    let mut shown_any = false;
+    egui::Grid::new(("mat_ed_asg_props", comp_id)).num_columns(3).striped(true).spacing([10.0, 5.0]).show(ui, |ui| {
+        ui.label(RichText::new("Property").small().strong());
+        ui.label(RichText::new("Value").small().strong());
+        ui.label(RichText::new("Unit").small().strong());
+        ui.end_row();
+        for p in &def.params {
+            let is_mat = keys.contains(&p.key) || (p.group == "Material" && p.key != "gravity");
+            if !is_mat {
+                continue;
+            }
+            let vis = param_visible(p, comp, def);
+            let inactive_note = if vis {
+                None
+            } else if comp_kind == "body" && p.key == "density" {
+                Some("Mass properties mode is not 'From density'; density is stored on the body and used when Mass properties is set to 'From density'.")
+            } else if comp_kind == "body" && p.key == "young" {
+                Some("Contact is currently off on this body; Young's modulus is stored and used when Contact is enabled.")
+            } else {
+                continue;
+            };
+            shown_any = true;
+            changed |= edit_assignment_param(ui, comp_id, p, comp, inactive_note);
+        }
+    });
+    if !shown_any {
+        ui.label(RichText::new("No editable material properties are active for this component's current mode.").small().weak());
+    }
+    changed
+}
+
 fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
     let mut changed = false;
     // rows: components with material fields, by name
@@ -1444,78 +1946,95 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
     rows.sort_by_key(|r| (r.name.to_lowercase(), r.id));
     let q = st.asg_filter.trim().to_lowercase();
     let shown: Vec<&Row> = rows.iter().filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || r.kind.to_lowercase().contains(&q) || r.material.as_deref().unwrap_or("").to_lowercase().contains(&q)).collect();
-    ui.label(RichText::new("Components of the model map with material fields. Assigning copies the material's properties into the component's attributes.").small().weak());
-    ui.horizontal_wrapped(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.asg_filter).hint_text("filter components…").desired_width(180.0));
-        if ui.button("Select all shown").clicked() {
-            for r in &shown {
-                if !st.asg_sel.contains(&r.id) {
-                    st.asg_sel.push(r.id);
-                }
-            }
-        }
-        if ui.button("Clear selection").clicked() {
-            st.asg_sel.clear();
-        }
-    });
+
+    if st.asg_inspect.is_none_or(|id| !project.components.iter().any(|c| c.id == id && accepts_material(&c.kind))) {
+        st.asg_inspect = shown.first().map(|r| r.id);
+    }
+
     let mut apply: Option<MaterialDef> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Assign");
-        let label = st.asg_pick.clone().unwrap_or_else(|| "choose material…".into());
-        egui::ComboBox::from_id_salt("mat_ed_asg_pick").selected_text(label).width(200.0).show_ui(ui, |ui| {
-            if let Some(m) = material_menu(ui, &project.materials) {
-                st.asg_pick = Some(m.name.clone());
-            }
-        });
-        let n_sel = st.asg_sel.len();
-        let can = n_sel > 0 && st.asg_pick.is_some();
-        if ui.add_enabled(can, egui::Button::new(format!("to {n_sel} selected component(s)"))).clicked()
-            && let Some(name) = &st.asg_pick
-        {
-            apply = materials::find_material(&project.materials, name);
-        }
-    });
-    ui.separator();
-    // per-row single assignment chosen in the row's dropdown
     let mut row_apply: Option<(u32, MaterialDef)> = None;
-    egui::ScrollArea::vertical().id_salt("mat_ed_asg_scroll").show(ui, |ui| {
-        if shown.is_empty() {
-            ui.label(RichText::new("No component with material fields on the map (solid bodies, FE parts, thermal masses and conductions, magnetic cores and magnets, dielectric regions …).").small().weak());
-        }
-        egui::Grid::new("mat_ed_asg_grid").num_columns(4).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-            ui.label("");
-            ui.label(RichText::new("Component").small().strong());
-            ui.label(RichText::new("Type").small().strong());
-            ui.label(RichText::new("Material").small().strong());
-            ui.end_row();
-            for r in &shown {
-                let mut on = st.asg_sel.contains(&r.id);
-                if ui.checkbox(&mut on, "").changed() {
-                    if on {
+
+    egui::Panel::left("mat_ed_asg_list").default_size(510.0).resizable(true).show(ui, |ui| {
+        ui.label(RichText::new("Components with material fields. Select a component to edit its properties directly, or assign a library material.").small().weak());
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut st.asg_filter).hint_text("filter components…").desired_width(170.0));
+            if ui.button("Select all shown").clicked() {
+                for r in &shown {
+                    if !st.asg_sel.contains(&r.id) {
                         st.asg_sel.push(r.id);
-                    } else {
-                        st.asg_sel.retain(|&x| x != r.id);
                     }
                 }
-                ui.label(&r.name);
-                ui.label(RichText::new(&r.kind).small().weak());
-                ui.horizontal(|ui| {
-                    let text = r.material.clone().unwrap_or_else(|| "(custom values)".into());
-                    egui::ComboBox::from_id_salt(("mat_ed_asg_row", r.id)).selected_text(text).width(190.0).show_ui(ui, |ui| {
-                        if let Some(m) = material_menu(ui, &project.materials) {
-                            row_apply = Some((r.id, m));
+            }
+            if ui.button("Clear selection").clicked() {
+                st.asg_sel.clear();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Assign");
+            let label = st.asg_pick.clone().unwrap_or_else(|| "choose material…".into());
+            egui::ComboBox::from_id_salt("mat_ed_asg_pick").selected_text(label).width(190.0).show_ui(ui, |ui| {
+                if let Some(m) = material_menu(ui, &project.materials) {
+                    st.asg_pick = Some(m.name.clone());
+                }
+            });
+            let n_sel = st.asg_sel.len();
+            let can = n_sel > 0 && st.asg_pick.is_some();
+            if ui.add_enabled(can, egui::Button::new(format!("to {n_sel} selected"))).clicked()
+                && let Some(name) = &st.asg_pick
+            {
+                apply = materials::find_material(&project.materials, name);
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("mat_ed_asg_scroll").show(ui, |ui| {
+            if shown.is_empty() {
+                ui.label(RichText::new("No component with material fields on the map (solid bodies, FE parts, thermal masses and conductions, magnetic cores and magnets, dielectric regions …).").small().weak());
+            }
+            egui::Grid::new("mat_ed_asg_grid").num_columns(4).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.label("");
+                ui.label(RichText::new("Component").small().strong());
+                ui.label(RichText::new("Type").small().strong());
+                ui.label(RichText::new("Material").small().strong());
+                ui.end_row();
+                for r in &shown {
+                    let mut on = st.asg_sel.contains(&r.id);
+                    if ui.checkbox(&mut on, "").changed() {
+                        if on {
+                            st.asg_sel.push(r.id);
+                        } else {
+                            st.asg_sel.retain(|&x| x != r.id);
+                        }
+                    }
+                    if ui.selectable_label(st.asg_inspect == Some(r.id), &r.name).on_hover_text("Inspect and edit this component's material properties").clicked() {
+                        st.asg_inspect = Some(r.id);
+                    }
+                    ui.label(RichText::new(&r.kind).small().weak());
+                    ui.horizontal(|ui| {
+                        let text = r.material.clone().unwrap_or_else(|| "(custom values)".into());
+                        egui::ComboBox::from_id_salt(("mat_ed_asg_row", r.id)).selected_text(text).width(165.0).show_ui(ui, |ui| {
+                            if let Some(m) = material_menu(ui, &project.materials) {
+                                row_apply = Some((r.id, m));
+                            }
+                        });
+                        if ui.small_button("Edit").on_hover_text("Edit this component's material properties directly").clicked() {
+                            st.asg_inspect = Some(r.id);
                         }
                     });
-                    if let Some(name) = &r.material
-                        && ui.small_button("Edit…").clicked()
-                    {
-                        request_open(ui.ctx(), Some(name.as_str()));
-                    }
-                });
-                ui.end_row();
-            }
+                    ui.end_row();
+                }
+            });
         });
     });
+
+    let inspect_id = st.asg_inspect;
+    egui::ScrollArea::vertical().id_salt("mat_ed_asg_detail").show(ui, |ui| {
+        if let Some(cid) = inspect_id {
+            changed |= assignment_detail(ui, st, project, cid, &mut row_apply);
+        } else {
+            ui.label(RichText::new("Select a component on the left to edit its material properties.").weak());
+        }
+    });
+
     let mut targets: Vec<(u32, MaterialDef)> = Vec::new();
     if let Some(m) = apply {
         for &id in &st.asg_sel {

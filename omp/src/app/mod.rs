@@ -56,6 +56,7 @@ mod tables_window;
 mod theme;
 mod timing_view;
 mod titlebar;
+mod topopt_view;
 mod view3d;
 mod view3d_gpu;
 mod viewkit;
@@ -65,7 +66,7 @@ use canvas::Selection;
 use doc::Doc;
 use eframe::egui::{self, Color32, RichText};
 use icons::ui as ic;
-use omp::library::{self, Cat, Dim, Side};
+use omp::library::{self, Dim, Side};
 use omp::model::Project;
 use omp::run;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,14 @@ pub(crate) enum BottomTab {
     Checks,
 }
 
+/// Navigation action triggered from the "Examples using this component" section of component docs.
+enum CompDocAction {
+    /// Open example `idx` directly (closing modal/manual/home view cleanly).
+    OpenExample(usize),
+    /// Open Home -> Examples filtered to component `kind`.
+    ShowInLibrary(&'static str),
+}
+
 /// Example library state (shown in the Examples tab of the home page).
 struct ExampleBrowser {
     filter: String,
@@ -96,6 +105,18 @@ struct ExampleBrowser {
     physics: Option<omp::library::Physics>,
     /// second tier: problem type within the physics group (None: all)
     topic: Option<&'static str>,
+    /// component kinds (or `"stdcell:<name>"`) selected in the Components filter dropdown
+    components: std::collections::BTreeSet<String>,
+    /// false: match examples containing ANY selected component; true: match ALL selected components
+    comp_match_all: bool,
+    /// search text inside the Components filter dropdown
+    comp_search: String,
+    /// tree arrangement inside the Components filter dropdown (false: physics -> type; true: dimension -> type)
+    comp_by_dim_tree: bool,
+    /// dimension quick-filter bitmask inside the Components filter dropdown (physics tree mode; 0 = all)
+    comp_dims: u8,
+    /// physics quick-filter set inside the Components filter dropdown (dimension tree mode; empty = all)
+    comp_phys: std::collections::BTreeSet<omp::library::Physics>,
     selected: usize,
     descriptions: std::collections::HashMap<usize, (String, usize, usize)>,
     /// 3D thumbnails (None: the example has no 3D geometry)
@@ -407,7 +428,22 @@ impl OmpApp {
             global_msgs_open: false,
             bottom: BottomTab::Messages,
             msgs_seen: (0, 0, None),
-            examples: ExampleBrowser { filter: String::new(), physics: None, topic: None, selected: di, descriptions: Default::default(), thumbs: Default::default(), sketches: Default::default(), thumb_rx: None },
+            examples: ExampleBrowser {
+                filter: String::new(),
+                physics: None,
+                topic: None,
+                components: Default::default(),
+                comp_match_all: false,
+                comp_search: String::new(),
+                comp_by_dim_tree: false,
+                comp_dims: 0,
+                comp_phys: Default::default(),
+                selected: di,
+                descriptions: Default::default(),
+                thumbs: Default::default(),
+                sketches: Default::default(),
+                thumb_rx: None,
+            },
             doc_kind: None,
             manual: None,
             manual_filter: String::new(),
@@ -504,6 +540,39 @@ impl OmpApp {
             .pick_file()
         {
             self.open_path(path);
+        }
+    }
+
+    pub(super) fn import_robot_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Robot (MJCF / URDF / UsdPhysics)")
+            .add_filter("Robot models (MJCF, URDF, UsdPhysics)", &["xml", "mjcf", "urdf", "usda"])
+            .pick_file()
+        {
+            let opts = omp::robotics::RobotImportOptions {
+                controller: omp::robotics::RobotControllerKind::None,
+                add_contact_sensors: true,
+                model_name: None,
+            };
+            match omp::robotics::import_robot_from_path(&path, &opts) {
+                Ok((p, rep)) => {
+                    let mut d = Doc::new(p, None);
+                    d.messages.push((
+                        false,
+                        format!(
+                            "imported {} [{}]: {} bodies, {} joints, {} motors, {} contact sensor(s)",
+                            path.display(),
+                            rep.format,
+                            rep.bodies,
+                            rep.joints,
+                            rep.motors,
+                            rep.contact_sensors.len()
+                        ),
+                    ));
+                    self.add_doc(d, true);
+                }
+                Err(e) => self.docs[self.active].messages.push((true, format!("robot import failed: {e}"))),
+            }
         }
     }
 
@@ -979,7 +1048,7 @@ impl OmpApp {
     }
 
     /// Metadata `(display_label, concise_summary)` for a built-in CMOS standard cell.
-    fn stdcell_meta(name: &'static str) -> (&'static str, &'static str) {
+    pub(super) fn stdcell_meta(name: &'static str) -> (&'static str, &'static str) {
         match name {
             "cmos_inv" => ("CMOS Inverter", "Complementary PMOS/NMOS inverter (in, out)"),
             "cmos_nand2" => ("CMOS 2-Input NAND", "Static 2-input NAND gate (a, b → out)"),
@@ -1053,17 +1122,25 @@ impl OmpApp {
         let mut open_geom = None;
         let mut sub_action: Option<(u32, props::SubAct)> = None;
         let mut changed = false;
-        // a component's panel is titled with its name; its documentation button sits left of the close button
+        // a component's panel is titled with its component type and dimensionality; its documentation button sits left of the close button
         // a selection made with a plain click on the map does not open its properties: the model info shows instead
         let sel = if d.canvas.props_open { d.canvas.selected.clone() } else { None };
-        let (title, doc_of) = match sel {
+        let (title, dim_tag, doc_of): (String, Option<(&'static str, [u8; 3])>, Option<&'static str>) = match sel {
             Some(Selection::Comp(id)) => match d.project.comp(id) {
-                Some(c) => (if c.name.trim().is_empty() { "Component".to_string() } else { c.name.clone() }, library::def(&c.kind).map(|def| def.kind)),
-                None => ("Component".to_string(), None),
+                Some(c) if c.sub.is_some() => {
+                    let sub_def = c.sub.as_ref().map(|s| s.def.as_str()).unwrap_or("");
+                    let title = if sub_def.is_empty() { "Subassembly".to_string() } else { format!("Subassembly · {sub_def}") };
+                    (title, None, None)
+                }
+                Some(c) => match library::def(&c.kind) {
+                    Some(def) => (def.name.to_string(), Some((def.dim.short(), def.dim.color())), Some(def.kind)),
+                    None => ("Component".to_string(), None, None),
+                },
+                None => ("Component".to_string(), None, None),
             },
-            Some(Selection::Conn(_)) => ("Connection".to_string(), None),
-            Some(Selection::Note(_)) => ("Note".to_string(), None),
-            None => ("Model info".to_string(), None),
+            Some(Selection::Conn(_)) => ("Connection".to_string(), None, None),
+            Some(Selection::Note(_)) => ("Note".to_string(), None, None),
+            None => ("Model info".to_string(), None, None),
         };
         let mut close = false;
         ui.horizontal(|ui| {
@@ -1076,7 +1153,10 @@ impl OmpApp {
                 }
                 // the title takes the space left of the buttons
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                    if let Some((dim_short, col)) = dim_tag {
+                        ui.label(RichText::new(dim_short).strong().color(Color32::from_rgb(col[0], col[1], col[2])));
+                    }
+                    ui.add(egui::Label::new(RichText::new(&title).strong()).truncate()).on_hover_text(&title);
                 });
             });
         });
@@ -1212,14 +1292,19 @@ impl OmpApp {
         }
     }
 
-    /// Reference page of one component: headered sections (overview, interfaces, attributes, notes).
-    /// Returns the link the user clicked in the text.
-    fn doc_page(ui: &mut egui::Ui, d: &omp::library::CompDef) -> Option<markdown::DocLink> {
+    /// Reference page of one component: headered sections (overview, interfaces, attributes, notes,
+    /// and examples using this component). Returns the link the user clicked in the text.
+    fn doc_page(ui: &mut egui::Ui, d: &omp::library::CompDef, action: &mut Option<CompDocAction>) -> Option<markdown::DocLink> {
         let mut none = markdown::SearchHighlight::none();
-        Self::doc_page_search(ui, d, &mut none)
+        Self::doc_page_search(ui, d, &mut none, action)
     }
 
-    fn doc_page_search(ui: &mut egui::Ui, d: &omp::library::CompDef, search: &mut markdown::SearchHighlight<'_>) -> Option<markdown::DocLink> {
+    fn doc_page_search(
+        ui: &mut egui::Ui,
+        d: &omp::library::CompDef,
+        search: &mut markdown::SearchHighlight<'_>,
+        action: &mut Option<CompDocAction>,
+    ) -> Option<markdown::DocLink> {
         let doc = omp::docs::component_doc(d);
         let mut link = None;
         ui.horizontal(|ui| {
@@ -1290,7 +1375,113 @@ impl OmpApp {
             head(ui, "Notes");
             link = link.or(markdown::show_search(ui, ("doc_notes", d.kind), &doc.notes, search));
         }
+        // Examples using this component
+        home::demo_component_index_prefetch();
+        match home::demo_component_index_ready() {
+            None => {
+                head(ui, "Examples using this component");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Indexing examples…").weak());
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Some(idx) => {
+                let matches = idx.demos_using(d.kind);
+                if matches.is_empty() {
+                    head(ui, "Examples using this component");
+                    ui.label(RichText::new("No bundled examples use this component.").weak());
+                } else {
+                    head(ui, &format!("Examples using this component ({})", matches.len()));
+                    let accent = theme::accent(ui.visuals().dark_mode);
+                    ui.horizontal_wrapped(|ui| {
+                        let lib_btn = egui::Button::new((
+                            icons::atom_colored(ic::LIBRARY, 14.0, accent),
+                            RichText::new(format!("Show all {} in Example Library", matches.len())).color(accent).strong(),
+                        ));
+                        if ui
+                            .add(lib_btn)
+                            .on_hover_text("Open the Example Library filtered to examples containing this component")
+                            .clicked()
+                        {
+                            *action = Some(CompDocAction::ShowInLibrary(d.kind));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let demos = omp::demos::demos();
+                    const INLINE_LIMIT: usize = 24;
+                    let expand_id = egui::Id::unique(("comp_doc_expand_examples", d.kind));
+                    let mut expanded = ui.data(|m| m.get_temp::<bool>(expand_id)).unwrap_or(false);
+                    let shown = if expanded || matches.len() <= INLINE_LIMIT { matches } else { &matches[..INLINE_LIMIT] };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for &demo_idx in shown {
+                            if let Some(demo) = demos.get(demo_idx) {
+                                let tip = format!(
+                                    "{}\n{} · {} · {}\n\nClick to open this example directly.",
+                                    demo.name,
+                                    demo.dim,
+                                    demo.topic,
+                                    demo.complexity.name()
+                                );
+                                if ui
+                                    .add(egui::Button::new((icons::atom_sized(ic::MAP, 13.0), demo.name)))
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    *action = Some(CompDocAction::OpenExample(demo_idx));
+                                }
+                            }
+                        }
+                    });
+                    if matches.len() > INLINE_LIMIT {
+                        ui.add_space(4.0);
+                        let toggle_lbl = if expanded {
+                            "Show fewer".to_string()
+                        } else {
+                            format!("Show {} more…", matches.len() - INLINE_LIMIT)
+                        };
+                        if ui.add(egui::Button::new(RichText::new(toggle_lbl).small().color(accent)).frame_when_inactive(false)).clicked() {
+                            expanded = !expanded;
+                            ui.data_mut(|m| m.insert_temp(expand_id, expanded));
+                        }
+                    }
+                }
+            }
+        }
         link
+    }
+
+    fn handle_comp_doc_action(&mut self, ctx: &egui::Context, act: CompDocAction) {
+        match act {
+            CompDocAction::OpenExample(idx) => {
+                self.doc_kind = None;
+                self.manual = None;
+                self.open_example(idx);
+            }
+            CompDocAction::ShowInLibrary(kind) => {
+                self.doc_kind = None;
+                self.manual = None;
+                self.open_examples_filtered_by_component(ctx, kind);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn open_examples_filtered_by_component(&mut self, ctx: &egui::Context, kind: &str) {
+        self.examples.filter.clear();
+        self.examples.physics = None;
+        self.examples.topic = None;
+        self.examples.components.clear();
+        self.examples.components.insert(kind.to_string());
+        self.examples.comp_match_all = false;
+        home::clear_ex_filters(ctx);
+        if let Some(idx) = home::demo_component_index_ready()
+            && let Some(&first) = idx.demos_using(kind).first()
+        {
+            self.examples.selected = first;
+        }
+        self.show_home(home::HomeTab::Examples);
     }
 
     /// Opens what a documentation link points at: a component page, a manual section, an example in the
@@ -1302,7 +1493,7 @@ impl OmpApp {
                     let sec = self.manual.map(|m| m.0).unwrap_or(0);
                     self.manual = Some((sec, Some(d.kind)));
                     self.doc_kind = None;
-                    ctx.data_mut(|m| m.insert_temp(egui::Id::new("omp_man_reveal"), d.kind.to_string()));
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_man_reveal"), d.kind.to_string()));
                 }
             }
             markdown::DocLink::Manual(title) => {
@@ -1330,9 +1521,10 @@ impl OmpApp {
         };
         let mut close = false;
         let mut nav = None;
+        let mut comp_act = None;
         egui::Modal::new(egui::Id::unique("comp_doc")).show(ctx, |ui| {
             ui.set_width(620.0);
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.75).show(ui, |ui| nav = Self::doc_page(ui, d));
+            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.75).show(ui, |ui| nav = Self::doc_page(ui, d, &mut comp_act));
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1347,7 +1539,9 @@ impl OmpApp {
         if close {
             self.doc_kind = None;
         }
-        if let Some(l) = nav {
+        if let Some(act) = comp_act {
+            self.handle_comp_doc_action(ctx, act);
+        } else if let Some(l) = nav {
             self.follow_doc_link(ctx, l);
         }
     }
@@ -1364,7 +1558,7 @@ impl OmpApp {
         if let Some(ok) = ctx.data(|m| m.get_temp::<bool>(key)) {
             return ok.then_some(ci);
         }
-        let ok = omp::gltf_export::export_case_to_glb(r, &omp::gltf_export::GlbOptions::default()).is_ok();
+        let ok = omp::html3d::has_exportable_3d(r);
         ctx.data_mut(|m| m.insert_temp(key, ok));
         ok.then_some(ci)
     }
@@ -1475,22 +1669,24 @@ impl OmpApp {
                 }
             }
             if ui
-                .button("Export WebGL HTML")
-                .on_hover_text("Export a shareable, single self-contained offline WebGL2 HTML 3D viewer file (.html)")
+                .button("Export HTML 3D")
+                .on_hover_text("Export an interactive Three.js + MuTracer HTML 3D viewer (.html) with all 3D assets, result quantities, and ray-traced export")
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("HTML 3D Viewer", &["html"])
                     .set_file_name(format!("{}_3d.html", d.title().replace(' ', "_")))
                     .save_file()
             {
-                let opts = omp::gltf_export::GlbOptions {
-                    animate: d.results[ci].frames.len() > 1,
+                let opts = omp::html3d::Html3dOptions {
+                    mode: omp::html3d::HtmlViewerMode::Interactive,
+                    animate: true,
+                    dark: ui.visuals().dark_mode,
                     appearances: omp::materials::component_appearances(&d.project),
                     texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
                     ..Default::default()
                 };
                 let title = format!("{} — {}", d.title(), d.results[ci].case_name);
-                match omp::gltf_export::export_html3d_file(&path, &title, &d.results[ci], &opts) {
+                match omp::html3d::export_html3d_file(&path, &title, &d.results[ci], &opts) {
                     Ok(bytes) => {
                         d.recorder.record(omp::recorder::RecordedAction::ExportResults {
                             format: "html3d".into(),
@@ -1499,7 +1695,7 @@ impl OmpApp {
                         });
                         d.messages.push((
                             false,
-                            format!("exported WebGL HTML ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
+                            format!("exported HTML 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
                         ));
                     }
                     Err(e) => d.messages.push((true, format!("HTML 3D export failed: {e}"))),
@@ -1593,7 +1789,7 @@ impl OmpApp {
     /// the primary one first for multi-physics components): (physics name, indexes into the library),
     /// both sorted alphabetically. Cached for the session.
     fn comp_groups(ctx: &egui::Context) -> std::sync::Arc<Vec<(&'static str, Vec<usize>)>> {
-        let key = egui::Id::new("omp_comp_groups");
+        let key = egui::Id::unique("omp_comp_groups");
         if let Some(g) = ctx.data_mut(|d| d.get_temp::<std::sync::Arc<Vec<(&'static str, Vec<usize>)>>>(key)) {
             return g;
         }
@@ -1618,7 +1814,7 @@ impl OmpApp {
     /// Pre-lowercased full-text search index for manual sections and component reference pages.
     /// Built once per session and cached in egui temporary data.
     fn manual_search_index(ctx: &egui::Context) -> std::sync::Arc<(Vec<(String, String)>, Vec<String>)> {
-        let key = egui::Id::new("omp_manual_search_index");
+        let key = egui::Id::unique("omp_manual_search_index");
         if let Some(idx) = ctx.data_mut(|d| d.get_temp::<std::sync::Arc<(Vec<(String, String)>, Vec<String>)>>(key)) {
             return idx;
         }
@@ -1700,17 +1896,18 @@ impl OmpApp {
 
     fn manual_window(&mut self, ctx: &egui::Context) {
         // links clicked in the example descriptions of the example library
-        if let Some(l) = ctx.data_mut(|d| d.remove_temp::<markdown::DocLink>(egui::Id::new("omp_doc_nav"))) {
+        if let Some(l) = ctx.data_mut(|d| d.remove_temp::<markdown::DocLink>(egui::Id::unique("omp_doc_nav"))) {
             self.follow_doc_link(ctx, l);
         }
         let Some((mut sec, mut comp)) = self.manual else { return };
         let mut open = true;
         let mut nav: Option<markdown::DocLink> = None;
+        let mut comp_act: Option<CompDocAction> = None;
         let sections = omp::docs::manual();
         let groups = Self::comp_groups(ctx);
         let search_index = Self::manual_search_index(ctx);
         // a component opened by a link: unfold its group once
-        let reveal: Option<String> = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("omp_man_reveal")));
+        let reveal: Option<String> = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("omp_man_reveal")));
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ManualPage {
             Section(usize),
@@ -1719,7 +1916,7 @@ impl OmpApp {
         detach::native_window(ctx, "manual", "OpenMultiPhysics documentation", [980.0, 680.0], &mut open, |ui| {
             let lib = library::library();
             let (ref sec_index, ref comp_index) = *search_index;
-            let search_id = egui::Id::new("manual_search_input");
+            let search_id = egui::Id::unique("manual_search_input");
             if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                 ui.memory_mut(|m| m.request_focus(search_id));
             }
@@ -1918,7 +2115,7 @@ impl OmpApp {
                         }
                         ui.label(RichText::new("Component reference").strong());
                         for (gname, shown) in &matching_groups {
-                            let id = egui::Id::new(("man_phys_group", *gname));
+                            let id = egui::Id::unique(("man_phys_group", *gname));
                             // `reveal` is taken once, so a link unfolds the group in one frame and the user can fold it again
                             let revealed = reveal.as_ref().is_some_and(|k| shown.iter().any(|i| lib[*i].kind == k.as_str()));
                             let mut h = egui::CollapsingHeader::new(RichText::new(format!("{gname} ({})", shown.len())).strong()).id_salt(id).default_open(false);
@@ -1949,7 +2146,7 @@ impl OmpApp {
                 count: 0,
             };
             egui::ScrollArea::vertical().id_salt("man_body").show(ui, |ui| match comp.and_then(omp::library::def) {
-                Some(d) => nav = Self::doc_page_search(ui, d, &mut search),
+                Some(d) => nav = Self::doc_page_search(ui, d, &mut search, &mut comp_act),
                 None => {
                     if let Some((t, body)) = sections.get(sec) {
                         ui.heading(*t);
@@ -1976,7 +2173,9 @@ impl OmpApp {
             self.manual_scroll_to_match = false;
         });
         self.manual = if open { Some((sec, comp)) } else { None };
-        if let Some(l) = nav {
+        if let Some(act) = comp_act {
+            self.handle_comp_doc_action(ctx, act);
+        } else if let Some(l) = nav {
             self.follow_doc_link(ctx, l);
         }
     }
@@ -2167,17 +2366,35 @@ impl eframe::App for OmpApp {
         rom_explorer::show(&ctx);
         worker_status::show(&ctx);
         self.manual_window(&ctx);
-        let design_log = if self.home { &[][..] } else { self.docs.get(self.active).map(|d| d.design_log.as_slice()).unwrap_or(&[]) };
-        self.assistant.show(&ctx, design_log);
+        let active_doc = if self.home {
+            None
+        } else {
+            self.docs.get(self.active).map(|d| assistant::ActiveModelCtx {
+                doc_id: d.id,
+                geom_rev: d.geom_rev,
+                project: &d.project,
+                path: d.path.as_deref(),
+                design_log: d.design_log.as_slice(),
+            })
+        };
+        self.assistant.show(&ctx, active_doc);
         self.doc_dialog(&ctx);
         self.confirm_dialog(&ctx);
         // title bar, view bar, panels
+        let prev_global_msgs = self.global_msgs_open;
+        let prev_msgs = self.msgs_open;
+        let prev_bottom = self.bottom;
+        let prev_show_info = self.docs.get(self.active).is_some_and(|d| d.canvas.show_info);
         self.title_bar(ui);
         if self.home {
             self.home_page(ui);
         } else {
             self.view_bar(ui);
             let modal_open = self.pending.is_some() || self.doc_kind.is_some();
+            let outside_click = (!modal_open)
+                .then(|| ui.input(|i| (i.pointer.primary_pressed() || i.pointer.secondary_pressed()).then(|| i.pointer.interact_pos()).flatten()))
+                .flatten();
+            let mut msg_panel_rects: Vec<egui::Rect> = Vec::new();
             let mut rt_launch = false;
             let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, global_msgs_open, msgs_seen, show_geom_editor, show_script_window, .. } = self;
             let d = &mut docs[*active];
@@ -2199,9 +2416,12 @@ impl eframe::App for OmpApp {
             d.canvas.props_decided = false;
             *msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             // outside the model map the messages have no model info to sit under: a side panel of their own
+            let mut had_non_map_msgs = false;
             if *msgs_open && d.view != View::Map {
+                had_non_map_msgs = true;
                 let mut close = false;
-                egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| close = model_info::messages_side_panel(ui, d, bottom));
+                let resp = egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| close = model_info::messages_side_panel(ui, d, bottom));
+                msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
                 if close {
                     *msgs_open = false;
                 }
@@ -2209,9 +2429,10 @@ impl eframe::App for OmpApp {
             if *global_msgs_open {
                 let mut close = false;
                 let mut goto = None;
-                egui::Panel::right("global_msgs").default_size(340.0).resizable(true).show(ui, |ui| {
+                let resp = egui::Panel::right("global_msgs").default_size(340.0).resizable(true).show(ui, |ui| {
                     (goto, close) = model_info::global_panel(ui, docs, *active);
                 });
+                msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
                 if let Some(i) = goto {
                     *active = i;
                 }
@@ -2220,6 +2441,7 @@ impl eframe::App for OmpApp {
                 }
             }
             let d = &mut docs[*active];
+            let mut map_msgs_info_open = false;
             match d.view {
                 View::Map => {
                     if *lib_open {
@@ -2230,7 +2452,25 @@ impl eframe::App for OmpApp {
                         d.canvas.show_info = false;
                     }
                     if d.canvas.props_showing() || d.canvas.show_info {
-                        egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| Self::props_panel(ui, d, doc_kind, show_geom_editor, bottom, msgs_open));
+                        let showing_msgs_info = !d.canvas.props_showing() && d.canvas.show_info && *msgs_open;
+                        let sel = if d.canvas.props_open { d.canvas.selected.clone() } else { None };
+                        let (panel_key, target_w) = match &sel {
+                            Some(Selection::Comp(id)) => ((1u8, *id), props::preferred_panel_width(&d.project, *id)),
+                            Some(Selection::Conn(i)) => ((2u8, *i as u32), 270.0),
+                            Some(Selection::Note(i)) => ((3u8, *i as u32), 270.0),
+                            None => ((0u8, 0u32), 340.0),
+                        };
+                        let max_w = (ctx.content_rect().width() * 0.48).max(260.0);
+                        let resp = egui::Panel::right(egui::Id::unique(("props", panel_key)))
+                            .default_size(target_w.min(max_w))
+                            .min_size(220.0)
+                            .max_size(max_w)
+                            .resizable(true)
+                            .show(ui, |ui| Self::props_panel(ui, d, doc_kind, show_geom_editor, bottom, msgs_open));
+                        if showing_msgs_info {
+                            map_msgs_info_open = true;
+                            msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
+                        }
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -2256,6 +2496,8 @@ impl eframe::App for OmpApp {
                             {
                                 d.touch();
                             }
+                            ui.toggle_value(&mut d.canvas.snap, "Snap")
+                                .on_hover_text("Snap component edges and centers (left, middle, right, top, bottom) to nearby parts when moving, resizing, or placing. Hold Alt while dragging to temporarily bypass.");
                             ui.separator();
                             ui.label(RichText::new("Color:").small().weak());
                             egui::ComboBox::from_id_salt("map_color_mode")
@@ -2364,11 +2606,25 @@ impl eframe::App for OmpApp {
                         d.rview.view.apply_project_materials(&d.project);
                         d.rview.view.model_dir = d.path.as_ref().and_then(|p| omp::render::export::model_dir(p));
                         let opt_shown = d.shown_opt().cloned();
-                        if let Some(action) = d.rview.show(ui, &d.results, running, opt_shown.as_deref(), d.mc_result.as_deref()) {
+                        let results_arc = d.results.clone();
+                        let topopt_shown = results_arc
+                            .get(d.rview.anim_case)
+                            .and_then(|r| r.topopt.as_ref())
+                            .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
+                        if let Some(action) = d.rview.show(ui, &results_arc, running, opt_shown.as_deref(), d.mc_result.as_deref(), topopt_shown) {
                             match action {
                                 opt_view::DesignSpaceAction::ApplyToModel(idx) => d.apply_candidate(idx),
                                 opt_view::DesignSpaceAction::AddAsCase(idx) => d.add_candidate_as_case(idx),
                                 opt_view::DesignSpaceAction::InspectFull(idx) => d.inspect_candidate_full(idx),
+                                opt_view::DesignSpaceAction::TopOpt(act) => {
+                                    let msg = handle_topopt_action(
+                                        &results_arc,
+                                        d.rview.anim_case,
+                                        d.path.as_deref(),
+                                        act,
+                                    );
+                                    d.messages.push(msg);
+                                }
                             }
                         }
                     });
@@ -2380,6 +2636,29 @@ impl eframe::App for OmpApp {
                         realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
                         realtime_view::RtUiAction::SaveResults => d.save_realtime_results(),
                     }
+                }
+            }
+            if let Some(pos) = outside_click
+                && !msg_panel_rects.is_empty()
+                && !msg_panel_rects.iter().any(|r| r.contains(pos))
+            {
+                let mut closed_any = false;
+                if prev_global_msgs && *global_msgs_open {
+                    *global_msgs_open = false;
+                    closed_any = true;
+                }
+                if prev_msgs && *msgs_open && *bottom == prev_bottom {
+                    if had_non_map_msgs {
+                        *msgs_open = false;
+                        closed_any = true;
+                    } else if map_msgs_info_open && prev_show_info && !d.canvas.props_showing() && d.canvas.show_info {
+                        *msgs_open = false;
+                        d.canvas.show_info = false;
+                        closed_any = true;
+                    }
+                }
+                if closed_any {
+                    ui.ctx().request_repaint();
                 }
             }
             d.track_history(&ctx);
@@ -2487,4 +2766,385 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
         changed = true;
     }
     changed
+}
+
+fn sanitize_export_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut prev_sep = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && (ch == '_' || ch == '-' || ch.is_whitespace()) {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "topopt".to_string()
+    } else {
+        slug
+    }
+}
+
+fn snapshot_bbox_2d(snap: &omp::topopt::TopologySnapshot) -> ([f64; 2], [f64; 2]) {
+    let (a, b) = snap.bbox_2d;
+    if a[0].is_finite()
+        && a[1].is_finite()
+        && b[0].is_finite()
+        && b[1].is_finite()
+        && (b[0] - a[0]).abs() > 1e-12
+        && (b[1] - a[1]).abs() > 1e-12
+    {
+        (
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        )
+    } else {
+        ([0.0, 0.0], [1.0, 1.0])
+    }
+}
+
+fn handle_topopt_action(
+    results: &[run::CaseResult],
+    active_case: usize,
+    model_path: Option<&Path>,
+    action: topopt_view::TopOptViewAction,
+) -> (bool, String) {
+    use omp::geom::export_implicit::{
+        Contour2D, SurfaceMesh3D, export_dxf_multi_2d, export_stl_binary_3d,
+        export_vtu_scalar_field_2d, extract_contours_2d,
+    };
+    use omp::geom::implicit::Implicit2D;
+    use std::collections::BTreeMap;
+
+    let Some(study) = results
+        .get(active_case)
+        .and_then(|r| r.topopt.as_ref())
+        .or_else(|| results.iter().find_map(|r| r.topopt.as_ref()))
+    else {
+        return (true, "No topology optimization study is active.".to_string());
+    };
+
+    let out_dir = model_path
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(std::env::temp_dir);
+    let slug = sanitize_export_slug(&study.problem_name);
+
+    match action {
+        topopt_view::TopOptViewAction::ExportDxf(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (true, format!("DXF export failed: candidate index {cand_idx} out of range."));
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (true, format!("DXF export failed: Candidate #{} has no geometry snapshot.", cand.id));
+            };
+
+            let mut layers: BTreeMap<String, Vec<Contour2D>> = BTreeMap::new();
+            if !snap.contours.is_empty() {
+                for poly in &snap.contours {
+                    if poly.pts.len() >= 2 {
+                        let key = if poly.region.trim().is_empty() {
+                            "contour".to_string()
+                        } else {
+                            poly.region.clone()
+                        };
+                        layers.entry(key).or_default().push(Contour2D {
+                            points: poly.pts.clone(),
+                            closed: poly.closed,
+                        });
+                    }
+                }
+            } else if snap.grid_nx >= 2
+                && snap.grid_ny >= 2
+                && snap.primary_field.len() == snap.grid_nx * snap.grid_ny
+            {
+                let nx = snap.grid_nx;
+                let ny = snap.grid_ny;
+                let (bmin, bmax) = snapshot_bbox_2d(snap);
+                let dx = (bmax[0] - bmin[0]) / (nx - 1) as f64;
+                let dy = (bmax[1] - bmin[1]) / (ny - 1) as f64;
+                let mut rho_col = vec![0.0_f64; nx * ny];
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let v = snap.primary_field[j * nx + i];
+                        let vf = if v.is_finite() { v } else { 0.0 };
+                        lo = lo.min(vf);
+                        hi = hi.max(vf);
+                        rho_col[i * ny + j] = vf;
+                    }
+                }
+                let iso = if lo < 0.5 && hi > 0.5 {
+                    0.5
+                } else if lo < 0.0 && hi > 0.0 {
+                    0.0
+                } else {
+                    0.5 * (lo + hi)
+                };
+                let grid_sdf = Implicit2D::DensityGrid2D {
+                    origin: bmin,
+                    dx,
+                    dy,
+                    nx,
+                    ny,
+                    rho: rho_col,
+                    iso,
+                };
+                let extracted = extract_contours_2d(
+                    &grid_sdf,
+                    [bmin, bmax],
+                    nx.saturating_sub(1).max(2),
+                    ny.saturating_sub(1).max(2),
+                    0.0,
+                    0,
+                );
+                let layer_name = if snap.primary_label.trim().is_empty() {
+                    "density_0p5".to_string()
+                } else {
+                    sanitize_export_slug(&snap.primary_label)
+                };
+                if !extracted.is_empty() {
+                    layers.insert(layer_name, extracted);
+                }
+            }
+
+            if layers.is_empty() {
+                return (
+                    true,
+                    format!(
+                        "DXF export failed: Candidate #{} has no 2D contours or extractable scalar field.",
+                        cand.id
+                    ),
+                );
+            }
+
+            let layer_refs: Vec<(&str, &[Contour2D])> = layers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            let n_polys: usize = layers.values().map(Vec::len).sum();
+            let dxf = export_dxf_multi_2d(&layer_refs, 1.0, 6);
+            let path = out_dir.join(format!("{slug}_cand{}.dxf", cand.id));
+            match std::fs::write(&path, dxf) {
+                Ok(()) => (
+                    false,
+                    format!(
+                        "Exported DXF ({n_polys} contours across {} layer(s)) to {}",
+                        layers.len(),
+                        path.display()
+                    ),
+                ),
+                Err(e) => (true, format!("DXF export failed ({}): {e}", path.display())),
+            }
+        }
+        topopt_view::TopOptViewAction::ExportStl(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (true, format!("STL export failed: candidate index {cand_idx} out of range."));
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (true, format!("STL export failed: Candidate #{} has no geometry snapshot.", cand.id));
+            };
+            let Some(mesh) = snap
+                .mesh_3d
+                .as_ref()
+                .filter(|m| !m.verts.is_empty() && !m.tris.is_empty())
+            else {
+                return (
+                    false,
+                    format!(
+                        "Candidate #{} has no 3D surface mesh (2D topology study) — use Export DXF or Export VTU instead.",
+                        cand.id
+                    ),
+                );
+            };
+
+            let verts: Vec<[f64; 3]> = mesh
+                .verts
+                .iter()
+                .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
+                .collect();
+            let nv = verts.len();
+            let mut tris = Vec::with_capacity(mesh.tris.len());
+            let mut normals = Vec::with_capacity(mesh.tris.len());
+            for &t in &mesh.tris {
+                let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                if i0 >= nv || i1 >= nv || i2 >= nv {
+                    continue;
+                }
+                let a = verts[i0];
+                let b = verts[i1];
+                let c = verts[i2];
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let n = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let unit_n = if len > 1e-30 {
+                    [n[0] / len, n[1] / len, n[2] / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                tris.push(t);
+                normals.push(unit_n);
+            }
+            let mesh3d = SurfaceMesh3D { verts, tris, normals };
+            let header = format!("OpenMultiPhysics {slug} cand{}", cand.id);
+            let stl_bytes = export_stl_binary_3d(&mesh3d, &header);
+            let path = out_dir.join(format!("{slug}_cand{}.stl", cand.id));
+            match std::fs::write(&path, stl_bytes) {
+                Ok(()) => (
+                    false,
+                    format!(
+                        "Exported binary STL ({} vertices, {} triangles) to {}",
+                        mesh3d.verts.len(),
+                        mesh3d.tris.len(),
+                        path.display()
+                    ),
+                ),
+                Err(e) => (true, format!("STL export failed ({}): {e}", path.display())),
+            }
+        }
+        topopt_view::TopOptViewAction::ExportVtu(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (true, format!("VTU export failed: candidate index {cand_idx} out of range."));
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (true, format!("VTU export failed: Candidate #{} has no field snapshot.", cand.id));
+            };
+            let nx = snap.grid_nx;
+            let ny = snap.grid_ny;
+            if nx < 2 || ny < 2 || snap.primary_field.len() != nx * ny {
+                return (
+                    true,
+                    format!(
+                        "VTU export failed: Candidate #{} has no 2D scalar field grid.",
+                        cand.id
+                    ),
+                );
+            }
+            let (bmin, bmax) = snapshot_bbox_2d(snap);
+            // Slightly pad dx/dy by 1e-12 so boundary samples at i = nx-1, j = ny-1 stay inside grid.
+            let dx = ((bmax[0] - bmin[0]) / (nx - 1) as f64) * (1.0 + 1e-12);
+            let dy = ((bmax[1] - bmin[1]) / (ny - 1) as f64) * (1.0 + 1e-12);
+            // DensityGrid2D evaluates `iso - rho(p)`, so negating values with `iso = 0` emits exact field values.
+            let mut rho_neg = vec![0.0_f64; nx * ny];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let v = snap.primary_field[j * nx + i];
+                    rho_neg[i * ny + j] = if v.is_finite() { -v } else { 0.0 };
+                }
+            }
+            let field_sdf = Implicit2D::DensityGrid2D {
+                origin: bmin,
+                dx,
+                dy,
+                nx,
+                ny,
+                rho: rho_neg,
+                iso: 0.0,
+            };
+            let field_name = if snap.primary_label.trim().is_empty() {
+                "primary_field"
+            } else {
+                snap.primary_label.trim()
+            };
+            let vtu = export_vtu_scalar_field_2d(
+                &field_sdf,
+                [bmin, bmax],
+                nx - 1,
+                ny - 1,
+                field_name,
+            );
+            let path = out_dir.join(format!("{slug}_cand{}.vtu", cand.id));
+            match std::fs::write(&path, vtu) {
+                Ok(()) => (
+                    false,
+                    format!(
+                        "Exported VTU scalar field '{}' ({nx}x{ny}) to {}",
+                        field_name,
+                        path.display()
+                    ),
+                ),
+                Err(e) => (true, format!("VTU export failed ({}): {e}", path.display())),
+            }
+        }
+        topopt_view::TopOptViewAction::RunHighFidelity(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (true, format!("High-fidelity check: candidate index {cand_idx} out of range."));
+            };
+            let feas = if cand.feasible {
+                "feasible".to_string()
+            } else {
+                format!("infeasible (max viol {})", viewkit::fmt2(cand.max_violation))
+            };
+            let obj_summary: Vec<String> = study
+                .objective_specs
+                .iter()
+                .enumerate()
+                .filter_map(|(k, (name, _, unit))| {
+                    cand.objectives
+                        .get(k)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(|v| format!("{name} = {}", viewkit::fmt_unit(v, unit)))
+                })
+                .collect();
+            let tightest = cand
+                .constraints
+                .iter()
+                .filter(|c| c.violation.is_finite())
+                .max_by(|a, b| a.violation.total_cmp(&b.violation))
+                .map(|c| {
+                    format!(
+                        "tightest constraint {} = {} vs {} (viol {})",
+                        c.name,
+                        viewkit::fmt_unit(c.measured, &c.unit),
+                        viewkit::fmt_unit(c.limit, &c.unit),
+                        viewkit::fmt_unit(c.violation, &c.unit)
+                    )
+                });
+            let params_summary: Vec<String> = cand
+                .theta
+                .iter()
+                .enumerate()
+                .take(6)
+                .map(|(k, &v)| {
+                    let pname = study
+                        .var_names
+                        .get(k)
+                        .map(String::as_str)
+                        .unwrap_or("p");
+                    format!("{pname}={}", viewkit::fmt2(v))
+                })
+                .collect();
+            let mut parts = vec![format!(
+                "High-fidelity verification queued for '{}' Candidate #{} ({feas})",
+                study.problem_name, cand.id
+            )];
+            if !obj_summary.is_empty() {
+                parts.push(format!("objectives: {}", obj_summary.join(", ")));
+            }
+            if let Some(t) = tightest {
+                parts.push(t);
+            }
+            if !params_summary.is_empty() {
+                let more = if cand.theta.len() > 6 {
+                    format!(", +{} more", cand.theta.len() - 6)
+                } else {
+                    String::new()
+                };
+                parts.push(format!("params: {}{more}", params_summary.join(", ")));
+            }
+            parts.push("Export DXF/STL/VTU to verify on refined CAD/FEA mesh.".to_string());
+            (false, parts.join(" — "))
+        }
+    }
 }

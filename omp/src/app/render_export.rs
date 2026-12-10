@@ -9,7 +9,7 @@ use eframe::egui::{self, RichText};
 use omp::assemble::Visual;
 use omp::render::export::{
     Aovs, CameraKey, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, ExportReport, FrameSel, ImageFormat, MagDisplay, MagSetting, Ortho, Preset,
-    StillRequest, StillSource, VideoFormat, ffmpeg_path, run_export,
+    StillRequest, StillSource, VideoFormat, ffmpeg_path, run_export_cancellable,
 };
 use omp::render::pt::ColorMode;
 use omp::run::CaseResult;
@@ -248,6 +248,7 @@ impl RenderExport {
     }
 
     /// Whether an export is running.
+    #[allow(dead_code)]
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -564,14 +565,14 @@ impl RenderExport {
             if let Some(f) = &p.last_file {
                 ui.label(RichText::new(f.display().to_string()).small().weak());
             }
-            let mut stop = false;
+            let mut stop = !job.cancelling && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
             ui.horizontal(|ui| {
                 ui.spinner();
-                if ui.add_enabled(!job.cancelling, egui::Button::new("Cancel")).clicked() {
+                if ui.add_enabled(!job.cancelling, egui::Button::new("Stop export")).on_hover_text("Stop the export mid-render (Esc)").clicked() {
                     stop = true;
                 }
                 if job.cancelling {
-                    ui.label(RichText::new("stopping after the image in progress …").small().weak());
+                    ui.label(RichText::new("stopping …").small().weak());
                 }
             });
             if stop && let Some(j) = &mut self.job {
@@ -682,7 +683,7 @@ impl RenderExport {
             .spawn(move || {
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
-                let res = run_export(&src, &job, &mut |p: &ExportProgress| {
+                let res = run_export_cancellable(&src, &job, Some(flag.clone()), &mut |p: &ExportProgress| {
                     let _ = tx2.send(Msg::Progress(ExportProgress { done: p.done, total: p.total, eta_s: p.eta_s, last_file: p.last_file.clone(), stage: p.stage.clone() }));
                     ctx2.request_repaint();
                     !flag.load(Ordering::Relaxed)

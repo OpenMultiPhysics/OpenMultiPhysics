@@ -17,6 +17,10 @@ pub fn comp_size(c: &omp::model::Component) -> Vec2 {
     c.size.map(|s| Vec2::new(s[0], s[1])).unwrap_or(Vec2::new(BOX_W, BOX_H))
 }
 
+/// Drag-and-drop payload for placing a CMOS standard cell from the Component Library onto the map.
+#[derive(Clone, Copy, Debug)]
+pub struct StdCellDrag(pub &'static str);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selection {
     Comp(u32),
@@ -27,7 +31,13 @@ pub enum Selection {
 enum Drag {
     None,
     Pan,
-    Move(u32),
+    Move {
+        ids: Vec<u32>,
+        starts: Vec<(u32, [f32; 2])>,
+        raw_delta: Vec2,
+        snapped_x: bool,
+        snapped_y: bool,
+    },
     MoveNote(usize),
     Wire(InterfaceRef, Pos2),
     /// control point `k` of connection `ci` (edit-connections mode only)
@@ -54,11 +64,29 @@ enum Drag {
         moved: bool,
     },
     /// resizing a component box from its bottom-right corner
-    Resize(u32),
+    Resize {
+        id: u32,
+        top_left: Pos2,
+        start_size: Vec2,
+        raw_delta: Vec2,
+        snapped_x: bool,
+        snapped_y: bool,
+    },
     /// drawing a connection from a component (its interface is chosen on release)
     WireComp(u32, Pos2),
     /// selection rectangle (shift + drag on the background; ⌘/Ctrl held on release adds to the selection), from this screen point
     Band(Pos2),
+}
+
+/// Visual alignment guide line (in canvas coordinates) shown while snapping a component.
+#[derive(Clone, Copy, Debug)]
+struct SnapGuide {
+    /// true: vertical line at `coord` spanning `y in [span_min, span_max]`;
+    /// false: horizontal line at `coord` spanning `x in [span_min, span_max]`
+    vertical: bool,
+    coord: f32,
+    span_min: f32,
+    span_max: f32,
 }
 
 /// Work that changes the level shown or the component lists under the geometry computed for the frame: done after
@@ -558,6 +586,8 @@ pub struct Canvas {
     pub search: String,
     /// whether the Model Tree overlay on the left of the map is expanded
     pub tree_open: bool,
+    /// whether the Navigator (minimap) overlay above the Model Tree is expanded
+    pub nav_open: bool,
     /// one-shot request to pan/center the map onto this component id
     pub focus_comp: Option<u32>,
     /// if true, `focus_comp` only pans when the component is currently off-screen
@@ -568,6 +598,10 @@ pub struct Canvas {
     pub color_mode: MapColorMode,
     /// automatically attach connections to the facing sides of their boxes (shortest lines)
     pub tidy_lines: bool,
+    /// snap component edges and centers (left, middle, right, top, bottom) to nearby parts when moving, resizing, or placing
+    pub snap: bool,
+    /// active smart-guide lines painted during a snapped move, resize, or placement
+    snap_guides: Vec<SnapGuide>,
     /// show Schematic RLT Contour Overlays (result values & colormap tinting) on component boxes
     pub rlt_overlay: bool,
     /// active result case index for the RLT overlay
@@ -614,11 +648,14 @@ impl Default for Canvas {
             info: None,
             search: String::new(),
             tree_open: true,
+            nav_open: true,
             focus_comp: None,
             focus_if_offscreen: false,
             last_rect: Rect::NOTHING,
             color_mode: MapColorMode::PartType,
             tidy_lines: true,
+            snap: true,
+            snap_guides: Vec::new(),
             rlt_overlay: false,
             rlt_case: 0,
             rlt_stat: RltStat::Final,
@@ -838,6 +875,7 @@ impl Canvas {
     /// drag in progress, the bend point, the first pick of the connect mode and the interface-choice popup.
     pub fn reset_transient(&mut self) {
         self.drag = Drag::None;
+        self.snap_guides.clear();
         self.bend = None;
         self.ctx_seg = None;
         self.pick = None;
@@ -986,12 +1024,17 @@ pub fn interface_positions(c: &omp::model::Component) -> Vec<(String, Pos2, Doma
 
 /// Adds the connection with its line attachment.
 fn finish_connection(project: &mut Project, a: u32, pa: &str, b: u32, pb: &str, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
+    let old_ends = if auto_sides { Some(conn_ends_and_sides(project)) } else { None };
     if !project.connect((a, pa), (b, pb)) {
         return false;
     }
     if let Some(c) = project.connections.last_mut() {
-        c.ends = ends;
+        c.ends = if auto_sides { None } else { ends };
         c.auto_sides = auto_sides;
+    }
+    if let Some(old_ends) = old_ends {
+        let new_ends = conn_ends_and_sides(project);
+        sync_ortho_after_box_change(project, &old_ends, &new_ends, &[a, b], None, true);
     }
     true
 }
@@ -1085,6 +1128,17 @@ fn merge_band_selection(prev_multi: &[u32], prev_single: Option<u32>, boxed: Vec
 /// Box of a component on the map (canvas units).
 pub fn comp_rect(c: &omp::model::Component) -> Rect {
     Rect::from_center_size(Pos2::new(c.pos[0], c.pos[1]), comp_size(c))
+}
+
+/// Smallest axis-aligned rectangle in canvas coordinates containing all model components.
+pub fn components_bounds(project: &Project) -> Option<Rect> {
+    let mut it = project.components.iter();
+    let first = it.next()?;
+    let mut b = comp_rect(first);
+    for c in it {
+        b = b.union(comp_rect(c));
+    }
+    Some(b)
 }
 
 /// Point at `order` (0..1) along `side` of a box.
@@ -1845,6 +1899,189 @@ fn paint_diamond(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color
     painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
 }
 
+/// Screen-space snap capture radius [px] for component alignment guides.
+const SNAP_THRESHOLD_PX: f32 = 7.0;
+
+/// Minimum box size when resizing a component (canvas units).
+const MIN_BOX_W: f32 = 36.0;
+const MIN_BOX_H: f32 = 30.0;
+
+/// Perpendicular gap between two axis-aligned rects along the axis orthogonal to `vertical`.
+fn snap_perp_gap(a: Rect, b: Rect, vertical: bool) -> f32 {
+    if vertical {
+        (a.top() - b.bottom()).max(b.top() - a.bottom()).max(0.0)
+    } else {
+        (a.left() - b.right()).max(b.left() - a.right()).max(0.0)
+    }
+}
+
+/// Collects alignment guides for every anchor in `src_anchors` that matches any target's
+/// `[min, mid, max]` on the chosen axis within `match_eps`, spanning to the nearest matching part.
+fn collect_snap_guides(snapped: Rect, targets: &[Rect], vertical: bool, src_anchors: &[f32], out: &mut Vec<SnapGuide>) {
+    const MATCH_EPS: f32 = 0.25;
+    let mut emitted: Vec<f32> = Vec::new();
+    for &coord in src_anchors {
+        if emitted.iter().any(|&c| (c - coord).abs() < MATCH_EPS) {
+            continue;
+        }
+        let mut best_perp = f32::INFINITY;
+        let mut best_target: Option<Rect> = None;
+        for &t in targets {
+            let t_anchors = if vertical { [t.left(), t.center().x, t.right()] } else { [t.top(), t.center().y, t.bottom()] };
+            if t_anchors.iter().any(|&ta| (ta - coord).abs() <= MATCH_EPS) {
+                let perp = snap_perp_gap(snapped, t, vertical);
+                if perp < best_perp {
+                    best_perp = perp;
+                    best_target = Some(t);
+                }
+            }
+        }
+        if let Some(t) = best_target {
+            let (span_min, span_max) = if vertical {
+                (snapped.top().min(t.top()), snapped.bottom().max(t.bottom()))
+            } else {
+                (snapped.left().min(t.left()), snapped.right().max(t.right()))
+            };
+            out.push(SnapGuide { vertical, coord, span_min, span_max });
+            emitted.push(coord);
+        }
+    }
+}
+
+/// Snaps `raw` (when moving or placing) so its left, middle, right, top, or bottom aligns with the
+/// left, middle, right, top, or bottom of the nearest part within `tol` (canvas units).
+/// Returns `(dx, dy, snapped_x, snapped_y, guides)`.
+fn snap_move_rect(raw: Rect, targets: &[Rect], tol: f32) -> (f32, f32, bool, bool, Vec<SnapGuide>) {
+    let src_x = [raw.left(), raw.center().x, raw.right()];
+    let src_y = [raw.top(), raw.center().y, raw.bottom()];
+
+    let mut best_x: Option<(f32, f32, f32)> = None; // (score, perp, dx)
+    let mut best_y: Option<(f32, f32, f32)> = None; // (score, perp, dy)
+
+    for &t in targets {
+        let perp_x = snap_perp_gap(raw, t, true);
+        let tx_arr = [t.left(), t.center().x, t.right()];
+        for sx in src_x {
+            for tx in tx_arr {
+                let dx = tx - sx;
+                let err = dx.abs();
+                if err <= tol {
+                    let score = err + 0.002 * perp_x.min(1000.0);
+                    if best_x.is_none_or(|(bs, bp, _)| score < bs || ((score - bs).abs() < 1e-4 && perp_x < bp)) {
+                        best_x = Some((score, perp_x, dx));
+                    }
+                }
+            }
+        }
+
+        let perp_y = snap_perp_gap(raw, t, false);
+        let ty_arr = [t.top(), t.center().y, t.bottom()];
+        for sy in src_y {
+            for ty in ty_arr {
+                let dy = ty - sy;
+                let err = dy.abs();
+                if err <= tol {
+                    let score = err + 0.002 * perp_y.min(1000.0);
+                    if best_y.is_none_or(|(bs, bp, _)| score < bs || ((score - bs).abs() < 1e-4 && perp_y < bp)) {
+                        best_y = Some((score, perp_y, dy));
+                    }
+                }
+            }
+        }
+    }
+
+    let (dx, snapped_x) = match best_x {
+        Some((_, _, d)) => (d, true),
+        None => (0.0, false),
+    };
+    let (dy, snapped_y) = match best_y {
+        Some((_, _, d)) => (d, true),
+        None => (0.0, false),
+    };
+
+    let mut guides = Vec::new();
+    if snapped_x || snapped_y {
+        let snapped = raw.translate(Vec2::new(dx, dy));
+        if snapped_x {
+            collect_snap_guides(snapped, targets, true, &[snapped.left(), snapped.center().x, snapped.right()], &mut guides);
+        }
+        if snapped_y {
+            collect_snap_guides(snapped, targets, false, &[snapped.top(), snapped.center().y, snapped.bottom()], &mut guides);
+        }
+    }
+    (dx, dy, snapped_x, snapped_y, guides)
+}
+
+/// Snaps a box resized from its bottom-right corner (`top_left` fixed) so its moving right edge,
+/// bottom edge, horizontal center, or vertical center aligns with the left, middle, right, top, or
+/// bottom of the nearest part within `tol` (canvas units).
+/// Returns `(size, snapped_x, snapped_y, guides)`.
+fn snap_resize_rect(top_left: Pos2, raw_size: Vec2, targets: &[Rect], tol: f32) -> (Vec2, bool, bool, Vec<SnapGuide>) {
+    let raw_w = raw_size.x.max(MIN_BOX_W);
+    let raw_h = raw_size.y.max(MIN_BOX_H);
+    let raw = Rect::from_min_size(top_left, Vec2::new(raw_w, raw_h));
+
+    let mut best_w: Option<(f32, f32, f32)> = None; // (score, perp, cand_w)
+    let mut best_h: Option<(f32, f32, f32)> = None; // (score, perp, cand_h)
+
+    for &t in targets {
+        let perp_x = snap_perp_gap(raw, t, true);
+        for tx in [t.left(), t.center().x, t.right()] {
+            // Right edge -> tx, or horizontal middle -> tx
+            for cand_w in [tx - top_left.x, 2.0 * (tx - top_left.x)] {
+                if cand_w < MIN_BOX_W {
+                    continue;
+                }
+                let err = (cand_w - raw_w).abs();
+                if err <= tol {
+                    let score = err + 0.002 * perp_x.min(1000.0);
+                    if best_w.is_none_or(|(bs, bp, _)| score < bs || ((score - bs).abs() < 1e-4 && perp_x < bp)) {
+                        best_w = Some((score, perp_x, cand_w));
+                    }
+                }
+            }
+        }
+
+        let perp_y = snap_perp_gap(raw, t, false);
+        for ty in [t.top(), t.center().y, t.bottom()] {
+            // Bottom edge -> ty, or vertical middle -> ty
+            for cand_h in [ty - top_left.y, 2.0 * (ty - top_left.y)] {
+                if cand_h < MIN_BOX_H {
+                    continue;
+                }
+                let err = (cand_h - raw_h).abs();
+                if err <= tol {
+                    let score = err + 0.002 * perp_y.min(1000.0);
+                    if best_h.is_none_or(|(bs, bp, _)| score < bs || ((score - bs).abs() < 1e-4 && perp_y < bp)) {
+                        best_h = Some((score, perp_y, cand_h));
+                    }
+                }
+            }
+        }
+    }
+
+    let (w, snapped_x) = match best_w {
+        Some((_, _, cw)) => (cw, true),
+        None => (raw_w, false),
+    };
+    let (h, snapped_y) = match best_h {
+        Some((_, _, ch)) => (ch, true),
+        None => (raw_h, false),
+    };
+
+    let mut guides = Vec::new();
+    if snapped_x || snapped_y {
+        let snapped = Rect::from_min_size(top_left, Vec2::new(w, h));
+        if snapped_x {
+            collect_snap_guides(snapped, targets, true, &[snapped.center().x, snapped.right()], &mut guides);
+        }
+        if snapped_y {
+            collect_snap_guides(snapped, targets, false, &[snapped.center().y, snapped.bottom()], &mut guides);
+        }
+    }
+    (Vec2::new(w, h), snapped_x, snapped_y, guides)
+}
+
 /// Paints a dashed overlay along segment `a -> b`.
 fn paint_dashed_seg(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
     let v = b - a;
@@ -1905,7 +2142,7 @@ impl Canvas {
     /// Connects `a` and `b` (optionally with fixed interfaces): directly when the interface pair is
     /// obvious, else through the interface-choice popup. Returns true if the project changed.
     pub fn request_connection(&mut self, project: &mut Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
-        let auto_sides = auto_sides || (self.tidy_lines && ends.is_none());
+        let (ends, auto_sides) = if self.tidy_lines { (None, true) } else { (ends, auto_sides) };
         let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
@@ -1978,7 +2215,8 @@ impl Canvas {
         match done {
             Some(true) => {
                 let pc = self.pending.take().unwrap();
-                finish_connection(project, pc.a, &pc.pa, pc.b, &pc.pb, pc.ends, pc.auto_sides)
+                let (ends, auto_sides) = if self.tidy_lines { (None, true) } else { (pc.ends, pc.auto_sides) };
+                finish_connection(project, pc.a, &pc.pa, pc.b, &pc.pb, ends, auto_sides)
             }
             Some(false) => {
                 self.pending = None;
@@ -1993,6 +2231,37 @@ impl Canvas {
     }
     fn to_canvas(&self, origin: Pos2, s: Pos2) -> Pos2 {
         ((s - origin - self.pan) / self.zoom).to_pos2()
+    }
+
+    /// Visible map viewport in canvas coordinates.
+    pub fn view_world_rect(&self, rect: Rect) -> Rect {
+        let z = self.zoom.max(1e-3);
+        let min = Pos2::new(-self.pan.x / z, -self.pan.y / z);
+        let max = Pos2::new((rect.width() - self.pan.x) / z, (rect.height() - self.pan.y) / z);
+        Rect::from_min_max(min, max)
+    }
+
+    /// Clamps `self.pan` so the visible viewport cannot move more than 1x the viewport
+    /// resolution in x and y in each direction beyond the bounding rectangle of all
+    /// model components.
+    pub fn clamp_pan(&mut self, project: &Project, rect: Rect) {
+        let Some(b) = components_bounds(project) else { return };
+        if !rect.is_positive() || self.zoom <= 0.0 {
+            return;
+        }
+        let min_x = -b.max.x * self.zoom;
+        let max_x = rect.width() - b.min.x * self.zoom;
+        let min_y = -b.max.y * self.zoom;
+        let max_y = rect.height() - b.min.y * self.zoom;
+        self.pan.x = self.pan.x.clamp(min_x, max_x);
+        self.pan.y = self.pan.y.clamp(min_y, max_y);
+    }
+
+    /// Recenters the map viewport onto a canvas-coordinate point and enforces pan bounds.
+    pub fn center_on_world(&mut self, world: Pos2, project: &Project, rect: Rect) {
+        let view_center = rect.size() * 0.5;
+        self.pan = view_center - world.to_vec2() * self.zoom;
+        self.clamp_pan(project, rect);
     }
 
     fn fit(&mut self, project: &Project, rect: Rect) {
@@ -2022,8 +2291,8 @@ impl Canvas {
         // margin: a line bend or a note at the edge of the content keeps clear of the panel border
         let (lo, hi) = (lo - Vec2::splat(24.0), hi + Vec2::splat(24.0));
         let size = hi - lo;
-        // leave room on the left for the floating Model Tree overlay when open
-        let left_pad = if self.tree_open && rect.width() > 540.0 { 244.0 } else { 0.0 };
+        // leave room on the left for the floating Navigator / Model Tree overlays when open
+        let left_pad = if (self.tree_open || self.nav_open) && rect.width() > 540.0 { 244.0 } else { 0.0 };
         let avail_w = (rect.width() - left_pad).max(120.0);
         self.zoom = (avail_w / size.x).min(rect.height() / size.y).clamp(0.3, 1.6);
         let center = (lo.to_vec2() + hi.to_vec2()) * 0.5;
@@ -2046,7 +2315,7 @@ impl Canvas {
         if let Some(fid) = self.focus_comp.take()
             && let Some(c) = project.comp(fid)
         {
-            let left_pad = if self.tree_open && rect.width() > 540.0 { 244.0 } else { 0.0 };
+            let left_pad = if (self.tree_open || self.nav_open) && rect.width() > 540.0 { 244.0 } else { 0.0 };
             let vis_rect = Rect::from_min_max(Pos2::new(rect.left() + left_pad, rect.top()), rect.max);
             let cur_screen = self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1]));
             if !self.focus_if_offscreen || !vis_rect.shrink(32.0).contains(cur_screen) {
@@ -2056,6 +2325,7 @@ impl Canvas {
             }
             self.focus_if_offscreen = false;
         }
+        self.clamp_pan(project, rect);
         let dark = ui.visuals().dark_mode;
         let bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(246, 247, 250) };
         let text_col = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
@@ -2080,9 +2350,14 @@ impl Canvas {
             }
         }
 
-        let dnd_active = resp.dnd_hover_payload::<&'static str>().is_some() || resp.dnd_release_payload::<&'static str>().is_some();
+        // Read drag-and-drop release payloads once (taking consumes the payload)
+        let dnd_released = resp.dnd_release_payload::<&'static str>().map(|k| *k);
+        let dnd_stdcell_released = resp.dnd_release_payload::<StdCellDrag>().map(|c| c.0);
+        let dnd_hover = if dnd_released.is_some() { None } else { resp.dnd_hover_payload::<&'static str>().map(|k| *k) };
+        let dnd_stdcell_hover = if dnd_stdcell_released.is_some() { None } else { resp.dnd_hover_payload::<StdCellDrag>().map(|c| c.0) };
+        let dnd_active = dnd_hover.is_some() || dnd_released.is_some() || dnd_stdcell_hover.is_some() || dnd_stdcell_released.is_some();
         let pointer = if resp.hovered() || !matches!(self.drag, Drag::None) || dnd_active {
-            resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()))
+            resp.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())))
         } else {
             None
         };
@@ -2141,9 +2416,10 @@ impl Canvas {
                 }
             }
         }
-        let interface_r = (6.0 * self.zoom).clamp(4.5, 9.0);
+        // Constant size in canvas units so connection dots stay proportional to components at all zoom levels
+        let interface_r = 6.0 * self.zoom;
         // generous pick radius: starting a connection should not need pixel precision
-        let interface_hit = (interface_r + 7.0).max(12.0);
+        let interface_hit = (interface_r + 7.0).max(10.0);
         let hit_interface = |p: Pos2| -> Option<usize> {
             interfaces.iter().enumerate().filter(|(_, x)| x.1.distance(p) < interface_hit).min_by(|a, b| a.1.1.distance(p).partial_cmp(&b.1.1.distance(p)).unwrap()).map(|(i, _)| i)
         };
@@ -2223,14 +2499,24 @@ impl Canvas {
         let hit_note = |p: Pos2| -> Option<usize> { note_rects.iter().position(|r| r.contains(p)) };
 
         // ---------------------------------------------------------------- interaction
+        let snap_active = self.snap && !ui.input(|i| i.modifiers.alt);
+        let snap_tol = SNAP_THRESHOLD_PX / self.zoom.max(0.1);
+        if matches!(self.drag, Drag::None) {
+            self.snap_guides.clear();
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
+                self.snap_guides.clear();
                 if let Some(i) = hit_interface(p) {
                     self.drag = Drag::Wire(interfaces[i].0.clone(), interfaces[i].1);
                 } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
                     self.select_quiet(Selection::Comp(id));
-                    self.drag = Drag::Resize(id);
+                    if let Some(c) = project.comp(id) {
+                        let start_size = comp_size(c);
+                        let top_left = Pos2::new(c.pos[0] - start_size.x * 0.5, c.pos[1] - start_size.y * 0.5);
+                        self.drag = Drag::Resize { id, top_left, start_size, raw_delta: Vec2::ZERO, snapped_x: false, snapped_y: false };
+                    }
                 } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn).or_else(|| hit_edge(p)) {
                     // edit-connections mode: drag from anywhere on a box; otherwise from its border
                     self.drag = Drag::WireComp(id, p);
@@ -2250,7 +2536,12 @@ impl Canvas {
                     if !self.multi.contains(&id) {
                         self.multi.clear();
                     }
-                    self.drag = Drag::Move(id);
+                    let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
+                    let starts: Vec<(u32, [f32; 2])> = ids
+                        .iter()
+                        .filter_map(|&cid| project.comp(cid).map(|c| (cid, c.pos)))
+                        .collect();
+                    self.drag = Drag::Move { ids, starts, raw_delta: Vec2::ZERO, snapped_x: false, snapped_y: false };
                 } else if let Some((ci, seg, _)) = hit_conn(p) {
                     self.select_quiet(Selection::Conn(ci));
                     if self.edit_conn {
@@ -2276,6 +2567,7 @@ impl Canvas {
             }
         if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
             self.pan += resp.drag_delta();
+            self.clamp_pan(project, rect);
         }
         if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
@@ -2283,37 +2575,86 @@ impl Canvas {
             let pan = self.pan;
             let mut cur_drag = std::mem::replace(&mut self.drag, Drag::None);
             match &mut cur_drag {
-                Drag::Pan => self.pan += d,
-                Drag::Move(id) => {
-                    if d != Vec2::ZERO {
-                        // a component of the multiple selection takes the others along
-                        let ids: Vec<u32> = if self.multi.contains(id) { self.multi.clone() } else { vec![*id] };
-                        let delta = Vec2::new(d.x / zoom, d.y / zoom);
-                        for &i in &ids {
-                            if let Some(c) = project.comp_mut(i) {
-                                c.pos[0] += delta.x;
-                                c.pos[1] += delta.y;
-                                changed = true;
+                Drag::Pan => {
+                    self.pan += d;
+                    self.clamp_pan(project, rect);
+                }
+                Drag::Move { ids, starts, raw_delta, snapped_x, snapped_y } => {
+                    *raw_delta += Vec2::new(d.x / zoom, d.y / zoom);
+                    if !starts.is_empty() {
+                        // Combined raw bounding box of the moved component(s)
+                        let mut raw_rect = Rect::NOTHING;
+                        for &(cid, s0) in starts.iter() {
+                            if let Some(c) = project.comp(cid) {
+                                let center = Pos2::new(s0[0] + raw_delta.x, s0[1] + raw_delta.y);
+                                raw_rect = raw_rect.union(Rect::from_center_size(center, comp_size(c)));
                             }
                         }
-                        let new_ends = conn_ends_and_sides(project);
-                        sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, &ids, Some(delta), false);
+                        let (sx, sy, gx, gy, guides) = if snap_active && raw_rect.is_finite() {
+                            let targets: Vec<Rect> = project
+                                .components
+                                .iter()
+                                .filter(|c| !ids.contains(&c.id))
+                                .map(comp_rect)
+                                .collect();
+                            snap_move_rect(raw_rect, &targets, snap_tol)
+                        } else {
+                            (0.0, 0.0, false, false, Vec::new())
+                        };
+                        *snapped_x = gx;
+                        *snapped_y = gy;
+                        self.snap_guides = guides;
+                        let applied = *raw_delta + Vec2::new(sx, sy);
+                        let mut frame_delta = Vec2::ZERO;
+                        let mut any_moved = false;
+                        for &(cid, s0) in starts.iter() {
+                            if let Some(c) = project.comp_mut(cid) {
+                                let nx = s0[0] + applied.x;
+                                let ny = s0[1] + applied.y;
+                                let step = Vec2::new(nx - c.pos[0], ny - c.pos[1]);
+                                if step.x.abs() > 1e-5 || step.y.abs() > 1e-5 {
+                                    frame_delta = step;
+                                    c.pos[0] = nx;
+                                    c.pos[1] = ny;
+                                    any_moved = true;
+                                }
+                            }
+                        }
+                        if any_moved {
+                            changed = true;
+                            let new_ends = conn_ends_and_sides(project);
+                            sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, ids, Some(frame_delta), false);
+                        }
                     }
                 }
-                Drag::Resize(id) => {
+                Drag::Resize { id, top_left, start_size, raw_delta, snapped_x, snapped_y } => {
                     // the box keeps its top-left corner; width and height change independently
-                    if d != Vec2::ZERO
-                        && let Some(c) = project.comp_mut(*id)
-                    {
-                        let z = comp_size(c);
-                        let nw = (z.x + d.x / zoom).max(36.0);
-                        let nh = (z.y + d.y / zoom).max(30.0);
-                        c.pos[0] += (nw - z.x) / 2.0;
-                        c.pos[1] += (nh - z.y) / 2.0;
-                        c.size = Some([nw, nh]);
-                        changed = true;
-                        let new_ends = conn_ends_and_sides(project);
-                        sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, &[*id], None, false);
+                    *raw_delta += Vec2::new(d.x / zoom, d.y / zoom);
+                    let raw_size = *start_size + *raw_delta;
+                    let (new_size, gx, gy, guides) = if snap_active {
+                        let targets: Vec<Rect> = project
+                            .components
+                            .iter()
+                            .filter(|c| c.id != *id)
+                            .map(comp_rect)
+                            .collect();
+                        snap_resize_rect(*top_left, raw_size, &targets, snap_tol)
+                    } else {
+                        (Vec2::new(raw_size.x.max(MIN_BOX_W), raw_size.y.max(MIN_BOX_H)), false, false, Vec::new())
+                    };
+                    *snapped_x = gx;
+                    *snapped_y = gy;
+                    self.snap_guides = guides;
+                    if let Some(c) = project.comp_mut(*id) {
+                        let prev = comp_size(c);
+                        if (new_size.x - prev.x).abs() > 1e-5 || (new_size.y - prev.y).abs() > 1e-5 {
+                            c.pos[0] = top_left.x + new_size.x * 0.5;
+                            c.pos[1] = top_left.y + new_size.y * 0.5;
+                            c.size = Some([new_size.x, new_size.y]);
+                            changed = true;
+                            let new_ends = conn_ends_and_sides(project);
+                            sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, &[*id], None, false);
+                        }
                     }
                 }
                 Drag::MoveNote(i) => {
@@ -2444,7 +2785,7 @@ impl Canvas {
                         // dropped on an interface: that interface is the other end
                         let to = interfaces[i].0.clone();
                         let to_pos = interfaces[i].1;
-                        let ends = if self.edit_conn {
+                        let ends = if self.edit_conn || self.tidy_lines {
                             None
                         } else if from_interface.is_some() {
                             // preserve exact attachment sides if either interface dot was rearranged
@@ -2468,7 +2809,7 @@ impl Canvas {
                         // dropped anywhere on another box: the line attaches where it was drawn
                         let crect = |id: u32| project.comp(id).map(comp_rect);
                         let ends = match (crect(from_comp), crect(b)) {
-                            (Some(ra), Some(rb)) if !self.edit_conn => {
+                            (Some(ra), Some(rb)) if !self.edit_conn && !self.tidy_lines => {
                                 let a_place = nearest_side(ra, self.to_canvas(origin, start));
                                 Some([a_place, nearest_side(rb, self.to_canvas(origin, p))])
                             }
@@ -2508,25 +2849,38 @@ impl Canvas {
                 _ => {}
             }
             match start_drag {
-                Drag::Move(id) => {
-                    let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
+                Drag::Move { ids, snapped_x, snapped_y, .. } => {
                     let snap_old_ends = conn_ends_and_sides(project);
-                    for &i in &ids {
-                        if let Some(c) = project.comp_mut(i) {
-                            c.pos[0] = (c.pos[0] / 10.0).round() * 10.0;
-                            c.pos[1] = (c.pos[1] / 10.0).round() * 10.0;
+                    if snap_active {
+                        for &i in &ids {
+                            if let Some(c) = project.comp_mut(i) {
+                                if !snapped_x {
+                                    c.pos[0] = (c.pos[0] / 2.0).round() * 2.0;
+                                }
+                                if !snapped_y {
+                                    c.pos[1] = (c.pos[1] / 2.0).round() * 2.0;
+                                }
+                            }
                         }
                     }
                     let snap_new_ends = conn_ends_and_sides(project);
                     sync_ortho_after_box_change(project, &snap_old_ends, &snap_new_ends, &ids, None, true);
                 }
-                Drag::Resize(id) => {
+                Drag::Resize { id, top_left, snapped_x, snapped_y, .. } => {
                     let snap_old_ends = conn_ends_and_sides(project);
-                    if let Some(c) = project.comp_mut(id)
-                        && let Some(z) = c.size.as_mut() {
-                            z[0] = (z[0] / 4.0).round() * 4.0;
-                            z[1] = (z[1] / 4.0).round() * 4.0;
+                    if snap_active
+                        && let Some(c) = project.comp_mut(id)
+                        && let Some(z) = c.size.as_mut()
+                    {
+                        if !snapped_x {
+                            z[0] = ((z[0] / 2.0).round() * 2.0).max(MIN_BOX_W);
                         }
+                        if !snapped_y {
+                            z[1] = ((z[1] / 2.0).round() * 2.0).max(MIN_BOX_H);
+                        }
+                        c.pos[0] = top_left.x + z[0] * 0.5;
+                        c.pos[1] = top_left.y + z[1] * 0.5;
+                    }
                     let snap_new_ends = conn_ends_and_sides(project);
                     sync_ortho_after_box_change(project, &snap_old_ends, &snap_new_ends, &[id], None, true);
                 }
@@ -2574,6 +2928,7 @@ impl Canvas {
                 _ => {}
             }
             self.drag = Drag::None;
+            self.snap_guides.clear();
         }
         if resp.double_clicked()
             && let Some(p) = resp.interact_pointer_pos() {
@@ -2617,16 +2972,52 @@ impl Canvas {
                     action = Some(Action::Enter(id));
                 }
             }
+        // Helper for snapping a newly placed default-size component box
+        let place_pos = |cp: Pos2, project: &Project| -> ([f32; 2], Vec<SnapGuide>) {
+            if snap_active {
+                let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
+                let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+                let (dx, dy, sx, sy, guides) = snap_move_rect(raw, &targets, snap_tol);
+                let x = if sx { cp.x + dx } else { (cp.x / 10.0).round() * 10.0 };
+                let y = if sy { cp.y + dy } else { (cp.y / 10.0).round() * 10.0 };
+                ([x, y], guides)
+            } else {
+                ([cp.x, cp.y], Vec::new())
+            }
+        };
         // components dragged from the library
-        if let Some(kind) = resp.dnd_release_payload::<&'static str>()
+        if let Some(kind) = dnd_released
             && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
                 let cp = self.to_canvas(origin, p);
-                let id = project.add(*kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
+                let (pos, _) = place_pos(cp, project);
+                let id = project.add(kind, pos);
                 self.selected = Some(Selection::Comp(id));
                 self.placing = None;
+                self.snap_guides.clear();
                 changed = true;
             }
-        let dnd_hover = resp.dnd_hover_payload::<&'static str>().map(|k| *k);
+        if let Some(name) = dnd_stdcell_released
+            && let Some(p) = pointer.filter(|p| rect.contains(*p))
+        {
+            let cp = self.to_canvas(origin, p);
+            let (pos, _) = place_pos(cp, project);
+            match omp::circuit::stdcells::ensure_stdcell(project, name) {
+                Ok(def_name) => match omp::subassembly::add_instance(project, &def_name, pos, None) {
+                    Ok(id) => {
+                        self.selected = Some(Selection::Comp(id));
+                        self.multi.clear();
+                        self.placing = None;
+                        self.placing_sub = None;
+                        self.message = None;
+                        self.info = Some(format!("Placed '{def_name}' standard-cell instance on the map"));
+                        self.snap_guides.clear();
+                        changed = true;
+                    }
+                    Err(e) => self.message = Some(e),
+                },
+                Err(e) => self.message = Some(e),
+            }
+        }
         // a plain left-click only selects; a double-click or right-click also opens the properties
         let open_props = resp.secondary_clicked() || resp.double_clicked();
         if (resp.clicked() || resp.secondary_clicked())
@@ -2641,7 +3032,8 @@ impl Canvas {
                 if let Some(def) = self.placing_sub.take().filter(|_| resp.clicked()) {
                     // an instance of a subassembly
                     let cp = self.to_canvas(origin, p);
-                    match omp::subassembly::add_instance(project, &def, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0], None) {
+                    let (pos, _) = place_pos(cp, project);
+                    match omp::subassembly::add_instance(project, &def, pos, None) {
                         Ok(id) => {
                             self.selected = Some(Selection::Comp(id));
                             self.message = None;
@@ -2651,7 +3043,8 @@ impl Canvas {
                     }
                 } else if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
                     let cp = self.to_canvas(origin, p);
-                    let id = project.add(kind, [(cp.x / 10.0).round() * 10.0, (cp.y / 10.0).round() * 10.0]);
+                    let (pos, _) = place_pos(cp, project);
+                    let id = project.add(kind, pos);
                     self.selected = Some(Selection::Comp(id));
                     changed = true;
                 } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn && resp.clicked()) {
@@ -2733,9 +3126,11 @@ impl Canvas {
                     self.zoom = (self.zoom * z).clamp(0.25, 3.0);
                     let after = self.to_screen(origin, before);
                     self.pan += p - after;
+                    self.clamp_pan(project, rect);
                 }
             } else if scroll != Vec2::ZERO {
                 self.pan += scroll;
+                self.clamp_pan(project, rect);
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.pending.is_none() {
                 if self.pick.is_some() {
@@ -3416,17 +3811,18 @@ impl Canvas {
                 let pcol = if iface_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.8) };
                 painter.text(*p + off, anchor, &pr.interface, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), pcol);
             }
+            let iface_stroke = (1.5 * self.zoom).max(0.6);
             if *owner {
                 let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
-                painter.rect_filled(r, 1.0, if is_con { col } else { bg });
-                painter.rect_stroke(r, 1.0, Stroke::new(1.5, col), StrokeKind::Inside);
+                painter.rect_filled(r, (1.0 * self.zoom).max(0.5), if is_con { col } else { bg });
+                painter.rect_stroke(r, (1.0 * self.zoom).max(0.5), Stroke::new(iface_stroke, col), StrokeKind::Inside);
             } else {
                 painter.circle_filled(*p, interface_r, if is_con { col } else { bg });
-                painter.circle_stroke(*p, interface_r, Stroke::new(1.5, col));
+                painter.circle_stroke(*p, interface_r, Stroke::new(iface_stroke, col));
             }
             if let Some(pp) = pointer {
                 if pp.distance(*p) < interface_hit && matches!(self.drag, Drag::None) {
-                    painter.circle_stroke(*p, interface_r + 3.0, Stroke::new(1.5, col.gamma_multiply(0.6)));
+                    painter.circle_stroke(*p, interface_r + 3.0 * self.zoom.max(0.5), Stroke::new(iface_stroke, col.gamma_multiply(0.6)));
                 }
                 if pp.distance(*p) < interface_hit {
                     let cname = project.comp(pr.comp).map(|c| c.name.clone()).unwrap_or_default();
@@ -3487,13 +3883,82 @@ impl Canvas {
                 painter.rect_filled(r, 4.0, if dark { Color32::from_gray(60) } else { Color32::from_rgb(255, 255, 230) });
                 painter.galley(r.min + Vec2::splat(4.0), galley, text_col);
             }
+        let mut placement_guides: Vec<SnapGuide> = Vec::new();
         if let Some(k) = dnd_hover
             && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
-                let r = Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom);
+                let cp = self.to_canvas(origin, p);
+                let center_s = if snap_active {
+                    let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
+                    let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+                    let (dx, dy, _, _, guides) = snap_move_rect(raw, &targets, snap_tol);
+                    placement_guides = guides;
+                    self.to_screen(origin, Pos2::new(cp.x + dx, cp.y + dy))
+                } else {
+                    p
+                };
+                let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
                 painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
                 painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
                 super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::kind(k), Color32::from_rgb(120, 170, 255));
             }
+        if dnd_stdcell_hover.is_some()
+            && dnd_hover.is_none()
+            && let Some(p) = pointer.filter(|p| rect.contains(*p))
+        {
+            let cp = self.to_canvas(origin, p);
+            let center_s = if snap_active {
+                let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
+                let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+                let (dx, dy, _, _, guides) = snap_move_rect(raw, &targets, snap_tol);
+                placement_guides = guides;
+                self.to_screen(origin, Pos2::new(cp.x + dx, cp.y + dy))
+            } else {
+                p
+            };
+            let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
+            painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
+            painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
+            super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::physics(omp::library::Physics::Electric), Color32::from_rgb(120, 170, 255));
+        }
+        if (self.placing.is_some() || self.placing_sub.is_some())
+            && dnd_hover.is_none()
+            && dnd_stdcell_hover.is_none()
+            && let Some(p) = pointer.filter(|p| rect.contains(*p))
+        {
+            let cp = self.to_canvas(origin, p);
+            let center_s = if snap_active {
+                let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
+                let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+                let (dx, dy, _, _, guides) = snap_move_rect(raw, &targets, snap_tol);
+                placement_guides = guides;
+                self.to_screen(origin, Pos2::new(cp.x + dx, cp.y + dy))
+            } else {
+                p
+            };
+            painter.rect_stroke(Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        // Smart alignment guides (snap lines for moving, resizing, or placing components)
+        let active_guides: &[SnapGuide] = if !self.snap_guides.is_empty() { &self.snap_guides } else { &placement_guides };
+        if !active_guides.is_empty() {
+            let guide_col = if dark { Color32::from_rgb(240, 82, 165) } else { Color32::from_rgb(210, 40, 125) };
+            let stroke = Stroke::new(1.25, guide_col);
+            let ext = 10.0;
+            for g in active_guides {
+                let (a, b, e0, e1) = if g.vertical {
+                    let s0 = self.to_screen(origin, Pos2::new(g.coord, g.span_min));
+                    let s1 = self.to_screen(origin, Pos2::new(g.coord, g.span_max));
+                    (Pos2::new(s0.x, s0.y - ext), Pos2::new(s1.x, s1.y + ext), s0, s1)
+                } else {
+                    let s0 = self.to_screen(origin, Pos2::new(g.span_min, g.coord));
+                    let s1 = self.to_screen(origin, Pos2::new(g.span_max, g.coord));
+                    (Pos2::new(s0.x - ext, s0.y), Pos2::new(s1.x + ext, s1.y), s0, s1)
+                };
+                paint_dashed_seg(&painter, a, b, stroke, 5.0, 3.0);
+                painter.circle_filled(e0, 2.5, guide_col);
+                painter.circle_filled(e1, 2.5, guide_col);
+            }
+        }
         // validation messages of the hovered component, on top of everything and kept inside the map
         if let Some((r, t, err)) = issue_tip {
             let galleys: Vec<_> = t.iter().map(|(_, m)| painter.layout(m.clone(), FontId::proportional(12.0), text_col, 340.0)).collect();
@@ -3660,12 +4125,6 @@ impl Canvas {
         if let Some((pp, tip_txt)) = rlt_hover_tip {
             super::viewkit::tip(&painter, rect, pp, &tip_txt, dark);
         }
-        if (self.placing.is_some() || self.placing_sub.is_some())
-            && let Some(p) = pointer
-                && rect.contains(p) {
-                    painter.rect_stroke(Rect::from_center_size(p, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                }
         if let Some(a) = action {
             // the geometry above refers to the components and connections of this level
             self.drag = Drag::None;

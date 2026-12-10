@@ -69,6 +69,7 @@ pub enum GeomEditorStage {
 }
 
 /// Workspace state for Stage 1 (`1. Sketch & CAD` + Simulation Prep) and Stage 2 (`2. Assembly, Joints & Materials`).
+#[allow(dead_code)]
 pub struct CadWorkspaceState {
     // Stage 1: parametric CadPart builder
     pub part: omp_cad::CadPart,
@@ -187,6 +188,13 @@ enum ImportTarget {
 
 type ImportJobHandle = (ImportTarget, Receiver<Result<Vec<u8>, String>>);
 
+/// Synthetic component ID for the active FE mesh in Step 2 so it never collides with
+/// project component IDs (or `BG_ID = u32::MAX - 1`) in `view3d.comp_appearances`.
+const ACTIVE_MESH_COMP: u32 = u32::MAX - 2;
+
+/// Opacity for ghosted full-model 3D preview geometry overlaid behind the active asset.
+const MODEL_PREVIEW_OPACITY: f32 = 0.24;
+
 struct MeshRenderCache {
     mesh_key: String,
     asset_name: String,
@@ -196,6 +204,15 @@ struct MeshRenderCache {
     visuals: Vec<Visual>,
     pick_points: Vec<([f64; 3], u32)>,
     bounds: Option<([f64; 3], [f64; 3])>,
+}
+
+struct MeshWithModelCache {
+    mesh_key: String,
+    asset_name: String,
+    color: [u8; 3],
+    preview_rev: u64,
+    snap: Snapshot,
+    visuals: Vec<Visual>,
 }
 
 struct Mesh2DCache {
@@ -232,6 +249,10 @@ pub struct GeomEditorState {
     pub pick_angle: f64,
     pub show_edges: bool,
     pub show_vertices: bool,
+    /// Overlay the full 3D model preview (translucent) alongside the geometry currently being edited.
+    pub show_model_preview: bool,
+    preview_ghost_rev: Option<u64>,
+    pub(crate) preview_bounds: Option<([f64; 3], [f64; 3])>,
     pub node_edit: bool,
     pub node_edit_mode: NodeEditMode,
     /// `true` = Add nodes, `false` = Remove nodes.
@@ -284,6 +305,7 @@ pub struct GeomEditorState {
     resolved_err: Option<String>,
     // Viewport caches
     mesh_render_cache: Option<MeshRenderCache>,
+    mesh_with_model_cache: Option<MeshWithModelCache>,
     mesh_2d_cache: Option<Mesh2DCache>,
     outlines_2d_key: (u64, i32),
     outlines_2d: Vec<(Vec<P>, bool)>,
@@ -305,6 +327,9 @@ impl Default for GeomEditorState {
             pick_angle: DEFAULT_TANGENT_ANGLE,
             show_edges: true,
             show_vertices: true,
+            show_model_preview: false,
+            preview_ghost_rev: None,
+            preview_bounds: None,
             node_edit: false,
             node_edit_mode: NodeEditMode::Click,
             node_polarity: true,
@@ -352,6 +377,7 @@ impl Default for GeomEditorState {
             resolved_ifaces: Vec::new(),
             resolved_err: None,
             mesh_render_cache: None,
+            mesh_with_model_cache: None,
             mesh_2d_cache: None,
             outlines_2d_key: (0, 0),
             outlines_2d: Vec::new(),
@@ -423,6 +449,7 @@ impl GeomEditorState {
         self.resolved_ifaces.clear();
         self.resolved_err = None;
         self.mesh_render_cache = None;
+        self.mesh_with_model_cache = None;
         self.mesh_2d_cache = None;
         self.outlines_2d_key = (0, 0);
         self.gizmo_cache = None;
@@ -471,6 +498,7 @@ impl GeomEditorState {
         self.resolved_ifaces.clear();
         self.resolved_err = None;
         self.mesh_render_cache = None;
+        self.mesh_with_model_cache = None;
         self.mesh_2d_cache = None;
         self.outlines_2d_key = (0, 0);
         self.outlines_2d.clear();
@@ -871,7 +899,37 @@ fn draw_geom_editor_titlebar(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut
 
             titlebar_vsep(&mut left);
 
-            // 5. Watch files toggle + Live indicator + reload toast
+            // 5. Full 3D model preview overlay toggle
+            let preview_on = d.geom_editor.show_model_preview;
+            let preview_icon = if preview_on {
+                icons::atom_colored(ic::CUBE, 14.0, theme::accent(dark))
+            } else {
+                icons::atom_sized(ic::CUBE, 14.0)
+            };
+            let preview_btn = egui::Button::selectable(
+                preview_on,
+                (preview_icon, RichText::new("Model preview").small()),
+            )
+            .frame_when_inactive(false);
+            let preview_tip = if preview_on && d.preview.is_none() {
+                "Building full 3D model preview…"
+            } else {
+                "Overlay the full 3D model preview (translucent) alongside the active geometry to inspect spatial placement"
+            };
+            if left.add(preview_btn).on_hover_text(preview_tip).clicked() {
+                d.geom_editor.show_model_preview = !preview_on;
+                if d.geom_editor.show_model_preview {
+                    d.ensure_preview();
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+            }
+            if d.geom_editor.show_model_preview && (d.preview_rx.is_some() || d.preview.is_none()) {
+                left.spinner();
+            }
+
+            titlebar_vsep(&mut left);
+
+            // 6. Watch files toggle + Live indicator + reload toast
             let count = d.geom_editor.watch.watched_count;
             let watch_lbl = if count > 0 { format!("Watch ({count})") } else { "Watch".to_string() };
             let watch_on = d.geom_editor.watch.enabled;
@@ -1000,6 +1058,15 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
 
     // ---- Unified custom titlebar (always visible across all 3 stages)
     draw_geom_editor_titlebar(ui, d, &mut out);
+
+    // Ensure full 3D model preview is built and ghost appearances are synced across all 3 stages
+    if d.geom_editor.show_model_preview {
+        d.ensure_preview();
+        if d.preview_rx.is_some() || (d.preview.is_none() && d.changed_at.is_some()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+    }
+    sync_model_preview_ghost(&mut d.geom_editor, d.preview.as_ref(), d.preview_rev);
 
     match d.geom_editor.stage {
         GeomEditorStage::SketchCad => {
@@ -1173,6 +1240,8 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
 
     // ---- Right viewport (3D/1D View3D or 2D orthographic canvas)
     let mat_tint = asset_material_color(&d.project, &asset);
+    let model_preview = d.preview.as_ref();
+    let preview_rev = d.preview_rev;
     egui::CentralPanel::default().show(ui, |ui| {
         let dc = viewport_panel(
             ui,
@@ -1182,6 +1251,8 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
             &eval_res,
             &mesh_res,
             mat_tint,
+            model_preview,
+            preview_rev,
         );
         out.discrete_commit |= dc;
     });
@@ -3319,6 +3390,84 @@ fn step2_meshing(
 // Viewport (Right panel): 3D/1D View3D or 2D orthographic sketch/mesh canvas
 // ============================================================================
 
+pub(crate) fn sync_model_preview_ghost(
+    st: &mut GeomEditorState,
+    preview: Option<&omp::run::Preview>,
+    preview_rev: u64,
+) {
+    if !st.show_model_preview {
+        if st.preview_ghost_rev.is_some() || !st.view3d.comp_appearances.is_empty() {
+            st.view3d.comp_appearances.clear();
+            st.preview_ghost_rev = None;
+            st.preview_bounds = None;
+        }
+        return;
+    }
+    let Some(p) = preview else {
+        if st.preview_ghost_rev.is_some() || !st.view3d.comp_appearances.is_empty() {
+            st.view3d.comp_appearances.clear();
+            st.preview_ghost_rev = None;
+            st.preview_bounds = None;
+        }
+        return;
+    };
+    if st.preview_ghost_rev == Some(preview_rev) {
+        return;
+    }
+    st.view3d.comp_appearances.clear();
+    for v in &p.visuals {
+        match v {
+            Visual::Body { comp, color, .. } | Visual::Mesh { comp, color, .. } => {
+                st.view3d.comp_appearances.entry(*comp).or_insert_with(|| {
+                    omp::materials::MaterialAppearance {
+                        color: [color[0], color[1], color[2], 255],
+                        metallic: 0.0,
+                        roughness: 0.75,
+                        opacity: MODEL_PREVIEW_OPACITY,
+                        ..Default::default()
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    st.preview_bounds = omp::render::scene::bbox_with(&p.visuals, &p.snap, p.cfd.bounds, None, None);
+    st.preview_ghost_rev = Some(preview_rev);
+}
+
+pub(crate) fn union_bounds(
+    a: Option<([f64; 3], [f64; 3])>,
+    b: Option<([f64; 3], [f64; 3])>,
+) -> Option<([f64; 3], [f64; 3])> {
+    match (a, b) {
+        (Some((al, ah)), Some((bl, bh))) => Some((
+            [al[0].min(bl[0]), al[1].min(bl[1]), al[2].min(bl[2])],
+            [ah[0].max(bh[0]), ah[1].max(bh[1]), ah[2].max(bh[2])],
+        )),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn append_model_preview_cfd(
+    p: &omp::run::Preview,
+    dark: bool,
+    lines3d: &mut Vec<([f64; 3], [f64; 3], Color32)>,
+    surfaces: &mut Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool)>,
+) {
+    let fade = |c: [u8; 4]| {
+        let a = ((c[3] as f32) * 0.55).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+    };
+    let box_c = fade(omp::cfd::scene::box_rgba(dark));
+    lines3d.extend(p.cfd.edges.iter().map(|(a, b)| (*a, *b, box_c)));
+    lines3d.extend(p.cfd.lines.iter().map(|(a, b, c)| (*a, *b, fade(*c))));
+    surfaces.extend(p.cfd.faces.iter().map(|(v, t, c)| {
+        let cols: Vec<Color32> = c.iter().map(|x| fade(*x)).collect();
+        (v.clone(), t.clone(), cols, false)
+    }));
+}
+
 fn viewport_panel(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -3327,11 +3476,13 @@ fn viewport_panel(
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
     mat_tint: Option<Color32>,
+    model_preview: Option<&omp::run::Preview>,
+    preview_rev: u64,
 ) -> bool {
     if asset.dim == GeomDim::D2 {
         return viewport_2d(ui, asset, st, env, eval_res, mesh_res);
     }
-    viewport_3d(ui, asset, st, eval_res, mesh_res, mat_tint)
+    viewport_3d(ui, asset, st, eval_res, mesh_res, mat_tint, model_preview, preview_rev)
 }
 
 fn preview_bounds(prev: &omp::geom::PreviewMesh) -> Option<([f64; 3], [f64; 3])> {
@@ -3700,6 +3851,8 @@ fn viewport_3d(
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
     mat_tint: Option<Color32>,
+    model_preview: Option<&omp::run::Preview>,
+    preview_rev: u64,
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
@@ -3733,7 +3886,7 @@ fn viewport_3d(
     if st.step == GeomStep::Meshing
         && let Some(Ok(mesh)) = mesh_res
     {
-        return viewport_3d_mesh(ui, asset, st, mesh, mat_tint);
+        return viewport_3d_mesh(ui, asset, st, mesh, mat_tint, model_preview, preview_rev);
     }
 
     // Keep last_good_eval rendered with error banner instead of blanking 3D view
@@ -3779,7 +3932,23 @@ fn viewport_3d(
         st.eval_bounds_key = st.eval_key;
     }
     let bounds = st.eval_bounds;
-    let orbit_center = sync_orbit_center(st, bounds);
+    let active_preview = st.show_model_preview.then_some(model_preview).flatten();
+    let nav_bounds = if active_preview.is_some() {
+        union_bounds(bounds, st.preview_bounds)
+    } else {
+        bounds
+    };
+    let orbit_center = if active_preview.is_some() {
+        if (st.fit_requested || !st.view3d.fitted)
+            && let Some((lo, hi)) = nav_bounds
+        {
+            st.view3d.fit_box(lo, hi);
+            st.fit_requested = false;
+        }
+        None
+    } else {
+        sync_orbit_center(st, bounds)
+    };
 
     let pick_mode = match st.pick_mode {
         GeomPickMode::PickFace | GeomPickMode::TangentChain => Some(PickEntityKind::Face),
@@ -3801,7 +3970,7 @@ fn viewport_3d(
     };
 
     let eval_k = st.eval_key;
-    let (hl_faces, hl_edges, hl_verts, lines3d, points) = {
+    let (hl_faces, hl_edges, hl_verts, mut lines3d, points) = {
         let g = step1_gizmos_for_3d(st, asset, prev, eval_k, bounds, dark);
         (
             g.hl_faces.clone(),
@@ -3811,6 +3980,10 @@ fn viewport_3d(
             g.points.clone(),
         )
     };
+    let mut surfaces = Vec::new();
+    if let Some(p) = active_preview {
+        append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
+    }
 
     let cad = CadPreview {
         mesh: prev,
@@ -3840,21 +4013,28 @@ fn viewport_3d(
         GeomPickMode::PickFeatureEdges(_) => "click an edge to toggle it on this Fillet/Chamfer · Esc: done · drag: orbit",
     };
 
-    let snap = Snapshot::default();
+    let empty_snap = Snapshot::default();
+    let (vis_slice, snap_ref, extra_bounds) = if let Some(p) = active_preview {
+        (p.visuals.as_slice(), &p.snap, p.cfd.bounds)
+    } else {
+        (&[][..], &empty_snap, None)
+    };
     let opts = DrawOpts {
         cad_preview: Some(&cad),
         pick_points: &pick_points,
         lines3d,
+        surfaces,
         points,
+        bounds: extra_bounds,
         hint: Some(hint.into()),
         orbit_center,
         ..Default::default()
     };
     st.view3d.ext_nav = true;
     let nav_rect = super::geom_nav::viewport_rect(ui);
-    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, bounds, false);
-    let mut ev = st.view3d.show(ui, &[], &snap, &opts);
-    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, bounds, None);
+    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, nav_bounds, false);
+    let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
+    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, nav_bounds, bounds);
     if st.solidcraft.nav.claimed() {
         ev.clicked = None;
         ev.clicked_sub = None;
@@ -3962,7 +4142,7 @@ fn ensure_mesh_render_cache<'a>(
             ..Default::default()
         };
         let visuals = vec![Visual::Mesh {
-            comp: 0,
+            comp: ACTIVE_MESH_COMP,
             src: NodeSrc::Global,
             nodes: Arc::new((0..mesh.nodes.len() as i32).collect()),
             tris: Arc::new(mesh.tris.clone()),
@@ -3999,12 +4179,60 @@ fn ensure_mesh_render_cache<'a>(
     st.mesh_render_cache.as_ref().unwrap()
 }
 
+fn ensure_mesh_with_model_cache<'a>(
+    st: &'a mut GeomEditorState,
+    asset: &GeometryAsset,
+    mesh: &Arc<Mesh>,
+    mat_tint: Option<Color32>,
+    p: &omp::run::Preview,
+    preview_rev: u64,
+) -> &'a MeshWithModelCache {
+    let color = mat_tint.map(|c| [c.r(), c.g(), c.b()]).unwrap_or([170, 178, 198]);
+    let key_matches = st.mesh_with_model_cache.as_ref().is_some_and(|c| {
+        c.mesh_key == st.last_mesh_key
+            && c.asset_name == asset.name
+            && c.color == color
+            && c.preview_rev == preview_rev
+    });
+    if !key_matches {
+        let mut snap = p.snap.clone();
+        let base_node = snap.nodes.len() as i32;
+        snap.nodes.extend(mesh.nodes.iter().map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]));
+        let mut visuals = p.visuals.clone();
+        visuals.push(Visual::Mesh {
+            comp: ACTIVE_MESH_COMP,
+            src: NodeSrc::Global,
+            nodes: Arc::new((base_node..base_node + mesh.nodes.len() as i32).collect()),
+            tris: Arc::new(mesh.tris.clone()),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(mesh.lines.clone()),
+            color,
+            name: asset.name.clone(),
+            stress: None,
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        });
+        st.mesh_with_model_cache = Some(MeshWithModelCache {
+            mesh_key: st.last_mesh_key.clone(),
+            asset_name: asset.name.clone(),
+            color,
+            preview_rev,
+            snap,
+            visuals,
+        });
+    }
+    st.mesh_with_model_cache.as_ref().unwrap()
+}
+
 fn viewport_3d_mesh(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
     st: &mut GeomEditorState,
     mesh: &Arc<Mesh>,
     mat_tint: Option<Color32>,
+    model_preview: Option<&omp::run::Preview>,
+    preview_rev: u64,
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
@@ -4038,10 +4266,41 @@ fn viewport_3d_mesh(
     };
 
     let cache_bounds = ensure_mesh_render_cache(st, asset, mesh, mat_tint).bounds;
-    let orbit_center = sync_orbit_center(st, cache_bounds);
+    let active_preview = st.show_model_preview.then_some(model_preview).flatten();
+    let nav_bounds = if active_preview.is_some() {
+        union_bounds(cache_bounds, st.preview_bounds)
+    } else {
+        cache_bounds
+    };
+    let orbit_center = if active_preview.is_some() {
+        if (st.fit_requested || !st.view3d.fitted)
+            && let Some((lo, hi)) = nav_bounds
+        {
+            st.view3d.fit_box(lo, hi);
+            st.fit_requested = false;
+        }
+        None
+    } else {
+        sync_orbit_center(st, cache_bounds)
+    };
+    let mut lines3d = Vec::new();
+    let mut surfaces = Vec::new();
+    if let Some(p) = active_preview {
+        append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
+        let _ = ensure_mesh_with_model_cache(st, asset, mesh, mat_tint, p, preview_rev);
+    }
     let cache = st.mesh_render_cache.as_ref().unwrap();
+    let (vis_slice, snap_ref, extra_bounds) = if let Some(p) = active_preview {
+        let merged = st.mesh_with_model_cache.as_ref().unwrap();
+        (merged.visuals.as_slice(), &merged.snap, p.cfd.bounds)
+    } else {
+        (cache.visuals.as_slice(), &cache.snap, None)
+    };
     let opts = DrawOpts {
         points,
+        lines3d,
+        surfaces,
+        bounds: extra_bounds,
         pick_points: &cache.pick_points,
         paint_mode,
         box_select: box_sel,
@@ -4051,9 +4310,9 @@ fn viewport_3d_mesh(
     };
     st.view3d.ext_nav = true;
     let nav_rect = super::geom_nav::viewport_rect(ui);
-    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, cache_bounds, box_sel || paint_mode);
-    let mut ev = st.view3d.show(ui, &cache.visuals, &cache.snap, &opts);
-    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, cache_bounds, None);
+    super::geom_nav::begin(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, nav_bounds, box_sel || paint_mode);
+    let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
+    super::geom_nav::finish(ui, &mut st.view3d, &mut st.solidcraft.nav, nav_rect, nav_bounds, cache_bounds);
     if st.solidcraft.nav.claimed() {
         ev.clicked = None;
         ev.clicked_sub = None;
@@ -7332,6 +7591,17 @@ fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut Editor
                 surfaces.push((verts, solid.tris.clone(), cols, true));
             }
             let bounds = bmin[0].is_finite().then_some((bmin, bmax));
+            let active_preview = d.geom_editor.show_model_preview.then_some(d.preview.as_ref()).flatten();
+            let mut lines3d = Vec::new();
+            if let Some(p) = active_preview {
+                append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
+            }
+            let nav_bounds = if active_preview.is_some() {
+                union_bounds(bounds, d.geom_editor.preview_bounds)
+            } else {
+                bounds
+            };
+            let has_preview_geom = active_preview.is_some_and(|p| !p.visuals.is_empty() || !p.cfd.edges.is_empty());
             let has_reports = !d.geom_editor.cad.interference.is_empty() || d.geom_editor.cad.mate_report.is_some();
             let vp_h = if has_reports {
                 (ui.available_height() * 0.52).max(200.0)
@@ -7339,19 +7609,25 @@ fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut Editor
                 ui.available_height().max(220.0)
             };
             ui.allocate_ui(vec2(ui.available_width(), vp_h), |ui| {
-                if !surfaces.is_empty() {
+                if !surfaces.is_empty() || has_preview_geom {
+                    let empty_snap = Snapshot::default();
+                    let (vis_slice, snap_ref) = if let Some(p) = active_preview {
+                        (p.visuals.as_slice(), &p.snap)
+                    } else {
+                        (&[][..], &empty_snap)
+                    };
                     let opts = DrawOpts {
                         surfaces,
-                        bounds,
+                        lines3d,
+                        bounds: nav_bounds,
                         hint: Some("drag: orbit · scroll: zoom".into()),
                         ..Default::default()
                     };
-                    let snap = Snapshot::default();
                     d.geom_editor.view3d.ext_nav = true;
                     let nav_rect = super::geom_nav::viewport_rect(ui);
-                    super::geom_nav::begin(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, bounds, false);
-                    d.geom_editor.view3d.show(ui, &[], &snap, &opts);
-                    super::geom_nav::finish(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, bounds, None);
+                    super::geom_nav::begin(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, nav_bounds, false);
+                    d.geom_editor.view3d.show(ui, vis_slice, snap_ref, &opts);
+                    super::geom_nav::finish(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, nav_bounds, bounds);
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label(RichText::new("No evaluated assembly geometry to preview yet.").weak());

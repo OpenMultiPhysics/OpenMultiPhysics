@@ -149,10 +149,12 @@ fn find_ci_ranges(haystack: &str, needle_lower: &str) -> Vec<(usize, usize)> {
 }
 
 /// Headings of a text: (level 1..3, title), for a section index.
+#[allow(dead_code)]
 pub fn headings(text: &str) -> Vec<(u8, String)> {
     cached_headings(text)
 }
 
+#[allow(dead_code)]
 fn cached_headings(text: &str) -> Vec<(u8, String)> {
     let mut v = vec![];
     for l in text.lines() {
@@ -168,7 +170,7 @@ fn cached_headings(text: &str) -> Vec<(u8, String)> {
 fn cached(ctx: &egui::Context, text: &str) -> Arc<Vec<Block>> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    let key = egui::Id::new(("omp_markdown_cache", h.finish()));
+    let key = egui::Id::unique(("omp_markdown_cache", h.finish()));
     if let Some(b) = ctx.data_mut(|d| d.get_temp::<Arc<Vec<Block>>>(key)) {
         return b;
     }

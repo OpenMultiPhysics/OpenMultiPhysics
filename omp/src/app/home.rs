@@ -6,7 +6,10 @@ use super::icons::{self, Icon, ui as ic};
 use super::titlebar::paint_logo;
 use super::{ExampleBrowser, OmpApp, draw_sketch, spawn_thumbs, theme};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use omp::library::{self, Cat, CompDef, Dim, Physics};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 /// Page of the home view.
@@ -322,10 +325,12 @@ impl OmpApp {
     /// The example library; returns the example to open.
     fn examples_page(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let demos = omp::demos::demos();
-        // physics groups of the examples are derived from the models (computed in the background)
+        // physics groups and component indices of the examples are derived from the models in the background
         omp::demos::demo_physics_prefetch();
-        let phys: Option<&'static [Vec<omp::library::Physics>]> = omp::demos::demo_physics_ready();
-        if phys.is_none() {
+        demo_component_index_prefetch();
+        let phys: Option<&'static [Vec<Physics>]> = omp::demos::demo_physics_ready();
+        let comp_idx = demo_component_index_ready();
+        if phys.is_none() || (comp_idx.is_none() && !self.examples.components.is_empty()) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut load = None;
@@ -334,7 +339,7 @@ impl OmpApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
-                ui.label(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity and problem type.").weak().size(14.0));
+                ui.label(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
@@ -357,7 +362,7 @@ impl OmpApp {
             }
             match phys {
                 Some(ph) => {
-                    for p in omp::library::Physics::ALL {
+                    for p in Physics::ALL {
                         let n = ph.iter().filter(|v| v.contains(&p)).count();
                         if n == 0 {
                             continue;
@@ -376,10 +381,19 @@ impl OmpApp {
         });
         ui.add_space(4.0);
         // dimension and complexity filters (kept in the egui memory, not saved)
-        let fid = egui::Id::new("examples_filters");
+        let fid = egui::Id::unique("examples_filters");
         let mut xf: ExFilters = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
         let sel_phys = if phys.is_some() { self.examples.physics } else { None };
         let phys_ok = |i: usize| sel_phys.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
+        let comp_active = comp_idx.is_some() && !self.examples.components.is_empty();
+        let comp_ok = |i: usize| {
+            !comp_active
+                || components_match(
+                    comp_idx.and_then(|idx| idx.demo_kinds(i)),
+                    &self.examples.components,
+                    self.examples.comp_match_all,
+                )
+        };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Dimension").weak()));
@@ -387,7 +401,7 @@ impl OmpApp {
                 xf.dim = None;
             }
             for dim in ["0D", "1D", "2D", "3D"] {
-                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)).count();
+                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && comp_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)).count();
                 if n == 0 && xf.dim != Some(dim) {
                     continue;
                 }
@@ -403,7 +417,7 @@ impl OmpApp {
                 xf.cx = None;
             }
             for cx in omp::demos::Complexity::ALL {
-                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))).count();
+                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && comp_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))).count();
                 if n == 0 && xf.cx != Some(cx) {
                     continue;
                 }
@@ -411,6 +425,7 @@ impl OmpApp {
                     omp::demos::Complexity::Simple => "One concept, few components, usually an analytic check",
                     omp::demos::Complexity::Intermediate => "A realistic single-domain model or a small coupling",
                     omp::demos::Complexity::Advanced => "Coupled multiphysics, control, uncertainty or optimization studies, large models",
+                    omp::demos::Complexity::Flagship => "Flagship-level multiphysics showcases for demonstrations and presentations",
                 };
                 if chip(ui, xf.cx == Some(cx), None, &format!("{} ({n})", cx.name())).on_hover_text(tip).clicked() {
                     xf.cx = if xf.cx == Some(cx) { None } else { Some(cx) };
@@ -420,8 +435,8 @@ impl OmpApp {
         ui.data_mut(|d| d.insert_temp(fid, xf));
         ui.add_space(4.0);
         // tier 2: categories (problem types) of the examples that pass the other filters, alphabetically in a menu
-        // ("Applications", the real-world systems, first)
-        let pass_other = |i: usize, d: &omp::demos::Demo| phys_ok(i) && passes_chips(d, &xf);
+        // ("Applications", the real-world systems, first), paired with the nested Components filter menu
+        let pass_other = |i: usize, d: &omp::demos::Demo| phys_ok(i) && comp_ok(i) && passes_chips(d, &xf);
         let mut topics: Vec<(&'static str, usize)> = vec![];
         for (i, d) in demos.iter().enumerate() {
             if !pass_other(i, d) {
@@ -436,7 +451,7 @@ impl OmpApp {
         if self.examples.topic.is_some_and(|t| !topics.iter().any(|x| x.0 == t)) {
             self.examples.topic = None;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Category").weak()));
             let total: usize = topics.iter().map(|t| t.1).sum();
@@ -467,7 +482,15 @@ impl OmpApp {
             if self.examples.topic.is_some() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Show all categories").clicked() {
                 self.examples.topic = None;
             }
+            ui.add_space(10.0);
+            self.components_filter_menu(ui, comp_idx);
         });
+        if comp_idx.is_none() && !self.examples.components.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Indexing examples by component…").small().weak());
+            });
+        }
         if searching {
             ui.label(RichText::new("The search narrows the selected filters; it looks into name, category, id, description and physics.").small().weak());
         }
@@ -484,10 +507,27 @@ impl OmpApp {
             }
         }
         order.sort_by_key(|t| (*t != "Applications", t.to_lowercase()));
+        // recompute component match predicate in case the dropdown changed selection this frame
+        let comp_active = comp_idx.is_some() && !self.examples.components.is_empty();
         let mut list: Vec<usize> = (0..demos.len())
             .filter(|i| {
                 let d = &demos[*i];
-                example_matches(d, &xf, phys_ok(*i), self.examples.topic, &f, || phys_names(*i), descs.and_then(|v| v.get(*i)).map(|t| t.as_str()))
+                let c_ok = !comp_active
+                    || components_match(
+                        comp_idx.and_then(|idx| idx.demo_kinds(*i)),
+                        &self.examples.components,
+                        self.examples.comp_match_all,
+                    );
+                example_matches_with_components(
+                    d,
+                    &xf,
+                    phys_ok(*i),
+                    self.examples.topic,
+                    c_ok,
+                    &f,
+                    || phys_names(*i),
+                    descs.and_then(|v| v.get(*i)).map(|t| t.as_str()),
+                )
             })
             .collect();
         // by category, then from simple to advanced, then by name
@@ -543,7 +583,7 @@ impl OmpApp {
                     }
                     // description: markdown, links go to the documentation (picked up by the app each frame)
                     if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), &desc) {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("omp_doc_nav"), link));
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), link));
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
@@ -577,6 +617,318 @@ impl OmpApp {
             ui.add_space(16.0);
         });
         load
+    }
+
+    /// "Components" dropdown menu button in the Example Library filter bar, exposing the exact
+    /// togglable hierarchy of the model builder's component library with tri-state checkboxes.
+    fn components_filter_menu(&mut self, ui: &mut egui::Ui, comp_idx: Option<&DemoComponentIndex>) {
+        let dark = ui.visuals().dark_mode;
+        let accent = theme::accent(dark);
+        let nsel = self.examples.components.len();
+        let btn_text = if nsel > 0 { format!("Components ({nsel})") } else { "Components".to_string() };
+        let mut atoms = if nsel > 0 {
+            egui::Atoms::new(icons::atom_colored(ic::LIBRARY, 15.0, accent))
+        } else {
+            egui::Atoms::new(icons::atom_sized(ic::LIBRARY, 15.0))
+        };
+        atoms.push_right(if nsel > 0 { RichText::new(btn_text).color(accent).strong() } else { RichText::new(btn_text) });
+        atoms.push_right(icons::atom_sized(ic::CHEVRON_DOWN, 12.0));
+
+        let selected = &mut self.examples.components;
+        let match_all = &mut self.examples.comp_match_all;
+        let comp_search = &mut self.examples.comp_search;
+        let by_dim_tree = &mut self.examples.comp_by_dim_tree;
+        let comp_dims = &mut self.examples.comp_dims;
+        let comp_phys = &mut self.examples.comp_phys;
+
+        let menu = egui::containers::menu::MenuButton::new(atoms).config(
+            egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        );
+        let (btn, _) = menu.ui(ui, |ui| {
+            ui.set_min_width(370.0);
+            ui.set_max_width(440.0);
+            // row 1: search input + clear selection
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                icons::show(ui, ic::SEARCH, 14.0, ui.visuals().weak_text_color());
+                ui.add(
+                    egui::TextEdit::singleline(comp_search)
+                        .id(egui::Id::unique("ex_comp_search"))
+                        .hint_text("Search components…")
+                        .desired_width(210.0),
+                );
+                if !comp_search.is_empty()
+                    && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).small()).on_hover_text("Clear search").clicked()
+                {
+                    comp_search.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!selected.is_empty(), egui::Button::new("Clear").small())
+                        .on_hover_text("Clear all selected components")
+                        .clicked()
+                    {
+                        selected.clear();
+                    }
+                });
+            });
+            // row 2: tree arrangement toggle (exact mirror of model builder) + Match: Any | All
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (tree_lbl, tree_tip) = if *by_dim_tree {
+                    ("⇄ Tree: dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
+                } else {
+                    ("⇄ Tree: physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
+                };
+                if ui.small_button(tree_lbl).on_hover_text(tree_tip).clicked() {
+                    *by_dim_tree = !*by_dim_tree;
+                }
+                ui.separator();
+                ui.label(RichText::new("Match:").small().weak());
+                ui.selectable_value(match_all, false, "Any")
+                    .on_hover_text("Show examples containing at least one selected component");
+                ui.selectable_value(match_all, true, "All")
+                    .on_hover_text("Show examples containing every selected component simultaneously");
+            });
+            // row 3: dimension / physics sub-filter chips matching the model builder sidebar
+            let idx = comp_index();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                if *by_dim_tree {
+                    if ui.selectable_label(comp_phys.is_empty(), "All").on_hover_text("Show components of every physics type").clicked() {
+                        comp_phys.clear();
+                    }
+                    for ph in Physics::ALL {
+                        let on = comp_phys.contains(&ph);
+                        let n = idx.iter().filter(|e| e.phys.contains(&ph)).count();
+                        if ui
+                            .selectable_label(on, (icons::atom(icons::physics(ph)), ph.short()))
+                            .on_hover_text(format!("{}: {n} components; click to toggle", ph.name()))
+                            .clicked()
+                        {
+                            if on {
+                                comp_phys.remove(&ph);
+                            } else {
+                                comp_phys.insert(ph);
+                            }
+                        }
+                    }
+                } else {
+                    if ui.selectable_label(*comp_dims == 0, "All").on_hover_text("Show components of every dimension").clicked() {
+                        *comp_dims = 0;
+                    }
+                    for (i, dim) in Dim::ALL.into_iter().enumerate() {
+                        let bit = 1u8 << i;
+                        let on = *comp_dims & bit != 0;
+                        let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
+                        let c = dim.color();
+                        if ui
+                            .selectable_label(on, RichText::new(dim.short()).color(Color32::from_rgb(c[0], c[1], c[2])).strong())
+                            .on_hover_text(format!("{}: {n} components; click to toggle", dim.name()))
+                            .clicked()
+                        {
+                            *comp_dims ^= bit;
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            if comp_idx.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Indexing examples for component counts…").small().weak());
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+
+            let q = comp_search.trim().to_lowercase();
+            let phys_sub: BTreeSet<Physics> = if *by_dim_tree { comp_phys.clone() } else { BTreeSet::new() };
+            let dims_sub = if *by_dim_tree { 0 } else { *comp_dims };
+            let matches_entry = |e: &CompEntry| {
+                (dims_sub == 0 || Dim::ALL.iter().enumerate().any(|(i, d)| dims_sub & (1u8 << i) != 0 && e.def.in_dim(*d)))
+                    && (phys_sub.is_empty() || e.phys.iter().any(|p| phys_sub.contains(p)))
+                    && (q.is_empty() || e.hay.contains(&q))
+            };
+            let filtering = !q.is_empty() || dims_sub != 0 || !phys_sub.is_empty();
+            // Auto-expand matching branches once when search/filters change, then allow manual collapsing.
+            let last_filter_id = egui::Id::unique("ex_comp_tree_last_filter");
+            let filter_key = (*by_dim_tree, q.clone(), dims_sub, phys_sub.clone());
+            let prev_key: Option<(bool, String, u8, BTreeSet<Physics>)> = ui.data(|d| d.get_temp(last_filter_id));
+            let filter_changed = prev_key.as_ref() != Some(&filter_key);
+            if filter_changed {
+                ui.data_mut(|d| d.insert_temp(last_filter_id, filter_key));
+            }
+            let force_open = filtering && filter_changed;
+
+            egui::ScrollArea::vertical().id_salt("ex_comp_tree").max_height(420.0).show(ui, |ui| {
+                let mut any_shown = false;
+
+                // 1. CMOS Standard Cells (shown when Electrical or All physics, and 0D or All dims)
+                let stdcells_allowed = (phys_sub.is_empty() || phys_sub.contains(&Physics::Electric)) && (dims_sub == 0 || dims_sub & 1 != 0);
+                if stdcells_allowed {
+                    let std_entries: Vec<(&'static str, &'static str, &'static str)> = omp::circuit::stdcells::STDCELL_NAMES
+                        .iter()
+                        .copied()
+                        .map(|name| {
+                            let (label, summary) = Self::stdcell_meta(name);
+                            (name, label, summary)
+                        })
+                        .filter(|(name, label, summary)| {
+                            q.is_empty()
+                                || name.contains(&q)
+                                || label.to_lowercase().contains(&q)
+                                || summary.to_lowercase().contains(&q)
+                                || "cmos standard cells stdcell".contains(&q)
+                        })
+                        .collect();
+                    if !std_entries.is_empty() {
+                        any_shown = true;
+                        let desc_keys: Vec<String> = std_entries.iter().map(|(n, _, _)| stdcell_filter_key(n)).collect();
+                        let sub_col = theme::subassembly(dark);
+                        comp_tree_branch(
+                            ui,
+                            egui::Id::unique("ex_comp_branch_stdcells"),
+                            false,
+                            force_open,
+                            selected,
+                            &desc_keys,
+                            None,
+                            RichText::new("CMOS Standard Cells").strong().color(sub_col),
+                            |ui, selected| {
+                                for (name, label, summary) in &std_entries {
+                                    let key = stdcell_filter_key(name);
+                                    let count = comp_idx.map(|ci| ci.count_using(&key));
+                                    let tip = format!("{label} ({name})\n{summary}");
+                                    comp_tree_leaf(ui, selected, &key, icons::physics(Physics::Electric), label, count, &tip);
+                                }
+                            },
+                        );
+                    }
+                }
+
+                // 2. Main tree: Physics -> CompType -> Leaves OR Dimension -> CompType -> Leaves
+                let items: Vec<&CompEntry> = idx.iter().filter(|e| e.def.cat != Cat::Vehicle && matches_entry(e)).collect();
+                if *by_dim_tree {
+                    for dim in Dim::ALL {
+                        let of_dim: Vec<&CompEntry> = items.iter().filter(|e| e.def.in_dim(dim)).copied().collect();
+                        if of_dim.is_empty() {
+                            continue;
+                        }
+                        any_shown = true;
+                        let desc_keys: Vec<String> = of_dim.iter().map(|e| e.def.kind.to_string()).collect();
+                        let c = dim.color();
+                        let col = Color32::from_rgb(c[0], c[1], c[2]);
+                        comp_tree_branch(
+                            ui,
+                            egui::Id::unique(("ex_comp_branch_dim", dim)),
+                            dim == Dim::D3,
+                            force_open,
+                            selected,
+                            &desc_keys,
+                            None,
+                            RichText::new(dim.name()).color(col).strong(),
+                            |ui, selected| {
+                                comp_tree_types(ui, dim.short(), &of_dim, force_open, selected, comp_idx);
+                            },
+                        );
+                    }
+                } else {
+                    for ph in Physics::ALL {
+                        let of_ph: Vec<&CompEntry> = items.iter().filter(|e| e.phys.contains(&ph)).copied().collect();
+                        if of_ph.is_empty() {
+                            continue;
+                        }
+                        any_shown = true;
+                        let desc_keys: Vec<String> = of_ph.iter().map(|e| e.def.kind.to_string()).collect();
+                        let ph_name = format!("{ph:?}");
+                        let ic_col = ui.visuals().text_color();
+                        comp_tree_branch(
+                            ui,
+                            egui::Id::unique(("ex_comp_branch_phys", ph)),
+                            ph == Physics::Mechanics,
+                            force_open,
+                            selected,
+                            &desc_keys,
+                            Some((icons::physics(ph), ic_col)),
+                            RichText::new(ph.name()).strong(),
+                            |ui, selected| {
+                                comp_tree_types(ui, &ph_name, &of_ph, force_open, selected, comp_idx);
+                            },
+                        );
+                    }
+                }
+
+                // 3. Vehicle · Chrono::Vehicle (own group with 4 sub-groups, exact match to model builder)
+                let veh: Vec<&CompEntry> = idx.iter().filter(|e| e.def.cat == Cat::Vehicle && matches_entry(e)).collect();
+                if !veh.is_empty() {
+                    any_shown = true;
+                    let vcol = Color32::from_rgb(110, 200, 140);
+                    let desc_keys: Vec<String> = veh.iter().map(|e| e.def.kind.to_string()).collect();
+                    comp_tree_branch(
+                        ui,
+                        egui::Id::unique("ex_comp_branch_veh"),
+                        false,
+                        force_open,
+                        selected,
+                        &desc_keys,
+                        Some((ic::VEHICLE, vcol)),
+                        RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong(),
+                        |ui, selected| {
+                            for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
+                                let sub: Vec<&CompEntry> = veh.iter().filter(|e| omp::vehicle::group(e.def.kind) == g).copied().collect();
+                                if sub.is_empty() {
+                                    continue;
+                                }
+                                let sub_keys: Vec<String> = sub.iter().map(|e| e.def.kind.to_string()).collect();
+                                comp_tree_branch(
+                                    ui,
+                                    egui::Id::unique(("ex_comp_branch_vehg", g)),
+                                    g == "Vehicles",
+                                    force_open,
+                                    selected,
+                                    &sub_keys,
+                                    None,
+                                    RichText::new(g).strong(),
+                                    |ui, selected| {
+                                        for e in &sub {
+                                            let count = comp_idx.map(|ci| ci.count_using(e.def.kind));
+                                            let tip = format!("{}\n{}", e.def.description, e.def.physics_ref());
+                                            comp_tree_leaf(ui, selected, e.def.kind, icons::kind(e.def.kind), e.def.name, count, &tip);
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
+
+                if !any_shown {
+                    ui.label(RichText::new("No components match the search.").weak());
+                }
+            });
+        });
+        btn.on_hover_text("Filter examples by specific components (same hierarchy as the model builder's Component Library)");
+
+        if !self.examples.components.is_empty() {
+            if ui
+                .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small())
+                .on_hover_text("Clear component filter")
+                .clicked()
+            {
+                self.examples.components.clear();
+            }
+            let summary = if self.examples.components.len() == 1 {
+                let only = self.examples.components.iter().next().map(|s| filter_key_display_name(s)).unwrap_or_default();
+                only
+            } else if self.examples.comp_match_all {
+                format!("all {} selected", self.examples.components.len())
+            } else {
+                format!("any of {}", self.examples.components.len())
+            };
+            if !summary.is_empty() {
+                ui.label(RichText::new(summary).small().weak());
+            }
+        }
     }
 }
 
@@ -691,6 +1043,12 @@ struct ExFilters {
     cx: Option<omp::demos::Complexity>,
 }
 
+/// Resets the temporary dimension/complexity filters of the example library (used when jumping
+/// from component documentation to the filtered Example Library).
+pub(super) fn clear_ex_filters(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("examples_filters"), ExFilters::default()));
+}
+
 /// Whether a model passes the dimension and complexity chips (`None`: no restriction).
 fn passes_chips(d: &omp::demos::Demo, xf: &ExFilters) -> bool {
     xf.dim.is_none_or(|x| d.has_dim(x)) && xf.cx.is_none_or(|c| c == d.complexity)
@@ -700,7 +1058,24 @@ fn passes_chips(d: &omp::demos::Demo, xf: &ExFilters) -> bool {
 /// category `topic` (None: all), and the text search `query`, which is trimmed and lower case (empty: no search) and
 /// is looked for in name, id, Chrono demo, category, dimensions, complexity, physics (`phys_names`, lower case, computed
 /// only when needed) and the lower-case model description `desc`.
+#[cfg(test)]
 fn example_matches(d: &omp::demos::Demo, xf: &ExFilters, phys_ok: bool, topic: Option<&str>, query: &str, phys_names: impl Fn() -> String, desc: Option<&str>) -> bool {
+    example_matches_with_components(d, xf, phys_ok, topic, true, query, phys_names, desc)
+}
+
+/// Full example filter predicate combining physics, dimension, complexity, category, component
+/// filter (`comp_ok`) and text search.
+#[allow(clippy::too_many_arguments)]
+fn example_matches_with_components(
+    d: &omp::demos::Demo,
+    xf: &ExFilters,
+    phys_ok: bool,
+    topic: Option<&str>,
+    comp_ok: bool,
+    query: &str,
+    phys_names: impl Fn() -> String,
+    desc: Option<&str>,
+) -> bool {
     let text_ok = query.is_empty()
         || d.name.to_lowercase().contains(query)
         || d.id.to_lowercase().contains(query)
@@ -710,7 +1085,425 @@ fn example_matches(d: &omp::demos::Demo, xf: &ExFilters, phys_ok: bool, topic: O
         || d.complexity.name().to_lowercase().contains(query)
         || phys_names().contains(query)
         || desc.is_some_and(|t| t.contains(query));
-    text_ok && phys_ok && passes_chips(d, xf) && topic.is_none_or(|t| t == d.topic)
+    text_ok && phys_ok && comp_ok && passes_chips(d, xf) && topic.is_none_or(|t| t == d.topic)
+}
+
+// ---- Demo-component index & component filter tree ------------------------------------------
+
+/// Synthetic filter key for a built-in CMOS standard-cell subassembly (e.g. `"stdcell:cmos_inv"`).
+pub(super) fn stdcell_filter_key(name: &str) -> String {
+    format!("stdcell:{name}")
+}
+
+fn collect_components_slice(
+    comps: &[omp::model::Component],
+    subs: &[omp::subassembly::SubDef],
+    visited_subs: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    for c in comps {
+        if let Some(sref) = &c.sub {
+            if omp::circuit::stdcells::STDCELL_NAMES.contains(&sref.def.as_str()) {
+                out.insert(stdcell_filter_key(&sref.def));
+            }
+            collect_subdef_by_name(&sref.def, subs, visited_subs, out);
+        } else if !c.kind.is_empty() && c.kind != omp::subassembly::KIND {
+            out.insert(c.kind.clone());
+        }
+    }
+}
+
+fn collect_subdef_by_name(
+    name: &str,
+    subs: &[omp::subassembly::SubDef],
+    visited_subs: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    if !visited_subs.insert(name.to_string()) {
+        return;
+    }
+    if let Some(def) = subs.iter().find(|s| s.name == name) {
+        if omp::circuit::stdcells::STDCELL_NAMES.contains(&def.name.as_str()) {
+            out.insert(stdcell_filter_key(&def.name));
+        }
+        collect_components_slice(&def.components, subs, visited_subs, out);
+        for var in def.variants.values() {
+            collect_components_slice(&var.components, subs, visited_subs, out);
+        }
+    }
+}
+
+/// Collects all component `kind` strings used anywhere in `project`: top-level `project.components`,
+/// any open `project.nav` frames, and recursively all nested `project.subs` definitions (including
+/// swappable-fidelity `variants`), guarding against reference cycles. Built-in CMOS standard-cell
+/// subassemblies are also recorded under `"stdcell:<name>"`.
+pub(super) fn collect_project_component_kinds(project: &omp::model::Project) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut visited_subs = HashSet::new();
+    collect_components_slice(&project.components, &project.subs, &mut visited_subs, &mut out);
+    for frame in &project.nav {
+        collect_components_slice(&frame.components, &project.subs, &mut visited_subs, &mut out);
+    }
+    for sub in &project.subs {
+        collect_subdef_by_name(&sub.name, &project.subs, &mut visited_subs, &mut out);
+    }
+    out
+}
+
+/// Cached index mapping each demo index to all component kinds it uses, plus the reverse index
+/// from component kind (or `"stdcell:<name>"`) to matching demo indices sorted by demo name.
+pub(super) struct DemoComponentIndex {
+    by_demo: Vec<HashSet<String>>,
+    by_kind: HashMap<String, Vec<usize>>,
+}
+
+impl DemoComponentIndex {
+    fn from_demo_kinds(demos: &[omp::demos::Demo], by_demo: Vec<HashSet<String>>) -> Self {
+        let mut by_kind: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, kinds) in by_demo.iter().enumerate() {
+            for k in kinds {
+                by_kind.entry(k.clone()).or_default().push(i);
+            }
+        }
+        for list in by_kind.values_mut() {
+            list.sort_by_key(|&i| (demos.get(i).map(|d| d.name.to_lowercase()).unwrap_or_default(), i));
+        }
+        Self { by_demo, by_kind }
+    }
+
+    /// Demo indices using `kind` (sorted alphabetically by demo name).
+    pub(super) fn demos_using(&self, kind: &str) -> &[usize] {
+        self.by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Number of demos using `kind`.
+    pub(super) fn count_using(&self, kind: &str) -> usize {
+        self.demos_using(kind).len()
+    }
+
+    /// Component kinds used by demo `demo_idx`.
+    pub(super) fn demo_kinds(&self, demo_idx: usize) -> Option<&HashSet<String>> {
+        self.by_demo.get(demo_idx)
+    }
+}
+
+static DEMO_COMP_INDEX: OnceLock<DemoComponentIndex> = OnceLock::new();
+
+/// Builds (once) and returns the cached demo-component index.
+fn demo_component_index() -> &'static DemoComponentIndex {
+    DEMO_COMP_INDEX.get_or_init(|| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let demos = omp::demos::demos();
+                let mut by_demo = Vec::with_capacity(demos.len());
+                for d in &demos {
+                    let p = (d.build)();
+                    by_demo.push(collect_project_component_kinds(&p));
+                }
+                DemoComponentIndex::from_demo_kinds(&demos, by_demo)
+            })
+            .expect("spawn demo component index")
+            .join()
+            .unwrap_or_else(|_| DemoComponentIndex { by_demo: Vec::new(), by_kind: HashMap::new() })
+    })
+}
+
+/// Returns the cached demo-component index if it has finished building.
+pub(super) fn demo_component_index_ready() -> Option<&'static DemoComponentIndex> {
+    DEMO_COMP_INDEX.get()
+}
+
+/// Starts building the demo-component index on a background thread (once).
+pub(super) fn demo_component_index_prefetch() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new().spawn(|| {
+            let _ = demo_component_index();
+        });
+    });
+}
+
+/// Role of a component in a model (third level of the component selector tree; mirrors `comp_library.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CompType {
+    Body,
+    Device,
+    Connection,
+    Source,
+    Boundary,
+    Control,
+    Sensor,
+    Analysis,
+}
+
+impl CompType {
+    const ALL: [CompType; 8] = [
+        CompType::Body,
+        CompType::Device,
+        CompType::Connection,
+        CompType::Source,
+        CompType::Boundary,
+        CompType::Control,
+        CompType::Sensor,
+        CompType::Analysis,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            CompType::Body => "Bodies",
+            CompType::Device => "Elements & devices",
+            CompType::Connection => "Connections",
+            CompType::Source => "Sources",
+            CompType::Boundary => "Boundary conditions & loads",
+            CompType::Control => "Controllers",
+            CompType::Sensor => "Probes & sensors",
+            CompType::Analysis => "Analysis & setup",
+        }
+    }
+}
+
+fn comp_type(d: &CompDef) -> CompType {
+    let k = d.kind;
+    if omp::control::is_control(k) {
+        return CompType::Control;
+    }
+    if k.contains("probe") || k.ends_with("_mic") || k.contains("sensor") || k.contains("meter") || k.contains("scope") || k.ends_with("_metrics") {
+        return CompType::Sensor;
+    }
+    match d.cat {
+        Cat::Analysis => return CompType::Analysis,
+        Cat::Boundary => return CompType::Boundary,
+        Cat::Connection => return CompType::Connection,
+        Cat::Rigid | Cat::Flexible => return CompType::Body,
+        _ => {}
+    }
+    if k.ends_with("_bc") || k.contains("ambient") || k.contains("inlet") || k.contains("outlet") || k.ends_with("ground") || k.contains("support") {
+        CompType::Boundary
+    } else if k.contains("source") || k.contains("supply") {
+        CompType::Source
+    } else if k.contains("setup") || k.contains("study") || k.ends_with("_domain") {
+        CompType::Analysis
+    } else if k.contains("joint") || k.ends_with("_link") || k.contains("coupl") {
+        CompType::Connection
+    } else {
+        CompType::Device
+    }
+}
+
+struct CompEntry {
+    def: &'static CompDef,
+    phys: Vec<Physics>,
+    ty: CompType,
+    hay: String,
+}
+
+fn comp_index() -> &'static [CompEntry] {
+    static IDX: OnceLock<Vec<CompEntry>> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut v: Vec<CompEntry> = library::library()
+            .iter()
+            .map(|d| CompEntry {
+                def: d,
+                phys: d.physics(),
+                ty: comp_type(d),
+                hay: format!("{} {} {} {}", d.name, d.kind, d.physics_ref(), d.description).to_lowercase(),
+            })
+            .collect();
+        v.sort_by_key(|e| e.def.name.to_lowercase());
+        v
+    })
+}
+
+/// Tri-state checkbox status of a parent node in the component filter tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckState {
+    Unchecked,
+    Indeterminate,
+    Checked,
+}
+
+fn check_state(selected: &BTreeSet<String>, descendants: &[String]) -> CheckState {
+    if descendants.is_empty() {
+        return CheckState::Unchecked;
+    }
+    let n = descendants.iter().filter(|k| selected.contains(k.as_str())).count();
+    if n == 0 {
+        CheckState::Unchecked
+    } else if n == descendants.len() {
+        CheckState::Checked
+    } else {
+        CheckState::Indeterminate
+    }
+}
+
+/// Toggles all `descendants` of a parent node: if all are currently selected, unselects all of
+/// them; otherwise selects every descendant.
+fn toggle_descendants(selected: &mut BTreeSet<String>, descendants: &[String]) {
+    if check_state(selected, descendants) == CheckState::Checked {
+        for k in descendants {
+            selected.remove(k);
+        }
+    } else {
+        for k in descendants {
+            selected.insert(k.clone());
+        }
+    }
+}
+
+/// Whether an example with component kinds `demo_kinds` matches the selected component filter.
+fn components_match(demo_kinds: Option<&HashSet<String>>, selected: &BTreeSet<String>, match_all: bool) -> bool {
+    if selected.is_empty() {
+        return true;
+    }
+    let Some(kinds) = demo_kinds else {
+        return false;
+    };
+    if match_all {
+        selected.iter().all(|k| kinds.contains(k))
+    } else {
+        selected.iter().any(|k| kinds.contains(k))
+    }
+}
+
+fn filter_key_display_name(key: &str) -> String {
+    if let Some(std_name) = key.strip_prefix("stdcell:") {
+        for &n in omp::circuit::stdcells::STDCELL_NAMES {
+            if n == std_name {
+                return OmpApp::stdcell_meta(n).0.to_string();
+            }
+        }
+        return std_name.to_string();
+    }
+    library::def(key).map(|d| d.name.to_string()).unwrap_or_else(|| key.to_string())
+}
+
+/// Renders one collapsible parent node with an expand/collapse arrow and a tri-state checkbox.
+#[allow(clippy::too_many_arguments)]
+fn comp_tree_branch(
+    ui: &mut egui::Ui,
+    node_id: egui::Id,
+    default_open: bool,
+    auto_expand: bool,
+    selected: &mut BTreeSet<String>,
+    descendants: &[String],
+    icon: Option<(Icon, Color32)>,
+    label: RichText,
+    add_body: impl FnOnce(&mut egui::Ui, &mut BTreeSet<String>),
+) {
+    let mut open = if auto_expand {
+        ui.data_mut(|d| d.insert_temp(node_id, true));
+        true
+    } else {
+        ui.data(|d| d.get_temp::<bool>(node_id)).unwrap_or(default_open)
+    };
+    let st = check_state(selected, descendants);
+    let nsel = descendants.iter().filter(|k| selected.contains(k.as_str())).count();
+    let count_text = if nsel > 0 { format!("({nsel}/{})", descendants.len()) } else { format!("({})", descendants.len()) };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let arrow = icons::atom_sized(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 11.0);
+        if ui
+            .add(egui::Button::new(arrow).frame_when_inactive(false).min_size(vec2(18.0, 18.0)))
+            .on_hover_text(if open { "Collapse" } else { "Expand" })
+            .clicked()
+        {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(node_id, open));
+        }
+        let mut on = st == CheckState::Checked;
+        let cb = ui.add(egui::Checkbox::new(&mut on, "").indeterminate(st == CheckState::Indeterminate));
+        if let Some((ic_icon, ic_col)) = icon {
+            icons::show(ui, ic_icon, 14.0, ic_col);
+        }
+        let lbl = ui.add(egui::Label::new(label).sense(Sense::click()));
+        ui.label(RichText::new(count_text).small().weak());
+        if cb.changed() || lbl.clicked() {
+            toggle_descendants(selected, descendants);
+        }
+    });
+    if open {
+        ui.indent((node_id, "body"), |ui| {
+            add_body(ui, selected);
+        });
+    }
+}
+
+/// Renders the `CompType` sub-groups inside a Physics or Dimension node.
+fn comp_tree_types(
+    ui: &mut egui::Ui,
+    scope: &str,
+    items: &[&CompEntry],
+    force_open: bool,
+    selected: &mut BTreeSet<String>,
+    comp_idx: Option<&DemoComponentIndex>,
+) {
+    for ty in CompType::ALL {
+        let sub: Vec<&CompEntry> = items.iter().filter(|e| e.ty == ty).copied().collect();
+        if sub.is_empty() {
+            continue;
+        }
+        let sub_keys: Vec<String> = sub.iter().map(|e| e.def.kind.to_string()).collect();
+        comp_tree_branch(
+            ui,
+            egui::Id::unique(("ex_comp_branch_ty", scope, ty)),
+            false,
+            force_open,
+            selected,
+            &sub_keys,
+            None,
+            RichText::new(ty.name()).strong(),
+            |ui, selected| {
+                for e in &sub {
+                    let count = comp_idx.map(|ci| ci.count_using(e.def.kind));
+                    let tip = format!("{}\n{}", e.def.description, e.def.physics_ref());
+                    comp_tree_leaf(ui, selected, e.def.kind, icons::kind(e.def.kind), e.def.name, count, &tip);
+                }
+            },
+        );
+    }
+}
+
+/// Renders a leaf component row inside the component filter tree: checkbox, icon, display name,
+/// and count of matching demos (greyed out when zero and unchecked).
+fn comp_tree_leaf(
+    ui: &mut egui::Ui,
+    selected: &mut BTreeSet<String>,
+    key: &str,
+    icon: Icon,
+    label: &str,
+    count: Option<usize>,
+    tip: &str,
+) {
+    let mut on = selected.contains(key);
+    let zero = count == Some(0);
+    let muted = zero && !on;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_space(18.0);
+        let cb = ui.add(egui::Checkbox::new(&mut on, ""));
+        let col = if muted { ui.visuals().weak_text_color() } else { ui.visuals().text_color() };
+        icons::show(ui, icon, 14.0, col);
+        let name_rt = if muted { RichText::new(label).color(ui.visuals().weak_text_color()) } else { RichText::new(label) };
+        let lbl = ui.add(egui::Label::new(name_rt).sense(Sense::click()));
+        let cnt_str = match count {
+            Some(n) => format!("({n})"),
+            None => "(…)".to_string(),
+        };
+        ui.label(RichText::new(cnt_str).small().weak());
+        if cb.changed() || lbl.clicked() {
+            if selected.contains(key) {
+                selected.remove(key);
+            } else {
+                selected.insert(key.to_string());
+            }
+        }
+        if !tip.is_empty() {
+            cb.on_hover_text(tip);
+            lbl.on_hover_text(tip);
+        }
+    });
 }
 
 /// Pill-shaped filter toggle of the example library.
@@ -939,7 +1732,7 @@ mod tests {
     #[test]
     fn no_query_and_no_chip_lists_everything() {
         use omp::demos::Complexity::*;
-        for cx in [Simple, Intermediate, Advanced] {
+        for cx in [Simple, Intermediate, Advanced, Flagship] {
             assert!(pass(&entry("a", "3D", "Topic", "Name", "", cx), &NONE, true, None, "", "", None));
         }
     }
@@ -1041,11 +1834,11 @@ mod tests {
 
     #[test]
     fn complexity_levels_are_ordered_and_named() {
-        use omp::demos::Complexity::{Advanced, Intermediate, Simple};
-        assert!(Simple < Intermediate && Intermediate < Advanced);
-        assert_eq!(omp::demos::Complexity::ALL, [Simple, Intermediate, Advanced]);
+        use omp::demos::Complexity::{Advanced, Flagship, Intermediate, Simple};
+        assert!(Simple < Intermediate && Intermediate < Advanced && Advanced < Flagship);
+        assert_eq!(omp::demos::Complexity::ALL, [Simple, Intermediate, Advanced, Flagship]);
         let names: Vec<&str> = omp::demos::Complexity::ALL.iter().map(|c| c.name()).collect();
-        assert_eq!(names, ["Simple", "Intermediate", "Advanced"]);
+        assert_eq!(names, ["Simple", "Intermediate", "Advanced", "Flagship"]);
     }
 
     /// What the filters and the text search read from the registry: every example is reachable
@@ -1066,5 +1859,184 @@ mod tests {
         }
         let by_cx: usize = omp::demos::Complexity::ALL.iter().map(|c| demos.iter().filter(|d| d.complexity == *c).count()).sum();
         assert_eq!(by_cx, demos.len(), "the complexity chips partition the examples");
+    }
+
+    fn make_comp(id: u32, kind: &str, sub: Option<&str>) -> omp::model::Component {
+        omp::model::Component {
+            id,
+            kind: kind.to_string(),
+            name: format!("C{id}"),
+            pos: [0.0, 0.0],
+            params: Default::default(),
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: Default::default(),
+            size: None,
+            image: None,
+            units: Default::default(),
+            fn_exprs: Default::default(),
+            sub: sub.map(|def| omp::subassembly::SubRef { def: def.to_string(), ports: Vec::new() }),
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: Default::default(),
+        }
+    }
+
+    #[test]
+    fn project_component_kinds_collects_top_level_and_nested_subassemblies() {
+        let mut p = omp::model::Project::default();
+        p.components.push(make_comp(1, "el_vsource", None));
+        p.components.push(make_comp(2, "el_ground", None));
+        p.components.push(make_comp(3, omp::subassembly::KIND, Some("outer")));
+        p.components.push(make_comp(4, omp::subassembly::KIND, Some("cmos_inv")));
+
+        let mut variants = std::collections::BTreeMap::new();
+        variants.insert(
+            "detailed".to_string(),
+            omp::subassembly::SubVariant {
+                description: String::new(),
+                components: vec![make_comp(1, "el_inductor", None)],
+                connections: Vec::new(),
+                notes: Vec::new(),
+                next_id: 2,
+                ports: Vec::new(),
+                params: Vec::new(),
+            },
+        );
+        p.subs.push(omp::subassembly::SubDef {
+            name: "outer".to_string(),
+            description: String::new(),
+            components: vec![
+                make_comp(1, "el_resistor", None),
+                make_comp(2, omp::subassembly::KIND, Some("inner")),
+            ],
+            connections: Vec::new(),
+            notes: Vec::new(),
+            next_id: 3,
+            ports: Vec::new(),
+            params: Vec::new(),
+            default_fidelity: String::new(),
+            variants,
+        });
+        // Include a cyclic back-reference from inner -> outer to verify termination.
+        p.subs.push(omp::subassembly::SubDef {
+            name: "inner".to_string(),
+            description: String::new(),
+            components: vec![
+                make_comp(1, "el_capacitor", None),
+                make_comp(2, omp::subassembly::KIND, Some("outer")),
+            ],
+            connections: Vec::new(),
+            notes: Vec::new(),
+            next_id: 3,
+            ports: Vec::new(),
+            params: Vec::new(),
+            default_fidelity: String::new(),
+            variants: Default::default(),
+        });
+
+        let kinds = super::collect_project_component_kinds(&p);
+        for expected in ["el_vsource", "el_ground", "el_resistor", "el_capacitor", "el_inductor"] {
+            assert!(kinds.contains(expected), "expected `{expected}` in collected kinds: {kinds:?}");
+        }
+        assert!(kinds.contains(&super::stdcell_filter_key("cmos_inv")));
+        assert!(!kinds.contains(omp::subassembly::KIND), "raw subassembly wrapper kind should not be indexed");
+    }
+
+    #[test]
+    fn demo_component_index_indexes_subassembly_demos_and_sorts_by_name() {
+        let all = omp::demos::demos();
+        let rc = all.iter().find(|d| d.id == "subassembly_rc_bank").expect("subassembly_rc_bank demo");
+        let crank = all.iter().find(|d| d.id == "slider_crank").expect("slider_crank demo");
+        let adder = all.iter().find(|d| d.id == "el_cmos_adder_4bit").expect("el_cmos_adder_4bit demo");
+
+        let sample = [
+            entry(rc.id, rc.dim, rc.topic, "Zeta RC Bank", rc.chrono, rc.complexity),
+            entry(crank.id, crank.dim, crank.topic, "Alpha Crank", crank.chrono, crank.complexity),
+            entry(adder.id, adder.dim, adder.topic, "Beta CMOS Adder", adder.chrono, adder.complexity),
+        ];
+        let by_demo = vec![
+            super::collect_project_component_kinds(&(rc.build)()),
+            super::collect_project_component_kinds(&(crank.build)()),
+            super::collect_project_component_kinds(&(adder.build)()),
+        ];
+        let idx = super::DemoComponentIndex::from_demo_kinds(&sample, by_demo);
+
+        // RC bank uses resistor & capacitor only inside its "RC branch" subassembly.
+        let rc_kinds = idx.demo_kinds(0).unwrap();
+        assert!(rc_kinds.contains("el_vsource"));
+        assert!(rc_kinds.contains("el_resistor"));
+        assert!(rc_kinds.contains("el_capacitor"));
+        assert_eq!(idx.demos_using("el_resistor"), &[0]);
+        assert_eq!(idx.count_using("el_resistor"), 1);
+
+        // CMOS 4-bit adder uses the built-in cmos_fa standard cell subassembly.
+        let adder_kinds = idx.demo_kinds(2).unwrap();
+        assert!(adder_kinds.contains(&super::stdcell_filter_key("cmos_fa")));
+        assert_eq!(idx.demos_using(&super::stdcell_filter_key("cmos_fa")), &[2]);
+
+        // Both RC bank (name "Zeta...") and CMOS adder (name "Beta...") use el_ground; reverse list is sorted by name.
+        assert_eq!(idx.demos_using("el_ground"), &[2, 0]);
+        assert!(idx.demos_using("nonexistent_kind").is_empty());
+    }
+
+    #[test]
+    fn parent_node_tri_state_and_toggle_selection() {
+        use super::{CheckState, check_state, toggle_descendants};
+        let mut selected = std::collections::BTreeSet::new();
+        let group: Vec<String> = vec!["el_resistor".into(), "el_capacitor".into(), "el_inductor".into()];
+
+        assert_eq!(check_state(&selected, &[]), CheckState::Unchecked);
+        assert_eq!(check_state(&selected, &group), CheckState::Unchecked);
+
+        // Unchecked -> toggling selects all descendants.
+        toggle_descendants(&mut selected, &group);
+        assert_eq!(check_state(&selected, &group), CheckState::Checked);
+        assert_eq!(selected.len(), 3);
+
+        // Checked -> toggling clears only this group, preserving unrelated selections.
+        selected.insert("body".into());
+        toggle_descendants(&mut selected, &group);
+        assert_eq!(check_state(&selected, &group), CheckState::Unchecked);
+        assert!(selected.contains("body") && selected.len() == 1);
+
+        // Partial (Indeterminate) -> toggling selects all remaining descendants.
+        selected.insert("el_resistor".into());
+        assert_eq!(check_state(&selected, &group), CheckState::Indeterminate);
+        toggle_descendants(&mut selected, &group);
+        assert_eq!(check_state(&selected, &group), CheckState::Checked);
+        assert!(selected.contains("body") && selected.contains("el_capacitor") && selected.contains("el_inductor"));
+    }
+
+    #[test]
+    fn component_filter_any_vs_all_and_combined_filters() {
+        let mut selected = std::collections::BTreeSet::new();
+        let demo_rc: std::collections::HashSet<String> = ["el_vsource", "el_resistor", "el_capacitor"].into_iter().map(String::from).collect();
+        let demo_r: std::collections::HashSet<String> = ["el_vsource", "el_resistor"].into_iter().map(String::from).collect();
+
+        // Empty selection matches everything.
+        assert!(super::components_match(Some(&demo_rc), &selected, false));
+        assert!(super::components_match(None, &selected, true));
+
+        selected.insert("el_resistor".into());
+        selected.insert("el_capacitor".into());
+
+        // Match Any: both RC and R-only demos pass.
+        assert!(super::components_match(Some(&demo_rc), &selected, false));
+        assert!(super::components_match(Some(&demo_r), &selected, false));
+        assert!(!super::components_match(None, &selected, false));
+
+        // Match All: only RC passes; R-only fails because el_capacitor is missing.
+        assert!(super::components_match(Some(&demo_rc), &selected, true));
+        assert!(!super::components_match(Some(&demo_r), &selected, true));
+
+        // Combined with existing example filters.
+        let d = entry("rc_demo", "0D", "Electrical circuits", "RC Step", "", omp::demos::Complexity::Simple);
+        let xf = super::ExFilters { dim: Some("0D"), cx: Some(omp::demos::Complexity::Simple) };
+        let ok_rc = super::components_match(Some(&demo_rc), &selected, true);
+        let ok_r = super::components_match(Some(&demo_r), &selected, true);
+        assert!(super::example_matches_with_components(&d, &xf, true, Some("Electrical circuits"), ok_rc, "rc", String::new, None));
+        assert!(!super::example_matches_with_components(&d, &xf, true, Some("Electrical circuits"), ok_r, "rc", String::new, None));
     }
 }

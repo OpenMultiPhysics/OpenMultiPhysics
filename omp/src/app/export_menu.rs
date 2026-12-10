@@ -105,7 +105,7 @@ thread_local! {
 }
 
 fn open_id() -> egui::Id {
-    egui::Id::new("omp_export_window_open")
+    egui::Id::unique("omp_export_window_open")
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {

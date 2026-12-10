@@ -196,8 +196,9 @@ struct OverlayLayout {
     bar_rect: Rect,
 }
 
-fn overlay_layout(rect: Rect) -> OverlayLayout {
-    let center = Pos2::new(rect.right() - AXIS_GIZMO_HALF - 14.0, rect.top() + AXIS_GIZMO_HALF + 14.0);
+fn overlay_layout(rect: Rect, live_ui_rect: Option<Rect>) -> OverlayLayout {
+    let top_y = live_ui_rect.map_or(rect.top() + 14.0, |r| r.bottom() + 10.0);
+    let center = Pos2::new(rect.right() - AXIS_GIZMO_HALF - 14.0, top_y + AXIS_GIZMO_HALF);
     let gizmo_rect = Rect::from_center_size(center, Vec2::splat(AXIS_GIZMO_HALF * 2.0));
     let home_rect = Rect::from_center_size(center + Vec2::new(-38.0, -38.0), Vec2::splat(20.0));
     let overlay_rect = gizmo_rect.union(home_rect);
@@ -213,7 +214,8 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
     v.ext_nav = true;
     let mut moved = false;
     let (min_dist, max_dist) = limits(bounds);
-    let lay = overlay_layout(rect);
+    let live_ui = v.live_ui_rect(rect);
+    let lay = overlay_layout(rect, live_ui);
 
     let (hover, interact_pos, pressed, down, delta, mods, decided, mid_dbl, scroll, pinch) = ui.input(|i| {
         let p = &i.pointer;
@@ -240,7 +242,7 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
 
     let layer = ui.layer_id();
     let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
-    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p));
+    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)));
     let free = over_view && !over_overlay && !st.block_nav;
     st.claimed = (over_view && over_overlay) || st.block_nav;
     st.block_nav = false;
@@ -356,7 +358,7 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
 /// `selection`: bounds of the selected entity for Zoom to selection.
 pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, bounds: Option<Bounds>, selection: Option<Bounds>) -> bool {
     let mut moved = false;
-    let lay = overlay_layout(rect);
+    let lay = overlay_layout(rect, v.live_ui_rect(rect));
     let hover = ui.input(|i| i.pointer.hover_pos());
     let layer = ui.layer_id();
     let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));

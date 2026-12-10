@@ -493,13 +493,16 @@ impl FieldView {
         self.freq = self.freq.min(f.freqs.len() - 1);
         let us = UnitSel::get(ui.ctx(), &f.unit);
         let hz = UnitSel::get(ui.ctx(), "Hz");
+        export.view_3d = true;
         // an export of one cycle steps the phase
-        if let Some(fr) = export.cycle_pre(ui.ctx()) {
+        if let Some(fr) = export.cycle_pre(ui.ctx(), Some(self.view.live_export_state())) {
             self.phase = fr * std::f64::consts::TAU;
         }
         // playback, frequency selection and camera only: everything else is in the tree on the left
         ui.horizontal_wrapped(|ui| {
-            if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period: the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure unless static |p| is held").clicked() {
+            if ui.button(icons::atom(if self.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period (Space): the complex amplitude rotates as p·e^{jωt}; magnitude and SPL show the instantaneous pressure unless static |p| is held").clicked()
+                || (!export.active() && super::viewkit::playback_space_pressed(ui))
+            {
                 self.animate = !self.animate;
             }
             ui.add(egui::Slider::new(&mut self.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
@@ -647,6 +650,7 @@ impl FieldView {
             surfaces: vec![(verts.clone(), plane_t, slice_colors, false), (verts, surf_t, colors, true)],
             lines3d,
             points,
+            full_quality_export: export.full_quality_active(),
             hint: Some("drag: orbit · shift/right-drag: pan · scroll: zoom · yellow dots: probes and sources · slices: tree on the left".into()),
             ..Default::default()
         };

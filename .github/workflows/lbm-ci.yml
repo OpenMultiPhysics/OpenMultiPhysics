@@ -36,9 +36,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64,   os: warp-ubuntu-2404-x64-8x }
-          - { name: windows-x86_64, os: warp-windows-2022-x64-8x }
-          - { name: macos-arm64,    os: warp-macos-15-arm64-6x }
+          - { name: linux-x86_64,   os: warp-ubuntu-2204-x64-8x }
+          - { name: windows-x86_64, os: warp-windows-2025-x64-8x }
+          - { name: macos-arm64,    os: warp-macos-26-arm64-6x }
     defaults:
       run:
         shell: bash

@@ -36,9 +36,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64,   os: ubuntu-24.04 }
-          - { name: windows-x86_64, os: windows-2022 }
-          - { name: macos-arm64,    os: macos-latest }
+          - { name: linux-x86_64,   os: warp-ubuntu-2404-x64-8x }
+          - { name: windows-x86_64, os: warp-windows-2022-x64-8x }
+          - { name: macos-arm64,    os: warp-macos-15-arm64-6x }
     defaults:
       run:
         shell: bash
@@ -46,11 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Vulkan lavapipe ICD (Linux)
+      - name: Install Vulkan lavapipe ICD and lld (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools lld
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
           ls -la /usr/share/vulkan/icd.d/
           ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1 || {
             echo "::error::lavapipe Vulkan ICD (lvp_icd*.json) not found"
@@ -65,6 +66,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+          cache-provider: warpbuild
 
       - name: Build omp-lbm
         run: |

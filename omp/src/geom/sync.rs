@@ -133,7 +133,9 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
     };
     match comp.kind.as_str() {
         "fe_line" => Some(&[GeomDim::D1]),
-        "fe_shell" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" => Some(&[GeomDim::D2]),
+        "fe_shell" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" | "mag_domain_2d" | "mag_domain_axi" => {
+            Some(&[GeomDim::D2])
+        }
         "fe_solid"
         | "conveyor"
         | "peri_solid"
@@ -142,7 +144,8 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
         | "body"
         | "floor"
         | "vehicle_terrain"
-        | "cfd_rotor" => Some(&[GeomDim::D3]),
+        | "cfd_rotor"
+        | "mag_domain_3d" => Some(&[GeomDim::D3]),
         "ac_domain" => {
             if str_param("adim") == "3D" {
                 Some(&[GeomDim::D3])
@@ -150,7 +153,7 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
                 Some(&[GeomDim::D2])
             }
         }
-        "ac_obstacle" | "ac_block" | "ac_baffle" | "ac_level" | "cfd_body" | "cfd_liquid" | "cfd_particles" => {
+        "ac_obstacle" | "ac_block" | "cfd_body" | "cfd_liquid" | "cfd_particles" => {
             Some(&[GeomDim::D3, GeomDim::D2])
         }
         "cfd_domain" => {

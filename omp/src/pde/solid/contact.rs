@@ -477,9 +477,10 @@ pub fn solve_contact(
     let mean_area = mortar.area.iter().copied().filter(|a| *a > 0.0).sum::<f64>() / (ns as f64);
     let c = if opt.c > 0.0 { opt.c } else { kscale / mean_area.max(1e-300) };
     let mu = match mode {
-        ContactMode::Coulomb(m) => m,
+        ContactMode::Coulomb(m) => m.max(0.0),
         _ => 0.0,
     };
+    let has_fric = matches!(mode, ContactMode::Coulomb(_)) && mu > 0.0;
     let u_prev: Vec<f64> = prev.map(|p| p.u.clone()).unwrap_or_else(|| vec![0.0; ndof]);
     let row_dot = |r: &[(usize, f64)], u: &[f64]| r.iter().map(|&(d, v)| v * u[d]).sum::<f64>();
 
@@ -489,12 +490,12 @@ pub fn solve_contact(
     match prev {
         Some(p) => {
             active = p.active.clone();
-            stick = p.stick.clone();
+            stick = if has_fric { p.stick.clone() } else { vec![false; ns] };
             sign = p.lambda_t.iter().map(|l| if *l < 0.0 { -1.0 } else { 1.0 }).collect();
         }
         None => {
             active = (0..ns).map(|j| mortar.covered[j] && (mortar.g0[j] + row_dot(&grow[j], &ud)) <= 1e-12 * mortar.area[j]).collect();
-            stick = vec![true; ns];
+            stick = vec![has_fric; ns];
             sign = vec![1.0; ns];
         }
     }
@@ -557,7 +558,7 @@ pub fn solve_contact(
             }
             // tangential row
             let tied_t = cov && mode == ContactMode::Tied;
-            let fric = cov && active[j] && !tan_fixed[j] && matches!(mode, ContactMode::Coulomb(_));
+            let fric = cov && active[j] && !tan_fixed[j] && has_fric;
             if tied_t || (fric && stick[j]) {
                 let mut fixed_part = 0.0f64;
                 for &(dof, v) in &trow[j] {
@@ -593,7 +594,7 @@ pub fn solve_contact(
             return Ok(ContactState { u, lambda_n: ln, lambda_t: lt, active, stick: vec![true; ns], iterations: it });
         }
         let mut new_active = vec![false; ns];
-        let mut new_stick = vec![true; ns];
+        let mut new_stick = vec![has_fric; ns];
         let mut new_sign = sign.clone();
         for j in 0..ns {
             if !mortar.covered[j] {
@@ -603,7 +604,7 @@ pub fn solve_contact(
             let g = (mortar.g0[j] + row_dot(&grow[j], &u)) / a;
             let trial_n = ln[j] - c * g;
             new_active[j] = trial_n > 1e-12 * c * a.sqrt();
-            if new_active[j] && mu > 0.0 && !tan_fixed[j] {
+            if new_active[j] && has_fric && !tan_fixed[j] {
                 let du: Vec<f64> = u.iter().zip(&u_prev).map(|(x, y)| x - y).collect();
                 let slip = row_dot(&trow[j], &du) / a;
                 let trial_t = lt[j] - c * slip;
@@ -613,7 +614,7 @@ pub fn solve_contact(
             }
         }
         let sign_same = (0..ns).all(|j| !new_active[j] || new_stick[j] || new_sign[j] == sign[j]);
-        if new_active == active && (mu == 0.0 || (new_stick == stick && sign_same)) {
+        if new_active == active && (!has_fric || (new_stick == stick && sign_same)) {
             return Ok(ContactState { u, lambda_n: ln, lambda_t: lt, active, stick, iterations: it });
         }
         active = new_active;

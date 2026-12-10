@@ -11,7 +11,7 @@
 //! otherwise pairs of triangles are merged and split conformingly, with new boundary nodes on the
 //! outline. Mid-side nodes of quadratic elements on the boundary lie on the outline.
 
-use super::geom::{Region, V2, V3, add, dist, scale};
+use super::geom::{MultiDomain, Region, SdfEval, V2, V3, add, dist, scale};
 use super::{ElemShape, FePart, Mesh, MeshParams, Shape};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,26 +106,26 @@ fn structured(lo: V2, hi: V2, h: f64) -> (Vec<V2>, Vec<Vec<u32>>, ElemShape) {
     (uv, el, ElemShape::Quad4)
 }
 
-fn d2(a: V2, b: V2) -> f64 {
+pub(crate) fn d2(a: V2, b: V2) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
-fn area(a: V2, b: V2, c: V2) -> f64 {
+pub(crate) fn area(a: V2, b: V2, c: V2) -> f64 {
     0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
 }
 
-struct TriMesh {
-    v: Vec<V2>,
-    t: Vec<[u32; 3]>,
-    alive: Vec<bool>,
-    et: HashMap<(u32, u32), Vec<u32>>,
+pub(crate) struct TriMesh {
+    pub(crate) v: Vec<V2>,
+    pub(crate) t: Vec<[u32; 3]>,
+    pub(crate) alive: Vec<bool>,
+    pub(crate) et: HashMap<(u32, u32), Vec<u32>>,
 }
 
-fn ek(a: u32, b: u32) -> (u32, u32) {
+pub(crate) fn ek(a: u32, b: u32) -> (u32, u32) {
     (a.min(b), a.max(b))
 }
 
 impl TriMesh {
-    fn add(&mut self, t: [u32; 3]) {
+    pub(crate) fn add(&mut self, t: [u32; 3]) {
         let id = self.t.len() as u32;
         self.t.push(t);
         self.alive.push(true);
@@ -133,7 +133,7 @@ impl TriMesh {
             self.et.entry(ek(t[k], t[(k + 1) % 3])).or_default().push(id);
         }
     }
-    fn kill(&mut self, id: u32) {
+    pub(crate) fn kill(&mut self, id: u32) {
         self.alive[id as usize] = false;
         let t = self.t[id as usize];
         for k in 0..3 {
@@ -142,7 +142,7 @@ impl TriMesh {
             }
         }
     }
-    fn longest(&self, id: u32) -> (u32, u32) {
+    pub(crate) fn longest(&self, id: u32) -> (u32, u32) {
         let t = self.t[id as usize];
         let mut best = (f64::NEG_INFINITY, (0, 0));
         for k in 0..3 {
@@ -154,7 +154,7 @@ impl TriMesh {
         }
         best.1
     }
-    fn refine_edge(&mut self, e0: (u32, u32)) {
+    pub(crate) fn refine_edge(&mut self, e0: (u32, u32)) {
         let mut stack = vec![e0];
         let mut guard = 0;
         while let Some(&e) = stack.last() {
@@ -299,12 +299,12 @@ pub fn tri_quality(a: V2, b: V2, c: V2) -> f64 {
 
 /// Cut points closer than this fraction of the edge length to a lattice vertex move the vertex
 /// onto the outline instead.
-const WARP: f64 = 0.3;
+pub(crate) const WARP: f64 = 0.3;
 
 /// A vertex is not moved onto the outline if a triangle around it would then have all its
 /// vertices on the outline (and be dropped) although its centre lies deeper inside than this
 /// fraction of its size (a strip about one lattice cell wide).
-const DEPTH: f64 = 0.1;
+pub(crate) const DEPTH: f64 = 0.1;
 
 /// Point where the segment a→b (signed distances of opposite sign) crosses the outline (Illinois
 /// regula falsi).
@@ -813,7 +813,7 @@ fn subdivide(m: &mut Mesh, h: f64) {
 
 type MultiDomain2<'a> = super::geom::MultiDomain<'a, Region, V2>;
 
-fn edge_root_union_2d(dom: &MultiDomain2<'_>, v_in: V2, v_out: V2) -> (V2, f64) {
+pub(crate) fn edge_root_union_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, v_in: V2, v_out: V2) -> (V2, f64) {
     let (mut t0, mut t1) = (0.0, 1.0);
     for _ in 0..48 {
         let tm = 0.5 * (t0 + t1);
@@ -828,7 +828,7 @@ fn edge_root_union_2d(dom: &MultiDomain2<'_>, v_in: V2, v_out: V2) -> (V2, f64) 
     ([v_in[0] + (v_out[0] - v_in[0]) * t, v_in[1] + (v_out[1] - v_in[1]) * t], t)
 }
 
-fn edge_root_fn_2d(dom: &MultiDomain2<'_>, lu: usize, lv: usize, a: V2, b: V2) -> (V2, f64) {
+pub(crate) fn edge_root_fn_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, lu: usize, lv: usize, a: V2, b: V2) -> (V2, f64) {
     if lu == dom.m {
         let (pt, t) = edge_root_union_2d(dom, b, a);
         return (pt, 1.0 - t);
@@ -884,7 +884,7 @@ fn bary_2d(pa: V2, pb: V2, pe: V2, pt: V2) -> [f64; 3] {
     [l0, l1, 1.0 - l0 - l1]
 }
 
-fn triple_point_with_ext_2d(dom: &MultiDomain2<'_>, a: usize, b: usize, pa: V2, pb: V2, pe: V2) -> V2 {
+fn triple_point_with_ext_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, a: usize, b: usize, pa: V2, pb: V2, pe: V2) -> V2 {
     let (c_ae, _) = edge_root_union_2d(dom, pa, pe);
     let (c_be, _) = edge_root_union_2d(dom, pb, pe);
     let eps = 1e-4;
@@ -921,7 +921,7 @@ fn triple_point_with_ext_2d(dom: &MultiDomain2<'_>, a: usize, b: usize, pa: V2, 
     ]
 }
 
-fn triple_point_2d_tri(dom: &MultiDomain2<'_>, vs: [usize; 3], pts: [V2; 3]) -> V2 {
+pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, vs: [usize; 3], pts: [V2; 3]) -> V2 {
     if let Some(ei) = vs.iter().position(|&l| l == dom.m) {
         let i0 = (ei + 1) % 3;
         let i1 = (ei + 2) % 3;
@@ -1024,11 +1024,21 @@ fn triple_point_2d_tri(dom: &MultiDomain2<'_>, vs: [usize; 3], pts: [V2; 3]) -> 
     ]
 }
 
-fn collapse_short_edges_multiregion_2d(
+fn collapse_short_edges_multiregion_2d<S: SdfEval<V2>>(
     verts: &[V2],
     tris: &mut Vec<[u32; 3]>,
     regs: &mut Vec<usize>,
-    dom: &MultiDomain2<'_>,
+    dom: &MultiDomain<'_, S, V2>,
+) {
+    collapse_short_edges_multiregion_2d_with_pins(verts, tris, regs, dom, &[]);
+}
+
+pub(crate) fn collapse_short_edges_multiregion_2d_with_pins<S: SdfEval<V2>>(
+    verts: &[V2],
+    tris: &mut Vec<[u32; 3]>,
+    regs: &mut Vec<usize>,
+    dom: &MultiDomain<'_, S, V2>,
+    pinned: &[bool],
 ) {
     let nv = verts.len();
     for _pass in 0..10 {
@@ -1152,6 +1162,9 @@ fn collapse_short_edges_multiregion_2d(
             let rb = &v_regs[b as usize];
             let mut best: Option<(f64, u32, u32)> = None;
             for (v, w, rv, rw) in [(a, b, ra, rb), (b, a, rb, ra)] {
+                if pinned.get(v as usize).copied().unwrap_or(false) {
+                    continue;
+                }
                 if !rv.iter().all(|r| rw.contains(r)) {
                     continue;
                 }
@@ -1333,7 +1346,17 @@ fn corners_multiregion_2d(
     }
 }
 
-fn smooth_multiregion_2d(verts: &mut [V2], tris: &[[u32; 3]], regs: &[usize], dom: &MultiDomain2<'_>) {
+fn smooth_multiregion_2d<S: SdfEval<V2>>(verts: &mut [V2], tris: &[[u32; 3]], regs: &[usize], dom: &MultiDomain<'_, S, V2>) {
+    smooth_multiregion_2d_with_pins(verts, tris, regs, dom, &[]);
+}
+
+pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
+    verts: &mut [V2],
+    tris: &[[u32; 3]],
+    regs: &[usize],
+    dom: &MultiDomain<'_, S, V2>,
+    pinned: &[bool],
+) {
     let nv = verts.len();
     let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -1399,6 +1422,9 @@ fn smooth_multiregion_2d(verts: &mut [V2], tris: &[[u32; 3]], regs: &[usize], do
     for _sweep in 0..4 {
         for &v in &ids {
             let vu = v as usize;
+            if pinned.get(vu).copied().unwrap_or(false) {
+                continue;
+            }
             let rv = &v_regs[vu];
             let x0 = verts[vu];
             let target = if rv.len() == 1 {
@@ -1481,11 +1507,22 @@ fn quad_quality(q: [V2; 4]) -> f64 {
     min_j
 }
 
-fn tri_to_quad_multiregion_uv(
+fn tri_to_quad_multiregion_uv<S: SdfEval<V2>>(
     v: &[V2],
     tris: &[[u32; 3]],
     regs: &[usize],
-    dom: &MultiDomain2<'_>,
+    dom: &MultiDomain<'_, S, V2>,
+) -> (Vec<V2>, Vec<Vec<u32>>, Vec<usize>) {
+    tri_to_quad_multiregion_uv_with(v, tris, regs, dom, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn tri_to_quad_multiregion_uv_with<S: SdfEval<V2>>(
+    v: &[V2],
+    tris: &[[u32; 3]],
+    regs: &[usize],
+    dom: &MultiDomain<'_, S, V2>,
+    custom_mid: Option<&dyn Fn(u32, u32, V2, V2) -> Option<V2>>,
 ) -> (Vec<V2>, Vec<Vec<u32>>, Vec<usize>) {
     let mut et: HashMap<(u32, u32), Vec<(usize, usize)>> = HashMap::new();
     for (ti, (t, &r)) in tris.iter().zip(regs.iter()).enumerate() {
@@ -1572,9 +1609,15 @@ fn tri_to_quad_multiregion_uv(
             let (a, b) = (poly[k], poly[(k + 1) % n]);
             ms[k] = *mid.entry(ek(a, b)).or_insert_with(|| {
                 let (pa, pb) = (nodes[a as usize], nodes[b as usize]);
-                let p = match et.get(&ek(a, b)) {
-                    Some(rs) => project_mid(pa, pb, rs),
-                    None => [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5],
+                let p = if let Some(f) = custom_mid
+                    && let Some(q) = f(a, b, pa, pb)
+                {
+                    q
+                } else {
+                    match et.get(&ek(a, b)) {
+                        Some(rs) => project_mid(pa, pb, rs),
+                        None => [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5],
+                    }
                 };
                 nodes.push(p);
                 (nodes.len() - 1) as u32

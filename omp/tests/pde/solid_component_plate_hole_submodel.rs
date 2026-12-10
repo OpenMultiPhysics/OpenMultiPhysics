@@ -2,7 +2,7 @@
 //! model check, Q8 quarter plate with a hole under remote tension, global solve, submodel on a
 //! refined patch around the hole driven by the global displacements, metrics, curves and fields.
 //!
-//! Expected (Heywood finite-width K_t = 3.032 for d/W = 0.25; prototype of the same run): K_t =
+//! Expected (Heywood finite-width K_t = 3.032 for d/W = 0.1; prototype of the same run): K_t =
 //! 3.169 globally (+4.5 %, coarse ring at the hole) and 3.083 in the submodel (+1.7 %). Asserted:
 //! global within 6 %, submodel within 2.5 % and closer to Heywood than the global model.
 

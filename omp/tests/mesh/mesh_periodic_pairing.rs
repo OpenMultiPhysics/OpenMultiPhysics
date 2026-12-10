@@ -1,4 +1,4 @@
-//! E7a: periodic node and facet pairing under a translation and a rotation.
+//! Periodic node and facet pairing under a translation and a rotation.
 //!
 //! A hexahedral lattice box [-0.1, 0.1] x [-0.05, 0.05]^2 with spacing 0.025 has 5 x 5 nodes and 4 x 4
 //! facets on each x face, which map onto each other under the translation (0.2, 0, 0). A polar

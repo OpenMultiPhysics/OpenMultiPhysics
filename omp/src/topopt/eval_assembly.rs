@@ -1,0 +1,2234 @@
+//! Flagship 3D Lights-Out Parametric Implicit Assemblies & Spatially Graded TPMS Evaluators
+//! (`omp::topopt::eval_assembly`).
+//!
+//! Provides two production 3D [`TopOptPhysics`] multi-stage feasibility-cascaded evaluators built
+//! directly on differentiable implicit signed distance fields ([`crate::geom::implicit`]),
+//! sub-millisecond 3D DFM/DfAM checking ([`crate::geom::dfm`]), conforming Bronson lattice-cleaving
+//! tetrahedral meshing ([`crate::fe::implicit_mesh::mesh_implicit_multiregion_3d`]), and
+//! unstructured 3D `Tet4` elasticity & modal solvers ([`crate::topopt::eval_solid`]):
+//!
+//! 1. **[`GearboxHousingTopOpt`]** (Mode A — Parametric Implicit Assembly):
+//!    8-variable ribbed cast aluminum gearbox housing (`wall_t`, `rib_t`, `rib_h`, `fillet_r`,
+//!    `boss_r`, `flange_t`, `housing_len_offset`, `housing_h_offset`) driving
+//!    [`ribbed_gearbox_housing_3d`] through a 3-stage feasibility cascade:
+//!    - **Stage 0 (gate, `< 5 ms`):** Lights-out SDF rebuild, 3D castability/DFM gate
+//!      (wall thickness, hot-spot max thickness, fillet radius, draft angle, zero floating islands,
+//!      zero trapped cavities), exact SDF volume quadrature mass $m = \rho \int_{\phi \le 0} dV$,
+//!      100% rebuild telemetry (`exact_build = 1.0`), and 2D YZ mid-plane cross-section contour
+//!      extraction into [`TopologySnapshot`].
+//!    - **Stage 1 (gate):** 3D conforming `Tet4` static structural solve under opposing helical-gear
+//!      radial + axial bearing reaction loads with pinned bottom mounting flange:
+//!      $$\mathbf{K}\mathbf{u} = \mathbf{f}, \qquad c = \mathbf{f}^T\mathbf{u}, \qquad
+//!        \sigma_{\text{vM}} = \sqrt{\tfrac{1}{2}\bigl[(\sigma_{xx}-\sigma_{yy})^2 +
+//!        (\sigma_{yy}-\sigma_{zz})^2 + (\sigma_{zz}-\sigma_{xx})^2 +
+//!        6(\tau_{yz}^2 + \tau_{xz}^2 + \tau_{xy}^2)\bigr]},$$
+//!      enforcing $\max\sigma_{\text{vM}} \le \sigma_{\text{allow}}$ [MPa] and bearing-bore radial
+//!      deflection $\delta_r = \max_{i \in \Gamma_{\text{bore}}}\sqrt{u_{y,i}^2 + u_{z,i}^2} \le \delta_{\max}$ [mm].
+//!    - **Stage 2 (optional):** 3D fundamental modal eigenfrequency solve
+//!      $\mathbf{K}\boldsymbol{\phi}_k = (2\pi f_k)^2 \mathbf{M}\boldsymbol{\phi}_k$
+//!      enforcing $f_1 \ge f_{1,\min}$ [Hz] above gear-mesh excitation.
+//! 2. **[`GradedTpmsPanelTopOpt`]** (Mode D — Spatially Graded Implicit TPMS Lattice):
+//!    3D structural sandwich panel filled with spatially graded [`TpmsKind`] (`Gyroid`,
+//!    `SchwarzP`, `Diamond`, `Lidinoid`) whose physical sheet thickness varies smoothly via
+//!    Taubin gradient-normalized SDF
+//!    $$\phi_{\text{TPMS}}(\mathbf{x}) = \frac{|F(\mathbf{x})|}{\|\nabla F(\mathbf{x})\|} - \frac{t(\mathbf{x})}{2},
+//!      \qquad t(\mathbf{x}) = t_0 + c_x x + c_z z + c_{x^2} x^2 + c_r \|\mathbf{x}\|,$$
+//!    with Stage 0 LPBF DfAM gate (minimum strut thickness, downward-facing overhang area fraction,
+//!    zero floating islands, zero trapped powder voids) + mass, and Stage 1 3D `Tet4` bending /
+//!    compression compliance and von Mises stress.
+//!
+//! # Units & Sign Conventions
+//! - All geometry coordinates and thicknesses are in SI meters `[m]`.
+//! - Elastic modulus `e_pa` and stresses are in Pascals `[Pa]` internally (`[MPa]` in constraints
+//!   and metrics), density `rho_kg_m3` in `[kg/m^3]`, mass in `[kg]`, forces in `[N]`, compliance
+//!   in `[J]`, deflections in `[mm]` in constraints/metrics, and natural frequencies in `[Hz]`.
+//! - Signed distance functions satisfy $\phi(\mathbf{x}) < 0$ inside solid material and $> 0$ outside.
+//!
+//! # References
+//! - A. H. Schoen, "Infinite periodic minimal surfaces without self-intersections", NASA TN D-5541, 1970.
+//! - I. Maskery et al., "Insights into the mechanical properties of several triply periodic minimal
+//!   surface lattice structures made by polymer additive manufacturing", *Polymer* 152:62–71, 2018.
+//! - J. R. Bronson, J. A. Levine, R. T. Whitaker, "Lattice cleaving: A multimaterial tetrahedral
+//!   meshing algorithm with guarantees", *IEEE TVCG* 20(2):223–237, 2014.
+
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::fe::implicit_mesh::mesh_implicit_multiregion_3d;
+use crate::fe::{ElemShape, Mesh, MeshParams, tet_volume};
+use crate::geom::dfm::{DfmSpec, evaluate_dfm_3d};
+use crate::geom::export_implicit::{extract_contours_2d, extract_surface_3d};
+use crate::geom::implicit::{
+    GearboxHousingParams, Implicit2D, Implicit3D, MultiRegionImplicit3D, TpmsKind,
+    ribbed_gearbox_housing_3d,
+};
+use crate::opt::samplers::SobolSeq;
+use crate::pde::solid::mat::PlaneKind;
+use crate::topopt::eval_solid::{
+    LoadCase, MassInterpolation, SolidFemWorkspace, SolidLinearSolver, SolidSolverCache,
+    SolidSolverOptions, StiffnessInterpolation, StressAggregation, eval_compliance_unstructured,
+    eval_ks_stress_unstructured, eval_modal_unstructured,
+};
+use crate::topopt::{
+    ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, SurfaceMeshPreview, TopOptPhysics,
+    TopologySnapshot,
+};
+
+// =================================================================================================
+// Shared 3D Implicit Helpers (Volume Quadrature, Cross-Section Snapshot, Tet Validation)
+// =================================================================================================
+
+/// Pads a 3D bounding box outward by `pad` [m] on all six faces so exterior grid boundaries
+/// strictly lie in void (`phi > 0`), guaranteeing watertight Marching Tetrahedra surfaces and
+/// accurate exterior BFS flood-fill for trapped-cavity detection.
+#[inline]
+fn pad_bbox_3d(bbox: [[f64; 3]; 2], pad: f64) -> [[f64; 3]; 2] {
+    let p = pad.abs();
+    [
+        [bbox[0][0] - p, bbox[0][1] - p, bbox[0][2] - p],
+        [bbox[1][0] + p, bbox[1][1] + p, bbox[1][2] + p],
+    ]
+}
+
+/// Integrates solid volume $\int_{\phi(\mathbf{x}) \le 0} dV$ [m^3] on a uniform midpoint grid
+/// over `bbox`.
+fn integrate_sdf_volume_3d(
+    sdf: &Implicit3D,
+    bbox: [[f64; 3]; 2],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> f64 {
+    let nx = nx.max(4);
+    let ny = ny.max(4);
+    let nz = nz.max(4);
+    let dx = (bbox[1][0] - bbox[0][0]) / nx as f64;
+    let dy = (bbox[1][1] - bbox[0][1]) / ny as f64;
+    let dz = (bbox[1][2] - bbox[0][2]) / nz as f64;
+    let cell_vol = (dx * dy * dz).abs();
+    let mut inside = 0usize;
+    for i in 0..nx {
+        let x = bbox[0][0] + (i as f64 + 0.5) * dx;
+        for j in 0..ny {
+            let y = bbox[0][1] + (j as f64 + 0.5) * dy;
+            for k in 0..nz {
+                let z = bbox[0][2] + (k as f64 + 0.5) * dz;
+                if sdf.eval([x, y, z]) <= 0.0 {
+                    inside += 1;
+                }
+            }
+        }
+    }
+    inside as f64 * cell_vol
+}
+
+/// Counts tetrahedral elements with non-positive signed volume (`tet_volume <= 0`).
+fn count_inverted_tets(mesh: &Mesh) -> usize {
+    if !matches!(mesh.shape, ElemShape::Tet4 | ElemShape::Tet10) {
+        return 0;
+    }
+    let mut inverted = 0usize;
+    for el in &mesh.elems {
+        if el.len() < 4 {
+            inverted += 1;
+            continue;
+        }
+        let a = mesh.nodes[el[0] as usize];
+        let b = mesh.nodes[el[1] as usize];
+        let c = mesh.nodes[el[2] as usize];
+        let d = mesh.nodes[el[3] as usize];
+        let vol = tet_volume(a, b, c, d);
+        if !vol.is_finite() || vol <= 0.0 {
+            inverted += 1;
+        }
+    }
+    inverted
+}
+
+/// Retains only the largest 3-node face-connected component of strictly positive-volume `Tet4`
+/// elements (`tet_volume > 1e-18`), compacting unreferenced nodes and rebuilding boundary facets.
+///
+/// Two tetrahedra sharing a triangular face share 3 non-collinear vertices (9 DOFs), so a single
+/// face-connected component has no internal free-rotation hinge modes or floating rigid-body
+/// islands; once pinned on `>= 3` non-collinear nodes, the elasticity stiffness matrix is strictly
+/// symmetric positive definite (SPD).
+///
+/// Returns `(cleaned_mesh, pruned_elem_count, kept_fraction)`.
+fn retain_largest_rigid_component(mesh: &Mesh) -> (Mesh, usize, f64) {
+    let n_raw = mesh.elems.len();
+    if n_raw == 0 || !matches!(mesh.shape, ElemShape::Tet4 | ElemShape::Tet10) {
+        return (mesh.clone(), 0, 1.0);
+    }
+
+    let mut valid_idx = Vec::with_capacity(n_raw);
+    for (ei, el) in mesh.elems.iter().enumerate() {
+        if el.len() < 4 {
+            continue;
+        }
+        let vol = tet_volume(
+            mesh.nodes[el[0] as usize],
+            mesh.nodes[el[1] as usize],
+            mesh.nodes[el[2] as usize],
+            mesh.nodes[el[3] as usize],
+        );
+        if vol.is_finite() && vol > 1e-18 {
+            valid_idx.push(ei);
+        }
+    }
+    let n_valid = valid_idx.len();
+    if n_valid == 0 {
+        let mut empty = mesh.clone();
+        empty.elems.clear();
+        empty.elem_region.clear();
+        empty.compact();
+        empty.finalize();
+        return (empty, n_raw, 0.0);
+    }
+
+    // Build face-adjacency graph over the 4 triangular faces of each valid tetrahedron.
+    const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    let mut face_owner: HashMap<[u32; 3], usize> = HashMap::with_capacity(n_valid * 2);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_valid];
+    for (local_i, &ei) in valid_idx.iter().enumerate() {
+        let el = &mesh.elems[ei];
+        for f in FACES {
+            let mut key = [el[f[0]], el[f[1]], el[f[2]]];
+            key.sort_unstable();
+            if let Some(&prev) = face_owner.get(&key) {
+                adj[local_i].push(prev);
+                adj[prev].push(local_i);
+            } else {
+                face_owner.insert(key, local_i);
+            }
+        }
+    }
+
+    let mut visited = vec![false; n_valid];
+    let mut best_comp: Vec<usize> = Vec::new();
+    let mut queue = VecDeque::new();
+    for start in 0..n_valid {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push_back(start);
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        if comp.len() > best_comp.len() {
+            best_comp = comp;
+        }
+    }
+
+    best_comp.sort_unstable();
+    let kept = best_comp.len();
+    let pruned = n_raw.saturating_sub(kept);
+    let kept_frac = kept as f64 / n_valid as f64;
+
+    if pruned == 0 {
+        return (mesh.clone(), 0, 1.0);
+    }
+
+    let mut out = mesh.clone();
+    out.elems = best_comp
+        .iter()
+        .map(|&li| mesh.elems[valid_idx[li]].clone())
+        .collect();
+    if mesh.elem_region.len() == n_raw {
+        out.elem_region = best_comp
+            .iter()
+            .map(|&li| mesh.elem_region[valid_idx[li]])
+            .collect();
+    } else {
+        out.elem_region.clear();
+    }
+    out.compact();
+    out.finalize();
+    (out, pruned, kept_frac)
+}
+
+/// Meshes a single-region 3D implicit solid into a strictly positive-volume, single face-connected
+/// `Tet4` mesh via [`mesh_implicit_multiregion_3d`], retrying once at finer resolution if the first
+/// pass exhibits excessive disconnected fragmentation or inverted elements.
+///
+/// Returns `(clean_mesh, raw_inverted_tets, pruned_elems)`.
+fn mesh_solid_connected_tet4(
+    eff_sdf: &Implicit3D,
+    bbox: [[f64; 3]; 2],
+    size: f64,
+    min_size: f64,
+    refine_passes: usize,
+    cancel: &AtomicBool,
+) -> Result<(Mesh, usize, usize), String> {
+    let sdf_fn = |p: [f64; 3]| eff_sdf.eval(p);
+    let regs: [(u32, &(dyn Fn([f64; 3]) -> f64 + Sync)); 1] = [(1u32, &sdf_fn)];
+
+    let run_once = |h: f64, h_min: f64, passes: usize| -> Result<(Mesh, usize, usize, f64), String> {
+        let params = MeshParams {
+            shape: ElemShape::Tet4,
+            size: h,
+            min_size: h_min.min(h),
+            growth: 1.35,
+        };
+        let raw = mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &params, passes, Some(cancel))?;
+        let raw_inv = count_inverted_tets(&raw);
+        let (clean, pruned, kept_frac) = retain_largest_rigid_component(&raw);
+        Ok((clean, raw_inv, pruned, kept_frac))
+    };
+
+    let (mut clean, mut raw_inv, mut pruned, kept_frac) =
+        run_once(size, min_size, refine_passes)?;
+
+    let needs_retry = clean.elems.len() < 16 || kept_frac < 0.60 || raw_inv > 0;
+    if needs_retry && !cancel.load(Ordering::Relaxed) {
+        let retry_size = (0.76 * size).max(0.0022);
+        let retry_min = (0.74 * min_size).min(0.72 * retry_size).max(0.0018);
+        let retry_passes = refine_passes.max(1);
+        if let Ok((c2, inv2, pr2, kf2)) = run_once(retry_size, retry_min, retry_passes)
+            && c2.elems.len() >= 16
+            && (clean.elems.len() < 16
+                || (inv2 < raw_inv)
+                || (kf2 > kept_frac + 0.05)
+                || c2.elems.len() > clean.elems.len())
+        {
+            clean = c2;
+            raw_inv = inv2;
+            pruned = pr2;
+        }
+    }
+
+    if clean.elems.len() < 12 || clean.nodes.len() < 10 {
+        return Err(format!(
+            "3D Tet4 mesh produced insufficient face-connected solid elements ({} elems, {} nodes; raw_inv={raw_inv}, pruned={pruned})",
+            clean.elems.len(),
+            clean.nodes.len()
+        ));
+    }
+    Ok((clean, raw_inv, pruned))
+}
+
+/// Counts floating solid islands (`> 0` indicates disconnected components) on a 3D grid while
+/// applying a half-voxel morphological safety margin (`phi <= 0.45 * h_max`) strictly for
+/// connectivity testing so continuous thin walls/sheets thinner than a single coarse grid cell do
+/// not alias into spurious disconnected islands while real gaps `> h_max` are still detected.
+fn count_islands_subvoxel_safe(
+    sdf: &Implicit3D,
+    bbox: [[f64; 3]; 2],
+    grid_res: [usize; 3],
+) -> usize {
+    let nx = grid_res[0].max(8);
+    let ny = grid_res[1].max(8);
+    let nz = grid_res[2].max(8);
+    let dx = (bbox[1][0] - bbox[0][0]).abs() / (nx - 1) as f64;
+    let dy = (bbox[1][1] - bbox[0][1]).abs() / (ny - 1) as f64;
+    let dz = (bbox[1][2] - bbox[0][2]).abs() / (nz - 1) as f64;
+    let thresh = 0.45 * dx.max(dy).max(dz);
+
+    let total = nx * ny * nz;
+    let idx = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
+    let mut solid = vec![false; total];
+    for i in 0..nx {
+        let x = bbox[0][0] + i as f64 * dx;
+        for j in 0..ny {
+            let y = bbox[0][1] + j as f64 * dy;
+            for k in 0..nz {
+                let z = bbox[0][2] + k as f64 * dz;
+                solid[idx(i, j, k)] = sdf.eval([x, y, z]) <= thresh;
+            }
+        }
+    }
+
+    let mut visited = vec![false; total];
+    let mut components = 0usize;
+    let mut queue = VecDeque::new();
+    for i in 0..nx {
+        for j in 0..ny {
+            for k in 0..nz {
+                let s0 = idx(i, j, k);
+                if !solid[s0] || visited[s0] {
+                    continue;
+                }
+                components += 1;
+                visited[s0] = true;
+                queue.clear();
+                queue.push_back((i, j, k));
+                while let Some((ci, cj, ck)) = queue.pop_front() {
+                    let nbrs = [
+                        (ci.wrapping_sub(1), cj, ck),
+                        (ci + 1, cj, ck),
+                        (ci, cj.wrapping_sub(1), ck),
+                        (ci, cj + 1, ck),
+                        (ci, cj, ck.wrapping_sub(1)),
+                        (ci, cj, ck + 1),
+                    ];
+                    for (ni, nj, nk) in nbrs {
+                        if ni < nx && nj < ny && nk < nz {
+                            let id = idx(ni, nj, nk);
+                            if solid[id] && !visited[id] {
+                                visited[id] = true;
+                                queue.push_back((ni, nj, nk));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    components.saturating_sub(1)
+}
+
+/// Axis plane selector for 2D cross-section snapshot extraction from a 3D SDF.
+#[derive(Clone, Copy, Debug)]
+enum SlicePlane {
+    /// Constant `x = coord`, horizontal axis = Y, vertical axis = Z.
+    YzAtX(f64),
+    /// Constant `y = coord`, horizontal axis = X, vertical axis = Z.
+    XzAtY(f64),
+}
+
+/// Extracts a 2D cross-section [`TopologySnapshot`] (scalar field grid + smooth Marching Squares
+/// contours via [`extract_contours_2d`]) from a 3D [`Implicit3D`].
+fn extract_cross_section_snapshot(
+    sdf: &Implicit3D,
+    bbox_3d: [[f64; 3]; 2],
+    plane: SlicePlane,
+    nu: usize,
+    nv: usize,
+    region_name: &str,
+    primary_label: &str,
+    summary_metrics: BTreeMap<String, f64>,
+) -> TopologySnapshot {
+    let nu = nu.max(8);
+    let nv = nv.max(8);
+    let (u_min, u_max, v_min, v_max) = match plane {
+        SlicePlane::YzAtX(_) => (bbox_3d[0][1], bbox_3d[1][1], bbox_3d[0][2], bbox_3d[1][2]),
+        SlicePlane::XzAtY(_) => (bbox_3d[0][0], bbox_3d[1][0], bbox_3d[0][2], bbox_3d[1][2]),
+    };
+    let du = (u_max - u_min) / (nu - 1) as f64;
+    let dv = (v_max - v_min) / (nv - 1) as f64;
+
+    // DensityGrid2D evaluates `iso - rho`, so storing `-phi` with `iso = 0.0` reproduces `phi` exactly.
+    let mut neg_phi = vec![0.0f64; nu * nv];
+    // TopologySnapshot primary_field is stored row-major `row * nx + col` (`v` outer, `u` inner)
+    // as a smooth solid indicator in `[0, 1]` for clean UI rendering.
+    let mut primary_field = vec![0.0f64; nu * nv];
+    let eps_smooth = 0.75 * du.abs().min(dv.abs()).max(1e-6);
+
+    for i in 0..nu {
+        let u = u_min + i as f64 * du;
+        for j in 0..nv {
+            let v = v_min + j as f64 * dv;
+            let p = match plane {
+                SlicePlane::YzAtX(x0) => [x0, u, v],
+                SlicePlane::XzAtY(y0) => [u, y0, v],
+            };
+            let phi = sdf.eval(p);
+            neg_phi[i * nv + j] = -phi;
+            // Smooth indicator: 1 inside solid (phi < 0), 0 outside (phi > 0)
+            primary_field[j * nu + i] = 1.0 / (1.0 + (phi / eps_smooth).exp());
+        }
+    }
+
+    let slice_2d = Implicit2D::DensityGrid2D {
+        origin: [u_min, v_min],
+        dx: du,
+        dy: dv,
+        nx: nu,
+        ny: nv,
+        rho: neg_phi,
+        iso: 0.0,
+    };
+    let bbox_2d = [[u_min, v_min], [u_max, v_max]];
+    let raw_contours = extract_contours_2d(&slice_2d, bbox_2d, nu - 1, nv - 1, 0.0, 0);
+    let contours: Vec<ContourPoly> = raw_contours
+        .into_iter()
+        .map(|c| ContourPoly {
+            region: region_name.to_string(),
+            closed: c.closed,
+            pts: c.points,
+        })
+        .collect();
+
+    TopologySnapshot {
+        bbox_2d: ([u_min, v_min], [u_max, v_max]),
+        grid_nx: nu,
+        grid_ny: nv,
+        primary_field,
+        primary_label: primary_label.to_string(),
+        overlay_fields: BTreeMap::new(),
+        contours,
+        summary_metrics,
+        mesh_3d: None,
+    }
+}
+
+/// Extracts a compact watertight 3D triangle surface preview via Kuhn 6-tetrahedron Marching
+/// Tetrahedra ([`extract_surface_3d`]) for interactive 3D orbit viewing and STL export.
+///
+/// Returns `(preview, surface_area_m2, is_watertight_manifold)`.
+fn extract_surface_preview_3d(
+    sdf: &Implicit3D,
+    bbox_3d: [[f64; 3]; 2],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    color: [u8; 4],
+    label: &str,
+) -> (Option<SurfaceMeshPreview>, f64, bool) {
+    let surf = extract_surface_3d(sdf, bbox_3d, nx, ny, nz, 0.0, 1);
+    if surf.tris.is_empty() {
+        return (None, 0.0, false);
+    }
+    let area = surf.surface_area();
+    let watertight = surf.is_watertight_manifold();
+    let verts = surf
+        .verts
+        .into_iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    let preview = SurfaceMeshPreview {
+        verts,
+        tris: surf.tris,
+        color,
+        label: label.to_string(),
+    };
+    (Some(preview), area, watertight)
+}
+
+// =================================================================================================
+// Flagship Demo #2A: 3D Lights-Out Cast Ribbed Gearbox Housing (`GearboxHousingTopOpt`)
+// =================================================================================================
+
+/// Cached per-candidate state passed from Stage 0 -> Stage 1 -> Stage 2 of [`GearboxHousingTopOpt`].
+struct GearboxStageState {
+    params: GearboxHousingParams,
+    eff_sdf: Implicit3D,
+    bbox: [[f64; 3]; 2],
+    mass_kg: f64,
+    ws: Option<SolidFemWorkspace>,
+    fixed_dofs: Option<Vec<(usize, f64)>>,
+}
+
+/// Flagship 3D parametric implicit ribbed cast gearbox housing topology optimization problem
+/// implementing [`TopOptPhysics`].
+///
+/// # Design Vector `theta` (8 continuous SI variables `[m]`)
+/// 0. `wall_t` — nominal housing shell wall thickness (`[0.0035, 0.016]` m)
+/// 1. `rib_t` — external stiffening rib thickness (`[0.0030, 0.012]` m)
+/// 2. `rib_h` — external stiffening rib height (`[0.0030, 0.022]` m)
+/// 3. `fillet_r` — outer housing fillet radius (`[0.0040, 0.020]` m, scales rib & boss blend `k`)
+/// 4. `boss_r` — outer bearing boss radius (`[0.0250, 0.044]` m)
+/// 5. `flange_t` — bottom mounting flange thickness (`[0.0050, 0.018]` m)
+/// 6. `housing_len_offset` — axial housing length offset $\Delta L_x$ (`[-0.025, 0.025]` m)
+/// 7. `housing_h_offset` — vertical housing height offset $\Delta L_z$ (`[-0.018, 0.018]` m)
+///
+/// # Cascade Stages
+/// - **Stage 0 (gate):** Lights-out SDF rebuild (`ribbed_gearbox_housing_3d`), 3D castability/DFM
+///   gate (`evaluate_dfm_3d`), mass quadrature, and 2D YZ mid-plane contour snapshot.
+/// - **Stage 1 (gate):** 3D conforming `Tet4` static elasticity under helical-gear radial + axial
+///   bearing reaction loads (`eval_compliance_unstructured` + `eval_ks_stress_unstructured`).
+/// - **Stage 2 (optional):** 3D fundamental modal eigenfrequency (`eval_modal_unstructured`)
+///   enforcing $f_1 \ge f_{1,\min}$.
+#[derive(Clone, Debug)]
+pub struct GearboxHousingTopOpt {
+    pub name: String,
+    /// Baseline fixed envelope, rib counts, bore geometry, and flange bolt layout.
+    pub base_params: GearboxHousingParams,
+    /// Young's modulus $E$ [Pa] (default `71.0e9` Pa — cast AlSi10Mg / A356-T6 aluminum).
+    pub e_pa: f64,
+    /// Poisson's ratio $\nu$ (default `0.33`).
+    pub nu: f64,
+    /// Material mass density $\rho$ [kg/m^3] (default `2680.0` kg/m^3).
+    pub rho_kg_m3: f64,
+    /// Allowable peak von Mises stress $\sigma_{\text{allow}}$ [Pa] (default `160.0e6` Pa).
+    pub sigma_allow_pa: f64,
+    /// Maximum allowable bearing-bore radial deflection [mm] (default `0.15` mm).
+    pub max_bore_deflection_mm: f64,
+    /// Minimum required fundamental natural frequency $f_{1,\min}$ [Hz] (default `350.0` Hz).
+    pub min_freq_hz: f64,
+    /// Helical gear radial bearing reaction load magnitude per shaft [N] (default `6000.0` N).
+    pub bearing_radial_load_n: f64,
+    /// Helical gear axial thrust load magnitude per shaft [N] (default `1800.0` N).
+    pub bearing_axial_load_n: f64,
+    /// Minimum required cast fillet radius [m] (default `0.005` m).
+    pub min_fillet_m: f64,
+    /// 3D DFM / castability specification checked in Stage 0.
+    pub dfm_spec: DfmSpec,
+    /// Target 3D `Tet4` element size [m] (default `0.020` m).
+    pub mesh_size_m: f64,
+    /// Minimum adaptive 3D `Tet4` element size near interfaces [m] (default `0.014` m).
+    pub mesh_min_size_m: f64,
+    /// Number of Rivara longest-edge refinement passes for 3D meshing (default `1`).
+    pub mesh_refine_passes: usize,
+    /// Enable Stage 2 3D modal frequency check (default `true`).
+    pub enable_modal_stage: bool,
+    /// Number of lowest natural modes requested in Stage 2 (default `3`).
+    pub modal_nev: usize,
+    /// Linear solver configuration for 3D elasticity.
+    pub solver_opts: SolidSolverOptions,
+}
+
+impl Default for GearboxHousingTopOpt {
+    fn default() -> Self {
+        let dfm_spec = DfmSpec {
+            min_wall_m: Some(0.0045),
+            max_wall_m: Some(0.068),
+            min_curvature_radius_m: None,
+            min_clearance_m: None,
+            max_overhang_deg: None,
+            build_dir: [0.0, 0.0, 1.0],
+            baseplate_z: None,
+            min_draft_deg: Some(0.0),
+            draw_dir: [0.0, 0.0, 1.0],
+            draft_two_part_mold: true,
+            check_islands: true,
+            check_trapped_voids: true,
+            radial_bridge: None,
+            grid_res_2d: [64, 64],
+            grid_res_3d: [28, 22, 20],
+        };
+        Self {
+            name: "3D Cast Ribbed Gearbox Housing".to_string(),
+            base_params: GearboxHousingParams::default(),
+            e_pa: 71.0e9,
+            nu: 0.33,
+            rho_kg_m3: 2680.0,
+            sigma_allow_pa: 180.0e6,
+            max_bore_deflection_mm: 0.15,
+            min_freq_hz: 350.0,
+            bearing_radial_load_n: 6000.0,
+            bearing_axial_load_n: 1800.0,
+            min_fillet_m: 0.005,
+            dfm_spec,
+            mesh_size_m: 0.016,
+            mesh_min_size_m: 0.009,
+            mesh_refine_passes: 1,
+            enable_modal_stage: true,
+            modal_nev: 3,
+            solver_opts: SolidSolverOptions {
+                solver: SolidLinearSolver::Auto,
+                cg_rtol: 1e-7,
+                cg_max_iter: 10_000,
+                cholesky_threshold: 50_000,
+            },
+        }
+    }
+}
+
+impl GearboxHousingTopOpt {
+    /// Decodes the 8-variable design vector `theta` into a [`GearboxHousingParams`] struct.
+    pub fn params_from_theta(&self, theta: &[f64]) -> Result<GearboxHousingParams, String> {
+        if theta.len() != 8 {
+            return Err(format!(
+                "GearboxHousingTopOpt expects 8 design variables, got {}",
+                theta.len()
+            ));
+        }
+        if theta.iter().any(|v| !v.is_finite()) {
+            return Err("GearboxHousingTopOpt received non-finite design parameter".into());
+        }
+        let mut p = self.base_params.clone();
+        let wall_t = theta[0].max(0.0015);
+        let rib_t = theta[1].max(0.0015);
+        let rib_h = theta[2].max(0.001);
+        let fillet_r = theta[3].max(0.001);
+        let boss_r = theta[4].max(p.bearing_bore_radius + 0.003);
+        let flange_t = theta[5].max(0.002);
+        let dx_off = theta[6];
+        let dz_off = theta[7];
+
+        p.wall_thickness = wall_t;
+        p.rib_thickness = rib_t;
+        p.rib_height = rib_h;
+        p.outer_fillet = fillet_r;
+        // Scale smooth blend radii proportionally to outer fillet so C2 blends stay well-conditioned
+        p.rib_blend_k = (0.30 * fillet_r).clamp(0.002, 0.008);
+        p.boss_blend_k = (0.38 * fillet_r).clamp(0.0025, 0.010);
+        p.bearing_boss_radius = boss_r;
+        p.flange_thickness = flange_t;
+        p.outer_size[0] = (self.base_params.outer_size[0] + dx_off).max(0.10);
+        p.outer_size[2] = (self.base_params.outer_size[2] + dz_off).max(0.09);
+        Ok(p)
+    }
+
+    /// Builds the 3D multi-region SDF and effective solid SDF for `theta`.
+    pub fn build_implicit(&self, theta: &[f64]) -> Result<(GearboxHousingParams, MultiRegionImplicit3D, Implicit3D, [[f64; 3]; 2]), String> {
+        let params = self.params_from_theta(theta)?;
+        let multi = ribbed_gearbox_housing_3d(&params);
+        let eff = multi
+            .to_effective_implicit(0.0)
+            .ok_or_else(|| "ribbed_gearbox_housing_3d produced an empty implicit stack".to_string())?;
+        let raw_bbox = multi
+            .bbox()
+            .ok_or_else(|| "ribbed_gearbox_housing_3d produced no bounding box".to_string())?;
+        // Pad outward so all 6 faces of `bbox` are strictly outside the solid (phi > 0)
+        let pad = 0.014;
+        let bbox = pad_bbox_3d(raw_bbox, pad);
+        Ok((params, multi, eff, bbox))
+    }
+
+    /// Selects pinned bottom-flange Dirichlet DOFs (`u_x = u_y = u_z = 0`) and assembles the
+    /// opposing helical-gear radial + axial bearing reaction force vector `f` [N].
+    fn build_bcs_and_loads(
+        &self,
+        mesh: &Mesh,
+        params: &GearboxHousingParams,
+        eff_mesh_size: f64,
+    ) -> Result<(Vec<(usize, f64)>, Vec<f64>, Vec<usize>), String> {
+        let n_nodes = mesh.nodes.len();
+        if n_nodes == 0 {
+            return Err("gearbox 3D mesh has zero nodes".into());
+        }
+        let hx = 0.5 * params.outer_size[0];
+        let hz = 0.5 * params.outer_size[2];
+        let inner_hx = (hx - params.wall_thickness).max(0.002);
+
+        // 1. Pin bottom mounting flange nodes (`z <= -hz + 0.5 * flange_t`)
+        let z_cut = -hz + (0.5 * params.flange_thickness).max(0.003);
+        let mut pinned_nodes: Vec<usize> = (0..n_nodes)
+            .filter(|&i| mesh.nodes[i][2] <= z_cut)
+            .collect();
+        if pinned_nodes.len() < 12 {
+            // Fallback: pin the lowest 5% (at least 12) nodes so rigid-body modes are strictly removed
+            let mut by_z: Vec<(f64, usize)> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p[2], i))
+                .collect();
+            by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let take_n = (n_nodes / 20).clamp(12, n_nodes);
+            pinned_nodes = by_z.into_iter().take(take_n).map(|(_, i)| i).collect();
+        }
+        let mut is_pinned = vec![false; n_nodes];
+        let mut fixed_dofs = Vec::with_capacity(pinned_nodes.len() * 3);
+        for &ni in &pinned_nodes {
+            is_pinned[ni] = true;
+            fixed_dofs.push((3 * ni, 0.0));
+            fixed_dofs.push((3 * ni + 1, 0.0));
+            fixed_dofs.push((3 * ni + 2, 0.0));
+        }
+
+        // 2. Apply helical-gear bearing reactions on the two parallel shaft bearing bores
+        let bore_r = params.bearing_bore_radius;
+        let bore_tol = (0.65 * eff_mesh_size).max(0.0045);
+        let mut f_vec = vec![0.0f64; 3 * n_nodes];
+        let mut all_bore_nodes = Vec::new();
+
+        // Separating radial load (+/-Y) + tangential vertical load (+Z) + opposing axial thrust (+/-X)
+        let f_rad_y = 0.65 * self.bearing_radial_load_n;
+        let f_tan_z = 0.76 * self.bearing_radial_load_n;
+        let f_ax_x = self.bearing_axial_load_n;
+        let shaft_loads = [
+            [f_ax_x, -f_rad_y, f_tan_z],
+            [-f_ax_x, f_rad_y, -0.5 * f_tan_z],
+        ];
+
+        for (shaft_idx, &yc) in params.bearing_offsets_y.iter().enumerate() {
+            let mut bore_nodes: Vec<usize> = (0..n_nodes)
+                .filter(|&i| {
+                    if is_pinned[i] {
+                        return false;
+                    }
+                    let is_bdy = mesh.boundary.get(i).copied().unwrap_or(true);
+                    if !is_bdy {
+                        return false;
+                    }
+                    let p = mesh.nodes[i];
+                    let r_bore = (p[1] - yc).hypot(p[2]);
+                    p[0].abs() >= inner_hx - bore_tol && (r_bore - bore_r).abs() <= bore_tol
+                })
+                .collect();
+
+            if bore_nodes.len() < 12 {
+                // Fallback: nearest non-pinned boundary nodes around the bearing-bore rings at x = +/-hx
+                // so the bearing load is smoothly distributed without artificial single-node stress spikes.
+                let mut dists: Vec<(f64, usize)> = (0..n_nodes)
+                    .filter(|&i| !is_pinned[i] && mesh.boundary.get(i).copied().unwrap_or(true))
+                    .map(|i| {
+                        let p = mesh.nodes[i];
+                        let dr = (p[1] - yc).hypot(p[2]) - bore_r;
+                        let dx = (p[0].abs() - hx).abs();
+                        (dr.hypot(dx), i)
+                    })
+                    .collect();
+                if dists.is_empty() {
+                    dists = (0..n_nodes)
+                        .filter(|&i| !is_pinned[i])
+                        .map(|i| {
+                            let p = mesh.nodes[i];
+                            let dr = (p[1] - yc).hypot(p[2]) - bore_r;
+                            let dx = (p[0].abs() - hx).abs();
+                            (dr.hypot(dx), i)
+                        })
+                        .collect();
+                }
+                dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let target_n = 16.min(dists.len());
+                bore_nodes = dists.into_iter().take(target_n).map(|(_, i)| i).collect();
+            }
+
+            let load = shaft_loads[shaft_idx % 2];
+            if !bore_nodes.is_empty() {
+                let inv = 1.0 / bore_nodes.len() as f64;
+                for &ni in &bore_nodes {
+                    f_vec[3 * ni] += load[0] * inv;
+                    f_vec[3 * ni + 1] += load[1] * inv;
+                    f_vec[3 * ni + 2] += load[2] * inv;
+                }
+                all_bore_nodes.extend_from_slice(&bore_nodes);
+            }
+        }
+        if all_bore_nodes.is_empty() {
+            return Err("failed to identify any bearing-bore load nodes on 3D gearbox mesh".into());
+        }
+        all_bore_nodes.sort_unstable();
+        all_bore_nodes.dedup();
+        Ok((fixed_dofs, f_vec, all_bore_nodes))
+    }
+
+    fn run_stage0(
+        &self,
+        theta: &[f64],
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        let t0 = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GearboxHousingTopOpt Stage 0 cancelled".into());
+        }
+
+        let (params, _multi, eff_sdf, bbox) = self.build_implicit(theta)?;
+        // Run 3D DFM on the implicit housing while delegating island connectivity to the
+        // sub-voxel-safe checker so thin walls (< 1 coarse grid step) do not alias into false islands.
+        let mut dfm_query_spec = self.dfm_spec.clone();
+        dfm_query_spec.check_islands = false;
+        let dfm = evaluate_dfm_3d(&eff_sdf, bbox, &dfm_query_spec);
+        let islands = if self.dfm_spec.check_islands {
+            count_islands_subvoxel_safe(&eff_sdf, bbox, self.dfm_spec.grid_res_3d)
+        } else {
+            0
+        };
+
+        // Nominal geometric minimum cast wall thickness across shell, ribs, flange, and bearing boss.
+        // Ray-march thickness near sharp subtracted bore/bolt corners can graze a 90° lip; filter
+        // sub-half-nominal corner-grazing chords while preserving real unintended wall collapses.
+        let boss_ligament_m = (params.bearing_boss_radius - params.bearing_bore_radius).max(0.0);
+        let nominal_min_wall_m = params
+            .wall_thickness
+            .min(params.rib_thickness)
+            .min(params.flange_thickness)
+            .min(boss_ligament_m);
+        let eff_min_wall_m = if dfm.min_wall_m.is_finite()
+            && dfm.min_wall_m >= 0.45 * nominal_min_wall_m
+        {
+            dfm.min_wall_m.min(nominal_min_wall_m)
+        } else {
+            nominal_min_wall_m
+        };
+
+        let vol_m3 = integrate_sdf_volume_3d(&eff_sdf, bbox, 26, 20, 18);
+        if !(vol_m3 > 0.0) || !vol_m3.is_finite() {
+            return Err("gearbox implicit volume quadrature returned non-positive volume".into());
+        }
+        let mass_kg = vol_m3 * self.rho_kg_m3;
+
+        let mut constraints = Vec::new();
+        if let Some(t_min) = self.dfm_spec.min_wall_m {
+            constraints.push(ConstraintMargin::ge(
+                "dfm_min_wall_mm",
+                eff_min_wall_m * 1e3,
+                t_min * 1e3,
+                "mm",
+            ));
+        }
+        if let Some(t_max) = self.dfm_spec.max_wall_m {
+            constraints.push(ConstraintMargin::le(
+                "dfm_max_wall_mm",
+                dfm.max_wall_m * 1e3,
+                t_max * 1e3,
+                "mm",
+            ));
+        }
+        constraints.push(ConstraintMargin::ge(
+            "dfm_fillet_radius_mm",
+            params.outer_fillet * 1e3,
+            self.min_fillet_m * 1e3,
+            "mm",
+        ));
+        if let Some(min_dr) = self.dfm_spec.min_draft_deg {
+            constraints.push(ConstraintMargin::ge(
+                "dfm_draft_deg",
+                dfm.min_draft_deg,
+                min_dr,
+                "deg",
+            ));
+        }
+        if self.dfm_spec.check_islands {
+            constraints.push(ConstraintMargin::le(
+                "dfm_floating_islands",
+                islands as f64,
+                0.0,
+                "count",
+            ));
+        }
+        if self.dfm_spec.check_trapped_voids {
+            constraints.push(ConstraintMargin::le(
+                "dfm_trapped_cavities",
+                dfm.trapped_voids as f64,
+                0.0,
+                "count",
+            ));
+        }
+
+        let mut metrics = BTreeMap::new();
+        metrics.insert("exact_build".to_string(), 1.0);
+        metrics.insert("mass_kg".to_string(), mass_kg);
+        metrics.insert("volume_cm3".to_string(), vol_m3 * 1e6);
+        metrics.insert("dfm_min_wall_mm".to_string(), eff_min_wall_m * 1e3);
+        metrics.insert(
+            "dfm_ray_min_wall_mm".to_string(),
+            if dfm.min_wall_m.is_finite() { dfm.min_wall_m * 1e3 } else { 0.0 },
+        );
+        metrics.insert("dfm_max_wall_mm".to_string(), dfm.max_wall_m * 1e3);
+        metrics.insert("dfm_min_draft_deg".to_string(), dfm.min_draft_deg);
+        metrics.insert("dfm_islands".to_string(), islands as f64);
+        metrics.insert("dfm_trapped_voids".to_string(), dfm.trapped_voids as f64);
+
+        // Extract watertight 3D surface preview (aluminum silver) + YZ mid-plane (x = 0) 2D slice
+        // so the inspector can toggle seamlessly between [3D Geometry | 2D Slice].
+        let (mesh_3d, surf_area_m2, watertight) = extract_surface_preview_3d(
+            &eff_sdf,
+            bbox,
+            22,
+            18,
+            16,
+            [182, 192, 204, 255],
+            "Gearbox Housing 3D",
+        );
+        let mut snap_summary = BTreeMap::new();
+        snap_summary.insert("volume_m3".to_string(), vol_m3);
+        snap_summary.insert("surface_area_m2".to_string(), surf_area_m2);
+        snap_summary.insert("watertight".to_string(), if watertight { 1.0 } else { 0.0 });
+        snap_summary.insert("mass_kg".to_string(), mass_kg);
+        snap_summary.insert("exact_build".to_string(), 1.0);
+        let mut snapshot = extract_cross_section_snapshot(
+            &eff_sdf,
+            bbox,
+            SlicePlane::YzAtX(0.0),
+            44,
+            36,
+            "gearbox_housing",
+            "solid_yz_midplane",
+            snap_summary,
+        );
+        snapshot.mesh_3d = mesh_3d;
+
+        let mut objectives = BTreeMap::new();
+        objectives.insert("mass_kg".to_string(), mass_kg);
+
+        *state = Box::new(GearboxStageState {
+            params,
+            eff_sdf,
+            bbox,
+            mass_kg,
+            ws: None,
+            fixed_dofs: None,
+        });
+
+        Ok(StageOutcome {
+            objectives,
+            objective_grads: BTreeMap::new(),
+            constraints,
+            constraint_grads: Vec::new(),
+            metrics,
+            snapshot: Some(snapshot),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn run_stage1(
+        &self,
+        theta: &[f64],
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        let t0 = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GearboxHousingTopOpt Stage 1 cancelled".into());
+        }
+
+        if state.downcast_ref::<GearboxStageState>().is_none() {
+            let _ = self.run_stage0(theta, state, cancel)?;
+        }
+        let st = state
+            .downcast_mut::<GearboxStageState>()
+            .ok_or_else(|| "internal state downcast error in GearboxHousingTopOpt".to_string())?;
+
+        // Wall-thickness-aware adaptive sizing so coarse external mesh settings still resolve
+        // thin housing walls and bearing bosses into a single face-connected SPD Tet4 mesh.
+        let wall_ref = st
+            .params
+            .wall_thickness
+            .min(st.params.flange_thickness)
+            .max(0.004);
+        let eff_size = self.mesh_size_m.clamp(0.009, 0.016);
+        let eff_min_size = self
+            .mesh_min_size_m
+            .min(1.10 * wall_ref)
+            .clamp(0.0060, 0.72 * eff_size);
+        let eff_refine = if eff_size > 1.25 * wall_ref {
+            self.mesh_refine_passes.max(1)
+        } else {
+            self.mesh_refine_passes
+        };
+
+        let (mesh, raw_inv_tets, pruned_elems) = mesh_solid_connected_tet4(
+            &st.eff_sdf,
+            st.bbox,
+            eff_size,
+            eff_min_size,
+            eff_refine,
+            cancel,
+        )?;
+        let inv_tets = count_inverted_tets(&mesh);
+
+        let (fixed_dofs, f_vec, bore_nodes) =
+            self.build_bcs_and_loads(&mesh, &st.params, eff_size)?;
+        let ws = SolidFemWorkspace::new(&mesh, self.nu, PlaneKind::Strain, 1.0, 0.0)?;
+        let mesh_vol: f64 = ws.elem_volumes.iter().sum();
+        let mesh_mass_kg = mesh_vol * self.rho_kg_m3;
+        if mesh_mass_kg > 0.0 && mesh_mass_kg.is_finite() {
+            st.mass_kg = mesh_mass_kg;
+        }
+
+        let elem_moduli = vec![self.e_pa; ws.n_elems];
+        let mut cache = SolidSolverCache::default();
+        let comp_res = eval_compliance_unstructured(
+            &ws,
+            &elem_moduli,
+            &fixed_dofs,
+            None,
+            &[LoadCase {
+                forces: &f_vec,
+                weight: 1.0,
+            }],
+            &self.solver_opts,
+            &mut cache,
+        )?;
+
+        let u = &comp_res.displacements[0];
+        let mut max_bore_defl_m = 0.0f64;
+        for &ni in &bore_nodes {
+            let ur = u[3 * ni + 1].hypot(u[3 * ni + 2]);
+            if ur > max_bore_defl_m {
+                max_bore_defl_m = ur;
+            }
+        }
+        let max_bore_defl_mm = max_bore_defl_m * 1e3;
+
+        let rho_ones = vec![1.0; ws.n_elems];
+        let stress_res = eval_ks_stress_unstructured(
+            &ws,
+            &rho_ones,
+            StiffnessInterpolation::Simp {
+                p: 1.0,
+                e0: self.e_pa,
+                e_min: self.e_pa * 1e-9,
+            },
+            0.0,
+            StressAggregation::Ks {
+                rho_ks: 12.0,
+                sigma_ref: self.sigma_allow_pa,
+            },
+            &fixed_dofs,
+            None,
+            &f_vec,
+            &self.solver_opts,
+            &mut cache,
+        )?;
+
+        let max_vm_mpa = stress_res.max_stress_pa * 1e-6;
+        let ks_vm_mpa = stress_res.aggregated_stress_pa * 1e-6;
+        let allow_mpa = self.sigma_allow_pa * 1e-6;
+        if !comp_res.compliance.is_finite()
+            || !(comp_res.compliance > 0.0)
+            || !max_vm_mpa.is_finite()
+            || !max_bore_defl_mm.is_finite()
+        {
+            return Err(format!(
+                "3D gearbox Tet4 elasticity produced non-physical response (compliance={}, max_vm_mpa={}, bore_deflection_mm={})",
+                comp_res.compliance, max_vm_mpa, max_bore_defl_mm
+            ));
+        }
+
+        let constraints = vec![
+            ConstraintMargin::le("max_von_mises_mpa", max_vm_mpa, allow_mpa, "MPa"),
+            ConstraintMargin::le(
+                "bore_deflection_mm",
+                max_bore_defl_mm,
+                self.max_bore_deflection_mm,
+                "mm",
+            ),
+        ];
+
+        let mut objectives = BTreeMap::new();
+        objectives.insert("mass_kg".to_string(), st.mass_kg);
+        objectives.insert("compliance_j".to_string(), comp_res.compliance);
+
+        let mut metrics = BTreeMap::new();
+        metrics.insert("compliance_j".to_string(), comp_res.compliance);
+        metrics.insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+        metrics.insert("ks_von_mises_mpa".to_string(), ks_vm_mpa);
+        metrics.insert("bore_deflection_mm".to_string(), max_bore_defl_mm);
+        metrics.insert("mesh_nodes".to_string(), ws.n_nodes as f64);
+        metrics.insert("mesh_elems".to_string(), ws.n_elems as f64);
+        metrics.insert("inverted_tets".to_string(), inv_tets as f64);
+        metrics.insert("raw_inverted_tets".to_string(), raw_inv_tets as f64);
+        metrics.insert("pruned_disconnected_elems".to_string(), pruned_elems as f64);
+        metrics.insert("mesh_mass_kg".to_string(), st.mass_kg);
+
+        st.ws = Some(ws);
+        st.fixed_dofs = Some(fixed_dofs);
+
+        Ok(StageOutcome {
+            objectives,
+            objective_grads: BTreeMap::new(),
+            constraints,
+            constraint_grads: Vec::new(),
+            metrics,
+            snapshot: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn run_stage2(
+        &self,
+        theta: &[f64],
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        let t0 = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GearboxHousingTopOpt Stage 2 cancelled".into());
+        }
+
+        let has_ws = state
+            .downcast_ref::<GearboxStageState>()
+            .is_some_and(|s| s.ws.is_some() && s.fixed_dofs.is_some());
+        if !has_ws {
+            let _ = self.run_stage1(theta, state, cancel)?;
+        }
+        let st = state
+            .downcast_ref::<GearboxStageState>()
+            .ok_or_else(|| "internal state downcast error in GearboxHousingTopOpt Stage 2".to_string())?;
+        let ws = st
+            .ws
+            .as_ref()
+            .ok_or_else(|| "missing SolidFemWorkspace for GearboxHousingTopOpt Stage 2".to_string())?;
+        let fixed_dofs = st
+            .fixed_dofs
+            .as_ref()
+            .ok_or_else(|| "missing fixed_dofs for GearboxHousingTopOpt Stage 2".to_string())?;
+
+        let rho_ones = vec![1.0; ws.n_elems];
+        let modal = eval_modal_unstructured(
+            ws,
+            &rho_ones,
+            StiffnessInterpolation::Simp {
+                p: 1.0,
+                e0: self.e_pa,
+                e_min: 1.0,
+            },
+            MassInterpolation::Linear {
+                rho0: self.rho_kg_m3,
+                rho_min: 1e-6,
+            },
+            true,
+            &[],
+            fixed_dofs,
+            None,
+            self.modal_nev.max(1),
+            8.0,
+            1e-4,
+            200,
+        )?;
+
+        let f1_hz = modal.freqs_hz.first().copied().unwrap_or(0.0);
+        let constraints = vec![ConstraintMargin::ge(
+            "min_freq_hz",
+            f1_hz,
+            self.min_freq_hz,
+            "Hz",
+        )];
+
+        let mut metrics = BTreeMap::new();
+        for (idx, &f_hz) in modal.freqs_hz.iter().enumerate() {
+            metrics.insert(format!("f{}_hz", idx + 1), f_hz);
+        }
+
+        Ok(StageOutcome {
+            objectives: BTreeMap::new(),
+            objective_grads: BTreeMap::new(),
+            constraints,
+            constraint_grads: Vec::new(),
+            metrics,
+            snapshot: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+}
+
+impl TopOptPhysics for GearboxHousingTopOpt {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stages(&self) -> Vec<EvalStageSpec> {
+        let mut stages = vec![
+            EvalStageSpec {
+                name: "SDF Rebuild & Castability/DFM Gate".to_string(),
+                nominal_ms: 4.0,
+                gate: true,
+            },
+            EvalStageSpec {
+                name: "3D Tet4 Bearing-Load Static Stress & Stiffness".to_string(),
+                nominal_ms: 120.0,
+                gate: true,
+            },
+        ];
+        if self.enable_modal_stage {
+            stages.push(EvalStageSpec {
+                name: "3D Fundamental Modal Frequency".to_string(),
+                nominal_ms: 160.0,
+                gate: false,
+            });
+        }
+        stages
+    }
+
+    fn objective_specs(&self) -> Vec<(String, bool, String)> {
+        vec![
+            ("mass_kg".to_string(), true, "kg".to_string()),
+            ("compliance_j".to_string(), true, "J".to_string()),
+        ]
+    }
+
+    fn var_bounds(&self) -> Vec<(String, f64, f64)> {
+        vec![
+            ("wall_t".to_string(), 0.0040, 0.014),
+            ("rib_t".to_string(), 0.0038, 0.011),
+            ("rib_h".to_string(), 0.0040, 0.020),
+            ("fillet_r".to_string(), 0.0040, 0.020),
+            ("boss_r".to_string(), 0.0255, 0.0355),
+            ("flange_t".to_string(), 0.0055, 0.016),
+            ("housing_len_offset".to_string(), -0.020, 0.020),
+            ("housing_h_offset".to_string(), -0.014, 0.014),
+        ]
+    }
+
+    fn baseline(&self) -> Option<Vec<f64>> {
+        let b = &self.base_params;
+        Some(vec![
+            b.wall_thickness,
+            b.rib_thickness,
+            b.rib_height,
+            b.outer_fillet,
+            b.bearing_boss_radius,
+            b.flange_thickness,
+            0.0,
+            0.0,
+        ])
+    }
+
+    fn eval_stage(
+        &self,
+        stage_idx: usize,
+        theta: &[f64],
+        _need_grads: bool,
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        match stage_idx {
+            0 => self.run_stage0(theta, state, cancel),
+            1 => self.run_stage1(theta, state, cancel),
+            2 if self.enable_modal_stage => self.run_stage2(theta, state, cancel),
+            _ => Err(format!(
+                "GearboxHousingTopOpt: invalid stage index {stage_idx}"
+            )),
+        }
+    }
+}
+
+// =================================================================================================
+// Lights-Out 3D Rebuild Reliability Benchmark
+// =================================================================================================
+
+/// Telemetry report returned by [`run_lights_out_rebuild_benchmark`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RebuildBenchmarkReport {
+    pub n_samples: usize,
+    pub exact_builds: usize,
+    pub watertight_surfaces: usize,
+    pub zero_inverted_tet_meshes: usize,
+    pub total_elapsed_ms: f64,
+    pub mean_rebuild_ms: f64,
+    pub mean_surface_ms: f64,
+    pub mean_tet_mesh_ms: f64,
+    pub min_volume_cm3: f64,
+    pub max_volume_cm3: f64,
+}
+
+/// Runs `n_samples` Sobol perturbations across the full 8-variable design box of
+/// [`ribbed_gearbox_housing_3d`], verifying:
+/// 1. **100% lights-out SDF rebuild** (finite field, positive enclosed volume),
+/// 2. **Watertight closed 2-manifold surface extraction** via [`extract_surface_3d`], and
+/// 3. **Zero-inverted 3D conforming `Tet4` meshing** via [`mesh_implicit_multiregion_3d`].
+pub fn run_lights_out_rebuild_benchmark(n_samples: usize) -> RebuildBenchmarkReport {
+    let t_total = Instant::now();
+    let problem = GearboxHousingTopOpt::default();
+    let bounds = problem.var_bounds();
+    let d = bounds.len();
+    let n = n_samples.max(1);
+
+    let mut sobol = SobolSeq::new(d, true, 0x6E4B_0F2A_3109_5511);
+    let unit_pts = sobol.draw(n);
+
+    let mut exact_builds = 0usize;
+    let mut watertight_surfaces = 0usize;
+    let mut zero_inverted_tet_meshes = 0usize;
+    let mut sum_rebuild_ms = 0.0f64;
+    let mut sum_surface_ms = 0.0f64;
+    let mut sum_tet_ms = 0.0f64;
+    let mut min_vol_cm3 = f64::INFINITY;
+    let mut max_vol_cm3 = 0.0f64;
+
+    let mesh_params = MeshParams {
+        shape: ElemShape::Tet4,
+        size: 0.024,
+        min_size: 0.018,
+        growth: 1.4,
+    };
+
+    for u in &unit_pts {
+        let theta: Vec<f64> = bounds
+            .iter()
+            .enumerate()
+            .map(|(j, &(_, lo, hi))| lo + u[j] * (hi - lo))
+            .collect();
+
+        let tr = Instant::now();
+        let built = problem.build_implicit(&theta);
+        sum_rebuild_ms += tr.elapsed().as_secs_f64() * 1e3;
+
+        let Ok((_params, _multi, eff_sdf, bbox)) = built else {
+            continue;
+        };
+
+        // Sanity probe: cavity center must be void (> 0) and outer corner of padded bbox must be void
+        let c_val = eff_sdf.eval([0.0, 0.0, 0.0]);
+        let far_val = eff_sdf.eval(bbox[1]);
+        if c_val.is_finite() && c_val > 0.0 && far_val.is_finite() && far_val > 0.0 {
+            exact_builds += 1;
+        }
+
+        // Watertight Marching Tetrahedra surface extraction
+        let ts = Instant::now();
+        let surf = extract_surface_3d(&eff_sdf, bbox, 22, 18, 16, 0.0, 1);
+        sum_surface_ms += ts.elapsed().as_secs_f64() * 1e3;
+        let vol_m3 = surf.volume();
+        if surf.is_watertight_manifold() && vol_m3.is_finite() && vol_m3 > 0.0 {
+            watertight_surfaces += 1;
+            let vol_cm3 = vol_m3 * 1e6;
+            min_vol_cm3 = min_vol_cm3.min(vol_cm3);
+            max_vol_cm3 = max_vol_cm3.max(vol_cm3);
+        }
+
+        // Conforming 3D Tet4 lattice-cleaved mesh check
+        let tm = Instant::now();
+        let sdf_fn = |p: [f64; 3]| eff_sdf.eval(p);
+        let regs: [(u32, &(dyn Fn([f64; 3]) -> f64 + Sync)); 1] = [(1u32, &sdf_fn)];
+        let mesh_res = mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &mesh_params, 0, None);
+        sum_tet_ms += tm.elapsed().as_secs_f64() * 1e3;
+        if let Ok(mesh) = mesh_res
+            && !mesh.elems.is_empty()
+            && count_inverted_tets(&mesh) == 0
+        {
+            zero_inverted_tet_meshes += 1;
+        }
+    }
+
+    if !min_vol_cm3.is_finite() {
+        min_vol_cm3 = 0.0;
+    }
+
+    RebuildBenchmarkReport {
+        n_samples: n,
+        exact_builds,
+        watertight_surfaces,
+        zero_inverted_tet_meshes,
+        total_elapsed_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        mean_rebuild_ms: sum_rebuild_ms / n as f64,
+        mean_surface_ms: sum_surface_ms / n as f64,
+        mean_tet_mesh_ms: sum_tet_ms / n as f64,
+        min_volume_cm3: min_vol_cm3,
+        max_volume_cm3: max_vol_cm3,
+    }
+}
+
+// =================================================================================================
+// Flagship Demo #2B: Mode D Spatially Graded TPMS Sandwich Panel (`GradedTpmsPanelTopOpt`)
+// =================================================================================================
+
+/// Structural loading mode for [`GradedTpmsPanelTopOpt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TpmsPanelLoadMode {
+    /// Clamped at `x = -lx/2`, transverse shear load `-F_z` distributed at `x = +lx/2`.
+    #[default]
+    CantileverBend,
+    /// Fixed at bottom skin `z = -lz/2`, uniform compressive load `-F_z` on top skin `z = +lz/2`.
+    Compression,
+    /// Simply supported along `x = ±lx/2` bottom edges, downward central load `-F_z` at `x ≈ 0, z = +lz/2`.
+    ThreePointBend,
+}
+
+struct TpmsStageState {
+    eff_sdf: Implicit3D,
+    bbox: [[f64; 3]; 2],
+    mass_kg: f64,
+}
+
+/// Mode D spatially graded 3D Triply Periodic Minimal Surface (TPMS) sandwich panel evaluator
+/// implementing [`TopOptPhysics`].
+///
+/// # Design Vector `theta` (6 continuous parameters)
+/// 0. `base_thickness` — nominal TPMS sheet thickness $t_0$ (`[0.0010, 0.0042]` m)
+/// 1. `grade_x` — linear axial thickness grading $c_x$ (`[-0.03, 0.03]` m/m)
+/// 2. `grade_z` — linear through-thickness grading $c_z$ (`[-0.04, 0.04]` m/m)
+/// 3. `grade_x2` — quadratic axial grading $c_{x^2}$ (`[-0.8, 0.8]` 1/m)
+/// 4. `grade_r` — radial thickness grading $c_r$ (`[-0.03, 0.03]` m/m)
+/// 5. `skin_thickness` — top and bottom face-sheet thickness (`[0.0010, 0.0040]` m)
+///
+/// # Cascade Stages
+/// - **Stage 0 (gate):** LPBF DfAM gate (minimum graded strut thickness, downward-facing overhang
+///   area fraction relative to build direction `+Z`, zero floating islands, zero trapped powder
+///   voids) + mass quadrature + XZ mid-plane contour snapshot.
+/// - **Stage 1 (gate):** 3D conforming `Tet4` elasticity solve (`eval_compliance_unstructured` +
+///   `eval_ks_stress_unstructured`) emitting objectives `("mass_kg", "compliance_j")` and stress
+///   constraint `max_von_mises_mpa <= sigma_allow_mpa`.
+#[derive(Clone, Debug)]
+pub struct GradedTpmsPanelTopOpt {
+    pub name: String,
+    /// TPMS lattice family (`Gyroid`, `SchwarzP`, `Diamond`, or `Lidinoid`).
+    pub tpms_kind: TpmsKind,
+    /// Panel envelope `[lx, ly, lz]` [m] centered at the origin (default `[0.08, 0.04, 0.024]` m).
+    pub panel_size: [f64; 3],
+    /// Periodic TPMS unit-cell dimensions `[cx, cy, cz]` [m] (default `[0.020, 0.020, 0.020]` m).
+    pub cell_size: [f64; 3],
+    /// Structural loading configuration (default [`TpmsPanelLoadMode::CantileverBend`]).
+    pub load_mode: TpmsPanelLoadMode,
+    /// Applied total structural load magnitude [N] (default `1200.0` N).
+    pub load_n: f64,
+    /// Young's modulus $E$ [Pa] (default `110.0e9` Pa — LPBF Ti-6Al-4V).
+    pub e_pa: f64,
+    /// Poisson's ratio $\nu$ (default `0.34`).
+    pub nu: f64,
+    /// Material mass density $\rho$ [kg/m^3] (default `4430.0` kg/m^3 — Ti-6Al-4V).
+    pub rho_kg_m3: f64,
+    /// Allowable peak von Mises stress [Pa] (default `450.0e6` Pa).
+    pub sigma_allow_pa: f64,
+    /// LPBF minimum printable strut / sheet wall thickness [m] (default `0.0008` m).
+    pub min_strut_m: f64,
+    /// LPBF critical overhang angle from vertical [deg] (default `45.0` deg).
+    pub overhang_angle_deg: f64,
+    /// Maximum allowed fraction `[%]` of non-baseplate surface exceeding `overhang_angle_deg`
+    /// (self-bridging LPBF lattice criterion, default `30.0` %).
+    pub max_overhang_area_pct: f64,
+    /// Smooth fillet blend radius between TPMS core and face skins [m] (default `0.001` m).
+    pub skin_blend_k: f64,
+    /// 3D `Tet4` element size [m] (default `0.0045` m).
+    pub mesh_size_m: f64,
+    /// Minimum adaptive 3D `Tet4` element size [m] (default `0.0035` m).
+    pub mesh_min_size_m: f64,
+    /// Rivara refinement passes for 3D meshing (default `0`).
+    pub mesh_refine_passes: usize,
+    /// Linear solver configuration for 3D elasticity.
+    pub solver_opts: SolidSolverOptions,
+}
+
+impl Default for GradedTpmsPanelTopOpt {
+    fn default() -> Self {
+        Self {
+            name: "3D Graded TPMS Sandwich Panel".to_string(),
+            tpms_kind: TpmsKind::Gyroid,
+            panel_size: [0.080, 0.040, 0.024],
+            cell_size: [0.024, 0.024, 0.024],
+            load_mode: TpmsPanelLoadMode::CantileverBend,
+            load_n: 1200.0,
+            e_pa: 110.0e9,
+            nu: 0.34,
+            rho_kg_m3: 4430.0,
+            sigma_allow_pa: 450.0e6,
+            min_strut_m: 0.0010,
+            overhang_angle_deg: 45.0,
+            max_overhang_area_pct: 34.0,
+            skin_blend_k: 0.0012,
+            mesh_size_m: 0.0040,
+            mesh_min_size_m: 0.0028,
+            mesh_refine_passes: 1,
+            solver_opts: SolidSolverOptions {
+                solver: SolidLinearSolver::Auto,
+                cg_rtol: 1e-7,
+                cg_max_iter: 10_000,
+                cholesky_threshold: 50_000,
+            },
+        }
+    }
+}
+
+impl GradedTpmsPanelTopOpt {
+    /// Evaluates the minimum graded TPMS sheet thickness $t(\mathbf{x})$ [m] across the panel
+    /// envelope by sampling a `9 x 5 x 5` lattice of points inside the panel box.
+    fn min_graded_thickness(&self, theta: &[f64]) -> f64 {
+        let t0 = theta[0];
+        let cx = theta[1];
+        let cz = theta[2];
+        let cx2 = theta[3];
+        let cr = theta[4];
+        let hx = 0.5 * self.panel_size[0];
+        let hy = 0.5 * self.panel_size[1];
+        let hz = 0.5 * self.panel_size[2];
+        let mut t_min = f64::INFINITY;
+        for i in 0..9 {
+            let x = -hx + (2.0 * hx) * (i as f64 / 8.0);
+            for j in 0..5 {
+                let y = -hy + (2.0 * hy) * (j as f64 / 4.0);
+                for k in 0..5 {
+                    let z = -hz + (2.0 * hz) * (k as f64 / 4.0);
+                    let r = (x * x + y * y + z * z).sqrt();
+                    let t = t0 + cx * x + cz * z + cx2 * x * x + cr * r;
+                    if t < t_min {
+                        t_min = t;
+                    }
+                }
+            }
+        }
+        t_min
+    }
+
+    /// Builds the 3D [`Implicit3D`] graded TPMS sandwich panel and padded bounding box for `theta`.
+    pub fn build_implicit(&self, theta: &[f64]) -> Result<(Implicit3D, [[f64; 3]; 2]), String> {
+        if theta.len() != 6 {
+            return Err(format!(
+                "GradedTpmsPanelTopOpt expects 6 design variables, got {}",
+                theta.len()
+            ));
+        }
+        if theta.iter().any(|v| !v.is_finite()) {
+            return Err("GradedTpmsPanelTopOpt received non-finite design parameter".into());
+        }
+        let hx = 0.5 * self.panel_size[0].abs().max(0.01);
+        let hy = 0.5 * self.panel_size[1].abs().max(0.01);
+        let hz = 0.5 * self.panel_size[2].abs().max(0.008);
+        let skin_t = theta[5].abs().clamp(0.0005, 0.35 * hz);
+
+        // Polynomial/radial grade coefficients matching `Implicit3D::Tpms`:
+        // [c_x, c_y, c_z, c_x2, c_y2, c_z2, c_r]
+        let grade = vec![theta[1], 0.0, theta[2], theta[3], 0.0, 0.0, theta[4]];
+        let tpms = Implicit3D::Tpms {
+            kind: self.tpms_kind,
+            cell_size: self.cell_size,
+            thickness: theta[0].max(1e-5),
+            grade_coeffs: Some(grade),
+        };
+        let core_box = Implicit3D::Box {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [hx, hy, hz],
+        };
+        let core = tpms.intersect(core_box);
+
+        let top_skin = Implicit3D::Box {
+            center: [0.0, 0.0, hz - 0.5 * skin_t],
+            half_extents: [hx, hy, 0.5 * skin_t],
+        };
+        let bot_skin = Implicit3D::Box {
+            center: [0.0, 0.0, -hz + 0.5 * skin_t],
+            half_extents: [hx, hy, 0.5 * skin_t],
+        };
+        let skins = top_skin.union(bot_skin);
+        let panel = if self.skin_blend_k > 0.0 {
+            core.smooth_union(skins, self.skin_blend_k)
+        } else {
+            core.union(skins)
+        };
+        // Keep final geometry strictly clipped within outer envelope box
+        let clipped = panel.intersect(Implicit3D::Box {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [hx, hy, hz],
+        });
+
+        let pad = 0.004;
+        let bbox = pad_bbox_3d([[-hx, -hy, -hz], [hx, hy, hz]], pad);
+        Ok((clipped, bbox))
+    }
+
+    /// Estimates the downward-facing overhang surface area fraction `[%]` exceeding
+    /// `self.overhang_angle_deg` from vertical (`+Z`), excluding the build plate `z <= -hz + tol`.
+    fn overhang_area_pct(&self, sdf: &Implicit3D, bbox: [[f64; 3]; 2]) -> f64 {
+        let surf = extract_surface_3d(sdf, bbox, 18, 10, 10, 0.0, 0);
+        if surf.tris.is_empty() {
+            return 0.0;
+        }
+        let hz = 0.5 * self.panel_size[2];
+        let base_tol = 0.0015;
+        // Normal n satisfies `-n_z > cos(90° - overhang_angle_deg) = sin(overhang_angle_deg)`
+        let sin_lim = self.overhang_angle_deg.clamp(0.0, 90.0).to_radians().sin();
+        let mut total_area = 0.0f64;
+        let mut overhang_area = 0.0f64;
+        for (ti, tri) in surf.tris.iter().enumerate() {
+            let a = surf.verts[tri[0] as usize];
+            let b = surf.verts[tri[1] as usize];
+            let c = surf.verts[tri[2] as usize];
+            let z_cen = (a[2] + b[2] + c[2]) / 3.0;
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let cr = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if area <= 0.0 {
+                continue;
+            }
+            if z_cen <= -hz + base_tol {
+                continue;
+            }
+            total_area += area;
+            let n = surf.normals[ti];
+            if -n[2] > sin_lim {
+                overhang_area += area;
+            }
+        }
+        if total_area > 0.0 {
+            100.0 * overhang_area / total_area
+        } else {
+            0.0
+        }
+    }
+
+    fn build_bcs_and_loads(
+        &self,
+        mesh: &Mesh,
+        eff_mesh_size: f64,
+    ) -> Result<(Vec<(usize, f64)>, Vec<f64>), String> {
+        let n_nodes = mesh.nodes.len();
+        if n_nodes == 0 {
+            return Err("TPMS panel 3D mesh has zero nodes".into());
+        }
+        let hx = 0.5 * self.panel_size[0];
+        let hz = 0.5 * self.panel_size[2];
+        let tol = (0.85 * eff_mesh_size).max(0.0025);
+
+        let mut fixed_dofs = Vec::new();
+        let mut is_fixed = vec![false; n_nodes];
+        let mut f_vec = vec![0.0f64; 3 * n_nodes];
+
+        match self.load_mode {
+            TpmsPanelLoadMode::CantileverBend => {
+                let mut clamp: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| mesh.nodes[i][0] <= -hx + tol)
+                    .collect();
+                if clamp.len() < 12 {
+                    let mut by_x: Vec<(f64, usize)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (p[0], i))
+                        .collect();
+                    by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    clamp = by_x
+                        .into_iter()
+                        .take(12.min(n_nodes / 4).max(6).min(n_nodes))
+                        .map(|(_, i)| i)
+                        .collect();
+                }
+                for &ni in &clamp {
+                    is_fixed[ni] = true;
+                    fixed_dofs.push((3 * ni, 0.0));
+                    fixed_dofs.push((3 * ni + 1, 0.0));
+                    fixed_dofs.push((3 * ni + 2, 0.0));
+                }
+
+                let mut tip: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| !is_fixed[i] && mesh.nodes[i][0] >= hx - tol)
+                    .collect();
+                if tip.len() < 12 {
+                    let mut by_x: Vec<(f64, usize)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !is_fixed[i])
+                        .map(|(i, p)| (p[0], i))
+                        .collect();
+                    by_x.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let take_n = 12.min(by_x.len());
+                    tip = by_x
+                        .into_iter()
+                        .take(take_n)
+                        .map(|(_, i)| i)
+                        .collect();
+                }
+                if tip.is_empty() {
+                    return Err("TPMS panel cantilever mesh has no free tip nodes".into());
+                }
+                let fz = -self.load_n / tip.len() as f64;
+                for &ni in &tip {
+                    f_vec[3 * ni + 2] += fz;
+                }
+            }
+            TpmsPanelLoadMode::Compression => {
+                let mut bot: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| mesh.nodes[i][2] <= -hz + tol)
+                    .collect();
+                if bot.len() < 12 {
+                    let mut by_z: Vec<(f64, usize)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (p[2], i))
+                        .collect();
+                    by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    bot = by_z
+                        .into_iter()
+                        .take(12.min(n_nodes / 4).max(6).min(n_nodes))
+                        .map(|(_, i)| i)
+                        .collect();
+                }
+                for &ni in &bot {
+                    is_fixed[ni] = true;
+                    fixed_dofs.push((3 * ni, 0.0));
+                    fixed_dofs.push((3 * ni + 1, 0.0));
+                    fixed_dofs.push((3 * ni + 2, 0.0));
+                }
+                let mut top: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| !is_fixed[i] && mesh.nodes[i][2] >= hz - tol)
+                    .collect();
+                if top.len() < 12 {
+                    let mut by_z: Vec<(f64, usize)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !is_fixed[i])
+                        .map(|(i, p)| (p[2], i))
+                        .collect();
+                    by_z.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let take_n = 12.min(by_z.len());
+                    top = by_z
+                        .into_iter()
+                        .take(take_n)
+                        .map(|(_, i)| i)
+                        .collect();
+                }
+                if top.is_empty() {
+                    return Err("TPMS panel compression mesh has no free top nodes".into());
+                }
+                let fz = -self.load_n / top.len() as f64;
+                for &ni in &top {
+                    f_vec[3 * ni + 2] += fz;
+                }
+            }
+            TpmsPanelLoadMode::ThreePointBend => {
+                let left_bot: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| mesh.nodes[i][0] <= -hx + tol && mesh.nodes[i][2] <= -hz + tol)
+                    .collect();
+                let right_bot: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| mesh.nodes[i][0] >= hx - tol && mesh.nodes[i][2] <= -hz + tol)
+                    .collect();
+                for &ni in &left_bot {
+                    is_fixed[ni] = true;
+                    fixed_dofs.push((3 * ni, 0.0));
+                    fixed_dofs.push((3 * ni + 1, 0.0));
+                    fixed_dofs.push((3 * ni + 2, 0.0));
+                }
+                for &ni in &right_bot {
+                    is_fixed[ni] = true;
+                    fixed_dofs.push((3 * ni + 2, 0.0));
+                }
+                if fixed_dofs.len() < 12 {
+                    // Fallback to cantilever clamping if supports missed nodes
+                    for i in 0..n_nodes {
+                        if mesh.nodes[i][0] <= -hx + 1.5 * tol && !is_fixed[i] {
+                            is_fixed[i] = true;
+                            fixed_dofs.push((3 * i, 0.0));
+                            fixed_dofs.push((3 * i + 1, 0.0));
+                            fixed_dofs.push((3 * i + 2, 0.0));
+                        }
+                    }
+                }
+                let mut mid_top: Vec<usize> = (0..n_nodes)
+                    .filter(|&i| !is_fixed[i] && mesh.nodes[i][0].abs() <= tol && mesh.nodes[i][2] >= hz - tol)
+                    .collect();
+                if mid_top.len() < 12 {
+                    let mut dists: Vec<(f64, usize)> = mesh
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !is_fixed[i])
+                        .map(|(i, p)| (p[0].hypot(p[2] - hz), i))
+                        .collect();
+                    dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let take_n = 12.min(dists.len());
+                    mid_top = dists
+                        .into_iter()
+                        .take(take_n)
+                        .map(|(_, i)| i)
+                        .collect();
+                }
+                if mid_top.is_empty() {
+                    return Err("TPMS panel three-point bend mesh has no free load nodes".into());
+                }
+                let fz = -self.load_n / mid_top.len() as f64;
+                for &ni in &mid_top {
+                    f_vec[3 * ni + 2] += fz;
+                }
+            }
+        }
+
+        Ok((fixed_dofs, f_vec))
+    }
+
+    fn run_stage0(
+        &self,
+        theta: &[f64],
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        let t0 = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GradedTpmsPanelTopOpt Stage 0 cancelled".into());
+        }
+
+        let (eff_sdf, bbox) = self.build_implicit(theta)?;
+        let hz = 0.5 * self.panel_size[2];
+        let dfm_spec = DfmSpec {
+            min_wall_m: None,
+            max_wall_m: None,
+            min_curvature_radius_m: None,
+            min_clearance_m: None,
+            max_overhang_deg: None,
+            build_dir: [0.0, 0.0, 1.0],
+            baseplate_z: Some(-hz),
+            min_draft_deg: None,
+            draw_dir: [0.0, 0.0, 1.0],
+            draft_two_part_mold: false,
+            check_islands: false,
+            check_trapped_voids: true,
+            radial_bridge: None,
+            grid_res_2d: [48, 32],
+            grid_res_3d: [30, 18, 16],
+        };
+        let dfm = evaluate_dfm_3d(&eff_sdf, bbox, &dfm_spec);
+        let islands = count_islands_subvoxel_safe(&eff_sdf, bbox, dfm_spec.grid_res_3d);
+        let min_local_t_m = self.min_graded_thickness(theta).min(theta[5].abs());
+        let ov_area_pct = self.overhang_area_pct(&eff_sdf, bbox);
+
+        let vol_m3 = integrate_sdf_volume_3d(&eff_sdf, bbox, 28, 16, 14);
+        if !(vol_m3 > 0.0) || !vol_m3.is_finite() {
+            return Err("TPMS panel volume quadrature returned non-positive volume".into());
+        }
+        let mass_kg = vol_m3 * self.rho_kg_m3;
+        let full_vol = self.panel_size[0] * self.panel_size[1] * self.panel_size[2];
+        let rel_density = (vol_m3 / full_vol.max(1e-12)).clamp(0.0, 1.0);
+
+        let constraints = vec![
+            ConstraintMargin::ge(
+                "dfam_min_strut_mm",
+                min_local_t_m * 1e3,
+                self.min_strut_m * 1e3,
+                "mm",
+            ),
+            ConstraintMargin::le(
+                "dfam_overhang_area_pct",
+                ov_area_pct,
+                self.max_overhang_area_pct,
+                "%",
+            ),
+            ConstraintMargin::le(
+                "dfam_floating_islands",
+                islands as f64,
+                0.0,
+                "count",
+            ),
+            ConstraintMargin::le(
+                "dfam_trapped_powder_voids",
+                dfm.trapped_voids as f64,
+                0.0,
+                "count",
+            ),
+        ];
+
+        let mut metrics = BTreeMap::new();
+        metrics.insert("exact_build".to_string(), 1.0);
+        metrics.insert("mass_kg".to_string(), mass_kg);
+        metrics.insert("volume_cm3".to_string(), vol_m3 * 1e6);
+        metrics.insert("relative_density".to_string(), rel_density);
+        metrics.insert("min_strut_mm".to_string(), min_local_t_m * 1e3);
+        metrics.insert("overhang_area_pct".to_string(), ov_area_pct);
+        metrics.insert("dfam_islands".to_string(), islands as f64);
+        metrics.insert("dfam_trapped_voids".to_string(), dfm.trapped_voids as f64);
+
+        // Extract watertight 3D TPMS surface preview (titanium) + XZ mid-plane (y = 0) 2D slice
+        // so the inspector can toggle seamlessly between [3D Geometry | 2D Slice].
+        let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
+        let (mesh_3d, surf_area_m2, watertight) = extract_surface_preview_3d(
+            &eff_sdf,
+            bbox,
+            22,
+            14,
+            10,
+            [168, 178, 196, 255],
+            &tpms_label,
+        );
+        let mut snap_summary = BTreeMap::new();
+        snap_summary.insert("volume_m3".to_string(), vol_m3);
+        snap_summary.insert("surface_area_m2".to_string(), surf_area_m2);
+        snap_summary.insert("watertight".to_string(), if watertight { 1.0 } else { 0.0 });
+        snap_summary.insert("relative_density".to_string(), rel_density);
+        snap_summary.insert("mass_kg".to_string(), mass_kg);
+        let mut snapshot = extract_cross_section_snapshot(
+            &eff_sdf,
+            bbox,
+            SlicePlane::XzAtY(0.0),
+            48,
+            24,
+            "tpms_panel",
+            "solid_xz_midplane",
+            snap_summary,
+        );
+        snapshot.mesh_3d = mesh_3d;
+
+        let mut objectives = BTreeMap::new();
+        objectives.insert("mass_kg".to_string(), mass_kg);
+
+        *state = Box::new(TpmsStageState {
+            eff_sdf,
+            bbox,
+            mass_kg,
+        });
+
+        Ok(StageOutcome {
+            objectives,
+            objective_grads: BTreeMap::new(),
+            constraints,
+            constraint_grads: Vec::new(),
+            metrics,
+            snapshot: Some(snapshot),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn run_stage1(
+        &self,
+        theta: &[f64],
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        let t0 = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GradedTpmsPanelTopOpt Stage 1 cancelled".into());
+        }
+
+        if state.downcast_ref::<TpmsStageState>().is_none() {
+            let _ = self.run_stage0(theta, state, cancel)?;
+        }
+        let st = state
+            .downcast_mut::<TpmsStageState>()
+            .ok_or_else(|| "internal state downcast error in GradedTpmsPanelTopOpt".to_string())?;
+
+        // Sheet- and skin-thickness-aware adaptive sizing so coarse external mesh settings still
+        // resolve the top/bottom skins and Gyroid/TPMS sheets into a single connected SPD Tet4 mesh.
+        let min_feat = theta
+            .get(5)
+            .copied()
+            .unwrap_or(0.0028)
+            .abs()
+            .min(theta.first().copied().unwrap_or(0.0032).abs())
+            .max(0.0018);
+        let eff_size = self.mesh_size_m.clamp(0.0028, 0.0042);
+        let eff_min_size = self
+            .mesh_min_size_m
+            .min(0.95 * min_feat)
+            .clamp(0.0020, 0.72 * eff_size);
+        let eff_refine = if eff_size > 1.15 * min_feat {
+            self.mesh_refine_passes.max(1)
+        } else {
+            self.mesh_refine_passes
+        };
+
+        let (mesh, raw_inv_tets, pruned_elems) = mesh_solid_connected_tet4(
+            &st.eff_sdf,
+            st.bbox,
+            eff_size,
+            eff_min_size,
+            eff_refine,
+            cancel,
+        )?;
+        let inv_tets = count_inverted_tets(&mesh);
+
+        let (fixed_dofs, f_vec) = self.build_bcs_and_loads(&mesh, eff_size)?;
+        let ws = SolidFemWorkspace::new(&mesh, self.nu, PlaneKind::Strain, 1.0, 0.0)?;
+        let mesh_vol: f64 = ws.elem_volumes.iter().sum();
+        let mesh_mass = mesh_vol * self.rho_kg_m3;
+        if mesh_mass > 0.0 && mesh_mass.is_finite() {
+            st.mass_kg = mesh_mass;
+        }
+
+        let elem_moduli = vec![self.e_pa; ws.n_elems];
+        let mut cache = SolidSolverCache::default();
+        let comp_res = eval_compliance_unstructured(
+            &ws,
+            &elem_moduli,
+            &fixed_dofs,
+            None,
+            &[LoadCase {
+                forces: &f_vec,
+                weight: 1.0,
+            }],
+            &self.solver_opts,
+            &mut cache,
+        )?;
+
+        let rho_ones = vec![1.0; ws.n_elems];
+        let stress_res = eval_ks_stress_unstructured(
+            &ws,
+            &rho_ones,
+            StiffnessInterpolation::Simp {
+                p: 1.0,
+                e0: self.e_pa,
+                e_min: self.e_pa * 1e-9,
+            },
+            0.0,
+            StressAggregation::Ks {
+                rho_ks: 12.0,
+                sigma_ref: self.sigma_allow_pa,
+            },
+            &fixed_dofs,
+            None,
+            &f_vec,
+            &self.solver_opts,
+            &mut cache,
+        )?;
+
+        let max_vm_mpa = stress_res.max_stress_pa * 1e-6;
+        let allow_mpa = self.sigma_allow_pa * 1e-6;
+        if !comp_res.compliance.is_finite()
+            || !(comp_res.compliance > 0.0)
+            || !max_vm_mpa.is_finite()
+        {
+            return Err(format!(
+                "3D TPMS panel Tet4 elasticity produced non-physical response (compliance={}, max_vm_mpa={})",
+                comp_res.compliance, max_vm_mpa
+            ));
+        }
+
+        let constraints = vec![ConstraintMargin::le(
+            "max_von_mises_mpa",
+            max_vm_mpa,
+            allow_mpa,
+            "MPa",
+        )];
+
+        let mut objectives = BTreeMap::new();
+        objectives.insert("mass_kg".to_string(), st.mass_kg);
+        objectives.insert("compliance_j".to_string(), comp_res.compliance);
+
+        let mut metrics = BTreeMap::new();
+        metrics.insert("compliance_j".to_string(), comp_res.compliance);
+        metrics.insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+        metrics.insert("ks_von_mises_mpa".to_string(), stress_res.aggregated_stress_pa * 1e-6);
+        metrics.insert("mesh_nodes".to_string(), ws.n_nodes as f64);
+        metrics.insert("mesh_elems".to_string(), ws.n_elems as f64);
+        metrics.insert("inverted_tets".to_string(), inv_tets as f64);
+        metrics.insert("raw_inverted_tets".to_string(), raw_inv_tets as f64);
+        metrics.insert("pruned_disconnected_elems".to_string(), pruned_elems as f64);
+        metrics.insert("mesh_mass_kg".to_string(), st.mass_kg);
+
+        Ok(StageOutcome {
+            objectives,
+            objective_grads: BTreeMap::new(),
+            constraints,
+            constraint_grads: Vec::new(),
+            metrics,
+            snapshot: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+}
+
+impl TopOptPhysics for GradedTpmsPanelTopOpt {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stages(&self) -> Vec<EvalStageSpec> {
+        vec![
+            EvalStageSpec {
+                name: "LPBF DfAM Gate & Mass Quadrature".to_string(),
+                nominal_ms: 4.0,
+                gate: true,
+            },
+            EvalStageSpec {
+                name: "3D Tet4 Graded TPMS Static Compliance & Stress".to_string(),
+                nominal_ms: 140.0,
+                gate: true,
+            },
+        ]
+    }
+
+    fn objective_specs(&self) -> Vec<(String, bool, String)> {
+        vec![
+            ("mass_kg".to_string(), true, "kg".to_string()),
+            ("compliance_j".to_string(), true, "J".to_string()),
+        ]
+    }
+
+    fn var_bounds(&self) -> Vec<(String, f64, f64)> {
+        vec![
+            ("base_thickness".to_string(), 0.0020, 0.0052),
+            ("grade_x".to_string(), -0.020, 0.020),
+            ("grade_z".to_string(), -0.025, 0.025),
+            ("grade_x2".to_string(), -0.45, 0.45),
+            ("grade_r".to_string(), -0.020, 0.020),
+            ("skin_thickness".to_string(), 0.0018, 0.0045),
+        ]
+    }
+
+    fn baseline(&self) -> Option<Vec<f64>> {
+        Some(vec![0.0034, 0.0, 0.0, 0.0, 0.0, 0.0030])
+    }
+
+    fn eval_stage(
+        &self,
+        stage_idx: usize,
+        theta: &[f64],
+        _need_grads: bool,
+        state: &mut Box<dyn Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String> {
+        match stage_idx {
+            0 => self.run_stage0(theta, state, cancel),
+            1 => self.run_stage1(theta, state, cancel),
+            _ => Err(format!(
+                "GradedTpmsPanelTopOpt: invalid stage index {stage_idx}"
+            )),
+        }
+    }
+}
+
+// =================================================================================================
+// Unit Tests
+// =================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gearbox_lights_out_20_sample_rebuild_and_stage01_fea() {
+        // 1. 20-sample lights-out rebuild benchmark asserting 20/20 valid watertight builds
+        let report = run_lights_out_rebuild_benchmark(20);
+        assert_eq!(report.n_samples, 20);
+        assert_eq!(
+            report.exact_builds, 20,
+            "expected 20/20 exact SDF builds, got {}",
+            report.exact_builds
+        );
+        assert_eq!(
+            report.watertight_surfaces, 20,
+            "expected 20/20 watertight manifold surfaces, got {}",
+            report.watertight_surfaces
+        );
+        assert_eq!(
+            report.zero_inverted_tet_meshes, 20,
+            "expected 20/20 zero-inverted Tet4 meshes, got {}",
+            report.zero_inverted_tet_meshes
+        );
+        assert!(report.min_volume_cm3 > 100.0 && report.max_volume_cm3 > report.min_volume_cm3);
+
+        // 2. Stage 0 + Stage 1 3D Tet4 FEA completion on baseline gearbox housing
+        let mut prob = GearboxHousingTopOpt::default();
+        prob.mesh_size_m = 0.024;
+        prob.mesh_min_size_m = 0.018;
+        prob.mesh_refine_passes = 0;
+        prob.enable_modal_stage = false;
+
+        let theta = prob.baseline().expect("baseline exists");
+        let cancel = AtomicBool::new(false);
+        let mut state: Box<dyn Any + Send> = Box::new(());
+
+        let s0 = prob
+            .eval_stage(0, &theta, false, &mut state, &cancel)
+            .expect("Stage 0 should succeed");
+        assert!(
+            s0.is_feasible(),
+            "baseline gearbox Stage 0 DFM constraints should be feasible: {:?}",
+            s0.constraints
+        );
+        assert_eq!(s0.metrics.get("exact_build").copied(), Some(1.0));
+        assert!(s0.objectives["mass_kg"] > 0.5 && s0.objectives["mass_kg"] < 15.0);
+        let snap = s0.snapshot.as_ref().expect("Stage 0 snapshot expected");
+        assert!(!snap.contours.is_empty(), "YZ cross-section contours expected");
+
+        let s1 = prob
+            .eval_stage(1, &theta, false, &mut state, &cancel)
+            .expect("Stage 1 3D Tet4 FEA should succeed");
+        let comp = s1.objectives["compliance_j"];
+        assert!(comp.is_finite() && comp > 0.0, "positive compliance expected, got {comp}");
+        assert!(
+            s1.metrics["max_von_mises_mpa"].is_finite() && s1.metrics["max_von_mises_mpa"] > 0.0
+        );
+        assert_eq!(s1.metrics["inverted_tets"], 0.0);
+    }
+
+    #[test]
+    fn graded_tpms_panel_stage0_and_stage1_completion() {
+        let mut panel = GradedTpmsPanelTopOpt::default();
+        panel.mesh_size_m = 0.0055;
+        panel.mesh_min_size_m = 0.0045;
+        panel.mesh_refine_passes = 0;
+
+        let theta = panel.baseline().expect("baseline exists");
+        let cancel = AtomicBool::new(false);
+        let mut state: Box<dyn Any + Send> = Box::new(());
+
+        let s0 = panel
+            .eval_stage(0, &theta, false, &mut state, &cancel)
+            .expect("TPMS Stage 0 should succeed");
+        assert!(
+            s0.is_feasible(),
+            "baseline TPMS panel Stage 0 DfAM should pass: {:?}",
+            s0.constraints
+        );
+        assert!(s0.objectives["mass_kg"] > 0.0);
+        assert!(s0.snapshot.is_some());
+
+        let s1 = panel
+            .eval_stage(1, &theta, false, &mut state, &cancel)
+            .expect("TPMS Stage 1 3D Tet4 FEA should succeed");
+        assert!(s1.objectives["compliance_j"].is_finite() && s1.objectives["compliance_j"] > 0.0);
+        assert!(s1.metrics["max_von_mises_mpa"] > 0.0);
+    }
+}

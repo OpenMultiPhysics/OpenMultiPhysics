@@ -1,4 +1,4 @@
-//! E7a: swept meshing. A Quad4 / Tri3 profile mesh swept along a line, a revolution, a polyline or
+//! Swept meshing. A Quad4 / Tri3 profile mesh swept along a line, a revolution, a polyline or
 //! towards a target surface gives hexahedra / tetrahedra of the exact volume of the swept body
 //! (translation, linear target) or of the straight-sided cells (revolution: the sum of
 //! 1/2 (r_out^2 - r_in^2) sin(dtheta) h per cell, which tends to Pappus' A r_c theta).

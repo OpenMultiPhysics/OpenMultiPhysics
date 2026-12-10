@@ -42,7 +42,6 @@ use crate::validate::Issue;
 pub const MORPHS: &[&str] = &["None", "Bump on the bottom wall"];
 const BUMP: &[&str] = &["Bump on the bottom wall"];
 const CHANNEL: &[&str] = &["Channel"];
-const TRUE: &[&str] = &["true"];
 /// Attribute keys of the shape parameters (a, x₀, w).
 pub const SHAPE_KEYS: [&str; 3] = ["bump_h", "bump_x0", "bump_w"];
 /// Objectives of the adjoint: (metric name, unit).

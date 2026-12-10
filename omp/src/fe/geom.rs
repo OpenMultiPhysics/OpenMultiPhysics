@@ -1095,6 +1095,17 @@ impl Solid {
             _ => None,
         }
     }
+
+    /// If this solid is a single oriented box, returns `(center, half_extents, world_to_local_rot)`.
+    pub fn single_oriented_box(&self) -> Option<(V3, V3, [[f64; 3]; 3])> {
+        if self.items.len() == 1
+            && let (BoolOp::Union, Prim3::Box { c, h, r }) = &self.items[0]
+        {
+            Some((*c, *h, *r))
+        } else {
+            None
+        }
+    }
 }
 
 pub fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {

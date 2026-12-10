@@ -1113,6 +1113,10 @@ fn momentum_system(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec
     if set.turbulence == Turbulence::ReynoldsStress {
         turb::rsm_momentum(mesh, f, aux, &aux.sym_face, gu, &mut b);
     }
+    // GEKO corner secondary flow (QCR2000, Spalart 2000): explicit ∇·τ^NL stress divergence
+    if set.turbulence == Turbulence::Geko && set.turb.geko.c_corner > 0.0 {
+        turb::geko_qcr_momentum(mesh, f, aux, &aux.sym_face, gu, set.turb.geko.c_corner, &mut b);
+    }
     (a, b)
 }
 

@@ -38,7 +38,7 @@ fn find_partition_targets(asset: &GeometryAsset) -> &[u32] {
 
 #[test]
 fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
-    let mut p = B::new("GeomSubModel", "").p;
+    let p = B::new("GeomSubModel", "").p;
     let prof_asset = GeometryAsset {
         id: 1,
         name: "SubProfile2D".into(),

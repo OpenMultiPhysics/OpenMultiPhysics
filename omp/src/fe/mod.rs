@@ -20,6 +20,7 @@ pub mod cache;
 pub mod deck;
 pub mod electro;
 pub mod geom;
+pub mod implicit_mesh;
 pub mod inflation;
 pub mod io;
 pub mod mesh1d;

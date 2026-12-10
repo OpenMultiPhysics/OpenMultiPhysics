@@ -1,0 +1,319 @@
+//! General-purpose Implicit & Multi-Physics Topology Optimization Platform (`omp::topopt`).
+//!
+//! Unifies four complementary topology parametrizations under one cascaded feasibility-first
+//! evaluation and optimization pipeline:
+//!
+//! * **Mode A — Implicit Parametric & Moving Morphable Components / Voids (MMC/MMV):**
+//!   low-to-medium dimensional ($d = 5\text{–}60$) smooth implicit SDF primitives (`crate::geom::implicit`)
+//!   with $C^2$ fillet-by-construction booleans (`smin`/`smax`), ideal for AI/surrogate multi-objective
+//!   search and crisp manufacturable features (electric-motor flux barriers, cast gearbox ribs, cooling
+//!   channels, discrete inserts/magnets).
+//! * **Mode B — Implicit Spectral / B-Spline / RBF Level-Set Fields:**
+//!   free-form scalar fields $\phi(\mathbf{x}) = \sum_j c_j \psi_j(\mathbf{x})$ ($d = 20\text{–}200$)
+//!   allowing arbitrary hole nucleation, merging, and splitting.
+//! * **Mode C — Continuum Multi-Material Density Fields (SIMP / RAMP + Helmholtz + Heaviside):**
+//!   element-wise density fields ($d = 10^3\text{–}10^5$) driven by exact discrete adjoints and
+//!   generalized multi-constraint MMA / GCMMA ([`mma`]) with optional Langelaar AM overhang and
+//!   draw-direction manufacturing filters.
+//! * **Mode D — Spatially Graded Implicit Lattices & TPMS Infill:**
+//!   Gyroid, Schwarz-P, Diamond, and Lidinoid cellular fields with spatially graded wall thickness.
+//!
+//! # Architecture
+//!
+//! * [`mma`] — generalized multi-constraint MMA / GCMMA, unstructured 2D/3D cone & Helmholtz PDE
+//!   filters, smoothed Heaviside & 3-field robust projections, Langelaar AM overhang filter,
+//!   draw-direction filter, and multi-physics material interpolation laws.
+//! * [`eval_solid`] — unstructured 2D (`Tri3`/`Tri6`) & 3D (`Tet4`/`Tet10`) elasticity and thermal
+//!   conduction on `fe::Mesh` with discrete adjoints (compliance, `qp`-relaxed KS/$P$-norm von Mises
+//!   stress, compliant mechanisms, RAMP modal frequencies, static $k=0$ cyclic symmetry + centrifugal
+//!   overspeed stress with no-tension radial magnet load transfer, thermo-elasticity, Cholesky/AMG-PCG).
+
+pub mod comps;
+pub mod eval_assembly;
+pub mod eval_fluid_cht;
+pub mod eval_motor;
+pub mod eval_solid;
+pub mod eval_wave;
+pub mod mma;
+pub mod orchestrator;
+
+pub use eval_assembly::{
+    GearboxHousingTopOpt, GradedTpmsPanelTopOpt, RebuildBenchmarkReport, TpmsPanelLoadMode,
+    run_lights_out_rebuild_benchmark,
+};
+pub use eval_fluid_cht::{
+    ChannelParametrization, FlowBoundaryBc, FluidChtEval, FluidChtObjective, FluidChtProblem,
+    FluidChtResult, FluidChtSolverCache, FluidChtSolverOptions, FluidChtTopOptConfig,
+    ImplicitChannelChtPhysics, ThermalBoundaryBc, ThermalConductivityLaw, eval_fluid_cht,
+    eval_fluid_cht_all_sensitivities, solve_fluid_cht_topopt,
+};
+pub use eval_motor::{
+    BoreBcKind, CachedStatorMotorHarness, HairpinSpec, MagAdjointConfig, MagAdjointObjective,
+    MagAdjointResult, MotorHarnessOptions, MotorHighFidelityReport, MotorParamMode,
+    MotorTopOptSpec, ReluctivityInterpolation, RotorDfmSpec, WltcRopEval, WltcRopPoint,
+    compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint, eval_wltc_rop_from_drive,
+    eval_wltc_rop_from_map, maxwell_stress_band_normals,
+};
+pub use eval_solid::{
+    ComplianceResult, ConductivityInterpolation, CyclicStaticReduction,
+    DEFAULT_CHOLESKY_MAX_FREE_DOFS, LinearSolveSummary, LoadCase, MagnetLoadModel,
+    MagnetMaterialSpec, MassInterpolation, MechanismEvalResult, ModalEvalResult, PortSpring,
+    RobinFace, RotorMaterialSpec, RotorStressConfig, RotorStressResult, ShaftBoreBc,
+    SolidFemWorkspace, SolidLinearSolver, SolidSolverCache, SolidSolverOptions,
+    StiffnessInterpolation, StressAggregation, StressEvalResult, ThermalEvalResult,
+    ThermoElasticEvalResult, ThermoElasticObjective, eval_compliance_density,
+    eval_compliance_unstructured, eval_compliant_mechanism_unstructured,
+    eval_ks_stress_unstructured, eval_modal_unstructured, eval_thermal_conduction_unstructured,
+    eval_thermo_elastic_unstructured, pair_sector_nodes, pair_sector_nodes_at_angle,
+    solve_rotor_centrifugal_stress,
+};
+pub use eval_wave::{
+    AcousticBoundaryConfig, AcousticFreqSample, AcousticFreqSpec, AcousticMaterialLaw,
+    AcousticMufflerImplicitPhysics, AcousticObjective, AcousticObjectiveEval, AcousticTopOptProblem,
+    AcousticTopOptResult, ImplicitWaveParametrization, MultiFreqAggregation, RfFixedRegion,
+    RfFreqSample, RfFreqSpec, RfFreqTarget, RfObjectiveEval, RfPort2Placement, RfSingleFreqEval,
+    RfTopOptProblem, RfTopOptResult, RfWaveguideImplicitPhysics, SparseComplexCache,
+    WaveFilterKind, WaveOptimizerConfig, eval_acoustic_objective, eval_complex_wirtinger_adjoint,
+    eval_rf_objective, eval_rf_single_frequency, solve_acoustic_topopt, solve_rf_topopt,
+    wirtinger_elem_sensitivity,
+};
+pub use mma::{
+    BetaSchedule, BuildDirection, ConeFilter, DensityFilter, DrawDirectionFilter, DrawMode,
+    HeavisideProjection, LangelaarAmFilter, MaterialLaw, MmaConfig, MmaSolver, RobustTriplet,
+    UnstructuredHelmholtzFilter, mesh_centroids_and_volumes,
+};
+pub use orchestrator::{
+    ToleranceUqReport, TopOptCandidate, TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult,
+    run_topopt_study,
+};
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+/// Topology parametrization mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TopOptMode {
+    /// Mode A: Implicit parametric & Moving Morphable Components / Voids (MMC/MMV).
+    #[default]
+    ImplicitMmv,
+    /// Mode B: Free-form B-spline / RBF / spectral implicit level-set field.
+    ImplicitLevelSet,
+    /// Mode C: Continuum element-wise SIMP / RAMP density field with MMA/GCMMA.
+    ContinuumSimp,
+    /// Mode D: Spatially graded implicit TPMS cellular lattice.
+    GradedTpms,
+}
+
+/// Descriptor for one stage in a cost-ordered feasibility cascade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvalStageSpec {
+    pub name: String,
+    /// Nominal relative cost weight (used for profiling & telemetry).
+    pub nominal_ms: f64,
+    /// If true, violating any constraint emitted by this stage short-circuits later stages.
+    pub gate: bool,
+}
+
+/// Named scalar constraint evaluation (`value <= 0.0` means feasible; `> 0.0` is violation).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintMargin {
+    pub name: String,
+    /// Signed violation `g(x)` (`<= 0` feasible, `> 0` violated).
+    pub violation: f64,
+    /// Measured physical value (for UI / telemetry).
+    pub measured: f64,
+    /// Limit value (for UI / telemetry).
+    pub limit: f64,
+    pub unit: String,
+}
+
+impl ConstraintMargin {
+    pub fn le(name: impl Into<String>, measured: f64, limit: f64, unit: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            violation: measured - limit,
+            measured,
+            limit,
+            unit: unit.into(),
+        }
+    }
+
+    pub fn ge(name: impl Into<String>, measured: f64, limit: f64, unit: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            violation: limit - measured,
+            measured,
+            limit,
+            unit: unit.into(),
+        }
+    }
+
+    pub fn is_feasible(&self) -> bool {
+        self.violation <= 0.0
+    }
+}
+
+/// Compact 2D polyline contour stored in a [`TopologySnapshot`] for fast UI morph rendering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContourPoly {
+    pub region: String,
+    pub closed: bool,
+    pub pts: Vec<[f64; 2]>,
+}
+
+/// Compact 3D triangle surface mesh stored in a [`TopologySnapshot`] for interactive 3D orbit viewing & STL export.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMeshPreview {
+    /// Vertex positions in SI meters `[x, y, z]`.
+    pub verts: Vec<[f32; 3]>,
+    /// Outward-oriented triangle indices `[i0, i1, i2]`.
+    pub tris: Vec<[u32; 3]>,
+    /// Display RGBA color `[r, g, b, a]`.
+    pub color: [u8; 4],
+    pub label: String,
+}
+
+/// Compact lightweight visual & diagnostic snapshot of an evaluated topology candidate.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TopologySnapshot {
+    /// Spatial bounding box `([xmin, ymin], [xmax, ymax])` [m] for 2D preview rendering.
+    pub bbox_2d: ([f64; 2], [f64; 2]),
+    /// Optional 2D coarse scalar/density preview grid (`nx * ny`, row-major).
+    pub grid_nx: usize,
+    pub grid_ny: usize,
+    /// Primary scalar field (e.g. physical density `x_phys`, material label, or SDF).
+    pub primary_field: Vec<f64>,
+    pub primary_label: String,
+    /// Optional secondary physics overlay grid (e.g. von Mises stress [MPa], |B| [T], T [K], |u|).
+    pub overlay_fields: BTreeMap<String, Vec<f64>>,
+    /// Extracted smooth 2D region contours (e.g. rotor iron, magnets, air pockets).
+    pub contours: Vec<ContourPoly>,
+    /// Optional 3D summary metrics (`volume_m3`, `surface_area_m2`, `watertight`).
+    pub summary_metrics: BTreeMap<String, f64>,
+    /// Optional 3D watertight surface mesh preview for 3D topology optimization studies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_3d: Option<SurfaceMeshPreview>,
+}
+
+/// Extracts smooth 2D iso-contours (`rho >= iso` solid) from a cell-centered 2D scalar grid
+/// stored in column-major (`ix * ny + iy`) order using Marching Squares on
+/// [`crate::geom::implicit::Implicit2D::DensityGrid2D`] with light non-shrinking Taubin smoothing.
+///
+/// The grid spans `bbox = ([xmin, ymin], [xmax, ymax])` [m] with cell sizes
+/// `dx = (xmax - xmin) / nx` and `dy = (ymax - ymin) / ny`.
+pub fn extract_density_contours_2d(
+    bbox: ([f64; 2], [f64; 2]),
+    nx: usize,
+    ny: usize,
+    rho_col_major: &[f64],
+    iso: f64,
+    region: &str,
+) -> Vec<ContourPoly> {
+    if nx < 2 || ny < 2 || rho_col_major.len() < nx * ny {
+        return Vec::new();
+    }
+    let dx = (bbox.1[0] - bbox.0[0]) / nx as f64;
+    let dy = (bbox.1[1] - bbox.0[1]) / ny as f64;
+    if !(dx.is_finite() && dy.is_finite() && dx > 1e-15 && dy > 1e-15) {
+        return Vec::new();
+    }
+    let iso_sdf = crate::geom::implicit::Implicit2D::DensityGrid2D {
+        origin: [bbox.0[0] + 0.5 * dx, bbox.0[1] + 0.5 * dy],
+        dx,
+        dy,
+        nx,
+        ny,
+        rho: rho_col_major[..nx * ny].to_vec(),
+        iso,
+    };
+    let ms_nx = (nx * 2).clamp(8, 128);
+    let ms_ny = (ny * 2).clamp(8, 128);
+    let raw = crate::geom::export_implicit::extract_contours_2d(
+        &iso_sdf,
+        [bbox.0, bbox.1],
+        ms_nx,
+        ms_ny,
+        0.0,
+        0,
+    );
+    raw.into_iter()
+        .map(|mut c| {
+            if c.points.len() >= 4 {
+                crate::geom::export_implicit::smooth_contour_taubin(&mut c, 2, 0.30, -0.31);
+                for pt in &mut c.points {
+                    pt[0] = pt[0].clamp(bbox.0[0], bbox.1[0]);
+                    pt[1] = pt[1].clamp(bbox.0[1], bbox.1[1]);
+                }
+            }
+            ContourPoly {
+                region: region.to_string(),
+                closed: c.closed,
+                pts: c.points,
+            }
+        })
+        .collect()
+}
+
+/// Result emitted by one stage of a [`TopOptPhysics`] evaluator.
+#[derive(Clone, Debug, Default)]
+pub struct StageOutcome {
+    /// Partial or complete objective values accumulated by this stage (keyed by objective name).
+    pub objectives: BTreeMap<String, f64>,
+    /// Optional exact objective gradients `d(obj)/d(theta)` keyed by objective name.
+    pub objective_grads: BTreeMap<String, Vec<f64>>,
+    /// Constraints checked at this stage (`violation <= 0` feasible).
+    pub constraints: Vec<ConstraintMargin>,
+    /// Optional exact constraint gradients `d(violation)/d(theta)` aligned with `constraints`.
+    pub constraint_grads: Vec<Option<Vec<f64>>>,
+    /// Extra scalar diagnostics (e.g. `max_von_mises_mpa`, `min_demag_margin_pct`, `wltc_eff_pct`).
+    pub metrics: BTreeMap<String, f64>,
+    /// Optional visual topology snapshot updated at this stage.
+    pub snapshot: Option<TopologySnapshot>,
+    /// Wall-clock duration of this stage [ms].
+    pub elapsed_ms: f64,
+}
+
+impl StageOutcome {
+    pub fn max_violation(&self) -> f64 {
+        self.constraints
+            .iter()
+            .map(|c| c.violation)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    pub fn is_feasible(&self) -> bool {
+        self.constraints.iter().all(ConstraintMargin::is_feasible)
+    }
+}
+
+/// Pluggable multi-physics evaluator interface consumed by the cascaded topology optimizer.
+pub trait TopOptPhysics: Send + Sync {
+    /// Human-readable name of this physics problem.
+    fn name(&self) -> &str;
+
+    /// Ordered cascade stages (cheapest gate first, most expensive coupled solve last).
+    fn stages(&self) -> Vec<EvalStageSpec>;
+
+    /// Objective names & directions (`true` = minimize, `false` = maximize).
+    fn objective_specs(&self) -> Vec<(String, bool, String)>;
+
+    /// Design variable names and physical `[lo, hi]` bounds.
+    fn var_bounds(&self) -> Vec<(String, f64, f64)>;
+
+    /// Optional baseline/initial design vector (e.g. reference motor or housing).
+    fn baseline(&self) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// Evaluates stage `stage_idx` for design vector `theta`, optionally reusing per-candidate state
+    /// stored in `cache_slot` across stages (e.g. passing a conforming mesh from Stage 0 -> 1 -> 2).
+    fn eval_stage(
+        &self,
+        stage_idx: usize,
+        theta: &[f64],
+        need_grads: bool,
+        state: &mut Box<dyn std::any::Any + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<StageOutcome, String>;
+}

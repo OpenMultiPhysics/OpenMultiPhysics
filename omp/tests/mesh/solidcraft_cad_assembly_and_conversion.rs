@@ -1,15 +1,17 @@
-//! E9 SolidCraft embedded CAD submodule validation tests.
+//! SolidCraft embedded CAD submodule validation tests.
 //!
 //! Verifies:
 //! 1. Real `solidcore` NURBS/B-rep parametric evaluation, exact analytical volume/area/inertia,
 //!    live parametric rebuild (`parameters.change`), and undo/redo.
 //! 2. Native STEP AP214/AP242 export & re-import round-trip via `solidcore-step`, and persistent
 //!    `GeomSelector::CadFace` interface generation on `GeometryAsset`.
-//! 3. End-to-end `CaseSetup` geometric parameter sweep -> E1 unified material density -> SolidCraft
-//!    joint migration (Grübler DOF M = 1) -> G4 simulation prep -> `convert_assembly_to_project` ->
-//!    live Chrono multibody transient run matching compound-pendulum physical swing.
+//! 3. End-to-end `CaseSetup` geometric parameter sweep -> unified material density -> SolidCraft
+//!    joint migration (Grübler DOF M = 1) -> simulation prep -> `convert_assembly_to_project` ->
+//!    live Chrono multibody transient run matching compound-pendulum oscillation period
+//!    T(π/2) = 2π·√(I₀/(m·g·d))·(2/π)·K(sin(π/4)).
 //! 4. MCP `cad_brep_command` end-to-end execution.
 
+use crate::common::{period, rel};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use omp::geom::solidcraft_bridge::{
     apply_casesetup_to_solidcraft, body_to_evaluated_solid, body_to_geometry_asset,
@@ -18,7 +20,7 @@ use omp::geom::solidcraft_bridge::{
 };
 use omp::materials::find_builtin_material;
 use omp::mcp::tools::{Local, call_tool};
-use omp::model::{Case, Project, StudyKind};
+use omp::model::{Case, Integrator, Project, StudyKind};
 use omp::run::run_case;
 use omp::validate::validate;
 use std::sync::Arc;
@@ -143,12 +145,12 @@ fn solidcraft_step_roundtrip_and_persistent_geometry_asset() {
     );
     assert!(
         asset.regions.iter().any(|r| r.name == "steel_s355"),
-        "expected E1 material region tag"
+        "expected material region tag"
     );
 }
 
 #[test]
-fn solidcraft_casesetup_e1_materials_mate_migration_and_chrono_run() {
+fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     let mut host = SolidCraftHost::new("PendulumTest");
     host.add_parameter("bar_len", "400 mm", "mm", "Bar length").expect("param");
     host.execute(
@@ -164,7 +166,7 @@ fn solidcraft_casesetup_e1_materials_mate_migration_and_chrono_run() {
     )
     .expect("box");
 
-    // G4 Simulation Prep on SolidCraft B-rep solid
+    // Simulation prep on SolidCraft B-rep solid
     let body0 = host.bodies_si().remove(0);
     let eval_solid = body_to_evaluated_solid(&body0);
     let (_healed, hrep) = heal_mesh(&eval_solid, 1e-6);
@@ -233,6 +235,7 @@ fn solidcraft_casesetup_e1_materials_mate_migration_and_chrono_run() {
         .iter()
         .find(|c| c.kind == "body")
         .expect("converted body component");
+    let body_name = body_comp.name.clone();
     let mass_val = match body_comp.params.get("mass") {
         Some(omp::model::Value::Num(m)) => *m,
         other => panic!("unexpected mass param: {other:?}"),
@@ -243,9 +246,10 @@ fn solidcraft_casesetup_e1_materials_mate_migration_and_chrono_run() {
     );
 
     project.study.kind = StudyKind::Transient;
-    project.study.t_end = 1.5;
-    project.study.dt = 2.0e-3;
-    project.study.out_dt = 1.0e-2;
+    project.study.integrator = Integrator::Hht;
+    project.study.t_end = 3.0;
+    project.study.dt = 1.0e-3;
+    project.study.out_dt = 2.0e-3;
     project.study.gravity = [0.0, -9.81, 0.0];
 
     let issues = validate(&project);
@@ -256,19 +260,36 @@ fn solidcraft_casesetup_e1_materials_mate_migration_and_chrono_run() {
     let res = run_case(&project, 0, &cancel, &mut |_| {});
     assert!(res.error.is_none(), "Chrono run of converted SolidCraft pendulum failed: {:?}", res.error);
     assert!(res.time.len() > 50, "expected transient output samples");
-    let yaw_idx = res
+    let wz_idx = res
         .channels
         .iter()
-        .position(|c| c.name.ends_with("orientation yaw (Z)"))
-        .or_else(|| res.channels.iter().position(|c| c.name.ends_with("position y")))
-        .expect("arm orientation yaw (Z) or position y channel");
-    let vals = &res.data[yaw_idx];
-    let span = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-        - vals.iter().copied().fold(f64::INFINITY, f64::min);
+        .position(|c| c.comp == body_name && c.name == "angular velocity z")
+        .expect("arm angular velocity z channel");
+    let wz = &res.data[wz_idx];
+    // Compound pendulum released horizontally (θ₀ = π/2) about z-axis pivot at x = 0:
+    // I₀ / m = (L² + W²)/12 + d² with L = 0.40 m, W = 0.04 m, d = 0.20 m.
+    // Energy conservation gives peak angular speed ω_max = √(2·g·d / (I₀ / m)).
+    // Small-angle period T₀ = 2π·√(I₀ / (m·g·d)); exact large-angle period T(π/2) = T₀·(2/π)·K(sin(π/4))
+    // evaluated via the arithmetic-geometric mean (AGM).
+    let (bar_l, bar_w, d_com, g) = (0.40f64, 0.04f64, 0.20f64, 9.81f64);
+    let io_over_m = (bar_l * bar_l + bar_w * bar_w) / 12.0 + d_com * d_com;
+    let w_peak = wz.iter().copied().map(f64::abs).fold(0.0f64, f64::max);
+    let w_exact = (2.0 * g * d_com / io_over_m).sqrt();
     assert!(
-        span > 0.1,
-        "pendulum should swing significantly under gravity, got span = {span:.4} on channel '{}'",
-        res.channels[yaw_idx].name
+        rel(w_peak, w_exact) < 0.02,
+        "compound pendulum peak angular speed {w_peak:.4} rad/s vs exact {w_exact:.4} rad/s"
+    );
+    let t0 = 2.0 * std::f64::consts::PI * (io_over_m / (g * d_com)).sqrt();
+    let (mut agm_a, mut agm_b) = (1.0f64, std::f64::consts::FRAC_PI_4.cos());
+    for _ in 0..20 {
+        (agm_a, agm_b) = (0.5 * (agm_a + agm_b), (agm_a * agm_b).sqrt());
+    }
+    let t_exact = t0 / agm_a; // (2/π)·K(k) = 1 / AGM(1, sqrt(1 − k²))
+    let t_num = period(&res.time, wz, 0.0);
+    assert!(
+        rel(t_num, t_exact) < 0.02,
+        "compound pendulum period {t_num:.5} s vs exact {t_exact:.5} s (T₀ = {t0:.5} s, {:.2} % off)",
+        100.0 * rel(t_num, t_exact)
     );
 
     // Also verify apply_casesetup_to_solidcraft direct update

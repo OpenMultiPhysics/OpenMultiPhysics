@@ -4,7 +4,10 @@
 
 pub mod cad_bridge;
 pub mod convert;
+pub mod dfm;
 pub mod eval;
+pub mod export_implicit;
+pub mod implicit;
 pub mod mesh;
 pub mod solidcraft_bridge;
 pub mod sync;

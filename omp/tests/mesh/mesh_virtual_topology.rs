@@ -1,4 +1,4 @@
-//! E7a: virtual topology. The six faces of a box 0.2 x 0.1 x 0.1 are six surface patches (areas
+//! Virtual topology. The six faces of a box 0.2 x 0.1 x 0.1 are six surface patches (areas
 //! 0.01 for the two end faces and 0.02 for the other four). Merging by selectors relabels the patches
 //! of the faces a selector group hits, merging small faces absorbs every patch below the minimum
 //! area into the neighbour it shares the longest border with; the mesh itself does not change.

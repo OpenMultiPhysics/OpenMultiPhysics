@@ -15,6 +15,8 @@ struct Q {
     vol: f64,
     invalid: usize,
     span: usize,
+    elems: usize,
+    bfaces: usize,
     warned: bool,
 }
 
@@ -60,7 +62,7 @@ fn check(name: &str, p: &FePart, h: f64, surf: &dyn Fn([f64; 3]) -> f64, exact: 
     let span = m.face_patch.iter().filter(|k| **k == u32::MAX).count();
     let warned = m.warnings.iter().any(|w| w.contains("tetrahedra"));
     println!("{name} h {h}: {} hexahedra, boundary nodes off ≤ {off:.2e}, volume {:+.3} %, min scaled Jacobian {sj:.3}, {invalid} invalid, {span} of {} faces across an edge, warnings {:?}", m.elems.len(), 100.0 * (vol / exact - 1.0), m.bfaces.len(), m.warnings);
-    Q { off, vol: vol / exact - 1.0, invalid, span, warned }
+    Q { off, vol: vol / exact - 1.0, invalid, span, elems: m.elems.len(), bfaces: m.bfaces.len(), warned }
 }
 
 #[test]
@@ -111,8 +113,16 @@ fn hex_mesh_curved_boundary() {
         let q = check(name, p, h, surf, exact);
         assert!(q.off < 1e-9, "{name}: node {:.2e} off the surface", q.off);
         assert!(q.vol.abs() < 3e-3, "{name}: volume {:+.4}", q.vol);
-        // the remaining defects are few and reported
-        assert!(q.invalid + q.span < 40, "{name}: {} invalid, {} across an edge", q.invalid, q.span);
+        // the remaining defects are few (a small fraction of cells/faces) and reported
+        assert!(q.invalid + q.span < 25, "{name}: {} invalid, {} across an edge", q.invalid, q.span);
+        assert!(
+            (q.invalid as f64) < 0.01 * q.elems as f64 && (q.span as f64) < 0.02 * q.bfaces as f64,
+            "{name}: defect fraction too high ({} invalid of {} hexes, {} spanning of {} bfaces)",
+            q.invalid,
+            q.elems,
+            q.span,
+            q.bfaces
+        );
         if q.invalid + q.span > 0 {
             assert!(q.warned, "{name}: defects not reported");
         }

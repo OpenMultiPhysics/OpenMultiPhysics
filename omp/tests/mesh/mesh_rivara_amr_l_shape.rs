@@ -1,4 +1,4 @@
-//! E7a: Rivara longest-edge refinement with ZZ / Kelly indicators on the L-shaped domain.
+//! Rivara longest-edge refinement with ZZ / Kelly indicators on the L-shaped domain.
 //!
 //! The Laplace solution u = r^(2/3) sin(2 theta / 3) (theta from the +x axis through the domain
 //! of opening angle 3 pi / 2, zero on the two edges of the re-entrant corner) has the gradient

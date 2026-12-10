@@ -659,6 +659,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         if !wired.iter().any(|id| project.comp(*id).is_some_and(|o| o.kind == "fe_shell" || o.kind == "fe_solid")) {
             err(out, c, "the 'body' interface must be wired to the FE shell or solid part that forms the flexible wall of the cavity".into());
         }
+        let mut parts: Vec<u32> = wired
+            .iter()
+            .copied()
+            .filter(|id| project.comp(*id).is_some_and(|o| matches!(o.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid" | "body")))
+            .collect();
+        parts.sort_unstable();
+        parts.dedup();
+        if parts.len() > 1 {
+            err(out, c, "wire 'body' to a single FE shell or solid part (multiple parts are wired to 'body')".into());
+        }
         if project.study.kind != StudyKind::Modal {
             err(out, c, "runs in the Modal study (it couples the in-vacuo modes of the part with the cavity): choose Modal in the Run Setup".into());
         } else if project.study.damped_modal {

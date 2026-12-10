@@ -53,7 +53,6 @@ pub const RAD_QUAD: &[&str] = &["S4", "S6", "S8"];
 pub const SIDE_BC: &[&str] = &["Wall", "Velocity inlet", "Pressure outlet", "Symmetry", "Moving wall"];
 
 const CHANNEL: &[&str] = &["Channel"];
-const CAVITY: &[&str] = &["Lid-driven cavity"];
 const STEP: &[&str] = &["Backward-facing step"];
 const GEOM: &[&str] = &["Geometry"];
 const CH_CAV: &[&str] = &["Channel", "Lid-driven cavity"];
@@ -143,20 +142,29 @@ pub fn defs() -> Vec<CompDef> {
         num("mu", "Dynamic viscosity μ", g_fl, "Pa·s", 1.8e-5),
         num("cp", "Specific heat c_p", g_fl, "J/(kg·K)", 1006.0).when("energy", TRUE),
         num("k_th", "Thermal conductivity k", g_fl, "W/(m·K)", 0.026).when("energy", TRUE),
-        num("beta", "Thermal expansion coefficient β", g_fl, "1/K", 3.4e-3).when("boussinesq", TRUE),
+        num("beta", "Thermal expansion coefficient β", g_fl, "1/K", 3.4e-3).when("energy", TRUE).when("boussinesq", TRUE),
         choice("turbulence", "Turbulence model", g_mod, TURB, "Laminar").help(
             "Laminar; Menter's k-ω SST (2003); GEKO, the generalised k-ω model with tunable coefficients (defaults close to SST); \
              or the SSG/LRR-ω Reynolds-stress model (six stress equations: anisotropy, curvature and secondary flows).",
         ),
         num("geko_csep", "GEKO C_SEP (separation)", g_mod, "-", 1.75).when("turbulence", GEKO).help("0.7 … 2.5: larger values separate earlier in adverse pressure gradients."),
-        num("geko_cnw", "GEKO C_NW (near wall)", g_mod, "-", 0.5).when("turbulence", GEKO).help("−2 … 2: larger values raise wall shear and heat transfer in non-equilibrium flows."),
+        num("geko_cnw", "GEKO C_NW (near wall)", g_mod, "-", 0.5).when("turbulence", GEKO).help("−2.0 … 2.0: larger values raise wall shear and heat transfer in non-equilibrium flows."),
         num("geko_cmix", "GEKO C_MIX (mixing layers)", g_mod, "-", 0.3).when("turbulence", GEKO).help(
-            "−0.5 … 1: spreading of free shear layers. Default 0.3, the value of the C_SEP-coupled default at C_SEP = 1.75, held fixed \
-             here: raise C_MIX together with C_SEP to keep the spreading of mixing layers unchanged.",
+            "0.0 … 1.0: spreading of free shear layers. Default 0.3 matches the coupled correlation \
+             C_MIX,cor(C_SEP) = 0.35·sign(C_SEP − 1)·√|C_SEP − 1| ≈ 0.30 at C_SEP = 1.75; raise C_MIX together with C_SEP \
+             to maintain mixing-layer spreading.",
         ),
         num("geko_cjet", "GEKO C_JET (jets)", g_mod, "-", 0.9).when("turbulence", GEKO).help(
-            "0 … 1: jet sub-model of the free-shear-layer term: larger values reduce the spreading rate of jets while keeping \
+            "0.0 … 1.0: jet sub-model of the free-shear-layer term: larger values reduce the spreading rate of jets while keeping \
              that of mixing layers.",
+        ),
+        num("geko_ccorner", "GEKO C_CORNER (corner flow / QCR)", g_mod, "-", 1.0).when("turbulence", GEKO).help(
+            "0.0 … 1.5: scales Spalart (2000) QCR2000 quadratic Reynolds stress C_cr1 = 0.3·C_CORNER for normal-stress \
+             anisotropy and corner secondary flows (0 disables QCR; 1 is standard QCR2000).",
+        ),
+        num("geko_ccurv", "GEKO C_CURV (curvature / rotation)", g_mod, "-", 1.0).when("turbulence", GEKO).help(
+            "0.0 … 1.5: scales Smirnov & Menter (2009) Spalart–Shur streamline curvature / rotation factor on k and ω \
+             production (0 disables curvature correction; 1 is standard SST-RC sensitivity).",
         ),
         boolean("transition", "Laminar-turbulent transition (γ model)", g_mod, false).when("turbulence", TWO_EQ).help(
             "Menter's one-equation intermittency model (2015): onset from the local free-stream turbulence and pressure gradient. \
@@ -166,15 +174,15 @@ pub fn defs() -> Vec<CompDef> {
             "DDES shielding: RANS in the shielded boundary layers, LES with the subgrid model below elsewhere (ν_t = f_s ν_RANS + (1 − f_s) ν_LES). \
              Needs a fine mesh, a time step with a Courant number below about 1 and central convection; a 2D model only resolves 2D eddies.",
         ),
-        choice("sgs", "LES subgrid model", g_mod, SGS, "WALE").when("hybrid", DDES),
+        choice("sgs", "LES subgrid model", g_mod, SGS, "WALE").when("turbulence", TWO_EQ).when("@study", TRANSIENT).when("hybrid", DDES),
         choice("wall_treat", "Wall treatment", g_mod, WALL_TREAT, "Automatic (wall functions)").when("turbulence", TURBULENT).help(
             "Automatic: blends the viscous-sublayer and log-law ω, wall viscosity from Reichardt's law of the wall and log-law production weighted in smoothly above y⁺ ≈ 11, valid for any first-cell y⁺. \
              Low-Re: integrates to the wall (first-cell y⁺ ≲ 1).",
         ),
         boolean("energy", "Energy equation (temperature)", g_mod, false),
         boolean("boussinesq", "Buoyancy (Boussinesq)", g_mod, false).when("energy", TRUE).help("Momentum source −β (T − T_ref) g."),
-        num("t_ref", "Reference temperature", g_mod, "K", 293.15).when("boussinesq", TRUE),
-        vec3("gravity", "Gravity (model plane)", g_mod, "m/s²", [0.0, -9.81, 0.0]).when("boussinesq", TRUE).help("Gravity in the x-y plane of the 2D model (independent of the study gravity, which points along −z for 3D models)."),
+        num("t_ref", "Reference temperature", g_mod, "K", 293.15).when("energy", TRUE).when("boussinesq", TRUE),
+        vec3("gravity", "Gravity (model plane)", g_mod, "m/s²", [0.0, -9.81, 0.0]).when("energy", TRUE).when("boussinesq", TRUE).help("Gravity in the x-y plane of the 2D model (independent of the study gravity, which points along −z for 3D models)."),
         choice("radiation", "Radiation", g_mod, RADIATION, "None").when("energy", TRUE).help(
             "Discrete ordinates: radiative transfer through a gray absorbing, emitting and isotropically scattering medium, coupled to the energy \
              equation by the source −∇·q_r (temperatures are absolute, in K). Fixed-temperature walls are diffuse gray at the wall temperature; \
@@ -193,15 +201,15 @@ pub fn defs() -> Vec<CompDef> {
         ),
         num("u_in", "Inlet mean velocity", g_bc, "m/s", 1.0).when("shape", WITH_INLET),
         choice("profile", "Inlet profile", g_bc, PROFILES, "Uniform").when("shape", WITH_INLET).help("Profile across the inlet with the given mean (power law: maximum) velocity."),
-        num("delta_in", "Inlet boundary-layer thickness", g_bc, "m", 0.019).when("profile", &["Power law 1/7 (turbulent)"]),
+        num("delta_in", "Inlet boundary-layer thickness", g_bc, "m", 0.019).when("shape", WITH_INLET).when("profile", &["Power law 1/7 (turbulent)"]),
         num("tu", "Inlet turbulence intensity", g_bc, "-", 0.02).when("turbulence", TURBULENT).help("k = 1.5 (I U)²."),
         num("l_turb", "Inlet turbulence length scale", g_bc, "m", 0.001).when("turbulence", TURBULENT).help("ω = √k / (C_μ^¼ ℓ)."),
         num("p_out", "Outlet static pressure", g_bc, "Pa", 0.0).when("shape", WITH_INLET),
         vec3("u_wall", "Moving wall velocity", g_bc, "m/s", [1.0, 0.0, 0.0]).when("shape", WITH_MOVING).help("Velocity of the cavity lid / of the 'Moving wall' sides (tangential part used)."),
         num("t_in", "Inlet / initial temperature", g_bc, "K", 293.15).when("energy", TRUE),
         choice("wall_thermal", "Wall thermal condition", g_bc, WALL_THERMAL, "Adiabatic").when("energy", TRUE),
-        num("t_wall", "Wall temperature", g_bc, "K", 323.15).when("wall_thermal", &["Fixed temperature"]),
-        num("q_wall", "Wall heat flux into the fluid", g_bc, "W/m²", 100.0).when("wall_thermal", &["Heat flux"]),
+        num("t_wall", "Wall temperature", g_bc, "K", 323.15).when("energy", TRUE).when("wall_thermal", &["Fixed temperature"]),
+        num("q_wall", "Wall heat flux into the fluid", g_bc, "W/m²", 100.0).when("energy", TRUE).when("wall_thermal", &["Heat flux"]),
         num("rad_eps", "Wall emissivity ε", g_bc, "-", 0.8).when("energy", TRUE).when("radiation", RAD_ON).help(
             "Emissivity of fixed-temperature walls, in (0, 1] (Geometry: of every side without its own emissivity below). Adiabatic and heat-flux \
              walls re-radiate everything they absorb, whatever their emissivity.",
@@ -258,7 +266,8 @@ pub fn notes() -> &'static str {
 time step (BDF2 or Euler), adaptive number of pressure correctors.\n\
 • Convection: linear upwind (2nd order), bounded central (Gamma NVD), central or upwind, by deferred correction. Diffusion with over-relaxed \
 non-orthogonal correction; least-squares gradients, Gauss gradient for the pressure force.\n\
-• Turbulence: k-ω SST (Menter 2003), GEKO (Menter & Matyushenko 2025; C_SEP, C_NW, C_MIX, C_JET) or the SSG/LRR-ω Reynolds-stress model \
+• Turbulence: k-ω SST (Menter 2003), GEKO (Menter, Matyushenko & Lechner 2020; Menter & Matyushenko 2025; \
+C_SEP, C_NW, C_MIX, C_JET, QCR2000 C_CORNER, Smirnov–Menter curvature C_CURV) or the SSG/LRR-ω Reynolds-stress model \
 (NASA TMR SSG/LRR-RSM-w2012-SD). Automatic wall treatment for any first-cell y⁺ (blended ω, wall viscosity from Reichardt's law of the wall) or Low-Re \
 (y⁺ ≲ 1). The y⁺ of the first cells is reported as a metric.\n\
 • Transition: Menter's one-equation γ model (2015) with SST or GEKO; resolve the wall (y⁺ ≲ 1) and give the inlet turbulence of the experiment.\n\
@@ -530,10 +539,12 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         },
         turb: TurbOptions {
             geko: GekoCoeffs {
-                c_sep: p.num("geko_csep")?.clamp(0.5, 3.0),
+                c_sep: p.num("geko_csep")?.clamp(0.7, 2.5),
                 c_nw: p.num("geko_cnw")?.clamp(-2.0, 2.0),
-                c_mix: p.num("geko_cmix")?.clamp(-0.5, 1.0),
+                c_mix: p.num("geko_cmix")?.clamp(0.0, 1.0),
                 c_jet: p.num("geko_cjet")?.clamp(0.0, 1.0),
+                c_corner: p.num("geko_ccorner")?.clamp(0.0, 1.5),
+                c_curv: p.num("geko_ccurv")?.clamp(0.0, 1.5),
             },
             transition: if (turb_ix == 1 || turb_ix == 2) && p.boolean("transition") { Transition::Gamma } else { Transition::None },
             hybrid: if (turb_ix == 1 || turb_ix == 2) && study == StudyKind::Transient && is_ddes(&p.choice("hybrid")) { Hybrid::Ddes } else { Hybrid::Rans },
@@ -823,10 +834,20 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
         }
         if s.shape == "Backward-facing step" {
             let samples: Vec<(f64, f64)> = xs.iter().copied().zip(tx.iter().copied()).filter(|p| p.0 > 0.0).collect();
-            let xr = cases::reattachment(&samples, s.h_ref);
+            let xr_raw = cases::reattachment(&samples, s.h_ref);
+            let xr = if xr_raw.is_finite() {
+                xr_raw
+            } else {
+                let xr_near = cases::reattachment(&samples, 0.0);
+                if xr_near.is_finite() { xr_near } else { 0.0 }
+            };
             metric(res, name, "reattachment length x_r", xr, "m");
             metric(res, name, "reattachment length x_r / h", xr / s.h_ref, "-");
-            log(format!("{name}: reattachment at x_r = {} m = {:.2} h (Driver & Seegmiller 1985: 6.26 h at Re_h = 37 400)", crate::model::fmt_num(xr), xr / s.h_ref));
+            if xr > 0.0 {
+                log(format!("{name}: reattachment at x_r = {} m = {:.2} h (Driver & Seegmiller 1985: 6.26 h at Re_h = 37 400)", crate::model::fmt_num(xr), xr / s.h_ref));
+            } else {
+                log(format!("{name}: no recirculation/reattachment detected along floor (x_r = 0 m)"));
+            }
         }
     }
     if set.turbulent() && !s.walls.is_empty() {
@@ -1390,6 +1411,15 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(out, c, format!("the velocity under-relaxation must lie in (0, 1] (got {au})"));
         }
         let turb_choice = p.choice("turbulence");
+        if turb_choice == TURB[3] && study == StudyKind::Static && au > 0.5 {
+            warn(
+                out,
+                c,
+                format!(
+                    "SSG/LRR-ω Reynolds stress with velocity under-relaxation α_u = {au} > 0.5 can oscillate in steady SIMPLE/SIMPLEC: use α_u ≤ 0.4 for LRR-IP RSM stability"
+                ),
+            );
+        }
         if turb_choice != TURB[0] && shape == "Lid-driven cavity" {
             warn(out, c, format!("{turb_choice} in a closed cavity: turbulence decays without a source unless the Reynolds number is high"));
         }
@@ -1404,11 +1434,27 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         if turb_choice == TURB[2] {
             let csep = p.num("geko_csep").unwrap_or(1.75);
             if !(0.7..=2.5).contains(&csep) {
-                warn(out, c, format!("GEKO C_SEP = {csep} lies outside the calibrated range 0.7 … 2.5"));
+                warn(out, c, format!("GEKO C_SEP = {csep} lies outside the calibrated range 0.7 … 2.5 (clamped)"));
             }
             let cnw = p.num("geko_cnw").unwrap_or(0.5);
             if !(-2.0..=2.0).contains(&cnw) {
-                warn(out, c, format!("GEKO C_NW = {cnw} lies outside the range −2 … 2 (clamped)"));
+                warn(out, c, format!("GEKO C_NW = {cnw} lies outside the range −2.0 … 2.0 (clamped)"));
+            }
+            let cmix = p.num("geko_cmix").unwrap_or(0.3);
+            if !(0.0..=1.0).contains(&cmix) {
+                warn(out, c, format!("GEKO C_MIX = {cmix} lies outside the range 0.0 … 1.0 (clamped)"));
+            }
+            let cjet = p.num("geko_cjet").unwrap_or(0.9);
+            if !(0.0..=1.0).contains(&cjet) {
+                warn(out, c, format!("GEKO C_JET = {cjet} lies outside the range 0.0 … 1.0 (clamped)"));
+            }
+            let ccorner = p.num("geko_ccorner").unwrap_or(1.0);
+            if !(0.0..=1.5).contains(&ccorner) {
+                warn(out, c, format!("GEKO C_CORNER = {ccorner} lies outside the range 0.0 … 1.5 (clamped)"));
+            }
+            let ccurv = p.num("geko_ccurv").unwrap_or(1.0);
+            if !(0.0..=1.5).contains(&ccurv) {
+                warn(out, c, format!("GEKO C_CURV = {ccurv} lies outside the range 0.0 … 1.5 (clamped)"));
             }
         }
         if study == StudyKind::Transient && project.study.dt > 0.0 {

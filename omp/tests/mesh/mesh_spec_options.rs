@@ -1,4 +1,4 @@
-//! E7a: the extended meshing options of `MeshSpec` (`ext`): backward compatibility of the file
+//! Extended meshing options of `MeshSpec` (`ext`): backward compatibility of the file
 //! format (an unset `ext` is neither written nor required), the round trip of a set one, and the
 //! options applied to a finished mesh (`apply_ext`): curvature sizing bisects a ball mesh towards
 //! the size field conformingly and preserves the volume, the result is deterministic, and

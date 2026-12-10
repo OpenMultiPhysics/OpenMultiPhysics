@@ -1,4 +1,4 @@
-//! E7a: boundary-layer inflation. Layers of heights h1 g^i grow into the domain from a wall: the
+//! Boundary-layer inflation. Layers of heights h1 g^i grow into the domain from a wall: the
 //! node columns sit at the cumulative heights, all elements stay positively oriented, and the
 //! area / volume of the domain is unchanged (the wall does not move, only the interior is
 //! displaced). Quad4, Tri3 and Hex8 meshes and free prism layers from a triangulated surface.

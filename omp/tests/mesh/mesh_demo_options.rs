@@ -1,4 +1,4 @@
-//! E7a: the two example models mesh with their extended options (needs the `ext` hook in
+//! Example models meshing with extended `MeshSpec` options (verifies the `ext` hook in
 //! `geom::mesh::mesh_asset_with_spec_cancel` and the registry lines of the examples).
 //!
 //! * th_fe_inflated_wall: Hex8 lattice 2 x 2 x 4 (12.5 mm) with 10 inflation layers on the wall

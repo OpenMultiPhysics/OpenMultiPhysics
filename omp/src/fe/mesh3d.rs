@@ -26,7 +26,7 @@
 //!   curving would nearly fold an element (det J < 2 % at a node or, for hexahedra, at a Gauss
 //!   point) stays straight and is reported.
 
-use super::geom::{Aabb, SdfEval, Solid, V3, add, cross, dist, dot, norm, scale, sub, unit};
+use super::geom::{Aabb, MultiDomain, SdfEval, Solid, V3, add, cross, dist, dot, norm, scale, sub, unit};
 use super::{ElemShape, FePart, Mesh, MeshParams, Shape, tet_volume};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3646,7 +3646,7 @@ fn is_even_perm4(orig: [u32; 4], perm: [u32; 4]) -> bool {
     inv % 2 == 0
 }
 
-fn edge_root_union_3d(dom: &MultiDomain3<'_>, v_in: V3, v_out: V3) -> (V3, f64) {
+fn edge_root_union_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, v_in: V3, v_out: V3) -> (V3, f64) {
     let (mut t0, mut t1) = (0.0, 1.0);
     for _ in 0..48 {
         let tm = 0.5 * (t0 + t1);
@@ -3664,7 +3664,7 @@ fn edge_root_union_3d(dom: &MultiDomain3<'_>, v_in: V3, v_out: V3) -> (V3, f64) 
 /// Effective interface function between regions `lu` and `lv` (`lu, lv < dom.m`) ignoring
 /// clamping by any higher-priority region `k > max(lu, lv)` so grazing through a higher-priority
 /// region cannot create a flat-zero plateau.
-fn interface_fn_prefix(dom: &MultiDomain3<'_>, lu: usize, lv: usize, p: V3) -> f64 {
+fn interface_fn_prefix<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, lu: usize, lv: usize, p: V3) -> f64 {
     if lu == lv {
         return 0.0;
     }
@@ -3687,7 +3687,7 @@ fn interface_fn_prefix(dom: &MultiDomain3<'_>, lu: usize, lv: usize, p: V3) -> f
     p_lu - p_lv
 }
 
-fn edge_root_fn_3d(dom: &MultiDomain3<'_>, lu: usize, lv: usize, a: V3, b: V3) -> (V3, f64) {
+fn edge_root_fn_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, lu: usize, lv: usize, a: V3, b: V3) -> (V3, f64) {
     if lu == dom.m {
         let (pt, t) = edge_root_union_3d(dom, b, a);
         return (pt, 1.0 - t);
@@ -3784,7 +3784,7 @@ fn bary_tet_3d(pts: [V3; 4], q: V3) -> Option<[f64; 4]> {
 /// Evaluates the 2-component triple-junction residual for sorted region labels
 /// `sorted = [r0, r1, r2]` (`r0 < r1 < r2`) without clamping `(r0, r1)` by `r2`, preventing
 /// flat-zero Jacobian degeneracy inside `r2`.
-fn eval_triple_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 3], p: V3) -> [f64; 2] {
+fn eval_triple_residual_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, sorted: [usize; 3], p: V3) -> [f64; 2] {
     let [r0, r1, r2] = sorted;
     let mut suf_no2 = f64::NEG_INFINITY;
     let mut suf_all = f64::NEG_INFINITY;
@@ -3815,7 +3815,7 @@ fn eval_triple_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 3], p: V3) ->
 /// Evaluates the 3-component quadruple-junction residual for sorted region labels
 /// `sorted = [r0, r1, r2, r3]` (`r0 < r1 < r2 < r3`) without clamping lower pairs by higher
 /// junction labels, preventing flat-zero Jacobian degeneracy inside `r2` or `r3`.
-fn eval_quad_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 4], p: V3) -> [f64; 3] {
+fn eval_quad_residual_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, sorted: [usize; 4], p: V3) -> [f64; 3] {
     let [r0, r1, r2, r3] = sorted;
     let mut suf_01 = f64::NEG_INFINITY;
     let mut suf_2 = f64::NEG_INFINITY;
@@ -3850,7 +3850,7 @@ fn eval_quad_residual_3d(dom: &MultiDomain3<'_>, sorted: [usize; 4], p: V3) -> [
     [p0 - p1, p2 - 0.5 * (p0 + p1), p3 - (p0 + p1 + p2) / 3.0]
 }
 
-fn triple_point_with_ext_3d(dom: &MultiDomain3<'_>, a: usize, b: usize, pa: V3, pb: V3, pe: V3) -> V3 {
+fn triple_point_with_ext_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, a: usize, b: usize, pa: V3, pb: V3, pe: V3) -> V3 {
     let (c_ae, _) = edge_root_union_3d(dom, pa, pe);
     let (c_be, _) = edge_root_union_3d(dom, pb, pe);
     let eps = 1e-4;
@@ -3909,7 +3909,7 @@ fn triple_point_with_ext_3d(dom: &MultiDomain3<'_>, a: usize, b: usize, pa: V3, 
     add(add(scale(pa, lam[0]), scale(pb, lam[1])), scale(pe, lam[2]))
 }
 
-fn triple_point_3d_face(dom: &MultiDomain3<'_>, vs: [usize; 3], pts: [V3; 3]) -> V3 {
+fn triple_point_3d_face<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, vs: [usize; 3], pts: [V3; 3]) -> V3 {
     if let Some(ei) = vs.iter().position(|&l| l == dom.m) {
         let i0 = (ei + 1) % 3;
         let i1 = (ei + 2) % 3;
@@ -4038,7 +4038,7 @@ fn triple_point_3d_face(dom: &MultiDomain3<'_>, vs: [usize; 3], pts: [V3; 3]) ->
     add(add(scale(p0, lam[0]), scale(p1, lam[1])), scale(p2, lam[2]))
 }
 
-fn quad_point_3d(dom: &MultiDomain3<'_>, ls: [usize; 4], pts: [V3; 4]) -> V3 {
+fn quad_point_3d<S: SdfEval<V3>>(dom: &MultiDomain<'_, S, V3>, ls: [usize; 4], pts: [V3; 4]) -> V3 {
     let mut sorted = ls;
     sorted.sort_unstable();
     let rs = [
@@ -4127,11 +4127,11 @@ fn quad_point_3d(dom: &MultiDomain3<'_>, ls: [usize; 4], pts: [V3; 4]) -> V3 {
     eval_x(lam)
 }
 
-fn collapse_short_edges_multiregion(
+fn collapse_short_edges_multiregion<S: SdfEval<V3>>(
     verts: &[V3],
     tets: &mut Vec<[u32; 4]>,
     regs: &mut Vec<usize>,
-    dom: &MultiDomain3<'_>,
+    dom: &MultiDomain<'_, S, V3>,
 ) {
     let nv = verts.len();
     for _pass in 0..10 {
@@ -4249,17 +4249,39 @@ fn collapse_short_edges_multiregion(
                 }
                 let mut q_old = f64::INFINITY;
                 let mut q_new = f64::INFINITY;
+                let mut has_surviving = false;
                 for &ti in &vt[v as usize] {
+                    if dead[ti] {
+                        continue;
+                    }
                     let t = tets[ti];
                     let p = t.map(|k| verts[k as usize]);
-                    q_old = q_old.min(tet_quality(p[0], p[1], p[2], p[3]));
+                    let qo = tet_quality(p[0], p[1], p[2], p[3]);
+                    if !qo.is_finite() {
+                        q_old = -1.0;
+                        break;
+                    }
+                    q_old = q_old.min(qo);
                     if t.contains(&w) {
                         continue;
                     }
+                    has_surviving = true;
                     let pn = t.map(|k| verts[if k == v { w } else { k } as usize]);
-                    q_new = q_new.min(tet_quality(pn[0], pn[1], pn[2], pn[3]));
+                    let vn = tet_volume(pn[0], pn[1], pn[2], pn[3]);
+                    let qn = tet_quality(pn[0], pn[1], pn[2], pn[3]);
+                    if !vn.is_finite() || vn <= 0.0 || !qn.is_finite() {
+                        q_new = -1.0;
+                        break;
+                    }
+                    q_new = q_new.min(qn);
                 }
-                if q_new.is_finite() && q_new > q_old && q_new > 1e-6 && best.is_none_or(|bq| q_new > bq.0) {
+                if has_surviving
+                    && q_old.is_finite()
+                    && q_new.is_finite()
+                    && q_new > q_old
+                    && q_new > 1e-6
+                    && best.is_none_or(|bq| q_new > bq.0)
+                {
                     best = Some((q_new, v, w));
                 }
             }
@@ -4401,7 +4423,7 @@ fn conform_features_multiregion(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usi
     }
 }
 
-fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], dom: &MultiDomain3<'_>) {
+fn smooth_multiregion_3d<S: SdfEval<V3>>(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], dom: &MultiDomain<'_, S, V3>) {
     let nv = verts.len();
     let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -4499,6 +4521,9 @@ fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], do
                 let n = same.len() as f64;
                 let c = same.iter().fold([0.0; 3], |acc, &w| add(acc, scale(verts[w as usize], 1.0 / n)));
                 let h = hl(verts, v);
+                if !h.is_finite() || h <= 1e-15 {
+                    continue;
+                }
                 let eps = 1e-5 * h;
                 let eval_if = |pt: V3| {
                     if ra < dom.m && rb < dom.m {
@@ -4511,6 +4536,10 @@ fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], do
                 let mut ok = true;
                 for _ in 0..5 {
                     let f = eval_if(x);
+                    if !f.is_finite() {
+                        ok = false;
+                        break;
+                    }
                     if f.abs() < 1e-10 * h {
                         break;
                     }
@@ -4523,22 +4552,53 @@ fn smooth_multiregion_3d(verts: &mut [V3], tets: &[[u32; 4]], regs: &[usize], do
                         g[ax] = (eval_if(xp) - eval_if(xm)) / (2.0 * eps);
                     }
                     let gg = dot(g, g);
-                    if gg < 1e-20 {
+                    if !gg.is_finite() || gg < 1e-20 {
                         ok = false;
                         break;
                     }
                     x = sub(x, scale(g, f / gg));
+                    if !x.iter().all(|c| c.is_finite()) {
+                        ok = false;
+                        break;
+                    }
                 }
-                if !ok || dist(x, x0) > 0.5 * h || eval_if(x).abs() > 1e-5 * h {
+                let fx = eval_if(x);
+                if !ok || !fx.is_finite() || dist(x, x0) > 0.5 * h || fx.abs() > 1e-5 * h {
                     continue;
                 }
                 x
             } else {
                 continue;
             };
-            let q0 = star_quality(verts, tets, &vt[vu]);
+            if !target.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let star_q_strict = |vs: &[V3], star: &[usize]| -> Option<f64> {
+                if star.is_empty() {
+                    return None;
+                }
+                let mut worst = f64::INFINITY;
+                for &ti in star {
+                    let p = tets[ti].map(|k| vs[k as usize]);
+                    let vol = tet_volume(p[0], p[1], p[2], p[3]);
+                    if !vol.is_finite() || vol <= 0.0 {
+                        return None;
+                    }
+                    let q = tet_quality(p[0], p[1], p[2], p[3]);
+                    if !q.is_finite() || q <= 0.0 {
+                        return None;
+                    }
+                    if q < worst {
+                        worst = q;
+                    }
+                }
+                worst.is_finite().then_some(worst)
+            };
+            let Some(q0) = star_q_strict(verts, &vt[vu]) else {
+                continue;
+            };
             verts[vu] = target;
-            if star_quality(verts, tets, &vt[vu]) <= q0 {
+            if !star_q_strict(verts, &vt[vu]).is_some_and(|q1| q1 > q0) {
                 verts[vu] = x0;
             }
         }
@@ -4730,7 +4790,6 @@ pub fn mesh_multiregion_3d(
         return hex_multiregion_structured(regions, p, cancel);
     }
 
-    let dom = MultiDomain3::new(regions);
     let mut bb = Aabb::empty();
     for (_, s) in regions {
         bb.merge(&s.bbox());
@@ -4738,8 +4797,36 @@ pub fn mesh_multiregion_3d(
     if !bb.is_valid() {
         return Err("empty multi-region geometry".into());
     }
+    cleave_multiregion_3d_core(
+        regions,
+        bb.lo,
+        bb.hi,
+        p,
+        12,
+        Some(&conform_features_multiregion),
+        cancel,
+    )
+}
+
+/// Core 3D multi-region lattice-cleaving tetrahedral mesher (`Tet4` / `Tet10`) generic over any
+/// [`SdfEval<V3>`] region evaluator.
+#[allow(clippy::type_complexity)]
+pub(crate) fn cleave_multiregion_3d_core<S: SdfEval<V3>>(
+    regions: &[(u32, S)],
+    lo: V3,
+    hi: V3,
+    p: &MeshParams,
+    refine_passes: usize,
+    conform_hook: Option<&dyn Fn(&mut [V3], &[[u32; 4]], &[usize], &MultiDomain<'_, S, V3>)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Mesh, String> {
+    let check_cancel = || super::cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if check_cancel() {
+        return Err(super::CANCELLED.into());
+    }
+    let dom = MultiDomain::new(regions);
     let h = p.size;
-    let (mut n, mut o, d) = lattice(bb.lo, bb.hi, h, false);
+    let (mut n, mut o, d) = lattice(lo, hi, h, false);
     for (k, f) in [0.2763932, 0.1458980, 0.3819660].into_iter().enumerate() {
         o[k] -= f * h;
         n[k] += 1;
@@ -4787,9 +4874,9 @@ pub fn mesh_multiregion_3d(
     // Graded longest-edge refinement towards interfaces and outer boundary
     let hmin = p.min_size.clamp(h * 0.02, h);
     let g = p.growth.max(1.0);
-    if hmin < h * 0.99 {
+    if refine_passes > 0 && hmin < h * 0.99 {
         let mut start = 0usize;
-        for _pass in 0..12 {
+        for _pass in 0..refine_passes {
             if check_cancel() {
                 return Err(super::CANCELLED.into());
             }
@@ -4999,6 +5086,14 @@ pub fn mesh_multiregion_3d(
         if nb[vu].iter().any(|&w| zero_pair[w as usize].is_some_and(|p| p != (a, b))) {
             continue;
         }
+        // Never warp away an isolated 1-vertex-thick interior seed (e.g. thin wall or TPMS strut).
+        if labels[vu] < dom.m
+            && !nb[vu]
+                .iter()
+                .any(|&w| labels[w as usize] == labels[vu] && zero_pair[w as usize].is_none())
+        {
+            continue;
+        }
         let x0 = verts[vu];
         let mut best: Option<(f64, V3)> = None;
         for &w in &nb[vu] {
@@ -5009,22 +5104,44 @@ pub fn mesh_multiregion_3d(
             let key = ek(v, w);
             let c = *warp_cuts.entry(key).or_insert_with(|| edge_root_fn_3d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
             let frac = dist(c, x0) / dist(verts[wu], x0).max(1e-300);
-            if frac < WARP && best.is_none_or(|bn| frac < bn.0) {
+            if frac.is_finite() && frac < WARP && best.is_none_or(|bn| frac < bn.0) {
                 best = Some((frac, c));
             }
         }
         let Some((_, c)) = best else { continue };
+        if !c.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        // Prevent thin-wall pinchoff when opposing sides of `v` both cross into a different label.
+        let dv = sub(c, x0);
+        let dv_len = norm(dv);
+        if nb[vu].iter().any(|&w| {
+            let wu = w as usize;
+            if labels[wu] == labels[vu] || zero_pair[wu].is_some() {
+                return false;
+            }
+            let dw = sub(verts[wu], x0);
+            let dw_len = norm(dw);
+            dot(dw, dv) < -0.1 * dv_len * dw_len
+        }) {
+            continue;
+        }
         verts[vu] = c;
         let mut ok = true;
         for &ti in &vt[vu] {
             let t = cand[ti];
             let p = t.map(|k| verts[k as usize]);
-            if tet_quality(p[0], p[1], p[2], p[3]) <= 1e-3 {
+            let vol = tet_volume(p[0], p[1], p[2], p[3]);
+            let q = tet_quality(p[0], p[1], p[2], p[3]);
+            if !vol.is_finite() || vol <= 0.0 || !q.is_finite() || q <= 1e-3 {
                 ok = false;
                 break;
             }
             let has_other = t.iter().any(|&k| k != v && zero_pair[k as usize].is_none());
-            if !has_other {
+            let has_other_same = t
+                .iter()
+                .any(|&k| k != v && labels[k as usize] == labels[vu] && zero_pair[k as usize].is_none());
+            if !has_other || (labels[vu] < dom.m && !has_other_same) {
                 let size = TET_EDGES.iter().map(|e| dist(p[e[0]], p[e[1]])).sum::<f64>() / 6.0;
                 let cen = scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25);
                 let [pa, pb] = dom.psi_subset([a, b], cen);
@@ -5085,7 +5202,8 @@ pub fn mesh_multiregion_3d(
         if reg >= dom.m {
             return;
         }
-        if tet_volume(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize], verts[t[3] as usize]) <= 0.0 {
+        let vol = tet_volume(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize], verts[t[3] as usize]);
+        if !vol.is_finite() || vol <= 0.0 {
             *rej += 1;
             return;
         }
@@ -5452,7 +5570,9 @@ pub fn mesh_multiregion_3d(
     }
 
     collapse_short_edges_multiregion(&verts, &mut out_tets, &mut out_regs, &dom);
-    conform_features_multiregion(&mut verts, &out_tets, &out_regs, &dom);
+    if let Some(hook) = conform_hook {
+        hook(&mut verts, &out_tets, &out_regs, &dom);
+    }
     smooth_multiregion_3d(&mut verts, &out_tets, &out_regs, &dom);
 
     let mut m = Mesh {

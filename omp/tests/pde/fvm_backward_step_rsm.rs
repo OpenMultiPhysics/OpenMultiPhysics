@@ -72,4 +72,22 @@ fn fvm_backward_step_rsm() {
         let (xx, yy, zz, xy) = (s.f.r[0][i], s.f.r[1][i], s.f.r[2][i], s.f.r[3][i]);
         assert!(xx >= 0.0 && yy >= 0.0 && zz >= 0.0 && xy.abs() <= (xx * yy).sqrt() * (1.0 + 1e-12), "cell {i}: R not realisable");
     }
+
+    // Verify model validation warns when steady SSG/LRR-ω RSM uses alpha_u > 0.5 and stays clear at alpha_u <= 0.4.
+    let mut proj = (omp::demos::demos().into_iter().find(|d| d.id == "fvm_backstep_models").unwrap().build)();
+    let rsm_comp = proj.components.iter_mut().find(|c| c.name == "Step RSM").unwrap();
+    rsm_comp.params.insert("alpha_u".into(), omp::model::Value::Num(0.7));
+    let issues_hi = omp::validate::validate(&proj);
+    assert!(
+        issues_hi.iter().any(|iss| !iss.error && iss.msg.contains("α_u ≤ 0.4")),
+        "expected RSM alpha_u stability warning at alpha_u = 0.7, got {:?}",
+        issues_hi.iter().map(|i| &i.msg).collect::<Vec<_>>()
+    );
+    let rsm_comp = proj.components.iter_mut().find(|c| c.name == "Step RSM").unwrap();
+    rsm_comp.params.insert("alpha_u".into(), omp::model::Value::Num(0.4));
+    let issues_lo = omp::validate::validate(&proj);
+    assert!(
+        !issues_lo.iter().any(|iss| iss.msg.contains("α_u ≤ 0.4")),
+        "unexpected RSM alpha_u stability warning at alpha_u = 0.4"
+    );
 }

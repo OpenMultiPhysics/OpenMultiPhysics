@@ -1,4 +1,4 @@
-//! E7a: curvature, proximity and corner-singularity size fields.
+//! Curvature, proximity and corner-singularity size fields.
 //!
 //! * A regular m-gon inscribed in a circle of radius R has R = l / (2 sin(pi/m)) at every vertex, so
 //!   the curvature radius found from the turn angle is exactly R, and the curvature size R * dtheta

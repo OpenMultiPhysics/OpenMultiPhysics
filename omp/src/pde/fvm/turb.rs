@@ -1,12 +1,17 @@
 //! Turbulence models beyond the baseline k-ω SST of [`super::sst`]: model options, the per-cell closure
 //! functions, and the transport-equation solvers that [`super::solver`] dispatches to.
 //!
-//! * **GEKO** (generalised k-ω; Menter & Matyushenko 2025, "Generalized k−ω (GEKO) two-equation
-//!   turbulence model", AIAA J. 63(11):4590–4606; Menter, Matyushenko & Lechner 2020, NNFM 142).
-//!   k and ω equations with the free coefficients C_SEP (separation), C_NW (near-wall, non-equilibrium),
-//!   C_MIX (free shear layers) and C_JET (jets), realisability limiter ν_t = k / max(ω, S/C_Realize),
-//!   wall blending F_blend = tanh[(C_Fb ℓ_T / y)⁴], σ_ω = σ̃_ω [1 + (C_SEP − 1) F_blend],
-//!   C_ω1 = (C_ω2 − κ² √C_μ / σ_ω)/C_μ (log-layer consistency for any C_SEP).
+//! * **GEKO** (generalised k-ω; Menter, Matyushenko & Lechner 2020, NNFM 142:101–109; Menter &
+//!   Matyushenko 2025, "Generalized k−ω (GEKO) two-equation turbulence model", AIAA J. 63(11):4590–4606).
+//!   Full 6-parameter formulation with free coefficients C_SEP (separation), C_NW (near-wall,
+//!   non-equilibrium), C_MIX (free shear layers), C_JET (jets), C_CORNER (quadratic constitutive
+//!   relation QCR2000 of Spalart 2000, Int. J. Heat Fluid Flow 21(3):252–263, cf. QCR2013 of Mani
+//!   et al. 2013, AIAA 2013-0860) and C_CURV (streamline curvature / rotation correction of Spalart
+//!   & Shur 1997, Aerosp. Sci. Technol. 1(5):297–302, adapted for two-equation SST-class closures
+//!   by Smirnov & Menter 2009, ASME J. Turbomach. 131(4):041010).
+//!   Realisability limiter ν_t = k / max(ω, S/C_Realize), wall blending
+//!   F_blend = tanh[(C_Fb,turb ℓ_T / y)⁴], σ_ω = σ̃_ω [1 + (C_SEP − 1) F_blend], and exact
+//!   equilibrium log-layer consistency C_ω1 = (C_ω2 − κ² √C_μ / σ_ω)/C_μ for any C_SEP.
 //! * **SSG/LRR-ω** Reynolds-stress model (Eisfeld & Brodersen 2005; Cécora, Radespiel, Eisfeld & Probst
 //!   2015, AIAA J. 53(3):739–755; NASA Turbulence Modeling Resource "SSG/LRR-RSM-w2012-SD"): six stress
 //!   equations with the SSG pressure–strain model away from walls blended by Menter's F1 into the LRR
@@ -33,24 +38,35 @@ use super::sst;
 // options
 // ------------------------------------------------------------------------------------------------
 
-/// Free coefficients of GEKO (Menter & Matyushenko 2025). The defaults are C_SEP 1.75, C_NW 0.5, C_JET 0.9;
-/// C_MIX 0.3, the C_SEP-coupled default at C_SEP = 1.75 rounded to a fixed value (see below).
+/// Free coefficients of the 6-parameter GEKO turbulence model (Menter, Matyushenko & Lechner 2020;
+/// Menter & Matyushenko 2025). Open-literature defaults: C_SEP = 1.75, C_NW = 0.5, C_MIX = 0.3
+/// (matching the coupled correlation `geko_cmix_cor(1.75) ≈ 0.303`), C_JET = 0.9, C_CORNER = 1.0,
+/// and C_CURV = 1.0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GekoCoeffs {
-    /// separation: larger values give earlier separation in adverse pressure gradients (0.7 … 2.5)
+    /// Separation control C_SEP (calibrated range 0.7 … 2.5): larger values trigger earlier
+    /// separation in adverse pressure gradients by raising boundary-layer σ_ω and C_ω1.
     pub c_sep: f64,
-    /// near-wall / non-equilibrium: larger values raise wall shear and heat transfer (−2 … 2)
+    /// Near-wall / non-equilibrium control C_NW (−2.0 … 2.0): larger values increase wall shear
+    /// and heat transfer in non-equilibrium inner layers while leaving ZPG boundary layers invariant.
     pub c_nw: f64,
-    /// free shear layer spreading (−0.5 … 1). Default 0.3, the value the C_SEP-coupled default takes at
-    /// C_SEP = 1.75; it is held fixed here, so raise it together with C_SEP to keep the mixing-layer spreading.
+    /// Free shear-layer mixing control C_MIX (0.0 … 1.0): adjusts spreading rates outside wall
+    /// layers (1 − F_blend). Coupled correlation `geko_cmix_cor(c_sep)` evaluates to ~0.303 at C_SEP = 1.75.
     pub c_mix: f64,
-    /// jet sub-model of C_MIX (0 … 1): larger values reduce jet spreading, mixing layers unchanged
+    /// Jet spreading sub-model C_JET (0.0 … 1.0): larger values suppress round-jet spreading while
+    /// keeping plane mixing layers unchanged.
     pub c_jet: f64,
+    /// Corner secondary-flow multiplier C_CORNER (0.0 … 1.5): scales Spalart (2000) QCR2000
+    /// quadratic stress relation `C_cr1 = 0.3 * C_CORNER` (0 disables QCR; 1 gives standard C_cr1 = 0.3).
+    pub c_corner: f64,
+    /// Streamline curvature / rotation multiplier C_CURV (0.0 … 1.5): scales Smirnov & Menter (2009)
+    /// curvature production factor `1 + C_CURV (f_r1 − 1)` (0 disables curvature correction).
+    pub c_curv: f64,
 }
 
 impl Default for GekoCoeffs {
     fn default() -> Self {
-        GekoCoeffs { c_sep: 1.75, c_nw: 0.5, c_mix: 0.3, c_jet: 0.9 }
+        GekoCoeffs { c_sep: 1.75, c_nw: 0.5, c_mix: 0.3, c_jet: 0.9, c_corner: 1.0, c_curv: 1.0 }
     }
 }
 
@@ -101,20 +117,54 @@ impl Default for TurbOptions {
 // GEKO closure
 // ------------------------------------------------------------------------------------------------
 
-/// Closure constants of GEKO (see the module documentation for the source).
+/// Closure constants of GEKO (Menter, Matyushenko & Lechner 2020; Menter & Matyushenko 2025),
+/// QCR2000 (Spalart 2000), and SST-RC curvature sensitization (Spalart & Shur 1997; Smirnov & Menter 2009).
 pub mod geko {
+    /// Equilibrium Bradshaw structural constant β* = C_μ = (τ_w / (ρ k))² in the log layer (Menter 1994; Wilcox 2006).
     pub const C_MU: f64 = 0.09;
+    /// Far-field / free-shear ω destruction constant C_ω2 matching SST outer β₂ = 0.0828 (decay exponent C_μ / C_ω2 ≈ 1.084).
     pub const C_W2: f64 = 0.083;
+    /// Baseline outer turbulent Schmidt number σ̃_k matching SST outer σ_k2 = 1.0 (Menter 1994).
     pub const SIGMA_K: f64 = 1.0;
+    /// Baseline outer turbulent Schmidt number σ̃_ω ≈ 1 / 0.856 = 1.168 matching SST outer α_ω2 (Menter 1994).
     pub const SIGMA_W: f64 = 1.17;
+    /// Realisability bound 1/√3 on S/ω enforcing non-negative normal stresses in the linear eddy-viscosity relation.
     pub const C_REALIZE: f64 = 0.577_350_269_189_625_8;
+    /// Von Kármán constant κ for the equilibrium log layer.
     pub const KAPPA: f64 = 0.41;
+    /// Turbulent blending length-scale factor C_Fb,turb in F_blend = tanh[(C_Fb,turb ℓ_T / y)⁴] (Menter & Matyushenko 2025).
     pub const C_FB_TURB: f64 = 2.0;
+    /// Laminar sublayer length-scale floor C_Fb,lam ensuring ℓ_T = √max(k, C_Fb,lam ν ω)/(C_μ ω) stays nonzero near walls.
     pub const C_FB_LAM: f64 = 1.0;
+    /// Buffer-layer damping scale A⁺ = 15 in f_D = 1 / (1 + (ỹ⁺ / A⁺)²), where ỹ⁺ = (k/ω)/(κ ν) → y⁺ in the log layer.
     pub const A_PLUS: f64 = 15.0;
+    /// Inner-layer cross-diffusion calibration constants (C_c1, C_c2) keeping ZPG flat-plate C_f invariant across C_NW ∈ [−2, 2].
     pub const C_C1: f64 = 1.7;
     pub const C_C2: f64 = 1.4;
+    /// Stagnation-point production limiter C_Pk,lim = 10 in P_k ≤ C_Pk,lim C_μ k ω (Menter, Kuntz & Langtry 2003).
     pub const C_PK_LIM: f64 = 10.0;
+    /// Sublayer separation calibration prefactor and exponent ψ = 0.2454 C_SEP^(−0.803) (C_SEP − 1) F_blend
+    /// preserving the log-law additive constant B across C_SEP ∈ [0.7, 2.5] (Menter & Matyushenko 2025).
+    pub const C_PSI: f64 = 0.2454;
+    pub const E_PSI: f64 = -0.803;
+    /// Coupled free-shear mixing correlation constant C_MIX,cor = 0.35 sign(C_SEP − 1) √|C_SEP − 1| (Menter et al. 2020).
+    pub const C_MIX_COR_COEFF: f64 = 0.35;
+    /// Jet spreading sensor and sub-model amplitude (Menter & Matyushenko 2025).
+    pub const C_JET_AMPL: f64 = 0.13;
+    /// Spalart (2000) QCR2000 baseline quadratic stress constant C_cr1 = 0.3 * C_CORNER.
+    pub const C_CR1_QCR: f64 = 0.3;
+    /// Smirnov & Menter (2009) SST-RC Spalart–Shur curvature constants (c_r1 = 1, c_r2 = 2, c_r3 = 1, f_r1 ≤ 1.25).
+    pub const C_R1: f64 = 1.0;
+    pub const C_R2: f64 = 2.0;
+    pub const C_R3: f64 = 1.0;
+    pub const F_R1_MAX: f64 = 1.25;
+}
+
+/// Coupled free-shear mixing correlation C_MIX,cor(C_SEP) = 0.35 · sign(C_SEP − 1) · √|C_SEP − 1|
+/// (Menter, Matyushenko & Lechner 2020; Menter & Matyushenko 2025), evaluating to ~0.303 at C_SEP = 1.75.
+pub fn geko_cmix_cor(c_sep: f64) -> f64 {
+    let d = c_sep - 1.0;
+    if d == 0.0 { 0.0 } else { geko::C_MIX_COR_COEFF * d.signum() * d.abs().sqrt() }
 }
 
 /// GEKO coefficients of one cell.
@@ -147,26 +197,256 @@ pub fn geko_cell(c: &GekoCoeffs, k: f64, w: f64, y: f64, nu: f64, s: f64, om: f6
     let lt = kt.sqrt() / (C_MU * w);
     let f_blend = if y.is_finite() && y > 0.0 { (C_FB_TURB * lt / y).powi(4).tanh() } else { 0.0 };
     let csep = c.c_sep;
+    // σ_k rises mildly with C_SEP (0.25 weighting matches SST's σ_k1⁻¹ = 0.85 at C_SEP = 1.75) while σ_ω
+    // scales linearly with C_SEP so C_ω1 increases in boundary layers without disturbing the log layer.
     let sig_k = (SIGMA_K * (1.0 + 0.25 * (csep - 1.0) * f_blend)).max(1e-6);
     let sig_w = (SIGMA_W * (1.0 + (csep - 1.0) * f_blend)).max(1e-6);
     let c_w1 = (C_W2 - KAPPA * KAPPA * C_MU.sqrt() / sig_w) / C_MU;
     let y_tilde = (k / w) / nu / KAPPA;
     let f_d = 1.0 / (1.0 + (y_tilde / A_PLUS).powi(2));
-    let psi = 0.2454 * csep.powf(-0.803) * (csep - 1.0) * f_blend;
+    let psi = C_PSI * csep.powf(E_PSI) * (csep - 1.0) * f_blend;
     let f_sep = 1.0 + f_d * psi;
     let soo = s.min(om).min(w) / (0.3 * w);
     let x_jet = 4.0 * ((soo - 0.9) / 0.15 - 0.5);
     let f_jet = 0.5 * (1.0 + x_jet.tanh());
-    let f_mix = f_sep + (c.c_mix + 0.13 * c.c_jet * (f_jet - 1.0)) * (1.0 - f_blend);
+    let f_mix = f_sep + (c.c_mix + C_JET_AMPL * c.c_jet * (f_jet - 1.0)) * (1.0 - f_blend);
     let cd = 2.0 / sig_w * kdw / w;
-    // near-wall function of the cross-diffusion term: 1 where CD > 0, C_NW − (C_c1 + C_c2 C_NW) f_D otherwise
+    // Near-wall cross-diffusion weighting: 1 where CD > 0 (outer free-stream independence),
+    // C_NW − (C_c1 + C_c2 C_NW) f_D where CD ≤ 0 (inner layer).
     let f_nw = if cd > 0.0 { 1.0 } else { c.c_nw - (C_C1 + C_C2 * c.c_nw) * f_d };
     GekoCell { nut: k / w.max(s / C_REALIZE), inv_sig_k: 1.0 / sig_k, inv_sig_w: 1.0 / sig_w, c_w1, beta: C_W2 * f_mix, f_nw, cd, f_blend }
 }
 
 /// ω destruction coefficient of GEKO at the wall (F_blend = 1, f_D = 1): C_ω2 (1 + ψ).
 pub fn geko_beta_wall(c: &GekoCoeffs) -> f64 {
-    geko::C_W2 * (1.0 + 0.2454 * c.c_sep.powf(-0.803) * (c.c_sep - 1.0))
+    geko::C_W2 * (1.0 + geko::C_PSI * c.c_sep.powf(geko::E_PSI) * (c.c_sep - 1.0))
+}
+
+/// Nonlinear QCR2000 quadratic constitutive stress correction τ_ij^NL [m²/s²] in [`RIJ`] order
+/// (xx, yy, zz, xy, xz, yz), where `τ_QCR = τ_Bouss + τ_NL` and `τ_Bouss = 2 ν_t S* − (2/3) k I`
+/// (Spalart 2000, Int. J. Heat Fluid Flow 21(3):252–263):
+///
+///   τ_ij^NL = −C_cr1 (O_ik τ_jk^L + O_jk τ_ik^L),   C_cr1 = 0.3 · C_CORNER,   O_ik = 2 W_ik / ‖∇u‖_F
+///
+/// Symmetric, identically traceless (since O is skew-symmetric and τ^L is symmetric), orthogonal
+/// to S (zero net k production), and bounded by realisability `ν_t,eff = min(ν_t, C_Realize k / S)`.
+pub fn geko_qcr_stress(c_corner: f64, nut: f64, k: f64, g: &[[f64; 3]; 3]) -> [f64; 6] {
+    if c_corner <= 0.0 || nut <= 0.0 {
+        return [0.0; 6];
+    }
+    let mut s = [[0.0; 3]; 3];
+    let mut w = [[0.0; 3]; 3];
+    let (mut gnorm2, mut ss) = (0.0, 0.0);
+    for i in 0..3 {
+        for j in 0..3 {
+            gnorm2 += g[i][j] * g[i][j];
+            let sij = 0.5 * (g[i][j] + g[j][i]);
+            s[i][j] = sij;
+            w[i][j] = 0.5 * (g[i][j] - g[j][i]);
+            ss += sij * sij;
+        }
+    }
+    if gnorm2 <= 1e-40 {
+        return [0.0; 6];
+    }
+    let gnorm = gnorm2.sqrt();
+    let s_mag = (2.0 * ss).sqrt();
+    let nut_eff = if k > 0.0 && s_mag > 1e-20 { nut.min(geko::C_REALIZE * k / s_mag) } else { nut };
+    let tr_third = (s[0][0] + s[1][1] + s[2][2]) / 3.0;
+    let mut tau_l = [[0.0; 3]; 3];
+    let mut o = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            tau_l[i][j] = 2.0 * nut_eff * (s[i][j] - if i == j { tr_third } else { 0.0 });
+            o[i][j] = 2.0 * w[i][j] / gnorm;
+        }
+    }
+    let c_cr1 = geko::C_CR1_QCR * c_corner;
+    let mut out = [0.0; 6];
+    for (n, &(i, j)) in RIJ.iter().enumerate() {
+        let mut sum = 0.0;
+        for m in 0..3 {
+            sum += o[i][m] * tau_l[j][m] + o[j][m] * tau_l[i][m];
+        }
+        out[n] = -c_cr1 * sum;
+    }
+    out
+}
+
+/// Spalart–Shur (1997) / Smirnov–Menter (2009) curvature and rotation production multiplier
+/// `f_curv = max(1 + C_CURV (f_r1 − 1), 0)` for one cell, where `ds_dt` is `DS_ij/Dt` in the
+/// solver frame and `omega_sys` is the system rotation angular velocity [rad/s].
+/// Returns 1.0 identically in straight parallel shear flow (`DS_ij/Dt = 0`, `S = Ω`) or when `C_CURV ≤ 0`.
+pub fn geko_curvature_factor(c_curv: f64, w_turb: f64, g: &[[f64; 3]; 3], ds_dt: &[[f64; 3]; 3], omega_sys: V3) -> f64 {
+    if c_curv <= 0.0 {
+        return 1.0;
+    }
+    let mut s = [[0.0; 3]; 3];
+    let mut w = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            s[i][j] = 0.5 * (g[i][j] + g[j][i]);
+            w[i][j] = 0.5 * (g[i][j] - g[j][i]);
+        }
+    }
+    // Absolute rotation tensor W_abs_ij = W_rel_ij + ε_mji Ω_m
+    w[0][1] -= omega_sys[2];
+    w[1][0] += omega_sys[2];
+    w[1][2] -= omega_sys[0];
+    w[2][1] += omega_sys[0];
+    w[2][0] -= omega_sys[1];
+    w[0][2] += omega_sys[1];
+
+    let (mut ss, mut ww) = (0.0, 0.0);
+    for i in 0..3 {
+        for j in 0..3 {
+            ss += s[i][j] * s[i][j];
+            ww += w[i][j] * w[i][j];
+        }
+    }
+    let s2 = 2.0 * ss;
+    let o2 = 2.0 * ww;
+    let s_mag = s2.sqrt();
+    let o_mag = o2.sqrt();
+    if s_mag + o_mag <= 1e-20 {
+        return 1.0;
+    }
+    let d2 = s2.max(geko::C_MU * w_turb * w_turb).max(1e-300);
+    let d4 = d2 * d2;
+    // Frame-indifferent Lagrangian derivative DS_ij/Dt + (ε_imn S_jn + ε_jmn S_in) Ω_m
+    let mut ds_abs = *ds_dt;
+    if omega_sys[0] != 0.0 || omega_sys[1] != 0.0 || omega_sys[2] != 0.0 {
+        let eps = |a: usize, b: usize, c: usize| -> f64 {
+            match (a, b, c) {
+                (0, 1, 2) | (1, 2, 0) | (2, 0, 1) => 1.0,
+                (2, 1, 0) | (1, 0, 2) | (0, 2, 1) => -1.0,
+                _ => 0.0,
+            }
+        };
+        for i in 0..3 {
+            for j in 0..3 {
+                for m in 0..3 {
+                    for n in 0..3 {
+                        ds_abs[i][j] += (eps(i, m, n) * s[j][n] + eps(j, m, n) * s[i][n]) * omega_sys[m];
+                    }
+                }
+            }
+        }
+    }
+    let mut num = 0.0;
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut wik_sjk = 0.0;
+            for k in 0..3 {
+                wik_sjk += w[i][k] * s[j][k];
+            }
+            num += 2.0 * wik_sjk * ds_abs[i][j];
+        }
+    }
+    let r_tilde = num / d4;
+    let r_term = 2.0 * s_mag / (s_mag + o_mag);
+    let f_rot = (1.0 + geko::C_R1) * r_term * (1.0 - geko::C_R3 * (geko::C_R2 * r_tilde).atan()) - geko::C_R1;
+    let f_r1 = f_rot.clamp(0.0, geko::F_R1_MAX);
+    (1.0 + c_curv * (f_r1 - 1.0)).max(0.0)
+}
+
+/// Explicit divergence ∇·τ^NL of the QCR2000 nonlinear Reynolds stress added to the momentum RHS `b`
+/// when GEKO `C_CORNER > 0`. Internal faces interpolate cell-centered τ^NL conservatively; wall and
+/// symmetry faces retain only the face-normal traction so wall-function shear and symmetry remain exact.
+pub(super) fn geko_qcr_momentum(mesh: &Mesh, f: &Fields, aux: &Aux, sym_face: &[bool], gu: &[Vec<V3>; 3], c_corner: f64, b: &mut [Vec<f64>]) {
+    if c_corner <= 0.0 {
+        return;
+    }
+    let nc = mesh.n_cells();
+    let ni = mesh.n_internal;
+    let dim = mesh.dim;
+    let mut tau = vec![[0.0; 6]; nc];
+    for c in 0..nc {
+        tau[c] = geko_qcr_stress(c_corner, f.nut[c], f.k[c], &grad_tensor(gu, c));
+    }
+    let traction = |t: &[f64; 6], s: V3| -> V3 {
+        let m = rij_tensor(t);
+        [0, 1, 2].map(|c| m[c][0] * s[0] + m[c][1] * s[1] + m[c][2] * s[2])
+    };
+    for fi in 0..mesh.n_faces() {
+        let p = mesh.owner[fi];
+        let s = mesh.sf[fi];
+        if fi < ni {
+            let n = mesh.neighbour[fi];
+            let w = mesh.weight[fi];
+            let tf = [0, 1, 2, 3, 4, 5].map(|m| w * tau[p][m] + (1.0 - w) * tau[n][m]);
+            let q = traction(&tf, s);
+            for c in 0..dim {
+                b[c][p] += q[c];
+                b[c][n] -= q[c];
+            }
+        } else {
+            let i = fi - ni;
+            let mut tv = traction(&tau[p], s);
+            if aux.wall_faces_of[p].contains(&fi) || sym_face[i] {
+                let nn = mesh.normal(fi);
+                tv = scale(nn, dot(tv, nn));
+            }
+            for c in 0..dim {
+                b[c][p] += tv[c];
+            }
+        }
+    }
+}
+
+/// Computes the per-cell Smirnov & Menter (2009) curvature production multiplier for GEKO.
+fn geko_curvature_field(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, c_curv: f64) -> Vec<f64> {
+    let nc = mesh.n_cells();
+    if c_curv <= 0.0 {
+        return vec![1.0; nc];
+    }
+    let dim = mesh.dim;
+    let n_comp = if dim == 2 { 4 } else { 6 };
+    let mut s_comp = vec![vec![0.0; nc]; 6];
+    for c in 0..nc {
+        let g = grad_tensor(gu, c);
+        for (n, &(i, j)) in RIJ.iter().enumerate().take(n_comp) {
+            s_comp[n][c] = 0.5 * (g[i][j] + g[j][i]);
+        }
+    }
+    let mut s_old = vec![vec![0.0; nc]; 6];
+    let has_dt = if let Some(d) = ddt.filter(|d| d.dt > 0.0) {
+        let gu_old: [Vec<V3>; 3] = [0, 1, 2].map(|c| {
+            if c < dim { ops::grad_and_bvals(mesh, &d.old.u[c], &aux.ubc[c], set.grad).1 } else { vec![[0.0; 3]; nc] }
+        });
+        for c in 0..nc {
+            let go = grad_tensor(&gu_old, c);
+            for (n, &(i, j)) in RIJ.iter().enumerate().take(n_comp) {
+                s_old[n][c] = 0.5 * (go[i][j] + go[j][i]);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    let zero_bc = vec![Bc::Gradient(0.0); mesh.n_boundary()];
+    let mut gs: [Vec<V3>; 6] = Default::default();
+    for n in 0..n_comp {
+        // S_zz = 0 identically in 2D
+        if dim == 2 && n == 2 {
+            gs[n] = vec![[0.0; 3]; nc];
+        } else {
+            gs[n] = ops::grad_and_bvals(mesh, &s_comp[n], &zero_bc, set.grad).1;
+        }
+    }
+    let inv_dt = if has_dt { 1.0 / ddt.unwrap().dt } else { 0.0 };
+    let mut f_curv = vec![1.0; nc];
+    for c in 0..nc {
+        let u = [f.u[0][c], f.u[1][c], f.u[2][c]];
+        let mut ds_vec = [0.0; 6];
+        for n in 0..n_comp {
+            let dt_part = if has_dt { (s_comp[n][c] - s_old[n][c]) * inv_dt } else { 0.0 };
+            ds_vec[n] = dt_part + dot(u, gs[n][c]);
+        }
+        let ds_dt = rij_tensor(&ds_vec);
+        f_curv[c] = geko_curvature_factor(c_curv, f.omega[c], &grad_tensor(gu, c), &ds_dt, [0.0; 3]);
+    }
+    f_curv
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -699,13 +979,19 @@ pub(super) fn solve_two_eq(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Au
             *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
         }
     }
-    // ---- production with the log-law value in wall cells
+    // ---- production with the log-law value in wall cells and GEKO curvature correction
     let mut g: Vec<f64> = (0..nc).map(|i| nut_r[i] * s2[i]).collect();
     let beta_w_geko = geko_beta_wall(&gc);
     let (w_fix, g_fix) = wall_cells(mesh, set, f, aux, &|_| if is_geko { beta_w_geko } else { sst::BETA1 });
     for c in 0..nc {
         if let Some((keep, glog)) = g_fix[c] {
             g[c] = keep * g[c] + glog;
+        }
+    }
+    if is_geko && gc.c_curv > 0.0 {
+        let f_curv = geko_curvature_field(mesh, set, f, aux, gu, ddt, gc.c_curv);
+        for c in 0..nc {
+            g[c] *= f_curv[c];
         }
     }
     // ---- DDES shielding, subgrid viscosity, DDES destruction factor
@@ -977,7 +1263,8 @@ pub(super) fn solve_rsm(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, 
             f.r[n][i] = r[n];
         }
         f.k[i] = (0.5 * (r[0] + r[1] + r[2])).max(1e-14);
-        f.nut[i] = f.k[i] / f.omega[i].max(1e-300);
+        // Cap the stabilising eddy viscosity against unphysical startup spikes when ω hits its floor.
+        f.nut[i] = (f.k[i] / f.omega[i].max(1e-300)).min(1e6 * nu);
     }
     (res_r, res_w)
 }
@@ -1081,14 +1368,76 @@ mod tests {
 
     #[test]
     fn geko_log_layer_consistency() {
-        // in the log layer (F_blend = 1, f_D → 0) C_ω1 satisfies C_ω1 = C_ω2/C_μ − κ²/(σ_ω √C_μ)
-        let c = GekoCoeffs::default();
-        let g = geko_cell(&c, 1.0, 10.0, 1e-3, 1e-6, 30.0, 30.0, 0.0);
-        assert!((g.f_blend - 1.0).abs() < 1e-9);
-        let sw = 1.0 / g.inv_sig_w;
-        let expect = geko::C_W2 / geko::C_MU - geko::KAPPA * geko::KAPPA / (sw * geko::C_MU.sqrt());
-        assert!((g.c_w1 - expect).abs() < 1e-12);
-        assert!((sw - 1.17 * 1.75).abs() < 1e-12);
+        // In the log layer (F_blend = 1, f_D → 0), C_ω1 = C_ω2/C_μ − κ²/(σ_ω √C_μ) for any C_SEP.
+        for csep in [0.7, 1.0, 1.75, 2.5] {
+            let c = GekoCoeffs { c_sep: csep, c_mix: geko_cmix_cor(csep), ..GekoCoeffs::default() };
+            let g = geko_cell(&c, 1.0, 10.0, 1e-3, 1e-6, 30.0, 30.0, 0.0);
+            assert!((g.f_blend - 1.0).abs() < 1e-9);
+            let sw = 1.0 / g.inv_sig_w;
+            let expect = geko::C_W2 / geko::C_MU - geko::KAPPA * geko::KAPPA / (sw * geko::C_MU.sqrt());
+            assert!((g.c_w1 - expect).abs() < 1e-12);
+            assert!((sw - geko::SIGMA_W * csep).abs() < 1e-12);
+            assert!(g.c_w1 > 0.2, "expected positive C_ω1 over [0.7, 2.5], got {}", g.c_w1);
+        }
+        assert!((geko_cmix_cor(1.0) - 0.0).abs() < 1e-12);
+        assert!((geko_cmix_cor(1.75) - 0.35 * 0.75_f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn geko_qcr_symmetry_traceless_and_anisotropy() {
+        // Arbitrary traceless 3D velocity gradient: τ^NL must be symmetric, traceless, and orthogonal to S.
+        let g = [[1.2, 4.0, -0.7], [-1.5, -0.5, 2.3], [0.4, -0.9, -0.7]];
+        let tau_nl = geko_qcr_stress(1.0, 1e-2, 0.8, &g);
+        let m = rij_tensor(&tau_nl);
+        assert!((m[0][0] + m[1][1] + m[2][2]).abs() < 1e-14, "non-zero trace");
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((m[i][j] - m[j][i]).abs() < 1e-15);
+            }
+        }
+        let mut prod = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                prod += m[i][j] * 0.5 * (g[i][j] + g[j][i]);
+            }
+        }
+        assert!(prod.abs() < 1e-14, "QCR must yield zero net k production, got {prod}");
+
+        // Pure 2D shear ∂u_x/∂y = 100 > 0: R_xx > R_zz > R_yy (u'u' > w'w' > v'v').
+        let g_shear = [[0.0, 100.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let k = 1.0;
+        let t_s = geko_qcr_stress(1.0, 0.005, k, &g_shear);
+        let rxx = 2.0 / 3.0 * k - t_s[0];
+        let ryy = 2.0 / 3.0 * k - t_s[1];
+        let rzz = 2.0 / 3.0 * k - t_s[2];
+        assert!(rxx > rzz && rzz > ryy, "expected R_xx > R_zz > R_yy, got ({rxx}, {rzz}, {ryy})");
+        assert!((geko_qcr_stress(0.0, 0.005, k, &g_shear)).iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn geko_curvature_straight_convex_concave() {
+        // Straight parallel shear (DS/Dt = 0, S = Ω): f_curv == 1.0 identically.
+        let g_shear = [[0.0, 100.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let f_straight = geko_curvature_factor(1.0, 300.0, &g_shear, &[[0.0; 3]; 3], [0.0; 3]);
+        assert!((f_straight - 1.0).abs() < 1e-14, "expected 1.0 in straight shear, got {f_straight}");
+
+        // Pure solid-body rotation (S = 0, Ω > 0): f_curv == 0.0.
+        let g_sbr = [[0.0, -10.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        assert!(geko_curvature_factor(1.0, 10.0, &g_sbr, &[[0.0; 3]; 3], [0.0; 3]).abs() < 1e-14);
+
+        // Concave (destabilizing) vs convex (stabilizing) curved shear at (0, ±R), moving +x with U = 10, R = 1, ∂u/∂n = 100:
+        // Concave: A = 100, B = U/R = 10, DS_11/Dt = -B(A+B) = -1100, DS_22/Dt = +1100.
+        let g_conc = [[0.0, 100.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let ds_conc = [[-1100.0, 0.0, 0.0], [0.0, 1100.0, 0.0], [0.0, 0.0, 0.0]];
+        let f_conc = geko_curvature_factor(1.0, 300.0, &g_conc, &ds_conc, [0.0; 3]);
+        assert!(f_conc > 1.0 && f_conc <= 1.25 + 1e-12, "expected destabilizing concave f_curv > 1, got {f_conc}");
+
+        // Convex: A = 100, B = -U/R = -10, DS_11/Dt = +900, DS_22/Dt = -900.
+        let g_conv = [[0.0, 100.0, 0.0], [-10.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let ds_conv = [[900.0, 0.0, 0.0], [0.0, -900.0, 0.0], [0.0, 0.0, 0.0]];
+        let f_conv = geko_curvature_factor(1.0, 300.0, &g_conv, &ds_conv, [0.0; 3]);
+        assert!(f_conv < 1.0 && f_conv >= 0.0, "expected stabilizing convex f_curv < 1, got {f_conv}");
+        assert!((geko_curvature_factor(0.0, 300.0, &g_conv, &ds_conv, [0.0; 3]) - 1.0).abs() < 1e-14);
     }
 
     #[test]

@@ -95,7 +95,10 @@ pub(super) fn def() -> CompDef {
 
 fn mode(p: &P) -> Result<ContactMode, String> {
     Ok(match p.choice("mode").as_str() {
-        "Coulomb friction" => ContactMode::Coulomb(p.num("mu")?.max(0.0)),
+        "Coulomb friction" => {
+            let mu = p.num("mu")?.max(0.0);
+            if mu > 0.0 { ContactMode::Coulomb(mu) } else { ContactMode::Frictionless }
+        }
         "Tied (bonded)" => ContactMode::Tied,
         _ => ContactMode::Frictionless,
     })

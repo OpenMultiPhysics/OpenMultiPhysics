@@ -1,4 +1,4 @@
-//! E7a: mesh quality metrics and histograms of known elements.
+//! Mesh quality metrics and histograms of known elements.
 //!
 //! Closed-form values: the equilateral triangle (skewness 0, aspect 1, angles 60), the right
 //! isosceles triangle (45/45/90: equiangle skewness (90 - 60)/(180 - 60) = 0.25), the regular

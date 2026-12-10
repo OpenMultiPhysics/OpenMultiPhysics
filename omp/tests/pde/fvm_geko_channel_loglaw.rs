@@ -1,6 +1,6 @@
-//! Finite-volume solver (`omp::pde::fvm`): GEKO (generalised k-ω, default coefficients C_SEP = 1.75,
-//! C_NW = 0.5, C_MIX = 0.3, C_JET = 0.9) in the fully developed channel at Re_τ = 395,
-//! against the DNS and against k-ω SST on the same mesh.
+//! Finite-volume solver (`omp::pde::fvm`): 6-parameter GEKO (generalised k-ω, default coefficients
+//! C_SEP = 1.75, C_NW = 0.5, C_MIX = 0.3, C_JET = 0.9, C_CORNER = 1.0, C_CURV = 1.0) in the fully
+//! developed channel at Re_τ = 395, against the DNS and against k-ω SST on the same mesh.
 //!
 //! Same set-up as `fvm_sst_channel_loglaw` (δ = 1, u_τ = 1, ν = 1/395, first-cell y⁺ = 0.5, automatic wall
 //! treatment). The global momentum balance fixes τ_w/ρ = u_τ² = 1 exactly. References: U_b⁺ = 17.55 (DNS of
@@ -8,12 +8,14 @@
 //! same discrete closure, 60 cells, y₁⁺ = 0.5): SST U_b⁺ 17.87, GEKO 18.13 (+1.5 % vs SST), GEKO u⁺(50) =
 //! 14.90 (log law 14.74), u⁺(100) = 17.14 (16.43). Asserted: τ_w within 1 %, GEKO U_b⁺ within 5 % of the
 //! DNS and within 3 % of SST ("defaults close to SST" in an equilibrium boundary layer), u⁺ within 6 %
-//! of the log law at y⁺ = 50 and 100.
+//! of the log law at y⁺ = 50 and 100, invariance of U_b⁺ and τ_w when QCR2000 (C_CORNER) and curvature
+//! (C_CURV) are toggled in straight parallel channel flow, and log-law invariance across C_SEP.
 
 use omp::pde::fvm::mesh::{graded, graded_two_sided, growth_for_first_cell, structured_2d, V3};
-use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
+use omp::pde::fvm::turb::geko_cmix_cor;
+use omp::pde::fvm::{FlowSolver, GekoCoeffs, Init, PatchBc, Settings, Thermal, TurbOptions, Turbulence, WallTreatment};
 
-fn channel(model: Turbulence) -> FlowSolver {
+fn channel(model: Turbulence, geko: GekoCoeffs) -> FlowSolver {
     let (re_tau, ny, y1p, l) = (395.0, 80usize, 0.5, 0.4);
     let nu = 1.0 / re_tau;
     let half = ny / 2;
@@ -23,7 +25,16 @@ fn channel(model: Turbulence) -> FlowSolver {
         .build(&|c: V3, _n: V3| if c[0] < 1e-9 { "left".into() } else if c[0] > l - 1e-9 { "right".into() } else { "wall".into() }, &[("left".into(), "right".into(), [l, 0.0, 0.0])])
         .unwrap();
     let bcs = vec![PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic }];
-    let set = Settings { rho: 1.0, mu: nu, body_force: [1.0, 0.0, 0.0], turbulence: model, wall: WallTreatment::Automatic, alpha_u: 0.9, ..Settings::default() };
+    let set = Settings {
+        rho: 1.0,
+        mu: nu,
+        body_force: [1.0, 0.0, 0.0],
+        turbulence: model,
+        turb: TurbOptions { geko, ..TurbOptions::default() },
+        wall: WallTreatment::Automatic,
+        alpha_u: 0.9,
+        ..Settings::default()
+    };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [15.0, 0.0, 0.0], p: 0.0, k: 1.0, omega: 10.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(6000, 1e-6, &mut |_, _| true);
     assert!(conv, "{model:?}: not converged after {it} iterations");
@@ -34,15 +45,19 @@ fn bulk(s: &FlowSolver) -> f64 {
     (0..s.mesh.n_cells()).map(|i| s.f.u[0][i] * s.mesh.cell_volume[i]).sum::<f64>() / s.mesh.volume()
 }
 
+fn mean_tau(s: &FlowSolver) -> f64 {
+    let w = s.mesh.patch("wall").unwrap();
+    let faces: Vec<usize> = s.mesh.patches[w].faces().collect();
+    faces.iter().map(|&f| s.wall_shear(f)[0].abs()).sum::<f64>() / faces.len() as f64
+}
+
 #[test]
 fn fvm_geko_channel_loglaw() {
     let nu = 1.0 / 395.0;
-    let sst = channel(Turbulence::KOmegaSst);
-    let s = channel(Turbulence::Geko);
+    let sst = channel(Turbulence::KOmegaSst, GekoCoeffs::default());
+    let s = channel(Turbulence::Geko, GekoCoeffs::default());
     let (ub_sst, ub) = (bulk(&sst), bulk(&s));
-    let w = s.mesh.patch("wall").unwrap();
-    let faces: Vec<usize> = s.mesh.patches[w].faces().collect();
-    let tau = faces.iter().map(|&f| s.wall_shear(f)[0].abs()).sum::<f64>() / faces.len() as f64;
+    let tau = mean_tau(&s);
     println!("GEKO: tau_w {tau:.4}, Ub+ {ub:.3} (SST {ub_sst:.3}, DNS 17.55)");
     assert!((tau - 1.0).abs() < 0.01, "wall shear {tau}");
     assert!((ub / 17.55 - 1.0).abs() < 0.05, "bulk velocity {ub}");
@@ -53,4 +68,15 @@ fn fvm_geko_channel_loglaw() {
         println!("y+ {yp}: u+ {u:.3}, log law {log:.3}");
         assert!((u / log - 1.0).abs() < 0.06, "u+ at y+ {yp}: {u} vs {log}");
     }
+
+    // QCR2000 (C_CORNER) and Smirnov–Menter curvature (C_CURV) must leave straight parallel channel flow unchanged.
+    let s_off = channel(Turbulence::Geko, GekoCoeffs { c_corner: 0.0, c_curv: 0.0, ..GekoCoeffs::default() });
+    let (ub_off, tau_off) = (bulk(&s_off), mean_tau(&s_off));
+    assert!((ub / ub_off - 1.0).abs() < 1e-3, "straight channel Ub+ changed with QCR/curv: {ub} vs {ub_off}");
+    assert!((tau - tau_off).abs() < 1e-3, "straight channel tau_w changed with QCR/curv: {tau} vs {tau_off}");
+
+    // Equilibrium log-law invariance when C_SEP changes to 1.0 with coupled C_MIX_cor(1.0) = 0.0.
+    let s_csep1 = channel(Turbulence::Geko, GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
+    let ub_csep1 = bulk(&s_csep1);
+    assert!((ub_csep1 / 17.55 - 1.0).abs() < 0.05, "C_SEP = 1.0 bulk velocity {ub_csep1}");
 }

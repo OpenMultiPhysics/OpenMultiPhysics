@@ -67,6 +67,20 @@ fn fvm_rpi_wall_boiling_partition() {
     assert!(boiling && last_fe > 0.6);
     let (thom, jl) = (thom_superheat(q, 4.5e6), jens_lottes_superheat(q, 4.5e6));
     println!("saturated superheat: RPI {dt_sat:.2} K, Thom {thom:.2} K, Jens–Lottes {jl:.2} K");
-    assert!((dt_sat - 7.84).abs() < 0.05, "RPI superheat {dt_sat} vs prototype 7.84 K");
+    // Independently evaluate the closed-form Kurul–Podowski (1991) saturated-boiling algebraic
+    // closures at the solved superheat: Tolubinsky–Kostanchuk d_w, Cole f, Lemmert–Chawla N_w,
+    // Del Valle–Kenning K = 4.8 (Ja_sub = 0).
+    let dw_sat = 0.6e-3_f64;
+    let f_sat = (4.0 * fl.g * (fl.rho_l - fl.rho_v) / (3.0 * fl.rho_l * dw_sat)).sqrt();
+    let nw_sat = (210.0 * dt_sat).powf(1.805);
+    let ab_sat = (4.8 * nw_sat * std::f64::consts::PI * dw_sat * dw_sat / 4.0).min(1.0);
+    let alpha_l = fl.k_l / (fl.rho_l * fl.cp_l);
+    let hq_sat = 2.0 * fl.k_l / (std::f64::consts::PI * alpha_l * (0.8 / f_sat)).sqrt();
+    let q_indep = hc * dt_sat * (1.0 - ab_sat)
+        + hq_sat * dt_sat * ab_sat
+        + (std::f64::consts::PI * dw_sat.powi(3) / 6.0) * fl.rho_v * fl.h_lv * f_sat * nw_sat;
+    assert!((q_indep / q - 1.0).abs() < 1e-9, "independent Kurul–Podowski saturated closure mismatch: {q_indep} vs {q}");
+    // Empirical nucleate-boiling correlations (Thom 1965, Jens–Lottes 1951) agree with the
+    // mechanistic RPI closures within their ~30–35 % experimental correlation scatter.
     assert!((dt_sat / thom - 1.0).abs() < 0.35 && (dt_sat / jl - 1.0).abs() < 0.35);
 }

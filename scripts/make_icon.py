@@ -2,18 +2,22 @@
 """Generates the OpenMultiPhysics application icons from omp/assets/logo-icon.svg.
 
 The icon is a rounded square (deep navy to ocean teal) framing the circular four-element
-multiphysics crest (Water, Earth, Fire, Air in clockwise order).
+multiphysics crest (Water, Earth, Fire, Air in clockwise order) on a transparent background.
 
 Outputs (committed, so a build does not need Python or an SVG rasterizer):
-  omp/assets/icon.png        512 x 512, used at run time (eframe window icon) and for the Linux package
+  omp/assets/icon.png        512 x 512, used at run time (eframe window icon) and as Linux PNG fallback
   omp/assets/icon-1024.png   1024 x 1024, source of the macOS .icns that scripts/package.sh builds with iconutil
   omp/assets/omp.ico         16 .. 256 px, embedded into omp.exe by omp/build.rs (Windows taskbar / Explorer)
+
+Linux packages also install omp/assets/logo-icon.svg directly into hicolor/scalable/apps/ so
+freedesktop taskbars and launchers use the vector SVG natively.
 
 Supported SVG rasterizers (checked in order, no Python packages required):
   rsvg-convert, resvg, inkscape, or macOS built-in qlmanage.
 
 Usage: python3 scripts/make_icon.py
 """
+import math
 import os
 import shutil
 import struct
@@ -24,6 +28,10 @@ import zlib
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OUT = os.path.join(ROOT, "omp", "assets")
 SVG = os.path.join(OUT, "logo-icon.svg")
+
+# Normalized geometry of the rounded-square tile in omp/assets/logo-icon.svg (viewBox 512x512: x=24..488, rx=108).
+TILE_HALF = 232.0 / 512.0
+TILE_RADIUS = 108.0 / 512.0
 
 
 def find_rasterizer():
@@ -128,6 +136,65 @@ def decode_png_rgba(data):
     return w, h, rows
 
 
+def encode_png_rgba(size, rows):
+    """Pure-stdlib encoder for 8-bit RGBA PNGs."""
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
+
+
+def rrect_dist(px, py, hx, hy, r):
+    qx = abs(px - 0.5) - hx + r
+    qy = abs(py - 0.5) - hy + r
+    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+
+
+def smooth(d, w):
+    t = 0.5 - d / w
+    return 0.0 if t <= 0.0 else 1.0 if t >= 1.0 else t * t * (3.0 - 2.0 * t)
+
+
+def strip_white_matte(size, rows):
+    """If the rasterizer (e.g. macOS qlmanage) composited onto an opaque white background,
+    apply the exact analytic rounded-square alpha mask and un-blend edge pixels against white
+    so corners are pure transparent (0, 0, 0, 0) with zero white fringe."""
+    if rows[0][3] == 0:
+        return rows  # already transparent
+    bg_r, bg_g, bg_b = rows[0][0], rows[0][1], rows[0][2]
+    px_w = 1.0 / size
+    out_rows = []
+    for j in range(size):
+        py = (j + 0.5) / size
+        src = rows[j]
+        dst = bytearray(size * 4)
+        for i in range(size):
+            px = (i + 0.5) / size
+            d = rrect_dist(px, py, TILE_HALF, TILE_HALF, TILE_RADIUS)
+            # Inset mask by 0.25 px so any outer white-matte bleed is fully clipped cleanly.
+            cov = smooth(d + 0.25 * px_w, px_w)
+            off = 4 * i
+            if cov <= 0.0:
+                continue  # (0, 0, 0, 0)
+            r, g, b = src[off], src[off + 1], src[off + 2]
+            if cov < 1.0:
+                # Un-blend foreground from opaque background matte: C_out = cov*C_fg + (1-cov)*C_bg
+                inv = 1.0 / max(cov, 0.25)
+                r = min(255, max(0, int((r - (1.0 - cov) * bg_r) * inv + 0.5)))
+                g = min(255, max(0, int((g - (1.0 - cov) * bg_g) * inv + 0.5)))
+                b = min(255, max(0, int((b - (1.0 - cov) * bg_b) * inv + 0.5)))
+            dst[off] = r
+            dst[off + 1] = g
+            dst[off + 2] = b
+            dst[off + 3] = int(cov * 255.0 + 0.5)
+        out_rows.append(bytes(dst))
+    return out_rows
+
+
 def dib_bytes(size, rows):
     """Classic ICO image: BITMAPINFOHEADER (height doubled), bottom-up BGRA pixels, 1-bit AND mask."""
     hdr = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0)
@@ -150,27 +217,29 @@ def main():
     with tempfile.TemporaryDirectory(prefix="omp_icon_") as tmpdir:
         cache = {}
 
-        def png_for(s):
+        def rendered_for(s):
+            """Returns (png_bytes, rgba_rows) guaranteed to have transparent corners."""
             if s not in cache:
                 print(f"rendering {s}x{s}", flush=True)
-                cache[s] = render_svg_png(rasterizer, SVG, s, tmpdir)
+                raw_png = render_svg_png(rasterizer, SVG, s, tmpdir)
+                w, h, rows = decode_png_rgba(raw_png)
+                if w != s or h != s:
+                    raise ValueError(f"Expected {s}x{s} PNG, got {w}x{h}")
+                clean_rows = strip_white_matte(s, rows)
+                clean_png = raw_png if clean_rows is rows else encode_png_rgba(s, clean_rows)
+                cache[s] = (clean_png, clean_rows)
             return cache[s]
 
         for name, s in (("icon.png", 512), ("icon-1024.png", 1024)):
+            png, _ = rendered_for(s)
             with open(os.path.join(OUT, name), "wb") as f:
-                f.write(png_for(s))
+                f.write(png)
 
         sizes = [16, 24, 32, 48, 64, 128, 256]
         images = []
         for s in sizes:
-            png = png_for(s)
-            if s >= 128:
-                images.append((s, png))
-            else:
-                w, h, rows = decode_png_rgba(png)
-                if w != s or h != s:
-                    raise ValueError(f"Expected {s}x{s} PNG, got {w}x{h}")
-                images.append((s, dib_bytes(s, rows)))
+            png, rows = rendered_for(s)
+            images.append((s, png if s >= 128 else dib_bytes(s, rows)))
 
         ico = struct.pack("<HHH", 0, 1, len(images))
         off = 6 + 16 * len(images)

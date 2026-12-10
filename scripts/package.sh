@@ -766,6 +766,7 @@ elif [ "$REQUIRE_CT" = 1 ]; then
   die "no Cantera mechanism files found (looked in $CT_DIR/share/cantera/data and $ROOT/cantera/data)"
 fi
 cp "$ROOT/omp/assets/icon.png" "$PKG/data/icon.png"
+cp "$ROOT/omp/assets/logo-icon.svg" "$PKG/data/icon.svg"
 mkdir -p "$PKG/models"
 cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
 # documentation: the READMEs, with their links rewritten to the flat names of the package
@@ -832,7 +833,8 @@ DESKTOP
 set -e
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
-mkdir -p "$DATA/applications" "$DATA/icons/hicolor/512x512/apps"
+mkdir -p "$DATA/applications" "$DATA/icons/hicolor/scalable/apps" "$DATA/icons/hicolor/512x512/apps"
+cp "$HERE/data/icon.svg" "$DATA/icons/hicolor/scalable/apps/OpenMultiPhysics.svg"
 cp "$HERE/data/icon.png" "$DATA/icons/hicolor/512x512/apps/OpenMultiPhysics.png"
 sed -e "s|^Exec=.*|Exec=\"$HERE/omp\"|" "$HERE/OpenMultiPhysics.desktop" > "$DATA/applications/OpenMultiPhysics.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DATA/applications" || true

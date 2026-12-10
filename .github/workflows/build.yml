@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64,  os: warp-ubuntu-2204-x64-16x }
+          - { name: linux-x86_64,  os: warp-ubuntu-latest-x64-16x }
           - { name: windows-x86_64, os: warp-windows-2025-x64-16x }
           - { name: macos-arm64,   os: warp-macos-26-arm64-12x }
     defaults:
@@ -612,7 +612,7 @@ jobs:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/tags/rolling'
     needs: package
-    runs-on: warp-ubuntu-2204-x64-2x
+    runs-on: warp-ubuntu-latest-x64-2x
     permissions:
       contents: write
     steps:
@@ -659,7 +659,7 @@ jobs:
     name: Publish pyomp to PyPI
     if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'
     needs: package
-    runs-on: warp-ubuntu-2204-x64-2x
+    runs-on: warp-ubuntu-latest-x64-2x
     environment: pypi
     permissions:
       id-token: write

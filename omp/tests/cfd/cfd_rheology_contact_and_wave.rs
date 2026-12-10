@@ -1,12 +1,15 @@
-//! Tier 1.3 `omp-lbm` rheology, VOF wall wetting + wave maker, and 2-way VOF floating rigid body:
+//! `omp-lbm` rheology, VOF wall wetting + wave maker, and 2-way VOF floating rigid body:
 //!
-//! 1. **Carreau–Yasuda shear-thinning duct** (`80 × 20` D2Q9, `dx = 0.005 m`, `H_eff = 0.09 m`,
+//! 1. **Carreau–Yasuda shear-thinning duct** (`80 × 20` D2Q9, `dx = 0.005 m`, `L = 0.40 m`,
+//!    `H_eff = 0.09 m`, periodic in `x`, no-slip walls in `y`, driven by a localized constant-head
+//!    pump zone `Δp_0 = 12·ρ·ν₀·U_mean·L / H_eff²` at `x ∈ [−0.20, −0.16] m` for `U_mean = 0.25 m/s`,
 //!    `ρ = 1.2 kg/m³`, `ν₀ = 0.012 m²/s`, `ν_∞ = 0.002 m²/s`, `λ = 1.0 s`, `n = 0.4`, `a = 2.0`):
-//!    at wall shear rate `γ̇_w ≈ 6·U/H_eff ≈ 30 s⁻¹`, `ν(γ̇_w) ≈ 0.28·ν₀`, so the Carreau–Yasuda duct
-//!    produces a substantially lower pressure drop (`Δp_CY < 0.70·Δp_Newt`), lower hydraulic
-//!    resistance (`(Δp/U)_CY < 0.65·(Δp/U)_Newt`), and higher flow velocity (`U_CY > U_Newt`) than
-//!    a Newtonian duct at `ν = ν₀`, while the Newtonian baseline matches planar Poiseuille
-//!    `Δp = 8·ρ·ν₀·U_cl·Δx / H_eff²` within 10 %.
+//!    outside the pump zone, the Newtonian baseline has exact independent Poiseuille targets
+//!    `U_cl = 1.5·U_mean = 0.375 m/s`, off-center `u(H_eff/4) = 0.75·U_cl = 0.28125 m/s`, and
+//!    `Δp = 12·ρ·ν₀·U_mean·Δx / H_eff²` across `Δx = 0.20 m` (each checked within 5 %). Under the
+//!    same pressure gradient `Δp_0/L`, the Carreau–Yasuda fluid shear-thins, matching the exact 1D
+//!    Carreau–Yasuda Poiseuille centerline speed within 8 % (`U_CY > 2.5·U_Newt`) with hydraulic
+//!    resistance `(Δp/U)_CY < 0.40·(Δp/U)_Newt`.
 //! 2. **VOF contact angle (`45°` vs `135°`) + regular Airy wave maker** (`48 × 24` D2Q9, `dx = 0.01 m`,
 //!    `σ = 0.3 N/m`, `g = 9.81 m/s²`, `a = 0.02 m`, `T = 0.40 s`, 2 periods):
 //!    both hydrophilic (`45°`) and hydrophobic (`135°`) tanks run cleanly with finite positive
@@ -28,6 +31,47 @@ use omp::geom::convert::rect_edge_interfaces;
 use omp::library::Domain;
 use std::f64::consts::PI;
 
+const DUCT_RHO: f64 = 1.2;
+const DUCT_NU0: f64 = 0.012;
+const DUCT_NU_INF: f64 = 0.002;
+const DUCT_CY_LAMBDA: f64 = 1.0;
+const DUCT_CY_N: f64 = 0.4;
+const DUCT_CY_A: f64 = 2.0;
+const DUCT_LX: f64 = 0.40;
+const DUCT_LY: f64 = 0.10;
+const DUCT_H_EFF: f64 = 0.09; // 18 fluid rows at dx = 0.005 m
+const DUCT_U_MEAN: f64 = 0.25;
+
+/// Exact 1D plane Poiseuille centerline speed for a Carreau–Yasuda fluid under streamwise pressure
+/// gradient `dp_dx` [Pa/m]: integrates `du/dy` from `τ(y) = dp_dx·y = ρ·ν(γ̇)·γ̇` on `y ∈ [0, H/2]`.
+fn carreau_yasuda_poiseuille_centerline(dp_dx: f64) -> f64 {
+    let nu_cy = |g: f64| {
+        DUCT_NU_INF
+            + (DUCT_NU0 - DUCT_NU_INF)
+                * (1.0 + (DUCT_CY_LAMBDA * g).powf(DUCT_CY_A)).powf((DUCT_CY_N - 1.0) / DUCT_CY_A)
+    };
+    let n = 1000_usize;
+    let dy = 0.5 * DUCT_H_EFF / (n as f64);
+    let mut g_prev = 0.0;
+    let mut u_cl = 0.0;
+    for i in 1..=n {
+        let tau = dp_dx * (i as f64) * dy;
+        let (mut lo, mut hi) = (0.0, 1.0e5);
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if DUCT_RHO * nu_cy(mid) * mid < tau {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let g = 0.5 * (lo + hi);
+        u_cl += 0.5 * (g_prev + g) * dy;
+        g_prev = g;
+    }
+    u_cl
+}
+
 fn duct_model(carreau_yasuda: bool) -> Project {
     let mut bld = B::new(
         if carreau_yasuda {
@@ -41,31 +85,52 @@ fn duct_model(carreau_yasuda: bool) -> Project {
         ("dim", ch("2D (D2Q9, x–y plane)")),
         ("cells", i(80)),
         ("fluid", ch("Custom")),
-        ("rho", n(1.2)),
-        ("nu", n(0.012)),
+        ("rho", n(DUCT_RHO)),
+        ("nu", n(DUCT_NU0)),
         ("gravity", b(false)),
-        ("u_inf", f(FnSpec::Const { v: 0.5 })),
+        ("u_inf", f(FnSpec::Const { v: 0.0 })),
         ("dir", v3(1.0, 0.0, 0.0)),
-        ("init_flow", b(true)),
-        ("bc_x", ch("Far field (free stream)")),
+        ("init_flow", b(false)),
+        ("bc_x", ch("Periodic")),
         ("bc_y", ch("No-slip walls")),
-        ("u_ref", n(0.75)),
-        ("u_lat", n(0.06)), // dx = 0.005 m, dt = 4e-4 s, τ0 = 1.076, τ_inf = 0.596
+        ("u_ref", n(1.8)),
+        ("u_lat", n(0.06)), // dx = 0.005 m, dt = 1.667e-4 s, τ0 = 0.740, τ_inf = 0.540
         ("frame_px", i(32)),
     ];
     if carreau_yasuda {
         params.extend([
             ("rheology", ch("Carreau-Yasuda")),
-            ("nu_zero", n(0.012)),
-            ("nu_inf", n(0.002)),
-            ("cy_lambda", n(1.0)),
-            ("cy_n", n(0.4)),
-            ("cy_a", n(2.0)),
+            ("nu_zero", n(DUCT_NU0)),
+            ("nu_inf", n(DUCT_NU_INF)),
+            ("cy_lambda", n(DUCT_CY_LAMBDA)),
+            ("cy_n", n(DUCT_CY_N)),
+            ("cy_a", n(DUCT_CY_A)),
         ]);
     }
     let dom = bld.add("cfd_domain", "Duct", 0.0, 0.0, &params);
     // 80 x 20 cells, x in [-0.20, 0.20], y in [-0.05, 0.05] (18 fluid rows => H_eff = 0.09 m)
-    bld.set_geom(dom, rect_asset("Duct", [0.0, 0.0], [0.40, 0.10], 0.0));
+    bld.set_geom(dom, rect_asset("Duct", [0.0, 0.0], [DUCT_LX, DUCT_LY], 0.0));
+
+    // Localized uniform-in-y pump zone at x in [-0.20, -0.16] (8 cells) imposes exact total head Δp_0
+    // so outside the pump zone -dp/dx = Δp_0 / L = 12·ρ·ν₀·U_mean / H_eff² with zero entrance distortion.
+    let dp_drive = 12.0 * DUCT_RHO * DUCT_NU0 * DUCT_U_MEAN * DUCT_LX / (DUCT_H_EFF * DUCT_H_EFF);
+    let pump = bld.add(
+        "cfd_body",
+        "Pump",
+        -240.0,
+        120.0,
+        &[
+            ("source", ch("Porous / fan blockage")),
+            ("porous_center", v3(-0.18, 0.0, 0.0)),
+            ("porous_size", v3(0.04, DUCT_LY, 1.0)),
+            ("porous_k", n(0.0)),
+            ("forchheimer_c2", n(0.0)),
+            ("fan_dp0", n(dp_drive)),
+            ("fan_dir", v3(1.0, 0.0, 0.0)),
+            ("fan_slope", n(0.0)),
+        ],
+    );
+    bld.con(pump, "domain", dom, "objects");
 
     let up = bld.add(
         "cfd_probe",
@@ -84,13 +149,21 @@ fn duct_model(carreau_yasuda: bool) -> Project {
         120.0,
         &[("pos", v3(0.10, 0.0, 0.0))],
     );
+    let mid = bld.add(
+        "cfd_probe",
+        "Mid",
+        0.0,
+        120.0,
+        &[("pos", v3(0.0, 0.25 * DUCT_H_EFF, 0.0))],
+    );
     bld.con(up, "domain", dom, "objects");
     bld.con(down, "domain", dom, "objects");
+    bld.con(mid, "domain", dom, "objects");
 
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
     p.study.gravity = [0.0; 3];
-    p.study.t_end = 0.50; // 1250 LBM steps (> 7 Newtonian viscous diffusion times)
+    p.study.t_end = 1.80; // > 25 Newtonian diffusion times and > 4.4 ν_inf diffusion times (< 1 % from steady)
     p.study.dt = 0.05;
     p.study.out_dt = 0.05;
     p
@@ -266,29 +339,48 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
     let dp_newt = last(&r_newt, "Up", "pressure difference");
     let dp_cy = last(&r_cy, "Up", "pressure difference");
     let u_newt = 0.5 * (last(&r_newt, "Up", "velocity x") + last(&r_newt, "Down", "velocity x"));
+    let u_mid_newt = last(&r_newt, "Mid", "velocity x");
     let u_cy = 0.5 * (last(&r_cy, "Up", "velocity x") + last(&r_cy, "Down", "velocity x"));
 
-    // Newtonian centerline Poiseuille reference: Δp = 8·ρ·ν₀·U_cl·Δx / H_eff² (H_eff = 18·dx = 0.09 m)
-    let h_eff = 0.09;
-    let dp_pois = 8.0 * 1.2 * 0.012 * u_newt * 0.20 / (h_eff * h_eff);
-    // 10 % tolerance accounts for 18-cell cross-section bounce-back wall placement at τ0 = 1.076
+    // Independent analytical Newtonian Poiseuille targets (no self-reference to measured velocity):
+    // U_cl = 1.5·U_mean, u(H_eff/4) = 0.75·U_cl, Δp = 12·μ₀·U_mean·Δx / H_eff² (Δx = 0.20 m)
+    let u_cl_exact = 1.5 * DUCT_U_MEAN;
+    let dp_exact = 12.0 * DUCT_RHO * DUCT_NU0 * DUCT_U_MEAN * 0.20 / (DUCT_H_EFF * DUCT_H_EFF);
     assert!(
-        rel(dp_newt, dp_pois) < 0.10,
-        "Newtonian duct Δp = {dp_newt:.4} Pa vs Poiseuille {dp_pois:.4} Pa (U_cl = {u_newt:.4} m/s)"
+        rel(u_newt, u_cl_exact) < 0.05,
+        "Newtonian centerline speed {u_newt:.4} m/s vs analytical 1.5·U_mean = {u_cl_exact:.4} m/s"
     );
     assert!(
-        dp_cy > 0.0 && dp_cy < 0.70 * dp_newt,
-        "Carreau-Yasuda shear-thinning Δp = {dp_cy:.4} Pa should be < 70 % of Newtonian {dp_newt:.4} Pa"
+        rel(u_mid_newt, 0.75 * u_cl_exact) < 0.05,
+        "Newtonian parabolic u(H_eff/4) = {u_mid_newt:.4} m/s vs analytical {:.4} m/s",
+        0.75 * u_cl_exact
     );
     assert!(
-        u_cy > u_newt,
-        "Carreau-Yasuda shear-thinning centerline speed {u_cy:.4} m/s should exceed Newtonian {u_newt:.4} m/s"
+        rel(dp_newt, dp_exact) < 0.05,
+        "Newtonian duct Δp = {dp_newt:.4} Pa vs analytical 12·μ·U_mean·Δx/H² = {dp_exact:.4} Pa"
+    );
+
+    // Under the same imposed driving gradient Δp_0 / L, Carreau–Yasuda shear-thins:
+    // Δp across the probe span stays equal to dp_exact while centerline speed jumps to the exact 1D CY solution.
+    let dp_dx = 12.0 * DUCT_RHO * DUCT_NU0 * DUCT_U_MEAN / (DUCT_H_EFF * DUCT_H_EFF);
+    let u_cy_exact = carreau_yasuda_poiseuille_centerline(dp_dx);
+    assert!(
+        rel(dp_cy, dp_exact) < 0.05,
+        "Carreau-Yasuda duct Δp = {dp_cy:.4} Pa vs imposed gradient drop {dp_exact:.4} Pa"
+    );
+    assert!(
+        rel(u_cy, u_cy_exact) < 0.08,
+        "Carreau-Yasuda centerline speed {u_cy:.4} m/s vs exact 1D CY Poiseuille {u_cy_exact:.4} m/s"
+    );
+    assert!(
+        u_cy > 2.5 * u_newt,
+        "Carreau-Yasuda shear-thinning centerline speed {u_cy:.4} m/s should greatly exceed Newtonian {u_newt:.4} m/s"
     );
     let res_cy = dp_cy / u_cy;
     let res_newt = dp_newt / u_newt;
     assert!(
-        res_cy < 0.65 * res_newt,
-        "Carreau-Yasuda hydraulic resistance {res_cy:.4} Pa·s/m should be < 65 % of Newtonian {res_newt:.4} Pa·s/m"
+        res_cy < 0.40 * res_newt,
+        "Carreau-Yasuda hydraulic resistance {res_cy:.4} Pa·s/m should be < 40 % of Newtonian {res_newt:.4} Pa·s/m"
     );
 
     // ---- (b) VOF contact angle (45° vs 135°) + regular Airy wave maker ----

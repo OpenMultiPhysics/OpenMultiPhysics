@@ -15,6 +15,7 @@ pub mod fwh;
 pub mod geom;
 pub mod helper;
 pub mod link;
+pub mod pd_flutter;
 pub mod post;
 pub mod react;
 pub mod scene;

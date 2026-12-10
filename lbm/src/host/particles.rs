@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::domain::decomp::{DomainGrid, SubDomainSpec};
 use crate::host::engine::{FaceConfig, FaceType};
 use crate::host::save::SavedParticleSet;
-use crate::kernels::particles::{PART_OLD_FJ_STRIDE, PART_PV_STRIDE};
+use crate::kernels::particles::{DepKernelCfg, PART_OLD_FJ_STRIDE, PART_PV_STRIDE};
 
 pub const MAX_PARTICLE_ID: i64 = 255;
 pub const MAX_PARTICLE_COUNT: i64 = 100_000_000;
@@ -176,6 +176,153 @@ impl ParticleSet {
 #[derive(Clone, Debug, Default)]
 pub struct ParticlesState {
     pub sets: BTreeMap<u16, ParticleSet>,
+    pub dep_fields: BTreeMap<u16, DepFieldCfg>,
+}
+
+/// Host dielectrophoresis (`DEP_FIELD`) configuration for one particle set (`id`).
+///
+/// Pre-multiplies `alpha * grad` in `f64` and normalizes spatial grids so tiny
+/// Clausius–Mossotti prefactors paired with large `\nabla|\mathbf{E}|^2` never underflow `f32`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepFieldCfg {
+    pub enabled: bool,
+    pub alpha: f64,
+    pub uniform_grad: [f64; 3],
+    pub f_uniform: [f32; 3],
+    pub grid_dims: [u32; 3],
+    /// Normalized gradient field `grad / g_max` in SoA `[gx, gy, gz]`.
+    pub grid_norm: Option<Vec<f32>>,
+    /// Pre-multiplied `f32` scale `alpha * g_max` applied to `grid_norm`.
+    pub alpha_scale: f32,
+}
+
+impl Default for DepFieldCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            alpha: 0.0,
+            uniform_grad: [0.0; 3],
+            f_uniform: [0.0; 3],
+            grid_dims: [1, 1, 1],
+            grid_norm: None,
+            alpha_scale: 0.0,
+        }
+    }
+}
+
+impl DepFieldCfg {
+    /// Builds a normalized/pre-multiplied GPU-ready configuration from a parsed `DEP_FIELD` command.
+    pub fn from_command(
+        cmd: &DepFieldCommand,
+        payload_grid: Option<Vec<f32>>,
+        nz: u32,
+    ) -> Result<Self, String> {
+        let is_2d = nz == 1;
+        match cmd.spec {
+            DepFieldSpec::Off => Ok(Self::default()),
+            DepFieldSpec::Uniform(g) => {
+                let gz = if is_2d { 0.0 } else { g[2] };
+                let fx = (cmd.alpha * g[0]) as f32;
+                let fy = (cmd.alpha * g[1]) as f32;
+                let fz = (cmd.alpha * gz) as f32;
+                if !(fx.is_finite() && fy.is_finite() && fz.is_finite()) {
+                    return Err("DEP_FIELD: force product underflows/overflows f32".to_string());
+                }
+                let enabled = cmd.alpha != 0.0 && (fx != 0.0 || fy != 0.0 || fz != 0.0);
+                Ok(Self {
+                    enabled,
+                    alpha: cmd.alpha,
+                    uniform_grad: [g[0], g[1], gz],
+                    f_uniform: [fx, fy, fz],
+                    grid_dims: [1, 1, 1],
+                    grid_norm: None,
+                    alpha_scale: 0.0,
+                })
+            }
+            DepFieldSpec::Grid { dims } => {
+                let Some(raw) = payload_grid else {
+                    return Err("DEP_FIELD: grid mode missing binary payload".to_string());
+                };
+                let n_cells = (dims[0] as usize)
+                    .checked_mul(dims[1] as usize)
+                    .and_then(|v| v.checked_mul(dims[2] as usize))
+                    .ok_or_else(|| "DEP_FIELD: grid dimensions overflow".to_string())?;
+                let expected = n_cells
+                    .checked_mul(3)
+                    .ok_or_else(|| "DEP_FIELD: grid float count overflow".to_string())?;
+                if raw.len() != expected {
+                    return Err(format!(
+                        "DEP_FIELD: expected {expected} grid floats, got {}",
+                        raw.len()
+                    ));
+                }
+                for (idx, &v) in raw.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(format!("DEP_FIELD: non-finite grid gradient at index {idx}"));
+                    }
+                }
+                let mut g_max = 0.0_f64;
+                for (idx, &v) in raw.iter().enumerate() {
+                    if is_2d && idx >= 2 * n_cells {
+                        continue;
+                    }
+                    g_max = g_max.max((v as f64).abs());
+                }
+                if g_max == 0.0 || cmd.alpha == 0.0 {
+                    return Ok(Self::default());
+                }
+                let alpha_scale_f64 = cmd.alpha * g_max;
+                let alpha_scale = alpha_scale_f64 as f32;
+                if !alpha_scale.is_finite() || alpha_scale == 0.0 {
+                    return Err("DEP_FIELD: grid scale product underflows/overflows f32".to_string());
+                }
+                let inv_g = 1.0_f64 / g_max;
+                let mut grid_norm = vec![0.0_f32; expected];
+                let copy_len = if is_2d { 2 * n_cells } else { expected };
+                for i in 0..copy_len {
+                    grid_norm[i] = ((raw[i] as f64) * inv_g) as f32;
+                }
+                Ok(Self {
+                    enabled: true,
+                    alpha: cmd.alpha,
+                    uniform_grad: [0.0; 3],
+                    f_uniform: [0.0; 3],
+                    grid_dims: dims,
+                    grid_norm: Some(grid_norm),
+                    alpha_scale,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_kernel_cfg(&self, coord_offset: [f32; 3], global_dims: [u32; 3]) -> DepKernelCfg {
+        DepKernelCfg {
+            enabled: self.enabled,
+            has_grid: self.enabled && self.grid_norm.is_some(),
+            f_uniform: self.f_uniform,
+            alpha_scale: self.alpha_scale,
+            grid_dims: self.grid_dims,
+            coord_offset,
+            global_dims,
+        }
+    }
+}
+
+/// Spatial distribution mode of a `DEP_FIELD` command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DepFieldSpec {
+    Off,
+    Uniform([f64; 3]),
+    Grid { dims: [u32; 3] },
+}
+
+/// Parsed `DEP_FIELD` protocol header prior to optional binary spatial payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepFieldCommand {
+    pub id: u16,
+    pub alpha: f64,
+    pub spec: DepFieldSpec,
 }
 
 impl ParticlesState {
@@ -206,6 +353,7 @@ impl ParticlesState {
         }
         if cmd.n == 0 {
             self.sets.remove(&cmd.id);
+            self.dep_fields.remove(&cmd.id);
             return Ok(ParticleUpdateAction::Removed { id: cmd.id });
         }
         let n = cmd.n as usize;
@@ -266,9 +414,26 @@ impl ParticlesState {
 
     /// Removes particle set `id`, returning `ERR` if `id` is unknown (`PREMOVE id`).
     pub fn remove(&mut self, id: u16) -> Result<ParticleSet, String> {
+        self.dep_fields.remove(&id);
         self.sets
             .remove(&id)
             .ok_or_else(|| format!("PREMOVE: unknown particle set {id}"))
+    }
+
+    /// Sets or clears dielectrophoresis field for particle set `id` (`DEP_FIELD`).
+    pub fn set_dep_field(
+        &mut self,
+        cmd: &DepFieldCommand,
+        payload_grid: Option<Vec<f32>>,
+        nz: u32,
+    ) -> Result<DepFieldCfg, String> {
+        let cfg = DepFieldCfg::from_command(cmd, payload_grid, nz)?;
+        if cfg.enabled {
+            self.dep_fields.insert(cmd.id, cfg.clone());
+        } else {
+            self.dep_fields.remove(&cmd.id);
+        }
+        Ok(cfg)
     }
 
     /// Builds deterministic `@@OMP PART` reports for all active sets ordered by ascending set `id`.
@@ -457,6 +622,96 @@ pub fn parse_premove(tokens: &[&str]) -> Result<u16, String> {
         return Err(format!("PREMOVE: id must be 0 ... {MAX_PARTICLE_ID}"));
     }
     Ok(id_i64 as u16)
+}
+
+/// Parses `DEP_FIELD id off` or `DEP_FIELD id alpha uniform gx gy gz` or `DEP_FIELD id alpha grid nxg nyg nzg`.
+pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
+    if tokens.len() < 3 {
+        return Err(
+            "DEP_FIELD: expected DEP_FIELD id <off | alpha uniform gx gy gz | alpha grid nxg nyg nzg>"
+                .to_string(),
+        );
+    }
+    let id_i64 = tokens[1]
+        .parse::<i64>()
+        .map_err(|_| format!("DEP_FIELD: bad id {}", tokens[1]))?;
+    if !(0..=MAX_PARTICLE_ID).contains(&id_i64) {
+        return Err(format!("DEP_FIELD: id must be 0 ... {MAX_PARTICLE_ID}"));
+    }
+    let id = id_i64 as u16;
+    if tokens[2] == "off" {
+        if tokens.len() != 3 {
+            return Err("DEP_FIELD: 'off' takes no extra arguments".to_string());
+        }
+        return Ok(DepFieldCommand {
+            id,
+            alpha: 0.0,
+            spec: DepFieldSpec::Off,
+        });
+    }
+    let alpha = tokens[2]
+        .parse::<f64>()
+        .map_err(|_| format!("DEP_FIELD: bad alpha {}", tokens[2]))?;
+    if !alpha.is_finite() {
+        return Err("DEP_FIELD: alpha must be finite".to_string());
+    }
+    if tokens.len() < 4 {
+        return Err("DEP_FIELD: expected 'uniform' or 'grid' after alpha".to_string());
+    }
+    match tokens[3] {
+        "uniform" => {
+            if tokens.len() != 7 {
+                return Err("DEP_FIELD uniform expects: DEP_FIELD id alpha uniform gx gy gz".to_string());
+            }
+            let gx = tokens[4]
+                .parse::<f64>()
+                .map_err(|_| format!("DEP_FIELD: bad gx {}", tokens[4]))?;
+            let gy = tokens[5]
+                .parse::<f64>()
+                .map_err(|_| format!("DEP_FIELD: bad gy {}", tokens[5]))?;
+            let gz = tokens[6]
+                .parse::<f64>()
+                .map_err(|_| format!("DEP_FIELD: bad gz {}", tokens[6]))?;
+            if !(gx.is_finite() && gy.is_finite() && gz.is_finite()) {
+                return Err("DEP_FIELD: gradient components must be finite".to_string());
+            }
+            Ok(DepFieldCommand {
+                id,
+                alpha,
+                spec: DepFieldSpec::Uniform([gx, gy, gz]),
+            })
+        }
+        "grid" => {
+            if tokens.len() != 7 {
+                return Err("DEP_FIELD grid expects: DEP_FIELD id alpha grid nxg nyg nzg".to_string());
+            }
+            let mut dims = [0_u32; 3];
+            for (k, tok) in tokens[4..7].iter().enumerate() {
+                let d = tok
+                    .parse::<i64>()
+                    .map_err(|_| format!("DEP_FIELD: bad grid dimension '{tok}'"))?;
+                if d < 1 || d > 4096 {
+                    return Err(format!("DEP_FIELD: grid dimension must be in 1..=4096, got {d}"));
+                }
+                dims[k] = d as u32;
+            }
+            let n_cells = (dims[0] as usize)
+                .checked_mul(dims[1] as usize)
+                .and_then(|v| v.checked_mul(dims[2] as usize))
+                .ok_or_else(|| "DEP_FIELD: grid dimensions overflow".to_string())?;
+            if n_cells > 64_000_000 {
+                return Err("DEP_FIELD: grid exceeds 64M voxels".to_string());
+            }
+            Ok(DepFieldCommand {
+                id,
+                alpha,
+                spec: DepFieldSpec::Grid { dims },
+            })
+        }
+        other => Err(format!(
+            "DEP_FIELD: unknown mode '{other}' (expected uniform, grid, or off)"
+        )),
+    }
 }
 
 /// Returns bitmask of periodic global faces (`bit 0 = X`, `bit 1 = Y`, `bit 2 = Z`).
@@ -848,5 +1103,37 @@ mod tests {
         assert!((rep.data[0] - 2.0).abs() < 1e-5);
         assert!((rep.data[6] - 0.3).abs() < 1e-5);
         assert!((rep.data[12] - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dep_field_parsing_and_normalization_avoids_underflow() {
+        let cmd_u =
+            parse_dep_field(&["DEP_FIELD", "2", "1.5e-24", "uniform", "2.0e16", "-3.0e16", "0.0"])
+                .unwrap();
+        let cfg_u = DepFieldCfg::from_command(&cmd_u, None, 1).unwrap();
+        assert!(cfg_u.enabled);
+        assert!((cfg_u.f_uniform[0] - 3.0e-8_f32).abs() < 1e-13);
+        assert!((cfg_u.f_uniform[1] + 4.5e-8_f32).abs() < 1e-13);
+        assert_eq!(cfg_u.f_uniform[2], 0.0);
+
+        // Negative CM prefactor (nDEP) is allowed.
+        let cmd_n =
+            parse_dep_field(&["DEP_FIELD", "2", "-1.0e-24", "uniform", "1.0e16", "0.0", "0.0"])
+                .unwrap();
+        let cfg_n = DepFieldCfg::from_command(&cmd_n, None, 1).unwrap();
+        assert!(cfg_n.f_uniform[0] < 0.0);
+
+        // Spatial grid normalizes to [-1, 1] and preserves alpha * g_max in alpha_scale.
+        let cmd_g = parse_dep_field(&["DEP_FIELD", "0", "2.0e-22", "grid", "2", "1", "1"]).unwrap();
+        let raw = vec![1.0e15_f32, -2.0e15_f32, 0.5e15_f32, 0.0, 0.0, 0.0];
+        let cfg_g = DepFieldCfg::from_command(&cmd_g, Some(raw), 1).unwrap();
+        assert!(cfg_g.enabled);
+        assert!((cfg_g.alpha_scale - 4.0e-7_f32).abs() < 1e-12);
+        let gn = cfg_g.grid_norm.as_ref().unwrap();
+        assert!((gn[0] - 0.5).abs() < 1e-6);
+        assert!((gn[1] + 1.0).abs() < 1e-6);
+
+        assert!(parse_dep_field(&["DEP_FIELD", "2", "off"]).is_ok());
+        assert!(parse_dep_field(&["DEP_FIELD", "300", "off"]).is_err());
     }
 }

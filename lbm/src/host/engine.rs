@@ -35,8 +35,8 @@ use crate::host::output::{
     SliceConfig, VolumeConfig, build_field_phi_plane, build_volume_phi_volume, plane_size,
 };
 use crate::host::particles::{
-    ParticleUpdateAction, ParticlesState, StepPartReport, parse_premove, parse_pseed,
-    periodic_mask_for,
+    DepFieldCfg, ParticleUpdateAction, ParticlesState, StepPartReport, parse_dep_field,
+    parse_premove, parse_pseed, periodic_mask_for,
 };
 use crate::host::probes::{VForceSet, nearest_cell};
 use crate::host::react::{CH_MAX_REACTIONS, ReactState};
@@ -54,11 +54,10 @@ use crate::host::thermal::{
     reconcile_moving_heat_errors, shell_ramp_temperature,
 };
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, POROUS_STRIDE, RheologyCfg, decode_max_speed_sq_bits,
-    enqueue_max_speed_sq, host_compute_pool_budget, launch_apply_boundary_equil,
-    launch_seed_equilibrium, launch_probe_sample,
-    launch_collide_and_stream_opts, launch_macroscopic_update_ext, launch_macroscopic_update_opts,
-    launch_vforce_delta,
+    CoreLaunchCfg, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, decode_max_speed_sq_bits,
+    enqueue_max_speed_sq, enqueue_mhd_mean_u_sub, host_compute_pool_budget,
+    launch_apply_boundary_equil, launch_collide_and_stream_mhd, launch_macroscopic_update_mhd,
+    launch_probe_sample, launch_seed_equilibrium, launch_vforce_delta, mhd_mean_u_groups,
 };
 use crate::kernels::freesurf::{
     eval_fs_metrics, launch_fs_convert_mark, launch_fs_curvature_contact,
@@ -78,13 +77,13 @@ use crate::kernels::omp_thermal::{
     launch_wall_dv_thermal,
 };
 use crate::kernels::particles::{
-    ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive,
-    launch_particles_couple_stokes, launch_particles_remove_forces,
+    DepKernelCfg, ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive_dep,
+    launch_particles_couple_stokes_dep, launch_particles_remove_forces,
 };
 use crate::kernels::thermal::{
-    ThermalLaunchCfg, launch_compute_frozen_omega_t,
-    launch_collide_and_stream_thermal_opts, launch_thermal_apply_boundary_equil,
-    launch_thermal_init_equil, launch_thermal_collide_and_stream_opts, launch_thermal_update_t,
+    ThermalLaunchCfg, launch_collide_and_stream_thermal_mhd, launch_compute_frozen_omega_t,
+    launch_thermal_apply_boundary_equil, launch_thermal_collide_and_stream_opts,
+    launch_thermal_init_equil, launch_thermal_update_t,
 };
 use crate::kernels::voxel::{
     launch_add_mass, launch_add_uniform_force, launch_force_cells_ext,
@@ -275,6 +274,7 @@ struct GpuBuffers {
     u: Handle,
     f_field: Handle,
     max_u_buf: Handle,
+    mhd_mean_buf: Handle,
     vf_cells: Option<Handle>,
     vf_df: Option<Handle>,
     vf_cap: usize,
@@ -291,6 +291,7 @@ struct GpuBuffers {
     ch: Option<ReactGpuBuffers>,
     ibms: BTreeMap<i32, IbmGpuBuffers>,
     particles: BTreeMap<u16, ParticleGpuBuffers>,
+    dep_grids: BTreeMap<u16, Handle>,
     part_mig_flag: Handle,
     porous_tab: Option<Handle>,
     porous_len: usize,
@@ -340,6 +341,7 @@ pub struct LbmEngine {
     t_flow: u64,
     frozen_flow: bool,
     rheo: RheologyCfg,
+    mhd: MhdCfg,
     porous: BTreeMap<u16, PorousBox>,
     porous_order: Vec<u16>,
     porous_table: Vec<f32>,
@@ -717,6 +719,7 @@ impl LbmEngine {
             t_flow: 0,
             frozen_flow: false,
             rheo: RheologyCfg::default(),
+            mhd: MhdCfg::default(),
             porous: BTreeMap::new(),
             porous_order: Vec::new(),
             porous_table: Vec::new(),
@@ -924,8 +927,9 @@ impl LbmEngine {
                     let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
                     let client = &self.client;
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    run_kernel("launch_macroscopic_update", || {
-                        launch_macroscopic_update_ext(
+                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                    run_kernel("launch_macroscopic_update_mhd", || {
+                        launch_macroscopic_update_mhd(
                             client,
                             cfg,
                             t,
@@ -935,6 +939,8 @@ impl LbmEngine {
                             &gpu.u,
                             &gpu.f_field,
                             th_param,
+                            porous,
+                            self.mhd,
                         );
                     })?;
                     HostStaging::sync(client)?;
@@ -1085,8 +1091,9 @@ impl LbmEngine {
                     let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
                     let client = &self.client;
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    run_kernel("launch_macroscopic_update", || {
-                        launch_macroscopic_update_ext(
+                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                    run_kernel("launch_macroscopic_update_mhd", || {
+                        launch_macroscopic_update_mhd(
                             client,
                             cfg,
                             t,
@@ -1096,6 +1103,8 @@ impl LbmEngine {
                             &gpu.u,
                             &gpu.f_field,
                             th_param,
+                            porous,
+                            self.mhd,
                         );
                     })?;
                     HostStaging::sync(client)?;
@@ -2142,6 +2151,178 @@ impl LbmEngine {
         Ok(())
     }
 
+    #[inline]
+    fn sync_mhd_to_multi(&mut self) {
+        if let Some(ref mut multi) = self.multi {
+            multi.mhd = self.mhd;
+        }
+    }
+
+    /// Configures magnetohydrodynamic Lorentz braking + electric forcing (`MHD` command).
+    ///
+    /// Syntax: `MHD <Bx> <By> <Bz> <sigma_lat> [Ex=<f> Ey=<f> Ez=<f> wc=<c_w>]` or `MHD off`.
+    pub fn set_mhd(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() == 2 && tokens[1] == "off" {
+            self.mhd = MhdCfg::default();
+            self.sync_mhd_to_multi();
+            return Ok(());
+        }
+        if tokens.len() < 5 {
+            return Err(
+                "MHD expects <Bx> <By> <Bz> <sigma> [Ex=<f> Ey=<f> Ez=<f> wc=<c_w>] or 'MHD off'"
+                    .to_string(),
+            );
+        }
+        let bx = parse_f32("MHD", tokens[1])?;
+        let by = parse_f32("MHD", tokens[2])?;
+        let bz = parse_f32("MHD", tokens[3])?;
+        let sigma = parse_f32("MHD", tokens[4])?;
+        if sigma < 0.0 {
+            return Err("MHD: conductivity sigma must be >= 0".to_string());
+        }
+        let mut e_field = [0.0_f32; 3];
+        let mut wall_c = -1.0_f32;
+        for &tok in &tokens[5..] {
+            let Some((k, v)) = tok.split_once('=') else {
+                return Err(format!("MHD: expected key=value option, got '{tok}'"));
+            };
+            let val = parse_f32("MHD", v)?;
+            match k {
+                "Ex" | "ex" => e_field[0] = val,
+                "Ey" | "ey" => e_field[1] = val,
+                "Ez" | "ez" => e_field[2] = val,
+                "wc" => {
+                    if val < 0.0 && (val + 1.0).abs() > 1.0e-5 {
+                        return Err("MHD: wc must be >= 0 (or -1 for fixed E)".to_string());
+                    }
+                    wall_c = val;
+                }
+                _ => return Err(format!("MHD: unknown option '{k}'")),
+            }
+        }
+        let b2 = bx * bx + by * by + bz * bz;
+        let enabled = sigma > 0.0 && b2 > 0.0;
+        if enabled && self.fs {
+            return Err("MHD: magnetohydrodynamics is not supported with free surface (fs=1)".to_string());
+        }
+        self.mhd = MhdCfg {
+            enabled,
+            b: [bx, by, bz],
+            sigma,
+            e_field,
+            e_ind: [0.0; 3],
+            wall_c,
+        };
+        self.sync_mhd_to_multi();
+        Ok(())
+    }
+
+    fn update_mhd_induced_e(&mut self) -> Result<(), String> {
+        if !self.mhd.enabled || self.mhd.wall_c < 0.0 {
+            return Ok(());
+        }
+        let has_moving_thermal = self.has_moving_thermal_boundary();
+        let u_mean = if let Some(ref mut multi) = self.multi {
+            multi.mhd = self.mhd;
+            multi.post_step_update(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                has_moving_thermal,
+                self.t_flow,
+                false,
+                true,
+            )?;
+            multi.compute_mean_u(&self.clients)?
+        } else {
+            let gpu = self.gpu.as_ref().ok_or("MHD: missing GPU buffers")?;
+            let client = &self.client;
+            let cfg = self.cfg;
+            let tcfg = self.thermal_cfg();
+            let t_now = self.t;
+            let t_flow = self.t_flow;
+            if self.thermal {
+                if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                    let t_fr = if has_moving_thermal {
+                        gpu.t_frozen.as_ref()
+                    } else {
+                        None
+                    };
+                    run_kernel("launch_thermal_update_t(mhd)", || {
+                        launch_thermal_update_t(
+                            client, tcfg, t_now, gi, &gpu.flags, th, t_fr, &gpu.u,
+                        );
+                    })?;
+                }
+            }
+            let th_param = gpu.t_buf.as_ref().map(|h| (h, self.beta));
+            let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+            run_kernel("launch_macroscopic_update_mhd(mean_u)", || {
+                launch_macroscopic_update_mhd(
+                    client,
+                    cfg,
+                    t_flow,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.rho,
+                    &gpu.u,
+                    &gpu.f_field,
+                    th_param,
+                    porous,
+                    self.mhd,
+                );
+            })?;
+            let ibox = InteriorBox::full(cfg.nx, cfg.ny, cfg.nz);
+            let mut n_groups = 0_u32;
+            run_kernel("enqueue_mhd_mean_u_sub", || {
+                n_groups = enqueue_mhd_mean_u_sub(
+                    client,
+                    cfg,
+                    &gpu.flags,
+                    &gpu.u,
+                    &gpu.mhd_mean_buf,
+                    ibox,
+                );
+            })?;
+            HostStaging::sync(client)?;
+            let raw: Vec<f32> = HostStaging::read_typed(client, gpu.mhd_mean_buf.clone())?;
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut sz = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            for g in 0..(n_groups as usize) {
+                let b = g * 4;
+                sx += raw[b] as f64;
+                sy += raw[b + 1] as f64;
+                sz += raw[b + 2] as f64;
+                cnt += raw[b + 3] as f64;
+            }
+            if cnt > 0.0 {
+                [sx / cnt, sy / cnt, sz / cnt]
+            } else {
+                [0.0; 3]
+            }
+        };
+        let scale = -1.0_f64 / (1.0_f64 + (self.mhd.wall_c as f64));
+        let bx = self.mhd.b[0] as f64;
+        let by = self.mhd.b[1] as f64;
+        let bz = self.mhd.b[2] as f64;
+        let uxb = [
+            u_mean[1] * bz - u_mean[2] * by,
+            u_mean[2] * bx - u_mean[0] * bz,
+            u_mean[0] * by - u_mean[1] * bx,
+        ];
+        self.mhd.e_ind = [
+            (scale * uxb[0]) as f32,
+            (scale * uxb[1]) as f32,
+            (scale * uxb[2]) as f32,
+        ];
+        self.sync_mhd_to_multi();
+        Ok(())
+    }
+
     pub fn set_frozen_flow(&mut self, tokens: &[&str]) -> Result<(), String> {
         if tokens.len() != 2 {
             return Err(format!(
@@ -2194,8 +2375,8 @@ impl LbmEngine {
         let client = &self.client;
         let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
         let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-        run_kernel("launch_macroscopic_update_opts(freeze)", || {
-            launch_macroscopic_update_opts(
+        run_kernel("launch_macroscopic_update_mhd(freeze)", || {
+            launch_macroscopic_update_mhd(
                 client,
                 cfg,
                 t_flow,
@@ -2206,6 +2387,7 @@ impl LbmEngine {
                 &gpu.f_field,
                 th_param,
                 porous,
+                self.mhd,
             );
         })?;
         if thermal && cfg.les {
@@ -2419,6 +2601,65 @@ impl LbmEngine {
         let removed = self.particles.remove(id)?;
         if self.started {
             self.part_remove_gpu(id, removed.mode.is_coupled())?;
+            if let Some(ref mut multi) = self.multi {
+                multi.sync_dep_grid(&self.clients, id, None);
+            } else if let Some(ref mut gpu) = self.gpu {
+                gpu.dep_grids.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_dep_field(
+        &mut self,
+        tokens: &[&str],
+        payload: Option<Vec<f32>>,
+    ) -> Result<(), String> {
+        let cmd = parse_dep_field(tokens)?;
+        let cfg = self.particles.set_dep_field(&cmd, payload, self.cfg.nz)?;
+        if self.started {
+            self.sync_dep_grid_cfg(cmd.id, &cfg);
+        }
+        Ok(())
+    }
+
+    fn sync_dep_grid_cfg(&mut self, id: u16, cfg: &DepFieldCfg) {
+        let data = if cfg.enabled {
+            cfg.grid_norm.as_deref()
+        } else {
+            None
+        };
+        if let Some(ref mut multi) = self.multi {
+            multi.sync_dep_grid(&self.clients, id, data);
+        } else if let Some(ref mut gpu) = self.gpu {
+            gpu.dep_grids.remove(&id);
+            if let Some(slice) = data {
+                gpu.dep_grids
+                    .insert(id, HostStaging::upload_slice(&self.client, slice));
+            }
+        }
+    }
+
+    fn sync_dep_grids_gpu(&mut self) -> Result<(), String> {
+        let entries: Vec<(u16, Option<Vec<f32>>)> = self
+            .particles
+            .dep_fields
+            .iter()
+            .filter_map(|(&id, cfg)| {
+                cfg.enabled
+                    .then(|| (id, cfg.grid_norm.clone()))
+            })
+            .collect();
+        for (id, data) in entries {
+            if let Some(ref mut multi) = self.multi {
+                multi.sync_dep_grid(&self.clients, id, data.as_deref());
+            } else if let Some(ref mut gpu) = self.gpu {
+                gpu.dep_grids.remove(&id);
+                if let Some(slice) = data {
+                    gpu.dep_grids
+                        .insert(id, HostStaging::upload_slice(&self.client, &slice));
+                }
+            }
         }
         Ok(())
     }
@@ -2551,6 +2792,7 @@ impl LbmEngine {
             ibm: saved_ibm,
             particles: saved_particles,
             vforces,
+            mhd_e_ind: self.mhd.e_ind,
         });
         self.startup.acc_saved = self.startup.acc_applied;
         self.startup.s_saved = self.startup.s_applied;
@@ -2679,6 +2921,8 @@ impl LbmEngine {
         self.t = saved.t;
         self.t_flow = saved.t_flow;
         self.frozen_flow = saved.frozen_flow;
+        self.mhd.e_ind = saved.mhd_e_ind;
+        self.sync_mhd_to_multi();
         self.t_eval = (saved.t_eval != u64::MAX).then_some(saved.t_eval);
         // the restored f_field and far-field cells hold the startup ramp state of the snapshot
         self.startup.acc_applied = self.startup.acc_saved;
@@ -2950,6 +3194,7 @@ impl LbmEngine {
                 fs_init
                     .as_ref()
                     .map(|(p, m)| (p.as_slice(), m.as_slice())),
+                self.mhd,
             )?;
             if !self.porous_table.is_empty() {
                 multi.sync_porous_table(&self.clients, &self.porous_table);
@@ -2992,6 +3237,7 @@ impl LbmEngine {
                         porous_table.len(),
                     )
                 };
+                let full_ibox = InteriorBox::full(self.cfg.nx, self.cfg.ny, self.cfg.nz);
                 GpuBuffers {
                     fi,
                     flags: flags_h,
@@ -2999,6 +3245,10 @@ impl LbmEngine {
                     u: u_h,
                     f_field: f_h,
                     max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
+                    mhd_mean_buf: HostStaging::upload_slice(
+                        &self.client,
+                        &vec![0.0_f32; 4 * (mhd_mean_u_groups(full_ibox) as usize)],
+                    ),
                     vf_cells: None,
                     vf_df: None,
                     vf_cap: 0,
@@ -3015,6 +3265,7 @@ impl LbmEngine {
                     ch: None,
                     ibms: BTreeMap::new(),
                     particles: BTreeMap::new(),
+                    dep_grids: BTreeMap::new(),
                     part_mig_flag: HostStaging::upload_slice(&self.client, &[0_u32; 1]),
                     porous_tab,
                     porous_len,
@@ -3053,8 +3304,9 @@ impl LbmEngine {
                 })?;
                 if !self.fs {
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    run_kernel("launch_macroscopic_update", || {
-                        launch_macroscopic_update_ext(
+                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                    run_kernel("launch_macroscopic_update_mhd", || {
+                        launch_macroscopic_update_mhd(
                             client,
                             cfg,
                             0,
@@ -3064,6 +3316,8 @@ impl LbmEngine {
                             &gpu.u,
                             &gpu.f_field,
                             th_param,
+                            porous,
+                            self.mhd,
                         );
                     })?;
                 }
@@ -3130,6 +3384,7 @@ impl LbmEngine {
         for id in part_ids {
             self.part_alloc_gpu(id)?;
         }
+        self.sync_dep_grids_gpu()?;
 
         if self.scalars.is_on() || !self.scalars.sources.is_empty() {
             resolve_all_non_qwall_sources(
@@ -3300,13 +3555,15 @@ impl LbmEngine {
                     self.rebuild_rest_accumulator()?;
                 }
 
+                let need_mhd_ind = !frozen && self.mhd.enabled && self.mhd.wall_c >= 0.0;
                 let need_per_step = any_moving
                     || any_ibm
                     || any_src
                     || any_rest
                     || any_shell
                     || (!frozen && self.fs)
-                    || any_particles;
+                    || any_particles
+                    || need_mhd_ind;
                 let mut rest_steps = 0_u64;
                 let t0 = Instant::now();
 
@@ -3370,6 +3627,9 @@ impl LbmEngine {
                         if any_shell {
                             self.shell_step_all(done + s, n_steps_u64)?;
                         }
+                        if need_mhd_ind {
+                            self.update_mhd_induced_e()?;
+                        }
                         if self.fs {
                             let t_cur = self.t_flow;
                             let wave_profiles = self.eval_wave_profiles(t_cur);
@@ -3412,8 +3672,8 @@ impl LbmEngine {
                                 } else {
                                     None
                                 };
-                                run_kernel("launch_collide_and_stream_thermal_opts", || {
-                                    launch_collide_and_stream_thermal_opts(
+                                run_kernel("launch_collide_and_stream_thermal_mhd", || {
+                                    launch_collide_and_stream_thermal_mhd(
                                         client,
                                         cfg,
                                         tcfg,
@@ -3429,11 +3689,12 @@ impl LbmEngine {
                                         beta,
                                         self.rheo,
                                         porous,
+                                        self.mhd,
                                     );
                                 })?;
                             } else {
-                                run_kernel("launch_collide_and_stream_opts", || {
-                                    launch_collide_and_stream_opts(
+                                run_kernel("launch_collide_and_stream_mhd", || {
+                                    launch_collide_and_stream_mhd(
                                         client,
                                         cfg,
                                         t_cur,
@@ -3445,6 +3706,7 @@ impl LbmEngine {
                                         None,
                                         self.rheo,
                                         porous,
+                                        self.mhd,
                                     );
                                 })?;
                             }
@@ -3589,7 +3851,7 @@ impl LbmEngine {
                                             } else {
                                                 None
                                             };
-                                            launch_collide_and_stream_thermal_opts(
+                                            launch_collide_and_stream_thermal_mhd(
                                                 client,
                                                 cfg,
                                                 tcfg,
@@ -3605,9 +3867,10 @@ impl LbmEngine {
                                                 beta,
                                                 self.rheo,
                                                 porous,
+                                                self.mhd,
                                             );
                                         } else {
-                                            launch_collide_and_stream_opts(
+                                            launch_collide_and_stream_mhd(
                                                 client,
                                                 cfg,
                                                 self.t_flow + s,
@@ -3619,6 +3882,7 @@ impl LbmEngine {
                                                 None,
                                                 self.rheo,
                                                 porous,
+                                                self.mhd,
                                             );
                                         }
                                     }
@@ -3825,8 +4089,8 @@ impl LbmEngine {
                     }
                     if need_fields && !frozen {
                         let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                        run_kernel("launch_macroscopic_update_opts", || {
-                            launch_macroscopic_update_opts(
+                        run_kernel("launch_macroscopic_update_mhd", || {
+                            launch_macroscopic_update_mhd(
                                 client,
                                 cfg,
                                 t_flow_now,
@@ -3837,6 +4101,7 @@ impl LbmEngine {
                                 &gpu.f_field,
                                 th_param,
                                 porous,
+                                self.mhd,
                             );
                         })?;
                     }
@@ -4298,8 +4563,8 @@ impl LbmEngine {
         if !self.fs && !frozen {
             let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_opts", || {
-                launch_macroscopic_update_opts(
+            run_kernel("launch_macroscopic_update_mhd", || {
+                launch_macroscopic_update_mhd(
                     client,
                     cfg,
                     t_flow,
@@ -4310,6 +4575,7 @@ impl LbmEngine {
                     &gpu.f_field,
                     th_param,
                     porous,
+                    self.mhd,
                 );
             })?;
         }
@@ -6455,8 +6721,9 @@ impl LbmEngine {
             run_kernel("launch_thermal_update_t", || {
                 launch_thermal_update_t(client, tcfg, t_now, gi, &gpu.flags, th, Some(t_fr), &gpu.u);
             })?;
-            run_kernel("launch_macroscopic_update", || {
-                launch_macroscopic_update_ext(
+            let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+            run_kernel("launch_macroscopic_update_mhd", || {
+                launch_macroscopic_update_mhd(
                     client,
                     cfg,
                     t_now,
@@ -6466,6 +6733,8 @@ impl LbmEngine {
                     &gpu.u,
                     &gpu.f_field,
                     Some((th, beta)),
+                    porous,
+                    self.mhd,
                 );
             })?;
             let t_bytes = HostStaging::read_sync(client, th.clone())?;
@@ -7109,8 +7378,9 @@ impl LbmEngine {
                 }
             }
             let th_param = gpu.t_buf.as_ref().map(|h| (h, self.beta));
-            run_kernel("launch_macroscopic_update(part)", || {
-                launch_macroscopic_update_ext(
+            let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+            run_kernel("launch_macroscopic_update_mhd(part)", || {
+                launch_macroscopic_update_mhd(
                     client,
                     cfg,
                     t_now,
@@ -7120,6 +7390,8 @@ impl LbmEngine {
                     &gpu.u,
                     &gpu.f_field,
                     th_param,
+                    porous,
+                    self.mhd,
                 );
             })?;
         }
@@ -7153,12 +7425,22 @@ impl LbmEngine {
                 halo_w: 0,
                 ibox,
             };
+            let dep_cfg = self
+                .particles
+                .dep_fields
+                .get(&id)
+                .map_or_else(DepKernelCfg::default, |df| {
+                    df.to_kernel_cfg([0.0; 3], [cfg.nx, cfg.ny, cfg.nz])
+                });
+            let dep_grid = gpu.dep_grids.get(&id);
             if set.mode.is_coupled() {
-                run_kernel("launch_particles_couple_stokes", || {
-                    launch_particles_couple_stokes(
+                run_kernel("launch_particles_couple_stokes_dep", || {
+                    launch_particles_couple_stokes_dep(
                         client,
                         pcfg,
                         native_atomics,
+                        dep_cfg,
+                        dep_grid,
                         &gpu.rho,
                         &gpu.u,
                         &gpu.flags,
@@ -7170,10 +7452,12 @@ impl LbmEngine {
                     );
                 })?;
             } else {
-                run_kernel("launch_particles_advect_passive", || {
-                    launch_particles_advect_passive(
+                run_kernel("launch_particles_advect_passive_dep", || {
+                    launch_particles_advect_passive_dep(
                         client,
                         pcfg,
+                        dep_cfg,
+                        dep_grid,
                         &gpu.u,
                         &gpu.flags,
                         &pg.pv,

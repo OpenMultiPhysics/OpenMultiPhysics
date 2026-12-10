@@ -81,6 +81,7 @@ pub struct Helper {
     rx: Receiver<Msg>,
     stderr: Arc<Mutex<Vec<String>>>,
     dead: bool,
+    in_flight: bool,
 }
 
 /// Strips ANSI escapes and carriage returns of an `omp-lbm` console line.
@@ -213,7 +214,7 @@ impl Helper {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Helper { name, child, stdin, rx, stderr, dead: false })
+        Ok(Helper { name, child, stdin, rx, stderr, dead: false, in_flight: false })
     }
 
     /// The last lines `omp-lbm` printed (stderr of the helper).
@@ -290,16 +291,74 @@ impl Helper {
         }
     }
 
-    /// Sends a command and waits for its reply.
+    /// Sends a command and waits for its reply. If a previous asynchronous command is still in
+    /// flight, drains its reply first so the stdin/stdout protocol stream stays synchronized.
     pub fn call(&mut self, line: &str, payload: Option<&[f32]>, timeout: Duration) -> Result<Reply, String> {
+        if self.in_flight {
+            let _ = self.recv_async_timeout(timeout)?;
+        }
         self.send(line, payload)?;
         self.reply(timeout)
+    }
+
+    /// Whether an asynchronous command sent via [`Helper::send_async`] has an uncollected reply.
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Sends a command line asynchronously without blocking for its reply block.
+    ///
+    /// Fails if a previous asynchronous command is still in flight so pipelined callers cannot
+    /// double-send and desynchronize the `omp-lbm` stdin/stdout stream. Collect the reply with
+    /// [`Helper::recv_async`] (or [`Helper::recv_async_timeout`]).
+    pub fn send_async(&mut self, cmd: &str) -> Result<(), String> {
+        if self.in_flight {
+            return Err(format!("{}: cannot send async command while a previous async command is still in flight", self.name));
+        }
+        self.send(cmd, None)?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Collects the reply block of an in-flight asynchronous command (default 4-hour step timeout).
+    pub fn recv_async(&mut self) -> Result<Reply, String> {
+        self.recv_async_timeout(Duration::from_secs(4 * 3600))
+    }
+
+    /// Collects the reply block of an in-flight asynchronous command with an explicit timeout.
+    pub fn recv_async_timeout(&mut self, timeout: Duration) -> Result<Reply, String> {
+        if !self.in_flight {
+            return Err(format!("{}: no async command is in flight", self.name));
+        }
+        self.in_flight = false;
+        self.reply(timeout)
+    }
+
+    /// Best-effort bounded drain used on `Drop` so a nearly-finished async reply completes cleanly
+    /// before `QUIT` without blocking teardown indefinitely.
+    fn drain_brief(&mut self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(Msg::Line(l)) if l == "END" || l.starts_with("ERR ") => return,
+                Ok(Msg::Line(_)) | Ok(Msg::Bin(_, _)) => continue,
+                Ok(Msg::Eof) | Err(_) => return,
+            }
+        }
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
         if !self.dead {
+            if self.in_flight {
+                self.in_flight = false;
+                self.drain_brief(Duration::from_millis(250));
+            }
             let _ = writeln!(self.stdin, "QUIT");
             let _ = self.stdin.flush();
             for _ in 0..20 {

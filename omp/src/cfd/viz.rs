@@ -14,6 +14,161 @@ pub struct CfdViz {
     pub domains: Vec<DomainViz>,
 }
 
+/// Optical appearance preset for free-surface liquids (VOF LBM and SPH domains) across 2D, 3D raster, and path-traced viewers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiquidAppearance {
+    /// Pure clear water (IOR 1.333, Pope & Fry 1997 absorption)
+    #[default]
+    Water,
+    /// Deep coastal / ocean water (stronger teal-sapphire absorption)
+    Ocean,
+    /// Amber lubricating / gearbox / hydraulic oil (IOR 1.47)
+    Oil,
+    /// Ethylene-glycol / radiator coolant (translucent emerald-teal, IOR 1.38)
+    Coolant,
+    /// Cryogenic liquid (LOX / LH2 / LN2, pale ice-blue, IOR 1.22)
+    Cryogenic,
+    /// Viscous golden honey / polymer melt (IOR 1.49)
+    Honey,
+    /// Reflective liquid metal (mercury / GaInSn, high Fresnel reflectance)
+    LiquidMetal,
+}
+
+impl LiquidAppearance {
+    pub const ALL: [LiquidAppearance; 7] = [
+        LiquidAppearance::Water,
+        LiquidAppearance::Ocean,
+        LiquidAppearance::Oil,
+        LiquidAppearance::Coolant,
+        LiquidAppearance::Cryogenic,
+        LiquidAppearance::Honey,
+        LiquidAppearance::LiquidMetal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LiquidAppearance::Water => "Clear Water",
+            LiquidAppearance::Ocean => "Deep Water / Ocean",
+            LiquidAppearance::Oil => "Gearbox / Hydraulic Oil",
+            LiquidAppearance::Coolant => "Coolant (Glycol)",
+            LiquidAppearance::Cryogenic => "Cryogenic (LOX/LN2)",
+            LiquidAppearance::Honey => "Viscous Amber / Honey",
+            LiquidAppearance::LiquidMetal => "Liquid Metal",
+        }
+    }
+
+    /// Physical index of refraction.
+    pub fn ior(self) -> f32 {
+        match self {
+            LiquidAppearance::Water => 1.333,
+            LiquidAppearance::Ocean => 1.338,
+            LiquidAppearance::Oil => 1.47,
+            LiquidAppearance::Coolant => 1.38,
+            LiquidAppearance::Cryogenic => 1.22,
+            LiquidAppearance::Honey => 1.49,
+            LiquidAppearance::LiquidMetal => 2.1,
+        }
+    }
+
+    /// Beer-Lambert linear RGB absorption coefficients [1/m] for path tracing.
+    pub fn absorption(self) -> [f32; 3] {
+        match self {
+            LiquidAppearance::Water => [0.30, 0.0565, 0.0137],
+            LiquidAppearance::Ocean => [0.95, 0.24, 0.08],
+            LiquidAppearance::Oil => [0.35, 1.45, 5.20],
+            LiquidAppearance::Coolant => [2.20, 0.18, 0.65],
+            LiquidAppearance::Cryogenic => [0.45, 0.14, 0.04],
+            LiquidAppearance::Honey => [0.55, 2.20, 8.50],
+            LiquidAppearance::LiquidMetal => [12.0, 11.5, 11.0],
+        }
+    }
+
+    /// Shallow / near-surface sRGB tint (0..1) for real-time 2D/3D liquid shading.
+    pub fn shallow_rgb(self) -> [f32; 3] {
+        match self {
+            LiquidAppearance::Water => [0.30, 0.78, 0.94],
+            LiquidAppearance::Ocean => [0.10, 0.64, 0.76],
+            LiquidAppearance::Oil => [0.92, 0.66, 0.16],
+            LiquidAppearance::Coolant => [0.18, 0.86, 0.60],
+            LiquidAppearance::Cryogenic => [0.68, 0.88, 0.99],
+            LiquidAppearance::Honey => [0.95, 0.64, 0.10],
+            LiquidAppearance::LiquidMetal => [0.78, 0.82, 0.86],
+        }
+    }
+
+    /// Deep / bulk sRGB tint (0..1) for Beer-Lambert depth shading.
+    pub fn deep_rgb(self) -> [f32; 3] {
+        match self {
+            LiquidAppearance::Water => [0.05, 0.30, 0.58],
+            LiquidAppearance::Ocean => [0.02, 0.16, 0.36],
+            LiquidAppearance::Oil => [0.44, 0.22, 0.02],
+            LiquidAppearance::Coolant => [0.04, 0.38, 0.28],
+            LiquidAppearance::Cryogenic => [0.22, 0.50, 0.78],
+            LiquidAppearance::Honey => [0.52, 0.24, 0.02],
+            LiquidAppearance::LiquidMetal => [0.42, 0.46, 0.52],
+        }
+    }
+
+    /// Foam / crest highlight sRGB color (0..1).
+    pub fn foam_rgb(self) -> [f32; 3] {
+        match self {
+            LiquidAppearance::Oil | LiquidAppearance::Honey => [0.99, 0.91, 0.72],
+            LiquidAppearance::Coolant => [0.85, 0.99, 0.93],
+            LiquidAppearance::LiquidMetal => [0.96, 0.98, 1.00],
+            _ => [0.93, 0.97, 1.00],
+        }
+    }
+
+    /// Normal-incidence translucency alpha (0..1); grazing angles increase toward opaque via Fresnel.
+    pub fn base_alpha(self) -> f32 {
+        match self {
+            LiquidAppearance::Water => 0.44,
+            LiquidAppearance::Ocean => 0.62,
+            LiquidAppearance::Oil => 0.68,
+            LiquidAppearance::Coolant => 0.58,
+            LiquidAppearance::Cryogenic => 0.42,
+            LiquidAppearance::Honey => 0.76,
+            LiquidAppearance::LiquidMetal => 0.96,
+        }
+    }
+
+    /// Surface GGX roughness (0..1).
+    pub fn roughness(self) -> f32 {
+        match self {
+            LiquidAppearance::Water | LiquidAppearance::Cryogenic => 0.05,
+            LiquidAppearance::Ocean | LiquidAppearance::Coolant => 0.07,
+            LiquidAppearance::Oil => 0.09,
+            LiquidAppearance::Honey => 0.12,
+            LiquidAppearance::LiquidMetal => 0.06,
+        }
+    }
+
+    /// Metallic factor (0 for dielectrics, 0.95 for liquid metal).
+    pub fn metallic(self) -> f32 {
+        if matches!(self, LiquidAppearance::LiquidMetal) { 0.95 } else { 0.0 }
+    }
+
+    /// Infer appearance preset from a fluid preset label.
+    pub fn from_fluid_name(name: &str) -> LiquidAppearance {
+        let s = name.to_ascii_lowercase();
+        if s.contains("oil") || s.contains("sae") || s.contains("lubric") || s.contains("hydraulic") {
+            LiquidAppearance::Oil
+        } else if s.contains("glycol") || s.contains("coolant") {
+            LiquidAppearance::Coolant
+        } else if s.contains("lox") || s.contains("ln2") || s.contains("lh2") || s.contains("cryo") || s.contains("oxygen") {
+            LiquidAppearance::Cryogenic
+        } else if s.contains("honey") || s.contains("viscous") || s.contains("glycerin") {
+            LiquidAppearance::Honey
+        } else if s.contains("mercury") || s.contains("galinstan") || s.contains("gainsn") || s.contains("metal") {
+            LiquidAppearance::LiquidMetal
+        } else if s.contains("sea") || s.contains("ocean") {
+            LiquidAppearance::Ocean
+        } else {
+            LiquidAppearance::Water
+        }
+    }
+}
+
 /// One domain: its plane, lattice data and the field frames.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DomainViz {
@@ -55,9 +210,15 @@ pub struct DomainViz {
     /// temperature, VOF fill fraction φ, ...): name and unit of every field, in the order of `FieldFrame::extra` / `VolFrame::extra`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<ExtraMeta>,
-    /// whether free-surface VOF tracking (`fs=1`) was active on this domain
+    /// whether free-surface VOF or SPH liquid tracking was active on this domain
     #[serde(default)]
     pub free_surface: bool,
+    /// optical appearance preset for rendering free-surface liquids in 2D, 3D raster and path-traced views
+    #[serde(default)]
+    pub liquid_style: LiquidAppearance,
+    /// whether this domain was simulated by the meshless SPH solver (vs. lattice Boltzmann)
+    #[serde(default)]
+    pub is_sph: bool,
     /// Cartesian sub-domains emitted on `START` (world-meter bounds `[lo, hi]`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subdomains: Vec<SubdomainViz>,
@@ -88,6 +249,9 @@ pub struct PartSetViz {
     /// particle density [kg/m³]
     #[serde(default)]
     pub density: f64,
+    /// true for SPH fluid particles (rendered with liquid shading / surface reconstruction)
+    #[serde(default)]
+    pub is_liquid: bool,
 }
 
 /// Active particle positions [m, world] and velocities [m/s, world] of one set at a [`FieldFrame`].
@@ -96,6 +260,15 @@ pub struct PartFrame {
     pub set_id: u16,
     pub pos: Vec<[f32; 3]>,
     pub vel: Vec<[f32; 3]>,
+    /// optional per-particle gauge pressure [Pa] (SPH fluid particles)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pressure: Vec<f32>,
+    /// optional per-particle temperature [K] (thermal SPH fluid particles)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temp: Vec<f32>,
+    /// optional per-particle surface / splash indicator in [0, 1] (0 = bulk interior, 1 = free-surface crest / isolated spray)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splash: Vec<f32>,
 }
 
 /// Name, unit and grouping of an extra scalar field of a domain (see [`DomainViz::extras`]).
@@ -455,6 +628,8 @@ impl DomainViz {
             plane_at: at,
             extras: self.extras.clone(),
             free_surface: self.free_surface,
+            liquid_style: self.liquid_style,
+            is_sph: self.is_sph,
             subdomains: self.subdomains.clone(),
             part_sets: self.part_sets.clone(),
             ..Default::default()

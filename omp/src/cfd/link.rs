@@ -10,8 +10,9 @@
 
 use super::acoustic;
 use super::coupling;
-use super::defs::{detailed, fluid_props, is_cfd, is_dim3, BCS, BODY_SOURCES, COUPLINGS, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, OPENINGS, PARTICLES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, RHEOLOGIES, ROTOR_MODELS};
+use super::defs::{detailed, fluid_props, is_cfd, is_dim3, BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, FACES, FSI_MODES, HEAT_MODES, INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, OPENINGS, PARTICLES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, RHEOLOGIES, ROTOR_MODELS};
 use super::defs::{EROSION_MODES, EVAP_MODES, PROBE_MODES};
+use crate::biomed::dep::{EPS0, DepMedium, DepParticle, clausius_mossotti};
 use super::fsi::{self, mass_props, Anchor, Flex, FlexKind, Markers};
 use super::geom::{self, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
 use super::helper::{self, DeviceInfo, Helper, Reply};
@@ -229,6 +230,23 @@ struct Obj {
     /// one-exchange impulse of the fluid over the structure's mass (k_imp/m_s, coupling::stability): the slope of the
     /// interface map of the strong coupling
     r_imp: f64,
+    /// staggered coupling feedback ratio r₀ = κ · k_imp / m_s (`coupling::stability`)
+    r0: f64,
+    /// structural mass [kg] of the coupled body (0 if fixed or unknown)
+    m_s: f64,
+    /// linearized drag impedance d_imp [N·s/m] for Robin substep stabilization (0 when inactive)
+    d_imp: f64,
+    /// body velocity [m/s] (world frame) at which `f_app` was evaluated (for Robin drag adjustment)
+    v_pred: V3,
+    /// Sadjina (2017) power-bond port history over the last exchange step:
+    /// force/torque applied to Chrono, start-of-step velocity/omega, velocity/omega seen by LBM
+    bond_f_ext: V3,
+    bond_tq_ext: V3,
+    bond_v_prev: V3,
+    bond_w_prev: V3,
+    bond_v_lbm: V3,
+    bond_w_lbm: V3,
+    bond_valid: bool,
     /// interface velocities the lattice holds during the coming call (strong coupling sub-iterations): rigid bodies the
     /// body's velocity and angular velocity, FE parts the nodal velocities; None: the Chrono state
     guess: Option<Vec<V3>>,
@@ -336,6 +354,46 @@ impl Obj {
             }
         }
         Ok(())
+    }
+
+    /// Refreshes Robin-stabilized aerodynamic drag on a light rigid body during a Chrono substep
+    /// `dt_sub` using current body velocity `v_cur` vs predicted velocity `v_pred`:
+    ///   `F_apply = F_fluid + d_eff · (v_pred − v_cur)`
+    /// Preserves buoyancy and transforms loads into the body's current frame.
+    fn refresh_robin_load(&mut self, sim: &mut Sim, rho: f64, dt_sub: f64, dim3: bool) {
+        if !(self.d_imp > 0.0) || self.flex.is_some() || self.rotor.is_some() || !self.apply {
+            return;
+        }
+        let (Src::Body(b), Some(fns)) = (self.src, self.loads) else {
+            return;
+        };
+        let s = sim.body_get(b);
+        let body_pos = [s[0], s[1], s[2]];
+        let body_q = [s[3], s[4], s[5], s[6]];
+        let vb = [s[7], s[8], s[9]];
+        let wb = [s[10], s[11], s[12]];
+        let c = add(body_pos, qrot(body_q, self.off));
+        let q = qmul(body_q, self.q_off);
+        let v_cur = add(vb, cross(wb, sub(c, body_pos)));
+        if !v_cur.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        let mut f_flow = coupling::robin_drag_force(self.f_app, self.v_pred, v_cur, self.d_imp, self.m_s, dt_sub);
+        if !dim3 {
+            f_flow[2] = 0.0;
+        }
+        if let Some((v, com)) = self.disp {
+            self.f_buoy = scale(self.g, -rho * v);
+            self.p_buoy = add(c, qrot(q, com));
+        }
+        let f = add(f_flow, self.f_buoy);
+        let tq_flow = add(self.tq_app, cross(sub(c, body_pos), f_flow));
+        let tq_ref = add(tq_flow, cross(sub(self.p_buoy, body_pos), self.f_buoy));
+        let (fl, tl) = (qrot(qconj(body_q), f), qrot(qconj(body_q), tq_ref));
+        for k in 0..3 {
+            sim.function_set_const(fns[k], fl[k]);
+            sim.function_set_const(fns[3 + k], tl[k]);
+        }
     }
 }
 
@@ -448,11 +506,273 @@ struct Dom {
     /// time after which momentum LBM freezes (`0`: disabled), and whether `FROZEN_FLOW 1` has been sent
     frozen_flow_after: f64,
     frozen_active: bool,
+    /// whether the `omp-lbm` helper supports `FROZEN_FLOW` (`frozen=1` capability)
+    can_freeze: bool,
+    /// whether thermal Boussinesq buoyancy is active (couples temperature to momentum; disables auto-freeze)
+    buoyancy_active: bool,
+    /// whether `FROZEN_FLOW 1` was activated automatically by steady-flow detection
+    auto_frozen: bool,
+    /// whether the automatic `FROZEN_FLOW 1` transition has been logged
+    auto_freeze_logged: bool,
+    /// consecutive exchanges with steady-flow relative difference `< 1e-4`
+    auto_freeze_streak: u32,
+    /// previous exchange snapshot `(umax, obj_forces, probe_vels, inlet_mdots)` for auto-`FROZEN_FLOW`
+    auto_freeze_prev: Option<(f64, Vec<V3>, Vec<V3>, Vec<f64>)>,
     /// Lagrangian particle sets attached to this domain
     part_sets: Vec<PartSet>,
     /// FW-H surfaces of the probes in FW-H mode, droplet sets (host-side parcels) of the particle components
     fwh: Vec<post::FwhRt>,
     sprays: Vec<post::SprayRt>,
+    /// gravity acting on this domain's fluid [m/s²] (zero when domain gravity is off)
+    g_dom: V3,
+    /// Chrono DEM particle clouds (`particle_cloud`) coupled to this CFD domain
+    clouds: Vec<CfdCloud>,
+    /// latest decoded 3D coarse `VOLUME` velocity grid (world frame [m/s]) for zero-IPC cloud gradients
+    last_vol_vel: Option<VolVelGrid>,
+    /// metadata of an in-flight asynchronous `STEP` command (CPU-Chrono / GPU-LBM pipelining)
+    async_flight: Option<AsyncFlight>,
+}
+
+/// Decoded coarse 3D velocity grid from `omp-lbm`'s `VOLUME` reply (world frame [m/s]),
+/// layout `(k * n[1] + j) * n[0] + i` with block centers `lo + (i + 0.5, j + 0.5, k + 0.5) * bs`.
+#[derive(Clone)]
+struct VolVelGrid {
+    n: [usize; 3],
+    lo: V3,
+    bs: V3,
+    ux: Vec<f32>,
+    uy: Vec<f32>,
+    uz: Vec<f32>,
+}
+
+impl VolVelGrid {
+    /// Trilinearly interpolates world-frame fluid velocity [m/s] at position `p` [m].
+    fn sample(&self, p: V3) -> Option<V3> {
+        let [nx, ny, nz] = self.n;
+        let nv = nx * ny * nz;
+        if nv == 0 || self.ux.len() < nv || self.uy.len() < nv || self.uz.len() < nv {
+            return None;
+        }
+        if self.bs[0] <= 0.0 || self.bs[1] <= 0.0 || self.bs[2] <= 0.0 {
+            return None;
+        }
+        let fx = ((p[0] - self.lo[0]) / self.bs[0] - 0.5).clamp(0.0, (nx - 1) as f64);
+        let fy = ((p[1] - self.lo[1]) / self.bs[1] - 0.5).clamp(0.0, (ny - 1) as f64);
+        let fz = ((p[2] - self.lo[2]) / self.bs[2] - 0.5).clamp(0.0, (nz - 1) as f64);
+        let i0 = (fx.floor() as usize).min(nx - 1);
+        let j0 = (fy.floor() as usize).min(ny - 1);
+        let k0 = (fz.floor() as usize).min(nz - 1);
+        let i1 = (i0 + 1).min(nx - 1);
+        let j1 = (j0 + 1).min(ny - 1);
+        let k1 = (k0 + 1).min(nz - 1);
+        let tx = fx - i0 as f64;
+        let ty = fy - j0 as f64;
+        let tz = fz - k0 as f64;
+        let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+        let interp = |field: &[f32]| -> f64 {
+            let c000 = field[idx(i0, j0, k0)] as f64;
+            let c100 = field[idx(i1, j0, k0)] as f64;
+            let c010 = field[idx(i0, j1, k0)] as f64;
+            let c110 = field[idx(i1, j1, k0)] as f64;
+            let c001 = field[idx(i0, j0, k1)] as f64;
+            let c101 = field[idx(i1, j0, k1)] as f64;
+            let c011 = field[idx(i0, j1, k1)] as f64;
+            let c111 = field[idx(i1, j1, k1)] as f64;
+            let c00 = c000 * (1.0 - tx) + c100 * tx;
+            let c10 = c010 * (1.0 - tx) + c110 * tx;
+            let c01 = c001 * (1.0 - tx) + c101 * tx;
+            let c11 = c011 * (1.0 - tx) + c111 * tx;
+            let c0 = c00 * (1.0 - ty) + c10 * ty;
+            let c1 = c01 * (1.0 - ty) + c11 * ty;
+            c0 * (1.0 - tz) + c1 * tz
+        };
+        let u = [interp(&self.ux), interp(&self.uy), interp(&self.uz)];
+        u.iter().all(|x| x.is_finite()).then_some(u)
+    }
+
+    /// Central finite-difference velocity gradient tensor `G[i][j] = ∂u_i / ∂x_j` [1/s] at `p` [m].
+    fn gradient(&self, p: V3) -> [[f64; 3]; 3] {
+        let mut g = [[0.0; 3]; 3];
+        for a in 0..3 {
+            if self.n[a] < 2 || self.bs[a] <= 0.0 {
+                continue;
+            }
+            let h = 0.5 * self.bs[a];
+            let lo_a = self.lo[a] + 0.5 * self.bs[a];
+            let hi_a = self.lo[a] + (self.n[a] as f64 - 0.5) * self.bs[a];
+            let mut pm = p;
+            let mut pp = p;
+            pm[a] = (p[a] - h).clamp(lo_a, hi_a);
+            pp[a] = (p[a] + h).clamp(lo_a, hi_a);
+            let span = pp[a] - pm[a];
+            if span > 1e-12
+                && let (Some(um), Some(up)) = (self.sample(pm), self.sample(pp))
+            {
+                for i in 0..3 {
+                    g[i][a] = (up[i] - um[i]) / span;
+                }
+            }
+        }
+        g
+    }
+}
+
+/// Metadata for an asynchronous `STEP` command currently executing on `omp-lbm`.
+struct AsyncFlight {
+    t0: f64,
+    dt: f64,
+    nsteps: u64,
+    field: bool,
+    u_world: V3,
+    /// Per-object predicted `(v, w)` sent to `omp-lbm` for this step
+    pred_vel: Vec<(V3, V3)>,
+}
+
+/// Chrono DEM `particle_cloud` coupled to a 3D CFD Fluid Domain (Schiller–Naumann aerodynamic drag,
+/// Archimedes buoyancy, and optional two-way fluid momentum reaction via `VFORCE`).
+struct CfdCloud {
+    comp: String,
+    cloud_id: i32,
+    n: usize,
+    radius: f64,
+    mass: f64,
+    vol: f64,
+    buoyancy: bool,
+    two_way: bool,
+    /// `VFORCE` set id allocated from `next_id` when `two_way` is enabled
+    vforce_id: u8,
+    /// start index in `dom.samples` for the current placement
+    s0: usize,
+    /// particle indices currently inside the domain bounds (in the order pushed into `dom.samples`)
+    s_idx: Vec<usize>,
+    /// cached fluid velocity [m/s] (world frame) per particle (`None` when outside the domain)
+    u_fluid: Vec<Option<V3>>,
+    /// particle positions [m] (world frame) where `u_fluid` and `u_grad` were sampled
+    x_sample: Vec<V3>,
+    /// cached fluid velocity gradient tensor `G[i][j] = ∂u_i / ∂x_j` [1/s] per particle
+    u_grad: Vec<[[f64; 3]; 3]>,
+    /// whether 3-axis offset probes were appended to `dom.samples` for this exchange
+    grad_probes: bool,
+    /// finite-difference step [m] used for offset probes
+    grad_h: f64,
+    /// per-in-domain-particle probe offset signs (+1, -1, or 0) along `[x, y, z]`
+    grad_signs: Vec<[f64; 3]>,
+    /// whether any particle has a non-zero cached velocity gradient
+    has_grad: bool,
+    /// cached fluid density [kg/m³] per particle
+    rho_fluid: Vec<f64>,
+    /// drag force [N] applied to each particle on the last update (negated for two-way `VFORCE`)
+    last_drag: Vec<V3>,
+    total_drag: V3,
+    mean_drag: f64,
+    mean_slip: f64,
+    in_domain: usize,
+}
+
+/// Computes Schiller–Naumann aerodynamic drag and Archimedes buoyancy for a CFD-coupled Chrono
+/// `ChParticleCloud`, applies the resulting per-particle forces via `Sim::particles_set_forces`,
+/// and updates the cloud's diagnostic totals.
+///
+/// Governing equations (SI units):
+/// - Particle volume and mass: `V_p = (4/3) π r³`, `m_p = ρ_p V_p`, diameter `d_p = 2 r`.
+/// - First-order spatial Taylor expansion of local fluid velocity across mechanical substeps:
+///   `u_f(x_p(t)) = u_0 + G · clamp(x_p(t) − x_0, −2 Δx .. 2 Δx)` where `G_ij = ∂u_i / ∂x_j` [1/s].
+/// - Relative fluid velocity: `u_rel = u_f − v_p`, slip speed `s = ‖u_rel‖` [m/s].
+/// - Particle Reynolds number: `Re_p = s d_p / ν_f` [-].
+/// - Schiller–Naumann (1933) sphere drag correlation:
+///   `C_D = (24 / Re_p)(1 + 0.15 Re_p^0.687)` for `Re_p < 1000`, `C_D = 0.44` for `Re_p ≥ 1000`.
+/// - Linearized drag coefficient `k_d = ½ ρ_f C_D (π/4 d_p²) s` [N·s/m] with relaxation time `τ_p = m_p / k_d`.
+/// - Exact exponential step-average limiter over `dt_eff` to prevent explicit overshoot on stiff/small
+///   particles: `k_eff = (m_p / dt_eff)(1 − exp(−k_d dt_eff / m_p))` when `k_d dt_eff / m_p > 0.05`,
+///   else `k_eff = k_d`; drag force `F_d = k_eff u_rel` [N].
+/// - Archimedes buoyancy (when enabled): `F_b = −ρ_f V_p g` [N] (Chrono applies `+m_p g` internally).
+fn compute_and_apply_cloud_drag(cl: &mut CfdCloud, sim: &mut Sim, nu: f64, rho_default: f64, g_dom: V3, dx: f64, dt_eff: f64) {
+    let vel = sim.particles_get_vel(cl.cloud_id, cl.n);
+    let pos = if cl.has_grad && dx > 0.0 {
+        sim.particles_get_f64(cl.cloud_id, cl.n)
+    } else {
+        Vec::new()
+    };
+    let n = vel.len().min(cl.n);
+    let mut forces = vec![[0.0; 3]; cl.n];
+    let d_p = 2.0 * cl.radius;
+    let area = 0.25 * PI * d_p * d_p;
+    let lim = 2.0 * dx;
+    let mut total_drag = [0.0; 3];
+    let mut sum_drag_mag = 0.0;
+    let mut sum_slip = 0.0;
+    let mut in_domain = 0usize;
+
+    for i in 0..n {
+        if let Some(u0) = cl.u_fluid[i] {
+            in_domain += 1;
+            let uf = if cl.has_grad && i < pos.len() && i < cl.x_sample.len() && i < cl.u_grad.len() && lim > 0.0 {
+                let dp = [
+                    (pos[i][0] - cl.x_sample[i][0]).clamp(-lim, lim),
+                    (pos[i][1] - cl.x_sample[i][1]).clamp(-lim, lim),
+                    (pos[i][2] - cl.x_sample[i][2]).clamp(-lim, lim),
+                ];
+                let g = cl.u_grad[i];
+                let u_ext = [
+                    u0[0] + g[0][0] * dp[0] + g[0][1] * dp[1] + g[0][2] * dp[2],
+                    u0[1] + g[1][0] * dp[0] + g[1][1] * dp[1] + g[1][2] * dp[2],
+                    u0[2] + g[2][0] * dp[0] + g[2][1] * dp[1] + g[2][2] * dp[2],
+                ];
+                if u_ext.iter().all(|x| x.is_finite()) { u_ext } else { u0 }
+            } else {
+                u0
+            };
+            let rho_f = if cl.rho_fluid[i] > 0.0 { cl.rho_fluid[i] } else { rho_default };
+            let u_rel = sub(uf, vel[i]);
+            let s = norm(u_rel);
+            let f_d = if s > 1e-12 && nu > 0.0 {
+                let re = (s * d_p / nu).max(1e-12);
+                let cd = if re < 1000.0 {
+                    (24.0 / re) * (1.0 + 0.15 * re.powf(0.687))
+                } else {
+                    0.44
+                };
+                let k_drag = 0.5 * rho_f * cd * area * s;
+                let k_eff = if dt_eff > 0.0 && k_drag > 0.0 && cl.mass > 0.0 {
+                    let ratio = (k_drag * dt_eff / cl.mass).min(50.0);
+                    if ratio > 0.05 {
+                        (cl.mass / dt_eff) * (1.0 - (-ratio).exp())
+                    } else {
+                        k_drag
+                    }
+                } else {
+                    k_drag
+                };
+                scale(u_rel, k_eff)
+            } else {
+                [0.0; 3]
+            };
+            let f_b = if cl.buoyancy { scale(g_dom, -rho_f * cl.vol) } else { [0.0; 3] };
+            forces[i] = add(f_d, f_b);
+            cl.last_drag[i] = f_d;
+            total_drag = add(total_drag, f_d);
+            sum_drag_mag += norm(f_d);
+            sum_slip += s;
+        } else {
+            forces[i] = [0.0; 3];
+            cl.last_drag[i] = [0.0; 3];
+        }
+    }
+    for i in n..cl.n {
+        cl.last_drag[i] = [0.0; 3];
+    }
+
+    sim.particles_set_forces(cl.cloud_id, &forces);
+    cl.total_drag = total_drag;
+    cl.in_domain = in_domain;
+    if in_domain > 0 {
+        let inv = 1.0 / in_domain as f64;
+        cl.mean_drag = sum_drag_mag * inv;
+        cl.mean_slip = sum_slip * inv;
+    } else {
+        cl.mean_drag = 0.0;
+        cl.mean_slip = 0.0;
+    }
 }
 
 /// One Lagrangian particle set (`PSEED` id `0..=255`) and its last-step statistics.
@@ -505,6 +825,9 @@ struct DomSaved {
     fs_metrics: (f64, f64, f64),
     part_sets: Vec<PartSet>,
     frozen_active: bool,
+    auto_frozen: bool,
+    auto_freeze_streak: u32,
+    auto_freeze_prev: Option<(f64, Vec<V3>, Vec<V3>, Vec<f64>)>,
 }
 
 /// Reactions of the transported species in a lattice and what they did in the last step.
@@ -642,6 +965,8 @@ pub struct CfdRt {
     /// strong fluid–structure coupling of the domains (None: staggered)
     strong: Option<Strong>,
     saved_fn: HashMap<(String, String), FnSpec>,
+    /// pending asynchronous step `(t0, dt)` while `begin_async_step` is in flight
+    async_pending: Option<(f64, f64)>,
 }
 
 /// Floor of the residual scale of the strong coupling, as a fraction of the reference speed per interface component.
@@ -673,6 +998,50 @@ fn connected_comp_iface(project: &Project, comp: u32, iface: &str) -> Option<(u3
             None
         }
     })
+}
+
+fn connected_comp_ifaces(project: &Project, comp: u32, iface: &str) -> Vec<(u32, String)> {
+    project
+        .connections
+        .iter()
+        .filter_map(|c| {
+            if c.a.comp == comp && c.a.interface == iface {
+                Some((c.b.comp, c.b.interface.clone()))
+            } else if c.b.comp == comp && c.b.interface == iface {
+                Some((c.a.comp, c.a.interface.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// All other components sharing the same `(comp, interface)` connection group as `(comp, iface)`
+/// (matching `assemble.rs` union-find over interface nodes without crossing between distinct
+/// interfaces of the same component), deduplicated in deterministic discovery order.
+fn mech_group_comps<'a>(project: &'a Project, comp: u32, iface: &str) -> Vec<&'a crate::model::Component> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: HashSet<(u32, String)> = HashSet::new();
+    let mut queue: VecDeque<(u32, String)> = VecDeque::new();
+    let start = (comp, iface.to_string());
+    visited.insert(start.clone());
+    queue.push_back(start);
+    let mut seen_comp: HashSet<u32> = HashSet::new();
+    seen_comp.insert(comp);
+    let mut out = Vec::new();
+    while let Some((cur_c, cur_i)) = queue.pop_front() {
+        for (nc, ni) in connected_comp_ifaces(project, cur_c, &cur_i) {
+            if visited.insert((nc, ni.clone())) {
+                queue.push_back((nc, ni));
+            }
+            if seen_comp.insert(nc)
+                && let Some(c) = project.comp(nc)
+            {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Deterministic SplitMix64 generator returning uniform values in `[0, 1)`.
@@ -1724,7 +2093,7 @@ pub(crate) fn build(
     let st = &project.study;
     let g = st.gravity;
     let gs = cx.ground_shaft_id();
-    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None, saved_fn: HashMap::new() };
+    let mut rt = CfdRt { domains: vec![], out: vec![], want_field: false, g, t_end: st.t_end, means: vec![], comb: Default::default(), strong: None, saved_fn: HashMap::new(), async_pending: None };
     // strong coupling: one sub-iteration loop runs every domain of the model, so the largest 'Coupling iterations' and
     // the smallest tolerance of the domains that ask for it apply to all of them (and so do its limits)
     let mut fsi_iter = 1usize;
@@ -1817,8 +2186,8 @@ pub(crate) fn build(
         let u_inf = dp.func("u_inf");
         let dir = unit(dp.vec3("dir")?);
         let dir = if dim3 { dir } else { unit([dir[0], dir[1], 0.0]) };
-        // objects wired to this domain
-        let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_cfd(&c.kind) && c.kind != "cfd_domain" && connected_domain(project, c.id).contains(&d.id)).collect();
+        // objects wired to this domain (including Chrono DEM particle clouds)
+        let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| (is_cfd(&c.kind) || c.kind == "particle_cloud") && c.kind != "cfd_domain" && connected_domain(project, c.id).contains(&d.id)).collect();
         let any_coupled_particles = members.iter().any(|c| {
             c.kind == PARTICLES && P { comp: c, project, case }.choice("mode") == PARTICLE_MODES[1]
         });
@@ -1875,23 +2244,31 @@ pub(crate) fn build(
         if u_ref <= 0.0 {
             why = "automatic";
             let ns = 2000;
+            let mut u_free = 0.0_f64;
             for i in 0..=ns {
-                u_ref = u_ref.max(u_inf.eval(st.t_end * i as f64 / ns as f64).abs());
+                u_free = u_free.max(u_inf.eval(st.t_end * i as f64 / ns as f64).abs());
             }
+            u_ref = u_ref.max(u_free);
             for m in members.iter().filter(|c| c.kind == "cfd_rotor") {
                 let mp = P { comp: m, project, case };
                 let r = 0.5 * mp.num("diameter")?;
+                let shaft_wired = project.connections.iter().any(|k| {
+                    (k.a.comp == m.id && k.a.interface == "shaft")
+                        || (k.b.comp == m.id && k.b.interface == "shaft")
+                });
                 let mut rpm = mp.num("rpm_max")?.abs();
-                let f = mp.func("rpm");
-                for i in 0..=ns {
-                    rpm = rpm.max(f.eval(st.t_end * i as f64 / ns as f64).abs());
+                if !shaft_wired {
+                    let f = mp.func("rpm");
+                    for i in 0..=ns {
+                        rpm = rpm.max(f.eval(st.t_end * i as f64 / ns as f64).abs());
+                    }
                 }
                 if rotor_model(&mp) != ROTOR_MODELS[0] {
                     // resolved blades: the tip speed with the axial inflow
-                    u_ref = u_ref.max((rpm * PI / 30.0 * r).hypot(u_ref));
+                    u_ref = u_ref.max((rpm * PI / 30.0 * r).hypot(u_free));
                 } else {
                     // actuator disk: the slipstream (≈ twice the induced velocity of a hovering rotor, C_T ≈ 0.1)
-                    u_ref = u_ref.max(u_ref + 0.6 * rpm / 60.0 * 2.0 * r);
+                    u_ref = u_ref.max(u_free + 0.6 * rpm / 60.0 * 2.0 * r);
                 }
             }
             for m in members.iter().filter(|c| c.kind == "cfd_body" && P { comp: c, project, case }.choice("source") != BODY_SOURCES[2]) {
@@ -2348,9 +2725,19 @@ pub(crate) fn build(
             fs_iface: 0.0,
             frozen_flow_after,
             frozen_active: false,
+            can_freeze: ver.contains("frozen=1"),
+            buoyancy_active: buoy,
+            auto_frozen: false,
+            auto_freeze_logged: false,
+            auto_freeze_streak: 0,
+            auto_freeze_prev: None,
             part_sets: vec![],
             fwh: vec![],
             sprays: vec![],
+            g_dom,
+            clouds: vec![],
+            last_vol_vel: None,
+            async_flight: None,
         };
         if follow.is_some() {
             if thermal_on {
@@ -2413,6 +2800,46 @@ pub(crate) fn build(
                 sigma_lat,
                 fmt(contact_angle_deg),
                 if norm(g_dom) > 0.0 { format!(", g_lat = {:e}", norm(f_lat)) } else { String::new() }
+            ));
+        }
+        let mhd_b = dp.vec3("mhd_b_vec")?;
+        let mhd_sigma = dp.num("mhd_sigma")?;
+        let mhd_e = dp.vec3("mhd_e_vec")?;
+        let mhd_wall_c = dp.num("mhd_wall_c")?;
+        if mhd_sigma < 0.0 {
+            return Err(ctx("MHD electrical conductivity σ must be >= 0".into()));
+        }
+        if mhd_wall_c < 0.0 && (mhd_wall_c + 1.0).abs() > 1e-5 {
+            return Err(ctx("MHD wall conductance ratio c_w must be >= 0 (or −1 for fixed E)".into()));
+        }
+        if mhd_sigma > 0.0 && norm(mhd_b) > 0.0 {
+            if !ver.contains("mhd=1") {
+                return Err(ctx("omp-lbm does not report MHD support (mhd=1)".into()));
+            }
+            if free_surface {
+                return Err(ctx("MHD is not supported with 'Free surface (VOF)'".into()));
+            }
+            let sigma_lat = mhd_sigma * dt / rho;
+            let e_lat = scale(mhd_e, dt / dx);
+            dom.helper
+                .call(
+                    &format!(
+                        "MHD {:e} {:e} {:e} {:e} Ex={:e} Ey={:e} Ez={:e} wc={:e}",
+                        mhd_b[0], mhd_b[1], mhd_b[2], sigma_lat, e_lat[0], e_lat[1], e_lat[2], mhd_wall_c
+                    ),
+                    None,
+                    T_CMD,
+                )
+                .map_err(ctx)?;
+            let ha_per_m = norm(mhd_b) * (mhd_sigma / (rho * nu)).sqrt();
+            let cw_desc = if mhd_wall_c >= 0.0 {
+                format!("induced E, c_w = {}", fmt(mhd_wall_c))
+            } else {
+                format!("fixed E = ({}, {}, {}) V/m", fmt(mhd_e[0]), fmt(mhd_e[1]), fmt(mhd_e[2]))
+            };
+            cx.log.push(format!(
+                "{name}: MHD Lorentz J×B active (B = ({}, {}, {}) T, σ = {} S/m, Ha/L = {:.2} m⁻¹, σ_lat = {:e}, {cw_desc})",
+                fmt(mhd_b[0]), fmt(mhd_b[1]), fmt(mhd_b[2]), fmt(mhd_sigma), ha_per_m, sigma_lat
             ));
         }
         for m in &members {
@@ -2633,6 +3060,61 @@ pub(crate) fn build(
                         "{mname}: seeded {count} {mode_tok} particles (id {id}, ρ_p = {} kg/m³, d = {} m = {} cells, e = {}, stride = {stride})",
                         fmt(rho_p_phys), fmt(d_phys), fmt(d_lat), fmt(rest)
                     ));
+                    if mp.boolean("dep") {
+                        if !ver.contains("dep=1") {
+                            return Err(mctx("omp-lbm does not report DEP support (dep=1)".into()));
+                        }
+                        let eps_r_m = mp.num("dep_eps_r_m")?;
+                        if eps_r_m <= 0.0 {
+                            return Err(mctx("DEP medium relative permittivity ε_r,m must be positive".into()));
+                        }
+                        let r_p = 0.5 * d_phys;
+                        let re_cm = if mp.choice("dep_cm_mode") == DEP_CM_MODES[0] {
+                            mp.num("dep_cm_re")?
+                        } else {
+                            let sigma_m = mp.num("dep_sigma_m")?;
+                            let eps_r_p = mp.num("dep_eps_r_p")?;
+                            let sigma_p = mp.num("dep_sigma_p")?;
+                            let freq = mp.num("dep_freq")?;
+                            if sigma_m < 0.0 || eps_r_p <= 0.0 || sigma_p < 0.0 || freq <= 0.0 {
+                                return Err(mctx("DEP dielectric parameters require ε_r > 0, σ >= 0, f > 0".into()));
+                            }
+                            let med = DepMedium {
+                                rel_perm: eps_r_m,
+                                sigma_s_m: sigma_m,
+                                viscosity_pa_s: rho * nu,
+                                density_kg_m3: rho,
+                            };
+                            let part = DepParticle::Homogeneous {
+                                radius_m: r_p,
+                                rel_perm: eps_r_p,
+                                sigma_s_m: sigma_p,
+                                density_kg_m3: rho_p_phys,
+                            };
+                            clausius_mossotti(&part, &med, freq).re
+                        };
+                        let grad = mp.vec3("dep_grad_e2")?;
+                        let gz = if dim3 { grad[2] } else { 0.0 };
+                        let eps_m = eps_r_m * EPS0;
+                        let alpha_phys = 2.0 * PI * r_p.powi(3) * eps_m * re_cm;
+                        let alpha_lat = alpha_phys * dt * dt / (rho * dx.powi(4));
+                        dom.helper
+                            .call(
+                                &format!(
+                                    "DEP_FIELD {id} {alpha_lat:e} uniform {:e} {:e} {gz:e}",
+                                    grad[0], grad[1]
+                                ),
+                                None,
+                                T_CMD,
+                            )
+                            .map_err(mctx)?;
+                        let f_dep_mag = (alpha_phys * (grad[0] * grad[0] + grad[1] * grad[1] + gz * gz).sqrt()).abs();
+                        let v_dep = f_dep_mag / (6.0 * PI * (rho * nu) * r_p);
+                        cx.log.push(format!(
+                            "{mname}: DEP enabled (Re[f_CM] = {}, ε_r,m = {}, α = {:e} N·m³/V², Stokes drift v_DEP = {:e} m/s)",
+                            fmt(re_cm), fmt(eps_r_m), alpha_phys, v_dep
+                        ));
+                    }
                     dom.part_sets.push(PartSet {
                         comp: mname.clone(),
                         id,
@@ -2644,7 +3126,7 @@ pub(crate) fn build(
                         max_speed: spd0,
                         kinetic_energy: 0.5 * m_p * v2_0 * (count as f64),
                     });
-                    part_set_viz.push(PartSetViz { comp: mname, id, coupled, diameter: d_phys, density: rho_p_phys });
+                    part_set_viz.push(PartSetViz { comp: mname, id, coupled, diameter: d_phys, density: rho_p_phys, is_liquid: false });
                 }
                 k if k == INLET => {
                     if mp.choice("mode") == INLET_MODES[1] {
@@ -2970,6 +3452,17 @@ pub(crate) fn build(
                         m_add: 0.0,
                         r_add: 0.0,
                         r_imp: 0.0,
+                        r0: 0.0,
+                        m_s: 0.0,
+                        d_imp: 0.0,
+                        v_pred: [0.0; 3],
+                        bond_f_ext: [0.0; 3],
+                        bond_tq_ext: [0.0; 3],
+                        bond_v_prev: [0.0; 3],
+                        bond_w_prev: [0.0; 3],
+                        bond_v_lbm: [0.0; 3],
+                        bond_w_lbm: [0.0; 3],
+                        bond_valid: false,
                         guess: None,
                         f_app: [0.0; 3],
                         tq_app: [0.0; 3],
@@ -3229,18 +3722,72 @@ pub(crate) fn build(
                             let Some(b) = wired_body else {
                                 return Err(mctx("'Wired body' needs a rigid body or FE part wired to the 'body' interface".into()));
                             };
-                            let wired_comp = connected_comp_iface(project, m.id, "body").and_then(|(cid, _)| project.comp(cid));
-                            if let Some(bc) = wired_comp
-                                && let Some(gr) = &bc.geom
-                                && let Some(asset) = project.geometry(gr.asset_id)
-                            {
-                                let qt = (!dim3).then(|| qmul(qaxis([0.0, 0.0, 1.0], -yaw(body_q)), body_q));
-                                let (m3, p2, corr_hint) = asset_to_cfd_geom(project, case, asset, dim3, qt).map_err(mctx)?;
-                                mesh = m3;
-                                poly = p2;
-                                if let Some((corr, lc)) = corr_hint {
-                                    obj.corr = corr;
-                                    obj.l_char = lc;
+                            let wired_bodies: Vec<&crate::model::Component> = mech_group_comps(project, m.id, "body")
+                                .into_iter()
+                                .filter(|bc| bc.kind == "body")
+                                .collect();
+                            let geom_bodies: Vec<&crate::model::Component> = wired_bodies
+                                .iter()
+                                .copied()
+                                .filter(|bc| bc.geom.is_some())
+                                .collect();
+                            if !geom_bodies.is_empty() {
+                                let single_body = wired_bodies.len() == 1;
+                                let body_q_conj = qconj(body_q);
+                                let body_yaw = yaw(body_q);
+                                let (sy_neg, cy_neg) = (-body_yaw).sin_cos();
+                                let mut poly_pts: Vec<[f64; 2]> = vec![];
+                                let mut used_names: Vec<&str> = vec![];
+                                for bc in &geom_bodies {
+                                    let Some(gr) = &bc.geom else { continue };
+                                    let Some(asset) = project.geometry(gr.asset_id) else {
+                                        return Err(mctx(format!("{}: Geometry Asset #{} not found", bc.name, gr.asset_id)));
+                                    };
+                                    let bp = P { comp: bc, project, case };
+                                    let bc_pos = bp.vec3("pos")?;
+                                    let bc_q = euler_quat(bp.vec3("rot")?);
+                                    let qt = (!dim3).then(|| qmul(qaxis([0.0, 0.0, 1.0], -body_yaw), bc_q));
+                                    let (m3, p2, corr_hint) = asset_to_cfd_geom(project, case, asset, dim3, qt).map_err(mctx)?;
+                                    if dim3 {
+                                        // Transform every vertex from bc's local frame into primary body b's local frame:
+                                        //   p_world   = bc_pos + qrot(bc_q, p)
+                                        //   p_primary = qrot(qconj(body_q), p_world - body_pos)
+                                        for tri in m3 {
+                                            let t = tri.map(|p| {
+                                                let p_world = add(bc_pos, qrot(bc_q, p));
+                                                qrot(body_q_conj, sub(p_world, body_pos))
+                                            });
+                                            mesh.push(t);
+                                        }
+                                    } else {
+                                        // asset_to_cfd_geom already applied qt = Rz(-yaw(body_q)) * bc_q;
+                                        // shift by Rz(-yaw(body_q)) * (bc_pos - body_pos) into primary body's 2D frame.
+                                        let d = sub(bc_pos, body_pos);
+                                        let shift = [d[0] * cy_neg - d[1] * sy_neg, d[0] * sy_neg + d[1] * cy_neg];
+                                        let shifted: Vec<[f64; 2]> = p2.into_iter().map(|p| [p[0] + shift[0], p[1] + shift[1]]).collect();
+                                        if geom_bodies.len() == 1 {
+                                            poly = shifted;
+                                        } else {
+                                            poly_pts.extend(shifted);
+                                        }
+                                    }
+                                    if single_body
+                                        && let Some((corr, lc)) = corr_hint
+                                    {
+                                        obj.corr = corr;
+                                        obj.l_char = lc;
+                                    }
+                                    used_names.push(bc.name.as_str());
+                                }
+                                if !dim3 && geom_bodies.len() > 1 {
+                                    poly = geom::convex_hull(poly_pts);
+                                }
+                                if used_names.len() > 1 {
+                                    cx.log.push(format!(
+                                        "{mname}: combined geometry of {} wired rigid bodies ({})",
+                                        used_names.len(),
+                                        used_names.join(", ")
+                                    ));
                                 }
                             } else {
                                 let (v, t, _) = cx.sim.body_visual(b);
@@ -3349,6 +3896,9 @@ pub(crate) fn build(
                                 (None, Src::Body(b)) => Some(cx.sim.body_get_ext(b)[10]),
                                 (None, Src::Fixed) => None,
                             };
+                            if let Some(ms) = m_s.filter(|x| *x > 0.0) {
+                                obj.m_s = ms;
+                            }
                             let tri_elems = |m: &[Tri]| -> Vec<V3> { m.iter().map(|t| scale(cross(sub(t[1], t[0]), sub(t[2], t[0])), 0.5)).collect() };
                             let poly_elems = |p: &[[f64; 2]]| -> Vec<V3> {
                                 let sa: f64 = (0..p.len()).map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1]).sum();
@@ -3417,6 +3967,8 @@ pub(crate) fn build(
                                 obj.m_add = stab.m_a;
                                 obj.r_add = stab.r;
                                 obj.r_imp = stab.r_imp;
+                                obj.r0 = stab.r0;
+                                obj.m_s = ms;
                                 m_struct = Some(ms);
                                 // a rigid body re-voxelized at every exchange in a free-surface tank: the walls and the surface
                                 // return the pressure waves, a lagged load feeds them, so ω·(1 + r₀) < 2 does not hold
@@ -3693,6 +4245,81 @@ pub(crate) fn build(
                     }
                     dom.objs.push(obj);
                 }
+                "particle_cloud" => {
+                    if !dim3 {
+                        return Err(mctx("Particle Cloud is 3D and requires a 3D CFD Fluid Domain".into()));
+                    }
+                    // Resolve the Chrono ChParticleCloud index assembled earlier in assemble.rs.
+                    // Each `particle_cloud` calls `sim.particles_add` / `particles_add_positions`
+                    // once (0-based sequential cloud_id) and pushes a matching `Visual::Particles`.
+                    let mut seq = 0i32;
+                    let mut found_cloud_id = None;
+                    for vis in &cx.visuals {
+                        if let crate::assemble::Visual::Particles { comp, .. } = vis
+                            && project.comp(*comp).is_some_and(|c| c.kind == "particle_cloud")
+                        {
+                            if *comp == m.id {
+                                found_cloud_id = Some(seq);
+                                break;
+                            }
+                            seq += 1;
+                        }
+                    }
+                    let cloud_id = found_cloud_id.ok_or_else(|| mctx("particle cloud was not assembled in Chrono".into()))?;
+                    let n_req = mp.int("n")?.clamp(1, 100_000) as usize;
+                    let n = cx.sim.particles_get_f64(cloud_id, n_req).len();
+                    let radius = mp.num("radius")?;
+                    let density = mp.num("density")?;
+                    if !(radius > 0.0 && density > 0.0) {
+                        return Err(mctx("particle radius and density must be positive".into()));
+                    }
+                    let vol = (4.0 / 3.0) * PI * radius.powi(3);
+                    let mass = density * vol;
+                    let buoyancy = mp.boolean("cfd_buoyancy");
+                    let two_way = mp.boolean("cfd_two_way");
+                    let vforce_id = if two_way {
+                        if next_id == 255 {
+                            return Err(mctx("too many objects in one CFD domain (255)".into()));
+                        }
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    } else {
+                        0
+                    };
+                    cx.log.push(format!(
+                        "{mname}: CFD-DEM coupled particle cloud ({n} spheres, r = {} m, ρ = {} kg/m³, {})",
+                        fmt(radius),
+                        fmt(density),
+                        if two_way { "two-way" } else { "one-way" }
+                    ));
+                    dom.clouds.push(CfdCloud {
+                        comp: mname.clone(),
+                        cloud_id,
+                        n,
+                        radius,
+                        mass,
+                        vol,
+                        buoyancy,
+                        two_way,
+                        vforce_id,
+                        s0: 0,
+                        s_idx: Vec::with_capacity(n),
+                        u_fluid: vec![None; n],
+                        x_sample: vec![[0.0; 3]; n],
+                        u_grad: vec![[[0.0; 3]; 3]; n],
+                        grad_probes: false,
+                        grad_h: dx,
+                        grad_signs: Vec::new(),
+                        has_grad: false,
+                        rho_fluid: vec![dom.rho; n],
+                        last_drag: vec![[0.0; 3]; n],
+                        total_drag: [0.0; 3],
+                        mean_drag: 0.0,
+                        mean_slip: 0.0,
+                        in_domain: 0,
+                    });
+                }
                 _ => {}
             }
         }
@@ -3757,8 +4384,8 @@ pub(crate) fn build(
                 Some("the box follows a body".to_string())
             } else if !dom.inlets.is_empty() || dom.sp.as_ref().is_some_and(|s| !s.names.is_empty()) || dom.passive || dom.react.is_some() {
                 Some("the domain has inlets, transported species or a passive temperature".to_string())
-            } else if !dom.fwh.is_empty() || !dom.sprays.is_empty() || dom.objs.iter().any(|o| o.vof.is_some()) {
-                Some("the domain has an FW-H surface, droplets or VOF wall-pressure loads (their state does not follow the sub-iterations)".to_string())
+            } else if !dom.fwh.is_empty() || !dom.sprays.is_empty() || !dom.clouds.is_empty() || dom.objs.iter().any(|o| o.vof.is_some()) {
+                Some("the domain has an FW-H surface, droplets, CFD-coupled particle clouds or VOF wall-pressure loads (their state does not follow the sub-iterations)".to_string())
             } else if let Some(o) = dom.objs.iter().find(|o| o.rotor.is_some()) {
                 Some(format!("{} is a rotor", o.comp))
             } else if let Some(o) = dom.objs.iter().find(|o| o.ibm.is_none() && (o.flex.is_some() || matches!(o.src, Src::Body(_)))) {
@@ -3851,6 +4478,8 @@ pub(crate) fn build(
             surfs,
             extras,
             free_surface,
+            liquid_style: Default::default(),
+            is_sph: false,
             subdomains,
             part_sets: part_set_viz,
         };
@@ -3937,6 +4566,9 @@ impl Dom {
             fs_metrics: (self.fs_mass, self.fs_vol, self.fs_iface),
             part_sets: self.part_sets.clone(),
             frozen_active: self.frozen_active,
+            auto_frozen: self.auto_frozen,
+            auto_freeze_streak: self.auto_freeze_streak,
+            auto_freeze_prev: self.auto_freeze_prev.clone(),
         });
         Ok(())
     }
@@ -3952,6 +4584,9 @@ impl Dom {
             (self.fs_mass, self.fs_vol, self.fs_iface) = s.fs_metrics;
             self.part_sets.clone_from(&s.part_sets);
             self.frozen_active = s.frozen_active;
+            self.auto_frozen = s.auto_frozen;
+            self.auto_freeze_streak = s.auto_freeze_streak;
+            self.auto_freeze_prev.clone_from(&s.auto_freeze_prev);
             for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
                 p.p_mean = *m;
             }
@@ -3990,18 +4625,134 @@ impl Dom {
         Ok(())
     }
 
+    /// Computes dynamic re-voxelization stride for moving voxelized bodies:
+    /// `revox_eff = clamp(floor(0.25 * dx / (v_max * dt_lbm)), 1, 16)`, honoring a user-configured
+    /// floor when `revox > 1`, and enforcing `revox = 1` when `free_surface` is enabled or when
+    /// `v_max * dt_lbm >= 0.25 * dx`.
+    fn effective_revox(&self) -> usize {
+        let base = self.revox.max(1) as usize;
+        if self.free_surface {
+            return 1;
+        }
+        let mut any_moving = false;
+        let mut v_max = 0.0_f64;
+        for o in &self.objs {
+            if o.ibm.is_some() || o.rotor.as_ref().is_some_and(|r| r.act.is_some()) {
+                continue;
+            }
+            if o.rest.is_some() {
+                continue;
+            }
+            let mut vb = sub(o.v, self.v_frame);
+            let mut wb = o.w;
+            if !self.dim3 {
+                vb[2] = 0.0;
+                wb = [0.0, 0.0, wb[2]];
+            }
+            let v_surf = norm(vb) + norm(wb) * o.reach;
+            if v_surf > 0.0 {
+                any_moving = true;
+                v_max = v_max.max(v_surf);
+            }
+        }
+        if !any_moving {
+            return base;
+        }
+        let disp_per_step = v_max * self.dt;
+        if disp_per_step >= 0.25 * self.dx {
+            return 1;
+        }
+        let dyn_revox = ((0.25 * self.dx) / disp_per_step.max(1e-12)).floor().clamp(1.0, 16.0) as usize;
+        if base > 1 {
+            dyn_revox.max(base)
+        } else {
+            dyn_revox
+        }
+    }
+
+    /// Whether this domain is eligible for automatic `FROZEN_FLOW 1` steady-flow acceleration.
+    fn auto_freeze_eligible(&self) -> bool {
+        self.can_freeze
+            && !self.free_surface
+            && !self.buoyancy_active
+            && self.frozen_flow_after == 0.0
+            && (self.thermal || self.passive || self.sp.is_some() || self.react.is_some())
+            && self.follow.is_none()
+            && self.part_sets.is_empty()
+            && !self.clouds.iter().any(|c| c.two_way)
+    }
+
+    /// Whether any coupled object in this domain is currently moving (or flexible / spinning).
+    fn has_moving_body(&self) -> bool {
+        self.objs.iter().any(|o| {
+            if o.flex.is_some() {
+                return true;
+            }
+            if let Some(r) = &o.rotor
+                && r.omega.abs() > 1e-9
+            {
+                return true;
+            }
+            let mut vb = sub(o.v, self.v_frame);
+            let mut wb = o.w;
+            if !self.dim3 {
+                vb[2] = 0.0;
+                wb = [0.0, 0.0, wb[2]];
+            }
+            norm(vb) + norm(wb) * o.reach > 1e-7
+        })
+    }
+
     fn place(&mut self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>, t: f64) -> Result<(), String> {
+        let _ = self.place_inner(sim, thermal, t, None, false)?;
+        Ok(())
+    }
+
+    /// Places objects, updates probes / volume forces, and records power-bond port history.
+    ///
+    /// When `predict_dt = Some(dt_pred)` (pipelined async overlap), predicts rigid-body motion over
+    /// `[t, t + dt_pred]` using clamped 2nd-order kinematic Taylor expansion
+    /// `x_pred = x + v·dt + 0.5·a·dt²` (sent to LBM as starting pose `x` with secant velocity
+    /// `v_avg = (x_pred − x)/dt`) and predicts cloud particle probe coordinates at `t + dt_pred`.
+    /// Returns per-object `(v_sent, w_sent)` used by `omp-lbm`.
+    fn place_inner(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        t: f64,
+        predict_dt: Option<f64>,
+        want_vol: bool,
+    ) -> Result<Vec<(V3, V3)>, String> {
         let half = scale([self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx], 0.5);
+        let (dx, dt) = (self.dx, self.dt);
+        let clamp_taylor_vel = |v0: V3, a_raw: V3, dt_p: f64| -> V3 {
+            let a_ok = a_raw.iter().all(|x| x.is_finite());
+            let mut disp_acc = if a_ok { scale(a_raw, 0.5 * dt_p * dt_p) } else { [0.0; 3] };
+            let max_acc_disp = (0.5 * norm(v0) * dt_p + 0.5 * dx).min(2.0 * dx);
+            let d_acc_mag = norm(disp_acc);
+            if d_acc_mag > max_acc_disp && d_acc_mag > 1e-30 {
+                disp_acc = scale(disp_acc, max_acc_disp / d_acc_mag);
+            }
+            let mut v_avg = if dt_p > 1e-12 { add(v0, scale(disp_acc, 1.0 / dt_p)) } else { v0 };
+            let v_cap = 0.4 * dx / dt;
+            let v_mag = norm(v_avg);
+            if v_mag > v_cap && v_mag > 1e-30 {
+                v_avg = scale(v_avg, v_cap / v_mag);
+            }
+            v_avg
+        };
         if let Some((b, off)) = self.follow {
             let s = sim.body_get(b);
             self.center = add([s[0], s[1], s[2]], off);
-            self.v_frame = [s[7], s[8], s[9]];
+            self.v_frame = match predict_dt {
+                Some(dt_p) => clamp_taylor_vel([s[7], s[8], s[9]], [s[13], s[14], s[15]], dt_p),
+                None => [s[7], s[8], s[9]],
+            };
             if !self.dim3 {
                 self.v_frame[2] = 0.0;
             }
         }
         self.lo = sub(self.center, half);
-        let (dx, dt) = (self.dx, self.dt);
         let mut lines = vec![];
         // wall temperatures sent (highest, lowest of the ramp, object) for the range check of the lattice temperature
         let mut t_sent: Vec<(f64, f64, String)> = vec![];
@@ -4014,8 +4765,12 @@ impl Dom {
         let (vf, dim3) = (self.v_frame, self.dim3);
         let ramp_t = self.ramp_t;
         let mut ibm_cmds: Vec<(String, Vec<f32>)> = vec![];
+        let mut pred_vel: Vec<(V3, V3)> = Vec::with_capacity(self.objs.len());
         for o in self.objs.iter_mut() {
-            let (pb, qb, vb, wb) = match (&mut o.flex, o.src) {
+            // Save start-of-step power-bond history before updating `o.v`/`o.w`
+            o.bond_f_ext = o.f_app;
+            o.bond_tq_ext = o.tq_app;
+            let (pb, qb, vb, wb, vb_cur, wb_cur) = match (&mut o.flex, o.src) {
                 (Some(fx), _) => {
                     // FE part: its nodes now, the best-fit rigid motion is the pose of the object (strong coupling: the
                     // nodal velocities of the sub-iteration's guess)
@@ -4026,33 +4781,49 @@ impl Dom {
                         }
                     }
                     fx.update(&st);
-                    (fx.c, fx.q, fx.v, fx.w)
+                    (fx.c, fx.q, fx.v, fx.w, fx.v, fx.w)
                 }
                 (None, Src::Body(b)) => {
                     let s = sim.body_get(b);
-                    let (vb, wb) = match o.guess.as_deref() {
-                        Some([v, w]) => (*v, *w),
-                        _ => ([s[7], s[8], s[9]], [s[10], s[11], s[12]]),
+                    let v_cur = [s[7], s[8], s[9]];
+                    let w_cur = [s[10], s[11], s[12]];
+                    let (vb, wb) = match (o.guess.as_deref(), predict_dt) {
+                        (Some([v, w, ..]), _) => (*v, *w),
+                        (_, Some(dt_p)) => (clamp_taylor_vel(v_cur, [s[13], s[14], s[15]], dt_p), w_cur),
+                        (_, None) => (v_cur, w_cur),
                     };
-                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], vb, wb)
+                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], vb, wb, v_cur, w_cur)
                 }
-                (None, Src::Fixed) => ([0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]),
+                (None, Src::Fixed) => ([0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
             };
+            let prev_v_sync = o.v;
+            let prev_w_sync = o.w;
             o.body_pos = pb;
             o.body_q = qb;
             let c = add(pb, qrot(qb, o.off));
             let mut q = qmul(qb, o.q_off);
             let v = add(vb, cross(wb, sub(c, pb)));
+            let v_actual_t0 = add(vb_cur, cross(wb_cur, sub(c, pb)));
             let mut w = wb;
+            let mut w_actual_t0 = wb_cur;
             if let Some(r) = o.rotor.as_mut() {
                 match r.shaft {
                     Some((sid, _)) => {
                         let s = sim.shaft_get(sid);
                         r.angle = s[0];
-                        r.omega = s[1];
+                        r.omega = match predict_dt {
+                            Some(dt_p) if s[2].is_finite() => s[1] + (0.5 * s[2] * dt_p).clamp(-0.5 * s[1].abs().max(1.0), 0.5 * s[1].abs().max(1.0)),
+                            _ => s[1],
+                        };
                     }
                     // prescribed speed: the angle is integrated by `step`
-                    None => r.omega = r.rpm.eval(t) * PI / 30.0 * startup_ramp(t, ramp_t),
+                    None => {
+                        let t_eval = match predict_dt {
+                            Some(dt_p) => t + 0.5 * dt_p,
+                            None => t,
+                        };
+                        r.omega = r.rpm.eval(t_eval) * PI / 30.0 * startup_ramp(t_eval, ramp_t);
+                    }
                 }
                 let axis = qrot(q, [0.0, 0.0, 1.0]);
                 q = qmul(q, qaxis([0.0, 0.0, 1.0], r.sense * r.angle));
@@ -4060,8 +4831,10 @@ impl Dom {
                 // axis); a prescribed speed is relative to the mount
                 if r.shaft.is_some() {
                     w = sub(w, scale(axis, dot(w, axis)));
+                    w_actual_t0 = sub(w_actual_t0, scale(axis, dot(w_actual_t0, axis)));
                 }
                 w = add(w, scale(axis, r.sense * r.omega));
+                w_actual_t0 = add(w_actual_t0, scale(axis, r.sense * r.omega));
             }
             if !c.iter().chain(&q).chain(&v).chain(&w).all(|x| x.is_finite()) {
                 return Err(format!(
@@ -4070,6 +4843,16 @@ impl Dom {
                     fmt(t)
                 ));
             }
+            if predict_dt.is_some() {
+                o.bond_v_prev = v_actual_t0;
+                o.bond_w_prev = w_actual_t0;
+            } else {
+                o.bond_v_prev = prev_v_sync;
+                o.bond_w_prev = prev_w_sync;
+            }
+            o.bond_v_lbm = v;
+            o.bond_w_lbm = w;
+            pred_vel.push((v, w));
             o.c = c;
             o.q = q;
             o.v = v;
@@ -4284,6 +5067,127 @@ impl Dom {
             i.sample = samples.len();
             samples.push(add(self.lo, scale(i.probe, dx)));
         }
+        // CFD-DEM coupled Chrono particle clouds: sample fluid velocity (and 3-axis finite-difference
+        // gradient probes when coarse VOLUME is absent and n <= 512) at in-domain particles, and
+        // deposit equal-and-opposite drag reaction onto the lattice via VFORCE when two-way is enabled
+        if !self.clouds.is_empty() {
+            let box_hi = add(lo_box, [n_lat[0] as f64 * dx, n_lat[1] as f64 * dx, n_lat[2] as f64 * dx]);
+            let margin = 0.25 * dx;
+            let u_init = scale(self.dir, self.u_inf.eval(t) * startup_ramp(t, ramp_t));
+            let first_step = self.steps == 0;
+            let have_vol_grid = self.last_vol_vel.is_some() || want_vol;
+            for cl in self.clouds.iter_mut() {
+                let pos = sim.particles_get_f64(cl.cloud_id, cl.n);
+                let vel_p = if predict_dt.is_some() {
+                    sim.particles_get_vel(cl.cloud_id, cl.n)
+                } else {
+                    Vec::new()
+                };
+                cl.s0 = samples.len();
+                cl.s_idx.clear();
+                cl.grad_signs.clear();
+                let use_offset_probes = !have_vol_grid && cl.n <= 512;
+                cl.grad_probes = use_offset_probes;
+                cl.grad_h = dx;
+                let mut cell_f: std::collections::BTreeMap<(usize, usize, usize), V3> = std::collections::BTreeMap::new();
+                let mut in_now = vec![false; cl.n];
+                for (i, &p) in pos.iter().enumerate() {
+                    if !p.iter().all(|x| x.is_finite()) {
+                        continue;
+                    }
+                    let inside = p[0] >= lo_box[0] + margin
+                        && p[0] <= box_hi[0] - margin
+                        && p[1] >= lo_box[1] + margin
+                        && p[1] <= box_hi[1] - margin
+                        && p[2] >= lo_box[2] + margin
+                        && p[2] <= box_hi[2] - margin;
+                    if inside {
+                        in_now[i] = true;
+                        // In pipelined async mode, probe at predicted end-of-step particle location
+                        // (clamped within the box) so probes evaluated at t1 align with Chrono at t1.
+                        let p_probe = if let Some(dt_p) = predict_dt
+                            && i < vel_p.len()
+                            && vel_p[i].iter().all(|x| x.is_finite())
+                        {
+                            let mut pp = add(p, scale(vel_p[i], dt_p));
+                            for a in 0..3 {
+                                pp[a] = pp[a].clamp(lo_box[a] + margin, box_hi[a] - margin);
+                            }
+                            pp
+                        } else {
+                            p
+                        };
+                        cl.x_sample[i] = p_probe;
+                        samples.push(p_probe);
+                        if use_offset_probes {
+                            let mut sgns = [0.0; 3];
+                            for j in 0..3 {
+                                let mut pj = p_probe;
+                                if p_probe[j] + dx <= box_hi[j] - margin {
+                                    pj[j] += dx;
+                                    sgns[j] = 1.0;
+                                } else if p_probe[j] - dx >= lo_box[j] + margin {
+                                    pj[j] -= dx;
+                                    sgns[j] = -1.0;
+                                }
+                                samples.push(pj);
+                            }
+                            cl.grad_signs.push(sgns);
+                        }
+                        cl.s_idx.push(i);
+                        if cl.two_way && i < cl.last_drag.len() {
+                            let f_reac = scale(cl.last_drag[i], -1.0 / fs);
+                            if f_reac.iter().all(|x| x.is_finite()) && norm(f_reac) > 0.0 {
+                                let pl = scale(sub(p, lo_box), 1.0 / dx);
+                                let ix = (pl[0].floor() as isize).clamp(0, n_lat[0].saturating_sub(1) as isize) as usize;
+                                let iy = (pl[1].floor() as isize).clamp(0, n_lat[1].saturating_sub(1) as isize) as usize;
+                                let iz = (pl[2].floor() as isize).clamp(0, n_lat[2].saturating_sub(1) as isize) as usize;
+                                let e = cell_f.entry((ix, iy, iz)).or_insert([0.0; 3]);
+                                e[0] += f_reac[0];
+                                e[1] += f_reac[1];
+                                e[2] += f_reac[2];
+                            }
+                        }
+                    }
+                }
+                if first_step {
+                    cl.u_fluid.fill(None);
+                    cl.u_grad.fill([[0.0; 3]; 3]);
+                    cl.has_grad = false;
+                    for &pi in &cl.s_idx {
+                        cl.u_fluid[pi] = Some(u_init);
+                        cl.rho_fluid[pi] = self.rho;
+                    }
+                } else {
+                    for (i, &inside) in in_now.iter().enumerate() {
+                        if !inside {
+                            cl.u_fluid[i] = None;
+                            cl.u_grad[i] = [[0.0; 3]; 3];
+                        }
+                    }
+                }
+                if cl.two_way {
+                    // Clamp per-cell lattice force magnitude to <= 0.05 for LBM stability
+                    const MAX_CELL_FORCE_LAT: f64 = 0.05;
+                    let mut pay: Vec<f32> = Vec::with_capacity(6 * cell_f.len());
+                    for ((ix, iy, iz), mut f) in cell_f {
+                        let fm = norm(f);
+                        if fm > MAX_CELL_FORCE_LAT {
+                            f = scale(f, MAX_CELL_FORCE_LAT / fm);
+                        }
+                        pay.extend_from_slice(&[
+                            ix as f32 + 0.5,
+                            iy as f32 + 0.5,
+                            iz as f32 + 0.5,
+                            f[0] as f32,
+                            f[1] as f32,
+                            f[2] as f32,
+                        ]);
+                    }
+                    vforces.push((cl.vforce_id, pay.len() / 6, pay));
+                }
+            }
+        }
         for l in lines {
             let r = self.helper.call(&l, None, T_CMD)?;
             // the size of a thermal shell (the coupling conductance of its wall layer)
@@ -4313,7 +5217,7 @@ impl Dom {
             self.helper.call(&format!("PROBES {}", samples.len()), Some(&flat), T_CMD)?;
         }
         self.samples = samples;
-        Ok(())
+        Ok(pred_vel)
     }
 
     /// Lattice units of mass [kg] and of heat (temperature × cell volume) [J] (a 2D lattice stands for the span of the box).
@@ -4566,7 +5470,7 @@ impl Dom {
             }
         }
         self.step_dt = dt;
-        self.place(sim, thermal.as_deref(), t0).map_err(ctx)?;
+        let _ = self.place_inner(sim, thermal.as_deref(), t0, None, self.vol.is_some() && field).map_err(ctx)?;
         // a box that follows an accelerating body is not an inertial frame: the fluid gets the fictitious force −ρ·a
         if self.gforce
             && let Some((b, _)) = self.follow
@@ -4587,9 +5491,11 @@ impl Dom {
         if !self.dim3 {
             ff[2] = 0.0;
         }
+        let mut ff_changed = false;
         if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
             self.helper.call(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
             self.last_ff = ff;
+            ff_changed = true;
         }
         let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
         let nsteps = target.saturating_sub(self.steps);
@@ -4603,11 +5509,40 @@ impl Dom {
             ));
         }
         self.sources(thermal.as_deref(), gas, t0, dt, nsteps).map_err(ctx)?;
+        // Auto-unfreeze: if an inlet/boundary changed or a body started moving while
+        // auto-frozen, immediately issue `FROZEN_FLOW 0` to resume full momentum LBM.
+        let inlet_changed = self.auto_freeze_prev.as_ref().is_some_and(|(_, _, _, prev_mdot)| {
+            self.inlets.iter().enumerate().any(|(i, inl)| {
+                inl.momentum
+                    && prev_mdot.get(i).is_some_and(|&pm| {
+                        (inl.mdot - pm).abs() > 1e-4 * inl.mdot.abs().max(pm.abs()).max(1e-12)
+                    })
+            })
+        });
+        let moving_now = self.has_moving_body();
+        if self.auto_frozen && (ff_changed || inlet_changed || moving_now) {
+            self.helper.call("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = false;
+            self.auto_frozen = false;
+            self.auto_freeze_streak = 0;
+            self.auto_freeze_prev = None;
+            self.warnings.push(format!(
+                "{}: resumed momentum LBM at t = {} s (FROZEN_FLOW 0) after boundary/inlet or moving-body change",
+                self.comp,
+                fmt(t0),
+            ));
+        } else if ff_changed || inlet_changed || moving_now {
+            self.auto_freeze_streak = 0;
+        }
         if nsteps == 0 && !field {
             // buoyancy acts from the start, also before the first lattice step
             let rho = self.rho;
             for o in self.objs.iter_mut().filter(|o| o.rotor.is_none() && norm(o.g) > 0.0) {
                 o.apply_loads(sim, rho).map_err(ctx)?;
+            }
+            let (nu, g_dom, dx) = (self.nu, self.g_dom, self.dx);
+            for cl in self.clouds.iter_mut() {
+                compute_and_apply_cloud_drag(cl, sim, nu, rho, g_dom, dx, dt);
             }
             // no lattice heat in this step: a resolved wall's node pays only its debt, a correlation body keeps its
             // coupling (what it gives waits for the next call)
@@ -4622,7 +5557,127 @@ impl Dom {
             }
             return Ok(());
         }
-        let r: Reply = self.helper.call(&format!("STEP {nsteps} {} {}", self.revox, field as i32), None, T_STEP).map_err(ctx)?;
+        let revox_eff = self.effective_revox();
+        let r: Reply = self.helper.call(&format!("STEP {nsteps} {revox_eff} {}", field as i32), None, T_STEP).map_err(ctx)?;
+        self.process_step_reply(sim, thermal, r, t0, dt, nsteps, field, u_world, g, false, None)?;
+        // Auto-FROZEN_FLOW 1: for eligible thermal/species/reaction domains without
+        // moving bodies or buoyancy, monitor steady-flow convergence across consecutive exchanges.
+        if nsteps > 0 && !self.frozen_active && self.auto_freeze_eligible() && !self.has_moving_body() {
+            let driven = (self.has_ff && norm(self.u_rel) > 1e-9) || self.inlets.iter().any(|i| i.momentum && i.mdot > 1e-12);
+            let cur_obj_f: Vec<V3> = self.objs.iter().map(|o| o.f).collect();
+            let cur_probe_u: Vec<V3> = self.probes.iter().map(|p| [p.vals[0], p.vals[1], p.vals[2]]).collect();
+            let cur_inlet_m: Vec<f64> = self.inlets.iter().map(|i| i.mdot).collect();
+            let flow_ready = !driven || (self.steps >= 10 && self.umax >= 1e-6 * self.viz.u_ref.max(1e-3));
+            let past_ramp = t0 + 1e-12 >= self.ramp_t;
+            if flow_ready
+                && past_ramp
+                && let Some((prev_umax, prev_f, prev_u, _)) = self.auto_freeze_prev.as_ref()
+                && prev_f.len() == cur_obj_f.len()
+                && prev_u.len() == cur_probe_u.len()
+            {
+                let u_ref_scale = self.viz.u_ref.max(1e-3);
+                let mut rel_diff = (self.umax - *prev_umax).abs() / self.umax.max(*prev_umax).max(1e-6 * u_ref_scale);
+                for (o, pf) in self.objs.iter().zip(prev_f) {
+                    let f_floor = 1e-9 * self.rho * u_ref_scale * u_ref_scale * o.a_ref.max(self.dx * self.dx);
+                    let f_den = norm(o.f).max(norm(*pf)).max(f_floor).max(1e-15);
+                    rel_diff = rel_diff.max(norm(sub(o.f, *pf)) / f_den);
+                }
+                for (p, pu) in self.probes.iter().zip(prev_u) {
+                    let u_now = [p.vals[0], p.vals[1], p.vals[2]];
+                    let p_den = norm(u_now).max(norm(*pu)).max(1e-6 * u_ref_scale);
+                    rel_diff = rel_diff.max(norm(sub(u_now, *pu)) / p_den);
+                }
+                if rel_diff.is_finite() && rel_diff < 1e-4 {
+                    self.auto_freeze_streak += 1;
+                } else {
+                    self.auto_freeze_streak = 0;
+                }
+                if self.auto_freeze_streak >= 5 {
+                    self.helper.call("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+                    self.frozen_active = true;
+                    self.auto_frozen = true;
+                    if !self.auto_freeze_logged {
+                        self.auto_freeze_logged = true;
+                        self.warnings.push(format!(
+                            "{}: auto-froze momentum LBM at t = {} s (FROZEN_FLOW 1, steady flow residual < 1e-4 for 5 exchanges); advancing thermal/scalar/reaction fields on steady velocity field",
+                            self.comp,
+                            fmt(t0 + dt),
+                        ));
+                    }
+                }
+            } else {
+                self.auto_freeze_streak = 0;
+            }
+            self.auto_freeze_prev = Some((self.umax, cur_obj_f, cur_probe_u, cur_inlet_m));
+        }
+        Ok(())
+    }
+
+    /// Prepares predicted poses, boundary updates, and probes for an asynchronous `STEP` command
+    /// (CPU-Chrono / GPU-LBM pipelining), returning `(nsteps, revox_eff, u_world, pred_vel)`.
+    fn prepare_async_step(&mut self, sim: &mut Sim, t0: f64, dt: f64, field: bool) -> Result<(u64, usize, V3, Vec<(V3, V3)>), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let ramp_t = self.ramp_t;
+        for o in self.objs.iter_mut() {
+            if let Some(r) = o.rotor.as_mut()
+                && r.shaft.is_none()
+            {
+                let om1 = r.rpm.eval(t0) * PI / 30.0 * startup_ramp(t0, ramp_t);
+                r.angle += 0.5 * (r.omega + om1) * dt;
+            }
+        }
+        self.step_dt = dt;
+        let pred_vel = self.place_inner(sim, None, t0, Some(dt), self.vol.is_some() && field).map_err(ctx)?;
+        if self.gforce
+            && let Some((b, _)) = self.follow
+        {
+            let s = sim.body_get(b);
+            let mut gf = scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx);
+            if !self.dim3 {
+                gf[2] = 0.0;
+            }
+            if gf.iter().all(|x| x.is_finite()) && norm(sub(gf, self.last_gf)) > 1e-9 {
+                self.helper.call(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
+                self.last_gf = gf;
+            }
+        }
+        let u_world = scale(self.dir, self.u_inf.eval(t0 + dt));
+        let mut ff = scale(sub(u_world, self.v_frame), self.dt / self.dx);
+        if !self.dim3 {
+            ff[2] = 0.0;
+        }
+        if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
+            self.helper.call(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            self.last_ff = ff;
+        }
+        let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
+        let nsteps = target.saturating_sub(self.steps);
+        let revox_eff = self.effective_revox();
+        Ok((nsteps, revox_eff, u_world, pred_vel))
+    }
+
+    /// Processes a completed `STEP` reply block for both synchronous `step` and asynchronous
+    /// `finish_async_step`: validates finiteness, updates forces/torques, Robin drag impedance,
+    /// Chrono loads, probes, particle clouds (with spatial-gradient Taylor tensors), and fields.
+    #[allow(clippy::too_many_arguments)]
+    fn process_step_reply(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        r: Reply,
+        t0: f64,
+        dt: f64,
+        nsteps: u64,
+        field: bool,
+        u_world: V3,
+        g: V3,
+        is_async: bool,
+        pred_vel: Option<&[(V3, V3)]>,
+    ) -> Result<(), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let had_prev_steps = self.steps > 0;
         self.steps += nsteps;
         if let Some(f) = r.first("STEP") {
             let ul = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
@@ -4825,7 +5880,9 @@ impl Dom {
             .map(|o| o.t_wall)
             .chain(self.inlets.iter().filter(|i| i.mdot > 0.0).map(|i| i.t_eq))
             .fold((self.t0, self.t0), |(lo, hi), t| (lo.min(t), hi.max(t)));
-        for o in self.objs.iter_mut() {
+        let u_ff_world = add(self.u_rel, self.v_frame);
+        let dim3 = self.dim3;
+        for (oi, o) in self.objs.iter_mut().enumerate() {
             if let Some(r) = o.rotor.as_mut()
                 && let Some(a) = r.act.as_mut() {
                 // blade element theory with the inflow the lattice has at the disk
@@ -5020,12 +6077,33 @@ impl Dom {
             o.lift = dot(o.f, lift_dir);
             // loads on Chrono
             if let Some(r) = o.rotor.as_mut() {
+                if is_async
+                    && let Src::Body(b) = o.src
+                {
+                    let s = sim.body_get(b);
+                    o.body_pos = [s[0], s[1], s[2]];
+                    o.body_q = [s[3], s[4], s[5], s[6]];
+                    let vb = [s[7], s[8], s[9]];
+                    let wb = [s[10], s[11], s[12]];
+                    o.c = add(o.body_pos, qrot(o.body_q, o.off));
+                    o.v = add(vb, cross(wb, sub(o.c, o.body_pos)));
+                    o.w = wb;
+                }
+                if is_async
+                    && let Some((sid, _)) = r.shaft
+                {
+                    let s = sim.shaft_get(sid);
+                    r.angle = s[0];
+                    r.omega = s[1];
+                }
                 let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
                 let spin = scale(axis, r.sense);
                 let tau_spin = dot(o.tq, spin);
                 r.thrust = dot(o.f, axis);
                 r.torque = -tau_spin;
                 r.side = norm(sub(o.f, scale(axis, r.thrust)));
+                o.f_app = o.f;
+                o.tq_app = o.tq;
                 if let Some((_, item)) = r.shaft {
                     sim.shaft_torque_set(item, tau_spin);
                 }
@@ -5076,11 +6154,40 @@ impl Dom {
                 r.gutin1 = acoustic::gutin(r.blades, r.omega, r.radius, r.thrust, dir * r.torque, r.mic_dist, r.mic_theta, r.c0, 1)[0];
                 r.tonal.record(acoustic::ToneState { t: t0, src: rsrc, omega: r.omega, p, mic, floor: r.floor, p_common: vec![] });
             } else {
+                let v_lbm = pred_vel.and_then(|pv| pv.get(oi)).map(|x| x.0).unwrap_or(o.v);
+                if is_async
+                    && o.flex.is_none()
+                    && let Src::Body(b) = o.src
+                {
+                    let s = sim.body_get(b);
+                    o.body_pos = [s[0], s[1], s[2]];
+                    o.body_q = [s[3], s[4], s[5], s[6]];
+                    let vb = [s[7], s[8], s[9]];
+                    let wb = [s[10], s[11], s[12]];
+                    o.c = add(o.body_pos, qrot(o.body_q, o.off));
+                    o.q = qmul(o.body_q, o.q_off);
+                    o.v = add(vb, cross(wb, sub(o.c, o.body_pos)));
+                    o.w = wb;
+                }
                 if o.loads.is_some() {
                     o.f_app = add(scale(o.f, o.relax), scale(o.f_app, 1.0 - o.relax));
                     o.tq_app = add(scale(o.tq, o.relax), scale(o.tq_app, 1.0 - o.relax));
                 }
-                o.apply_loads(sim, self.rho).map_err(ctx)?;
+                // Robin / impedance splitting for light rigid bodies under stiff drag
+                if o.flex.is_none() && o.loads.is_some() && o.apply {
+                    o.v_pred = v_lbm;
+                    o.d_imp = coupling::drag_impedance(o.f_app, sub(v_lbm, u_ff_world), o.m_s, dt);
+                } else {
+                    o.d_imp = 0.0;
+                }
+                if o.d_imp > 0.0 {
+                    o.refresh_robin_load(sim, self.rho, dt, dim3);
+                } else {
+                    o.apply_loads(sim, self.rho).map_err(ctx)?;
+                }
+            }
+            if nsteps > 0 && (is_async || had_prev_steps) {
+                o.bond_valid = true;
             }
             // heat
             if o.heat != HeatMode::None {
@@ -5241,6 +6348,82 @@ impl Dom {
         for sp in self.sprays.iter_mut() {
             sp.update(&self.sampled, has_t, dt).map_err(ctx)?;
         }
+        // If a coarse 3D VOLUME payload arrived in this reply and particle clouds are attached,
+        // cache its world-frame velocity grid before updating clouds so spatial velocity gradients
+        // are computed with zero extra IPC.
+        if !self.clouds.is_empty()
+            && let Some(vn) = self.vol
+            && let Some(dims) = r.first("VOLUME")
+            && let Some(b_vol) = r.more.first()
+        {
+            let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
+            let nv = vn[0] * vn[1] * vn[2];
+            if got == vn && nv > 0 {
+                let vv = helper::f32s(b_vol);
+                if vv.len() >= 3 * nv {
+                    let usf = us as f32;
+                    let vf_g = self.v_frame;
+                    let ch = |k: usize| &vv[k * nv..(k + 1) * nv];
+                    let bs = [
+                        (self.n[0] as f64 * dx) / vn[0] as f64,
+                        (self.n[1] as f64 * dx) / vn[1] as f64,
+                        (self.n[2] as f64 * dx) / vn[2] as f64,
+                    ];
+                    self.last_vol_vel = Some(VolVelGrid {
+                        n: vn,
+                        lo: self.lo,
+                        bs,
+                        ux: ch(0).iter().map(|x| x * usf + vf_g[0] as f32).collect(),
+                        uy: ch(1).iter().map(|x| x * usf + vf_g[1] as f32).collect(),
+                        uz: ch(2).iter().map(|x| x * usf + vf_g[2] as f32).collect(),
+                    });
+                }
+            }
+        }
+        // CFD-DEM coupled Chrono particle clouds: update cached fluid velocities + spatial velocity
+        // gradient tensors and apply Schiller–Naumann drag + buoyancy
+        if !self.clouds.is_empty() {
+            let (nu, rho, g_dom, dx_dom) = (self.nu, self.rho, self.g_dom, self.dx);
+            let vol_vel = self.last_vol_vel.as_ref();
+            for cl in self.clouds.iter_mut() {
+                cl.u_fluid.fill(None);
+                cl.u_grad.fill([[0.0; 3]; 3]);
+                cl.has_grad = false;
+                let stride = if cl.grad_probes { 4 } else { 1 };
+                for (k, &pi) in cl.s_idx.iter().enumerate() {
+                    let base = cl.s0 + stride * k;
+                    if let Some(&samp) = self.sampled.get(base) {
+                        let u0 = [samp[1], samp[2], samp[3]];
+                        cl.u_fluid[pi] = Some(u0);
+                        cl.rho_fluid[pi] = rho;
+                        let mut grad = [[0.0; 3]; 3];
+                        if cl.grad_probes {
+                            if let Some(&sgns) = cl.grad_signs.get(k) {
+                                let inv_h = if cl.grad_h > 1e-12 { 1.0 / cl.grad_h } else { 0.0 };
+                                for j in 0..3 {
+                                    if sgns[j] != 0.0
+                                        && let Some(&sj) = self.sampled.get(base + 1 + j)
+                                    {
+                                        for i in 0..3 {
+                                            grad[i][j] = sgns[j] * (sj[1 + i] - u0[i]) * inv_h;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(vg) = vol_vel {
+                            grad = vg.gradient(cl.x_sample[pi]);
+                        }
+                        if grad.iter().flatten().all(|x| x.is_finite()) {
+                            if grad.iter().flatten().any(|x| *x != 0.0) {
+                                cl.has_grad = true;
+                            }
+                            cl.u_grad[pi] = grad;
+                        }
+                    }
+                }
+                compute_and_apply_cloud_drag(cl, sim, nu, rho, g_dom, dx_dom, dt);
+            }
+        }
         // particles: convert lattice coords -> world [m] and lattice velocity -> [m/s]
         let mut part_frames: Vec<PartFrame> = Vec::new();
         if !self.part_sets.is_empty() {
@@ -5266,7 +6449,7 @@ impl Dom {
                         ps_set.max_speed = 0.0;
                         ps_set.kinetic_energy = 0.0;
                         if field {
-                            part_frames.push(PartFrame { set_id: ps_set.id, pos: vec![], vel: vec![] });
+                            part_frames.push(PartFrame { set_id: ps_set.id, pos: vec![], vel: vec![], ..Default::default() });
                         }
                     } else {
                         let (mut sp_pos, mut sp_vel) = ([0.0; 3], [0.0; 3]);
@@ -5306,7 +6489,7 @@ impl Dom {
                         ps_set.max_speed = max_spd;
                         ps_set.kinetic_energy = 0.5 * ps_set.m_p * sum_v2 * (*stride as f64);
                         if field {
-                            part_frames.push(PartFrame { set_id: ps_set.id, pos: f_pos, vel: f_vel });
+                            part_frames.push(PartFrame { set_id: ps_set.id, pos: f_pos, vel: f_vel, ..Default::default() });
                         }
                     }
                 }
@@ -5542,6 +6725,14 @@ impl CfdRt {
                     put(&sp.comp, "peak erosion depth", "m", depth);
                 }
             }
+            for cl in &d.clouds {
+                put(&cl.comp, "fluid drag force x", "N", cl.total_drag[0]);
+                put(&cl.comp, "fluid drag force y", "N", cl.total_drag[1]);
+                put(&cl.comp, "fluid drag force z", "N", cl.total_drag[2]);
+                put(&cl.comp, "mean drag force", "N", cl.mean_drag);
+                put(&cl.comp, "mean slip speed", "m/s", cl.mean_slip);
+                put(&cl.comp, "particles in domain", "-", cl.in_domain as f64);
+            }
             for f in &d.fwh {
                 for i in 0..f.n_obs() {
                     put(&f.comp, &format!("p' at observer {}", i + 1), "Pa", f.p_obs[i]);
@@ -5581,8 +6772,8 @@ impl CfdRt {
                 if let Some(r) = &o.rotor {
                     let n = r.omega.abs() / (2.0 * PI);
                     let dia = 2.0 * r.radius;
+                    let v_tip = r.omega.abs() * r.radius;
                     let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
-                    // axial flight speed: far field towards the rotor (opposite to the thrust axis)
                     // axial flight speed: the rotor's velocity relative to the far field along the thrust axis
                     // (a free stream towards the rotor, or the rotor moving through a box that does not follow it)
                     let v_ax = dot(sub(sub(o.v, d.v_frame), d.u_rel), axis);
@@ -5590,9 +6781,26 @@ impl CfdRt {
                     // (`torque`) times the signed speed about the same axis (positive when the drive turns the rotor,
                     // also when it runs backwards; negative when the flow drives it: windmilling)
                     let power = r.torque * r.omega;
-                    let (ct, cpw, j) = if n > 1e-6 { (r.thrust / (d.rho * n * n * dia.powi(4)), power / (d.rho * n.powi(3) * dia.powi(5)), v_ax / (n * dia)) } else { (0.0, 0.0, 0.0) };
-                    let eta = if power.abs() > 1e-9 { r.thrust * v_ax / power } else { 0.0 };
-                    let fm = if power > 1e-9 && r.thrust > 0.0 { r.thrust.powf(1.5) / (power * (2.0 * d.rho * PI * r.radius * r.radius).sqrt()) } else { 0.0 };
+                    // Nondimensional rotor coefficients and propulsive efficiency are only defined once the
+                    // rotor is actually spinning (v_tip > 0.25 m/s) and taking non-trivial positive drive power
+                    // (guarding against 0/0 spikes as torque crosses zero during spin-up from rest).
+                    let p_ref = 0.5 * d.rho * v_tip.powi(3) * PI * r.radius * r.radius;
+                    let spinning = v_tip > 0.25 && n > 1e-6;
+                    let (ct, cpw, j) = if spinning {
+                        (r.thrust / (d.rho * n * n * dia.powi(4)), power / (d.rho * n.powi(3) * dia.powi(5)), v_ax / (n * dia))
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    let eta = if spinning && power > 1e-4 * p_ref && r.thrust > 0.0 && v_ax > 0.0 {
+                        r.thrust * v_ax / power
+                    } else {
+                        0.0
+                    };
+                    let fm = if spinning && power > 1e-4 * p_ref && r.thrust > 0.0 {
+                        r.thrust.powf(1.5) / (power * (2.0 * d.rho * PI * r.radius * r.radius).sqrt())
+                    } else {
+                        0.0
+                    };
                     put(&o.comp, "thrust", "N", r.thrust);
                     put(&o.comp, "torque", "N·m", r.torque);
                     put(&o.comp, "power", "W", power);
@@ -5735,6 +6943,173 @@ impl CfdRt {
         }
         self.finish_step(t0, dt);
         Ok(())
+    }
+
+    /// Whether every CFD domain is eligible for staggered asynchronous CPU-Chrono / GPU-LBM
+    /// overlap: non-strong coupling, no free-surface VOF domain, all moving bodies
+    /// have staggered added-mass feedback ratio `r0 < 0.8`, no flexible FE parts, and no
+    /// thermal/species/reaction/inlet feedback requiring post-Chrono state.
+    pub fn can_pipeline_async(&self) -> bool {
+        if self.domains.is_empty() || self.strong() {
+            return false;
+        }
+        self.domains.iter().all(|d| {
+            !d.free_surface
+                && !d.thermal
+                && !d.passive
+                && d.sp.is_none()
+                && d.react.is_none()
+                && d.inlets.is_empty()
+                && !d.objs.iter().any(|o| o.heat != HeatMode::None || o.flex.is_some())
+                && d.objs.iter().all(|o| !o.apply || o.r0 < 0.8)
+        })
+    }
+
+    /// Starts an asynchronous pipelined CFD exchange over `[t0, t0 + dt]`: predicts
+    /// moving-body trajectories using clamped 2nd-order kinematic Taylor expansion
+    /// `x + v·dt + 0.5·a·dt²`, sends `POSE`/`IBM`/`PROBES` and asynchronous `STEP` commands
+    /// without blocking for replies, and returns `Ok(true)` when steps are in flight.
+    ///
+    /// Returns `Ok(false)` (leaving `want_field` untouched) when pipelining is ineligible, on
+    /// the initial bootstrap step (`steps == 0`), or when any domain has zero LBM steps to take,
+    /// so the caller cleanly falls back to synchronous [`CfdRt::step`].
+    pub fn begin_async_step(&mut self, sim: &mut crate::chrono::Sim, t0: f64, dt: f64) -> Result<bool, String> {
+        if !self.can_pipeline_async() || self.async_pending.is_some() || !(dt > 0.0 && dt.is_finite()) {
+            return Ok(false);
+        }
+        let field = self.want_field;
+        // Bootstrap step 0 synchronously so initial loads, body accelerations, and particle cloud
+        // fluid samples are populated; also fall back when any domain takes zero LBM steps.
+        for d in &self.domains {
+            if d.steps == 0 {
+                return Ok(false);
+            }
+            let target = ((t0 + dt) / d.dt).round().max(0.0) as u64;
+            let nsteps = target.saturating_sub(d.steps);
+            if nsteps == 0 && !field {
+                return Ok(false);
+            }
+        }
+        let field = std::mem::take(&mut self.want_field);
+        // Pass 1: prepare poses, boundaries, probes, and revox on every domain before launching
+        // asynchronous GPU STEP commands.
+        let mut launch: Vec<(u64, usize, V3, Vec<(V3, V3)>)> = Vec::with_capacity(self.domains.len());
+        for d in self.domains.iter_mut() {
+            launch.push(d.prepare_async_step(sim, t0, dt, field)?);
+        }
+        // Pass 2: dispatch non-blocking STEP commands across all domains so GPU execution overlaps
+        // concurrently with Chrono substeps on the CPU.
+        for (d, (nsteps, revox_eff, u_world, pred_vel)) in self.domains.iter_mut().zip(launch) {
+            let name = d.comp.clone();
+            let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+            d.helper
+                .send_async(&format!("STEP {nsteps} {revox_eff} {}", field as i32))
+                .map_err(ctx)?;
+            d.async_flight = Some(AsyncFlight { t0, dt, nsteps, field, u_world, pred_vel });
+        }
+        self.async_pending = Some((t0, dt));
+        Ok(true)
+    }
+
+    /// Collects replies from all in-flight asynchronous `STEP` commands started by
+    /// [`CfdRt::begin_async_step`], updates fluid loads (with Robin drag impedance), particle
+    /// cloud velocities & spatial gradients, probes, fields, and result channels at `t1`.
+    pub fn finish_async_step(&mut self, sim: &mut crate::chrono::Sim, t1: f64, dt: f64) -> Result<(), String> {
+        let Some((t0_flight, dt_flight)) = self.async_pending.take() else {
+            return Ok(());
+        };
+        let g = self.g;
+        for d in self.domains.iter_mut() {
+            if let Some(flight) = d.async_flight.take() {
+                let name = d.comp.clone();
+                let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+                let r = d.helper.recv_async().map_err(ctx)?;
+                d.process_step_reply(
+                    sim,
+                    None,
+                    r,
+                    flight.t0,
+                    flight.dt,
+                    flight.nsteps,
+                    flight.field,
+                    flight.u_world,
+                    g,
+                    true,
+                    Some(&flight.pred_vel),
+                )?;
+            }
+        }
+        let dt_use = if dt > 0.0 && dt.is_finite() { dt } else { dt_flight };
+        let t0_use = if t1.is_finite() { t1 - dt_use } else { t0_flight };
+        self.finish_step(t0_use, dt_use);
+        Ok(())
+    }
+
+    /// Maximum staggered added-mass feedback ratio `r0 = κ · k_imp / m_s` across coupled moving
+    /// bodies for stability and power-bond monitoring.
+    pub fn max_added_mass_ratio(&self) -> f64 {
+        self.domains
+            .iter()
+            .flat_map(|d| d.objs.iter())
+            .filter(|o| o.apply && (o.flex.is_some() || matches!(o.src, Src::Body(_))))
+            .map(|o| o.r0)
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Returns `(e_transferred_abs, e_bond_residual)` [J] across all fluid–structure
+    /// force/velocity coupling ports over the last exchange step `dt` [s] (Sadjina et al. 2017,
+    /// *Engineering with Computers* 33:607):
+    ///
+    /// - `P_struct = F_ext · v_mid + T_ext · w_mid` (mechanical power delivered to Chrono)
+    /// - `P_fluid  = F_now · v_lbm + T_now · w_lbm` (mechanical power extracted from LBM)
+    /// - `e_transferred_abs = Σ 0.5 · (|P_struct| + |P_fluid|) · dt`
+    /// - `e_bond_residual   = Σ (P_struct − P_fluid) · dt`
+    pub fn power_bond_work(&self, dt: f64) -> (f64, f64) {
+        if !(dt > 0.0 && dt.is_finite()) {
+            return (0.0, 0.0);
+        }
+        let mut e_abs = 0.0_f64;
+        let mut e_res = 0.0_f64;
+        for d in &self.domains {
+            for o in &d.objs {
+                if !o.apply || !o.bond_valid {
+                    continue;
+                }
+                let v_mid = scale(add(o.bond_v_prev, o.v), 0.5);
+                let w_mid = scale(add(o.bond_w_prev, o.w), 0.5);
+                let p_struct = dot(o.bond_f_ext, v_mid) + dot(o.bond_tq_ext, w_mid);
+                let p_fluid = dot(o.f, o.bond_v_lbm) + dot(o.tq, o.bond_w_lbm);
+                if p_struct.is_finite() && p_fluid.is_finite() {
+                    e_abs += 0.5 * (p_struct.abs() + p_fluid.abs()) * dt;
+                    e_res += (p_struct - p_fluid) * dt;
+                }
+            }
+        }
+        (e_abs, e_res)
+    }
+
+    /// Refreshes velocity-dependent substep loads across all CFD domains:
+    /// 1. Spatial-gradient Taylor Schiller–Naumann drag on CFD-coupled particle clouds.
+    /// 2. Robin/impedance-stabilized drag forces on light rigid bodies.
+    pub fn refresh_substep_loads(&mut self, sim: &mut crate::chrono::Sim, dt_sub: f64) {
+        for dom in &mut self.domains {
+            let (nu, rho, g_dom, dx, dim3) = (dom.nu, dom.rho, dom.g_dom, dom.dx, dom.dim3);
+            for cl in &mut dom.clouds {
+                compute_and_apply_cloud_drag(cl, sim, nu, rho, g_dom, dx, dt_sub);
+            }
+            for o in &mut dom.objs {
+                if o.d_imp > 0.0 {
+                    o.refresh_robin_load(sim, rho, dt_sub, dim3);
+                }
+            }
+        }
+    }
+
+    /// Recomputes velocity-dependent drag forces on CFD-coupled particle clouds and Robin-damped
+    /// light rigid bodies using the fluid state cached at the last CFD exchange and current Chrono
+    /// positions and velocities.
+    pub(crate) fn refresh_cloud_drag(&mut self, sim: &mut crate::chrono::Sim, dt_sub: f64) {
+        self.refresh_substep_loads(sim, dt_sub);
     }
 
     /// Whether the domains are strongly coupled (`fsi_iter` > 1): `Built::step` then calls `coupled_step` in place of
@@ -6049,10 +7424,30 @@ impl crate::assemble::Built {
 
     /// Strongly coupled CFD + Chrono step (sub-iterations; it takes the Chrono step itself).
     pub(crate) fn cfd_coupled_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
-        match self.cfd.as_mut() {
+        if let Some(td) = self.tendon.as_mut() {
+            td.pre_step(&mut self.sim, dt)?;
+        }
+        if let Some(he) = self.hydroelastic.as_mut() {
+            he.pre_step(&mut self.sim, dt)?;
+        }
+        if let Some(vb) = self.vbd.as_mut() {
+            vb.pre_step(&mut self.sim, dt)?;
+        }
+        let r = match self.cfd.as_mut() {
             Some(c) => c.coupled_step(&mut self.sim, self.thermal.as_mut(), self.gas.as_mut(), t0, dt),
             None => self.sim.step(dt),
+        };
+        r?;
+        if let Some(td) = self.tendon.as_mut() {
+            td.post_step(&mut self.sim)?;
         }
+        if let Some(he) = self.hydroelastic.as_mut() {
+            he.post_step(&mut self.sim)?;
+        }
+        if let Some(vb) = self.vbd.as_mut() {
+            vb.post_step(&mut self.sim)?;
+        }
+        Ok(())
     }
 }
 
@@ -6250,6 +7645,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 err(out, c.id, "frozen-flow acceleration cannot be combined with 'Free surface (VOF)'".into());
             } else if freeze_t > 0.0 && !thermal && get(c, "passive_t") != "true" && get(c, "species").trim().is_empty() && get(c, "reaction") == REACTIONS[0] {
                 warn(out, c.id, "'Freeze flow after time' > 0 without thermal, passive temperature, species, or reactions freezes all advancing fields".into());
+            }
+            let mhd_sigma = dp_chk.num("mhd_sigma").unwrap_or(0.0);
+            let mhd_wall_c = dp_chk.num("mhd_wall_c").unwrap_or(-1.0);
+            let mhd_b = dp_chk.vec3("mhd_b_vec").unwrap_or([0.0; 3]);
+            if mhd_sigma < 0.0 {
+                err(out, c.id, "MHD electrical conductivity σ must be >= 0".into());
+            }
+            if mhd_wall_c < 0.0 && (mhd_wall_c + 1.0).abs() > 1e-5 {
+                err(out, c.id, "MHD wall conductance ratio c_w must be >= 0 (or −1 for fixed E)".into());
+            }
+            if free_surface && mhd_sigma > 0.0 && norm(mhd_b) > 0.0 {
+                err(out, c.id, "MHD cannot be combined with 'Free surface (VOF)'".into());
             }
             if helper::locate_lbm().is_none() {
                 warn(
@@ -6496,6 +7903,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             if !p.connections.iter().any(|x| (x.a.comp == c.id && x.a.interface == "objects") || (x.b.comp == c.id && x.b.interface == "objects")) {
                 warn(out, c.id, "no bodies, rotors or probes are wired to the objects interface".into());
             }
+            let follow_bodies: Vec<&crate::model::Component> = mech_group_comps(p, c.id, "follow")
+                .into_iter()
+                .filter(|x| x.kind == "body")
+                .collect();
+            if follow_bodies.len() > 1 {
+                let names = follow_bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+                warn(
+                    out,
+                    c.id,
+                    format!("multiple rigid bodies ({names}) are wired to 'follow': wiring them together rigidly welds them into one assembly"),
+                );
+            }
             continue;
         }
         let doms = connected_domain(p, c.id);
@@ -6504,8 +7923,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 err(out, c.id, "wire its domain interface to the objects interface of a CFD Fluid Domain".into());
                 continue;
             }
-            [_] => {}
-            _ => err(out, c.id, "is wired to more than one CFD Fluid Domain".into()),
+            [_] => {
+                if c.kind == INLET && connected_comp_ifaces(p, c.id, "domain").len() > 1 {
+                    err(out, c.id, "wire 'domain' to a single opening face on one CFD Fluid Domain".into());
+                }
+            }
+            _ => {
+                if c.kind == INLET {
+                    err(out, c.id, "wire 'domain' to a single opening face on one CFD Fluid Domain".into());
+                } else {
+                    err(out, c.id, "is wired to more than one CFD Fluid Domain".into());
+                }
+            }
         }
         let Some(d) = p.comp(doms[0]) else { continue };
         let dim3 = is_dim3(&get(d, "dim"));
@@ -6561,6 +7990,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "cfd_rotor" => {
                 if domain_fs {
                     err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support rotors", d.name));
+                }
+                let mount_bodies: Vec<&crate::model::Component> = mech_group_comps(p, c.id, "mount")
+                    .into_iter()
+                    .filter(|x| x.kind == "body")
+                    .collect();
+                if mount_bodies.len() > 1 {
+                    let names = mount_bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+                    warn(
+                        out,
+                        c.id,
+                        format!("multiple rigid bodies ({names}) are wired to 'mount': wiring them together rigidly welds them into one assembly"),
+                    );
                 }
                 // re-voxelized (staircase) blades: meaningless loads on coarse lattices (the propeller example with 30 cells
                 // across the diameter: torque ≈ 20× the actuator-disk / blade-element value)
@@ -6663,11 +8104,40 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if mp.num("porous_k").unwrap_or(0.0) < 0.0 || mp.num("forchheimer_c2").unwrap_or(0.0) < 0.0 || mp.num("fan_slope").unwrap_or(0.0) < 0.0 {
                         err(out, c.id, "porous K, forchheimer_c2, and fan_slope must be >= 0".into());
                     }
+                    let mut ignored = Vec::new();
+                    if wired(c.id, "body") {
+                        ignored.push("'body'");
+                    }
+                    if wired(c.id, "heat") {
+                        ignored.push("'heat'");
+                    }
+                    if c.geom.is_some() {
+                        ignored.push("bound Geometry Asset");
+                    }
+                    if !ignored.is_empty() {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "{} {} ignored while 'Geometry from' is '{}' (the blockage uses only its own box position and size)",
+                                ignored.join(", "),
+                                if ignored.len() == 1 { "is" } else { "are" },
+                                BODY_SOURCES[2]
+                            ),
+                        );
+                    }
                     continue;
                 }
                 let use_own = get(c, "source") == BODY_SOURCES[1] || (!c.params.contains_key("source") && c.geom.is_some());
                 if !use_own && !wired(c.id, "body") {
                     err(out, c.id, "'Wired body' needs a rigid body or FE part wired to the 'body' interface".into());
+                }
+                if !use_own && c.geom.is_some() {
+                    warn(
+                        out,
+                        c.id,
+                        "a Geometry Asset is bound to this component, but 'Geometry from' is 'Wired body' — the bound asset is ignored (switch 'Geometry from' to 'Geometry asset' to use it, or unbind it)".into(),
+                    );
                 }
                 if use_own && c.geom.is_none() {
                     err(out, c.id, "'Geometry asset' needs a Geometry Asset bound to this component".into());
@@ -6735,22 +8205,46 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if det && get(c, "heat") == HEAT_MODES[2] {
                     err(out, c.id, "resolved heat transfer needs the simplified coupling (a voxelized wall): use the convection correlation with the detailed coupling".into());
                 }
-                // flexible FE parts wired to the body interface
-                let peers: Vec<&crate::model::Component> = p
-                    .connections
+                // rigid bodies and flexible FE parts attached to the 'body' interface
+                let peers = mech_group_comps(p, c.id, "body");
+                let rigid_bodies: Vec<&crate::model::Component> = peers.iter().copied().filter(|x| x.kind == "body").collect();
+                let fe_parts: Vec<&crate::model::Component> = peers
                     .iter()
-                    .filter_map(|x| {
-                        if x.a.comp == c.id && x.a.interface == "body" {
-                            Some(x.b.comp)
-                        } else if x.b.comp == c.id && x.b.interface == "body" {
-                            Some(x.a.comp)
-                        } else {
-                            None
-                        }
-                    })
-                    .filter_map(|id| p.comp(id))
+                    .copied()
+                    .filter(|x| matches!(x.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid"))
                     .collect();
-                for fe in peers.iter().filter(|x| matches!(x.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")) {
+                if rigid_bodies.len() > 1 {
+                    let names = rigid_bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "more than one rigid body ({names}) is directly attached to 'body': there is no way to select a single body's geometry — they are rigidly welded together into one assembly and their geometries are combined in the fluid. If they should move separately or only one should interact with the flow, connect them with a Fixed Joint and wire only the fluid-facing rigid body to 'body'"
+                        ),
+                    );
+                }
+                if fe_parts.len() > 1 {
+                    let fnames = fe_parts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+                    err(
+                        out,
+                        c.id,
+                        format!(
+                            "more than one FE part ({fnames}) is attached to 'body': a CFD Immersed Body couples to a single FE part (use one CFD Immersed Body per FE part)"
+                        ),
+                    );
+                }
+                if !rigid_bodies.is_empty() && !fe_parts.is_empty() {
+                    let rnames = rigid_bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+                    let fnames = fe_parts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "both rigid bodies ({rnames}) and FE parts ({fnames}) are attached to 'body': they are rigidly welded together and the FE surface takes precedence over the rigid body geometry in the flow"
+                        ),
+                    );
+                }
+                for fe in fe_parts {
                     // under VOF a flexible part is loaded only through 'VOF wall pressure → FE loads' (an FE solid, checked above)
                     if domain_fs && !(get(c, "vof_loads") == "true" && fe.kind == "fe_solid") {
                         err(out, c.id, format!("{} has 'Free surface (VOF)' enabled, which does not support flexible FE parts ({}) unless 'VOF wall pressure → FE loads' is on for an FE solid", d.name, fe.name));
@@ -6875,8 +8369,47 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         }
                     }
                 }
+                if get(c, "dep") == "true" {
+                    if get(c, "mode") == PARTICLE_MODES[2] {
+                        err(out, c.id, "dielectrophoresis (DEP) is supported on Passive or Two-way coupled particles, not Droplets".into());
+                    }
+                    if mp.num("dep_eps_r_m").unwrap_or(0.0) <= 0.0 {
+                        err(out, c.id, "DEP medium relative permittivity ε_r,m must be positive".into());
+                    }
+                    if get(c, "dep_cm_mode") == DEP_CM_MODES[1] {
+                        if mp.num("dep_sigma_m").unwrap_or(-1.0) < 0.0
+                            || mp.num("dep_eps_r_p").unwrap_or(0.0) <= 0.0
+                            || mp.num("dep_sigma_p").unwrap_or(-1.0) < 0.0
+                            || mp.num("dep_freq").unwrap_or(0.0) <= 0.0
+                        {
+                            err(out, c.id, "DEP Clausius–Mossotti model requires ε_r > 0, σ >= 0, and frequency f > 0".into());
+                        }
+                    }
+                }
             }
             _ => {}
+        }
+    }
+    // Chrono DEM particle clouds optionally wired to a CFD Fluid Domain (unwired DEM-only clouds are valid)
+    for c in p.components.iter().filter(|c| c.kind == "particle_cloud") {
+        let doms = connected_domain(p, c.id);
+        if doms.is_empty() {
+            continue;
+        }
+        if doms.len() > 1 {
+            err(out, c.id, "is wired to more than one CFD Fluid Domain".into());
+        }
+        if let Some(d) = p.comp(doms[0]) {
+            if !is_dim3(&get(d, "dim")) {
+                err(out, c.id, "Particle Cloud is 3D and requires a 3D CFD Fluid Domain".into());
+            }
+            if any_strong {
+                err(
+                    out,
+                    c.id,
+                    "the strong fluid–structure coupling ('Coupling iterations' > 1 in a CFD domain) does not support CFD-coupled Particle Clouds yet: set 'Coupling iterations' to 1 in every CFD domain".into(),
+                );
+            }
         }
     }
     // strong fluid–structure coupling (Aitken / IQN-ILS sub-iterations): one sub-iteration loop runs every CFD domain of

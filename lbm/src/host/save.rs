@@ -195,6 +195,7 @@ pub struct SavedState {
     pub ibm: BTreeMap<i32, SavedIbmSet>,
     pub particles: BTreeMap<u16, SavedParticleSet>,
     pub vforces: BTreeMap<i64, VForceSet>,
+    pub mhd_e_ind: [f32; 3],
 }
 
 impl SavedState {
@@ -340,6 +341,9 @@ impl SavedState {
                 push_f32(&mut out, f[2]);
             }
         }
+        push_f32(&mut out, self.mhd_e_ind[0]);
+        push_f32(&mut out, self.mhd_e_ind[1]);
+        push_f32(&mut out, self.mhd_e_ind[2]);
         out
     }
 
@@ -464,6 +468,12 @@ impl SavedState {
             vforces.insert(id, VForceSet { cells, forces });
         }
 
+        let mhd_e_ind = if cur.pos + 12 == bytes.len() {
+            [cur.f32()?, cur.f32()?, cur.f32()?]
+        } else {
+            [0.0; 3]
+        };
+
         if cur.pos != bytes.len() {
             return Err("RESTORE: trailing bytes in checkpoint".to_string());
         }
@@ -485,6 +495,7 @@ impl SavedState {
             ibm,
             particles,
             vforces,
+            mhd_e_ind,
         })
     }
 }
@@ -705,6 +716,7 @@ mod tests {
             ibm,
             particles,
             vforces,
+            mhd_e_ind: [0.0; 3],
         };
 
         let raw = state.to_bytes();

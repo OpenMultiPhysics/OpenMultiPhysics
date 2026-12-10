@@ -711,6 +711,46 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "MHD" => match engine.as_mut() {
+            None => write_err(writer, "MHD needs INIT first")?,
+            Some(eng) => match eng.set_mhd(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "DEP_FIELD" => {
+            let payload = if tokens.len() >= 7 && tokens[3] == "grid" {
+                let mut dims = [0_usize; 3];
+                for (k, tok) in tokens[4..7].iter().enumerate() {
+                    let Ok(d) = tok.parse::<i64>() else {
+                        return Err(FrameErr::Framing(format!("DEP_FIELD: bad grid dim {tok}")));
+                    };
+                    if !(1..=4096).contains(&d) {
+                        return Err(FrameErr::Framing(format!(
+                            "DEP_FIELD: grid dim out of range: {d}"
+                        )));
+                    }
+                    dims[k] = d as usize;
+                }
+                let n_cells = dims[0]
+                    .checked_mul(dims[1])
+                    .and_then(|v| v.checked_mul(dims[2]))
+                    .filter(|&n| n <= 64_000_000)
+                    .ok_or_else(|| {
+                        FrameErr::Framing("DEP_FIELD: grid dimensions overflow".to_string())
+                    })?;
+                Some(read_f32_payload(reader, n_cells * 3)?)
+            } else {
+                None
+            };
+            match engine.as_mut() {
+                None => write_err(writer, "DEP_FIELD needs INIT first")?,
+                Some(eng) => match eng.set_dep_field(tokens, payload) {
+                    Ok(()) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
         _ => {
             write_err(writer, &format!("unknown command {cmd}"))?;
         }
@@ -818,7 +858,7 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
         "@@OMP HELLO proto=3 engine=omp-lbm/{version} runtimes={runtimes} \
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
          volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
-         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1"
+         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1"
     )
 }
 
@@ -886,6 +926,7 @@ mod tests {
              volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
              frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1"
         ));
+        assert!(lines[0].contains("mhd=1 dep=1"));
         assert_eq!(lines[1], "@@OMP END");
         assert_eq!(lines[2], "@@OMP ERR TWALL needs INIT first");
         assert_eq!(lines[3], "@@OMP ERR FILL needs INIT first");
@@ -929,6 +970,28 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("@@OMP ERR payload ended early"));
+    }
+
+    #[test]
+    fn protocol_mhd_and_dep_grid_consume_payload_before_state_error() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"MHD 0.0 1.0 0.0 0.5\n");
+        input.extend_from_slice(b"DEP_FIELD 0 1e-24 uniform 1e15 0 0\n");
+        input.extend_from_slice(b"DEP_FIELD 0 1e-24 grid 2 1 1\n");
+        for v in [1.0_f32, 2.0, 0.5, -0.5, 0.0, 0.0] {
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        input.extend_from_slice(b"BOGUS\nQUIT\n");
+
+        let mut out = Vec::new();
+        run_loop(Cursor::new(&input[..]), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "@@OMP ERR MHD needs INIT first");
+        assert_eq!(lines[1], "@@OMP ERR DEP_FIELD needs INIT first");
+        assert_eq!(lines[2], "@@OMP ERR DEP_FIELD needs INIT first");
+        assert_eq!(lines[3], "@@OMP ERR unknown command BOGUS");
+        assert_eq!(lines.len(), 4);
     }
 
     #[test]

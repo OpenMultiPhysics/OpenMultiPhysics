@@ -41,10 +41,10 @@ use crate::host::thermal::{
     ThermalState, compute_heat_and_trange, kahan_fold_pairs, shell_ramp_temperature,
 };
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, RheologyCfg, decode_max_speed_sq_bits, enqueue_max_speed_sq_sub,
-    esoteric_slot, launch_apply_boundary_equil, launch_seed_equilibrium, launch_probe_sample,
-    launch_collide_and_stream_ext_sub, launch_collide_and_stream_opts_sub, launch_macroscopic_update_ext_sub,
-    launch_macroscopic_update_opts_sub, launch_vforce_delta, load_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, MhdCfg, RheologyCfg, decode_max_speed_sq_bits,
+    enqueue_max_speed_sq_sub, enqueue_mhd_mean_u_sub, esoteric_slot, launch_apply_boundary_equil,
+    launch_collide_and_stream_mhd_sub, launch_macroscopic_update_mhd_sub, launch_probe_sample,
+    launch_seed_equilibrium, launch_vforce_delta, load_neighbor_idx, mhd_mean_u_groups,
 };
 use crate::kernels::freesurf::{
     eval_fs_metrics_sub, launch_fs_convert_mark_sub, launch_fs_curvature_contact_sub,
@@ -64,13 +64,14 @@ use crate::kernels::omp_thermal::{
     launch_wall_dv_thermal,
 };
 use crate::kernels::particles::{
-    ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive,
-    launch_particles_couple_stokes, launch_particles_remove_forces,
+    DepKernelCfg, ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive_dep,
+    launch_particles_couple_stokes_dep, launch_particles_remove_forces,
 };
 use crate::kernels::thermal::{
-    ThermalLaunchCfg, launch_compute_frozen_omega_t_sub, launch_collide_and_stream_thermal_opts_sub,
-    launch_collide_and_stream_thermal_sub, launch_thermal_apply_boundary_equil,
-    launch_thermal_init_equil, launch_thermal_collide_and_stream_opts_sub, launch_thermal_update_t_sub,
+    ThermalLaunchCfg, launch_collide_and_stream_thermal_mhd_sub,
+    launch_collide_and_stream_thermal_sub, launch_compute_frozen_omega_t_sub,
+    launch_thermal_apply_boundary_equil, launch_thermal_collide_and_stream_opts_sub,
+    launch_thermal_init_equil, launch_thermal_update_t_sub,
 };
 use crate::kernels::voxel::{
     launch_add_mass, launch_force_cells_ext, launch_pool_cells_ext, launch_refill,
@@ -174,6 +175,7 @@ pub struct SubDomainGpu {
     pub u: Handle,
     pub f_field: Handle,
     pub max_u_buf: Handle,
+    pub mhd_mean_buf: Handle,
     pub vf_cells: Option<Handle>,
     pub vf_df: Option<Handle>,
     pub vf_cap: usize,
@@ -190,6 +192,7 @@ pub struct SubDomainGpu {
     pub ch: Option<SubReactGpu>,
     pub ibms: BTreeMap<(i32, [i32; 3]), SubIbmGpu>,
     pub particles: BTreeMap<u16, SubParticleGpu>,
+    pub dep_grids: BTreeMap<u16, Handle>,
     pub rest_acc: Option<SubRestAccumulator>,
     pub porous_tab: Option<Handle>,
     pub porous_len: usize,
@@ -235,6 +238,7 @@ pub struct MultiDomainRuntime {
     pub probe_routing: Vec<Vec<(usize, u32)>>,
     pub saved_subs: Option<Vec<SubSavedBuffers>>,
     pub migrated_ibm: BTreeMap<i32, (Vec<f32>, [f64; 6])>,
+    pub mhd: MhdCfg,
 }
 
 /// Bitmask of outer non-periodic boundaries touched by `spec` along split axes (`0..6`).
@@ -427,6 +431,7 @@ impl MultiDomainRuntime {
         host_f_field: &[f32],
         t_buf_host: &[f32],
         fs_init: Option<(&[f32], &[f32])>,
+        mhd: MhdCfg,
     ) -> Result<Self, String> {
         let g_dims = [cfg.nx, cfg.ny, cfg.nz];
         let q = cfg.lattice.q();
@@ -521,6 +526,10 @@ impl MultiDomainRuntime {
                     u: u_h,
                     f_field: f_h,
                     max_u_buf: HostStaging::upload_slice(client, &[0_u32]),
+                    mhd_mean_buf: HostStaging::upload_slice(
+                        client,
+                        &vec![0.0_f32; 4 * (mhd_mean_u_groups(ibox) as usize)],
+                    ),
                     vf_cells: None,
                     vf_df: None,
                     vf_cap: 0,
@@ -537,6 +546,7 @@ impl MultiDomainRuntime {
                     ch: None,
                     ibms: BTreeMap::new(),
                     particles: BTreeMap::new(),
+                    dep_grids: BTreeMap::new(),
                     rest_acc: None,
                     porous_tab: None,
                     porous_len: 0,
@@ -560,6 +570,7 @@ impl MultiDomainRuntime {
             probe_routing: Vec::new(),
             saved_subs: None,
             migrated_ibm: BTreeMap::new(),
+            mhd,
         };
 
         // Fill initial halos for macroscopic buffers before seed_equilibrium.
@@ -649,8 +660,8 @@ impl MultiDomainRuntime {
                     }
                 }
                 let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
-                run_kernel("launch_macroscopic_update_ext_sub", || {
-                    launch_macroscopic_update_ext_sub(
+                run_kernel("launch_macroscopic_update_mhd_sub", || {
+                    launch_macroscopic_update_mhd_sub(
                         client,
                         sub.ccfg,
                         0,
@@ -660,6 +671,8 @@ impl MultiDomainRuntime {
                         &sub.u,
                         &sub.f_field,
                         th_param,
+                        None,
+                        rt.mhd,
                         sub.ibox,
                     );
                 })?;
@@ -746,6 +759,59 @@ impl MultiDomainRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Uploads or clears a normalized DEP gradient field buffer (`DEP_FIELD id alpha grid ...`) on all sub-domains.
+    pub fn sync_dep_grid(&mut self, clients: &[Client], id: u16, grid_norm: Option<&[f32]>) {
+        for sub in &mut self.subs {
+            sub.dep_grids.remove(&id);
+            if let Some(data) = grid_norm {
+                let client = &clients[sub.spec.device_slot];
+                sub.dep_grids.insert(id, HostStaging::upload_slice(client, data));
+            }
+        }
+    }
+
+    /// Computes global volume-averaged fluid velocity `\bar{\mathbf{u}}` over all interior fluid cells (`CELL_FLUID`/`CELL_MOVING`).
+    pub fn compute_mean_u(&self, clients: &[Client]) -> Result<[f64; 3], String> {
+        let mut handles = Vec::with_capacity(self.subs.len());
+        let mut group_counts = Vec::with_capacity(self.subs.len());
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let mut n_groups = 0_u32;
+            run_kernel("enqueue_mhd_mean_u_sub", || {
+                n_groups = enqueue_mhd_mean_u_sub(
+                    client,
+                    sub.ccfg,
+                    &sub.flags,
+                    &sub.u,
+                    &sub.mhd_mean_buf,
+                    sub.ibox,
+                );
+            })?;
+            handles.push(sub.mhd_mean_buf.clone());
+            group_counts.push(n_groups as usize);
+        }
+        let raw = self.read_handles_batched(clients, &handles)?;
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut sz = 0.0_f64;
+        let mut cnt = 0.0_f64;
+        for (bytes, ng) in raw.iter().zip(group_counts.iter()) {
+            let vals = f32::from_bytes(bytes);
+            for g in 0..*ng {
+                let b = g * 4;
+                sx += vals[b] as f64;
+                sy += vals[b + 1] as f64;
+                sz += vals[b + 2] as f64;
+                cnt += vals[b + 3] as f64;
+            }
+        }
+        if cnt > 0.0 {
+            Ok([sx / cnt, sy / cnt, sz / cnt])
+        } else {
+            Ok([0.0; 3])
+        }
     }
 
     pub fn sync_host_flags_from_gpu(
@@ -1097,8 +1163,8 @@ impl MultiDomainRuntime {
                 } else {
                     None
                 };
-                run_kernel("launch_collide_and_stream_thermal_opts_sub", || {
-                    launch_collide_and_stream_thermal_opts_sub(
+                run_kernel("launch_collide_and_stream_thermal_mhd_sub", || {
+                    launch_collide_and_stream_thermal_mhd_sub(
                         client,
                         sub_cfg,
                         tcfg,
@@ -1114,12 +1180,13 @@ impl MultiDomainRuntime {
                         beta,
                         rheo,
                         porous,
+                        self.mhd,
                         sub.ibox,
                     );
                 })?;
             } else {
-                run_kernel("launch_collide_and_stream_opts_sub", || {
-                    launch_collide_and_stream_opts_sub(
+                run_kernel("launch_collide_and_stream_mhd_sub", || {
+                    launch_collide_and_stream_mhd_sub(
                         client,
                         sub_cfg,
                         t_cur,
@@ -1131,6 +1198,7 @@ impl MultiDomainRuntime {
                         None,
                         rheo,
                         porous,
+                        self.mhd,
                         sub.ibox,
                     );
                 })?;
@@ -1485,8 +1553,8 @@ impl MultiDomainRuntime {
                 sub_cfg.f_vol = cfg.f_vol;
                 let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
                 let porous = sub.porous_tab.as_ref().map(|h| (h, sub.porous_len));
-                run_kernel("launch_macroscopic_update_opts_sub", || {
-                    launch_macroscopic_update_opts_sub(
+                run_kernel("launch_macroscopic_update_mhd_sub", || {
+                    launch_macroscopic_update_mhd_sub(
                         &clients[sub.spec.device_slot],
                         sub_cfg,
                         t_flow,
@@ -1497,6 +1565,7 @@ impl MultiDomainRuntime {
                         &sub.f_field,
                         th_param,
                         porous,
+                        self.mhd,
                         sub.ibox,
                     );
                 })?;
@@ -5089,6 +5158,7 @@ impl MultiDomainRuntime {
         let zero_u32 = [0_u32; 1];
 
         let ids: Vec<u16> = particles.sets.keys().copied().collect();
+        let g_dims = self.grid.global;
         for id in ids {
             let (np_total, coupled, rho_p, d, e, allocated) = {
                 let s = &particles.sets[&id];
@@ -5097,6 +5167,7 @@ impl MultiDomainRuntime {
             if !allocated || np_total == 0 {
                 continue;
             }
+            let dep_entry = particles.dep_fields.get(&id);
             let mut stepped_subs = Vec::new();
             for (sid, sub) in self.subs.iter().enumerate() {
                 let Some(sp) = sub.particles.get(&id) else {
@@ -5124,13 +5195,19 @@ impl MultiDomainRuntime {
                     halo_w,
                     ibox: sub.ibox,
                 };
+                let dep_cfg = dep_entry.map_or_else(DepKernelCfg::default, |df| {
+                    df.to_kernel_cfg(sp.coord_offset, g_dims)
+                });
+                let dep_grid = sub.dep_grids.get(&id);
                 if coupled {
                     let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
-                    run_kernel("launch_particles_couple_stokes(sub)", || {
-                        launch_particles_couple_stokes(
+                    run_kernel("launch_particles_couple_stokes_dep(sub)", || {
+                        launch_particles_couple_stokes_dep(
                             client,
                             pcfg,
                             native_atomics,
+                            dep_cfg,
+                            dep_grid,
                             &sub.rho,
                             &sub.u,
                             &sub.flags,
@@ -5142,10 +5219,12 @@ impl MultiDomainRuntime {
                         );
                     })?;
                 } else {
-                    run_kernel("launch_particles_advect_passive(sub)", || {
-                        launch_particles_advect_passive(
+                    run_kernel("launch_particles_advect_passive_dep(sub)", || {
+                        launch_particles_advect_passive_dep(
                             client,
                             pcfg,
+                            dep_cfg,
+                            dep_grid,
                             &sub.u,
                             &sub.flags,
                             &sp.buffers.pv,

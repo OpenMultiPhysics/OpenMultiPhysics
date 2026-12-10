@@ -119,6 +119,55 @@ fn connected(project: &Project, comp: u32, interface: &str) -> Vec<u32> {
         .collect()
 }
 
+/// All other component ids sharing the same `(comp, interface)` connection group as `(comp, interface)`.
+fn mech_group_ids(project: &Project, comp: u32, interface: &str) -> Vec<u32> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: HashSet<(u32, String)> = HashSet::new();
+    let mut queue: VecDeque<(u32, String)> = VecDeque::new();
+    let start = (comp, interface.to_string());
+    visited.insert(start.clone());
+    queue.push_back(start);
+    let mut seen: HashSet<u32> = HashSet::new();
+    seen.insert(comp);
+    let mut out = Vec::new();
+    while let Some((cur_c, cur_i)) = queue.pop_front() {
+        for c in &project.connections {
+            let next = if c.a.comp == cur_c && c.a.interface == cur_i {
+                Some((c.b.comp, c.b.interface.clone()))
+            } else if c.b.comp == cur_c && c.b.interface == cur_i {
+                Some((c.a.comp, c.a.interface.clone()))
+            } else {
+                None
+            };
+            if let Some((nc, ni)) = next {
+                if visited.insert((nc, ni.clone())) {
+                    queue.push_back((nc, ni));
+                }
+                if seen.insert(nc) {
+                    out.push(nc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pose of the primary rigid body in `(comp, interface)`'s mechanical group, matching `assemble.rs`
+/// (first rigid body owner in `project.components` order).
+fn primary_body_pose(
+    project: &Project,
+    comp: u32,
+    interface: &str,
+    body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>,
+) -> Option<(V3, [f64; 4])> {
+    let group = mech_group_ids(project, comp, interface);
+    project
+        .components
+        .iter()
+        .filter(|c| group.contains(&c.id))
+        .find_map(|c| body_pose(c.id))
+}
+
 fn yaw(q: [f64; 4]) -> f64 {
     (2.0 * (q[0] * q[3] + q[1] * q[2])).atan2(1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]))
 }
@@ -171,7 +220,7 @@ fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose
     }
     let e2 = unit(e2);
     let e3 = cross(e1, e2);
-    let (bp, bq) = connected(project, c.id, "mount").into_iter().find_map(|b| body_pose(b)).unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
+    let (bp, bq) = primary_body_pose(project, c.id, "mount", body_pose).unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
     let (xt, _) = wall.throat();
     // contour point (x, r) at azimuth th → world
     let place = |x: f64, r: f64, th: f64| -> V3 {
@@ -265,7 +314,7 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
     let dx = longest / cells;
     let n = [(size[0] / dx).round().max(4.0), (size[1] / dx).round().max(4.0), if dim3 { (size[2] / dx).round().max(4.0) } else { 1.0 }];
     let bsize = [n[0] * dx, n[1] * dx, n[2] * dx];
-    if let Some((p, _)) = connected(project, d.id, "follow").into_iter().find_map(|c| body_pose(c)) {
+    if let Some((p, _)) = primary_body_pose(project, d.id, "follow", body_pose) {
         center = add(p, center);
     }
     let lo = sub(center, scale(bsize, 0.5));
@@ -439,10 +488,14 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
             }
             "cfd_body" | "cfd_rotor" => {
                 let rotor = m.kind == "cfd_rotor";
-                let wired = connected(project, m.id, if rotor { "mount" } else { "body" });
-                let body = wired.iter().find_map(|c| body_pose(*c));
-                // an FE part (or any other wired part that is not a rigid body): its own surface is drawn
-                let flex = body.is_none() && !wired.is_empty();
+                let iface = if rotor { "mount" } else { "body" };
+                let group = mech_group_ids(project, m.id, iface);
+                let body = project.components.iter().filter(|c| group.contains(&c.id)).find_map(|c| body_pose(c.id));
+                // an FE part wired to the body interface: its own surface is drawn
+                let flex = body.is_none()
+                    && group
+                        .iter()
+                        .any(|id| project.comp(*id).is_some_and(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")));
                 let (bp, bq) = body.unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
                 let off = if rotor { mp.vec3("pos").unwrap_or([0.0; 3]) } else { [0.0; 3] };
                 let (surf, kind, q_off, reach_r) = if rotor {

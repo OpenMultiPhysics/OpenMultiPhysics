@@ -1,8 +1,15 @@
-//! 2D dam break surge front against Martin & Moyce (1952), *Phil. Trans. R. Soc. Lond. A* 244,
-//! 312–324, Table 1 (`H/a = 2`, column width `a = 0.024 m`, height `H = 0.048 m`, `g = 9.81 m/s²`,
-//! 144 × 64 cells, `free_surface = true`, σ = 0). Measured front `X/a` along the near-bottom strip
-//! (`φ ≥ 0.5`) is checked at `τ = t·√(2g/a) = [1.0, 2.0, 2.5]` against `[1.45, 2.65, 3.28]` within
-//! 20 % VOF LBM tolerance alongside relative mass error `< 1e-4`.
+//! Dam break surge front of physical water against Martin & Moyce (1952), *Phil. Trans. R. Soc.
+//! Lond. A* 244, 312–324, Table 1 (`H/a = 2`, column width `a = 2.25 in = 0.05715 m`, height
+//! `H = 0.1143 m`, `g = 9.81 m/s²`, water at 20 °C `ρ = 998.2 kg/m³`, `ν = 1.004e-6 m²/s`,
+//! `Re_H = √(g·H)·H/ν ≈ 1.20 × 10⁵`, Bond number `Bo = ρ·g·a²/σ ≈ 440 ≫ 1`, `σ = 0`).
+//!
+//! Uses a thin 3D periodic slab (`288 × 128 × 4` D3Q19 cells, `a = 48 cells`, `u_lat = 0.08`,
+//! `FP32`, `free_surface = true`) so the Smagorinsky–Lilly LES subgrid model stabilizes physical
+//! water viscosity while resolving the thin advancing surge toe and keeping the LES relaxation
+//! floor (`τ_eff ≥ 0.51`) in the high-Re inertia-dominated regime (`Re_H,floor ≈ 1330`).
+//! Measured front `X/a` along the near-bed strip `y ∈ 1..=3` (`φ ≥ 0.5`) is checked at
+//! `τ = t·√(2g/a) = [1.0, 2.0, 2.5]` against Martin & Moyce `[1.45, 2.65, 3.28]` within 12 %
+//! alongside relative mass conservation `< 1e-4`.
 
 use crate::common::*;
 
@@ -16,32 +23,38 @@ fn fs_dam_break_front() {
     }
 
     let g = 9.81;
-    let a = 0.024;
-    let nx = 144_usize;
+    let a = 0.05715; // 2.25 in column (Martin & Moyce 1952, Table 1, H/a = 2)
+    let h = 2.0 * a; // 0.1143 m
+    let nx = 288_usize;
+    let ny = 128_usize;
+    let nz = 4_usize;
+    let dx_nom = a / 48.0; // 48 cells across column width a, 96 cells across height H
+    let (lx, ly, lz) = (nx as f64 * dx_nom, ny as f64 * dx_nom, nz as f64 * dx_nom);
 
-    let mut bld = B::new("2D Dam Break", "");
+    let mut bld = B::new("Water Dam Break (Martin & Moyce 1952)", "");
     let dom = bld.add(
         "cfd_domain",
         "Tank",
         0.0,
         0.0,
         &[
-            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("dim", ch("3D (D3Q19)")),
             ("cells", i(nx as i64)),
-            ("fluid", ch("Custom")),
-            ("rho", n(1000.0)),
-            ("nu", n(1.5e-4)), // ν_lat ≈ 0.005 (τ ≈ 0.515) at u_lat = 0.04
+            ("fluid", ch("Water (20 °C)")),
             ("gravity", b(true)),
             ("free_surface", b(true)),
             ("surface_tension", n(0.0)),
             ("bc_x", ch("No-slip walls")),
             ("bc_y", ch("No-slip walls")),
-            ("u_lat", n(0.04)),
+            ("bc_z", ch("Periodic")),
+            ("u_lat", n(0.08)), // peak surge speed ≈ 0.06 lat (< 0.15); keeps Re_H,floor ≈ 1330
+            ("precision", ch("FP32")),
             ("frame_px", i(nx as i64)),
+            ("vol_cells", i(0)),
         ],
     );
-    bld.set_geom(dom, rect_asset("Tank", [0.0, 0.0], [0.144, 0.064], 0.0));
-    // Box fills x in [-0.071, -0.047], y in [-0.031, 0.017] -> 24 x 48 fluid cells against x=0, y=0 walls
+    bld.set_geom(dom, box_asset("Tank", [0.0; 3], [lx, ly, lz], [0.0; 3]));
+    // 48 × 96 × 4 fluid cells resting against x = 0 and y = 0 solid walls (periodic along z)
     let col = bld.add(
         "cfd_liquid",
         "Column",
@@ -49,8 +62,8 @@ fn fs_dam_break_front() {
         120.0,
         &[
             ("source", ch("Box / rectangle")),
-            ("center", v3(-0.059, -0.007, 0.0)),
-            ("size", v3(0.024, 0.048, 1.0)),
+            ("center", v3(-0.5 * lx + 25.0 * dx_nom, -0.5 * ly + 49.0 * dx_nom, 0.0)),
+            ("size", v3(a, h, lz)),
         ],
     );
     bld.con(col, "domain", dom, "objects");
@@ -58,9 +71,9 @@ fn fs_dam_break_front() {
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
     p.study.gravity = [0.0, -g, 0.0];
-    p.study.t_end = 0.090;
-    p.study.dt = 0.005;
-    p.study.out_dt = 0.005;
+    p.study.t_end = 0.140; // τ = 2.5 occurs at t = 0.1349 s
+    p.study.dt = 0.002;
+    p.study.out_dt = 0.002;
 
     let r = run(&p, 0);
     let mass = channel(&r, "Tank", "liquid mass");
@@ -85,7 +98,7 @@ fn fs_dam_break_front() {
         assert_eq!(fr.w, nx, "expected 1:1 FIELD width");
         let phi = &fr.extra[0].v;
         let mut max_x = 0_usize;
-        for y in 1..=5 {
+        for y in 1..=3 {
             for x in 1..(fr.w - 1) {
                 if phi[y * fr.w + x] >= 0.5 {
                     max_x = max_x.max(x);
@@ -105,7 +118,7 @@ fn fs_dam_break_front() {
             "dam break front must advance monotonically at τ={tau_target}: {x_a:.3} <= {prev_x:.3}"
         );
         assert!(
-            rel(x_a, ref_x) < 0.20,
+            rel(x_a, ref_x) < 0.12,
             "dam break at τ={tau_target}: X/a = {x_a:.3} vs Martin & Moyce {ref_x:.3}"
         );
         prev_x = x_a;

@@ -30,15 +30,17 @@ All quantities use the SRT collision operator (TRT was evaluated across every CF
 ### `HELLO`
 Reports engine identity, protocol version, compiled/available runtimes, supported lattices/precisions, and all capability flags:
 ```
-@@OMP HELLO proto=3 engine=omp-lbm/<version> runtimes=<wgpu[,cuda]> lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1
+@@OMP HELLO proto=3 engine=omp-lbm/<version> runtimes=<wgpu[,cuda]> lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1
 @@OMP END
 ```
 * `runtimes`: comma-separated list of operational backends on this host (`wgpu` always present; `cuda` appended when the CUDA driver/NVRTC libraries load successfully).
 * `fs=1`: free-surface VOF commands (`FILL`, `SURFTENS`, `CONTACT_ANGLE`, `WAVE`, `FS` reply, `phi` plane in `FIELD`/`VOLUME`).
-* `part=1`: Lagrangian particle commands (`PSEED`, `PREMOVE`, `PART` reply).
+* `part=1`: Lagrangian particle commands (`PSEED`, `PREMOVE`, `DEP_FIELD`, `PART` reply).
 * `mgpu=1`: multi-GPU and intra-GPU sub-domain decomposition (`devices=`, `split=`, `DOMAINS`/`DOMAIN` lines on `START`).
 * `wdecomp=1`: performance-weighted heterogeneous multi-GPU domain decomposition (`weights=auto|uniform|w0,w1,...` on `INIT`, per-device buffer cap validation).
 * `startup=1`: `STARTUP` command (smooth startup ramp of the far field, the initial flow and the fan force of porous zones, hydrostatic initial density, Young–Laplace initial pressure of free-surface drops and bubbles). Clients that do not send `STARTUP` keep the previous impulsive start.
+* `mhd=1`: magnetohydrodynamic Lorentz braking and electric forcing (`MHD`).
+* `dep=1`: dielectrophoretic particle drift/forcing (`DEP_FIELD`).
 * Capability flags `volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 frozen=1 porous=1 rheo=1 contact=1 wave=1` indicate support for 3D volume output, multi-direct-forcing IBM (`IBMCFG`), dynamic body force (`GFORCE`), finite-volume species (`SCALARS`), one-step Arrhenius reactions (`REACT`), Robin/ramp wall heat (`TWALL`), enclosed-fluid reporting (`IBMP`), strong-coupling checkpoints (`SAVE`/`RESTORE`), frozen-flow transient thermal/scalar stepping (`FROZEN_FLOW`), Darcy–Forchheimer / fan-curve porous zones (`POROUS`), Carreau–Yasuda non-Newtonian viscosity (`RHEOLOGY`), VOF static wall wetting (`CONTACT_ANGLE`), and VOF wave-maker inlets (`WAVE`).
 
 ---
@@ -159,6 +161,22 @@ Seeds or replaces particle set `id` (`0 … 255`, its own id space) with `n` par
 
 #### `PREMOVE id`
 Removes particle set `id` and subtracts any remaining two-way force contributions from `F`. Returns `ERR` if `id` is unknown.
+
+#### `DEP_FIELD id <off | alpha uniform gx gy gz | alpha grid nxg nyg nzg>` (+ grid payload)
+Attaches or removes a dielectrophoretic force field $\mathbf{F}_{\text{DEP}} = \alpha_{\text{lat}} \nabla |\mathbf{E}|^2$ on particle set `id` (`0 … 255`), allowed before or after `START`.
+* `alpha` is a signed finite `f64` prefactor $2\pi r^3 \varepsilon_m \operatorname{Re}[f_{\text{CM}}] \Delta t^2 / (\rho_0 \Delta x^4)$ (negative values select negative DEP, nDEP).
+* `uniform gx gy gz` applies uniform $\nabla |\mathbf{E}|^2$ in `f64` pre-multiplied on the host (`alpha * grad`) to avoid `f32` underflow.
+* `grid nxg nyg nzg` reads a binary SoA payload of `3 × nxg × nyg × nzg` little-endian `float32` values (`[gx, gy, gz]`), normalizes on the host against $\max|\nabla|\mathbf{E}|^2|$, and samples trilinearly on each sub-domain.
+
+---
+
+### Magnetohydrodynamic Lorentz Forcing
+
+#### `MHD <Bx> <By> <Bz> <sigma_lat> [Ex=<f> Ey=<f> Ez=<f> wc=<c_w>]` | `MHD off`
+Enables semi-implicit Guo-consistent Sherman–Morrison Lorentz body forcing $\mathbf{F}_L = \sigma_{\text{lat}} (\mathbf{E}_{\text{tot}} + \mathbf{u} \times \mathbf{B}) \times \mathbf{B}$ inside the hydrodynamic collision and macroscopic velocity kernels (`ERR` if `fs=1`).
+* `Bx, By, Bz`: magnetic induction $\mathbf{B}$ in Tesla (`T`), `sigma_lat = sigma_phys * dt / rho_0 >= 0`.
+* `Ex, Ey, Ez`: fixed lattice-scaled electric field $\mathbf{E}_{\text{phys}}\,\Delta t / \Delta x$ (default `0`).
+* `wc`: Hartmann wall conductance ratio $c_w = \sigma_w t_w / (\sigma L)$. `wc = -1` (default) uses fixed `E`; `wc >= 0` adds the dynamic induced transverse field $-\frac{1}{1+c_w}(\bar{\mathbf{u}} \times \mathbf{B})$ from the domain-averaged fluid velocity $\bar{\mathbf{u}}$.
 
 ---
 

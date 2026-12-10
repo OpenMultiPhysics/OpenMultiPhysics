@@ -41,6 +41,8 @@ pub const EVAP_MODES: &[&str] = &["Off", "Isothermal droplet (d²-law)", "Lumped
 pub const EROSION_MODES: &[&str] = &["Off", "Finnie (ductile metal)"];
 /// Operating mode of a `cfd_probe`.
 pub const PROBE_MODES: &[&str] = &["Point probe", "FW-H surface (far-field noise)"];
+/// Clausius–Mossotti model selection for `cfd_particles` dielectrophoresis.
+pub const DEP_CM_MODES: &[&str] = &["Direct Re[f_CM]", "Clausius–Mossotti from ε_r, σ, f"];
 pub const PARTICLE_REGIONS: &[&str] = &["Box / rectangle", "Point / single particle", "Geometry asset"];
 /// Kind of the hot-gas inlet: an opening in a face of a CFD domain fed by the gas network (or by its own attributes).
 pub const INLET: &str = "cfd_inlet";
@@ -155,6 +157,10 @@ pub fn defs() -> Vec<CompDef> {
                 boolean("free_surface", "Free surface (VOF)", "Free surface", false).help("Single-phase free-surface Volume-of-Fluid (VOF) LBM (`omp-lbm` Protocol v3): tracks liquid fill fraction φ and capillary surface tension; wire CFD Liquid Region components to seed the initial liquid. Supports static and moving 6-DOF rigid bodies, wall contact angle, and regular / JONSWAP wave-maker inlets; mutually exclusive with thermal fields, transported species, gas-jet inlets, rotors, flexible FE parts, and immersed-boundary coupling."),
                 num("surface_tension", "Surface tension σ", "Free surface", "N/m", 0.0728).when("free_surface", &["true"]).help("Liquid–gas surface tension σ (water–air at 20 °C ≈ 0.0728 N/m), applied via Laplace curvature pressure Δp = σ·κ on interface cells. Drops and bubbles start at this pressure (2σ/R for a 3D drop, σ/R in 2D, negative around a bubble), so a drop at rest does not ring at the start."),
                 num("contact_angle", "Wall wetting contact angle θ_w", "Free surface", "deg", 90.0).when("free_surface", &["true"]).help("Static equilibrium wetting contact angle θ_w at solid walls (< 90° hydrophilic wetting, 90° neutral, > 90° hydrophobic non-wetting), applied to interface normals adjacent to walls prior to curvature calculation."),
+                vec3("mhd_b_vec", "Magnetic induction B", "MHD", "T", [0.0; 3]).help("Uniform external magnetic flux density B [T] for magnetohydrodynamic Lorentz J×B braking (`MHD`); set together with 'Electrical conductivity σ' > 0."),
+                num("mhd_sigma", "Electrical conductivity σ (0: off)", "MHD", "S/m", 0.0).help("Fluid electrical conductivity σ [S/m] (e.g. GaInSn ≈ 3.4e6 S/m, 0 disables MHD). Applies semi-implicit Guo–Lorentz force σ(E + u×B)×B inside every LBM step."),
+                vec3("mhd_e_vec", "Applied electric field E", "MHD", "V/m", [0.0; 3]).help("Fixed external electric field E [V/m] added to u×B in the Lorentz force when 'Hartmann wall conductance ratio c_w' < 0."),
+                num("mhd_wall_c", "Hartmann wall conductance ratio c_w (−1: fixed E)", "MHD", "-", -1.0).help("Relative wall conductance c_w = σ_w t_w / (σ L). Set −1 to use fixed 'Applied electric field E' (0 for short-circuit E = 0); set >= 0 (e.g. 0 for insulated Hartmann channel walls) to apply self-consistent induced electric field −(ū × B)/(1 + c_w)."),
                 num("u_ref", "Reference speed (0: automatic)", "Numerics", "m/s", 0.0).help("Largest flow speed expected (free stream, rotor tip speeds). Automatic: from U∞, the rotors' top speeds and buoyancy. Sets the LBM time step together with the lattice velocity."),
                 num("u_lat", "Lattice velocity of the reference speed", "Numerics", "-", 0.1).help("Reference speed in lattice units (LBM Mach number × 0.577). Smaller is more accurate and slower; keep it ≤ 0.15 (compressibility error grows with its square). It also sets the relaxation time τ = 3·ν·Δt/Δx² + 1/2 (in the run log): the bounce-back walls are most accurate near τ ≈ 0.93 and lose accuracy above τ ≈ 1.2 (slow, viscous flows such as creeping flow need a small lattice velocity, down to 0.0001)."),
                 num("t_ramp", "Startup ramp time (−1: automatic, 0: off)", "Numerics", "s", -1.0).help("The far field, the initial flow ('Start with the free stream'), the speeds of rotors with a prescribed speed, the fan pressure rise of porous / fan zones and the own mass flow of gas inlets (when it does not start from zero) rise smoothly from rest over this time (quintic smooth step) instead of at once; a free stream U∞(t) that starts from zero and inlets fed by a gas network are not ramped. An impulsive start sends a pressure wave of about ρ·c·U (ten times the stagnation pressure and more at lattice Mach numbers) through the box, which the far-field faces reflect for many acoustic transits; the ramp accelerates the whole fluid uniformly, like a wind tunnel that spins up, so the pressure rises without overshoot. Automatic: one acoustic transit of the longest side of the box (√3 × cells × LBM Δt), at most a tenth of the run; the flow after the ramp is that of the impulsive start, delayed by about half the ramp. 0: impulsive start. A fluid that carries its weight on the lattice (free surface, or coupled particles in a box closed along gravity) also starts in hydrostatic equilibrium."),
@@ -302,7 +308,7 @@ pub fn defs() -> Vec<CompDef> {
                 int("stride", "Output decimation stride", "Output", 1),
                 choice("evaporation", "Evaporation", "Droplets", EVAP_MODES, EVAP_MODES[0]).when("mode", &PARTICLE_MODES[2..]).help("d²-law of Spalding mass transfer with Ranz–Marshall Sherwood / Nusselt numbers: d(d²)/dt = −K, K = 4·Sh·ρ_g·D_v·ln(1 + B_M)/ρ_l (Sh = 2 in still gas, K = 8ρ_gD_v ln(1 + B_M)/ρ_l). Isothermal: the droplet stays at 'Droplet temperature'. Lumped: it starts there and relaxes to the wet-bulb temperature. One-way: the vapor does not enter the flow (the channel 'evaporated mass' counts it)."),
                 num("t_drop", "Droplet temperature", "Droplets", "K", 300.0).when("mode", &PARTICLE_MODES[2..]),
-                num("cp_l", "Liquid specific heat", "Droplets", "J/(kg·K)", 4182.0).when("evaporation", &EVAP_MODES[2..]),
+                num("cp_l", "Liquid specific heat", "Droplets", "J/(kg·K)", 4182.0).when("mode", &PARTICLE_MODES[2..]).when("evaporation", &EVAP_MODES[2..]),
                 num("h_lv", "Latent heat of vaporization", "Droplets", "J/kg", 2.26e6).when("mode", &PARTICLE_MODES[2..]),
                 num("m_vap", "Molar mass of the vapor", "Droplets", "kg/mol", 0.018015).when("mode", &PARTICLE_MODES[2..]),
                 num("t_boil", "Boiling temperature at the reference pressure", "Droplets", "K", 373.15).when("mode", &PARTICLE_MODES[2..]).help("Clausius–Clapeyron saturation pressure p_sat = p_ref·exp(−(L_v M_v/R)(1/T − 1/T_b)), p_ref = 101325 Pa."),
@@ -311,10 +317,19 @@ pub fn defs() -> Vec<CompDef> {
                 num("p_gas", "Gas pressure", "Droplets", "Pa", 101325.0).when("mode", &PARTICLE_MODES[2..]),
                 num("weight", "Droplets per parcel", "Droplets", "-", 1.0).when("mode", &PARTICLE_MODES[2..]).help("Real droplets one parcel stands for (the evaporated mass and the erosion are multiplied by it)."),
                 choice("erosion", "Wall erosion", "Droplets", EROSION_MODES, EROSION_MODES[0]).when("mode", &PARTICLE_MODES[2..]).help("Finnie (1960) cutting wear of ductile metal for the parcels that hit the eroding wall: V = (m v²/(p ψ K))[sin 2α − (6/K) sin²α] for tan α ≤ K/6, V = m v² cos²α/(6 p ψ) above (α: angle between velocity and wall). Solid-particle correlation: for liquid droplets it gives the angle dependence and an order of magnitude only."),
-                choice("erosion_wall", "Eroding wall", "Droplets", FACES, FACES[2]).when("erosion", &EROSION_MODES[1..]).help("Face of the domain box that is the eroding wall (the parcels rebound with the restitution e, or stick when e = 0). The other faces reflect parcels when the domain's boundary there is a no-slip wall; through the other faces parcels leave."),
-                num("flow_stress", "Wall flow stress p", "Droplets", "Pa", 1.0e9).when("erosion", &EROSION_MODES[1..]),
-                num("fin_psi", "Finnie ψ (contact / cutting depth)", "Droplets", "-", 2.0).when("erosion", &EROSION_MODES[1..]),
-                num("fin_k", "Finnie K (vertical / horizontal force)", "Droplets", "-", 2.0).when("erosion", &EROSION_MODES[1..]),
+                choice("erosion_wall", "Eroding wall", "Droplets", FACES, FACES[2]).when("mode", &PARTICLE_MODES[2..]).when("erosion", &EROSION_MODES[1..]).help("Face of the domain box that is the eroding wall (the parcels rebound with the restitution e, or stick when e = 0). The other faces reflect parcels when the domain's boundary there is a no-slip wall; through the other faces parcels leave."),
+                num("flow_stress", "Wall flow stress p", "Droplets", "Pa", 1.0e9).when("mode", &PARTICLE_MODES[2..]).when("erosion", &EROSION_MODES[1..]),
+                num("fin_psi", "Finnie ψ (contact / cutting depth)", "Droplets", "-", 2.0).when("mode", &PARTICLE_MODES[2..]).when("erosion", &EROSION_MODES[1..]),
+                num("fin_k", "Finnie K (vertical / horizontal force)", "Droplets", "-", 2.0).when("mode", &PARTICLE_MODES[2..]).when("erosion", &EROSION_MODES[1..]),
+                boolean("dep", "Dielectrophoresis (∇|E|²)", "DEP", false).help("Applies Pohl dielectrophoretic polarization force F_DEP = 2π r³ ε_m Re[f_CM] ∇|E|² to passive or two-way coupled particles (`DEP_FIELD`)."),
+                choice("dep_cm_mode", "Clausius–Mossotti model", "DEP", DEP_CM_MODES, DEP_CM_MODES[0]).when("dep", &["true"]),
+                num("dep_cm_re", "Re[f_CM] (−0.5 to 1.0)", "DEP", "-", 0.8).when("dep", &["true"]).when("dep_cm_mode", &DEP_CM_MODES[0..1]),
+                num("dep_eps_r_m", "Medium relative permittivity ε_r,m", "DEP", "-", 78.5).when("dep", &["true"]),
+                num("dep_sigma_m", "Medium conductivity σ_m", "DEP", "S/m", 1.0e-3).when("dep", &["true"]).when("dep_cm_mode", &DEP_CM_MODES[1..]),
+                num("dep_eps_r_p", "Particle relative permittivity ε_r,p", "DEP", "-", 2.5).when("dep", &["true"]).when("dep_cm_mode", &DEP_CM_MODES[1..]),
+                num("dep_sigma_p", "Particle conductivity σ_p", "DEP", "S/m", 1.0e-2).when("dep", &["true"]).when("dep_cm_mode", &DEP_CM_MODES[1..]),
+                num("dep_freq", "AC field frequency f", "DEP", "Hz", 1.0e5).when("dep", &["true"]).when("dep_cm_mode", &DEP_CM_MODES[1..]),
+                vec3("dep_grad_e2", "Electric field squared gradient ∇|E|²", "DEP", "V²/m³", [0.0; 3]).when("dep", &["true"]),
             ],
         ),
     ]

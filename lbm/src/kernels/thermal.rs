@@ -35,10 +35,11 @@ use half::f16;
 use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, RheologyCfg, box_dispatch, calc_feq_shifted, lattice_neighbor_indices,
+    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, MhdCfg, RheologyCfg, box_dispatch, calc_feq_shifted,
     decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz,
-    lattice_q, lattice_w, launch_seed_equilibrium, launch_collide_and_stream_ext,
-    launch_macroscopic_update_ext, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
+    lattice_neighbor_indices, lattice_q, lattice_w, launch_collide_and_stream_ext,
+    launch_macroscopic_update_ext, launch_seed_equilibrium, load_neighbor_idx, solve_mhd_guo,
+    solve_porous_mhd_guo, store_neighbor_idx,
 };
 use crate::kernels::les;
 use crate::lattice::{
@@ -884,6 +885,13 @@ pub fn collide_and_stream_thermal_kernel<F: Float>(
     rheo_lambda: f32,
     rheo_n: f32,
     rheo_a: f32,
+    mhd_bx: f32,
+    mhd_by: f32,
+    mhd_bz: f32,
+    mhd_sigma: f32,
+    mhd_ex: f32,
+    mhd_ey: f32,
+    mhd_ez: f32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -901,6 +909,7 @@ pub fn collide_and_stream_thermal_kernel<F: Float>(
     #[comptime] has_frozen: bool,
     #[comptime] non_newtonian: bool,
     #[comptime] has_porous: bool,
+    #[comptime] has_mhd: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1044,7 +1053,44 @@ pub fn collide_and_stream_thermal_kernel<F: Float>(
         let fy0 = f_field[n_cells + n] - fy_vol * beta * tm1;
         let fz0 = f_field[2usize * n_cells + n] - fz_vol * beta * tm1;
         let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
-            solve_porous_guo(flag, rho, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
+            solve_porous_mhd_guo(
+                flag,
+                rho,
+                jx_star,
+                jy_star,
+                jz_star,
+                fx0,
+                fy0,
+                fz0,
+                porous_tab,
+                mhd_bx,
+                mhd_by,
+                mhd_bz,
+                mhd_sigma,
+                mhd_ex,
+                mhd_ey,
+                mhd_ez,
+                has_mhd,
+                comptime!(lattice == LATTICE_D2Q9),
+            )
+        } else if comptime!(has_mhd) {
+            solve_mhd_guo(
+                rho,
+                jx_star,
+                jy_star,
+                jz_star,
+                fx0,
+                fy0,
+                fz0,
+                mhd_bx,
+                mhd_by,
+                mhd_bz,
+                mhd_sigma,
+                mhd_ex,
+                mhd_ey,
+                mhd_ez,
+                comptime!(lattice == LATTICE_D2Q9),
+            )
         } else {
             let inv_rho = 1.0_f32 / rho;
             (
@@ -1597,7 +1643,10 @@ pub fn launch_thermal_update_t(
 /// Fused coupled hydro + thermal stream-collide step over interior sub-box `ibox` with optional
 /// Carreau–Yasuda rheology and porous/fan blockage.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_collide_and_stream_thermal_opts_sub(
+/// Fused coupled hydro + thermal stream-collide step with optional Carreau–Yasuda rheology,
+/// porous/fan blockage, and MHD Lorentz forcing inside interior sub-box `ibox`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_thermal_mhd_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     tcfg: ThermalLaunchCfg,
@@ -1613,6 +1662,7 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
     beta: f32,
     rheo: RheologyCfg,
     porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
     ibox: InteriorBox,
 ) {
     assert_eq!(
@@ -1644,6 +1694,7 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
         Some((h, len)) if len > 0 => (h, len, true),
         _ => (rho_equil, 1usize, false),
     };
+    let eff_e = mhd.effective_e();
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
         if cfg.fp16s {
@@ -1671,6 +1722,13 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
                 rheo.lambda,
                 rheo.n,
                 rheo.a,
+                mhd.b[0],
+                mhd.b[1],
+                mhd.b[2],
+                mhd.sigma,
+                eff_e[0],
+                eff_e[1],
+                eff_e[2],
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1688,6 +1746,7 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
                 has_frozen,
                 rheo.enabled,
                 has_porous,
+                mhd.enabled,
             );
         } else {
             collide_and_stream_thermal_kernel::launch_unchecked::<f32>(
@@ -1714,6 +1773,13 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
                 rheo.lambda,
                 rheo.n,
                 rheo.a,
+                mhd.b[0],
+                mhd.b[1],
+                mhd.b[2],
+                mhd.sigma,
+                eff_e[0],
+                eff_e[1],
+                eff_e[2],
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -1731,9 +1797,91 @@ pub fn launch_collide_and_stream_thermal_opts_sub(
                 has_frozen,
                 rheo.enabled,
                 has_porous,
+                mhd.enabled,
             );
         }
     }
+}
+
+/// Full-grid version of [`launch_collide_and_stream_thermal_mhd_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_thermal_mhd(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+) {
+    launch_collide_and_stream_thermal_mhd_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        rheo,
+        porous,
+        mhd,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_collide_and_stream_thermal_opts_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    ibox: InteriorBox,
+) {
+    launch_collide_and_stream_thermal_mhd_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        rheo,
+        porous,
+        MhdCfg::default(),
+        ibox,
+    );
 }
 
 /// Full-grid version of [`launch_collide_and_stream_thermal_opts_sub`].

@@ -511,6 +511,61 @@ pub fn l2(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
+/// Estimates the linearized aerodynamic drag impedance `d_imp` [N·s/m] for Robin-stabilized
+/// explicit fluid–structure substepping of a rigid body of mass `m` [kg] over CFD exchange
+/// interval `dt` [s]:
+///
+/// ```text
+/// f_resist = max(0, −F_fluid · v_rel / ‖v_rel‖)
+/// d_imp    = clamp(f_resist / ‖v_rel‖, 0, 2 m / dt)
+/// ```
+///
+/// Active only when `‖v_rel‖ > 1e-4` m/s, `m > 0`, `dt > 0`, and the explicit drag stiffness
+/// number `dt · d_imp / m > 0.25`; otherwise returns `0.0`.
+pub fn drag_impedance(f_fluid: V3, v_rel: V3, m: f64, dt: f64) -> f64 {
+    if !(m > 0.0 && dt > 0.0 && m.is_finite() && dt.is_finite()) {
+        return 0.0;
+    }
+    let v_mag = norm(v_rel);
+    if !(v_mag > 1e-4 && v_mag.is_finite()) {
+        return 0.0;
+    }
+    let f_resist = -dot(f_fluid, v_rel) / v_mag;
+    if !(f_resist > 0.0 && f_resist.is_finite()) {
+        return 0.0;
+    }
+    let d_imp = (f_resist / v_mag).clamp(0.0, 2.0 * m / dt);
+    if dt * d_imp / m > 0.25 {
+        d_imp
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates the Robin-stabilized fluid force `F_apply = F_fluid + d_eff · (v_pred − v_cur)` [N]
+/// during a mechanical substep `dt_sub` [s] on a rigid body of mass `m` [kg].
+///
+/// At `v_cur == v_pred`, `F_apply == F_fluid` identically. When the body accelerates away from
+/// `v_pred`, the impedance term opposes velocity growth and uses the exact exponential substep
+/// average `d_eff = (m / dt_sub)(1 − exp(−d_imp dt_sub / m))` whenever `d_imp dt_sub / m > 0.05`
+/// so stiff drag substeps remain strictly passive without overshoot.
+pub fn robin_drag_force(f_fluid: V3, v_pred: V3, v_cur: V3, d_imp: f64, m: f64, dt_sub: f64) -> V3 {
+    if !(d_imp > 0.0 && d_imp.is_finite()) {
+        return f_fluid;
+    }
+    let d_eff = if m > 0.0 && dt_sub > 0.0 {
+        let ratio = (d_imp * dt_sub / m).min(50.0);
+        if ratio > 0.05 {
+            (m / dt_sub) * (1.0 - (-ratio).exp())
+        } else {
+            d_imp
+        }
+    } else {
+        d_imp
+    };
+    add(f_fluid, scale(sub(v_pred, v_cur), d_eff))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -626,5 +681,27 @@ mod tests {
             x = u.next(&x, &xt);
         }
         assert!(res < 1e-8, "{res}");
+    }
+
+    #[test]
+    fn robin_drag_impedance_stabilizes_light_body() {
+        // Light body m = 0.01 kg moving in still air at v = 2 m/s with drag F = -0.2 N (d = 0.1 N*s/m),
+        // coarse CFD step dt = 0.05 s -> dt*d/m = 0.5 > 0.25.
+        let m = 0.01;
+        let dt = 0.05;
+        let f_fluid = [-0.2, 0.0, 0.0];
+        let v_pred = [2.0, 0.0, 0.0];
+        let d_imp = drag_impedance(f_fluid, v_pred, m, dt);
+        assert!((d_imp - 0.1).abs() < 1e-12, "d_imp = {d_imp}");
+        // At v_cur == v_pred, Robin force matches exact F_fluid.
+        let f_same = robin_drag_force(f_fluid, v_pred, v_pred, d_imp, m, 0.001);
+        assert!((f_same[0] - f_fluid[0]).abs() < 1e-12);
+        // As body slows to rest (v_cur = 0), Robin drag vanishes instead of reversing velocity.
+        let f_rest = robin_drag_force(f_fluid, v_pred, [0.0, 0.0, 0.0], d_imp, m, 0.001);
+        assert!(f_rest[0].abs() < 1e-12, "f_rest = {f_rest:?}");
+        // Heavy body (dt*d/m = 0.05 <= 0.25) stays inactive.
+        assert_eq!(drag_impedance(f_fluid, v_pred, 0.1, dt), 0.0);
+        // Non-dissipative force aligned with v_rel stays inactive.
+        assert_eq!(drag_impedance([0.2, 0.0, 0.0], v_pred, m, dt), 0.0);
     }
 }

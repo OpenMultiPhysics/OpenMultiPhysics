@@ -49,6 +49,37 @@ pub struct ParticlesLaunchCfg {
     pub ibox: InteriorBox,
 }
 
+/// Dielectrophoresis (`DEP_FIELD`) force configuration for particle kernels (`\mathbf{F}_{\text{DEP}} = \alpha\,\nabla|\mathbf{E}|^2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepKernelCfg {
+    pub enabled: bool,
+    pub has_grid: bool,
+    /// Uniform pre-multiplied DEP force `\alpha_{\text{lat}}\,\nabla|\mathbf{E}|^2` [lattice force].
+    pub f_uniform: [f32; 3],
+    /// Grid pre-multiplied scale `\alpha_{\text{lat}}\,\max|\nabla|\mathbf{E}|^2|` for normalized SoA grid [lattice force].
+    pub alpha_scale: f32,
+    /// Grid dimensions `(nxg, nyg, nzg)` of the optional spatial normalized gradient buffer.
+    pub grid_dims: [u32; 3],
+    /// Offset added to global position on this sub-domain (`local = global + coord_offset`).
+    pub coord_offset: [f32; 3],
+    /// Global fluid domain dimensions `(nx, ny, nz)` used to map global particle positions to `dep_grid`.
+    pub global_dims: [u32; 3],
+}
+
+impl Default for DepKernelCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            has_grid: false,
+            f_uniform: [0.0; 3],
+            alpha_scale: 0.0,
+            grid_dims: [1, 1, 1],
+            coord_offset: [0.0; 3],
+            global_dims: [1, 1, 1],
+        }
+    }
+}
+
 /// Device buffers allocated per particle set (single-domain or per sub-domain).
 #[derive(Clone, Debug)]
 pub struct ParticleGpuBuffers {
@@ -815,6 +846,145 @@ fn part_apply_bc(
 }
 
 #[cube]
+fn dep_sample_grad(
+    px: f32,
+    py: f32,
+    pz: f32,
+    dep_grid: &[f32],
+    dep_fx: f32,
+    dep_fy: f32,
+    dep_fz: f32,
+    dep_alpha_scale: f32,
+    dep_nx: u32,
+    dep_ny: u32,
+    dep_nz: u32,
+    dep_off_x: f32,
+    dep_off_y: f32,
+    dep_off_z: f32,
+    glob_nx: u32,
+    glob_ny: u32,
+    glob_nz: u32,
+    #[comptime] dep_on: bool,
+    #[comptime] dep_has_grid: bool,
+) -> (f32, f32, f32) {
+    let mut out_x = 0.0_f32;
+    let mut out_y = 0.0_f32;
+    let mut out_z = 0.0_f32;
+    if comptime!(dep_on) {
+        if comptime!(!dep_has_grid) {
+            out_x = dep_fx;
+            out_y = dep_fy;
+            out_z = dep_fz;
+        } else {
+        let gx = px - dep_off_x;
+        let gy = py - dep_off_y;
+        let gz = pz - dep_off_z;
+
+        let nx_max = (dep_nx - 1u32) as f32;
+        let ny_max = (dep_ny - 1u32) as f32;
+        let nz_max = (dep_nz - 1u32) as f32;
+
+        let sx = ((gx / (glob_nx as f32).max(1.0_f32)) * (dep_nx as f32) - 0.5_f32)
+            .clamp(0.0_f32, nx_max);
+        let sy = ((gy / (glob_ny as f32).max(1.0_f32)) * (dep_ny as f32) - 0.5_f32)
+            .clamp(0.0_f32, ny_max);
+        let sz = if dep_nz <= 1u32 || glob_nz <= 1u32 {
+            0.0_f32
+        } else {
+            ((gz / (glob_nz as f32)) * (dep_nz as f32) - 0.5_f32).clamp(0.0_f32, nz_max)
+        };
+
+        let i0f = sx.floor();
+        let j0f = sy.floor();
+        let k0f = sz.floor();
+        let wx = sx - i0f;
+        let wy = sy - j0f;
+        let wz = sz - k0f;
+
+        let i0 = i0f as usize;
+        let j0 = j0f as usize;
+        let k0 = k0f as usize;
+        let i1 = if i0 + 1usize < dep_nx as usize {
+            i0 + 1usize
+        } else {
+            i0
+        };
+        let j1 = if j0 + 1usize < dep_ny as usize {
+            j0 + 1usize
+        } else {
+            j0
+        };
+        let k1 = if k0 + 1usize < dep_nz as usize {
+            k0 + 1usize
+        } else {
+            k0
+        };
+
+        let dx_u = dep_nx as usize;
+        let dy_u = dep_ny as usize;
+        let ng_cells = dx_u * dy_u * (dep_nz as usize);
+
+        let r00 = k0 * dy_u;
+        let r10 = k1 * dy_u;
+        let n000 = (r00 + j0) * dx_u + i0;
+        let n100 = (r00 + j0) * dx_u + i1;
+        let n010 = (r00 + j1) * dx_u + i0;
+        let n110 = (r00 + j1) * dx_u + i1;
+        let n001 = (r10 + j0) * dx_u + i0;
+        let n101 = (r10 + j0) * dx_u + i1;
+        let n011 = (r10 + j1) * dx_u + i0;
+        let n111 = (r10 + j1) * dx_u + i1;
+
+        let ox = 1.0_f32 - wx;
+        let oy = 1.0_f32 - wy;
+        let oz = 1.0_f32 - wz;
+        let w000 = ox * oy * oz;
+        let w100 = wx * oy * oz;
+        let w010 = ox * wy * oz;
+        let w110 = wx * wy * oz;
+        let w001 = ox * oy * wz;
+        let w101 = wx * oy * wz;
+        let w011 = ox * wy * wz;
+        let w111 = wx * wy * wz;
+
+        let gx_v = w000 * dep_grid[n000]
+            + w100 * dep_grid[n100]
+            + w010 * dep_grid[n010]
+            + w110 * dep_grid[n110]
+            + w001 * dep_grid[n001]
+            + w101 * dep_grid[n101]
+            + w011 * dep_grid[n011]
+            + w111 * dep_grid[n111];
+        let gy_v = w000 * dep_grid[ng_cells + n000]
+            + w100 * dep_grid[ng_cells + n100]
+            + w010 * dep_grid[ng_cells + n010]
+            + w110 * dep_grid[ng_cells + n110]
+            + w001 * dep_grid[ng_cells + n001]
+            + w101 * dep_grid[ng_cells + n101]
+            + w011 * dep_grid[ng_cells + n011]
+            + w111 * dep_grid[ng_cells + n111];
+        let gz_v = if glob_nz <= 1u32 {
+            0.0_f32
+        } else {
+            w000 * dep_grid[2usize * ng_cells + n000]
+                + w100 * dep_grid[2usize * ng_cells + n100]
+                + w010 * dep_grid[2usize * ng_cells + n010]
+                + w110 * dep_grid[2usize * ng_cells + n110]
+                + w001 * dep_grid[2usize * ng_cells + n001]
+                + w101 * dep_grid[2usize * ng_cells + n101]
+                + w011 * dep_grid[2usize * ng_cells + n011]
+                + w111 * dep_grid[2usize * ng_cells + n111]
+        };
+
+            out_x = dep_alpha_scale * gx_v;
+            out_y = dep_alpha_scale * gy_v;
+            out_z = dep_alpha_scale * gz_v;
+        }
+    }
+    (out_x, out_y, out_z)
+}
+
+#[cube]
 fn part_schiller_naumann_step(
     vx: f32,
     vy: f32,
@@ -828,6 +998,9 @@ fn part_schiller_naumann_step(
     gx: f32,
     gy: f32,
     gz: f32,
+    f_dep_x: f32,
+    f_dep_y: f32,
+    f_dep_z: f32,
     nz: u32,
 ) -> (f32, f32, f32, f32, f32, f32) {
     let pi_6 = 0.5235987755982989_f32;
@@ -847,9 +1020,14 @@ fn part_schiller_naumann_step(
     let tau_p = (rho_p * d * d) / (18.0_f32 * nu * c_sn);
 
     let g_scale = 1.0_f32 - 1.0_f32 / rho_p;
-    let geff_x = g_scale * gx;
-    let geff_y = g_scale * gy;
-    let geff_z = if nz == 1u32 { 0.0_f32 } else { g_scale * gz };
+    let inv_mp = 1.0_f32 / mp.max(1.0e-30_f32);
+    let geff_x = g_scale * gx + f_dep_x * inv_mp;
+    let geff_y = g_scale * gy + f_dep_y * inv_mp;
+    let geff_z = if nz == 1u32 {
+        0.0_f32
+    } else {
+        g_scale * gz + f_dep_z * inv_mp
+    };
 
     let inv_tau = 1.0_f32 / tau_p.max(1.0e-30_f32);
     let (alpha_p, drift_g) = if inv_tau < 1.0e-4_f32 {
@@ -870,26 +1048,42 @@ fn part_schiller_naumann_step(
     };
 
     let submerged_w = (rho_p - 1.0_f32) * vp;
-    let jx = submerged_w * gx - mp * (vx_new - vx);
-    let jy = submerged_w * gy - mp * (vy_new - vy);
+    let jx = submerged_w * gx + f_dep_x - mp * (vx_new - vx);
+    let jy = submerged_w * gy + f_dep_y - mp * (vy_new - vy);
     let jz = if nz == 1u32 {
         0.0_f32
     } else {
-        submerged_w * gz - mp * (vz_new - vz)
+        submerged_w * gz + f_dep_z - mp * (vz_new - vz)
     };
     (vx_new, vy_new, vz_new, jx, jy, jz)
 }
 
-/// Passive RK2 midpoint advection kernel (`mode = passive`).
+/// Passive RK2 midpoint advection kernel (`mode = passive`) with optional Stokes-DEP drift.
 #[cube(launch_unchecked)]
 pub fn particles_advect_passive_kernel(
     u: &[f32],
     flags: &[u32],
+    dep_grid: &[f32],
     pv: &mut [f32],
     active: &mut [u32],
     migrated_flag: &[Atomic<u32>],
     np: u32,
+    d: f32,
+    nu: f32,
     e_p: f32,
+    dep_fx: f32,
+    dep_fy: f32,
+    dep_fz: f32,
+    dep_alpha_scale: f32,
+    dep_nx: u32,
+    dep_ny: u32,
+    dep_nz: u32,
+    dep_off_x: f32,
+    dep_off_y: f32,
+    dep_off_z: f32,
+    glob_nx: u32,
+    glob_ny: u32,
+    glob_nz: u32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -904,6 +1098,8 @@ pub fn particles_advect_passive_kernel(
     iny: u32,
     inz: u32,
     #[comptime] fs_enabled: bool,
+    #[comptime] dep_on: bool,
+    #[comptime] dep_has_grid: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -918,8 +1114,12 @@ pub fn particles_advect_passive_kernel(
     let x0 = pv[base];
     let y0 = pv[base + 1usize];
     let z0 = if nz == 1u32 { 0.5_f32 } else { pv[base + 2usize] };
+    let mut inv_stokes = 0.0_f32;
+    if comptime!(dep_on) {
+        inv_stokes = 1.0_f32 / (9.42477796076938_f32 * nu * d).max(1.0e-30_f32);
+    }
 
-    let (_, _, u0x, u0y, u0z) = part_sample_rho_u(
+    let (_, _, u0x_f, u0y_f, u0z_f) = part_sample_rho_u(
         x0,
         y0,
         z0,
@@ -935,6 +1135,30 @@ pub fn particles_advect_passive_kernel(
         fs_enabled,
         false,
     );
+    let (fd0x, fd0y, fd0z) = dep_sample_grad(
+        x0,
+        y0,
+        z0,
+        dep_grid,
+        dep_fx,
+        dep_fy,
+        dep_fz,
+        dep_alpha_scale,
+        dep_nx,
+        dep_ny,
+        dep_nz,
+        dep_off_x,
+        dep_off_y,
+        dep_off_z,
+        glob_nx,
+        glob_ny,
+        glob_nz,
+        dep_on,
+        dep_has_grid,
+    );
+    let u0x = u0x_f + fd0x * inv_stokes;
+    let u0y = u0y_f + fd0y * inv_stokes;
+    let u0z = if nz == 1u32 { 0.0_f32 } else { u0z_f + fd0z * inv_stokes };
 
     let xm = x0 + 0.5_f32 * u0x;
     let ym = y0 + 0.5_f32 * u0y;
@@ -944,7 +1168,7 @@ pub fn particles_advect_passive_kernel(
         z0 + 0.5_f32 * u0z
     };
 
-    let (_, _, umx, umy, umz) = part_sample_rho_u(
+    let (_, _, umx_f, umy_f, umz_f) = part_sample_rho_u(
         xm,
         ym,
         zm,
@@ -960,6 +1184,30 @@ pub fn particles_advect_passive_kernel(
         fs_enabled,
         false,
     );
+    let (fdmx, fdmy, fdmz) = dep_sample_grad(
+        xm,
+        ym,
+        zm,
+        dep_grid,
+        dep_fx,
+        dep_fy,
+        dep_fz,
+        dep_alpha_scale,
+        dep_nx,
+        dep_ny,
+        dep_nz,
+        dep_off_x,
+        dep_off_y,
+        dep_off_z,
+        glob_nx,
+        glob_ny,
+        glob_nz,
+        dep_on,
+        dep_has_grid,
+    );
+    let umx = umx_f + fdmx * inv_stokes;
+    let umy = umy_f + fdmy * inv_stokes;
+    let umz = if nz == 1u32 { 0.0_f32 } else { umz_f + fdmz * inv_stokes };
 
     let x1 = x0 + umx;
     let y1 = y0 + umy;
@@ -993,7 +1241,7 @@ pub fn particles_advect_passive_kernel(
         migrated_flag,
     );
 
-    let (_, _, v1x, v1y, v1z) = part_sample_rho_u(
+    let (_, _, v1x_f, v1y_f, v1z_f) = part_sample_rho_u(
         x_new,
         y_new,
         z_new,
@@ -1009,6 +1257,30 @@ pub fn particles_advect_passive_kernel(
         fs_enabled,
         false,
     );
+    let (fd1x, fd1y, fd1z) = dep_sample_grad(
+        x_new,
+        y_new,
+        z_new,
+        dep_grid,
+        dep_fx,
+        dep_fy,
+        dep_fz,
+        dep_alpha_scale,
+        dep_nx,
+        dep_ny,
+        dep_nz,
+        dep_off_x,
+        dep_off_y,
+        dep_off_z,
+        glob_nx,
+        glob_ny,
+        glob_nz,
+        dep_on,
+        dep_has_grid,
+    );
+    let v1x = v1x_f + fd1x * inv_stokes;
+    let v1y = v1y_f + fd1y * inv_stokes;
+    let v1z = if nz == 1u32 { 0.0_f32 } else { v1z_f + fd1z * inv_stokes };
 
     pv[base] = x_new;
     pv[base + 1usize] = y_new;
@@ -1032,6 +1304,7 @@ pub fn particles_couple_native_kernel(
     u: &[f32],
     flags: &[u32],
     f_field: &[Atomic<f32>],
+    dep_grid: &[f32],
     pv: &mut [f32],
     old_fj: &mut [f32],
     active: &mut [u32],
@@ -1044,6 +1317,19 @@ pub fn particles_couple_native_kernel(
     gx: f32,
     gy: f32,
     gz: f32,
+    dep_fx: f32,
+    dep_fy: f32,
+    dep_fz: f32,
+    dep_alpha_scale: f32,
+    dep_nx: u32,
+    dep_ny: u32,
+    dep_nz: u32,
+    dep_off_x: f32,
+    dep_off_y: f32,
+    dep_off_z: f32,
+    glob_nx: u32,
+    glob_ny: u32,
+    glob_nz: u32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -1057,6 +1343,8 @@ pub fn particles_couple_native_kernel(
     inx: u32,
     iny: u32,
     inz: u32,
+    #[comptime] dep_on: bool,
+    #[comptime] dep_has_grid: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1117,9 +1405,30 @@ pub fn particles_couple_native_kernel(
         false,
         true,
     );
+    let (fdx, fdy, fdz) = dep_sample_grad(
+        x0,
+        y0,
+        z0,
+        dep_grid,
+        dep_fx,
+        dep_fy,
+        dep_fz,
+        dep_alpha_scale,
+        dep_nx,
+        dep_ny,
+        dep_nz,
+        dep_off_x,
+        dep_off_y,
+        dep_off_z,
+        glob_nx,
+        glob_ny,
+        glob_nz,
+        dep_on,
+        dep_has_grid,
+    );
 
     let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = part_schiller_naumann_step(
-        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, nz,
+        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz,
     );
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
@@ -1210,6 +1519,7 @@ pub fn particles_couple_cas_kernel(
     u: &[f32],
     flags: &[u32],
     f_field: &[Atomic<u32>],
+    dep_grid: &[f32],
     pv: &mut [f32],
     old_fj: &mut [f32],
     active: &mut [u32],
@@ -1222,6 +1532,19 @@ pub fn particles_couple_cas_kernel(
     gx: f32,
     gy: f32,
     gz: f32,
+    dep_fx: f32,
+    dep_fy: f32,
+    dep_fz: f32,
+    dep_alpha_scale: f32,
+    dep_nx: u32,
+    dep_ny: u32,
+    dep_nz: u32,
+    dep_off_x: f32,
+    dep_off_y: f32,
+    dep_off_z: f32,
+    glob_nx: u32,
+    glob_ny: u32,
+    glob_nz: u32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -1235,6 +1558,8 @@ pub fn particles_couple_cas_kernel(
     inx: u32,
     iny: u32,
     inz: u32,
+    #[comptime] dep_on: bool,
+    #[comptime] dep_has_grid: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1295,9 +1620,30 @@ pub fn particles_couple_cas_kernel(
         false,
         true,
     );
+    let (fdx, fdy, fdz) = dep_sample_grad(
+        x0,
+        y0,
+        z0,
+        dep_grid,
+        dep_fx,
+        dep_fy,
+        dep_fz,
+        dep_alpha_scale,
+        dep_nx,
+        dep_ny,
+        dep_nz,
+        dep_off_x,
+        dep_off_y,
+        dep_off_z,
+        glob_nx,
+        glob_ny,
+        glob_nz,
+        dep_on,
+        dep_has_grid,
+    );
 
     let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = part_schiller_naumann_step(
-        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, nz,
+        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz,
     );
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
@@ -1583,11 +1929,13 @@ pub fn particles_seed_forces_cas_kernel(
     }
 }
 
-/// Dispatches RK2 passive particle advection (`particles_advect_passive_kernel`).
+/// Dispatches RK2 passive particle advection (`particles_advect_passive_kernel`) with optional DEP drift.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_particles_advect_passive(
+pub fn launch_particles_advect_passive_dep(
     client: &Client,
     cfg: ParticlesLaunchCfg,
+    dep: DepKernelCfg,
+    dep_grid: Option<&Handle>,
     u: &Handle,
     flags: &Handle,
     pv: &Handle,
@@ -1599,6 +1947,16 @@ pub fn launch_particles_advect_passive(
         return;
     }
     let np = cfg.np as usize;
+    let nu = cfg.nu_lat.max(1.0e-12_f32);
+    let dep_has_grid = dep.enabled && dep.has_grid && dep_grid.is_some();
+    let (dep_handle, dep_len) = if let (true, Some(h)) = (dep_has_grid, dep_grid) {
+        let nc = (dep.grid_dims[0] as usize)
+            * (dep.grid_dims[1] as usize)
+            * (dep.grid_dims[2] as usize);
+        (h, (3 * nc).max(3))
+    } else {
+        (u, 3 * n_cells)
+    };
     let (cube_count, cube_dim) = linear_dispatch_64(cfg.np);
     unsafe {
         particles_advect_passive_kernel::launch_unchecked(
@@ -1607,11 +1965,27 @@ pub fn launch_particles_advect_passive(
             cube_dim,
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
             BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(dep_handle.clone(), dep_len),
             BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np),
             BufferArg::from_raw_parts(active.clone(), np),
             BufferArg::from_raw_parts(migrated_flag.clone(), 1),
             cfg.np,
+            cfg.diameter,
+            nu,
             cfg.restitution,
+            dep.f_uniform[0],
+            dep.f_uniform[1],
+            dep.f_uniform[2],
+            dep.alpha_scale,
+            dep.grid_dims[0].max(1),
+            dep.grid_dims[1].max(1),
+            dep.grid_dims[2].max(1),
+            dep.coord_offset[0],
+            dep.coord_offset[1],
+            dep.coord_offset[2],
+            dep.global_dims[0].max(1),
+            dep.global_dims[1].max(1),
+            dep.global_dims[2].max(1),
             cfg.nx,
             cfg.ny,
             cfg.nz,
@@ -1626,7 +2000,174 @@ pub fn launch_particles_advect_passive(
             cfg.ibox.iny,
             cfg.ibox.inz,
             cfg.fs_enabled,
+            dep.enabled,
+            dep_has_grid,
         );
+    }
+}
+
+/// Dispatches RK2 passive particle advection (`particles_advect_passive_kernel`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_particles_advect_passive(
+    client: &Client,
+    cfg: ParticlesLaunchCfg,
+    u: &Handle,
+    flags: &Handle,
+    pv: &Handle,
+    active: &Handle,
+    migrated_flag: &Handle,
+) {
+    launch_particles_advect_passive_dep(
+        client,
+        cfg,
+        DepKernelCfg::default(),
+        None,
+        u,
+        flags,
+        pv,
+        active,
+        migrated_flag,
+    );
+}
+
+/// Dispatches two-way coupled Schiller–Naumann / Stokes particle update with optional DEP forcing
+/// and Peskin impulse spread.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_particles_couple_stokes_dep(
+    client: &Client,
+    cfg: ParticlesLaunchCfg,
+    native_f32_atomic: bool,
+    dep: DepKernelCfg,
+    dep_grid: Option<&Handle>,
+    rho: &Handle,
+    u: &Handle,
+    flags: &Handle,
+    f_field: &Handle,
+    pv: &Handle,
+    old_fj: &Handle,
+    active: &Handle,
+    migrated_flag: &Handle,
+) {
+    let n_cells = (cfg.nx as usize) * (cfg.ny as usize) * (cfg.nz as usize);
+    if n_cells == 0 || cfg.np == 0 {
+        return;
+    }
+    let np = cfg.np as usize;
+    let nu = cfg.nu_lat.max(1.0e-12_f32);
+    let dep_has_grid = dep.enabled && dep.has_grid && dep_grid.is_some();
+    let (dep_handle, dep_len) = if let (true, Some(h)) = (dep_has_grid, dep_grid) {
+        let nc = (dep.grid_dims[0] as usize)
+            * (dep.grid_dims[1] as usize)
+            * (dep.grid_dims[2] as usize);
+        (h, (3 * nc).max(3))
+    } else {
+        (rho, n_cells)
+    };
+    let (cube_count, cube_dim) = linear_dispatch_64(cfg.np);
+    unsafe {
+        if native_f32_atomic {
+            particles_couple_native_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(dep_handle.clone(), dep_len),
+                BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np),
+                BufferArg::from_raw_parts(old_fj.clone(), PART_OLD_FJ_STRIDE * np),
+                BufferArg::from_raw_parts(active.clone(), np),
+                BufferArg::from_raw_parts(migrated_flag.clone(), 1),
+                cfg.np,
+                cfg.rho_p,
+                cfg.diameter,
+                nu,
+                cfg.restitution,
+                cfg.g_lat[0],
+                cfg.g_lat[1],
+                cfg.g_lat[2],
+                dep.f_uniform[0],
+                dep.f_uniform[1],
+                dep.f_uniform[2],
+                dep.alpha_scale,
+                dep.grid_dims[0].max(1),
+                dep.grid_dims[1].max(1),
+                dep.grid_dims[2].max(1),
+                dep.coord_offset[0],
+                dep.coord_offset[1],
+                dep.coord_offset[2],
+                dep.global_dims[0].max(1),
+                dep.global_dims[1].max(1),
+                dep.global_dims[2].max(1),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                cfg.split_mask,
+                cfg.periodic_mask,
+                cfg.closed_outer_mask,
+                cfg.halo_w,
+                cfg.ibox.hx,
+                cfg.ibox.hy,
+                cfg.ibox.hz,
+                cfg.ibox.inx,
+                cfg.ibox.iny,
+                cfg.ibox.inz,
+                dep.enabled,
+                dep_has_grid,
+            );
+        } else {
+            particles_couple_cas_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(dep_handle.clone(), dep_len),
+                BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np),
+                BufferArg::from_raw_parts(old_fj.clone(), PART_OLD_FJ_STRIDE * np),
+                BufferArg::from_raw_parts(active.clone(), np),
+                BufferArg::from_raw_parts(migrated_flag.clone(), 1),
+                cfg.np,
+                cfg.rho_p,
+                cfg.diameter,
+                nu,
+                cfg.restitution,
+                cfg.g_lat[0],
+                cfg.g_lat[1],
+                cfg.g_lat[2],
+                dep.f_uniform[0],
+                dep.f_uniform[1],
+                dep.f_uniform[2],
+                dep.alpha_scale,
+                dep.grid_dims[0].max(1),
+                dep.grid_dims[1].max(1),
+                dep.grid_dims[2].max(1),
+                dep.coord_offset[0],
+                dep.coord_offset[1],
+                dep.coord_offset[2],
+                dep.global_dims[0].max(1),
+                dep.global_dims[1].max(1),
+                dep.global_dims[2].max(1),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                cfg.split_mask,
+                cfg.periodic_mask,
+                cfg.closed_outer_mask,
+                cfg.halo_w,
+                cfg.ibox.hx,
+                cfg.ibox.hy,
+                cfg.ibox.hz,
+                cfg.ibox.inx,
+                cfg.ibox.iny,
+                cfg.ibox.inz,
+                dep.enabled,
+                dep_has_grid,
+            );
+        }
     }
 }
 
@@ -1645,86 +2186,21 @@ pub fn launch_particles_couple_stokes(
     active: &Handle,
     migrated_flag: &Handle,
 ) {
-    let n_cells = (cfg.nx as usize) * (cfg.ny as usize) * (cfg.nz as usize);
-    if n_cells == 0 || cfg.np == 0 {
-        return;
-    }
-    let np = cfg.np as usize;
-    let nu = cfg.nu_lat.max(1.0e-12_f32);
-    let (cube_count, cube_dim) = linear_dispatch_64(cfg.np);
-    unsafe {
-        if native_f32_atomic {
-            particles_couple_native_kernel::launch_unchecked(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np),
-                BufferArg::from_raw_parts(old_fj.clone(), PART_OLD_FJ_STRIDE * np),
-                BufferArg::from_raw_parts(active.clone(), np),
-                BufferArg::from_raw_parts(migrated_flag.clone(), 1),
-                cfg.np,
-                cfg.rho_p,
-                cfg.diameter,
-                nu,
-                cfg.restitution,
-                cfg.g_lat[0],
-                cfg.g_lat[1],
-                cfg.g_lat[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                cfg.split_mask,
-                cfg.periodic_mask,
-                cfg.closed_outer_mask,
-                cfg.halo_w,
-                cfg.ibox.hx,
-                cfg.ibox.hy,
-                cfg.ibox.hz,
-                cfg.ibox.inx,
-                cfg.ibox.iny,
-                cfg.ibox.inz,
-            );
-        } else {
-            particles_couple_cas_kernel::launch_unchecked(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np),
-                BufferArg::from_raw_parts(old_fj.clone(), PART_OLD_FJ_STRIDE * np),
-                BufferArg::from_raw_parts(active.clone(), np),
-                BufferArg::from_raw_parts(migrated_flag.clone(), 1),
-                cfg.np,
-                cfg.rho_p,
-                cfg.diameter,
-                nu,
-                cfg.restitution,
-                cfg.g_lat[0],
-                cfg.g_lat[1],
-                cfg.g_lat[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                cfg.split_mask,
-                cfg.periodic_mask,
-                cfg.closed_outer_mask,
-                cfg.halo_w,
-                cfg.ibox.hx,
-                cfg.ibox.hy,
-                cfg.ibox.hz,
-                cfg.ibox.inx,
-                cfg.ibox.iny,
-                cfg.ibox.inz,
-            );
-        }
-    }
+    launch_particles_couple_stokes_dep(
+        client,
+        cfg,
+        native_f32_atomic,
+        DepKernelCfg::default(),
+        None,
+        rho,
+        u,
+        flags,
+        f_field,
+        pv,
+        old_fj,
+        active,
+        migrated_flag,
+    );
 }
 
 /// Subtracts previously applied impulses (`-J_old` at `X_old`) from `f_field` and optionally zeroes `old_fj`.
@@ -1839,16 +2315,17 @@ pub fn launch_particles_seed_forces(
     }
 }
 
-/// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`),
-/// matching `part_schiller_naumann_step`.
+/// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`)
+/// and optional external dielectrophoretic force `f_dep`, matching `part_schiller_naumann_step`.
 #[allow(clippy::too_many_arguments)]
-pub fn host_eval_coupled_stokes(
+pub fn host_eval_coupled_stokes_dep(
     v0: [f32; 3],
     u_f: [f32; 3],
     rho_p: f32,
     d: f32,
     nu: f32,
     g_lat: [f32; 3],
+    f_dep: [f32; 3],
     is_2d: bool,
 ) -> ([f32; 3], [f32; 3], f32) {
     let pi_6 = std::f64::consts::PI as f32 / 6.0_f32;
@@ -1868,10 +2345,15 @@ pub fn host_eval_coupled_stokes(
     let tau_p = (rho_p * d * d) / (18.0_f32 * nu * c_sn);
 
     let g_scale = 1.0_f32 - 1.0_f32 / rho_p;
+    let inv_mp = 1.0_f32 / mp.max(1.0e-30_f32);
     let geff = [
-        g_scale * g_lat[0],
-        g_scale * g_lat[1],
-        if is_2d { 0.0_f32 } else { g_scale * g_lat[2] },
+        g_scale * g_lat[0] + f_dep[0] * inv_mp,
+        g_scale * g_lat[1] + f_dep[1] * inv_mp,
+        if is_2d {
+            0.0_f32
+        } else {
+            g_scale * g_lat[2] + f_dep[2] * inv_mp
+        },
     ];
 
     let inv_tau = 1.0_f32 / tau_p.max(1.0e-30_f32);
@@ -1895,15 +2377,30 @@ pub fn host_eval_coupled_stokes(
     ];
     let submerged_w = (rho_p - 1.0_f32) * vp;
     let j = [
-        submerged_w * g_lat[0] - mp * (v_new[0] - v0[0]),
-        submerged_w * g_lat[1] - mp * (v_new[1] - v0[1]),
+        submerged_w * g_lat[0] + f_dep[0] - mp * (v_new[0] - v0[0]),
+        submerged_w * g_lat[1] + f_dep[1] - mp * (v_new[1] - v0[1]),
         if is_2d {
             0.0_f32
         } else {
-            submerged_w * g_lat[2] - mp * (v_new[2] - v0[2])
+            submerged_w * g_lat[2] + f_dep[2] - mp * (v_new[2] - v0[2])
         },
     ];
     (v_new, j, tau_p)
+}
+
+/// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`),
+/// matching `part_schiller_naumann_step`.
+#[allow(clippy::too_many_arguments)]
+pub fn host_eval_coupled_stokes(
+    v0: [f32; 3],
+    u_f: [f32; 3],
+    rho_p: f32,
+    d: f32,
+    nu: f32,
+    g_lat: [f32; 3],
+    is_2d: bool,
+) -> ([f32; 3], [f32; 3], f32) {
+    host_eval_coupled_stokes_dep(v0, u_f, rho_p, d, nu, g_lat, [0.0; 3], is_2d)
 }
 
 /// CPU-mirrored RK2 midpoint advection step on an arbitrary velocity evaluator `u_fn`.
@@ -2090,5 +2587,37 @@ mod tests {
             host_reflect_solid_face([5.2, 9.8, 2.1], [5.3, 10.4, 2.2], [0.1, 0.6, 0.1], 0.0);
         assert!(xr0[1] < 10.0);
         assert!((vr0[1] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dep_stokes_drift_passive_and_coupled() {
+        let d = 0.05_f32;
+        let nu = 0.1_f32;
+        let rho_p = 1.0_f32;
+        let f_dep = [1.5e-5_f32, -2.5e-5_f32, 0.0_f32];
+        let stokes_drag = 3.0_f64 * std::f64::consts::PI * (nu as f64) * (d as f64);
+        let expected_v = [
+            (f_dep[0] as f64) / stokes_drag,
+            (f_dep[1] as f64) / stokes_drag,
+            0.0_f64,
+        ];
+
+        // Passive RK2 tracer velocity in quiescent fluid matches Stokes-DEP terminal velocity directly.
+        let (_, v_pass) = host_eval_passive_rk2([4.0, 4.0, 0.5], |_| {
+            [expected_v[0] as f32, expected_v[1] as f32, 0.0]
+        });
+        assert!(((v_pass[0] as f64) - expected_v[0]).abs() < 1e-10);
+        assert!(((v_pass[1] as f64) - expected_v[1]).abs() < 1e-10);
+
+        // Coupled Schiller–Naumann converges to F_DEP / (3 pi nu d) with exact momentum transfer.
+        let mut v = [0.0_f32; 3];
+        for _ in 0..200 {
+            let (vn, _, _) =
+                host_eval_coupled_stokes_dep(v, [0.0; 3], rho_p, d, nu, [0.0; 3], f_dep, true);
+            v = vn;
+        }
+        let rel_err = ((v[0] as f64 - expected_v[0]).hypot(v[1] as f64 - expected_v[1]))
+            / expected_v[0].hypot(expected_v[1]);
+        assert!(rel_err < 1e-3, "coupled Stokes-DEP rel_err={rel_err}");
     }
 }

@@ -27,13 +27,52 @@ fn env_texel(uv: vec2<f32>) -> vec2<u32> {
     return vec2<u32>(j, i);
 }
 
+fn env_texel_rgb(j: u32, i: u32) -> vec3<f32> {
+    let k = F.offs1.w + 3u * (i * F.env_dims.x + j);
+    return vec3<f32>(data[k], data[k + 1u], data[k + 2u]);
+}
+
+fn env_bilerp_y_max(uv: vec2<f32>, max_row: u32) -> vec3<f32> {
+    let w = F.env_dims.x;
+    let h = F.env_dims.y;
+    let wf = f32(w);
+    let hf = f32(h);
+    let x = uv.x * wf - 0.5;
+    let y = clamp(uv.y * hf - 0.5, 0.0, f32(max_row));
+    let j0_raw = i32(floor(x));
+    let wi = i32(w);
+    let j0 = u32(((j0_raw % wi) + wi) % wi);
+    let j1 = (j0 + 1u) % w;
+    let fx = x - floor(x);
+    let i0 = min(u32(floor(y)), max_row);
+    let i1 = min(i0 + 1u, max_row);
+    let fy = y - f32(i0);
+    let c00 = env_texel_rgb(j0, i0);
+    let c10 = env_texel_rgb(j1, i0);
+    let c01 = env_texel_rgb(j0, i1);
+    let c11 = env_texel_rgb(j1, i1);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+// Smooth bilinear lookup at (u, v) in [0, 1]^2 (wrap in u, clamp in v; texel centers at (j+0.5)/w, (i+0.5)/h).
+fn env_bilerp(uv: vec2<f32>) -> vec3<f32> {
+    return env_bilerp_y_max(uv, F.env_dims.y - 1u);
+}
+
+// Upper-hemisphere bilinear lookup for +z ground shadow catching (never leaks lower-hemisphere texels across the horizon).
+fn env_lookup_upper(d: vec3<f32>) -> vec3<f32> {
+    if (F.env.w < 0.5) {
+        return F.env.rgb;
+    }
+    let half_h = max(F.env_dims.y / 2u, 1u);
+    return env_bilerp_y_max(env_uv(d), half_h - 1u) * F.stage2.z;
+}
+
 fn env_lookup(d: vec3<f32>) -> vec3<f32> {
     if (F.env.w < 0.5) {
         return F.env.rgb;
     }
-    let t = env_texel(env_uv(d));
-    let k = F.offs1.w + 3u * (t.y * F.env_dims.x + t.x);
-    return vec3<f32>(data[k], data[k + 1u], data[k + 2u]) * F.stage2.z;
+    return env_bilerp(env_uv(d)) * F.stage2.z;
 }
 
 // Solid-angle density of sampling direction d from the environment (without the light selection probability);
@@ -43,7 +82,7 @@ fn env_pdf(n: vec3<f32>, d: vec3<f32>) -> f32 {
         return max(dot(n, d), 0.0) * INV_PI;
     }
     let uv = env_uv(d);
-    let sin_t = sin(uv.y * PI);
+    let sin_t = sin(min(uv.y, 1.0 - uv.y) * PI);
     if (sin_t < 1.0e-6) {
         return 0.0;
     }
@@ -106,10 +145,9 @@ fn sample_env(n: vec3<f32>, u: vec2<f32>) -> LightSample {
     let uv = vec2<f32>((f32(j) + du) / f32(w), (f32(i) + dv) / f32(h));
     let theta = uv.y * PI;
     let phi = uv.x * 2.0 * PI + F.stage2.w;
-    let sin_t = sin(theta);
+    let sin_t = sin(min(uv.y, 1.0 - uv.y) * PI);
     s.wi = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos(theta));
-    let k = F.offs1.w + 3u * (i * w + j);
-    s.le = vec3<f32>(data[k], data[k + 1u], data[k + 2u]) * F.stage2.z;
+    s.le = env_bilerp(uv) * F.stage2.z;
     if (sin_t < 1.0e-6) {
         s.pdf = 0.0;
     } else {

@@ -77,6 +77,9 @@ fn catcher_shadow(px: vec2<u32>, p: vec3<f32>, sidx: u32, rays: ptr<function, u3
                 continue;
             }
             ls = sample_env(n, u.xy);
+            if (ls.pdf > 0.0 && ls.wi.z > 0.0) {
+                ls.le = env_lookup_upper(ls.wi);
+            }
         }
         if (ls.pdf <= 0.0 || ls.wi.z <= 0.0) {
             continue;
@@ -97,6 +100,33 @@ struct Lobe {
     diel: bool,
     eta: f32,
     ecomp: f32,
+}
+
+// Geometrically derived shadow terminator attenuation (Chiang, Li & Burley 2019, SIGGRAPH Talks):
+// smoothly tapers irradiance to zero as the light approaches the geometric horizon dot(ng, wi) -> 0+.
+fn shadow_terminator(ng: vec3<f32>, ns: vec3<f32>, wi: vec3<f32>) -> f32 {
+    let ng_ns = dot(ng, ns);
+    if (ng_ns >= 0.9999) {
+        return 1.0;
+    }
+    let ng_wi = dot(ng, wi);
+    let ns_wi = dot(ns, wi);
+    if (ng_wi <= 0.0 || ns_wi <= 0.0 || ng_ns <= 0.0) {
+        return 0.0;
+    }
+    let g = min(1.0, ng_wi / (ns_wi * ng_ns));
+    return clamp(-g * g * g + g * g + g, 0.0, 1.0);
+}
+
+// Conservative indirect-only firefly clamp (depth >= 1, cinematic mode): caps per-bounce display-referred
+// contributions at 50.0 while preserving chromaticity, leaving direct light and furnace (<= 1.0) untouched.
+fn clamp_indirect(c: vec3<f32>, depth: u32, data_faithful: bool) -> vec3<f32> {
+    if (data_faithful || depth == 0u) {
+        return c;
+    }
+    let cap = 50.0 / max(F.light.z, 1.0e-6);
+    let mx = max3(c);
+    return select(c, c * (cap / mx), mx > cap);
 }
 
 // Direct light of one light at a vertex: a sample of the light, a shadow ray, MIS against the BSDF density. `which` is 0 for
@@ -122,7 +152,7 @@ fn nee_light(px: vec2<u32>, which: u32, s: Surf, bs: Basis, wo_l: vec3<f32>, alb
         return vec3<f32>(0.0);
     }
     *rays += 1u;
-    let o_sh = offset_ray(s.p, s.ng);
+    let o_sh = offset_ray(s.p_shadow, s.ng);
     let skip_test = (which == 0u && flag(FLAG_NO_SHADOW)) || (which == 1u && flag(FLAG_NO_AO));
     if (!skip_test && occluded_all(o_sh, ls.wi, BIG)) {
         return vec3<f32>(0.0);
@@ -142,11 +172,15 @@ fn nee_light(px: vec2<u32>, which: u32, s: Surf, bs: Basis, wo_l: vec3<f32>, alb
         var vr = vrng_seed(px, sidx, 0x00ee0000u + 4u * depth + which);
         f = f * vol_transmittance(o_sh, ls.wi, BIG, &vr);
     }
+    var cos_eff = cos_n;
+    if (!flag(FLAG_FLAT) && dot(s.ns, s.ng) < 0.9999) {
+        cos_eff *= shadow_terminator(s.ng, s.ns, ls.wi);
+    }
     if (ls.delta) {
-        return f * ls.le * cos_n / ls.pdf;
+        return f * ls.le * cos_eff / ls.pdf;
     }
     let w = ls.pdf * ls.pdf / (ls.pdf * ls.pdf + pb * pb);
-    return f * ls.le * (cos_n * w / ls.pdf);
+    return f * ls.le * (cos_eff * w / ls.pdf);
 }
 
 struct Result {
@@ -215,7 +249,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                 vf_l += vf_tr * (vs.le * select(F.light.z, 1.0, data_faithful) + vs.ss * F.light.z);
                 vf_tr *= vs.tr;
             } else {
-                l_sum += beta * (vs.le + vs.ss);
+                l_sum += clamp_indirect(beta * (vs.le + vs.ss), depth, data_faithful);
                 beta = beta * vs.tr;
             }
         }
@@ -236,7 +270,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                     let pl = F.light.y * env_pdf(prev_ns, d);
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += beta * env_lookup(d) * w;
+                l_sum += clamp_indirect(beta * env_lookup(d) * w, depth, data_faithful);
             }
             if (has_sun() && F.sun_dir.w > 0.0 && in_sun_disc(d)) {
                 var w = 1.0;
@@ -244,7 +278,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                     let pl = sun_pdf();
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += beta * F.sun_rad.rgb * w;
+                l_sum += clamp_indirect(beta * F.sun_rad.rgb * w, depth, data_faithful);
             }
             break;
         }
@@ -290,7 +324,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             g_scalar = select(0.0, 1.0, s.cmap && data_faithful && s.mat.kind == 0u && !s.unlit && !flat_mode);
         }
         if (s.mat.kind == 2u) {
-            l_sum += beta * s.mat.emit; // emitters are hit by BSDF sampling only (weight 1)
+            l_sum += clamp_indirect(beta * s.mat.emit, depth, data_faithful); // emitters are hit by BSDF sampling only (weight 1)
             break;
         }
         if (s.unlit && depth == 0u) {
@@ -305,9 +339,11 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             mat.kind = 0u;
             mat.spec = false;
             mat.metallic = 0.0;
-            // the legend stays true: no transmission or emission on colormapped surfaces (textures are not read for them)
+            // the legend stays true: no transmission, emission, diffuse roughness or edge tint on colormapped surfaces (textures are not read for them)
             mat.trans = 0.0;
             mat.emit = vec3<f32>(0.0);
+            mat.diffuse_rough = 0.0;
+            mat.edge_tint = vec3<f32>(1.0);
             if (data_faithful) {
                 if (depth == 0u) {
                     prim_cmap = true;
@@ -324,7 +360,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
         }
         // emission of a standard surface (both sides): found by the BSDF samples only (no light sampling of emitters), weight 1
         if (mat.kind == 0u && max3(mat.emit) > 0.0) {
-            l_sum += beta * mat.emit;
+            l_sum += clamp_indirect(beta * mat.emit, depth, data_faithful);
         }
         // a transmissive material: the rough dielectric lobe with probability (1 - metallic) transmission (one-sample estimate of
         // the mixture), else the standard material with the metallic share of what remains
@@ -354,10 +390,13 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             lobe.ecomp = diel_albedo(mat, s.front, wo_l.z);
         }
         if (mat.kind == 0u && !smooth_diel) {
-            l_sum += beta * (nee_light(px, 0u, s, bs, wo_l, alb, lobe, depth, sidx, rays) + nee_light(px, 1u, s, bs, wo_l, alb, lobe, depth, sidx, rays));
+            let nee_sum = nee_light(px, 0u, s, bs, wo_l, alb, lobe, depth, sidx, rays) + nee_light(px, 1u, s, bs, wo_l, alb, lobe, depth, sidx, rays);
+            l_sum += clamp_indirect(beta * nee_sum, depth, data_faithful);
         }
         // continue the path
         let u = rand4(px, sidx, 16u * depth, seed);
+        // Pass (u.x, u.y) as the 2D direction sample so VNDF / cosine hemisphere use the (0, m, 2)-net pair and u.z for lobe / Fresnel selection.
+        let u_bsdf = vec3<f32>(u.z, u.x, u.y);
         var wi_w: vec3<f32>;
         var new_delta = false;
         if (lobe.diel && smooth_diel) {
@@ -373,7 +412,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             new_delta = true;
             prev_pdf = 1.0;
         } else if (lobe.diel) {
-            let ds = diel_sample(mat, alb, wo_l, lobe.eta, lobe.ecomp, u.xyz);
+            let ds = diel_sample(mat, alb, wo_l, lobe.eta, lobe.ecomp, u_bsdf);
             if (!ds.ok) {
                 break;
             }
@@ -398,7 +437,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             new_delta = true;
             prev_pdf = 1.0;
         } else {
-            let bsmp = bsdf_sample(mat, alb, wo_l, u.xyz);
+            let bsmp = bsdf_sample(mat, alb, wo_l, u_bsdf);
             if (!bsmp.ok) {
                 break;
             }

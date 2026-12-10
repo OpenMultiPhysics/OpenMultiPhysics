@@ -19,7 +19,7 @@ use super::device::RenderDevice;
 use super::pt_scene::srgb_to_linear;
 use super::scene::apply_cmap;
 use super::util::buffer_with;
-use crate::cfd::viz::DomainViz;
+use crate::cfd::viz::{DomainViz, LiquidAppearance};
 use crate::mag::viz::Mag3dViz;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -640,35 +640,388 @@ pub fn cfd_volume(d: &DomainViz, fi: usize, q: &CfdQuantity) -> Result<VolumeGri
     Ok(VolumeGrid::new(label, n.map(|x| x as u32), lo, h, vals))
 }
 
-/// The VOF fill fraction of a free-surface domain in frame `fi` (None without one).
+/// The VOF fill fraction (or SPH particle color-field) of a free-surface domain in frame `fi` (None without one).
 pub fn cfd_fill_fraction(d: &DomainViz, fi: usize) -> Option<VolumeGrid> {
-    if !d.free_surface {
+    if !d.free_surface && !d.is_sph {
         return None;
     }
-    cfd_volume(d, fi, &CfdQuantity::Extra("phi".into())).ok()
+    if let Ok(g) = cfd_volume(d, fi, &CfdQuantity::Extra("phi".into())) {
+        return Some(g);
+    }
+    if d.is_sph || d.part_sets.iter().any(|p| p.is_liquid) {
+        return sph_color_field(d, fi, 96).map(|(phi, _)| phi);
+    }
+    None
+}
+
+// ================================================================================================ SPH color-field reconstruction
+
+/// Isotropic 3D cubic B-spline SPH kernel `W_0(q)` without the `1 / (π h³)` prefactor (Monaghan 1992).
+#[inline]
+fn sph_cubic_spline(q: f64) -> f64 {
+    if q < 1.0 {
+        1.0 - 1.5 * q * q + 0.75 * q * q * q
+    } else if q < 2.0 {
+        let t = 2.0 - q;
+        0.25 * t * t * t
+    } else {
+        0.0
+    }
+}
+
+/// Reconstructs a scalar fill-fraction color field `phi ∈ [0, 1]` and a Shepard-normalized fluid speed grid `[m/s]`
+/// from SPH liquid particle positions and velocities onto a regular 3D [`VolumeGrid`] (Müller et al. 2003; Monaghan 1992).
+///
+/// Governing equations:
+/// * Color field: `phi(x) = clamp( (V_p / (π h_s³)) Σ_p W_0(|x - x_p| / h_s), 0, 1 )`, where `V_p = spacing³` and
+///   `h_s = spacing`, so a uniform bulk lattice yields `phi ≈ 1` and a planar free surface lies at `phi = 0.5`.
+/// * Surface speed: `|u|(x) = (Σ_p |v_p| W_0(|x - x_p| / h_s)) / (Σ_p W_0(|x - x_p| / h_s))`.
+pub fn sph_color_field_from_particles(positions: &[[f32; 3]], velocities: &[[f32; 3]], spacing: f64, max_cells: u32) -> Option<(VolumeGrid, VolumeGrid)> {
+    let mut lo_p = [f64::INFINITY; 3];
+    let mut hi_p = [f64::NEG_INFINITY; 3];
+    let mut count = 0usize;
+    for p in positions {
+        if p.iter().all(|x| x.is_finite()) {
+            for a in 0..3 {
+                lo_p[a] = lo_p[a].min(p[a] as f64);
+                hi_p[a] = hi_p[a].max(p[a] as f64);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let ext_p = [0, 1, 2].map(|a| (hi_p[a] - lo_p[a]).max(0.0));
+    let max_ext_p = ext_p.iter().copied().fold(0.0f64, f64::max);
+    let hs = if spacing.is_finite() && spacing > 1e-9 {
+        spacing
+    } else {
+        let vol = (ext_p[0].max(1e-4) * ext_p[1].max(1e-4) * ext_p[2].max(1e-4)).max(1e-12);
+        (vol / count as f64).cbrt().max(max_ext_p / 64.0).max(1e-4)
+    };
+    let r_supp = 2.0 * hs;
+    let lo = [0, 1, 2].map(|a| lo_p[a] - r_supp);
+    let hi = [0, 1, 2].map(|a| hi_p[a] + r_supp);
+    let ext = [0, 1, 2].map(|a| (hi[a] - lo[a]).max(2.0 * hs));
+    let max_ext = ext.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+    let cap = max_cells.clamp(8, 256);
+    let h = (0.75 * hs).max(max_ext / cap as f64);
+    let n = ext.map(|e| ((e / h).ceil() as u32).clamp(2, cap));
+    let nu = n.map(|x| x as usize);
+    let total = nu[0] * nu[1] * nu[2];
+    let mut w_acc = vec![0.0f64; total];
+    let mut u_acc = vec![0.0f64; total];
+    let inv_h = 1.0 / h;
+    let inv_hs = 1.0 / hs;
+    let r_supp2 = r_supp * r_supp;
+
+    for (pi, p) in positions.iter().enumerate() {
+        if !p.iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let px = [p[0] as f64, p[1] as f64, p[2] as f64];
+        let spd = velocities
+            .get(pi)
+            .filter(|v| v.iter().all(|x| x.is_finite()))
+            .map_or(0.0, |v| ((v[0] as f64).powi(2) + (v[1] as f64).powi(2) + (v[2] as f64).powi(2)).sqrt());
+        let mut i0 = [0usize; 3];
+        let mut i1 = [0usize; 3];
+        for a in 0..3 {
+            let c_lo = ((px[a] - r_supp - lo[a]) * inv_h - 0.5).floor();
+            let c_hi = ((px[a] + r_supp - lo[a]) * inv_h - 0.5).ceil();
+            i0[a] = c_lo.max(0.0).min((nu[a] - 1) as f64) as usize;
+            i1[a] = c_hi.max(0.0).min((nu[a] - 1) as f64) as usize;
+        }
+        for k in i0[2]..=i1[2] {
+            let dz = lo[2] + (k as f64 + 0.5) * h - px[2];
+            let dz2 = dz * dz;
+            if dz2 >= r_supp2 {
+                continue;
+            }
+            let z_off = k * nu[1];
+            for j in i0[1]..=i1[1] {
+                let dy = lo[1] + (j as f64 + 0.5) * h - px[1];
+                let dyz2 = dy * dy + dz2;
+                if dyz2 >= r_supp2 {
+                    continue;
+                }
+                let row = (z_off + j) * nu[0];
+                for i in i0[0]..=i1[0] {
+                    let dx = lo[0] + (i as f64 + 0.5) * h - px[0];
+                    let r2 = dx * dx + dyz2;
+                    if r2 < r_supp2 {
+                        let w = sph_cubic_spline(r2.sqrt() * inv_hs);
+                        if w > 0.0 {
+                            let idx = row + i;
+                            w_acc[idx] += w;
+                            u_acc[idx] += w * spd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let norm = 1.0 / std::f64::consts::PI;
+    let mut phi = Vec::with_capacity(total);
+    let mut speed = Vec::with_capacity(total);
+    for idx in 0..total {
+        let w = w_acc[idx];
+        phi.push((w * norm).clamp(0.0, 1.0) as f32);
+        speed.push(if w > 1e-6 { (u_acc[idx] / w) as f32 } else { 0.0 });
+    }
+    Some((
+        VolumeGrid::new("SPH fill fraction", n, lo, [h; 3], phi),
+        VolumeGrid::new("speed |u| [m/s]", n, lo, [h; 3], speed),
+    ))
+}
+
+/// Reconstructs `(phi, speed)` [`VolumeGrid`]s from the liquid SPH particle sets of domain `d` in frame `fi`.
+/// Returns `None` when the frame has no liquid particles.
+pub fn sph_color_field(d: &DomainViz, fi: usize, max_cells: u32) -> Option<(VolumeGrid, VolumeGrid)> {
+    let fr = d.frames.get(fi)?;
+    if fr.particles.is_empty() {
+        return None;
+    }
+    let has_explicit_liquid = d.part_sets.iter().any(|ps| ps.is_liquid);
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut velocities: Vec<[f32; 3]> = Vec::new();
+    let mut spacing = 0.0f64;
+    for pf in &fr.particles {
+        let ps = d.part_sets.iter().find(|s| s.id == pf.set_id);
+        let is_liq = match ps {
+            Some(s) => s.is_liquid || (!has_explicit_liquid && d.is_sph),
+            None => d.is_sph,
+        };
+        if !is_liq {
+            continue;
+        }
+        if spacing <= 0.0
+            && let Some(s) = ps
+            && s.diameter > 0.0
+        {
+            spacing = s.diameter;
+        }
+        positions.extend_from_slice(&pf.pos);
+        if pf.vel.len() == pf.pos.len() {
+            velocities.extend_from_slice(&pf.vel);
+        } else {
+            velocities.resize(positions.len(), [0.0; 3]);
+        }
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    if spacing <= 0.0 && d.dx > 0.0 {
+        spacing = d.dx;
+    }
+    sph_color_field_from_particles(&positions, &velocities, spacing, max_cells)
 }
 
 // ================================================================================================ liquid surface
 
-/// A closed triangle mesh in world coordinates with unit vertex normals pointing out of the liquid.
+/// A closed triangle mesh in world coordinates with unit vertex normals pointing out of the liquid,
+/// optional per-vertex crest/velocity foam and fluid speed metadata, and optical appearance preset.
 #[derive(Clone, Debug, Default)]
 pub struct LiquidMesh {
     pub verts: Vec<[f64; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub tris: Vec<[u32; 3]>,
+    /// Per-vertex crest/curvature/velocity foam factor in `[0, 1]` (empty when unused).
+    pub foam: Vec<f32>,
+    /// Per-vertex fluid speed [m/s] sampled from the velocity volume when provided (empty when unused).
+    pub speed: Vec<f32>,
+    /// Optical appearance preset for this liquid surface (defaults to [`LiquidAppearance::Water`]).
+    pub style: LiquidAppearance,
 }
 
-/// The isosurface `phi = level` of a fill fraction (VOF), closed: cells without data (solids) take the mean of their fluid
-/// neighbors (two sweeps, then 0), values are clamped to [0, 1] and the grid is padded with one ring of 0 so the liquid
-/// is closed by faces on the box boundary where it touches it. Marching tetrahedra on the Kuhn subdivision of every cell
-/// (6 tetrahedra about the diagonal 0-7, consistent across neighbors), one vertex per grid edge: the mesh is a closed,
-/// consistently oriented 2-manifold, which the dielectric in the path tracer needs (inside / outside from the side of each
-/// hit). Triangles are oriented and the normals point along -grad(phi), out of the liquid. Stops after `max_tris`.
-pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMesh {
+/// Compressed sparse row vertex-neighbor adjacency and topological boundary mask (`0b111` on vertices
+/// belonging to any undirected edge whose triangle incidence count is not 2).
+struct MeshAdjacency {
+    offsets: Vec<usize>,
+    neighbors: Vec<u32>,
+    boundary_pin: Vec<u8>,
+}
+
+fn build_mesh_adjacency(nv: usize, tris: &[[u32; 3]]) -> MeshAdjacency {
+    if nv == 0 || tris.is_empty() {
+        return MeshAdjacency { offsets: vec![0; nv + 1], neighbors: Vec::new(), boundary_pin: vec![0; nv] };
+    }
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(tris.len() * 3);
+    for t in tris {
+        for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if a != b && (a as usize) < nv && (b as usize) < nv {
+                edges.push(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+    }
+    edges.sort_unstable();
+    let mut deg = vec![0usize; nv];
+    let mut boundary_pin = vec![0u8; nv];
+    let mut unique: Vec<(u32, u32)> = Vec::with_capacity(edges.len() / 2 + 1);
+    let mut i = 0;
+    while i < edges.len() {
+        let e = edges[i];
+        let mut j = i + 1;
+        while j < edges.len() && edges[j] == e {
+            j += 1;
+        }
+        let cnt = j - i;
+        unique.push(e);
+        deg[e.0 as usize] += 1;
+        deg[e.1 as usize] += 1;
+        if cnt != 2 {
+            boundary_pin[e.0 as usize] = 0b111;
+            boundary_pin[e.1 as usize] = 0b111;
+        }
+        i = j;
+    }
+    let mut offsets = vec![0usize; nv + 1];
+    for v in 0..nv {
+        offsets[v + 1] = offsets[v] + deg[v];
+    }
+    let mut cursor = offsets[..nv].to_vec();
+    let mut neighbors = vec![0u32; offsets[nv]];
+    for (u, v) in unique {
+        let pu = cursor[u as usize];
+        neighbors[pu] = v;
+        cursor[u as usize] += 1;
+        let pv = cursor[v as usize];
+        neighbors[pv] = u;
+        cursor[v as usize] += 1;
+    }
+    MeshAdjacency { offsets, neighbors, boundary_pin }
+}
+
+/// Internal Taubin fairing driver with optional per-vertex per-axis pin mask (`bit a` pins axis `a`).
+fn taubin_smooth_pinned(verts: &mut [[f64; 3]], adj: &MeshAdjacency, iters: usize, extra_pin: Option<&[u8]>) {
+    // Textbook Taubin (1995) shrinkage-free passband parameters stable on irregular marching-tetrahedra meshes.
+    const LAMBDA: f64 = 0.33;
+    const MU: f64 = -0.34;
+    if iters == 0 || verts.is_empty() {
+        return;
+    }
+    let nv = verts.len();
+    let pin: Vec<u8> = (0..nv)
+        .map(|i| adj.boundary_pin[i] | extra_pin.and_then(|p| p.get(i).copied()).unwrap_or(0))
+        .collect();
+    let mut scratch = vec![[0.0f64; 3]; nv];
+    for _ in 0..iters {
+        for factor in [LAMBDA, MU] {
+            let src: &[[f64; 3]] = verts;
+            scratch.par_iter_mut().enumerate().for_each(|(i, dst)| {
+                let p = src[i];
+                let m = pin[i];
+                let start = adj.offsets[i];
+                let end = adj.offsets[i + 1];
+                if m == 0b111 || start == end {
+                    *dst = p;
+                    return;
+                }
+                let mut sum = [0.0f64; 3];
+                let mut edge_sum = 0.0f64;
+                for &nb in &adj.neighbors[start..end] {
+                    let q = src[nb as usize];
+                    sum[0] += q[0];
+                    sum[1] += q[1];
+                    sum[2] += q[2];
+                    let dx = q[0] - p[0];
+                    let dy = q[1] - p[1];
+                    let dz = q[2] - p[2];
+                    edge_sum += (dx * dx + dy * dy + dz * dz).sqrt();
+                }
+                let inv = 1.0 / (end - start) as f64;
+                let max_disp = 0.30 * (edge_sum * inv);
+                let mut d = [
+                    if (m & 1) != 0 { 0.0 } else { factor * (sum[0] * inv - p[0]) },
+                    if (m & 2) != 0 { 0.0 } else { factor * (sum[1] * inv - p[1]) },
+                    if (m & 4) != 0 { 0.0 } else { factor * (sum[2] * inv - p[2]) },
+                ];
+                let dlen = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if dlen > max_disp && dlen > 1e-18 {
+                    let s = max_disp / dlen;
+                    d[0] *= s;
+                    d[1] *= s;
+                    d[2] *= s;
+                }
+                *dst = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+            });
+            verts.copy_from_slice(&scratch);
+        }
+    }
+}
+
+/// Volume-preserving Taubin (1995) surface fairing with boundary-edge pinning.
+///
+/// Each iteration applies two umbrella-Laplacian passes:
+/// * Shrink pass: `x' = x + λ Δx` with `λ = 0.5`,
+/// * Inflate pass: `x'' = x' + μ Δx'` with `μ = -0.53`,
+/// where `Δx_i = (1 / |N(i)|) Σ_{j ∈ N(i)} (x_j - x_i)`.
+/// Vertices incident to any boundary or non-manifold edge (incidence count ≠ 2) are pinned in place
+/// so flat interfaces and cut boundaries do not shrink away from container walls.
+pub fn taubin_smooth_mesh(verts: &mut [[f64; 3]], tris: &[[u32; 3]], iters: usize) {
+    if iters == 0 || verts.is_empty() || tris.is_empty() {
+        return;
+    }
+    let adj = build_mesh_adjacency(verts.len(), tris);
+    taubin_smooth_pinned(verts, &adj, iters, None);
+}
+
+/// Computes smooth area-weighted unit vertex normals for a triangle mesh.
+///
+/// Each triangle `(a, b, c)` accumulates its unnormalized cross product `(b - a) × (c - a)` (magnitude `2 · area`,
+/// aligned with the outward right-hand face normal) onto its three corners, then normalizes per vertex.
+pub fn recompute_normals(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    let mut acc = vec![[0.0f64; 3]; verts.len()];
+    for t in tris {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+        let (a, b, c) = (verts[i0], verts[i1], verts[i2]);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for idx in [i0, i1, i2] {
+            acc[idx][0] += n[0];
+            acc[idx][1] += n[1];
+            acc[idx][2] += n[2];
+        }
+    }
+    acc.into_iter()
+        .map(|g| {
+            let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            if l > 1e-300 { [(g[0] / l) as f32, (g[1] / l) as f32, (g[2] / l) as f32] } else { [0.0, 0.0, 1.0] }
+        })
+        .collect()
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-12)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The isosurface `phi = level` of a fill fraction (VOF or SPH color field), closed and faired:
+/// * Cells without data (solids) take the mean of their fluid neighbors (two sweeps, then 0), values are clamped to `[0, 1]`,
+///   and the grid is padded with one ring of `0` so the liquid is closed by faces on the box boundary where it touches it.
+/// * Marching tetrahedra on the Kuhn subdivision of every cell (6 tetrahedra about the diagonal `0-7`, consistent across
+///   neighbors), one vertex per grid edge, yields a closed, consistently oriented 2-manifold for path-traced dielectrics.
+/// * Applies `smooth_iters` iterations of volume-preserving Taubin (1995) fairing (`λ = 0.5, μ = -0.53`) with axis pinning on
+///   padded box faces so liquid caps stay flush against container walls while waterlines and free surfaces smooth cleanly.
+/// * Recomputes smooth area-weighted outward unit normals (`recompute_normals`).
+/// * Samples `speed` [m/s] onto each vertex when `speed` is provided, and computes per-vertex `foam ∈ [0, 1]` from dimensionless
+///   outward crest curvature `κ = -(Δx · n) / l_mean` combined with normalized fluid speed (zero on calm pools and wall caps).
+pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth_iters: usize, speed: Option<&VolumeGrid>, style: LiquidAppearance) -> LiquidMesh {
     const TETS: [[usize; 4]; 6] = [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7], [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]];
     let n = phi.n.map(|x| x as usize);
     if n.iter().any(|x| *x == 0) || phi.values.len() != n[0] * n[1] * n[2] {
-        return LiquidMesh::default();
+        return LiquidMesh { style, ..Default::default() };
     }
     // fill the cells without data from their fluid neighbours
     let id = |i: usize, j: usize, k: usize| (k * n[1] + j) * n[0] + i;
@@ -724,10 +1077,13 @@ pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMe
             (pv[pid(hi[0], hi[1], hi[2])] - pv[pid(lo[0], lo[1], lo[2])]) as f64 / ((hi[a] - lo[a]).max(1) as f64 * phi.h[a])
         })
     };
-    let mut out = LiquidMesh::default();
+    let mut out = LiquidMesh { style, ..Default::default() };
     let mut nrm64: Vec<[f64; 3]> = vec![];
+    // Per-vertex axis pin mask: bit `a` is set when the edge touches the padding ring on axis `a`,
+    // keeping box-wall liquid caps flush against container walls during Taubin fairing.
+    let mut wall_pin: Vec<u8> = vec![];
     let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut vertex = |a: (usize, [usize; 3]), b: (usize, [usize; 3]), out: &mut LiquidMesh, nrm64: &mut Vec<[f64; 3]>| -> u32 {
+    let mut vertex = |a: (usize, [usize; 3]), b: (usize, [usize; 3]), out: &mut LiquidMesh, nrm64: &mut Vec<[f64; 3]>, wall_pin: &mut Vec<u8>| -> u32 {
         let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
         *edges.entry((a.0, b.0)).or_insert_with(|| {
             let (va, vb) = (pv[a.0], pv[b.0]);
@@ -736,6 +1092,13 @@ pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMe
             let (ga, gb) = (grad(a.1), grad(b.1));
             out.verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
             nrm64.push([0, 1, 2].map(|k| -(ga[k] + t * (gb[k] - ga[k]))));
+            let mut mask = 0u8;
+            for ax in 0..3 {
+                if a.1[ax] == 0 || b.1[ax] == 0 || a.1[ax] == p[ax] - 1 || b.1[ax] == p[ax] - 1 {
+                    mask |= 1 << ax;
+                }
+            }
+            wall_pin.push(mask);
             out.verts.len() as u32 - 1
         })
     };
@@ -756,14 +1119,14 @@ pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMe
                     match ins.len() {
                         1 | 3 => {
                             let (lone, rest) = if ins.len() == 1 { (ins[0], outs) } else { (outs[0], ins) };
-                            let q: Vec<u32> = rest.iter().map(|r| vertex(c[lone], c[*r], &mut out, &mut nrm64)).collect();
+                            let q: Vec<u32> = rest.iter().map(|r| vertex(c[lone], c[*r], &mut out, &mut nrm64, &mut wall_pin)).collect();
                             out.tris.push([q[0], q[1], q[2]]);
                         }
                         2 => {
-                            let a = vertex(c[ins[0]], c[outs[0]], &mut out, &mut nrm64);
-                            let b = vertex(c[ins[0]], c[outs[1]], &mut out, &mut nrm64);
-                            let e = vertex(c[ins[1]], c[outs[1]], &mut out, &mut nrm64);
-                            let f = vertex(c[ins[1]], c[outs[0]], &mut out, &mut nrm64);
+                            let a = vertex(c[ins[0]], c[outs[0]], &mut out, &mut nrm64, &mut wall_pin);
+                            let b = vertex(c[ins[0]], c[outs[1]], &mut out, &mut nrm64, &mut wall_pin);
+                            let e = vertex(c[ins[1]], c[outs[1]], &mut out, &mut nrm64, &mut wall_pin);
+                            let f = vertex(c[ins[1]], c[outs[0]], &mut out, &mut nrm64, &mut wall_pin);
                             out.tris.push([a, b, e]);
                             out.tris.push([a, e, f]);
                         }
@@ -776,7 +1139,10 @@ pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMe
             }
         }
     }
-    // orientation along the outward normal; unit normals
+    if out.tris.is_empty() || out.verts.is_empty() {
+        return out;
+    }
+    // orient triangles along the outward normal (-grad phi) before fairing
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     for t in out.tris.iter_mut() {
         let (a, b, c) = (out.verts[t[0] as usize], out.verts[t[1] as usize], out.verts[t[2] as usize]);
@@ -787,14 +1153,105 @@ pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMe
             t.swap(1, 2);
         }
     }
-    out.normals = nrm64
-        .iter()
-        .map(|g| {
-            let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            if l > 1e-300 { [(g[0] / l) as f32, (g[1] / l) as f32, (g[2] / l) as f32] } else { [0.0, 0.0, 1.0] }
+
+    let adj = build_mesh_adjacency(out.verts.len(), &out.tris);
+    if smooth_iters > 0 {
+        taubin_smooth_pinned(&mut out.verts, &adj, smooth_iters, Some(&wall_pin));
+    }
+    out.normals = recompute_normals(&out.verts, &out.tris);
+
+    // Sample optional fluid speed [m/s] onto each surface vertex (nudging half a cell inward if right on a solid cell).
+    let u_scale = if let Some(sg) = speed.filter(|g| !g.is_empty()) {
+        let h_min = phi.h[0].min(phi.h[1]).min(phi.h[2]).max(1e-9);
+        out.speed = out
+            .verts
+            .par_iter()
+            .zip(out.normals.par_iter())
+            .map(|(pt, nm)| {
+                if let Some(u) = sg.sample(*pt) {
+                    u.max(0.0)
+                } else {
+                    let inward = [
+                        pt[0] - 0.5 * h_min * nm[0] as f64,
+                        pt[1] - 0.5 * h_min * nm[1] as f64,
+                        pt[2] - 0.5 * h_min * nm[2] as f64,
+                    ];
+                    sg.sample(inward).unwrap_or(0.0).max(0.0)
+                }
+            })
+            .collect();
+        sg.percentile_range(0.0, 0.99)[1].max(0.35)
+    } else {
+        1.0
+    };
+
+    // Per-vertex crest/curvature + velocity foam in [0, 1]; zero on container wall caps.
+    let raw_foam: Vec<f32> = (0..out.verts.len())
+        .into_par_iter()
+        .map(|i| {
+            if wall_pin[i] != 0 {
+                return 0.0;
+            }
+            let start = adj.offsets[i];
+            let end = adj.offsets[i + 1];
+            let f_curv = if start < end {
+                let p = out.verts[i];
+                let n = out.normals[i];
+                let mut lap = [0.0f64; 3];
+                let mut len_sum = 0.0f64;
+                for &nb in &adj.neighbors[start..end] {
+                    let q = out.verts[nb as usize];
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    lap[0] += d[0];
+                    lap[1] += d[1];
+                    lap[2] += d[2];
+                    len_sum += (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                }
+                let inv = 1.0 / (end - start) as f64;
+                let mean_len = (len_sum * inv).max(1e-12);
+                let l_dot_n = (lap[0] * inv) * n[0] as f64 + (lap[1] * inv) * n[1] as f64 + (lap[2] * inv) * n[2] as f64;
+                let kappa_crest = (-l_dot_n / mean_len) as f32;
+                smoothstep_f32(0.10, 0.42, kappa_crest)
+            } else {
+                0.0
+            };
+            let f_speed = if !out.speed.is_empty() {
+                let u_norm = (out.speed[i] / u_scale).clamp(0.0, 2.0);
+                smoothstep_f32(0.45, 1.15, u_norm)
+            } else {
+                0.0
+            };
+            (1.0 - (1.0 - f_curv) * (1.0 - 0.65 * f_speed)).clamp(0.0, 1.0)
         })
         .collect();
+
+    // One gentle diffusion pass on interior vertices removes single-vertex speckle while keeping crests crisp.
+    out.foam = (0..out.verts.len())
+        .into_par_iter()
+        .map(|i| {
+            if wall_pin[i] != 0 {
+                return 0.0;
+            }
+            let start = adj.offsets[i];
+            let end = adj.offsets[i + 1];
+            if start == end {
+                return raw_foam[i];
+            }
+            let mut s = 0.0f32;
+            for &nb in &adj.neighbors[start..end] {
+                s += raw_foam[nb as usize];
+            }
+            (0.6 * raw_foam[i] + 0.4 * (s / (end - start) as f32)).clamp(0.0, 1.0)
+        })
+        .collect();
+
     out
+}
+
+/// Backwards-compatible VOF liquid surface reconstruction: calls [`liquid_surface_with`] with 4 Taubin fairing
+/// iterations, no speed volume, and [`LiquidAppearance::Water`].
+pub fn liquid_surface(phi: &VolumeGrid, level: f32, max_tris: usize) -> LiquidMesh {
+    liquid_surface_with(phi, level, max_tris, 4, None, LiquidAppearance::Water)
 }
 
 // ================================================================================================ magnetics
@@ -955,8 +1412,10 @@ pub struct MediumVolume {
 }
 
 /// What the path tracer draws besides the surfaces of a [`super::scene::RenderScene`] (the raster ignores it): one scalar
-/// volume and the liquid surfaces of VOF domains (a dielectric with Beer-Lambert absorption).
-#[derive(Clone, Debug, Default)]
+/// volume and the liquid surfaces of VOF / SPH domains (each [`LiquidMesh`] carries its own [`LiquidAppearance`] preset;
+/// `liquid_ior` / `liquid_absorption` act as fallback or custom override for `Water`, and `liquid_absorption_scale` scales
+/// each dielectric preset's Beer-Lambert absorption).
+#[derive(Clone, Debug)]
 pub struct SceneMedia {
     pub volume: Option<MediumVolume>,
     pub liquids: Vec<LiquidMesh>,
@@ -964,6 +1423,20 @@ pub struct SceneMedia {
     pub liquid_ior: f32,
     /// absorption coefficient of the liquid, linear sRGB primaries [1/m]
     pub liquid_absorption: [f32; 3],
+    /// scalar multiplier on each dielectric liquid preset's Beer-Lambert absorption (default 1.0)
+    pub liquid_absorption_scale: f32,
+}
+
+impl Default for SceneMedia {
+    fn default() -> Self {
+        SceneMedia {
+            volume: None,
+            liquids: Vec::new(),
+            liquid_ior: 0.0,
+            liquid_absorption: [0.0; 3],
+            liquid_absorption_scale: 1.0,
+        }
+    }
 }
 
 /// Absorption coefficient of pure water at the sRGB primaries' dominant wavelengths (about 610 / 550 / 465 nm) [1/m]

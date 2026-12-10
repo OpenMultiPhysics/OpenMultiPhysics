@@ -38,6 +38,57 @@ fn fresnel_schlick(f0: vec3<f32>, c: f32) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
 }
 
+// F82-tint conductor Fresnel (Kutz, Kulla & Conty 2017 / OpenPBR): anchors at mu82 = 1/7 with multiplicative
+// edge tint; reduces identically to Fresnel-Schlick when edge_tint == 1.
+const F82_MU82: f32 = 0.14285714285714285; // 1 / 7
+const F82_INV_DENOM: f32 = 17.651384602194788; // 7^7 / 6^6
+
+fn fresnel_f82(f0: vec3<f32>, tint: vec3<f32>, c: f32) -> vec3<f32> {
+    let fsch = fresnel_schlick(f0, c);
+    if (all(tint >= vec3<f32>(0.999999))) {
+        return fsch;
+    }
+    let cc = clamp(c, 0.0, 1.0);
+    let b = fresnel_schlick(f0, F82_MU82) * (vec3<f32>(1.0) - tint) * F82_INV_DENOM;
+    let m = 1.0 - cc;
+    let m2 = m * m;
+    return max(fsch - b * cc * (m2 * m2 * m2), vec3<f32>(0.0));
+}
+
+fn f82_avg(f0: vec3<f32>, tint: vec3<f32>) -> vec3<f32> {
+    if (all(tint >= vec3<f32>(0.999999))) {
+        return f0;
+    }
+    let b = fresnel_schlick(f0, F82_MU82) * (vec3<f32>(1.0) - tint) * F82_INV_DENOM;
+    return max(f0 - b / 126.0, vec3<f32>(0.0));
+}
+
+// EON energy-conserving rough diffuse BRDF (Portsmouth, Kutz & Hill 2024/2025, JCGT 14(1), Apache-2.0):
+// reduces identically to Lambert (alb * INV_PI) when r <= 0.
+const C1_FON: f32 = 0.287793403; // 0.5 - 2 / (3 * PI)
+const C2_FON: f32 = 0.072493802; // 2 / 3 - 28 / (15 * PI)
+
+fn eon_albedo(mu: f32, r: f32) -> f32 {
+    let mc = 1.0 - clamp(mu, 0.0, 1.0);
+    let g_pi = mc * (0.0571085289 + mc * (0.491881867 + mc * (-0.332181442 + mc * 0.0714429953)));
+    return (1.0 + r * g_pi) / (1.0 + C1_FON * r);
+}
+
+fn diffuse_eon(alb: vec3<f32>, r: f32, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    if (r <= 0.0) {
+        return alb * INV_PI;
+    }
+    let s = wi.x * wo.x + wi.y * wo.y;
+    let s_over_t = select(s, s / max(wi.z, wo.z), s > 0.0);
+    let af = 1.0 / (1.0 + C1_FON * r);
+    let f_ss = af * (1.0 + r * s_over_t);
+    let efo = eon_albedo(wo.z, r);
+    let efi = eon_albedo(wi.z, r);
+    let avg_ef = af * (1.0 + C2_FON * r);
+    let f_ms = ((1.0 - efi) * (1.0 - efo)) / max(1.0 - avg_ef, 1.0e-4);
+    return alb * (INV_PI * (f_ss + f_ms));
+}
+
 // Exact unpolarized Fresnel reflectance of a dielectric interface (ci >= 0, eta = n_transmitted / n_incident).
 fn fresnel_dielectric(ci: f32, eta: f32) -> f32 {
     let st2 = (1.0 - ci * ci) / (eta * eta);
@@ -115,7 +166,7 @@ fn bsdf_eval(m: Mat, alb: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> 
         return vec3<f32>(0.0);
     }
     if (!m.spec) {
-        return alb * INV_PI;
+        return diffuse_eon(alb, m.diffuse_rough, wo, wi);
     }
     let a = alpha_of(m.rough);
     let h = normalize(wo + wi);
@@ -126,20 +177,21 @@ fn bsdf_eval(m: Mat, alb: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> 
         var comp = vec3<f32>(1.0);
         if (!no_comp()) {
             let e1 = e1_of(wo.z, m.rough);
-            comp = vec3<f32>(1.0) + alb * ((1.0 - e1) / e1);
+            comp = vec3<f32>(1.0) + f82_avg(alb, m.edge_tint) * ((1.0 - e1) / e1);
         }
-        f_m = fresnel_schlick(alb, ch) * dv * comp;
+        f_m = fresnel_f82(alb, m.edge_tint, ch) * dv * comp;
     }
     var f_d = vec3<f32>(0.0);
     if (m.metallic < 1.0) {
         let spec = fresnel_schlick(vec3<f32>(0.04), ch) * dv;
+        let diff_base = diffuse_eon(alb, m.diffuse_rough, wo, wi);
         var diffuse: vec3<f32>;
         if (no_comp()) {
-            diffuse = alb * INV_PI * (vec3<f32>(1.0) - fresnel_schlick(vec3<f32>(0.04), ch));
+            diffuse = diff_base * (vec3<f32>(1.0) - fresnel_schlick(vec3<f32>(0.04), ch));
         } else {
             let edo = ed_of(wo.z, m.rough);
             let edi = ed_of(wi.z, m.rough);
-            diffuse = alb * ((1.0 - edo) * (1.0 - edi) / (PI * (1.0 - ebar_of(m.rough))));
+            diffuse = diff_base * ((1.0 - edo) * (1.0 - edi) / (1.0 - ebar_of(m.rough)));
         }
         f_d = spec + diffuse;
     }

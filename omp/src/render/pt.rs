@@ -111,6 +111,9 @@ pub enum TierChoice {
     T2,
 }
 
+/// Error message returned by [`PathTracer::render`] when stopped mid-frame via [`PtOptions::cancel`].
+pub const CANCELLED: &str = "render cancelled";
+
 /// Options of one render.
 #[derive(Clone, Debug)]
 pub struct PtOptions {
@@ -140,11 +143,13 @@ pub struct PtOptions {
     pub shadows: bool,
     /// the environment light is tested for occlusion (off: unoccluded ambient light)
     pub ao: bool,
+    /// optional cancellation flag polled between tile dispatches and samples to stop a frame mid-render
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for PtOptions {
     fn default() -> Self {
-        PtOptions { spp: 16, max_depth: 6, seed: 1, mode: ColorMode::DataFaithful, exposure_ev: 0.0, tile: 256, target_dispatch_ms: 15.0, time_budget_ms: None, jitter: true, compensation: true, tier: TierChoice::Auto, live: false, shadows: true, ao: true }
+        PtOptions { spp: 16, max_depth: 6, seed: 1, mode: ColorMode::DataFaithful, exposure_ev: 0.0, tile: 256, target_dispatch_ms: 15.0, time_budget_ms: None, jitter: true, compensation: true, tier: TierChoice::Auto, live: false, shadows: true, ao: true, cancel: None }
     }
 }
 
@@ -1088,6 +1093,8 @@ impl PathTracer {
             (((tile as f64 * k) as u32) / 8 * 8).clamp(64, tile)
         };
 
+        let is_cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+
         // ---- probe: sample 0 with every tile alone; the slowest one decides the tile size
         let spp = opts.spp.max(1);
         let target = opts.target_dispatch_ms.max(1.0);
@@ -1100,6 +1107,9 @@ impl PathTracer {
             let n = write_slots(tile, 0);
             let mut times = Vec::with_capacity(n as usize);
             for slot in 0..n {
+                if is_cancelled() {
+                    return Err(CANCELLED.to_string());
+                }
                 let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt probe") });
                 encode_tile(&mut enc, slot, tile);
                 let t = Instant::now();
@@ -1128,6 +1138,9 @@ impl PathTracer {
 
         // ---- remaining samples: whole passes, tiles grouped into submissions of about the target time
         while done < spp {
+            if is_cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             if let Some(b) = opts.time_budget_ms
                 && t_all.elapsed().as_secs_f64() * 1e3 > b
             {
@@ -1139,6 +1152,10 @@ impl PathTracer {
             let t = Instant::now();
             let mut slot = 0;
             while slot < ntiles {
+                if is_cancelled() {
+                    rd.wait();
+                    return Err(CANCELLED.to_string());
+                }
                 let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt pass") });
                 for s in slot..(slot + group).min(ntiles) {
                     encode_tile(&mut enc, s, tile);
@@ -1147,6 +1164,9 @@ impl PathTracer {
                 slot += group;
             }
             rd.wait();
+            if is_cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             let ms = t.elapsed().as_secs_f64() * 1e3;
             gpu_ms += ms;
             dispatches += ntiles as u64;

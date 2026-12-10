@@ -89,16 +89,30 @@ pub struct PtMaterial {
     pub uv_mode: u32,
     /// edge of one texture tile of the triplanar projection [m]
     pub uv_scale: f32,
+    /// OpenPBR EON rough diffuse roughness in `[0, 1]` (Portsmouth et al. 2024; 0 = exact Lambert)
+    pub diffuse_roughness: f32,
+    /// OpenPBR F82 grazing edge tint multiplier in `[0, 1]^3` for conductors (`[1.0; 3]` = exact Schlick)
+    pub edge_tint: [f32; 3],
 }
 
 /// `alpha` below which a transmissive material is a smooth (delta) interface.
 pub const SMOOTH_ALPHA: f64 = 2.5e-3;
 
 impl PtMaterial {
-    pub const LAMBERT: PtMaterial = PtMaterial { kind: MaterialKind::Standard, metallic: 0.0, roughness: 1.0, specular: false, ior: 1.5, emission: [0.0; 3], absorption: [0.0; 3], transmission: 0.0, tex: [NONE; 4], uv_mode: 0, uv_scale: 0.0 };
+    pub const LAMBERT: PtMaterial = PtMaterial { kind: MaterialKind::Standard, metallic: 0.0, roughness: 1.0, specular: false, ior: 1.5, emission: [0.0; 3], absorption: [0.0; 3], transmission: 0.0, tex: [NONE; 4], uv_mode: 0, uv_scale: 0.0, diffuse_roughness: 0.0, edge_tint: [1.0; 3] };
     /// Metallic-roughness material with the GGX lobe.
     pub fn pbr(metallic: f32, roughness: f32) -> Self {
         PtMaterial { metallic: metallic.clamp(0.0, 1.0), roughness: roughness.clamp(0.0, 1.0), specular: true, ..Self::LAMBERT }
+    }
+    /// Sets EON diffuse roughness in `[0, 1]`.
+    pub fn with_diffuse_roughness(mut self, r: f32) -> Self {
+        self.diffuse_roughness = if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 };
+        self
+    }
+    /// Sets F82-tint conductor edge tint multiplier in `[0, 1]^3`.
+    pub fn with_edge_tint(mut self, tint: [f32; 3]) -> Self {
+        self.edge_tint = tint.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 });
+        self
     }
     pub fn glass(ior: f32) -> Self {
         PtMaterial { kind: MaterialKind::Glass, ior, ..Self::LAMBERT }
@@ -107,9 +121,24 @@ impl PtMaterial {
     pub fn absorbing_glass(ior: f32, absorption: [f32; 3]) -> Self {
         PtMaterial { kind: MaterialKind::Glass, ior, absorption: absorption.map(|a| a.max(0.0)), ..Self::LAMBERT }
     }
+    /// Pure metallic GGX conductor with perceptual roughness `roughness`.
+    pub fn metal(roughness: f32) -> Self {
+        Self::pbr(1.0, roughness)
+    }
     /// Water at 20 °C: ior 1.333, the absorption of pure water ([`WATER_ABSORPTION`]).
     pub fn water() -> Self {
         Self::absorbing_glass(WATER_IOR, WATER_ABSORPTION)
+    }
+    /// Material for a free-surface [`LiquidAppearance`](crate::cfd::viz::LiquidAppearance) preset:
+    /// glossy metallic GGX conductor for `LiquidMetal`, or smooth absorbing dielectric with physical IOR
+    /// and Beer-Lambert absorption scaled by `absorption_scale` for dielectric liquids.
+    pub fn liquid(style: crate::cfd::viz::LiquidAppearance, absorption_scale: f32) -> Self {
+        if matches!(style, crate::cfd::viz::LiquidAppearance::LiquidMetal) {
+            Self::pbr(style.metallic(), style.roughness())
+        } else {
+            let k = if absorption_scale.is_finite() { absorption_scale.max(0.0) } else { 1.0 };
+            Self::absorbing_glass(style.ior(), style.absorption().map(|a| a * k))
+        }
     }
     pub fn emissive(rgb: [f32; 3]) -> Self {
         PtMaterial { kind: MaterialKind::Emissive, emission: rgb, ..Self::LAMBERT }
@@ -489,7 +518,8 @@ impl PtGeometry {
     }
 
     /// Adds the volume and the liquid surfaces of `m`: the volume with its transfer table, each liquid mesh as triangles of
-    /// an absorbing dielectric (closed meshes, normals out of the liquid, so the side of a hit says inside or outside).
+    /// its optical preset (absorbing dielectric with Beer-Lambert attenuation for dielectric liquids, or glossy metallic GGX
+    /// conductor for `LiquidMetal`; closed meshes with outward normals so hit orientation distinguishes inside and outside).
     pub fn add_media(&mut self, m: &super::volume::SceneMedia) {
         if let Some(v) = &m.volume {
             let mut pv = PtVolume::from_medium(v);
@@ -519,15 +549,38 @@ impl PtGeometry {
             self.volume = Some(pv);
         }
         if m.liquids.iter().any(|l| !l.tris.is_empty()) {
-            let ior = if m.liquid_ior > 1.0 { m.liquid_ior } else { WATER_IOR };
-            let mat = self.add_material(PtMaterial::absorbing_glass(ior, m.liquid_absorption));
+            use crate::cfd::viz::LiquidAppearance;
+            let scale = if m.liquid_absorption_scale.is_finite() && m.liquid_absorption_scale >= 0.0 {
+                m.liquid_absorption_scale
+            } else {
+                1.0
+            };
+            let all_water = m.liquids.iter().filter(|l| !l.tris.is_empty()).all(|l| l.style == LiquidAppearance::Water);
             for l in &m.liquids {
+                if l.tris.is_empty() {
+                    continue;
+                }
+                let (mat_def, rgba) = if l.style == LiquidAppearance::LiquidMetal {
+                    let c = l.style.shallow_rgb().map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    (PtMaterial::pbr(l.style.metallic(), l.style.roughness()), [[c[0], c[1], c[2], 255]; 3])
+                } else if l.style == LiquidAppearance::Water && all_water {
+                    let ior = if m.liquid_ior > 1.0 { m.liquid_ior } else { WATER_IOR };
+                    let absorption = if m.liquid_absorption == WATER_ABSORPTION && (scale - 1.0).abs() > 1e-6 {
+                        WATER_ABSORPTION.map(|a| a * scale)
+                    } else {
+                        m.liquid_absorption
+                    };
+                    (PtMaterial::absorbing_glass(ior, absorption), [[255; 4]; 3])
+                } else {
+                    (PtMaterial::liquid(l.style, scale), [[255; 4]; 3])
+                };
+                let mat = self.add_material(mat_def);
                 for t in &l.tris {
                     let idx = t.map(|i| i as usize);
                     if idx.iter().any(|i| *i >= l.verts.len() || *i >= l.normals.len()) {
                         continue;
                     }
-                    self.tris.push(PtTri { v: idx.map(|i| l.verts[i]), n: idx.map(|i| l.normals[i]), rgba: [[255; 4]; 3], val: [f32::NAN; 3], mat, unlit: false });
+                    self.tris.push(PtTri { v: idx.map(|i| l.verts[i]), n: idx.map(|i| l.normals[i]), rgba, val: [f32::NAN; 3], mat, unlit: false });
                 }
             }
         }
@@ -750,10 +803,37 @@ impl HdriMap {
         (i.min(self.h - 1), j.min(self.w - 1))
     }
 
+    /// Bilinear interpolation at `(u, v)` in `[0, 1]^2` (wrap in `u`, clamp in `v`, texel centers at `(j+0.5)/w, (i+0.5)/h`).
+    pub fn bilerp(&self, u: f64, v: f64) -> [f32; 3] {
+        let (w, h) = (self.w, self.h);
+        let x = (u - u.floor()) * w as f64 - 0.5;
+        let y = (v.clamp(0.0, 1.0) * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+        let j0_raw = x.floor() as isize;
+        let fx = (x - j0_raw as f64) as f32;
+        let j0 = j0_raw.rem_euclid(w as isize) as usize;
+        let j1 = (j0 + 1) % w;
+        let i0 = (y.floor() as usize).min(h - 1);
+        let i1 = (i0 + 1).min(h - 1);
+        let fy = (y - i0 as f64) as f32;
+        let px = |i: usize, j: usize| {
+            let k = 3 * (i * w + j);
+            [self.rgb[k], self.rgb[k + 1], self.rgb[k + 2]]
+        };
+        let (c00, c10, c01, c11) = (px(i0, j0), px(i0, j1), px(i1, j0), px(i1, j1));
+        [0, 1, 2].map(|c| {
+            let a = c00[c] * (1.0 - fx) + c10[c] * fx;
+            let b = c01[c] * (1.0 - fx) + c11[c] * fx;
+            a * (1.0 - fy) + b * fy
+        })
+    }
+
     pub fn radiance(&self, d: [f64; 3]) -> [f32; 3] {
-        let (i, j) = self.texel(d);
-        let k = 3 * (i * self.w + j);
-        [self.rgb[k], self.rgb[k + 1], self.rgb[k + 2]]
+        let theta = d[2].clamp(-1.0, 1.0).acos();
+        let mut phi = d[1].atan2(d[0]);
+        if phi < 0.0 {
+            phi += 2.0 * PI;
+        }
+        self.bilerp(phi / (2.0 * PI), theta / PI)
     }
 
     fn lum_at(&self, i: usize, j: usize) -> f64 {
@@ -761,18 +841,41 @@ impl HdriMap {
         lum([self.rgb[k], self.rgb[k + 1], self.rgb[k + 2]]) as f64
     }
 
-    /// The sampling CDFs: weights `(lum + 1e-3 mean) sin theta` per texel, so that every texel with a non-zero radiance has a
-    /// non-zero density.
+    /// The sampling CDFs: separable 3x3 max-dilated luminance `(lum_max + 1e-3 mean) sin(min(v, 1 - v) pi)` per texel
+    /// so bilinear boundaries near bright spots do not produce fireflies and poles stay symmetric.
     pub fn build_cdf(&self) -> HdriCdf {
         let (w, h) = (self.w, self.h);
-        let mean = (0..h).flat_map(|i| (0..w).map(move |j| (i, j))).map(|(i, j)| self.lum_at(i, j)).sum::<f64>() / (w * h) as f64;
+        let mut raw = vec![0f64; w * h];
+        for i in 0..h {
+            for j in 0..w {
+                raw[i * w + j] = self.lum_at(i, j);
+            }
+        }
+        let mut h_max = vec![0f64; w * h];
+        for i in 0..h {
+            for j in 0..w {
+                let jl = (j + w - 1) % w;
+                let jr = (j + 1) % w;
+                h_max[i * w + j] = raw[i * w + jl].max(raw[i * w + j]).max(raw[i * w + jr]);
+            }
+        }
+        let mut dilated = vec![0f64; w * h];
+        for i in 0..h {
+            let iu = i.saturating_sub(1);
+            let id = (i + 1).min(h - 1);
+            for j in 0..w {
+                dilated[i * w + j] = h_max[iu * w + j].max(h_max[i * w + j]).max(h_max[id * w + j]);
+            }
+        }
+        let mean = dilated.iter().sum::<f64>() / (w * h).max(1) as f64;
         let eps = 1e-3 * mean.max(1e-12);
         let mut row_sums = vec![0f64; h];
         let mut conditional = vec![0f32; h * (w + 1)];
         for i in 0..h {
-            let sin_t = (PI * (i as f64 + 0.5) / h as f64).sin();
+            let v = (i as f64 + 0.5) / h as f64;
+            let sin_t = (v.min(1.0 - v) * PI).sin();
             let mut acc = 0.0;
-            let weights: Vec<f64> = (0..w).map(|j| (self.lum_at(i, j) + eps) * sin_t).collect();
+            let weights: Vec<f64> = (0..w).map(|j| (dilated[i * w + j] + eps) * sin_t).collect();
             let total: f64 = weights.iter().sum();
             row_sums[i] = total;
             for j in 0..w {
@@ -796,7 +899,7 @@ impl HdriMap {
     /// probability).
     pub fn pdf(&self, cdf: &HdriCdf, d: [f64; 3]) -> f64 {
         let theta = d[2].clamp(-1.0, 1.0).acos();
-        let sin_t = theta.sin();
+        let sin_t = (theta.min(PI - theta)).sin();
         if sin_t < 1e-6 {
             return 0.0;
         }
@@ -807,7 +910,7 @@ impl HdriMap {
         (self.w * self.h) as f64 * p_row * p_col / (2.0 * PI * PI * sin_t)
     }
 
-    /// Samples a direction from `u` in [0, 1)^2: returns the direction, the solid-angle density and the radiance.
+    /// Samples a direction from `u` in [0, 1)^2: returns the direction, the solid-angle density and the bilinearly interpolated radiance.
     pub fn sample(&self, cdf: &HdriCdf, u: [f64; 2]) -> ([f64; 3], f64, [f32; 3]) {
         let (w, h) = (self.w, self.h);
         let search = |c: &[f32], u: f64| -> usize {
@@ -829,11 +932,12 @@ impl HdriMap {
         let j = search(row, u[1]);
         let (c0, c1) = (row[j] as f64, row[j + 1] as f64);
         let du = ((u[1] - c0) / (c1 - c0).max(1e-30)).clamp(0.0, 0.999_999_9);
-        let (theta, phi) = (PI * (i as f64 + dv) / h as f64, 2.0 * PI * (j as f64 + du) / w as f64);
-        let dir = [theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos()];
-        let pdf = if theta.sin() < 1e-6 { 0.0 } else { (w * h) as f64 * (m1 - m0) * (c1 - c0) / (2.0 * PI * PI * theta.sin()) };
-        let k = 3 * (i * w + j);
-        (dir, pdf, [self.rgb[k], self.rgb[k + 1], self.rgb[k + 2]])
+        let (uu, vv) = ((j as f64 + du) / w as f64, (i as f64 + dv) / h as f64);
+        let (theta, phi) = (PI * vv, 2.0 * PI * uu);
+        let sin_t = (vv.min(1.0 - vv) * PI).sin();
+        let dir = [sin_t * phi.cos(), sin_t * phi.sin(), theta.cos()];
+        let pdf = if sin_t < 1e-6 { 0.0 } else { (w * h) as f64 * (m1 - m0) * (c1 - c0) / (2.0 * PI * PI * sin_t) };
+        (dir, pdf, self.bilerp(uu, vv))
     }
 
     /// Exact irradiance on the +z plane `E = int L cos(theta) dOmega` per channel, summed texel by texel in closed form (the
@@ -1450,7 +1554,7 @@ pub fn dielectric_tables(roughness: f32, ior: f32) -> Arc<Vec<f32>> {
 ///
 /// Material record: 0 kind, 1 metallic, 2 roughness, 3 specular, 4 ior, 5..7 absorption, 8..10 emission, 11 transmission,
 /// 12..15 texture layers (base color, normal, roughness / metallic, opacity; -1 none), 16 uv mode, 17 uv scale [m], 18 offset of
-/// the dielectric tables (-1: smooth or none); indices are stored as exact floats.
+/// the dielectric tables (-1: smooth or none), 19 diffuse roughness (EON), 20..22 edge tint (F82); indices are stored as exact floats.
 pub fn assemble_data(materials: &[PtMaterial], lut: &[[f32; 3]], tables: &CompTables, env: Option<(&HdriMap, &HdriCdf)>, tex_rec: &[f32]) -> (Vec<f32>, DataLayout) {
     let mut d: Vec<f32> = Vec::new();
     let mut l = DataLayout { mat: 0, ..Default::default() };
@@ -1476,6 +1580,10 @@ pub fn assemble_data(materials: &[PtMaterial], lut: &[[f32; 3]], tables: &CompTa
         r[16] = m.uv_mode as f32;
         r[17] = m.uv_scale;
         r[18] = -1.0;
+        r[19] = m.diffuse_roughness.clamp(0.0, 1.0);
+        r[20] = m.edge_tint[0].clamp(0.0, 1.0);
+        r[21] = m.edge_tint[1].clamp(0.0, 1.0);
+        r[22] = m.edge_tint[2].clamp(0.0, 1.0);
         if m.kind == MaterialKind::Standard && m.transmission > 0.0 && alpha_of(m.roughness as f64) > SMOOTH_ALPHA {
             diel.push((i, dielectric_tables(m.roughness, m.ior)));
         }

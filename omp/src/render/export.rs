@@ -316,9 +316,9 @@ pub struct VolumeSetting {
     pub opacity: f32,
     /// transfer function (None: the default of the quantity)
     pub tf: Option<TransferFunction>,
-    /// liquid surfaces of the VOF domains (None: on)
+    /// liquid surfaces of free-surface VOF / SPH domains (None: on)
     pub liquid: Option<bool>,
-    /// factor on the absorption of water (1: pure water, Pope & Fry 1997)
+    /// multiplier on the liquid's Beer-Lambert absorption (1: physical preset absorption, e.g. pure water Pope & Fry 1997)
     pub liquid_absorption: f32,
     /// the volume also attenuates secondary rays and casts shadows (off: it is seen along camera rays only)
     pub shadows: bool,
@@ -486,7 +486,7 @@ pub struct BackendImage {
 }
 
 /// Which outputs besides the 8-bit image a backend shall make (they cost time and memory, so they are asked for).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StillOutputs {
     /// display-encoded float image (16-bit PNG)
     pub display: bool,
@@ -496,6 +496,8 @@ pub struct StillOutputs {
     pub aux: bool,
     /// denoise the path-traced image with OIDN (the caller has checked that it is available)
     pub oidn: bool,
+    /// optional cancellation flag polled mid-frame to abort a long render promptly
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Float outputs of a still ([`StillOutputs`]); `None` where the backend does not make them.
@@ -599,10 +601,13 @@ impl StillBackend for PtBackend {
         let sc = self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?;
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
         let mode = req.color_mode.unwrap_or(if geom.has_colormapped() { ColorMode::DataFaithful } else { ColorMode::Cinematic });
-        let opts = PtOptions { spp: req.spp.max(1), max_depth: self.depth(req), seed: req.seed, mode, exposure_ev: req.exposure_ev, time_budget_ms: req.time_budget_ms, ..Default::default() };
+        let opts = PtOptions { spp: req.spp.max(1), max_depth: self.depth(req), seed: req.seed, mode, exposure_ev: req.exposure_ev, time_budget_ms: req.time_budget_ms, cancel: want.cancel.clone(), ..Default::default() };
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let r = self.tracer.render(&sc, &camera, &opts)?;
+        if want.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(pt::CANCELLED.to_string());
+        }
         let bgc = [bg.r(), bg.g(), bg.b()];
         let mut extra = StillExtra { scene_referred: true, ..Default::default() };
         // the first-hit images of the path tracer (also the guides of the OIDN filter); the tier is the one that made the image
@@ -711,7 +716,10 @@ impl StillBackend for EnhancedBackend {
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
         let mode = req.color_mode.unwrap_or(if geom.has_colormapped() { ColorMode::DataFaithful } else { ColorMode::Cinematic });
         let max_depth = req.max_depth.unwrap_or(2);
-        let opts = PtOptions { spp: req.spp.max(1), max_depth, seed: req.seed, mode, exposure_ev: req.exposure_ev, ..Default::default() };
+        let opts = PtOptions { spp: req.spp.max(1), max_depth, seed: req.seed, mode, exposure_ev: req.exposure_ev, cancel: want.cancel.clone(), ..Default::default() };
+        if want.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(pt::CANCELLED.to_string());
+        }
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let frame = live::render_denoised(&self.tracer, &self.denoiser, &sc, &camera, &opts, true)?;
@@ -1139,7 +1147,13 @@ fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(us
             }
         },
     };
-    let mut media = SceneMedia { liquid_ior: WATER_IOR, liquid_absorption: WATER_ABSORPTION.map(|a| a * set.liquid_absorption), ..Default::default() };
+    let abs_scale = if set.liquid_absorption.is_finite() { set.liquid_absorption.max(0.0) } else { 1.0 };
+    let mut media = SceneMedia {
+        liquid_ior: WATER_IOR,
+        liquid_absorption: WATER_ABSORPTION.map(|a| a * abs_scale),
+        liquid_absorption_scale: abs_scale,
+        ..Default::default()
+    };
     if let Some((grid, shape)) = picked {
         let mut tf = set.tf.clone().unwrap_or_else(|| TransferFunction::default_for(shape));
         tf.density_scale *= set.opacity;
@@ -1153,13 +1167,31 @@ fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(us
         }
     }
     if set.liquid.unwrap_or(true) {
-        for b in boxes.iter().filter(|b| domains[b.0].free_surface && with_volume(b.0, b.1)) {
-            if let Some(phi) = volume::cfd_fill_fraction(&domains[b.0], b.1) {
-                let m: LiquidMesh = volume::liquid_surface(&phi, 0.5, 2_000_000);
-                if !m.tris.is_empty() {
-                    media.liquids.push(m);
-                }
+        for b in boxes.iter() {
+            let d = &domains[b.0];
+            let has_sph_parts = d.is_sph || d.part_sets.iter().any(|p| p.is_liquid);
+            if !d.free_surface && !has_sph_parts {
+                continue;
             }
+            let m: LiquidMesh = if with_volume(b.0, b.1)
+                && let Some(phi) = volume::cfd_fill_fraction(d, b.1)
+            {
+                let speed = volume::cfd_volume(d, b.1, &CfdQuantity::Speed).ok();
+                volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, speed.as_ref(), d.liquid_style)
+            } else if has_sph_parts
+                && let Some((phi, speed)) = volume::sph_color_field(d, b.1, 96)
+            {
+                volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, Some(&speed), d.liquid_style)
+            } else {
+                continue;
+            };
+            if !m.tris.is_empty() {
+                media.liquids.push(m);
+            }
+        }
+        if let Some(first) = media.liquids.first() {
+            media.liquid_ior = first.style.ior();
+            media.liquid_absorption = first.style.absorption().map(|a| a * abs_scale);
         }
     }
     (media.volume.is_some() || !media.liquids.is_empty()).then_some(media)
@@ -1173,12 +1205,14 @@ fn media_json(m: &SceneMedia) -> serde_json::Value {
             "transfer_function": v.tf, "unit_distance": v.tf.unit_distance_for(&v.grid), "shadows": v.shadows,
         })
     });
+    let liquid_style = m.liquids.first().map(|l| l.style.label());
     serde_json::json!({
         "volume": vol,
         "liquid_surfaces": m.liquids.len(),
         "liquid_triangles": m.liquids.iter().map(|l| l.tris.len()).sum::<usize>(),
         "liquid_ior": m.liquid_ior,
         "liquid_absorption_per_m": m.liquid_absorption,
+        "liquid_style": liquid_style,
     })
 }
 
@@ -1698,6 +1732,17 @@ fn image_file(job: &ExportJob, k: usize) -> PathBuf {
 /// sequence the 8-bit frames for ffmpeg are made in a temporary folder next to the images and removed again. A missing ffmpeg is a
 /// warning, and the images are kept.
 pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&ExportProgress) -> bool) -> Result<ExportReport, String> {
+    run_export_cancellable(src, job, None, progress)
+}
+
+/// As [`run_export`], with an optional `cancel` flag that aborts a long path-traced frame mid-render between tile dispatches.
+pub fn run_export_cancellable(
+    src: &StillSource,
+    job: &ExportJob,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    progress: &mut dyn FnMut(&ExportProgress) -> bool,
+) -> Result<ExportReport, String> {
+    let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     let t_start = Instant::now();
     let frames = job.frames.resolve(src.frame_count())?;
     let count = frames.len();
@@ -1721,7 +1766,7 @@ pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&
     let preset = req.preset;
     let tracing = preset != Preset::Raster;
     // what the format and the options ask of the backend, and what the preset cannot give
-    let mut want = StillOutputs { display: job.format == ImageFormat::Png16, linear: job.format == ImageFormat::Exr, aux: false, oidn: false };
+    let mut want = StillOutputs { display: job.format == ImageFormat::Png16, linear: job.format == ImageFormat::Exr, aux: false, oidn: false, cancel: cancel.clone() };
     let mut aovs = Aovs::default();
     if job.aovs.any() {
         if job.format != ImageFormat::Exr {
@@ -1825,7 +1870,8 @@ pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&
     let mut cancelled = !progress(&state);
     let mut done = 0usize;
     for (k, &i) in frames.iter().enumerate() {
-        if cancelled {
+        if cancelled || is_cancelled() {
+            cancelled = true;
             break;
         }
         let snap = &src.frames[i];
@@ -1833,7 +1879,14 @@ pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&
         let follow = path.follow_name().and_then(|n| follow_pos(src, snap, n));
         let spec = path.spec_at(&ctx, s, snap.t, follow)?;
         let frame_req = StillRequest { frame: Some(i), camera: spec, ..req.clone() };
-        let mut still = render_still_with(backend.as_ref(), src, &frame_req, &want).map_err(|e| format!("frame {i}: {e}"))?;
+        let mut still = match render_still_with(backend.as_ref(), src, &frame_req, &want) {
+            Ok(s) => s,
+            Err(_) if is_cancelled() => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => return Err(format!("frame {i}: {e}")),
+        };
         for w in still.sidecar.warnings.clone() {
             warn(&mut report, w);
         }

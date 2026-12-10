@@ -12,6 +12,27 @@ fn offset_ray(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return select(p_i, p_f, abs(p) < vec3<f32>(1.0 / 32.0));
 }
 
+// Smooth shadow terminator geometric origin offset for curved triangles (Hanika 2021, Ray Tracing Gems II Ch. 4):
+// projects hit point `p` onto each corner's tangent plane and interpolates by barycentrics `b`, clamped so the offset
+// stays strictly on the ray-facing side of the geometric triangle. Returns `p` identically for flat triangles.
+fn shadow_terminator_offset(
+    p: vec3<f32>,
+    v0: vec3<f32>,
+    v1: vec3<f32>,
+    v2: vec3<f32>,
+    n0: vec3<f32>,
+    n1: vec3<f32>,
+    n2: vec3<f32>,
+    b: vec3<f32>,
+    ng: vec3<f32>,
+) -> vec3<f32> {
+    let d0 = select(0.0, min(0.0, dot(n0, p - v0)), dot(n0, ng) > 0.1);
+    let d1 = select(0.0, min(0.0, dot(n1, p - v1)), dot(n1, ng) > 0.1);
+    let d2 = select(0.0, min(0.0, dot(n2, p - v2)), dot(n2, ng) > 0.1);
+    let p_off = p - (b.x * d0 * n0 + b.y * d1 * n1 + b.z * d2 * n2);
+    return select(p, p_off, dot(p_off - p, ng) >= 0.0);
+}
+
 // Finite reciprocal direction: the slab test never sees Inf or NaN (fast-math safe).
 fn safe_inv_dir(d: vec3<f32>) -> vec3<f32> {
     let s = select(vec3<f32>(-1.0), vec3<f32>(1.0), d >= vec3<f32>(0.0));

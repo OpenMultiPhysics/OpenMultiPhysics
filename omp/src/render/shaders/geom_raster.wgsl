@@ -3,10 +3,10 @@
 // segments are projected on the CPU, which is cheap, and drawn as impostors by the same shaders as the 3D viewer
 // (app/view3d_gpu.rs): screen-space quads ray-traced per pixel, antialiased capsules, reversed depth `near / z`.
 //
-// Shading of a triangle is the one of project.rs (`shade_k`, `shade_mat`) evaluated per vertex; the colormap of a field
-// value is looked up per pixel from a 256-entry table. The color of a pixel is
-// `base * kk + spec * ((1 - m) + m * (0.35 + 0.65 * base))` with the terms interpolated: for a diffuse surface `spec` is
-// 0 and this is `base * kk`.
+// Triangle normals and camera-space view positions are interpolated to the fragment stage and shaded per pixel in linear
+// space: standard materials use 3-point studio + hemisphere/softbox IBL + GGX specular with Wrensch Minimal AgX highlight
+// roll-off; colormapped scalar fields use neutral achromatic linear shading with sRGB OETF to preserve legend fidelity;
+// unlit surfaces pass through unchanged.
 
 struct U {
     size: vec2<f32>,       // view size (pixels)
@@ -26,6 +26,160 @@ struct U {
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<uniform> lut: array<vec4<f32>, 256>;
+
+const INV_PI: f32 = 0.318309886;
+
+// AgX view transform (Sobotka's AgX, minimal polynomial fit of "Minimal AgX" by Benjamin Wrensch,
+// MIT License, Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch), see THIRD_PARTY_NOTICES.md; Rec. 2020 variant).
+const AGX_SRGB_TO_2020 = mat3x3<f32>(
+    vec3<f32>(0.6274039, 0.06909729, 0.01639144),
+    vec3<f32>(0.32928304, 0.9195404, 0.08801331),
+    vec3<f32>(0.04331307, 0.011362316, 0.89559525),
+);
+const AGX_2020_TO_SRGB = mat3x3<f32>(
+    vec3<f32>(1.660491, -0.12455047, -0.018150763),
+    vec3<f32>(-0.5876411, 1.1328999, -0.1005789),
+    vec3<f32>(-0.07284986, -0.008349423, 1.1187297),
+);
+const AGX_INSET = mat3x3<f32>(
+    vec3<f32>(0.85662715, 0.13731897, 0.11189821),
+    vec3<f32>(0.09512124, 0.76124197, 0.07679942),
+    vec3<f32>(0.048251606, 0.10143904, 0.8113024),
+);
+const AGX_OUTSET = mat3x3<f32>(
+    vec3<f32>(1.1271006, -0.14132977, -0.14132977),
+    vec3<f32>(-0.11060664, 1.1578237, -0.11060664),
+    vec3<f32>(-0.01649394, -0.01649394, 1.2519364),
+);
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x / 12.92;
+    let hi = pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+fn srgb_oetf(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+fn agx_tonemap(lin: vec3<f32>, expo: f32) -> vec3<f32> {
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var c = AGX_INSET * (AGX_SRGB_TO_2020 * max(lin * expo, vec3<f32>(0.0)));
+    c = clamp((log2(max(c, vec3<f32>(1.0e-10))) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
+    let c2 = c * c;
+    let c4 = c2 * c2;
+    c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - vec3<f32>(0.00232);
+    c = pow(max(AGX_OUTSET * c, vec3<f32>(0.0)), vec3<f32>(2.2));
+    return srgb_oetf(AGX_2020_TO_SRGB * c);
+}
+
+fn eval_ggx_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    ndotv: f32,
+    diff_albedo: vec3<f32>,
+    f0: vec3<f32>,
+    a2: f32,
+    radiance: vec3<f32>,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let hv = v + l;
+    let h_len2 = dot(hv, hv);
+    if (h_len2 < 1.0e-12) {
+        return diff_albedo * INV_PI * radiance * ndotl;
+    }
+    let h = hv * inverseSqrt(h_len2);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    let d_denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d = a2 * INV_PI / max(d_denom * d_denom, 1.0e-12);
+
+    let gv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    let gl = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    let vis = 0.5 / max(gv + gl, 1.0e-5);
+
+    let om = 1.0 - vdoth;
+    let om2 = om * om;
+    let f = f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
+
+    let kd = vec3<f32>(1.0) - f;
+    return (kd * diff_albedo * INV_PI + d * vis * f) * radiance * ndotl;
+}
+
+// Per-pixel linear studio PBR shading (3-point + hemisphere/softbox IBL + GGX) with AgX highlight roll-off.
+fn shade_studio_pbr(base_srgb: vec3<f32>, n_in: vec3<f32>, v: vec3<f32>, metallic: f32, roughness: f32) -> vec3<f32> {
+    let albedo = srgb_to_linear(base_srgb);
+    let m = clamp(metallic, 0.0, 1.0);
+    let r = clamp(roughness, 0.08, 1.0);
+    let a = r * r;
+    let a2 = a * a;
+
+    var n = n_in;
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    let ndotv = max(dot(n, v), 1.0e-4);
+    let diff_albedo = albedo * (1.0 - m);
+    let f0 = mix(vec3<f32>(0.04), albedo, m);
+
+    let l_key = u.light.xyz * inverseSqrt(max(dot(u.light.xyz, u.light.xyz), 1.0e-12));
+    let l_fill = normalize(vec3<f32>(0.72, -0.12, -0.68));
+    let l_rim = normalize(vec3<f32>(0.42, 0.68, 0.60));
+
+    var lin = eval_ggx_light(n, v, l_key, ndotv, diff_albedo, f0, a2, vec3<f32>(2.15, 2.06, 1.94));
+    lin += eval_ggx_light(n, v, l_fill, ndotv, diff_albedo, f0, a2, vec3<f32>(0.58, 0.65, 0.78));
+    lin += eval_ggx_light(n, v, l_rim, ndotv, diff_albedo, f0, a2, vec3<f32>(0.75, 0.80, 0.90));
+
+    // Diffuse hemisphere IBL (cool studio sky + warm neutral ground)
+    let hemi_t = 0.5 * n.y + 0.5;
+    let om_v = 1.0 - ndotv;
+    let om_v2 = om_v * om_v;
+    let f_env = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * (om_v2 * om_v2 * om_v);
+    lin += (vec3<f32>(1.0) - f_env) * diff_albedo * mix(vec3<f32>(0.18, 0.17, 0.16), vec3<f32>(0.42, 0.46, 0.54), hemi_t);
+
+    // Analytical studio softbox environment reflection along R = reflect(-V, N)
+    let refl = reflect(-v, n);
+    let env_t = smoothstep(-0.35 - 0.55 * r, 0.45 + 0.45 * r, refl.y);
+    var env_col = mix(vec3<f32>(0.14, 0.14, 0.15), vec3<f32>(0.62, 0.68, 0.78), env_t);
+    let box1 = normalize(vec3<f32>(-0.28, 0.84, -0.46));
+    let box2 = normalize(vec3<f32>(0.72, 0.36, -0.20));
+    let lobe1 = pow(max(dot(refl, box1), 0.0), mix(22.0, 2.2, r));
+    let lobe2 = pow(max(dot(refl, box2), 0.0), mix(14.0, 2.0, r));
+    env_col += vec3<f32>(0.90, 0.89, 0.86) * lobe1 * mix(1.0, 0.30, r);
+    env_col += vec3<f32>(0.42, 0.48, 0.58) * lobe2 * mix(1.0, 0.32, r);
+    lin += env_col * f_env * mix(1.0, 0.45, r * r);
+
+    return agx_tonemap(lin, 1.15);
+}
+
+// Data-faithful neutral linear shading for colormapped scalar fields: preserves hue, chroma and legend calibration.
+fn shade_colormap_linear(base_srgb: vec3<f32>, n_in: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let albedo = srgb_to_linear(base_srgb);
+    var n = n_in;
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    let l_key = u.light.xyz * inverseSqrt(max(dot(u.light.xyz, u.light.xyz), 1.0e-12));
+    let l_fill = normalize(vec3<f32>(0.72, -0.12, -0.68));
+    let ndotl_k = max(dot(n, l_key), 0.0);
+    let ndotl_f = max(dot(n, l_fill), 0.0);
+    let hemi = 0.34 + 0.14 * (0.5 * n.y + 0.5);
+    let diff = hemi + 0.58 * ndotl_k + 0.14 * ndotl_f;
+    let hv = v + l_key;
+    let h = hv * inverseSqrt(max(dot(hv, hv), 1.0e-12));
+    let spec = 0.045 * pow(max(dot(n, h), 0.0), 32.0) * ndotl_k;
+    return srgb_oetf(albedo * diff + vec3<f32>(spec));
+}
 
 fn ndc(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(p.x / u.size.x * 2.0 - 1.0, 1.0 - p.y / u.size.y * 2.0);
@@ -49,34 +203,15 @@ struct TriOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) base: vec4<f32>,
     @location(1) val: f32,
-    @location(2) shade: vec3<f32>,
-    @location(3) z: f32,
-    @location(4) @interpolate(flat) id: u32,
-    @location(5) @interpolate(flat) cm: u32,
+    @location(2) nc: vec3<f32>,
+    @location(3) view_pos: vec3<f32>,
+    @location(4) mat: vec2<f32>,
+    @location(5) @interpolate(flat) id: u32,
+    @location(6) @interpolate(flat) flags: u32, // bit 0: shaded, bit 1: colormapped
 };
 
 fn finite_f(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
-}
-
-// (k, spec, metallic): the factors of a vertex color. `mat.x < 0` is the plain diffuse look of `shade_k` in project.rs.
-fn shade_terms(n: vec3<f32>, mat: vec2<f32>, shaded: bool) -> vec3<f32> {
-    if (!shaded) {
-        return vec3<f32>(1.0, 0.0, 0.0);
-    }
-    let nn = n * inverseSqrt(max(dot(n, n), 1e-30));
-    let d = abs(dot(nn, u.light.xyz));
-    if (mat.x < 0.0) {
-        return vec3<f32>(0.32 + 0.6 * d + 0.12 * pow(d, 24.0), 0.0, 0.0);
-    }
-    let m = clamp(mat.x, 0.0, 1.0);
-    let r = clamp(mat.y, 0.04, 1.0);
-    let gloss = 1.0 - r;
-    let e = 4.0 + 96.0 * gloss * gloss;
-    let spec = (0.04 + 0.52 * pow(gloss, 1.4)) * (0.55 + 0.45 * m) * pow(d, e);
-    let amb = 0.28 - 0.10 * m;
-    let diff = (0.64 - 0.14 * m) * d + 0.12 * m * d * d;
-    return vec3<f32>(amb + diff, spec, m);
 }
 
 fn lut_color(t_in: f32) -> vec3<f32> {
@@ -104,21 +239,34 @@ fn tri_vs(
         o.pos = vec4<f32>((2.0 * u.center.x / u.size.x - 1.0) * c.z + 2.0 * u.focal * c.x / u.size.x, (1.0 - 2.0 * u.center.y / u.size.y) * c.z + 2.0 * u.focal * c.y / u.size.y, u.near, c.z);
     }
     let nc = vec3<f32>(dot(n, u.axr.xyz), dot(n, u.axu.xyz), dot(n, u.axf.xyz));
+    let is_cm = finite_f(val);
     o.base = color;
-    o.val = select(0.0, val, finite_f(val));
-    o.shade = shade_terms(nc, mat, (flags & 1u) != 0u);
-    o.z = c.z;
+    o.val = select(0.0, val, is_cm);
+    o.nc = nc;
+    o.view_pos = c;
+    o.mat = mat;
     o.id = id;
-    o.cm = select(0u, 1u, finite_f(val));
+    o.flags = (flags & 1u) | select(0u, 2u, is_cm);
     return o;
 }
 
 fn tri_color(i: TriOut) -> vec3<f32> {
-    var base = i.base.rgb;
-    if (i.cm != 0u) {
-        base = lut_color(i.val);
+    let shaded = (i.flags & 1u) != 0u;
+    let is_cm = (i.flags & 2u) != 0u;
+    let base = select(i.base.rgb, lut_color(i.val), is_cm);
+    let n2 = dot(i.nc, i.nc);
+    if (!shaded || n2 < 1.0e-12) {
+        return clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    return clamp(base * i.shade.x + i.shade.y * ((1.0 - i.shade.z) + i.shade.z * (0.35 + 0.65 * base)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let n = i.nc * inverseSqrt(n2);
+    let vp2 = dot(i.view_pos, i.view_pos);
+    let v = select(-i.view_pos * inverseSqrt(max(vp2, 1.0e-12)), vec3<f32>(0.0, 0.0, -1.0), u.ortho_scale > 0.0);
+    if (is_cm) {
+        return shade_colormap_linear(base, n, v);
+    }
+    let metallic = select(clamp(i.mat.x, 0.0, 1.0), 0.0, i.mat.x < 0.0);
+    let roughness = select(clamp(i.mat.y, 0.08, 1.0), 0.48, i.mat.x < 0.0);
+    return shade_studio_pbr(base, n, v, metallic, roughness);
 }
 
 @fragment
@@ -134,7 +282,7 @@ fn tri_a_fs(i: TriOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn tri_id_fs(i: TriOut) -> @location(0) vec2<u32> {
-    return vec2<u32>(i.id, bitcast<u32>(i.z));
+    return vec2<u32>(i.id, bitcast<u32>(i.view_pos.z));
 }
 
 // ---- spheres: screen-space quads, ray-traced per pixel
@@ -207,12 +355,13 @@ fn sph_fs(i: SphOut) -> SphFrag {
     if (h.w <= 0.0) {
         discard;
     }
-    let n = h.xyz;
-    let odd = ((dot(n, i.ax) < 0.0) != (dot(n, i.ay) < 0.0)) != (dot(n, i.az) < 0.0);
-    let d = min(abs(dot(n, u.light.xyz)) / i.c.w, 1.0);
-    let lum = 0.32 + 0.6 * d + 0.12 * pow(d, 24.0);
+    let n_raw = h.xyz;
+    let odd = ((dot(n_raw, i.ax) < 0.0) != (dot(n_raw, i.ay) < 0.0)) != (dot(n_raw, i.az) < 0.0);
+    let n = n_raw * inverseSqrt(max(dot(n_raw, n_raw), 1.0e-12));
+    let rv = vec3<f32>(i.ray.x, i.ray.y, 1.0);
+    let v = select(-rv * inverseSqrt(dot(rv, rv)), vec3<f32>(0.0, 0.0, -1.0), u.ortho_scale > 0.0);
     var o: SphFrag;
-    o.color = vec4<f32>(select(i.col0, i.col1, odd) * lum, 1.0);
+    o.color = vec4<f32>(shade_studio_pbr(select(i.col0, i.col1, odd), n, v, 0.0, 0.42), 1.0);
     o.depth = z_to_depth(h.w);
     return o;
 }

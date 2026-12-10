@@ -13,6 +13,8 @@ struct Mat {
     uv_mode: u32,     // 0 mesh UVs else triplanar, 1 triplanar, 2 mesh UVs only
     uv_scale: f32,    // edge of one triplanar tile [m]
     dtab: i32,        // offset of the dielectric albedo tables in data (-1: none)
+    diffuse_rough: f32, // EON rough diffuse roughness in [0, 1] (0: exact Lambert)
+    edge_tint: vec3<f32>, // F82-tint conductor edge multiplier in [0, 1]^3 (1: exact Schlick)
 }
 
 fn mat_load(id: u32) -> Mat {
@@ -22,6 +24,7 @@ fn mat_load(id: u32) -> Mat {
     let m2 = dat4(base + 8u);
     let m3 = dat4(base + 12u);
     let m4 = dat4(base + 16u);
+    let m5 = dat4(base + 20u);
     var m: Mat;
     m.kind = u32(m0.x + 0.5);
     m.metallic = m0.y;
@@ -34,6 +37,8 @@ fn mat_load(id: u32) -> Mat {
     m.uv_mode = u32(max(m4.x, 0.0) + 0.5);
     m.uv_scale = max(m4.y, 1.0e-9);
     m.dtab = i32(floor(m4.z + 0.5));
+    m.diffuse_rough = clamp(m4.w, 0.0, 1.0);
+    m.edge_tint = clamp(m5.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
     return m;
 }
 
@@ -53,6 +58,7 @@ fn cmap_lookup(u: f32) -> vec3<f32> {
 
 struct Surf {
     p: vec3<f32>,
+    p_shadow: vec3<f32>, // terminator-offset origin for shadow rays (equals p for flat/analytic surfaces)
     ng: vec3<f32>,      // geometric normal, on the side of the incoming ray
     ns: vec3<f32>,      // shading normal, same side
     front: bool,        // the ray arrives from the side the (outward) normal points to
@@ -233,12 +239,26 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         s.p = h.b.x * tr.v0 + h.b.y * tr.v1 + h.b.z * tr.v2;
         var ngr = cross(tr.v1 - tr.v0, tr.v2 - tr.v0);
         ngr = ngr / max(length(ngr), 1e-30);
-        var nsr = h.b.x * bitcast<vec3<f32>>(a0.xyz) + h.b.y * bitcast<vec3<f32>>(a1.xyz) + h.b.z * bitcast<vec3<f32>>(a2.xyz);
+        let raw0 = bitcast<vec3<f32>>(a0.xyz);
+        let raw1 = bitcast<vec3<f32>>(a1.xyz);
+        let raw2 = bitcast<vec3<f32>>(a2.xyz);
+        var nsr = h.b.x * raw0 + h.b.y * raw1 + h.b.z * raw2;
         let nl = length(nsr);
         nsr = select(ngr, nsr / max(nl, 1e-30), nl > 1e-6);
         s.front = dot(d, nsr) < 0.0;
         s.ng = select(-ngr, ngr, dot(ngr, d) < 0.0);
-        s.ns = select(-nsr, nsr, dot(nsr, s.ng) >= 0.0);
+        let flip_n = select(-1.0, 1.0, dot(nsr, s.ng) >= 0.0);
+        s.ns = flip_n * nsr;
+        s.p_shadow = s.p;
+        if (dot(s.ns, s.ng) < 0.9999) {
+            let l0 = length(raw0);
+            let l1 = length(raw1);
+            let l2 = length(raw2);
+            let n0 = select(s.ng, flip_n * (raw0 / max(l0, 1e-30)), l0 > 1e-6);
+            let n1 = select(s.ng, flip_n * (raw1 / max(l1, 1e-30)), l1 > 1e-6);
+            let n2 = select(s.ng, flip_n * (raw2 / max(l2, 1e-30)), l2 > 1e-6);
+            s.p_shadow = shadow_terminator_offset(s.p, tr.v0, tr.v1, tr.v2, n0, n1, n2, h.b, s.ng);
+        }
         let pmeta = pk.w;
         mat_id = pmeta & 0xffffu;
         s.cmap = ((pmeta >> 16u) & 1u) != 0u;
@@ -291,6 +311,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         let pk = vattr[F.roots2.z + h.prim]; // u32 words (rgba0, rgba1, material) of the sphere
         let nout = normalize(o + h.t * d - cr.xyz);
         s.p = cr.xyz + nout * cr.w; // projected back onto the sphere
+        s.p_shadow = s.p;
         s.front = dot(d, nout) < 0.0;
         s.ng = select(-nout, nout, s.front);
         s.ns = s.ng;
@@ -319,6 +340,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         // the ground plane: grey Lambert (pt_main.wgsl, intersect_all)
         s.p = o + h.t * d;
         s.p.z = F.stage.y;
+        s.p_shadow = s.p;
         s.front = d.z < 0.0;
         s.ng = vec3<f32>(0.0, 0.0, select(-1.0, 1.0, d.z < 0.0));
         s.ns = s.ng;
@@ -336,6 +358,8 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         m.uv_mode = 0u;
         m.uv_scale = 1.0;
         m.dtab = -1;
+        m.diffuse_rough = 0.0;
+        m.edge_tint = vec3<f32>(1.0);
         s.mat = m;
         s.mat_id = 0xffffu;
         return s;
@@ -349,6 +373,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         let ba = pb.xyz - pa.xyz;
         let k = clamp(dot(p0 - pa.xyz, ba) / max(dot(ba, ba), 1e-30), 0.0, 1.0);
         s.p = pa.xyz + k * ba + nout * pa.w;
+        s.p_shadow = s.p;
         s.front = dot(d, nout) < 0.0;
         s.ng = select(-nout, nout, s.front);
         s.ns = s.ng;

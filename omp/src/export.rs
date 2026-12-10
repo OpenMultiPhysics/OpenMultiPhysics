@@ -2969,22 +2969,27 @@ pub fn export_glb(
     })
 }
 
-/// Writes a self-contained offline WebGL2 HTML 3D viewer embedding the case's `.glb` scene.
+/// Writes an interactive Three.js + MuTracer (or offline WebGL2) HTML 3D results viewer for one case.
 pub fn export_html3d(
     path: &Path,
     title: &str,
     results: &[CaseResult],
     case: Option<usize>,
-    opts: &crate::gltf_export::GlbOptions,
+    opts: &crate::html3d::Html3dOptions,
 ) -> Result<ExportSummary, String> {
     let r = select_case(results, case)?;
-    let bytes = crate::gltf_export::export_html3d_file(path, title, r, opts)?;
+    let bytes = crate::html3d::export_html3d_file(path, title, r, opts)?;
+    let label = match opts.mode {
+        crate::html3d::HtmlViewerMode::Interactive => "Interactive Three.js + MuTracer HTML 3D viewer",
+        crate::html3d::HtmlViewerMode::RayTraced => "Ray-traced MuTracer HTML 3D viewer",
+        crate::html3d::HtmlViewerMode::Offline => "Offline WebGL2 HTML 3D viewer",
+    };
     Ok(ExportSummary {
         path: path.to_path_buf(),
         format: ExportFormat::Html3d,
         bytes,
         records: 1,
-        note: format!("Self-contained WebGL2 HTML 3D viewer ({bytes} bytes)"),
+        note: format!("{label} ({bytes} bytes)"),
         extra_files: vec![],
     })
 }
@@ -3048,7 +3053,9 @@ mod tests {
             pde_fields: vec![],
             mag: None,
             mag_3d: None,
+            sensor_raw: vec![],
             audit: None,
+            topopt: None,
         }
     }
 

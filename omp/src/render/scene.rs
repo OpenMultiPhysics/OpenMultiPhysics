@@ -10,11 +10,12 @@
 //! culling of bodies outside the view, spheres that reach the near plane drawn as triangles); with it off, the scene is
 //! complete and independent of the camera except for the light that follows it.
 
-use super::project::{Cam, NEAR};
+use super::project::{Cam, NEAR, Scene, Tri};
 use crate::assemble::{Anchor, LinkStyle, NodeSrc, TriSurf, Visual, qrot};
 use crate::run::Snapshot;
 use ecolor::Color32;
 use eframe::egui::Stroke;
+use emath::Pos2;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -788,6 +789,8 @@ pub struct SceneOpts<'a> {
     pub surfaces: &'a [SurfaceSet],
     /// smooth-shaded surfaces: vertices, triangles, per-vertex colors and normals
     pub meshes: &'a [MeshSet],
+    /// free-surface translucent liquids (VOF LBM and SPH), rendered with physical optical shading
+    pub liquids: &'a [LiquidSurfaceSet],
     /// 3D line segments (outlines)
     pub lines3d: &'a [([f64; 3], [f64; 3], Color32)],
     /// 3D polylines with a width: points, color, width px
@@ -812,6 +815,58 @@ pub type SurfaceSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool);
 /// Smooth-shaded surface of [`SceneOpts::meshes`].
 pub type MeshSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, Vec<[f64; 3]>);
 
+/// Smooth free-surface liquid mesh with optical appearance and optional field-color tinting.
+#[derive(Clone, Debug)]
+pub struct LiquidSurfaceSet {
+    pub verts: Vec<[f64; 3]>,
+    pub tris: Vec<[u32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    /// optional per-vertex crest / splash foam factor in [0, 1]
+    pub foam: Vec<f32>,
+    /// optional per-vertex colormap tint when field-colored liquid mode is active
+    pub field_colors: Vec<Color32>,
+    pub style: crate::cfd::viz::LiquidAppearance,
+    /// user opacity multiplier (default 1.0)
+    pub opacity: f32,
+    /// crest / splash foam intensity in [0, 1] (default 0.7)
+    pub foam_strength: f32,
+    /// blend between pure optical liquid (0) and field colormap with Fresnel/specular sheen (1)
+    pub field_blend: f32,
+}
+
+impl Default for LiquidSurfaceSet {
+    fn default() -> Self {
+        Self {
+            verts: Vec::new(),
+            tris: Vec::new(),
+            normals: Vec::new(),
+            foam: Vec::new(),
+            field_colors: Vec::new(),
+            style: crate::cfd::viz::LiquidAppearance::Water,
+            opacity: 1.0,
+            foam_strength: 0.7,
+            field_blend: 0.0,
+        }
+    }
+}
+
+/// Projected translucent liquid triangle for per-pixel GPU liquid shading or CPU software shading.
+#[derive(Clone, Copy, Debug)]
+pub struct LiquidTri {
+    pub p: [Pos2; 3],
+    pub d: [f32; 3],
+    pub cam_p: [[f32; 3]; 3],
+    pub cam_n: [[f32; 3]; 3],
+    /// per-vertex shallow / field-blended sRGB (0..1) and crest/splash foam (0..1)
+    pub shallow_foam: [[f32; 4]; 3],
+    /// deep bulk sRGB (0..1) and base alpha * opacity (0..1)
+    pub deep_alpha: [f32; 4],
+    /// foam highlight sRGB (0..1) and field_blend (0..1)
+    pub foam_col: [f32; 4],
+    /// [ior, roughness, metallic, foam_strength]
+    pub optical: [f32; 4],
+}
+
 impl<'a> SceneOpts<'a> {
     /// Default options for the model state `reference` (the undeformed state): no field coloring, ground and glyphs on,
     /// light theme, nothing extra.
@@ -835,6 +890,7 @@ impl<'a> SceneOpts<'a> {
             bounds: None,
             surfaces: &[],
             meshes: &[],
+            liquids: &[],
             lines3d: &[],
             polylines: &[],
             dots: &[],
@@ -1126,6 +1182,14 @@ impl SceneCache {
 
 const HL_COL: Color32 = Color32::from_rgb(255, 210, 60);
 
+/// Scales RGB channels in sRGB space by `k` while keeping alpha unchanged.
+/// Unlike `Color32::gamma_multiply`, this preserves opacity on opaque surfaces.
+fn shade_rgb(c: Color32, k: f32) -> Color32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let s = |u: u8| ((u as f32 * k).round().clamp(0.0, 255.0)) as u8;
+    Color32::from_rgba_unmultiplied(s(r), s(g), s(b), a)
+}
+
 /// Geometric mean of the positive extents of a 3D box (handles thin/2D/1D shapes gracefully).
 fn box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
     let mut prod = 1.0;
@@ -1380,7 +1444,7 @@ impl<'a> Ctx<'a> {
                             sc.quad(fa[0], fa[1], fa[2], fa[3], col);
                         }
                     }
-                    1 | 5 if col.a() == 255 && sc.sphere(center, dims[0].max(1e-9), q, [col, col.gamma_multiply(0.82)]) => {}
+                    1 | 5 if col.a() == 255 && sc.sphere(center, dims[0].max(1e-9), q, [col, shade_rgb(col, 0.82)]) => {}
                     1 | 3 | 5 => {
                         let s = if *shape == 3 { *dims } else { [dims[0].max(1e-9); 3] };
                         let nu = facets(px, 4, 12, 40);
@@ -1402,7 +1466,7 @@ impl<'a> Ctx<'a> {
                         for i in 0..nu {
                             for j in 0..nv {
                                 // soft octant bands show the rotation without faceting
-                                let c2 = if (i * 4 / nu + j * 2 / nv) % 2 == 0 { col } else { col.gamma_multiply(0.82) };
+                                let c2 = if (i * 4 / nu + j * 2 / nv) % 2 == 0 { col } else { shade_rgb(col, 0.82) };
                                 sc.quad_smooth([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)], c2);
                             }
                         }
@@ -1426,7 +1490,7 @@ impl<'a> Ctx<'a> {
                             qrot(q, map([th.cos(), th.sin(), 0.0]))
                         };
                         for i in 0..ns {
-                            let c2 = if (i * 8 / ns) % 2 == 0 { col } else { col.gamma_multiply(0.85) };
+                            let c2 = if (i * 8 / ns) % 2 == 0 { col } else { shade_rgb(col, 0.85) };
                             sc.quad_smooth([pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)], c2);
                             sc.tri(w(map([0.0, 0.0, h])), pt(i, h), pt(i + 1, h), c2, true);
                             sc.tri(w(map([0.0, 0.0, -h])), pt(i + 1, -h), pt(i, -h), c2, true);
@@ -2886,5 +2950,365 @@ fn append_mag3d(
     }
     sc.blend = false;
     Some((field.label(), lo, hi))
+}
+
+/// Projects free-surface liquid meshes into screen-space [`LiquidTri`] primitives with near-plane clipping
+/// and frustum culling, ready for per-pixel GPU liquid shading or CPU software shading.
+pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri> {
+    let mut out = Vec::new();
+    for ls in liquids {
+        if ls.tris.is_empty() || ls.verts.is_empty() {
+            continue;
+        }
+        let style = ls.style;
+        let base_sh = style.shallow_rgb();
+        let deep = style.deep_rgb();
+        let foam_rgb = style.foam_rgb();
+        let base_alpha = (style.base_alpha() * ls.opacity).clamp(0.05, 0.98);
+        let field_blend = ls.field_blend.clamp(0.0, 1.0);
+        let has_field = field_blend > 1e-4 && ls.field_colors.len() == ls.verts.len();
+        let has_nrm = ls.normals.len() == ls.verts.len();
+        let has_foam = ls.foam.len() == ls.verts.len();
+        let deep_alpha = [deep[0], deep[1], deep[2], base_alpha];
+        let foam_col = [foam_rgb[0], foam_rgb[1], foam_rgb[2], field_blend];
+        let optical = [style.ior(), style.roughness(), style.metallic(), ls.foam_strength.clamp(0.0, 1.0)];
+
+        let project_one = |t: &[u32; 3], dst: &mut Vec<LiquidTri>| {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= ls.verts.len() || i1 >= ls.verts.len() || i2 >= ls.verts.len() {
+                return;
+            }
+            let w = [ls.verts[i0], ls.verts[i1], ls.verts[i2]];
+            let fnrm = cross(sub(w[1], w[0]), sub(w[2], w[0]));
+            let fn_len2 = dot(fnrm, fnrm);
+            if fn_len2 < 1e-24 {
+                return;
+            }
+            let f_unit = scale(fnrm, 1.0 / fn_len2.sqrt());
+            let idxs = [i0, i1, i2];
+            let to_cam_p = |p: [f64; 3]| {
+                let d = sub(p, cam.eye);
+                [dot(d, cam.r), dot(d, cam.u), dot(d, cam.f)]
+            };
+            let to_cam_v = |v: [f64; 3]| [dot(v, cam.r), dot(v, cam.u), dot(v, cam.f)];
+            let cp = w.map(to_cam_p);
+            if cp.iter().all(|p| p[2] < NEAR) {
+                return;
+            }
+            let cn = idxs.map(|idx| {
+                let wn = if has_nrm {
+                    let n = ls.normals[idx];
+                    let v = [n[0] as f64, n[1] as f64, n[2] as f64];
+                    let l2 = dot(v, v);
+                    if l2 > 1e-12 { scale(v, 1.0 / l2.sqrt()) } else { f_unit }
+                } else {
+                    f_unit
+                };
+                to_cam_v(wn)
+            });
+            let sf = idxs.map(|idx| {
+                let rgb = if has_field {
+                    let [cr, cg, cb, _] = ls.field_colors[idx].to_srgba_unmultiplied();
+                    let fc = [cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0];
+                    [0, 1, 2].map(|c| base_sh[c] * (1.0 - field_blend) + fc[c] * field_blend)
+                } else {
+                    base_sh
+                };
+                let fm = if has_foam { ls.foam[idx].clamp(0.0, 1.0) } else { 0.0 };
+                [rgb[0], rgb[1], rgb[2], fm]
+            });
+
+            let proj_pt = |p: [f64; 3]| -> Pos2 {
+                if cam.ortho {
+                    Pos2::new((cam.c.x as f64 + p[0] * cam.ortho_scale) as f32, (cam.c.y as f64 - p[1] * cam.ortho_scale) as f32)
+                } else {
+                    Pos2::new((cam.c.x as f64 + p[0] / p[2] * cam.focal) as f32, (cam.c.y as f64 - p[1] / p[2] * cam.focal) as f32)
+                }
+            };
+            let mut emit = |tp: [[f64; 3]; 3], tn: [[f64; 3]; 3], tsf: [[f32; 4]; 3]| {
+                let sp = tp.map(proj_pt);
+                if !sp.iter().all(|q| q.x.is_finite() && q.y.is_finite()) {
+                    return;
+                }
+                let min_x = sp[0].x.min(sp[1].x).min(sp[2].x);
+                let max_x = sp[0].x.max(sp[1].x).max(sp[2].x);
+                let min_y = sp[0].y.min(sp[1].y).min(sp[2].y);
+                let max_y = sp[0].y.max(sp[1].y).max(sp[2].y);
+                if max_x < cam.view.min.x || min_x > cam.view.max.x || max_y < cam.view.min.y || min_y > cam.view.max.y {
+                    return;
+                }
+                dst.push(LiquidTri {
+                    p: sp,
+                    d: tp.map(|q| (q[2] as f32).max(1e-6)),
+                    cam_p: tp.map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]),
+                    cam_n: tn.map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]),
+                    shallow_foam: tsf,
+                    deep_alpha,
+                    foam_col,
+                    optical,
+                });
+            };
+
+            if cp.iter().all(|p| p[2] >= NEAR) {
+                emit(cp, cn, sf);
+            } else {
+                // Sutherland-Hodgman clip against z = NEAR in camera space
+                let mut poly: [([f64; 3], [f64; 3], [f32; 4]); 4] = [([0.0; 3], [0.0; 3], [0.0; 4]); 4];
+                let mut n_poly = 0usize;
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    let (zi, zj) = (cp[i][2], cp[j][2]);
+                    if zi >= NEAR && n_poly < 4 {
+                        poly[n_poly] = (cp[i], cn[i], sf[i]);
+                        n_poly += 1;
+                    }
+                    if (zi >= NEAR) != (zj >= NEAR) && n_poly < 4 {
+                        let t = (NEAR - zi) / (zj - zi);
+                        let tf = t as f32;
+                        let p = [0, 1, 2].map(|k| cp[i][k] + t * (cp[j][k] - cp[i][k]));
+                        let n = [0, 1, 2].map(|k| cn[i][k] + t * (cn[j][k] - cn[i][k]));
+                        let c = [0, 1, 2, 3].map(|k| sf[i][k] + tf * (sf[j][k] - sf[i][k]));
+                        poly[n_poly] = (p, n, c);
+                        n_poly += 1;
+                    }
+                }
+                for k in 1..n_poly.saturating_sub(1) {
+                    emit([poly[0].0, poly[k].0, poly[k + 1].0], [poly[0].1, poly[k].1, poly[k + 1].1], [poly[0].2, poly[k].2, poly[k + 1].2]);
+                }
+            }
+        };
+
+        if ls.tris.len() <= 2048 {
+            out.reserve(ls.tris.len());
+            for t in &ls.tris {
+                project_one(t, &mut out);
+            }
+        } else {
+            let parts: Vec<Vec<LiquidTri>> = ls
+                .tris
+                .par_chunks(4096)
+                .map(|chunk| {
+                    let mut loc = Vec::with_capacity(chunk.len());
+                    for t in chunk {
+                        project_one(t, &mut loc);
+                    }
+                    loc
+                })
+                .collect();
+            out.reserve(parts.iter().map(Vec::len).sum());
+            for p in parts {
+                out.extend(p);
+            }
+        }
     }
+    out
+}
+
+#[inline]
+fn liq_srgb_to_linear(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| {
+        let x = v.clamp(0.0, 1.0);
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    })
+}
+
+#[inline]
+fn liq_srgb_oetf(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| {
+        let x = v.clamp(0.0, 1.0);
+        if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    })
+}
+
+#[inline]
+fn liq_mat3_mul(cols: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        cols[0][0] * v[0] + cols[1][0] * v[1] + cols[2][0] * v[2],
+        cols[0][1] * v[0] + cols[1][1] * v[1] + cols[2][1] * v[2],
+        cols[0][2] * v[0] + cols[1][2] * v[1] + cols[2][2] * v[2],
+    ]
+}
+
+fn liq_agx_tonemap(lin: [f32; 3], expo: f32) -> [f32; 3] {
+    const SRGB_TO_2020: [[f32; 3]; 3] = [[0.6274039, 0.06909729, 0.01639144], [0.32928304, 0.9195404, 0.08801331], [0.04331307, 0.011362316, 0.89559525]];
+    const TO_SRGB: [[f32; 3]; 3] = [[1.660491, -0.12455047, -0.018150763], [-0.5876411, 1.1328999, -0.1005789], [-0.07284986, -0.008349423, 1.1187297]];
+    const INSET: [[f32; 3]; 3] = [[0.85662715, 0.13731897, 0.11189821], [0.09512124, 0.76124197, 0.07679942], [0.048251606, 0.10143904, 0.8113024]];
+    const OUTSET: [[f32; 3]; 3] = [[1.1271006, -0.14132977, -0.14132977], [-0.11060664, 1.1578237, -0.11060664], [-0.01649394, -0.01649394, 1.2519364]];
+    let scaled = lin.map(|x| (x * expo).max(0.0));
+    let mut c = liq_mat3_mul(INSET, liq_mat3_mul(SRGB_TO_2020, scaled));
+    for x in &mut c {
+        let u = ((x.max(1e-10).log2() + 12.47393) / (4.026069 + 12.47393)).clamp(0.0, 1.0);
+        let u2 = u * u;
+        let u4 = u2 * u2;
+        *x = 15.5 * u4 * u2 - 40.14 * u4 * u + 31.96 * u4 - 6.868 * u2 * u + 0.4298 * u2 + 0.1191 * u - 0.00232;
+    }
+    let out = liq_mat3_mul(OUTSET, c).map(|x| x.max(0.0).powf(2.2));
+    liq_srgb_oetf(liq_mat3_mul(TO_SRGB, out))
+}
+
+#[inline]
+fn dot3f(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn norm3f(a: [f32; 3]) -> [f32; 3] {
+    let l = dot3f(a, a).sqrt().max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+fn eval_ggx_spec_cpu(n: [f32; 3], v: [f32; 3], l: [f32; 3], ndotv: f32, f0: [f32; 3], a2: f32, rad: [f32; 3]) -> [f32; 3] {
+    let ndotl = dot3f(n, l).max(0.0);
+    if ndotl <= 0.0 {
+        return [0.0; 3];
+    }
+    let hv = [v[0] + l[0], v[1] + l[1], v[2] + l[2]];
+    let hl2 = dot3f(hv, hv);
+    if hl2 < 1e-12 {
+        return [0.0; 3];
+    }
+    let inv = 1.0 / hl2.sqrt();
+    let h = [hv[0] * inv, hv[1] * inv, hv[2] * inv];
+    let ndoth = dot3f(n, h).max(0.0);
+    let vdoth = dot3f(v, h).max(0.0);
+    let dd = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d = a2 * std::f32::consts::FRAC_1_PI / (dd * dd).max(1e-12);
+    let gv = ndotl * (ndotv * ndotv * (1.0 - a2) + a2).sqrt();
+    let gl = ndotv * (ndotl * ndotl * (1.0 - a2) + a2).sqrt();
+    let vis = 0.5 / (gv + gl).max(1e-5);
+    let om = 1.0 - vdoth;
+    let om5 = om * om * om * om * om;
+    [0, 1, 2].map(|c| {
+        let f = f0[c] + (1.0 - f0[c]) * om5;
+        d * vis * f * rad[c] * ndotl
+    })
+}
+
+fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf: [f32; 4], deep_alpha: [f32; 4], foam_col: [f32; 4], optical: [f32; 4], l_key: [f32; 3], ortho: bool) -> Color32 {
+    let v = if ortho { [0.0, 0.0, -1.0] } else { norm3f([-cam_p[0], -cam_p[1], -cam_p[2]]) };
+    let mut n = norm3f(cam_n);
+    let facing = dot3f(n, v);
+    let back_face = facing < 0.0;
+    if back_face {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    let ndotv = facing.abs().clamp(1e-4, 1.0);
+    let ior = optical[0].max(1.02);
+    let base_rough = optical[1].clamp(0.03, 0.95);
+    let metallic = optical[2].clamp(0.0, 1.0);
+    let foam = (sf[3] * optical[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let field_blend = foam_col[3].clamp(0.0, 1.0);
+
+    let r0_s = (ior - 1.0) / (ior + 1.0);
+    let f0_diel = r0_s * r0_s;
+    let shallow_lin = liq_srgb_to_linear([sf[0], sf[1], sf[2]]);
+    let deep_base = liq_srgb_to_linear([deep_alpha[0], deep_alpha[1], deep_alpha[2]]);
+    let deep_lin = [0, 1, 2].map(|c| deep_base[c] * (1.0 - field_blend) + shallow_lin[c] * 0.45 * field_blend);
+    let foam_lin = liq_srgb_to_linear([foam_col[0], foam_col[1], foam_col[2]]);
+
+    let f0 = [0, 1, 2].map(|c| f0_diel * (1.0 - metallic) + shallow_lin[c] * metallic);
+    let om = 1.0 - ndotv;
+    let om5 = om * om * om * om * om;
+    let fresnel_vec = [0, 1, 2].map(|c| f0[c] + (1.0 - f0[c]) * om5);
+    let fresnel = (f0_diel + (1.0 - f0_diel) * om5).clamp(0.0, 1.0);
+
+    let depth_t = ndotv.powf(0.72);
+    let body_blend = depth_t * (1.0 - 0.65 * foam);
+    let body_col = [0, 1, 2].map(|c| shallow_lin[c] * (1.0 - body_blend) + deep_lin[c] * body_blend);
+
+    let r_eff = base_rough * (1.0 - foam) + 0.58 * foam;
+    let a = (r_eff * r_eff).max(0.0025);
+    let a2 = a * a;
+    let diff_albedo = [0, 1, 2].map(|c| body_col[c] * (1.0 - metallic) * (1.0 - foam) + foam_lin[c] * foam);
+
+    let l_fill = norm3f([0.72, -0.12, -0.68]);
+    let l_rim = norm3f([0.42, 0.68, 0.60]);
+    let wrap_key = ((dot3f(n, l_key) + 0.45) / 1.45).clamp(0.0, 1.0);
+    let sss_back = dot3f([-l_key[0], -l_key[1], -l_key[2]], v).clamp(0.0, 1.0).powi(3) * (1.0 - ndotv) * (1.0 - metallic) * (1.0 - foam);
+    let hemi_t = 0.5 * n[1] + 0.5;
+    let amb_lo = [0.24f32, 0.28, 0.34];
+    let amb_hi = [0.58f32, 0.66, 0.78];
+    let key_diff = [1.35f32, 1.32, 1.28];
+    let mut lin = [0, 1, 2].map(|c| {
+        let amb = amb_lo[c] * (1.0 - hemi_t) + amb_hi[c] * hemi_t;
+        let kd = 1.0 - fresnel_vec[c] * (1.0 - foam);
+        kd * (diff_albedo[c] * (amb + key_diff[c] * wrap_key * std::f32::consts::FRAC_1_PI) + shallow_lin[c] * (0.42 * sss_back + 0.16 * (1.0 - depth_t) * (1.0 - metallic)))
+    });
+
+    let back_weight = if back_face { 0.55 } else { 1.0 };
+    let spec_k = eval_ggx_spec_cpu(n, v, l_key, ndotv, f0, a2, [2.35, 2.28, 2.18]);
+    let spec_f = eval_ggx_spec_cpu(n, v, l_fill, ndotv, f0, a2, [0.65, 0.72, 0.85]);
+    let spec_r = eval_ggx_spec_cpu(n, v, l_rim, ndotv, f0, a2, [0.85, 0.90, 1.00]);
+    let spec_sum = [0, 1, 2].map(|c| (spec_k[c] + spec_f[c] + spec_r[c]) * (1.0 - 0.82 * foam) * back_weight);
+    for c in 0..3 {
+        lin[c] += spec_sum[c];
+    }
+
+    // Studio sky dome + softbox reflections
+    let rv = 2.0 * dot3f(n, v);
+    let refl = [rv * n[0] - v[0], rv * n[1] - v[1], rv * n[2] - v[2]];
+    let horizon = (-refl[1].abs() * 5.0).exp();
+    let e0 = -0.22 - 0.40 * r_eff;
+    let e1 = 0.42 + 0.35 * r_eff;
+    let st = ((refl[1] - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
+    let sky_t = st * st * (3.0 - 2.0 * st);
+    let box1 = norm3f([-0.28, 0.84, -0.46]);
+    let box2 = norm3f([0.72, 0.36, -0.20]);
+    let box3 = norm3f([0.15, 0.55, 0.82]);
+    let lobe1 = dot3f(refl, box1).max(0.0).powf(64.0 * (1.0 - r_eff) + 3.0 * r_eff) * (1.0 - 0.75 * r_eff);
+    let lobe2 = dot3f(refl, box2).max(0.0).powf(36.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
+    let lobe3 = dot3f(refl, box3).max(0.0).powf(24.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
+    let sky_lo = [0.10f32, 0.14, 0.19];
+    let sky_hi = [0.68f32, 0.79, 0.94];
+    let hor_c = [0.24f32, 0.28, 0.34];
+    let b1_c = [1.45f32, 1.44, 1.40];
+    let b2_c = [0.62f32, 0.72, 0.86];
+    let b3_c = [0.45f32, 0.52, 0.64];
+    let refl_scale = (1.0 - 0.78 * foam) * back_weight;
+    let ndotl_fill = dot3f(n, l_fill).max(0.0);
+    let ndotl_rim = dot3f(n, l_rim).max(0.0);
+    let fill_c = [0.58f32, 0.65, 0.78];
+    let rim_c = [0.75f32, 0.80, 0.90];
+    for c in 0..3 {
+        let env = sky_lo[c] * (1.0 - sky_t) + sky_hi[c] * sky_t + hor_c[c] * horizon * (1.0 - 0.5 * r_eff) + b1_c[c] * lobe1 + b2_c[c] * lobe2 + b3_c[c] * lobe3;
+        lin[c] += env * fresnel_vec[c] * refl_scale;
+        lin[c] += foam * foam_lin[c] * std::f32::consts::FRAC_1_PI * (fill_c[c] * ndotl_fill + rim_c[c] * ndotl_rim);
+    }
+
+    let srgb = liq_agx_tonemap(lin, 1.15);
+    let base_a = deep_alpha[3].clamp(0.05, 0.98);
+    let fresnel_a = base_a + (0.94 - base_a) * (fresnel * 0.85);
+    let alpha = (fresnel_a * (1.0 - foam) + 0.96 * foam).clamp(0.05, 0.98);
+    let spec_lum = ((0.2126 * spec_sum[0] + 0.7152 * spec_sum[1] + 0.0722 * spec_sum[2]) * 0.45).clamp(0.0, 0.45);
+    let out_a = (alpha + spec_lum * (1.0 - alpha)).clamp(0.05, 0.98);
+    Color32::from_rgba_unmultiplied(
+        (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (out_a * 255.0).round() as u8,
+    )
+}
+
+/// Appends physically-shaded translucent liquid triangles (sorted back-to-front) to `sc.tris` for the CPU software rasterizer.
+pub fn append_liquid_cpu_tris(sc: &mut Scene<'_>, liquids: &[LiquidSurfaceSet], cam: &Cam) {
+    if liquids.is_empty() {
+        return;
+    }
+    let mut ltris = project_liquids(liquids, cam);
+    if ltris.is_empty() {
+        return;
+    }
+    ltris.sort_by(|a, b| (b.d[0] + b.d[1] + b.d[2]).total_cmp(&(a.d[0] + a.d[1] + a.d[2])));
+    let l_key = norm3f([dot(cam.r, sc.light) as f32, dot(cam.u, sc.light) as f32, dot(cam.f, sc.light) as f32]);
+    let ortho = cam.ortho;
+    let shaded: Vec<Tri> = ltris
+        .par_iter()
+        .map(|lt| {
+            let colors = [0, 1, 2].map(|k| shade_liquid_vertex_cpu(lt.cam_p[k], lt.cam_n[k], lt.shallow_foam[k], lt.deep_alpha, lt.foam_col, lt.optical, l_key, ortho));
+            Tri { p: lt.p, d: lt.d, colors, comp: u32::MAX, blend: true }
+        })
+        .collect();
+    sc.tris.extend(shaded);
+}
+
 

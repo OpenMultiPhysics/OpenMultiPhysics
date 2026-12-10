@@ -1,4 +1,4 @@
-//! E7a G5 / G2: non-conformal 3D field mapping (supermesh, consistent, RBF), field calculator,
+//! Non-conformal 3D field mapping (supermesh, consistent, RBF), field calculator,
 //! Q / lambda-2 vortex identification, probes, clip planes and case differences.
 
 mod case_diff_identical_and_mapped;

@@ -201,7 +201,7 @@ fn traced_size(w: u32, h: u32, scale: f32) -> (u32, u32) {
 
 // ------------------------------------------------------------------------------------------------ blit pipelines
 
-/// Copies a source (the denoiser's result buffer or the raster's color texture) to the output texture, bilinearly resampled.
+/// Copies a source (the denoiser's result buffer or the raster's color texture) to the output texture, with exact 1:1 copy or edge-adaptive Lanczos2 upscaling.
 struct BlitPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::RenderPipeline,

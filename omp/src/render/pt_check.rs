@@ -268,7 +268,7 @@ fn furnace(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         rows.push(row);
         Ok(())
     };
-    run("lambert", PtMaterial::LAMBERT, 6, true, 1.0, 0.01, json!({}))?;
+    run("lambert", PtMaterial::LAMBERT, 6, true, 1.0, 2e-3, json!({}))?;
     for (alpha, ebar_table) in table {
         let r = alpha.sqrt() as f32;
         let ebar_cpu = pt_scene::mean_albedo(alpha, None, 192, 96);
@@ -338,17 +338,19 @@ fn lambert(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             let r = pt.render(&sc, &cam, &opts(spp, 4, 1))?;
             let m = mean_hit(&r);
             let k = sc.light.k_exp as f64;
-            // a plane under a cone: the cosine-weighted mean of the cone differs from cos(theta) at the 1e-5 level for the
-            // 0.27 deg cone, at 80 deg a few 1e-4
+            // Delta sun is strictly zero-variance; 0.27 deg sun cone has exact mean bias -h/2 = -5.6e-6
+            // and 6-sigma SE < 4.5e-4 even at theta = 80 deg (quick 32x32x32 samples), so 2e-3 bounds both.
             let expect = k * rho / PI * e * th.cos();
             let err = rel(m[1], expect);
-            let ok = err.abs() <= 0.01;
+            let tol = 2e-3;
+            let ok = err.abs() <= tol;
             pass &= ok;
-            rows.push(json!({"sun": kind, "theta_deg": theta_deg, "k_exp": k, "expected": expect, "mean": m, "rel_error": err, "pass": ok}));
+            rows.push(json!({"sun": kind, "theta_deg": theta_deg, "k_exp": k, "expected": expect, "mean": m, "rel_error": err, "tolerance": tol, "pass": ok}));
         }
     }
     // both lights at once (each sampled at every vertex): sun at 30 deg plus a uniform environment L, whose irradiance on the
     // open plane is pi L: L_out = k rho / pi (E cos(theta) + pi L)
+    // Uniform environment has zero variance on a flat Lambert plane; 0.27 deg sun cone at 30 deg has 6-sigma SE < 4e-5 -> 2e-3.
     {
         let (th, l_env) = (30f64.to_radians(), 0.4f32);
         let light = PtLighting { sun: Some(SunLight { dir: [th.sin(), 0.0, th.cos()], irradiance: e, radius: pt_scene::SUN_RADIUS, color: [1.0; 3] }), env: Environment::Uniform([l_env; 3]), stage: Stage::default() };
@@ -360,9 +362,10 @@ fn lambert(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         let k = sc.light.k_exp as f64;
         let expect = k * rho / PI * (e * th.cos() + PI * l_env as f64);
         let err = rel(m[1], expect);
-        let ok = err.abs() <= 0.01;
+        let tol = 2e-3;
+        let ok = err.abs() <= tol;
         pass &= ok;
-        rows.push(json!({"sun": "sun cone + uniform environment", "theta_deg": 30.0, "env_radiance": l_env, "k_exp": k, "expected": expect, "mean": m, "rel_error": err, "pass": ok}));
+        rows.push(json!({"sun": "sun cone + uniform environment", "theta_deg": 30.0, "env_radiance": l_env, "k_exp": k, "expected": expect, "mean": m, "rel_error": err, "tolerance": tol, "pass": ok}));
     }
     Ok(json!({"pass": pass, "spp": spp, "albedo_linear": rho, "irradiance": e, "cases": rows}))
 }
@@ -1860,10 +1863,11 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
                     }
                 }
             }
+            // Flat Lambert plane in uniform white environment with shader-side srgb_to_linear: zero variance -> f32 precision (2e-3)
             let need = if label.contains("no texture") { 1 } else { 16 };
-            let ok = tiles >= need && worst <= 0.03;
+            let ok = tiles >= need && worst <= 2e-3;
             ok_all &= ok;
-            rows.push(json!({"case": label, "tiles_checked": tiles, "max_rel_error": worst, "tolerance": 0.03, "pass": ok}));
+            rows.push(json!({"case": label, "tiles_checked": tiles, "max_rel_error": worst, "tolerance": 2e-3, "pass": ok}));
         }
         pass &= ok_all;
         out.insert("texture_lookup".into(), json!({"pass": ok_all, "spp": spp, "texture": [n, n], "cases": rows}));

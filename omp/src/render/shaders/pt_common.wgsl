@@ -103,7 +103,7 @@ struct Tri {
 @group(0) @binding(14) var tex_layers: texture_2d_array<f32>;
 @group(0) @binding(15) var tex_samp: sampler;
 
-// ---------------------------------------------------------------------------------------------------- RNG
+// ---------------------------------------------------------------------------------------------------- RNG / QMC
 
 // PCG4D hash (Jarzynski & Olano 2020).
 fn pcg4d(v_in: vec4<u32>) -> vec4<u32> {
@@ -119,10 +119,83 @@ fn u01(x: u32) -> f32 {
     return f32(x >> 8u) * 5.9604645e-8;
 }
 
-// Four uniforms of one pixel, sample and dimension block; independent of tiling and dispatch order.
+// Bit-reversed 4D Sobol direction vectors for dimensions 1, 2, 3 (Joe & Kuo 2008 `new-joe-kuo-6.21201`);
+// dimension 0 is the Van der Corput sequence whose bit-reversed direction matrix is the identity.
+var<private> SOBOL_REV: array<vec3<u32>, 32> = array<vec3<u32>, 32>(
+    vec3<u32>(0x00000001u, 0x00000001u, 0x00000001u),
+    vec3<u32>(0x00000003u, 0x00000003u, 0x00000003u),
+    vec3<u32>(0x00000005u, 0x00000006u, 0x00000004u),
+    vec3<u32>(0x0000000fu, 0x00000009u, 0x0000000au),
+    vec3<u32>(0x00000011u, 0x00000017u, 0x0000001fu),
+    vec3<u32>(0x00000033u, 0x0000003au, 0x0000002eu),
+    vec3<u32>(0x00000055u, 0x00000071u, 0x00000045u),
+    vec3<u32>(0x000000ffu, 0x000000a3u, 0x000000c9u),
+    vec3<u32>(0x00000101u, 0x00000116u, 0x0000011bu),
+    vec3<u32>(0x00000303u, 0x00000339u, 0x000002a4u),
+    vec3<u32>(0x00000505u, 0x00000677u, 0x0000079au),
+    vec3<u32>(0x00000f0fu, 0x000009aau, 0x00000b67u),
+    vec3<u32>(0x00001111u, 0x00001601u, 0x0000101eu),
+    vec3<u32>(0x00003333u, 0x00003903u, 0x0000302du),
+    vec3<u32>(0x00005555u, 0x00007706u, 0x00004041u),
+    vec3<u32>(0x0000ffffu, 0x0000aa09u, 0x0000a0c3u),
+    vec3<u32>(0x00010001u, 0x00010117u, 0x0001f104u),
+    vec3<u32>(0x00030003u, 0x0003033au, 0x0002e28au),
+    vec3<u32>(0x00050005u, 0x00060671u, 0x000457dfu),
+    vec3<u32>(0x000f000fu, 0x000909a3u, 0x000c9baeu),
+    vec3<u32>(0x00110011u, 0x00171616u, 0x0011a105u),
+    vec3<u32>(0x00330033u, 0x003a3939u, 0x002a7289u),
+    vec3<u32>(0x00550055u, 0x00717777u, 0x0079e7dbu),
+    vec3<u32>(0x00ff00ffu, 0x00a3aaaau, 0x00b6dba4u),
+    vec3<u32>(0x01010101u, 0x01170001u, 0x0100011au),
+    vec3<u32>(0x03030303u, 0x033a0003u, 0x030002a7u),
+    vec3<u32>(0x05050505u, 0x06710006u, 0x0400079eu),
+    vec3<u32>(0x0f0f0f0fu, 0x09a30009u, 0x0a000b6du),
+    vec3<u32>(0x11111111u, 0x16160017u, 0x1f001001u),
+    vec3<u32>(0x33333333u, 0x3939003au, 0x2e003003u),
+    vec3<u32>(0x55555555u, 0x77770071u, 0x45004004u),
+    vec3<u32>(0xffffffffu, 0xaaaa00a3u, 0xc900a00au),
+);
+
+// Laine-Karras base-2 nested permutation hash (Burley 2020, "Practical Hash-based Owen Scrambling", JCGT 9(4)).
+fn laine_karras_u32(x_in: u32, seed: u32) -> u32 {
+    var x = x_in + seed;
+    x = x ^ (x * 0x6c50b47cu);
+    x = x ^ (x * 0xb82f1e52u);
+    x = x ^ (x * 0xc7afe638u);
+    x = x ^ (x * 0x8d22f6e6u);
+    return x;
+}
+
+fn laine_karras_vec4(x_in: vec4<u32>, seed: vec4<u32>) -> vec4<u32> {
+    var x = x_in + seed;
+    x = x ^ (x * 0x6c50b47cu);
+    x = x ^ (x * 0xb82f1e52u);
+    x = x ^ (x * 0xc7afe638u);
+    x = x ^ (x * 0x8d22f6e6u);
+    return x;
+}
+
+// Four stratified Owen-scrambled 4D Sobol uniforms of one pixel, sample and dimension block; independent of tiling and dispatch order.
 fn rand4(px: vec2<u32>, sample_index: u32, dim: u32, seed: u32) -> vec4<f32> {
-    let h = pcg4d(vec4<u32>(px.x, px.y, sample_index, dim ^ (seed * 0x9E3779B9u)));
-    return vec4<f32>(u01(h.x), u01(h.y), u01(h.z), u01(h.w));
+    let h = pcg4d(vec4<u32>(px.x, px.y, dim, seed));
+    let shuf_seed = h.x ^ h.y ^ h.z ^ h.w;
+    let idx = reverseBits(laine_karras_u32(reverseBits(sample_index), shuf_seed));
+    var xr = vec4<u32>(idx, 0u, 0u, 0u);
+    var tmp = idx;
+    var bit = 0u;
+    loop {
+        if (tmp == 0u) {
+            break;
+        }
+        if ((tmp & 1u) != 0u) {
+            let v = SOBOL_REV[bit];
+            xr = vec4<u32>(xr.x, xr.y ^ v.x, xr.z ^ v.y, xr.w ^ v.z);
+        }
+        tmp = tmp >> 1u;
+        bit += 1u;
+    }
+    let scr = reverseBits(laine_karras_vec4(xr, h));
+    return vec4<f32>(u01(scr.x), u01(scr.y), u01(scr.z), u01(scr.w));
 }
 
 // ---------------------------------------------------------------------------------------------------- helpers

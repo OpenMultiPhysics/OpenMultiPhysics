@@ -1,7 +1,7 @@
 // Real-time denoiser: a temporal exponential moving average with reverse reprojection (Nehab, Sander, Lawrence, Tatarchuk
-// & Isidoro 2007) followed by the edge-avoiding a-trous wavelet filter (Dammertz, Sewtz, Hanika & Lensch 2010) with fixed
-// color, normal and position edge-stopping weights. Shared declarations of the three kernels in denoise_temporal.wgsl,
-// denoise_atrous.wgsl and denoise_final.wgsl (the files are concatenated, there is no import in WGSL).
+// & Isidoro 2007) followed by the edge-avoiding a-trous wavelet filter (Dammertz, Sewtz, Hanika & Lensch 2010) with
+// intra-frame spatial variance-guided color stopping (Rousselle, Manzi & Zwicker 2013), normal and position edge-stopping
+// weights. Shared declarations of the three kernels in denoise_temporal.wgsl, denoise_atrous.wgsl and denoise_final.wgsl.
 //
 // The shading S is filtered, never the albedo: S = L / albedo per channel, or for a data-faithful colormapped surface the
 // scalar lum(L) / lum(albedo) (L = albedo * S exactly there), so the legend colors and their band edges stay exact and a field
@@ -44,18 +44,22 @@ fn flag(f: u32) -> bool {
     return (pa.dims.w & f) != 0u;
 }
 
+// Floor for per-channel albedo demodulation on non-colormapped surfaces: bounds specular/indirect noise amplification on dark or
+// saturated materials while keeping `remod(demod(l, alb, 0.0), alb, 0.0) == l` exact (including pure-black glossy surfaces).
+const DEMOD_FLOOR: f32 = 0.04;
+
 fn demod(l: vec3<f32>, alb: vec3<f32>, scalar: f32) -> vec3<f32> {
     if (scalar > 0.5) {
         return vec3<f32>(lum(l) / max(lum(alb), 1.0e-3));
     }
-    return l / max(alb, vec3<f32>(1.0e-3));
+    return l / max(alb, vec3<f32>(DEMOD_FLOOR));
 }
 
 fn remod(s: vec3<f32>, alb: vec3<f32>, scalar: f32) -> vec3<f32> {
     if (scalar > 0.5) {
         return alb * s.x;
     }
-    return alb * s;
+    return max(alb, vec3<f32>(DEMOD_FLOOR)) * s;
 }
 
 fn depth_of(cam: Cam, p: vec3<f32>) -> f32 {

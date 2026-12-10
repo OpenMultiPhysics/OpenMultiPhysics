@@ -18,9 +18,15 @@ fn mapped_temperatures_and_thermal_loads() {
     assert!(d.n_struct_nodes > d.n_thermal_nodes);
     assert!(rel(d.mean_t_l2, d.mean_t_thermal) < 1e-12, "L2 mean {} vs {}", d.mean_t_l2, d.mean_t_thermal);
     assert!(rel(d.mean_t_lumped, d.mean_t_thermal) < 1e-12, "lumped mean {}", d.mean_t_lumped);
-    assert!((d.mean_t_thermal - 363.333).abs() < 0.5, "mean T {}", d.mean_t_thermal);
+    // Continuous mean is 350 + q·L²/(12·k) = 363.3333 K; on the 8-cell P1 thermal mesh (h = 0.025 m,
+    // |T''| = q/k = 4000 K/m²), piecewise-linear interpolation shifts the discrete mean by
+    // -|T''|·h²/12 = -0.2083 K to 363.125 K (exact value on the jittered mesh: 363.1233 K).
+    let mean_cont = 350.0 + 2.0e5 * 0.2_f64.powi(2) / (12.0 * 50.0);
+    let mean_p1 = mean_cont - (2.0e5 / 50.0) * (0.2 / 8.0_f64).powi(2) / 12.0;
+    assert!((d.mean_t_thermal - mean_p1).abs() < 0.01, "P1 thermal mean {} vs {mean_p1}", d.mean_t_thermal);
+    assert!((d.mean_t_thermal - mean_cont).abs() < 0.25, "continuous mean {} vs {mean_cont}", d.mean_t_thermal);
     assert!(d.max_err_consistent_linear < 1e-10, "linear field {:e}", d.max_err_consistent_linear);
-    assert!(d.max_err_consistent > 1e-6 && d.max_err_consistent < 1.0, "quadratic field {:e}", d.max_err_consistent);
+    assert!(d.max_err_consistent > 1e-6 && d.max_err_consistent < 0.4, "quadratic field {:e}", d.max_err_consistent);
     assert!(d.load_max > 0.0 && d.load_sum < 1e-6 * d.load_max, "load sum {:e} (max {:e})", d.load_sum, d.load_max);
     let want = 12.0e-6 * (363.333 - 293.15) * 0.2;
     assert!(rel(d.free_elongation, want) < 0.01, "free elongation {} vs {want}", d.free_elongation);

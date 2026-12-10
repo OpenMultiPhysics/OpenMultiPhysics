@@ -5,12 +5,10 @@
 //! output, material appearances and environments) are tested by the files named after them; the `gpu_*` tests of the
 //! materials and the EXR layers read one cached report of `render-check` (see `util::gpu_check_cached`).
 //!
-//! Most tests need no graphics adapter. The `gpu_*` tests call the checks of `omp-cli render-check` and skip, with a
-//! printed note, when no adapter is available (set `OMP_RENDER_REQUIRE_GPU=1` to make that an error). Images and check
-//! reports go to `target/tmp/render/`.
-//!
-//! Open items (ignored tests with their reference, to be filled in when the code exists): tier T1 against T2, and mesh shaders
-//! against compute geometry.
+//! Most tests need no graphics adapter. The `gpu_*`, `tier_agreement_t1_vs_t2`, and
+//! `mesh_shader_vs_compute_geometry` tests call the GPU checks and skip, with a printed note, when
+//! no usable adapter or optional feature is available (set `OMP_RENDER_REQUIRE_GPU=1` to make that
+//! an error). Images and check reports go to `target/tmp/render/`.
 
 #[path = "../common/mod.rs"]
 mod common;

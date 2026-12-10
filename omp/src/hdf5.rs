@@ -382,11 +382,13 @@ fn encode_object_header_v1(messages: &[(u16, u8, Vec<u8>)]) -> Result<Vec<u8>, S
     }
     let mut body = Vec::new();
     for (msg_type, flags, payload) in messages {
-        if payload.len() > u16::MAX as usize {
+        // HDF5 Object Header v1 requires message sizes and payloads aligned to 8-byte boundaries.
+        let aligned_len = round_up_8(payload.len());
+        if aligned_len > u16::MAX as usize {
             return Err(format!("HDF5 header message 0x{msg_type:04x} exceeds u16 limit"));
         }
         body.extend_from_slice(&msg_type.to_le_bytes());
-        body.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        body.extend_from_slice(&(aligned_len as u16).to_le_bytes());
         body.push(*flags);
         body.extend_from_slice(&[0u8; 3]);
         body.extend_from_slice(payload);
@@ -487,6 +489,7 @@ impl<W: Write + Seek> BinSink<W> {
 
 #[derive(Default)]
 struct GroupBuilder {
+    #[allow(dead_code)]
     name: String,
     attrs: Vec<(String, AttrValue)>,
     subgroups: Vec<(String, usize)>,
@@ -2116,8 +2119,10 @@ fn unique_child_name(raw: &str, used: &mut HashSet<String>) -> String {
 // ===========================================================================
 
 struct VtkhdfStats {
+    #[allow(dead_code)]
     n_points: usize,
     n_cells: usize,
+    #[allow(dead_code)]
     n_frames: usize,
     n_field_arrays: usize,
     note: String,
@@ -2938,7 +2943,9 @@ mod tests {
             pde_fields: vec![],
             mag: None,
             mag_3d: None,
+            sensor_raw: vec![],
             audit: None,
+            topopt: None,
         }
     }
 

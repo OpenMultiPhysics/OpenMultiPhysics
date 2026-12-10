@@ -10,7 +10,7 @@
 @group(0) @binding(3) var<storage, read> gprev: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> hs_prev: array<vec4<f32>>;     // S (rgb), frames of history
 @group(0) @binding(5) var<storage, read_write> hs_out: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> atr_out: array<vec4<f32>>; // S (rgb), unused (w)
+@group(0) @binding(6) var<storage, read_write> atr_out: array<vec4<f32>>; // S (rgb), Nehab history length (w)
 
 // A sample above FIREFLY_K times the mean shading of its 5 x 5 neighborhood (plus FIREFLY_BIAS) is clamped to that bound.
 const FIREFLY_K: f32 = 4.0;
@@ -129,5 +129,5 @@ fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         s = mix(hist_s, s_cur, alpha);
     }
     hs_out[i] = vec4<f32>(s, count);
-    atr_out[i] = vec4<f32>(s, 0.0);
+    atr_out[i] = vec4<f32>(s, count);
 }

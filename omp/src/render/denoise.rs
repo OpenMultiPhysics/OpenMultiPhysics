@@ -1,19 +1,21 @@
 //! The real-time denoiser of the live renders: a temporal exponential moving average with reverse reprojection (Nehab et al.
-//! 2007) followed by the edge-avoiding a-trous wavelet filter (Dammertz et al. 2010) with fixed edge-stopping weights, as three
-//! compute kernels (`shaders/denoise_*.wgsl`) over the accumulation buffer and G-buffer of [`super::pt`]:
+//! 2007) followed by the edge-avoiding a-trous wavelet filter (Dammertz et al. 2010) with intra-frame spatial variance-guided
+//! color stopping (Rousselle et al. 2013), as three compute kernels (`shaders/denoise_*.wgsl`) over the accumulation buffer and
+//! G-buffer of [`super::pt`]:
 //!
 //! 1. `dn_temporal`: demodulates the frame (`S = L / albedo`, or the scalar `lum(L) / lum(albedo)` of a data-faithful colormapped
 //!    surface), reprojects the history of the last frame (id, depth and normal tests) and blends it (exponential mean, running
 //!    mean while the history is young).
 //! 2. `dn_atrous` five times (steps 1, 2, 4, 8, 16): 5 x 5 B3 kernel with weights from position (distance to the tangent plane),
-//!    normal, color (the relative difference of `S`, a width that halves with every iteration) and the field value of the colormap.
+//!    normal, color (modulated by intra-frame 3x3 detrended spatial variance propagated across iterations and effective sample
+//!    count `spp * history_length`) and the field value of the colormap.
 //! 3. `dn_final`: `L = albedo * S` again, the view transform of the color mode, coverage as alpha, and the running mean over the
 //!    jittered frames of a static view.
 //!
-//! The weights are fixed: there is no per-pixel variance or moment estimate. The albedo is never filtered: the legend colors and the
-//! band edges of a colormapped surface stay exact, and a field value that changes between playback frames does not ghost (only
-//! shading history is reused). Everything is recorded into the caller's command encoder; nothing is submitted, waited for or read
-//! back.
+//! There is no cross-frame variance or moment recursion: variance is estimated strictly intra-frame from 3x3 spatial patch
+//! residuals. The albedo is never filtered: the legend colors and the band edges of a colormapped surface stay exact, and a field
+//! value that changes between playback frames does not ghost (only shading history is reused). Everything is recorded into the
+//! caller's command encoder; nothing is submitted, waited for or read back.
 
 use super::device::RenderDevice;
 use super::pt::PtCamera;

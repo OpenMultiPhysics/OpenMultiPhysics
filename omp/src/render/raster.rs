@@ -8,9 +8,10 @@
 //! `render::export` can use it for the `raster` preset ([`GpuRasterBackend`], [`raster_backend`]).
 //!
 //! Differences to the software rasterizer: multisampling (4x when the adapter supports it) instead of the edge
-//! supersampling; vertex shading terms interpolated and the colormap looked up per pixel instead of baked per-vertex colors
-//! (the same colors for a diffuse surface, a little different on strongly curved metallic ones); the near plane is the
-//! GPU's (1e-5) and not 0.02; no overlay markers (neither does the CPU rasterizer).
+//! supersampling; normals are interpolated to the fragment shader for per-pixel linear studio PBR shading with AgX
+//! highlight roll-off (neutral linear shading for colormapped scalar fields) and per-pixel colormap lookup instead of
+//! baked per-vertex colors; the near plane is the GPU's (1e-5) and not 0.02; no overlay markers (neither does the CPU
+//! rasterizer).
 
 use super::cpu_raster::{PickBuffer, Raster};
 use super::device::RenderDevice;

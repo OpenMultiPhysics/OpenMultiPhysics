@@ -41,18 +41,34 @@
 //!   drives $v_q \to 0$ via PI loop filter $\hat{\omega} = \omega_{\text{nom}} + K_p e + \int K_i e\,dt$
 //!   with normalized phase error $e = v_q / \max(\sqrt{v_d^2 + v_q^2}, v_{\min})$, and integrates
 //!   $\dot{\hat{\theta}} = \hat{\omega} \pmod{2\pi}$.
+//! * **Neural / ONNX policy (`ctl_onnx`)**:
+//!   Evaluates a 1D vector policy $a = \pi(u_1, \dots, u_{n_{\text{in}}}) \in \mathbb{R}^{n_{\text{out}}}$
+//!   via dynamically loaded ONNX Runtime (`.onnx`) or pure-Rust JSON MLP weights (`.json` / inline
+//!   `weights_json`), with sample-and-hold decimation at rate $f_p$ [Hz] ($T_p = 1/f_p$ when
+//!   $f_p > 0$, else every step), affine scaling and clamping
+//!   $\tilde{y}_j = \operatorname{clamp}(s_a a_j, y_{\min}, y_{\max})$, and an optional discrete
+//!   latency ring buffer $z^{-d}$ ($d = \text{delay\_steps}$ policy ticks, zero-initialized).
+//! * **Robotics Kinematics & Operational-Space Control (`ctl_ik`, `ctl_diff_ik`, `ctl_osc`)**:
+//!   Clean-room analytical Featherstone (2008) spatial rigid-body dynamics and Khatib (1987)
+//!   operational-space control for serial chains up to 8-DOF (`omp::robotics`):
+//!   - `ctl_ik`: Levenberg–Marquardt damped-least-squares nonlinear IK with $\mathrm{SO}(3)$ log-map
+//!     orientation error, joint limit clamping, and null-space posture regularization.
+//!   - `ctl_diff_ik`: Velocity-level $\dot{q} = J^\dagger_\lambda \dot{x}_d + (I - J^\dagger_\lambda J)k_{\text{null}}(q_{\text{nom}} - q)$.
+//!   - `ctl_osc`: Hybrid force/motion torque control $\tau = J^T(F_{\text{motion}} + F_{\text{force}}) + c + g + N^T\tau_{\text{null}}$
+//!     with $\Lambda = (J M^{-1} J^T + \lambda^2 I)^{-1}$, compatible with `sensor_contact` (`fx/fy/fz`).
 //! * **Relay-feedback PID auto-tuning ([`auto_tune_pid_zn`])**:
 //!   Åström-Hägglund describing function $K_u = \frac{4 d}{\pi a}$, $T_u = P_u$, mapped to
 //!   Ziegler-Nichols or Tyreus-Luyben PID/PI gains.
 
 use crate::assemble::P;
-use crate::library::{boolean, choice, file, interface, num, text, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
+use crate::library::{boolean, choice, file, int, interface, num, text, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
 use crate::model::{CaseSetup, Component, Connection, Note, Project, Value};
 use crate::subassembly::{SubParam, SubPort};
 use crate::validate::Issue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
+use std::sync::{Arc, Mutex};
 
 /// All component kinds provided by the E2 wired/wireless control palette.
 pub const BLOCK_KINDS: &[&str] = &[
@@ -66,6 +82,7 @@ pub const BLOCK_KINDS: &[&str] = &[
     "ctl_fmu",
     "ctl_rom",
     "ctl_wasm",
+    "ctl_onnx",
     "ctl_delay",
     "ctl_rate_limit",
     "ctl_saturate",
@@ -82,6 +99,9 @@ pub const BLOCK_KINDS: &[&str] = &[
     "ctl_grid_fault",
     "ctl_wireless_tx",
     "ctl_wireless_rx",
+    "ctl_ik",
+    "ctl_diff_ik",
+    "ctl_osc",
 ];
 
 /// Whether `kind` is one of the E2 wired/wireless control block kinds.
@@ -121,6 +141,33 @@ pub const MUX_MODES: &[&str] = &["Weighted sum", "Indexed select", "Average", "M
 pub const EXTRAP_MODES: &[&str] = &["Clamp", "Linear"];
 pub const DQ0_MODES: &[&str] = &["abc -> dq0", "dq0 -> abc"];
 pub const DQ0_SCALES: &[&str] = &["Amplitude-invariant", "Power-invariant"];
+
+/// Maximum wired observation inputs and action outputs of a `ctl_onnx` control block.
+pub const CTL_ONNX_PORTS: usize = 8;
+
+/// Orientation input conventions for `ctl_ik`.
+pub const IK_ROT_MODES: &[&str] = &["Euler XYZ (RPY)", "Rotation vector (SO3)"];
+
+/// Default 2-DOF planar articulated arm JSON used when placing a new robotics control block.
+pub const DEFAULT_ROBOTICS_CHAIN_JSON: &str = r#"{"joints":[{"name":"j1","type":"R","axis":[0,0,1],"pos":[0,0,0],"mass":2.0,"com":[0.25,0,0],"inertia":[0.01,0.05,0.05]},{"name":"j2","type":"R","axis":[0,0,1],"pos":[0.5,0,0],"mass":1.5,"com":[0.2,0,0],"inertia":[0.01,0.03,0.03]}],"tcp_pos":[0.4,0,0]}"#;
+
+/// Resolves an ONNX / JSON policy model path relative to the working directory or `OMP_ONNX_DIR`.
+pub fn resolve_onnx_path(spec: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = spec.trim();
+    let p = std::path::PathBuf::from(trimmed);
+    if p.exists() {
+        return Ok(p);
+    }
+    if let Ok(dir) = std::env::var("OMP_ONNX_DIR") {
+        let q = std::path::Path::new(&dir).join(trimmed);
+        if q.exists() {
+            return Ok(q);
+        }
+    }
+    Err(format!(
+        "ONNX / policy model file '{trimmed}' not found (a relative path is looked up in the working folder and in OMP_ONNX_DIR)"
+    ))
+}
 
 fn sig_in(name: &str) -> InterfaceDef {
     interface(name, Domain::Signal, false, Side::Left)
@@ -324,6 +371,42 @@ pub fn block_defs() -> Vec<CompDef> {
                 num("n_in", "Wired inputs", "Module", "-", 2.0).help("0..6: in1.. are passed to omp_step after [t, dt]."),
                 num("n_out", "Outputs", "Module", "-", 1.0).help("1..6: the number of values omp_step returns (out1..)."),
                 num("fuel", "Fuel per step", "Limits", "-", 1.0e7).help("About one per executed instruction; a module that uses it up stops the run with a 'fuel exhausted' error."),
+            ],
+        ),
+        blk(
+            "ctl_onnx",
+            "ONNX / Neural Policy",
+            "ONNX",
+            "Control signal graph: neural/RL control policy (.onnx via dynamic ONNX Runtime or pure-Rust JSON MLP weights) with sample-and-hold decimation, action clipping, and latency buffer",
+            "Runs a learned policy or MLP mapping up to 8 wired inputs (in1..in8) to up to 8 wired outputs (out1..out8). Accepts either a float32/float64 .onnx file (executed via dynamically loaded ONNX Runtime) or pure-Rust JSON MLP weights (.json file or inline weights_json, requiring no external runtime). Supports policy update rate decimation (ZOH between ticks), action scaling/clamping, and a discrete delay_steps latency ring buffer for sim-to-real transfer.",
+            vec![
+                sig_in("in1"),
+                sig_in("in2"),
+                sig_in("in3"),
+                sig_in("in4"),
+                sig_in("in5"),
+                sig_in("in6"),
+                sig_in("in7"),
+                sig_in("in8"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+                sig_out("out5"),
+                sig_out("out6"),
+                sig_out("out7"),
+                sig_out("out8"),
+            ],
+            vec![
+                file("model_path", "Policy model file", "Model", "ONNX policy (.onnx, via dynamic ONNX Runtime) or pure-Rust JSON MLP weights (.json). Relative paths search the working folder and OMP_ONNX_DIR. Leave empty to use inline 'weights_json'.", &["onnx", "json"]),
+                text("weights_json", "Inline MLP weights (JSON)", "Model", "").help("Inline pure-Rust MLP JSON: {\"layers\":[{\"weights\":[[...]],\"bias\":[...],\"activation\":\"tanh\"|\"relu\"|\"sigmoid\"|\"silu\"|\"elu\"|\"gelu\"|\"linear\"}],\"obs_mean\":[...],\"obs_std\":[...],\"act_scale\":[...],\"act_bias\":[...]}. Used when 'model_path' is empty (works without libonnxruntime)."),
+                int("n_in", "Observation inputs", "Model", 2).help("1..8: wired inputs in1..inN passed to the policy."),
+                int("n_out", "Action outputs", "Model", 1).help("1..8: policy outputs emitted on out1..outM."),
+                num("rate", "Policy update rate", "Timing", "Hz", 0.0).help("Policy inference rate [Hz]. 0 evaluates at every simulation step; > 0 evaluates every 1/rate seconds and holds outputs (ZOH) in between."),
+                int("delay_steps", "Latency delay steps", "Timing", 0).help("Discrete inference/actuator delay in policy ticks (0 = no delay; d > 0 emits the action computed d policy ticks earlier, zero-initialized)."),
+                num("action_scale", "Action scale", "Action", "-", 1.0).help("Multiplicative scale applied to raw policy outputs before clamping: y = clamp(action_scale * a, action_min, action_max)."),
+                num("action_min", "Action lower limit", "Action", "-", -1e12).help("Lower saturation limit applied to every scaled output."),
+                num("action_max", "Action upper limit", "Action", "-", 1e12).help("Upper saturation limit applied to every scaled output."),
             ],
         ),
         blk(
@@ -578,6 +661,127 @@ pub fn block_defs() -> Vec<CompDef> {
             vec![
                 text("tag", "Bus tag", "Bus", "sig_1"),
                 num("default_val", "Default / initial value", "Bus", "-", 0.0),
+            ],
+        ),
+        blk(
+            "ctl_ik",
+            "Inverse Kinematics",
+            "IK",
+            "Control signal graph: damped Levenberg-Marquardt nonlinear IK for up to 8-DOF serial chains",
+            "Solves damped-least-squares / Levenberg-Marquardt inverse kinematics for a serial rigid-body chain up to 8-DOF (revolute and prismatic joints). Reads target TCP position tx, ty, tz [m] and optional orientation rx, ry, rz [rad], warm-starts from internal state or 'q_meas' channels, enforces joint limits, applies null-space posture regularization, and outputs joint targets out1..out8 [rad or m].",
+            vec![
+                sig_in("tx"),
+                sig_in("ty"),
+                sig_in("tz"),
+                sig_in("rx"),
+                sig_in("ry"),
+                sig_in("rz"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+                sig_out("out5"),
+                sig_out("out6"),
+                sig_out("out7"),
+                sig_out("out8"),
+            ],
+            vec![
+                choice("preset", "Chain preset", "Kinematics", crate::robotics::featherstone::CHAIN_PRESETS, crate::robotics::featherstone::CHAIN_PRESETS[0]),
+                text("chain_json", "Kinematic chain (JSON)", "Kinematics", DEFAULT_ROBOTICS_CHAIN_JSON).when("preset", &["Custom JSON"]).help("JSON serial-chain spec: {\"joints\":[{\"type\":\"R\"|\"P\",\"axis\":[x,y,z],\"pos\":[x,y,z],\"rpy\":[r,p,y],\"mass\":m,\"com\":[cx,cy,cz],\"inertia\":[ixx,iyy,izz],\"limits\":[lo,hi]}],\"tcp_pos\":[x,y,z],\"tcp_rpy\":[r,p,y]}."),
+                int("n_dof", "Degrees of freedom (1..8)", "Kinematics", 2),
+                boolean("use_orientation", "Control 3D orientation (rx, ry, rz)", "Task", false),
+                choice("rot_mode", "Orientation input convention", "Task", IK_ROT_MODES, IK_ROT_MODES[0]).when("use_orientation", &["true"]),
+                num("damping", "Damping λ", "Numerics", "-", 1e-3),
+                int("max_iters", "Maximum LM iterations", "Numerics", 30),
+                num("tol", "Convergence tolerance", "Numerics", "m / rad", 1e-6),
+                num("posture_weight", "Null-space posture weight", "Numerics", "-", 0.01),
+                text("q0", "Initial / nominal posture q0", "State", "0").help("Comma/semicolon-separated joint values [rad or m] used as initial warm-start and null-space posture reference."),
+                text("q_meas", "Measured joint channels (optional)", "State", "").help("Optional semicolon-separated 'Component | channel' specs for live joint angle seed (e.g. 'J1 | angle; J2 | angle'). Empty uses warm-started internal state."),
+            ],
+        ),
+        blk(
+            "ctl_diff_ik",
+            "Differential IK",
+            "J⁺",
+            "Control signal graph: damped-pseudoinverse velocity-level differential IK (up to 8-DOF)",
+            "Maps desired spatial TCP twist in1..in6 = [vx, vy, vz, wx, wy, wz] [m/s, rad/s] to joint velocity commands out1..out8 [rad/s or m/s] via damped least squares with optional null-space posture control. Uses live 'q_meas' channels when provided or integrates internal joint state.",
+            vec![
+                sig_in("in1"),
+                sig_in("in2"),
+                sig_in("in3"),
+                sig_in("in4"),
+                sig_in("in5"),
+                sig_in("in6"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+                sig_out("out5"),
+                sig_out("out6"),
+                sig_out("out7"),
+                sig_out("out8"),
+            ],
+            vec![
+                choice("preset", "Chain preset", "Kinematics", crate::robotics::featherstone::CHAIN_PRESETS, crate::robotics::featherstone::CHAIN_PRESETS[0]),
+                text("chain_json", "Kinematic chain (JSON)", "Kinematics", DEFAULT_ROBOTICS_CHAIN_JSON).when("preset", &["Custom JSON"]),
+                int("n_dof", "Degrees of freedom (1..8)", "Kinematics", 2),
+                boolean("use_orientation", "Track angular twist (in4..in6)", "Task", true),
+                num("damping", "Damping λ", "Numerics", "-", 1e-3),
+                num("posture_weight", "Null-space posture gain k_null", "Numerics", "1/s", 0.0),
+                boolean("clamp_vel", "Clamp joint velocity limits", "Limits", true),
+                text("q0", "Initial / nominal posture q0", "State", "0"),
+                text("q_meas", "Measured joint channels (optional)", "State", "").help("Optional semicolon-separated 'Component | channel' specs for joint position feedback. Empty integrates internal q state."),
+            ],
+        ),
+        blk(
+            "ctl_osc",
+            "Operational-Space Control",
+            "OSC",
+            "Control signal graph: Khatib (1987) operational-space hybrid force/motion torque controller",
+            "Computes dynamically decoupled joint torques out1..out8 [N·m or N] using Featherstone CRBA/RNEA inertia and Khatib operational-space hybrid force/motion projection: τ = Jᵀ(Λ S a_cmd + S̄ F_force) + h(q, q̇) + Nᵀ τ_null. Wires directly to sensor_contact (fx, fy, fz), target TCP pose (tx, ty, tz) and desired force (fd), with joint feedback from 'q_meas' and 'qd_meas'.",
+            vec![
+                sig_in("tx"),
+                sig_in("ty"),
+                sig_in("tz"),
+                sig_in("fd"),
+                sig_in("fx"),
+                sig_in("fy"),
+                sig_in("fz"),
+                sig_out("out1"),
+                sig_out("out2"),
+                sig_out("out3"),
+                sig_out("out4"),
+                sig_out("out5"),
+                sig_out("out6"),
+                sig_out("out7"),
+                sig_out("out8"),
+            ],
+            vec![
+                choice("preset", "Chain preset", "Kinematics", crate::robotics::featherstone::CHAIN_PRESETS, crate::robotics::featherstone::CHAIN_PRESETS[0]),
+                text("chain_json", "Kinematic / dynamic chain (JSON)", "Kinematics", DEFAULT_ROBOTICS_CHAIN_JSON).when("preset", &["Custom JSON"]),
+                int("n_dof", "Degrees of freedom (1..8)", "Kinematics", 2),
+                text("selection", "Motion selection [sx, sy, sz]", "Task", "1, 1, 1").help("Diagonal selection weights in [0, 1]: 1 = motion-controlled axis, 0 = force-controlled axis."),
+                boolean("use_orientation", "Control 3D orientation (about r_target)", "Task", false),
+                text("x_target", "Fallback target TCP [x, y, z]", "Task", "").help("Fallback target TCP position [m] for unwired tx/ty/tz (empty holds initial FK pose at q0)."),
+                text("r_target", "Target Euler XYZ [rx, ry, rz]", "Task", "0, 0, 0").when("use_orientation", &["true"]),
+                text("f_target", "Target contact force [fx, fy, fz]", "Task", "0, 0, 0").help("Desired contact force [N] on force-controlled axes. When wired, 'fd' scales/sets magnitude along this direction (or active force axes)."),
+                boolean("measured_is_reaction", "Measured force is reaction ON robot (sensor_contact)", "Task", true),
+                num("kp_pos", "Position stiffness kp", "Motion Gains", "1/s²", 100.0),
+                num("kd_pos", "Position damping kd", "Motion Gains", "1/s", 20.0),
+                num("kp_rot", "Orientation stiffness kp_rot", "Motion Gains", "1/s²", 50.0).when("use_orientation", &["true"]),
+                num("kd_rot", "Orientation damping kd_rot", "Motion Gains", "1/s", 10.0).when("use_orientation", &["true"]),
+                num("kp_force", "Force proportional gain kp_f", "Force Gains", "-", 0.5),
+                num("ki_force", "Force integral gain ki_f", "Force Gains", "1/s", 0.0),
+                num("kd_vel_force", "Force-axis velocity damping", "Force Gains", "N·s/m", 10.0),
+                num("damping", "Singularity damping λ", "Numerics", "-", 1e-3),
+                num("posture_kp", "Null-space posture stiffness", "Null Space", "N·m/rad", 1.0),
+                num("posture_kd", "Null-space posture damping", "Null Space", "N·m·s/rad", 0.2),
+                boolean("compensate_coriolis", "Compensate Coriolis + Jdot·qd", "Dynamics", true),
+                num("tau_limit", "Joint effort limit", "Limits", "N·m", 1e6),
+                text("q0", "Initial / nominal posture q0", "State", "0"),
+                text("q_meas", "Measured joint position channels", "State", "").help("Semicolon-separated 'Component | channel' specs for q_1..q_n (e.g. 'J1 | angle; J2 | angle')."),
+                text("qd_meas", "Measured joint velocity channels", "State", "").help("Semicolon-separated 'Component | channel' specs for qd_1..qd_n (e.g. 'J1 | speed; J2 | speed')."),
+                text("f_meas", "Measured force channels fallback (fx; fy; fz)", "State", "").help("Optional semicolon-separated 'Component | channel' specs used when fx/fy/fz signal ports are unwired."),
             ],
         ),
     ]
@@ -1661,6 +1865,373 @@ impl PllState {
 }
 
 #[derive(Clone, Debug)]
+struct OnnxPolicyBlock {
+    session: crate::opt::onnx_npu::OnnxModelSession,
+    n_in: usize,
+    n_out: usize,
+    dt_policy: f64,
+    action_scale: f64,
+    action_min: f64,
+    action_max: f64,
+    delay_steps: usize,
+    delay_buf: VecDeque<Vec<f64>>,
+    held_out: Vec<f64>,
+    next_eval_t: f64,
+    initialized: bool,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl OnnxPolicyBlock {
+    fn step(&mut self, t: f64, u: &[f64]) -> Vec<f64> {
+        if self.error.lock().ok().is_some_and(|g| g.is_some()) {
+            return self.held_out.clone();
+        }
+        let due = if !self.initialized {
+            self.initialized = true;
+            if self.dt_policy > 0.0 {
+                self.next_eval_t = t + self.dt_policy;
+            }
+            true
+        } else if self.dt_policy <= 0.0 {
+            true
+        } else if t + 1e-12 >= self.next_eval_t {
+            let k = ((t - self.next_eval_t) / self.dt_policy).floor().max(0.0) as u64 + 1;
+            self.next_eval_t += (k as f64) * self.dt_policy;
+            true
+        } else {
+            false
+        };
+
+        if due {
+            match self.session.eval(u) {
+                Ok(raw) => {
+                    if raw.len() < self.n_out {
+                        if let Ok(mut g) = self.error.lock() {
+                            *g = Some(format!(
+                                "policy returned {} output(s), expected at least {}",
+                                raw.len(),
+                                self.n_out
+                            ));
+                        }
+                        return self.held_out.clone();
+                    }
+                    let mut act = Vec::with_capacity(self.n_out);
+                    for &a in raw.iter().take(self.n_out) {
+                        let scaled = a * self.action_scale;
+                        if !scaled.is_finite() {
+                            if let Ok(mut g) = self.error.lock() {
+                                *g = Some("policy produced non-finite scaled action".to_string());
+                            }
+                            return self.held_out.clone();
+                        }
+                        act.push(scaled.clamp(self.action_min, self.action_max));
+                    }
+                    if self.delay_steps == 0 {
+                        self.held_out = act;
+                    } else {
+                        self.delay_buf.push_back(act);
+                        if let Some(delayed) = self.delay_buf.pop_front() {
+                            self.held_out = delayed;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = self.error.lock() {
+                        *g = Some(e);
+                    }
+                }
+            }
+        }
+        self.held_out.clone()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+fn parse_channel_specs(spec: &str) -> Vec<String> {
+    spec.split([';', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_q_vec(text: &str, n_dof: usize) -> Result<Vec<f64>, String> {
+    let mut v = parse_f64_list(text)?;
+    for &val in &v {
+        if !val.is_finite() {
+            return Err("joint posture vector contains non-finite value".into());
+        }
+    }
+    if v.is_empty() {
+        return Ok(vec![0.0; n_dof]);
+    }
+    if v.len() == 1 && n_dof > 1 && v[0] == 0.0 {
+        v.resize(n_dof, 0.0);
+        return Ok(v);
+    }
+    if v.len() != n_dof {
+        return Err(format!("expected {n_dof} joint value(s), got {}", v.len()));
+    }
+    Ok(v)
+}
+
+fn parse_vec3_opt(text: &str, label: &str, default: [f64; 3]) -> Result<[f64; 3], String> {
+    if text.trim().is_empty() {
+        return Ok(default);
+    }
+    let v = parse_f64_list(text)?;
+    if v.len() != 3 || !v.iter().all(|x| x.is_finite()) {
+        return Err(format!("{label} must contain 3 finite values (got {})", v.len()));
+    }
+    Ok([v[0], v[1], v[2]])
+}
+
+#[derive(Clone, Debug)]
+struct RoboticsIkBlock {
+    chain: crate::robotics::SerialChain,
+    cfg: crate::robotics::IkConfig,
+    rotvec_mode: bool,
+    q_state: Vec<f64>,
+    q_nom: Vec<f64>,
+    q_meas: Vec<String>,
+    default_pos: [f64; 3],
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl RoboticsIkBlock {
+    fn step(
+        &mut self,
+        in_vals: &BTreeMap<String, f64>,
+        sensor_reads: &BTreeMap<String, f64>,
+    ) -> (Vec<f64>, f64, f64) {
+        let n = self.chain.n_dof();
+        if self.error.lock().ok().is_some_and(|g| g.is_some()) {
+            return (self.q_state.clone(), 0.0, 0.0);
+        }
+        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
+            if let Some(&v) = sensor_reads.get(spec.as_str())
+                && v.is_finite()
+            {
+                let j = &self.chain.joints[i];
+                self.q_state[i] = v.clamp(j.q_min, j.q_max);
+            }
+        }
+        let target_pos = [
+            in_vals.get("tx").copied().unwrap_or(self.default_pos[0]),
+            in_vals.get("ty").copied().unwrap_or(self.default_pos[1]),
+            in_vals.get("tz").copied().unwrap_or(self.default_pos[2]),
+        ];
+        let target_rot = if self.cfg.use_orientation {
+            let r_in = [
+                in_vals.get("rx").copied().unwrap_or(0.0),
+                in_vals.get("ry").copied().unwrap_or(0.0),
+                in_vals.get("rz").copied().unwrap_or(0.0),
+            ];
+            Some(if self.rotvec_mode {
+                crate::robotics::rotvec_to_rot(r_in)
+            } else {
+                crate::robotics::euler_xyz_to_rot(r_in)
+            })
+        } else {
+            None
+        };
+        match crate::robotics::solve_ik(
+            &self.chain,
+            target_pos,
+            target_rot,
+            &self.q_state,
+            Some(&self.q_nom),
+            &self.cfg,
+        ) {
+            Ok(res) => {
+                self.q_state = res.q.clone();
+                (res.q, res.pos_err_norm, res.rot_err_norm)
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.error.lock() {
+                    *g = Some(e);
+                }
+                (self.q_state.clone(), 0.0, 0.0)
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RoboticsDiffIkBlock {
+    chain: crate::robotics::SerialChain,
+    cfg: crate::robotics::DiffIkConfig,
+    q_state: Vec<f64>,
+    q_nom: Vec<f64>,
+    q_meas: Vec<String>,
+    last_qd: Vec<f64>,
+    initialized: bool,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl RoboticsDiffIkBlock {
+    fn step(
+        &mut self,
+        dt: f64,
+        twist: &[f64; 6],
+        sensor_reads: &BTreeMap<String, f64>,
+    ) -> Vec<f64> {
+        let n = self.chain.n_dof();
+        if self.error.lock().ok().is_some_and(|g| g.is_some()) {
+            return self.last_qd.clone();
+        }
+        if self.initialized && dt > 0.0 {
+            for i in self.q_meas.len().min(n)..n {
+                let j = &self.chain.joints[i];
+                self.q_state[i] = (self.q_state[i] + self.last_qd[i] * dt).clamp(j.q_min, j.q_max);
+            }
+        }
+        self.initialized = true;
+        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
+            if let Some(&v) = sensor_reads.get(spec.as_str())
+                && v.is_finite()
+            {
+                let j = &self.chain.joints[i];
+                self.q_state[i] = v.clamp(j.q_min, j.q_max);
+            }
+        }
+        match crate::robotics::solve_diff_ik(&self.chain, &self.q_state, twist, Some(&self.q_nom), &self.cfg) {
+            Ok(qd) => {
+                self.last_qd = qd.clone();
+                qd
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.error.lock() {
+                    *g = Some(e);
+                }
+                self.last_qd.clone()
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RoboticsOscBlock {
+    chain: crate::robotics::SerialChain,
+    cfg: crate::robotics::OscConfig,
+    osc_state: crate::robotics::OscState,
+    q0: Vec<f64>,
+    default_pos: [f64; 3],
+    default_rot: [[f64; 3]; 3],
+    default_force: [f64; 3],
+    q_meas: Vec<String>,
+    qd_meas: Vec<String>,
+    f_meas: Vec<String>,
+    last_tau: Vec<f64>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl RoboticsOscBlock {
+    fn step(
+        &mut self,
+        dt: f64,
+        in_vals: &BTreeMap<String, f64>,
+        sensor_reads: &BTreeMap<String, f64>,
+    ) -> (Vec<f64>, f64, f64) {
+        let n = self.chain.n_dof();
+        if self.error.lock().ok().is_some_and(|g| g.is_some()) {
+            return (self.last_tau.clone(), 0.0, 0.0);
+        }
+        let mut q = self.q0.clone();
+        let mut qd = vec![0.0; n];
+        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
+            if let Some(&v) = sensor_reads.get(spec.as_str())
+                && v.is_finite()
+            {
+                q[i] = v;
+            }
+        }
+        for (i, spec) in self.qd_meas.iter().enumerate().take(n) {
+            if let Some(&v) = sensor_reads.get(spec.as_str())
+                && v.is_finite()
+            {
+                qd[i] = v;
+            }
+        }
+        let pos_d = [
+            in_vals.get("tx").copied().unwrap_or(self.default_pos[0]),
+            in_vals.get("ty").copied().unwrap_or(self.default_pos[1]),
+            in_vals.get("tz").copied().unwrap_or(self.default_pos[2]),
+        ];
+        let mut force_d = self.default_force;
+        if let Some(fd_val) = in_vals.get("fd").copied() {
+            let s = self.cfg.selection;
+            let dir = [
+                (1.0 - s[0]) * self.default_force[0],
+                (1.0 - s[1]) * self.default_force[1],
+                (1.0 - s[2]) * self.default_force[2],
+            ];
+            let d_norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if d_norm > 1e-12 {
+                force_d = [fd_val * dir[0] / d_norm, fd_val * dir[1] / d_norm, fd_val * dir[2] / d_norm];
+            } else {
+                force_d = [fd_val * (1.0 - s[0]), fd_val * (1.0 - s[1]), fd_val * (1.0 - s[2])];
+            }
+        }
+        let read_f = |idx: usize, port: &str| -> f64 {
+            if let Some(&v) = in_vals.get(port) {
+                v
+            } else if let Some(spec) = self.f_meas.get(idx) {
+                sensor_reads.get(spec.as_str()).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
+        let force_meas = [read_f(0, "fx"), read_f(1, "fy"), read_f(2, "fz")];
+        let target = crate::robotics::OscTarget {
+            pos_d,
+            rot_d: self.default_rot,
+            twist_d: [0.0; 6],
+            accel_d: [0.0; 6],
+            force_d,
+        };
+        match crate::robotics::compute_osc_torque(
+            &self.chain,
+            &q,
+            &qd,
+            &target,
+            force_meas,
+            Some(&self.q0),
+            &self.cfg,
+            Some(&mut self.osc_state),
+            dt,
+        ) {
+            Ok(out) => {
+                self.last_tau = out.tau.clone();
+                let pe = crate::robotics::featherstone::norm3(out.pos_err);
+                let fe = crate::robotics::featherstone::norm3(out.force_err);
+                (out.tau, pe, fe)
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.error.lock() {
+                    *g = Some(e);
+                }
+                (self.last_tau.clone(), 0.0, 0.0)
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+#[derive(Clone, Debug)]
 enum BlockImpl {
     Sensor {
         meas: String,
@@ -1696,6 +2267,7 @@ enum BlockImpl {
     Fmu(crate::fmu_import::FmuBlock),
     Rom(crate::rom::block::RomBlock),
     Wasm(crate::usercode::CtlWasmBlock),
+    Onnx(OnnxPolicyBlock),
     Delay(DelayState),
     RateLimit {
         du_pos: f64,
@@ -1770,6 +2342,9 @@ enum BlockImpl {
         tag: String,
         default_val: f64,
     },
+    RoboticsIk(RoboticsIkBlock),
+    RoboticsDiffIk(RoboticsDiffIkBlock),
+    RoboticsOsc(RoboticsOscBlock),
 }
 
 #[derive(Clone, Debug)]
@@ -1891,7 +2466,10 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
             let (Some(&id), Some(sc)) = (id_to_idx.get(&dst.comp), project.comp(src.comp)) else {
                 continue;
             };
-            let Some(chan) = crate::sensors::signal_channel(&sc.kind, &src.interface) else {
+            let Some(chan) = crate::sensors::signal_channel(&sc.kind, &src.interface)
+                .or_else(|| crate::tendon::signal_channel(&sc.kind, &src.interface))
+                .or_else(|| crate::hydroelastic::signal_channel(&sc.kind, &src.interface))
+            else {
                 continue;
             };
             if !is_in_port(id, &dst.interface) {
@@ -2109,6 +2687,83 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     outs.insert(pn, 0.0);
                 }
                 (BlockImpl::Wasm(blk), ch, outs)
+            }
+            "ctl_onnx" => {
+                let n_in_raw = p_num(c, "n_in", project, case)?.round() as i64;
+                let n_out_raw = p_num(c, "n_out", project, case)?.round() as i64;
+                if !(1..=CTL_ONNX_PORTS as i64).contains(&n_in_raw) {
+                    return Err(ctx(format!("n_in ({n_in_raw}) must be between 1 and {CTL_ONNX_PORTS}")));
+                }
+                if !(1..=CTL_ONNX_PORTS as i64).contains(&n_out_raw) {
+                    return Err(ctx(format!("n_out ({n_out_raw}) must be between 1 and {CTL_ONNX_PORTS}")));
+                }
+                let (n_in, n_out) = (n_in_raw as usize, n_out_raw as usize);
+                let rate = p_num(c, "rate", project, case)?;
+                if !rate.is_finite() || rate < 0.0 {
+                    return Err(ctx(format!("rate ({rate}) must be finite and >= 0 Hz")));
+                }
+                let delay_raw = p_num(c, "delay_steps", project, case)?.round() as i64;
+                if delay_raw < 0 {
+                    return Err(ctx(format!("delay_steps ({delay_raw}) must be >= 0")));
+                }
+                let delay_steps = delay_raw as usize;
+                let action_scale = p_num(c, "action_scale", project, case)?;
+                if !action_scale.is_finite() {
+                    return Err(ctx("action_scale must be finite".into()));
+                }
+                let action_min = p_num(c, "action_min", project, case)?;
+                let action_max = p_num(c, "action_max", project, case)?;
+                if action_max < action_min {
+                    return Err(ctx(format!("action_max ({action_max}) is below action_min ({action_min})")));
+                }
+
+                let model_path = p_text(c, "model_path", project, case);
+                let weights_json = p_text(c, "weights_json", project, case);
+                let session = if !model_path.trim().is_empty() {
+                    let resolved = resolve_onnx_path(&model_path).map_err(ctx)?;
+                    crate::opt::onnx_npu::OnnxModelSession::load_file(&resolved).map_err(ctx)?
+                } else if !weights_json.trim().is_empty() {
+                    crate::opt::onnx_npu::OnnxModelSession::load_json_str(&weights_json).map_err(ctx)?
+                } else {
+                    return Err(ctx("no policy model: set 'model_path' (.onnx / .json) or inline 'weights_json'".into()));
+                };
+
+                if let Some(md) = session.input_dim()
+                    && md != n_in
+                {
+                    return Err(ctx(format!("model expects {md} inputs, but n_in is {n_in}")));
+                }
+                if let Some(mo) = session.output_dim()
+                    && mo < n_out
+                {
+                    return Err(ctx(format!("model produces {mo} outputs, but n_out is {n_out}")));
+                }
+
+                let dt_policy = if rate > 0.0 { 1.0 / rate } else { 0.0 };
+                let delay_buf = VecDeque::from(vec![vec![0.0; n_out]; delay_steps]);
+                let blk = OnnxPolicyBlock {
+                    session,
+                    n_in,
+                    n_out,
+                    dt_policy,
+                    action_scale,
+                    action_min,
+                    action_max,
+                    delay_steps,
+                    delay_buf,
+                    held_out: vec![0.0; n_out],
+                    next_eval_t: 0.0,
+                    initialized: false,
+                    error: Arc::new(Mutex::new(None)),
+                };
+                let mut ch = Vec::with_capacity(n_out);
+                let mut outs = BTreeMap::new();
+                for k in 0..n_out {
+                    let pn = format!("out{}", k + 1);
+                    ch.push((pn.clone(), String::new()));
+                    outs.insert(pn, 0.0);
+                }
+                (BlockImpl::Onnx(blk), ch, outs)
             }
             "ctl_delay" => {
                 let tau = p_num(c, "tau", project, case)?.max(0.0);
@@ -2393,6 +3048,187 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     BTreeMap::from([("out".into(), default_val)]),
                 )
             }
+            "ctl_ik" => {
+                let n_dof_raw = p_num(c, "n_dof", project, case)?.round() as i64;
+                if !(1..=crate::robotics::MAX_DOF as i64).contains(&n_dof_raw) {
+                    return Err(ctx(format!("n_dof ({n_dof_raw}) must be between 1 and {}", crate::robotics::MAX_DOF)));
+                }
+                let n_dof = n_dof_raw as usize;
+                let preset = p_text(c, "preset", project, case);
+                let chain_json = p_text(c, "chain_json", project, case);
+                let chain = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof).map_err(ctx)?;
+                let q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                let q_meas = parse_channel_specs(&p_text(c, "q_meas", project, case));
+                if q_meas.len() > n_dof {
+                    return Err(ctx(format!("q_meas specifies {} channels for {n_dof}-DOF chain", q_meas.len())));
+                }
+                let fk0 = chain.fk(&q0).map_err(ctx)?;
+                let damping = p_num(c, "damping", project, case)?;
+                let max_iters_raw = p_num(c, "max_iters", project, case)?.round() as i64;
+                let tol = p_num(c, "tol", project, case)?;
+                let posture_weight = p_num(c, "posture_weight", project, case)?;
+                if !damping.is_finite() || damping < 0.0 || max_iters_raw < 1 || !tol.is_finite() || tol <= 0.0 || !posture_weight.is_finite() || posture_weight < 0.0 {
+                    return Err(ctx("invalid IK numeric parameters (damping >= 0, max_iters >= 1, tol > 0, posture_weight >= 0)".into()));
+                }
+                let cfg = crate::robotics::IkConfig {
+                    use_orientation: p_bool(c, "use_orientation", project, case),
+                    damping,
+                    max_iters: max_iters_raw as usize,
+                    tol,
+                    posture_weight,
+                    rot_weight: 1.0,
+                };
+                let rotvec_mode = p_text(c, "rot_mode", project, case) == IK_ROT_MODES[1];
+                let mut ch = Vec::with_capacity(n_dof + 2);
+                let mut outs = BTreeMap::new();
+                for k in 0..crate::robotics::MAX_DOF {
+                    let pn = format!("out{}", k + 1);
+                    let init_v = q0.get(k).copied().unwrap_or(0.0);
+                    outs.insert(pn.clone(), init_v);
+                    if k < n_dof {
+                        ch.push((pn, chain.joints[k].joint_type.unit().into()));
+                    }
+                }
+                ch.push(("pos_err".into(), "m".into()));
+                ch.push(("rot_err".into(), "rad".into()));
+                let blk = RoboticsIkBlock {
+                    chain,
+                    cfg,
+                    rotvec_mode,
+                    q_state: q0.clone(),
+                    q_nom: q0,
+                    q_meas,
+                    default_pos: fk0.tcp_pos,
+                    error: Arc::new(Mutex::new(None)),
+                };
+                (BlockImpl::RoboticsIk(blk), ch, outs)
+            }
+            "ctl_diff_ik" => {
+                let n_dof_raw = p_num(c, "n_dof", project, case)?.round() as i64;
+                if !(1..=crate::robotics::MAX_DOF as i64).contains(&n_dof_raw) {
+                    return Err(ctx(format!("n_dof ({n_dof_raw}) must be between 1 and {}", crate::robotics::MAX_DOF)));
+                }
+                let n_dof = n_dof_raw as usize;
+                let preset = p_text(c, "preset", project, case);
+                let chain_json = p_text(c, "chain_json", project, case);
+                let chain = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof).map_err(ctx)?;
+                let q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                let q_meas = parse_channel_specs(&p_text(c, "q_meas", project, case));
+                if q_meas.len() > n_dof {
+                    return Err(ctx(format!("q_meas specifies {} channels for {n_dof}-DOF chain", q_meas.len())));
+                }
+                let damping = p_num(c, "damping", project, case)?;
+                let null_gain = p_num(c, "posture_weight", project, case)?;
+                if !damping.is_finite() || damping < 0.0 || !null_gain.is_finite() {
+                    return Err(ctx("invalid differential IK parameters".into()));
+                }
+                let cfg = crate::robotics::DiffIkConfig {
+                    use_orientation: p_bool(c, "use_orientation", project, case),
+                    damping,
+                    null_gain,
+                    clamp_vel_limits: p_bool(c, "clamp_vel", project, case),
+                };
+                let mut ch = Vec::with_capacity(n_dof);
+                let mut outs = BTreeMap::new();
+                for k in 0..crate::robotics::MAX_DOF {
+                    let pn = format!("out{}", k + 1);
+                    outs.insert(pn.clone(), 0.0);
+                    if k < n_dof {
+                        ch.push((pn, chain.joints[k].joint_type.vel_unit().into()));
+                    }
+                }
+                let blk = RoboticsDiffIkBlock {
+                    chain,
+                    cfg,
+                    q_state: q0.clone(),
+                    q_nom: q0,
+                    q_meas,
+                    last_qd: vec![0.0; n_dof],
+                    initialized: false,
+                    error: Arc::new(Mutex::new(None)),
+                };
+                (BlockImpl::RoboticsDiffIk(blk), ch, outs)
+            }
+            "ctl_osc" => {
+                let n_dof_raw = p_num(c, "n_dof", project, case)?.round() as i64;
+                if !(1..=crate::robotics::MAX_DOF as i64).contains(&n_dof_raw) {
+                    return Err(ctx(format!("n_dof ({n_dof_raw}) must be between 1 and {}", crate::robotics::MAX_DOF)));
+                }
+                let n_dof = n_dof_raw as usize;
+                let preset = p_text(c, "preset", project, case);
+                let chain_json = p_text(c, "chain_json", project, case);
+                let chain = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof).map_err(ctx)?;
+                let q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                let fk0 = chain.fk(&q0).map_err(ctx)?;
+                let selection = parse_vec3_opt(&p_text(c, "selection", project, case), "selection", [1.0, 1.0, 1.0]).map_err(ctx)?;
+                let default_pos = parse_vec3_opt(&p_text(c, "x_target", project, case), "x_target", fk0.tcp_pos).map_err(ctx)?;
+                let r_target = parse_vec3_opt(&p_text(c, "r_target", project, case), "r_target", [0.0, 0.0, 0.0]).map_err(ctx)?;
+                let default_force = parse_vec3_opt(&p_text(c, "f_target", project, case), "f_target", [0.0, 0.0, 0.0]).map_err(ctx)?;
+                let q_meas = parse_channel_specs(&p_text(c, "q_meas", project, case));
+                let qd_meas = parse_channel_specs(&p_text(c, "qd_meas", project, case));
+                let f_meas = parse_channel_specs(&p_text(c, "f_meas", project, case));
+                if q_meas.len() > n_dof || qd_meas.len() > n_dof || f_meas.len() > 3 {
+                    return Err(ctx("q_meas / qd_meas / f_meas channel count exceeds dimension".into()));
+                }
+                let kp_pos = p_num(c, "kp_pos", project, case)?;
+                let kd_pos = p_num(c, "kd_pos", project, case)?;
+                let kp_rot = p_num(c, "kp_rot", project, case)?;
+                let kd_rot = p_num(c, "kd_rot", project, case)?;
+                let kp_force = p_num(c, "kp_force", project, case)?;
+                let ki_force = p_num(c, "ki_force", project, case)?;
+                let kd_vel_force = p_num(c, "kd_vel_force", project, case)?;
+                let damping = p_num(c, "damping", project, case)?;
+                let posture_kp = p_num(c, "posture_kp", project, case)?;
+                let posture_kd = p_num(c, "posture_kd", project, case)?;
+                let tau_limit = p_num(c, "tau_limit", project, case)?;
+                if !tau_limit.is_finite() || tau_limit <= 0.0 || !damping.is_finite() || damping < 0.0 {
+                    return Err(ctx("OSC tau_limit must be > 0 and damping >= 0".into()));
+                }
+                let cfg = crate::robotics::OscConfig {
+                    selection,
+                    use_orientation: p_bool(c, "use_orientation", project, case),
+                    kp_pos: [kp_pos; 3],
+                    kd_pos: [kd_pos; 3],
+                    kp_rot: [kp_rot; 3],
+                    kd_rot: [kd_rot; 3],
+                    kp_force: [kp_force; 3],
+                    ki_force: [ki_force; 3],
+                    kd_vel_force: [kd_vel_force; 3],
+                    damping,
+                    posture_kp,
+                    posture_kd,
+                    compensate_coriolis: p_bool(c, "compensate_coriolis", project, case),
+                    measured_is_reaction: p_bool(c, "measured_is_reaction", project, case),
+                    force_integral_limit: 1e4,
+                    tau_limit,
+                };
+                let mut ch = Vec::with_capacity(n_dof + 2);
+                let mut outs = BTreeMap::new();
+                for k in 0..crate::robotics::MAX_DOF {
+                    let pn = format!("out{}", k + 1);
+                    outs.insert(pn.clone(), 0.0);
+                    if k < n_dof {
+                        ch.push((pn, chain.joints[k].joint_type.effort_unit().into()));
+                    }
+                }
+                ch.push(("pos_err_norm".into(), "m".into()));
+                ch.push(("force_err_norm".into(), "N".into()));
+                let blk = RoboticsOscBlock {
+                    chain,
+                    cfg,
+                    osc_state: crate::robotics::OscState::default(),
+                    q0,
+                    default_pos,
+                    default_rot: crate::robotics::euler_xyz_to_rot(r_target),
+                    default_force,
+                    q_meas,
+                    qd_meas,
+                    f_meas,
+                    last_tau: vec![0.0; n_dof],
+                    error: Arc::new(Mutex::new(None)),
+                };
+                (BlockImpl::RoboticsOsc(blk), ch, outs)
+            }
             _ => continue,
         };
 
@@ -2512,15 +3348,25 @@ impl SignalGraph {
         out
     }
 
-    /// List of `'Component | channel'` specs required by all `ctl_sensor` blocks in this graph.
+    /// List of `'Component | channel'` specs required by all `ctl_sensor` and robotics feedback blocks in this graph.
     pub fn sensor_specs(&self) -> Vec<String> {
-        self.nodes
-            .iter()
-            .filter_map(|n| match &n.imp {
-                BlockImpl::Sensor { meas, .. } if !meas.trim().is_empty() => Some(meas.clone()),
-                _ => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            match &n.imp {
+                BlockImpl::Sensor { meas, .. } if !meas.trim().is_empty() => {
+                    out.push(meas.clone());
+                }
+                BlockImpl::RoboticsIk(b) => out.extend(b.q_meas.iter().cloned()),
+                BlockImpl::RoboticsDiffIk(b) => out.extend(b.q_meas.iter().cloned()),
+                BlockImpl::RoboticsOsc(b) => {
+                    out.extend(b.q_meas.iter().cloned());
+                    out.extend(b.qd_meas.iter().cloned());
+                    out.extend(b.f_meas.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// List of `'Component | attribute'` targets driven by `ctl_actuator` blocks in this graph.
@@ -2546,6 +3392,10 @@ impl SignalGraph {
             .filter_map(|n| match &n.imp {
                 BlockImpl::Fmu(f) => f.take_error().map(|e| format!("{}: {e}", n.comp_name)),
                 BlockImpl::Wasm(w) => w.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                BlockImpl::Onnx(o) => o.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                BlockImpl::RoboticsIk(b) => b.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                BlockImpl::RoboticsDiffIk(b) => b.take_error().map(|e| format!("{}: {e}", n.comp_name)),
+                BlockImpl::RoboticsOsc(b) => b.take_error().map(|e| format!("{}: {e}", n.comp_name)),
                 _ => None,
             })
             .collect()
@@ -2692,6 +3542,14 @@ impl SignalGraph {
                 BlockImpl::Wasm(wb) => {
                     let u: Vec<f64> = (0..wb.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
                     let ys = wb.step(t, dt, &u);
+                    for (k, y) in ys.iter().enumerate() {
+                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    }
+                    node.channel_vals = ys;
+                }
+                BlockImpl::Onnx(ob) => {
+                    let u: Vec<f64> = (0..ob.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
+                    let ys = ob.step(t, &u);
                     for (k, y) in ys.iter().enumerate() {
                         node.outputs.insert(format!("out{}", k + 1), *y);
                     }
@@ -2904,6 +3762,57 @@ impl SignalGraph {
                     node.outputs.insert("out".into(), v);
                     node.channel_vals = vec![v];
                 }
+                BlockImpl::RoboticsIk(blk) => {
+                    let (q_out, pe, re) = blk.step(&in_vals, sensor_reads);
+                    let n_dof = blk.chain.n_dof();
+                    let mut ch = Vec::with_capacity(n_dof + 2);
+                    for k in 0..crate::robotics::MAX_DOF {
+                        let v = q_out.get(k).copied().unwrap_or(0.0);
+                        node.outputs.insert(format!("out{}", k + 1), v);
+                        if k < n_dof {
+                            ch.push(v);
+                        }
+                    }
+                    ch.push(pe);
+                    ch.push(re);
+                    node.channel_vals = ch;
+                }
+                BlockImpl::RoboticsDiffIk(blk) => {
+                    let twist = [
+                        get_in("in1"),
+                        get_in("in2"),
+                        get_in("in3"),
+                        get_in("in4"),
+                        get_in("in5"),
+                        get_in("in6"),
+                    ];
+                    let qd_out = blk.step(dt, &twist, sensor_reads);
+                    let n_dof = blk.chain.n_dof();
+                    let mut ch = Vec::with_capacity(n_dof);
+                    for k in 0..crate::robotics::MAX_DOF {
+                        let v = qd_out.get(k).copied().unwrap_or(0.0);
+                        node.outputs.insert(format!("out{}", k + 1), v);
+                        if k < n_dof {
+                            ch.push(v);
+                        }
+                    }
+                    node.channel_vals = ch;
+                }
+                BlockImpl::RoboticsOsc(blk) => {
+                    let (tau_out, pe, fe) = blk.step(dt, &in_vals, sensor_reads);
+                    let n_dof = blk.chain.n_dof();
+                    let mut ch = Vec::with_capacity(n_dof + 2);
+                    for k in 0..crate::robotics::MAX_DOF {
+                        let v = tau_out.get(k).copied().unwrap_or(0.0);
+                        node.outputs.insert(format!("out{}", k + 1), v);
+                        if k < n_dof {
+                            ch.push(v);
+                        }
+                    }
+                    ch.push(pe);
+                    ch.push(fe);
+                    node.channel_vals = ch;
+                }
             }
         }
 
@@ -2928,8 +3837,99 @@ pub fn smooth_saturate(u: f64, u_min: f64, u_max: f64, knee: f64) -> f64 {
     }
 }
 
+fn split_spec(s: &str) -> Option<(String, String)> {
+    let (a, b) = s.split_once('|')?;
+    let (a, b) = (a.trim(), b.trim());
+    (!a.is_empty() && !b.is_empty()).then(|| (a.to_string(), b.to_string()))
+}
+
+fn choice_of_comp(comp: &Component, key: &str) -> String {
+    match comp.params.get(key) {
+        Some(Value::Choice(s)) => s.clone(),
+        _ => crate::library::def(&comp.kind)
+            .and_then(|d| d.param(key))
+            .map(|p| p.default.display())
+            .unwrap_or_default(),
+    }
+}
+
+fn check_actuator_target(project: &Project, s: &str) -> Result<(), String> {
+    if s.trim().is_empty() {
+        return Ok(());
+    }
+    let (c, a) = split_spec(s).ok_or_else(|| format!("driven input '{s}' is not 'Component | attribute'"))?;
+    let comp = project
+        .components
+        .iter()
+        .find(|x| x.name == c)
+        .ok_or_else(|| format!("driven input: no component '{c}'"))?;
+    if !crate::control::TARGETS.iter().any(|(k, key, _)| *k == comp.kind && *key == a) {
+        let list: Vec<String> = crate::control::TARGETS
+            .iter()
+            .map(|(k, key, d)| format!("{} | {key} ({d})", crate::library::def(k).map(|d| d.name).unwrap_or(k)))
+            .collect();
+        return Err(format!("driven input '{s}': attribute '{a}' of a {} cannot be driven; possible inputs: {}", comp.kind, list.join("; ")));
+    }
+    let refuse = |why: &str| Err(format!("driven input '{s}': {why}"));
+    match comp.kind.as_str() {
+        "motor_rot" | "motor_lin" if matches!(choice_of_comp(comp, "mode").as_str(), "Angle" | "Position") => {
+            return refuse(&format!(
+                "the {} is in {} control, whose set-point is a trajectory: choose Speed or {} control to drive it",
+                comp.kind,
+                choice_of_comp(comp, "mode"),
+                if comp.kind == "motor_rot" { "Torque" } else { "Force" }
+            ));
+        }
+        "gas_valve" if choice_of_comp(comp, "control") != crate::gas::defs::VALVE_CTRL[0] => {
+            return refuse("the valve takes its opening from the crank angle; set 'Opening from' to Time function");
+        }
+        "gas_throttle" if choice_of_comp(comp, "control") != crate::gas::defs::THROTTLE_CTRL[0] => {
+            return refuse("the throttle follows the ECU command; set 'Position from' to Position over time");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Validation checks for all E2 control blocks in `project`.
 pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
+    let defs_map: HashMap<&str, CompDef> = block_defs().into_iter().map(|d| (d.kind, d)).collect();
+    // Detect multi-wire fan-in on any scalar signal input port (Domain::Signal && !owner).
+    let mut fan_in: BTreeMap<(u32, String), Vec<String>> = BTreeMap::new();
+    for conn in &project.connections {
+        for (dst, src) in [(&conn.a, &conn.b), (&conn.b, &conn.a)] {
+            let Some(dc) = project.comp(dst.comp) else { continue };
+            if !is_block_kind(&dc.kind) {
+                continue;
+            }
+            let is_in = defs_map
+                .get(dc.kind.as_str())
+                .and_then(|d| d.interface(&dst.interface))
+                .is_some_and(|i| i.domain == Domain::Signal && !i.owner);
+            if is_in {
+                let src_label = match project.comp(src.comp) {
+                    Some(sc) => format!("{}.{}", sc.name, src.interface),
+                    None => format!("#{}.{}", src.comp, src.interface),
+                };
+                fan_in.entry((dst.comp, dst.interface.clone())).or_default().push(src_label);
+            }
+        }
+    }
+    for ((comp_id, iface), sources) in fan_in {
+        if sources.len() > 1 {
+            out.push(Issue {
+                error: true,
+                comp: Some(comp_id),
+                conn: None,
+                msg: format!(
+                    "signal input '{iface}' has {} wires ({}): a scalar signal input accepts only one source (use a Signal Sum or Signal Mux to combine multiple signals)",
+                    sources.len(),
+                    sources.join(", ")
+                ),
+            });
+        }
+    }
+
     let mut tx_tags: BTreeSet<String> = BTreeSet::new();
     for c in project.components.iter().filter(|c| c.kind == "ctl_wireless_tx") {
         let tag = p_text(c, "tag", project, 0).trim().to_string();
@@ -2941,6 +3941,65 @@ pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
     }
     for c in project.components.iter().filter(|c| is_block_kind(&c.kind)) {
         match c.kind.as_str() {
+            "ctl_sensor" => {
+                let meas = p_text(c, "meas", project, 0);
+                if meas.trim().is_empty() {
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(c.id),
+                        conn: None,
+                        msg: "no measured channel ('Component | channel'): the sensor outputs default_val".into(),
+                    });
+                } else if let Some((mc, _)) = split_spec(&meas) {
+                    if !project.components.iter().any(|x| x.name == mc) {
+                        out.push(Issue {
+                            error: true,
+                            comp: Some(c.id),
+                            conn: None,
+                            msg: format!("measured channel: no component '{mc}'"),
+                        });
+                    }
+                } else {
+                    out.push(Issue {
+                        error: true,
+                        comp: Some(c.id),
+                        conn: None,
+                        msg: format!("measured channel '{meas}' is not 'Component | channel'"),
+                    });
+                }
+            }
+            "ctl_actuator" => {
+                if let (Ok(lo), Ok(hi)) = (p_num(c, "u_min", project, 0), p_num(c, "u_max", project, 0))
+                    && hi < lo
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("u_max ({hi}) is below u_min ({lo})") });
+                }
+                let target = p_text(c, "target", project, 0);
+                if target.trim().is_empty() {
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(c.id),
+                        conn: None,
+                        msg: "no driven input ('Component | attribute'): the actuator does nothing".into(),
+                    });
+                } else if let Err(e) = check_actuator_target(project, &target) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                } else if let Some(tgt_key) = split_spec(&target) {
+                    let dup = project.components.iter().any(|x| {
+                        x.id != c.id
+                            && matches!(x.kind.as_str(), "ctl_pid" | "ctl_actuator")
+                            && split_spec(&p_text(x, "target", project, 0)).as_ref() == Some(&tgt_key)
+                    });
+                    if dup {
+                        out.push(Issue {
+                            error: true,
+                            comp: Some(c.id),
+                            conn: None,
+                            msg: format!("driven input '{}' is also driven by another controller or actuator: one driver per input", target.trim()),
+                        });
+                    }
+                }
+            }
             "ctl_wireless_rx" => {
                 let tag = p_text(c, "tag", project, 0).trim().to_string();
                 if tag.is_empty() {
@@ -2966,7 +4025,7 @@ pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
                     out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "transport delay τ must be non-negative".into() });
                 }
             }
-            "ctl_saturate" | "ctl_actuator" | "ctl_pid_gs" => {
+            "ctl_saturate" | "ctl_pid_gs" => {
                 if let (Ok(lo), Ok(hi)) = (p_num(c, "u_min", project, 0), p_num(c, "u_max", project, 0))
                     && hi < lo
                 {
@@ -3020,6 +4079,55 @@ pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
                     out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
                 }
             }
+            "ctl_onnx" => {
+                let n_in = p_num(c, "n_in", project, 0).ok().map(|v| v.round() as i64).unwrap_or(2);
+                let n_out = p_num(c, "n_out", project, 0).ok().map(|v| v.round() as i64).unwrap_or(1);
+                if !(1..=CTL_ONNX_PORTS as i64).contains(&n_in) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("n_in ({n_in}) must be between 1 and {CTL_ONNX_PORTS}") });
+                }
+                if !(1..=CTL_ONNX_PORTS as i64).contains(&n_out) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("n_out ({n_out}) must be between 1 and {CTL_ONNX_PORTS}") });
+                }
+                if let Ok(r) = p_num(c, "rate", project, 0)
+                    && (!r.is_finite() || r < 0.0)
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("policy update rate ({r}) must be >= 0 Hz") });
+                }
+                if let Ok(d) = p_num(c, "delay_steps", project, 0)
+                    && d.round() < 0.0
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "delay_steps must be >= 0".into() });
+                }
+                if let (Ok(lo), Ok(hi)) = (p_num(c, "action_min", project, 0), p_num(c, "action_max", project, 0))
+                    && hi < lo
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("action_max ({hi}) is below action_min ({lo})") });
+                }
+                let mp = p_text(c, "model_path", project, 0);
+                let wj = p_text(c, "weights_json", project, 0);
+                let sess_res = if !mp.trim().is_empty() {
+                    resolve_onnx_path(&mp).and_then(|p| crate::opt::onnx_npu::OnnxModelSession::load_file(&p))
+                } else if !wj.trim().is_empty() {
+                    crate::opt::onnx_npu::OnnxModelSession::load_json_str(&wj)
+                } else {
+                    Err("no policy model: set 'model_path' to a .onnx or .json file, or provide inline 'weights_json'".into())
+                };
+                match sess_res {
+                    Err(e) => out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e }),
+                    Ok(sess) => {
+                        if let Some(md) = sess.input_dim()
+                            && md as i64 != n_in
+                        {
+                            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("model expects {md} inputs, but n_in is {n_in}") });
+                        }
+                        if let Some(mo) = sess.output_dim()
+                            && (mo as i64) < n_out
+                        {
+                            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("model produces {mo} outputs, but n_out is {n_out}") });
+                        }
+                    }
+                }
+            }
             "ctl_state_space" => {
                 if let Err(e) = parse_matrix(&p_text(c, "a_mat", project, 0)) {
                     out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("invalid A matrix: {e}") });
@@ -3033,8 +4141,136 @@ pub fn validate_blocks(project: &Project, out: &mut Vec<Issue>) {
                     }
                 }
             },
+            "ctl_ik" | "ctl_diff_ik" | "ctl_osc" => validate_robotics_block(c, project, out),
             _ => {}
         }
+    }
+}
+
+fn validate_channel_list(
+    c: &Component,
+    key: &str,
+    max_len: usize,
+    project: &Project,
+    out: &mut Vec<Issue>,
+) {
+    let specs = parse_channel_specs(&p_text(c, key, project, 0));
+    if specs.len() > max_len {
+        out.push(Issue {
+            error: true,
+            comp: Some(c.id),
+            conn: None,
+            msg: format!("{key} specifies {} channels, maximum allowed is {max_len}", specs.len()),
+        });
+    }
+    for s in specs {
+        if let Some((mc, _)) = split_spec(&s) {
+            if !project.components.iter().any(|x| x.name == mc) {
+                out.push(Issue {
+                    error: true,
+                    comp: Some(c.id),
+                    conn: None,
+                    msg: format!("{key}: no component '{mc}'"),
+                });
+            }
+        } else {
+            out.push(Issue {
+                error: true,
+                comp: Some(c.id),
+                conn: None,
+                msg: format!("{key} entry '{s}' is not 'Component | channel'"),
+            });
+        }
+    }
+}
+
+fn validate_robotics_block(c: &Component, project: &Project, out: &mut Vec<Issue>) {
+    let n_dof_raw = p_num(c, "n_dof", project, 0).ok().map(|v| v.round() as i64).unwrap_or(2);
+    if !(1..=crate::robotics::MAX_DOF as i64).contains(&n_dof_raw) {
+        out.push(Issue {
+            error: true,
+            comp: Some(c.id),
+            conn: None,
+            msg: format!("n_dof ({n_dof_raw}) must be between 1 and {}", crate::robotics::MAX_DOF),
+        });
+        return;
+    }
+    let n_dof = n_dof_raw as usize;
+    let preset = p_text(c, "preset", project, 0);
+    let chain_json = p_text(c, "chain_json", project, 0);
+    if let Err(e) = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof) {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+    }
+    if let Err(e) = parse_q_vec(&p_text(c, "q0", project, 0), n_dof) {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("q0: {e}") });
+    }
+    if let Ok(d) = p_num(c, "damping", project, 0)
+        && (!d.is_finite() || d < 0.0)
+    {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "damping λ must be >= 0".into() });
+    }
+    validate_channel_list(c, "q_meas", n_dof, project, out);
+
+    match c.kind.as_str() {
+        "ctl_ik" => {
+            if let Ok(mi) = p_num(c, "max_iters", project, 0)
+                && mi.round() < 1.0
+            {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "max_iters must be >= 1".into() });
+            }
+            if let Ok(t) = p_num(c, "tol", project, 0)
+                && (!t.is_finite() || t <= 0.0)
+            {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "tol must be > 0".into() });
+            }
+            if let Ok(pw) = p_num(c, "posture_weight", project, 0)
+                && (!pw.is_finite() || pw < 0.0)
+            {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "posture_weight must be >= 0".into() });
+            }
+        }
+        "ctl_diff_ik" => {
+            if let Ok(pw) = p_num(c, "posture_weight", project, 0)
+                && !pw.is_finite()
+            {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "posture_weight must be finite".into() });
+            }
+        }
+        "ctl_osc" => {
+            validate_channel_list(c, "qd_meas", n_dof, project, out);
+            validate_channel_list(c, "f_meas", 3, project, out);
+            match parse_vec3_opt(&p_text(c, "selection", project, 0), "selection", [1.0, 1.0, 1.0]) {
+                Err(e) => out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e }),
+                Ok(s) => {
+                    if s.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
+                        out.push(Issue {
+                            error: true,
+                            comp: Some(c.id),
+                            conn: None,
+                            msg: "selection entries [sx, sy, sz] must lie in [0, 1]".into(),
+                        });
+                    }
+                }
+            }
+            for (k, def) in [("x_target", [0.0; 3]), ("r_target", [0.0; 3]), ("f_target", [0.0; 3])] {
+                if let Err(e) = parse_vec3_opt(&p_text(c, k, project, 0), k, def) {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: e });
+                }
+            }
+            if let Ok(tl) = p_num(c, "tau_limit", project, 0)
+                && (!tl.is_finite() || tl <= 0.0)
+            {
+                out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "tau_limit must be > 0".into() });
+            }
+            for gk in ["kp_pos", "kd_pos", "kp_rot", "kd_rot", "kp_force", "ki_force", "kd_vel_force", "posture_kp", "posture_kd"] {
+                if let Ok(v) = p_num(c, gk, project, 0)
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: format!("{gk} must be >= 0") });
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3439,5 +4675,186 @@ mod tests {
         let inst = make_comp(10, "subassembly", "Motor", vec![("fidelity", Value::Param("fid".into()))]);
         assert_eq!(spec.resolve_fidelity(&inst, &cases, 0).unwrap().0, "map");
         assert_eq!(spec.resolve_fidelity(&inst, &cases, 1).unwrap().0, "detailed");
+    }
+
+    #[test]
+    fn ctl_onnx_decimation_clipping_and_latency_buffer() {
+        // Linear 2->2 policy: a0 = 2*u1 - u2, a1 = u1 + 0.5*u2 + 1.0
+        let weights = r#"{
+            "layers": [{
+                "weights": [[2.0, -1.0], [1.0, 0.5]],
+                "bias": [0.0, 1.0],
+                "activation": "linear"
+            }]
+        }"#;
+
+        let mut p = Project::default();
+        p.components.push(make_comp(1, "ctl_sensor", "S1", vec![("meas", Value::Text("u1".into()))]));
+        p.components.push(make_comp(2, "ctl_sensor", "S2", vec![("meas", Value::Text("u2".into()))]));
+        p.components.push(make_comp(
+            3,
+            "ctl_onnx",
+            "Policy",
+            vec![
+                ("weights_json", Value::Text(weights.into())),
+                ("n_in", Value::Int(2)),
+                ("n_out", Value::Int(2)),
+                ("rate", Value::Num(50.0)), // dt_policy = 0.02 s
+                ("delay_steps", Value::Int(2)),
+                ("action_scale", Value::Num(0.5)),
+                ("action_min", Value::Num(-1.5)),
+                ("action_max", Value::Num(1.5)),
+            ],
+        ));
+        p.connections.push(wire(1, "out", 3, "in1"));
+        p.connections.push(wire(2, "out", 3, "in2"));
+
+        let mut issues = Vec::new();
+        validate_blocks(&p, &mut issues);
+        let policy_issues: Vec<_> = issues.iter().filter(|i| i.comp == Some(3)).collect();
+        assert!(policy_issues.is_empty(), "unexpected ctl_onnx validation issues: {policy_issues:?}");
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let tables = BTreeMap::new();
+        let dt = 0.005; // 200 Hz sim vs 50 Hz policy (eval every 4 steps: k = 0, 4, 8, 12)
+
+        // Expected scaled & clipped actions at policy ticks:
+        // tick 0 (k=0): u=(1, 0) -> raw=(2, 2) -> *0.5=(1.0, 1.0)
+        // tick 1 (k=4): u=(2, 0) -> raw=(4, 3) -> *0.5=(2.0, 1.5) -> clip=(1.5, 1.5)
+        // tick 2 (k=8): u=(-3, 0) -> raw=(-6, -2) -> *0.5=(-3.0, -1.0) -> clip=(-1.5, -1.0)
+        // With delay_steps=2:
+        //   k=0..3  (tick 0): emits [0.0, 0.0]
+        //   k=4..7  (tick 1): emits [0.0, 0.0]
+        //   k=8..11 (tick 2): emits tick 0 = [1.0, 1.0]
+        //   k=12    (tick 3): emits tick 1 = [1.5, 1.5]
+        let u_by_tick = [1.0, 2.0, -3.0, 0.0];
+        for k in 0..=12 {
+            let tick = k / 4;
+            let reads = BTreeMap::from([("u1".into(), u_by_tick[tick]), ("u2".into(), 0.0)]);
+            g.step(k as f64 * dt, dt, &reads, &tables);
+            assert!(g.take_errors().is_empty());
+            let y1 = g.output_of("Policy", "out1").unwrap();
+            let y2 = g.output_of("Policy", "out2").unwrap();
+            let (e1, e2) = match tick {
+                0 | 1 => (0.0, 0.0),
+                2 => (1.0, 1.0),
+                3 => (1.5, 1.5),
+                _ => unreachable!(),
+            };
+            assert!((y1 - e1).abs() < 1e-12, "k={k}: y1={y1} vs {e1}");
+            assert!((y2 - e2).abs() < 1e-12, "k={k}: y2={y2} vs {e2}");
+        }
+    }
+
+    #[test]
+    fn ctl_ik_diff_ik_and_osc_signal_graph() {
+        let mut p = Project::default();
+        // Planar 2R arm (L1 = 0.5, L2 = 0.4) target via ctl_ik
+        p.components.push(make_comp(1, "ctl_sensor", "Tx", vec![("meas", Value::Text("tx".into()))]));
+        p.components.push(make_comp(2, "ctl_sensor", "Ty", vec![("meas", Value::Text("ty".into()))]));
+        p.components.push(make_comp(
+            3,
+            "ctl_ik",
+            "IK",
+            vec![
+                ("preset", Value::Choice("Planar 2R".into())),
+                ("n_dof", Value::Int(2)),
+                ("q0", Value::Text("0.2, 0.4".into())),
+                ("tol", Value::Num(1e-8)),
+                ("max_iters", Value::Int(50)),
+            ],
+        ));
+        p.connections.push(wire(1, "out", 3, "tx"));
+        p.connections.push(wire(2, "out", 3, "ty"));
+
+        // Diff IK tracking linear velocity [vx, vy]
+        p.components.push(make_comp(4, "ctl_sensor", "Vx", vec![("meas", Value::Text("vx".into()))]));
+        p.components.push(make_comp(
+            5,
+            "ctl_diff_ik",
+            "DiffIK",
+            vec![
+                ("preset", Value::Choice("Planar 2R".into())),
+                ("n_dof", Value::Int(2)),
+                ("use_orientation", Value::Bool(false)),
+                ("q0", Value::Text("0.3, 0.7".into())),
+                ("damping", Value::Num(1e-6)),
+            ],
+        ));
+        p.connections.push(wire(4, "out", 5, "in1"));
+
+        // OSC hybrid control in z-force / xy-motion with wired sensor_contact-style force
+        p.components.push(make_comp(6, "ctl_sensor", "Fz", vec![("meas", Value::Text("fz".into()))]));
+        p.components.push(make_comp(
+            7,
+            "ctl_osc",
+            "OSC",
+            vec![
+                ("preset", Value::Choice("3R Spatial".into())),
+                ("n_dof", Value::Int(3)),
+                ("selection", Value::Text("1, 1, 0".into())),
+                ("f_target", Value::Text("0, 0, 20".into())),
+                ("q0", Value::Text("0.1, 0.4, -0.5".into())),
+                ("posture_kp", Value::Num(0.0)),
+                ("posture_kd", Value::Num(0.0)),
+                ("damping", Value::Num(1e-8)),
+            ],
+        ));
+        p.connections.push(wire(6, "out", 7, "fz"));
+
+        let mut issues = Vec::new();
+        validate_blocks(&p, &mut issues);
+        let robotics_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| matches!(i.comp, Some(3 | 5 | 7)))
+            .collect();
+        assert!(robotics_issues.is_empty(), "unexpected robotics validation issues: {robotics_issues:?}");
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let tables = BTreeMap::new();
+        let chain2 = crate::robotics::SerialChain::preset("Planar 2R", 2).unwrap();
+        let fk_tgt = chain2.fk(&[0.5, 0.8]).unwrap();
+        let reads = BTreeMap::from([
+            ("tx".into(), fk_tgt.tcp_pos[0]),
+            ("ty".into(), fk_tgt.tcp_pos[1]),
+            ("vx".into(), 0.25),
+            ("fz".into(), 20.0),
+        ]);
+        g.step(0.0, 0.01, &reads, &tables);
+        assert!(g.take_errors().is_empty());
+
+        let q1 = g.output_of("IK", "out1").unwrap();
+        let q2 = g.output_of("IK", "out2").unwrap();
+        let fk_sol = chain2.fk(&[q1, q2]).unwrap();
+        assert!((fk_sol.tcp_pos[0] - fk_tgt.tcp_pos[0]).abs() < 1e-6);
+        assert!((fk_sol.tcp_pos[1] - fk_tgt.tcp_pos[1]).abs() < 1e-6);
+
+        let qd1 = g.output_of("DiffIK", "out1").unwrap();
+        let qd2 = g.output_of("DiffIK", "out2").unwrap();
+        let j2 = chain2.task_jacobian(&[0.3, 0.7]).unwrap();
+        let vx_out = j2.cols[0][0] * qd1 + j2.cols[1][0] * qd2;
+        assert!((vx_out - 0.25).abs() < 1e-6);
+
+        // Second step verifies internal state integration q += qd * dt in DiffIK
+        g.step(0.01, 0.01, &reads, &tables);
+        assert!(g.take_errors().is_empty());
+        let qd1_b = g.output_of("DiffIK", "out1").unwrap();
+        let qd2_b = g.output_of("DiffIK", "out2").unwrap();
+        let j2_b = chain2.task_jacobian(&[0.3 + qd1 * 0.01, 0.7 + qd2 * 0.01]).unwrap();
+        let vx_out_b = j2_b.cols[0][0] * qd1_b + j2_b.cols[1][0] * qd2_b;
+        assert!((vx_out_b - 0.25).abs() < 1e-6);
+
+        let tau_osc = [
+            g.output_of("OSC", "out1").unwrap(),
+            g.output_of("OSC", "out2").unwrap(),
+            g.output_of("OSC", "out3").unwrap(),
+        ];
+        let chain3 = crate::robotics::SerialChain::preset("3R Spatial", 3).unwrap();
+        let q_osc = [0.1, 0.4, -0.5];
+        let fk3 = chain3.fk(&q_osc).unwrap();
+        let mut f_ext = vec![[0.0; 6]; 3];
+        f_ext[2] = crate::robotics::SerialChain::wrench_at_world_point(fk3.tcp_pos, [0.0, 0.0, 20.0], [0.0; 3]);
+        let qdd_eq = chain3.aba_with_ext(&q_osc, &[0.0; 3], &tau_osc, &f_ext).unwrap();
+        assert!(qdd_eq.iter().all(|v| v.abs() < 1e-9), "OSC equilibrium failed: {qdd_eq:?}");
     }
 }

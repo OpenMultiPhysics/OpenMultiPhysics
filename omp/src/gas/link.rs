@@ -423,6 +423,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let (l, d) = (p.num("length")?, p.num("d")?);
                 let n = (l / p.num("dx")?.max(1e-4)).ceil().max(2.0) as usize;
                 let pi = rt.add_pipe(&name, l, vec![0.25 * PI * d * d; n + 1], su.p_amb, p.num("T0")?, 0.0, &y_air);
+                rt.pipes[pi].losses = p.boolean("losses");
                 member.insert((c.id, "in".into()), Member::End(pi, 0));
                 member.insert((c.id, "out".into()), Member::End(pi, 1));
             }
@@ -1585,6 +1586,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
     let nets = GasNets::new(p);
     let wired = |id: u32, interface: &str| nets.net_of.get(&(id, interface.to_string())).map(|n| nets.members[*n].len() > 1).unwrap_or(false);
+    let any_wired = |id: u32, interface: &str| p.connections.iter().any(|k| (k.a.comp == id && k.a.interface == interface) || (k.b.comp == id && k.b.interface == interface));
     let num = |c: &crate::model::Component, k: &str| -> Option<f64> {
         match c.params.get(k) {
             Some(Value::Num(v)) => Some(*v),
@@ -1648,12 +1650,29 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if txt(c, "comb").starts_with("Detailed") && !super::cantera::available() {
                     warn(out, id, "detailed kinetics need Cantera (scripts/build_cantera.sh): the global one-step model is used instead".into());
                 }
+                let sig = GasNets::of(p, Domain::Signal);
+                let plugs: std::collections::HashSet<u32> = sig
+                    .net_of
+                    .get(&(c.id, "spark".to_string()))
+                    .map(|n| sig.members[*n].iter().filter_map(|m| p.comp(m.0).filter(|x| x.kind == "gas_spark_plug").map(|x| x.id)).collect())
+                    .unwrap_or_default();
+                if plugs.len() > 1 {
+                    err(out, id, "only one Spark Plug can be wired to 'spark'".into());
+                }
                 if txt(c, "comb").starts_with("Spark") {
-                    let sig = GasNets::of(p, Domain::Signal);
-                    let plug = sig.net_of.get(&(c.id, "spark".to_string())).is_some_and(|n| sig.members[*n].iter().any(|m| p.comp(m.0).is_some_and(|x| x.kind == "gas_spark_plug")));
-                    if !plug {
+                    if plugs.is_empty() {
                         warn(out, id, "spark-ignition combustion without a Spark Plug wired to 'spark': the charge never ignites".into());
                     }
+                } else if any_wired(c.id, "spark") {
+                    warn(
+                        out,
+                        id,
+                        format!(
+                            "the 'spark' interface is wired, but 'Combustion model' is '{}' — the spark timing is ignored (switch 'Combustion model' to '{}' to use it)",
+                            txt(c, "comb"),
+                            super::defs::COMBUSTION[1]
+                        ),
+                    );
                 }
                 if !wired(c.id, "intake") || !wired(c.id, "exhaust") {
                     warn(out, id, "an unconnected valve interface opens to the ambient of the Gas Setup".into());
@@ -1661,9 +1680,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "gas_spark_plug" | "gas_fuel_injector" => {
                 let sig = GasNets::of(p, Domain::Signal);
-                let to_cyl = sig.net_of.get(&(c.id, "cyl".to_string())).is_some_and(|n| sig.members[*n].iter().any(|m| p.comp(m.0).is_some_and(|x| x.kind == "gas_cylinder")));
-                if !to_cyl {
+                let cyls: std::collections::HashSet<u32> = sig
+                    .net_of
+                    .get(&(c.id, "cyl".to_string()))
+                    .map(|n| sig.members[*n].iter().filter_map(|m| p.comp(m.0).filter(|x| x.kind == "gas_cylinder").map(|x| x.id)).collect())
+                    .unwrap_or_default();
+                if cyls.is_empty() {
                     err(out, id, format!("wire 'cyl' to the '{}' interface of an Engine Cylinder", if c.kind == "gas_spark_plug" { "spark" } else { "inj" }));
+                } else if cyls.len() > 1 {
+                    err(out, id, "wire 'cyl' to a single Engine Cylinder".into());
                 }
                 if c.kind == "gas_fuel_injector" && !txt(c, "mode").starts_with("Direct") && !wired(c.id, "node") {
                     err(out, id, "a port injector sprays into the node its 'node' interface is wired to: wire it to the intake runner end at the cylinder".into());
@@ -1674,6 +1699,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let ecu = sig.net_of.get(&(c.id, "cmd".to_string())).is_some_and(|n| sig.members[*n].len() > 1);
                 if txt(c, "control").starts_with("ECU") && !ecu {
                     err(out, id, "position from the ECU, but 'cmd' is not wired to an ECU 'throttle' interface".into());
+                }
+                if txt(c, "control") == super::defs::THROTTLE_CTRL[0] && any_wired(c.id, "cmd") {
+                    warn(
+                        out,
+                        id,
+                        format!(
+                            "the 'cmd' interface is wired, but 'Position from' is '{}' — the ECU command is ignored (switch 'Position from' to '{}' to use it)",
+                            super::defs::THROTTLE_CTRL[0],
+                            super::defs::THROTTLE_CTRL[1]
+                        ),
+                    );
                 }
             }
             "gas_ecu" => {
@@ -1696,6 +1732,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if library::def(&c.kind).and_then(|d| d.interface(pt)).is_some() && !wired(c.id, pt) {
                         warn(out, id, format!("interface '{pt}' is not connected: it opens to the ambient"));
                     }
+                }
+                if c.kind == "gas_valve" && txt(c, "control") == super::defs::VALVE_CTRL[0] && any_wired(c.id, "crank") {
+                    warn(
+                        out,
+                        id,
+                        format!(
+                            "the 'crank' interface is wired, but 'Opening from' is '{}' — the shaft angle is ignored (switch 'Opening from' to '{}' to use it)",
+                            super::defs::VALVE_CTRL[0],
+                            super::defs::VALVE_CTRL[1]
+                        ),
+                    );
                 }
             }
             _ => {}

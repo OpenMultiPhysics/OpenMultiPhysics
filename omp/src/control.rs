@@ -79,6 +79,7 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("mag_mmf", "i_src", "0D magnetics winding current [A] (when p/n open)"),
     ("mag_mmf", "mmf", "0D magnetics imposed MMF [A·turns]"),
     ("mag_winding", "i_src", "FE winding current [A] (when p/n open)"),
+    ("spatial_tendon", "payout", "active winch reel-in payout [m] (positive shortens rest length)"),
 ];
 
 pub const ACTIONS: &[&str] = &["Direct (more output raises the measurement)", "Reverse (more output lowers the measurement)"];
@@ -151,6 +152,8 @@ enum Tgt {
     Chrono,
     /// magnetics winding / MMF source
     Magnetic,
+    /// active winch payout of a spatial_tendon
+    Tendon,
     None,
 }
 
@@ -202,6 +205,180 @@ struct Pid {
     fns: [i32; 6],
 }
 
+/// Guard comparison tracked for zero-crossing localization on `ctl_state_machine` transitions.
+#[derive(Clone, Debug)]
+struct FsmGuardMon {
+    /// Input variable: 0 = u1, 1 = u2, 2 = u3, 3 = dwell, 4 = t.
+    var: u8,
+    /// Threshold value on the RHS of the guard expression.
+    thresh: f64,
+}
+
+#[derive(Clone, Debug)]
+struct FsmTransMon {
+    from: usize,
+    guards: Vec<FsmGuardMon>,
+}
+
+/// Lightweight monitor of one `ctl_state_machine` inside [`CtlRt::signal_graph`] for
+/// event-driven zero-crossing alignment and ZOH order-drop detection.
+#[derive(Clone, Debug)]
+struct FsmMonitor {
+    #[allow(dead_code)]
+    comp: String,
+    /// Wired upstream `(comp_name, port_name)` for `in1`, `in2`, `in3`.
+    in_src: [Option<(String, String)>; 3],
+    /// Channel indices in `SignalGraph::record_frame()` for `state_id`, `dwell_time`, `transitions`.
+    ch_state: Option<usize>,
+    ch_dwell: Option<usize>,
+    ch_trans: Option<usize>,
+    min_dwell: f64,
+    transitions: Vec<FsmTransMon>,
+    active: usize,
+    enter_t: f64,
+    last_transitions: u64,
+    last_u: [f64; 3],
+    last_t: f64,
+    last_dwell: f64,
+    last_margin: Option<f64>,
+    prev_margin: Option<f64>,
+    last_dt: f64,
+}
+
+impl FsmMonitor {
+    /// Smallest-magnitude signed guard margin `lhs - thresh` across outgoing transitions of the
+    /// active state (primarily `u1 - thresh` for signal guards).
+    fn signed_margin(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for tr in &self.transitions {
+            if tr.from != self.active {
+                continue;
+            }
+            for g in &tr.guards {
+                let lhs = match g.var {
+                    0 => self.last_u[0],
+                    1 => self.last_u[1],
+                    2 => self.last_u[2],
+                    3 => self.last_dwell,
+                    4 => self.last_t,
+                    _ => continue,
+                };
+                let m = lhs - g.thresh;
+                if m.is_finite() && best.is_none_or(|b| m.abs() < b.abs()) {
+                    best = Some(m);
+                }
+            }
+        }
+        best
+    }
+
+    /// Earliest upcoming `dwell` or `t` guard breakpoint in `(t0, t_max)` for the active state.
+    fn next_time_guard(&self, t0: f64, t_max: f64) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        let eps = 1e-12 * t0.abs().max(1.0);
+        let mut consider = |tb: f64| {
+            if tb.is_finite() && tb > t0 + eps && tb < t_max - eps {
+                best = Some(best.map_or(tb, |b| b.min(tb)));
+            }
+        };
+        if self.min_dwell > 0.0 {
+            consider(self.enter_t + self.min_dwell);
+        }
+        for tr in &self.transitions {
+            if tr.from != self.active {
+                continue;
+            }
+            for g in &tr.guards {
+                if g.var == 3 {
+                    consider(self.enter_t + g.thresh);
+                } else if g.var == 4 {
+                    consider(g.thresh);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Extracts scheduled time breakpoints from a [`FnSpec`].
+fn push_fn_breakpoints(f: &FnSpec, out: &mut Vec<f64>) {
+    match f {
+        FnSpec::Step { t0, t1, .. } => {
+            out.push(*t0);
+            out.push(*t1);
+        }
+        FnSpec::Pulse { t_on, t_off, .. } => {
+            out.push(*t_on);
+            out.push(*t_off);
+        }
+        FnSpec::Table { pts } | FnSpec::File { pts, .. } => {
+            for p in pts {
+                out.push(p[0]);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses `ctl_state_machine` states and outgoing transition guards for [`FsmMonitor`].
+fn parse_fsm_monitor_spec(states_spec: &str, trans_spec: &str) -> (Vec<String>, Vec<FsmTransMon>) {
+    let mut state_names = Vec::new();
+    for entry in states_spec.split([';', '\n']) {
+        let e = entry.trim();
+        if let Some((name, _)) = e.split_once('=') {
+            state_names.push(name.trim().to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for raw in trans_spec.split([';', '\n']) {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (arrow_part, cond_part) = match line.split_once("when") {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (line, ""),
+        };
+        let Some((src_s, _dst_s)) = arrow_part.split_once("->") else { continue };
+        let Some(from) = state_names.iter().position(|n| n == src_s.trim()) else { continue };
+        let mut guards = Vec::new();
+        for atom in cond_part.split("and") {
+            let a = atom.trim();
+            if a.is_empty() {
+                continue;
+            }
+            let sym = if a.contains(">=") {
+                ">="
+            } else if a.contains("<=") {
+                "<="
+            } else if a.contains("==") {
+                "=="
+            } else if a.contains("!=") {
+                "!="
+            } else if a.contains('>') {
+                ">"
+            } else if a.contains('<') {
+                "<"
+            } else {
+                continue;
+            };
+            let Some((lhs, rhs)) = a.split_once(sym) else { continue };
+            let Ok(thresh) = rhs.trim().parse::<f64>() else { continue };
+            let var = match lhs.trim() {
+                "u1" | "in1" | "u" => 0,
+                "u2" | "in2" => 1,
+                "u3" | "in3" => 2,
+                "dwell" | "t_state" => 3,
+                "t" | "time" => 4,
+                _ => continue,
+            };
+            guards.push(FsmGuardMon { var, thresh });
+        }
+        out.push(FsmTransMon { from, guards });
+    }
+    (state_names, out)
+}
+
 /// The control blocks of a model.
 pub struct CtlRt {
     pids: Vec<Pid>,
@@ -211,9 +388,84 @@ pub struct CtlRt {
     signal_t_prev: Option<f64>,
     signal_targets: std::collections::BTreeMap<String, (Tgt, i32)>,
     signal_tables: std::collections::BTreeMap<String, crate::control_blocks::TableAsset>,
+    /// Static scheduled breakpoints [s] from PID setpoints, grid faults, and time-guarded FSMs.
+    breakpoints: Vec<f64>,
+    /// Runtime monitors of `ctl_state_machine` blocks for zero-crossing alignment & ZOH drops.
+    fsm_monitors: Vec<FsmMonitor>,
+    /// Number of FSM transitions observed since the last call to [`CtlRt::take_fired_transitions`].
+    fired_transitions: u64,
 }
 
 impl CtlRt {
+    /// Earliest scheduled control breakpoint strictly in `(t0, t_max)` [s], covering PID setpoint
+    /// steps/pulses/tables, periodic PID sample instants, `ctl_grid_fault` windows, and active
+    /// `ctl_state_machine` time/dwell guards.
+    pub fn next_breakpoint(&self, t0: f64, t_max: f64) -> Option<f64> {
+        if !(t_max > t0) {
+            return None;
+        }
+        let eps = 1e-12 * t0.abs().max(1.0);
+        let mut best: Option<f64> = None;
+        let mut consider = |tb: f64| {
+            if tb.is_finite() && tb > t0 + eps && tb < t_max - eps {
+                best = Some(best.map_or(tb, |b| b.min(tb)));
+            }
+        };
+        for &tb in &self.breakpoints {
+            consider(tb);
+        }
+        for p in &self.pids {
+            if p.ts > 0.0 {
+                consider(p.next);
+            }
+        }
+        for mon in &self.fsm_monitors {
+            if let Some(tb) = mon.next_time_guard(t0, t_max) {
+                consider(tb);
+            }
+        }
+        best
+    }
+
+    /// Signed guard margin `u - thresh` closest to zero across active `ctl_state_machine`
+    /// outgoing transitions (None if no state machine guard is active).
+    pub fn guard_value(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for mon in &self.fsm_monitors {
+            if let Some(m) = mon.last_margin.or_else(|| mon.signed_margin())
+                && best.is_none_or(|b| m.abs() < b.abs())
+            {
+                best = Some(m);
+            }
+        }
+        best
+    }
+
+    /// Linear secant time-to-crossing estimate `dt_cross = -g / (dg/dt)` [s] for any active
+    /// `ctl_state_machine` guard moving toward zero.
+    pub fn guard_time_estimate(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for mon in &self.fsm_monitors {
+            if let (Some(g0), Some(g1)) = (mon.prev_margin, mon.last_margin)
+                && mon.last_dt > 1e-15
+            {
+                let dg_dt = (g1 - g0) / mon.last_dt;
+                if g1 * dg_dt < 0.0 && dg_dt.abs() > 1e-15 {
+                    let dt_c = -g1 / dg_dt;
+                    if dt_c.is_finite() && dt_c > 0.0 {
+                        best = Some(best.map_or(dt_c, |b| b.min(dt_c)));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns and clears the count of `ctl_state_machine` transitions fired since the previous call.
+    pub fn take_fired_transitions(&mut self) -> u64 {
+        std::mem::take(&mut self.fired_transitions)
+    }
+
     /// Real-time manual override (`Some(v)`) or Auto restore (`None`) on a PID controller's setpoint.
     pub fn set_live_sp(&mut self, comp: &str, val: Option<f64>) {
         for p in self.pids.iter_mut().filter(|p| p.comp == comp) {
@@ -294,6 +546,7 @@ fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
         "gas_orifice" | "gas_valve" | "gas_throttle" => Tgt::Gas,
         "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,
         "mag_mmf" | "mag_winding" => Tgt::Magnetic,
+        "spatial_tendon" => Tgt::Tendon,
         "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => Tgt::Chrono,
         k if crate::hyd::is_hyd(k) => Tgt::Hyd,
         _ => Tgt::Source,
@@ -455,6 +708,79 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     if !cyclic.is_empty() {
         cx.log.push(format!("warning: the controllers {} measure each other's channels in a loop: they cannot be ordered, so one of them sees the previous sample of the other (one step of delay)", cyclic.join(", ")));
     }
+    let mut breakpoints: Vec<f64> = Vec::new();
+    for p in &pids {
+        push_fn_breakpoints(&p.sp, &mut breakpoints);
+    }
+    for c in project.components.iter().filter(|c| c.kind == "ctl_grid_fault") {
+        let p = P { comp: c, project, case };
+        if let Ok(tf) = p.num("t_fault") {
+            breakpoints.push(tf);
+        }
+        if let Ok(tc) = p.num("t_clear") {
+            breakpoints.push(tc);
+        }
+    }
+    let mut fsm_monitors: Vec<FsmMonitor> = Vec::new();
+    if let Some(sg) = &signal_graph {
+        let chs = sg.channels();
+        let comp_name_of = |id: u32| project.components.iter().find(|x| x.id == id).map(|x| x.name.clone());
+        for c in project.components.iter().filter(|c| c.kind == "ctl_state_machine") {
+            let p = P { comp: c, project, case };
+            let (state_names, transitions) = parse_fsm_monitor_spec(&p.text("states"), &p.text("transitions"));
+            let init_name = p.text("initial_state");
+            let active = state_names.iter().position(|n| n == init_name.trim()).unwrap_or(0);
+            let min_dwell = p.num("min_dwell").unwrap_or(0.0).max(0.0);
+            for tr in &transitions {
+                for g in &tr.guards {
+                    if g.var == 4 {
+                        breakpoints.push(g.thresh);
+                    }
+                }
+            }
+            let mut in_src: [Option<(String, String)>; 3] = [None, None, None];
+            for conn in &project.connections {
+                let (dst_port, other) = if conn.a.comp == c.id {
+                    (conn.a.interface.as_str(), &conn.b)
+                } else if conn.b.comp == c.id {
+                    (conn.b.interface.as_str(), &conn.a)
+                } else {
+                    continue;
+                };
+                let slot = match dst_port {
+                    "in1" => 0,
+                    "in2" => 1,
+                    "in3" => 2,
+                    _ => continue,
+                };
+                if let Some(src_name) = comp_name_of(other.comp) {
+                    in_src[slot] = Some((src_name, other.interface.clone()));
+                }
+            }
+            let find_ch = |name: &str| chs.iter().position(|(cn, chn, _)| cn == &c.name && chn == name);
+            fsm_monitors.push(FsmMonitor {
+                comp: c.name.clone(),
+                in_src,
+                ch_state: find_ch("state_id"),
+                ch_dwell: find_ch("dwell_time"),
+                ch_trans: find_ch("transitions"),
+                min_dwell,
+                transitions,
+                active,
+                enter_t: 0.0,
+                last_transitions: 0,
+                last_u: [0.0; 3],
+                last_t: 0.0,
+                last_dwell: 0.0,
+                last_margin: None,
+                prev_margin: None,
+                last_dt: 0.0,
+            });
+        }
+    }
+    breakpoints.retain(|v| v.is_finite() && *v > 0.0);
+    breakpoints.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
     Ok(Some(CtlRt {
         pids,
         saved_sp: std::collections::HashMap::new(),
@@ -463,6 +789,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         signal_t_prev: None,
         signal_targets,
         signal_tables,
+        breakpoints,
+        fsm_monitors,
+        fired_transitions: 0,
     }))
 }
 
@@ -693,6 +1022,7 @@ impl CtlRt {
                     Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
                     Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
                     Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
+                    Tgt::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(&comp, &key, u)),
                     Tgt::Chrono => {
                         b.sim.function_set_const(c.fid, u);
                         true
@@ -742,6 +1072,7 @@ impl CtlRt {
                         Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
                         Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
                         Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
+                        Tgt::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(&comp, &key, u)),
                         Tgt::Chrono => {
                             if fid >= 0 {
                                 b.sim.function_set_const(fid, u);
@@ -752,6 +1083,41 @@ impl CtlRt {
                 }
             }
             let frame = sg.record_frame();
+            for mon in self.fsm_monitors.iter_mut() {
+                for (slot, src) in mon.in_src.iter().enumerate() {
+                    if let Some((src_comp, src_port)) = src {
+                        mon.last_u[slot] = sg.output_of(src_comp, src_port).unwrap_or(0.0);
+                    }
+                }
+                if let Some(i) = mon.ch_state
+                    && let Some(&sid) = frame.get(i)
+                {
+                    let next_active = sid.round().max(0.0) as usize;
+                    if next_active != mon.active {
+                        mon.active = next_active;
+                        mon.enter_t = t;
+                    }
+                }
+                if let Some(i) = mon.ch_dwell
+                    && let Some(&dw) = frame.get(i)
+                {
+                    mon.last_dwell = dw.max(0.0);
+                }
+                if let Some(i) = mon.ch_trans
+                    && let Some(&tc) = frame.get(i)
+                {
+                    let count = tc.round().max(0.0) as u64;
+                    if count > mon.last_transitions {
+                        self.fired_transitions += count - mon.last_transitions;
+                        mon.last_transitions = count;
+                        mon.enter_t = t;
+                    }
+                }
+                mon.last_t = t;
+                mon.last_dt = dt;
+                mon.prev_margin = mon.last_margin;
+                mon.last_margin = mon.signed_margin();
+            }
             for (f, val) in self.signal_fns.iter().zip(frame.into_iter()) {
                 b.sim.function_set_const(*f, val);
             }

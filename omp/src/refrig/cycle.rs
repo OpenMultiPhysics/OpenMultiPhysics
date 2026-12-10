@@ -303,8 +303,8 @@ impl Hx {
                 acc += q1;
                 rest *= 1.0 - 0.5 * (lo + hi);
                 tsc = match arr {
-                    Some(Arr::Counter) => tsc + q1 / c_s,
-                    Some(Arr::Parallel) => tsc - q1 / c_s,
+                    Some(Arr::Counter) if c_s > 1e-12 => tsc + q1 / c_s,
+                    Some(Arr::Parallel) if c_s > 1e-12 => tsc - q1 / c_s,
                     _ => tsc,
                 };
                 (hc, tc, split) = (he, te, true);
@@ -405,11 +405,13 @@ impl Hx {
             if matches!(arr, Some(Arr::Counter | Arr::Parallel)) && c_sec > 1e-9 {
                 surv *= (1.0 - k / c_sec).clamp(0.0, 1.0);
             }
-            match arr {
-                // counter flow: marching against the secondary, which lost dq on its way through the segment
-                Some(Arr::Counter) => ts += (dq - dql) / c_sec,
-                Some(Arr::Parallel) => ts -= (dq - dql) / c_sec,
-                _ => {}
+            if c_sec > 1e-12 {
+                match arr {
+                    // counter flow: marching against the secondary, which lost dq on its way through the segment
+                    Some(Arr::Counter) => ts += (dq - dql) / c_sec,
+                    Some(Arr::Parallel) => ts -= (dq - dql) / c_sec,
+                    _ => {}
+                }
             }
             if let Some(pp) = path.as_deref_mut() {
                 pp.push((p, h));
@@ -510,8 +512,8 @@ impl Compressor {
                 let (mdot, power) = m.at(f, suc, p_d, self.n);
                 let w_s = (h2s - suc.h).max(1e-3);
                 let w = if mdot > 1e-12 { (power / mdot).max(0.2 * w_s) } else { w_s / self.eta_is.max(0.05) };
-                let swept = suc.rho() * self.disp * self.n / 60.0;
-                let eta_v = if swept > 1e-12 { mdot / swept } else { 0.0 };
+                let swept = suc.rho() * self.disp * m.scale.max(1e-12) * self.n / 60.0;
+                let eta_v = if swept > 1e-12 { (mdot / swept).clamp(0.0, 1.0) } else { 0.0 };
                 (mdot, w, eta_v, (w_s / w).clamp(0.05, 1.0))
             }
         }
@@ -770,6 +772,62 @@ impl Loop {
         }
     }
 
+    /// Whether a heat exchanger has positive conductance and (for a stream secondary) positive
+    /// secondary capacity rate ṁ·c_p·f_fan [W/K].
+    fn hx_active(hx: &Hx) -> bool {
+        if hx.ua <= 1e-12 {
+            return false;
+        }
+        match hx.sec {
+            Sec::Wall => true,
+            Sec::Stream { c, .. } => c * hx.fan_now.max(0.0) > 1e-12,
+        }
+    }
+
+    /// Checks hard thermodynamic boundaries outside which no quasi-steady vapor-compression cycle
+    /// can exist:
+    /// * zero heat-transfer capability (UA = 0 or secondary capacity rate ṁ·c_p·f_fan = 0) on all
+    ///   evaporators or on all condensers (so the required heat absorption or rejection is zero);
+    /// * all active evaporators at or below the refrigerant's minimum saturation temperature
+    ///   T_sat(p_min) [K] (second law: heat cannot enter the evaporator at any pressure p ≥ p_min).
+    pub fn out_of_envelope(&self) -> Option<String> {
+        let has_evap = self.hxs.iter().any(|h| h.evap);
+        let has_cond = self.hxs.iter().any(|h| !h.evap);
+        if has_evap && !self.hxs.iter().any(|h| h.evap && Self::hx_active(h)) {
+            return Some("no active evaporator heat transfer (UA or secondary flow is zero)".into());
+        }
+        if has_cond && !self.hxs.iter().any(|h| !h.evap && Self::hx_active(h)) {
+            return Some("no active condenser heat transfer (UA or secondary flow is zero)".into());
+        }
+        if has_evap {
+            let t_min = self.fluid.tsat(self.fluid.p_min);
+            let t_evap_max = self
+                .hxs
+                .iter()
+                .filter(|h| h.evap && Self::hx_active(h))
+                .map(|h| h.t_sec)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if t_evap_max <= t_min {
+                return Some(format!(
+                    "evaporator secondary temperature ({t_evap_max:.1} K) is at or below the refrigerant minimum saturation temperature ({t_min:.1} K)"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Relative First-Law energy imbalance of the quasi-steady cycle:
+    /// |Q_cond − (Q_evap + (1 − f_loss)·P_shaft)| / max(|Q_cond|, |Q_evap + (1 − f_loss)·P_shaft|, P_shaft, 1 W).
+    /// Vanishes for a converged closed loop (h_end = h_suc); stays non-zero when Newton fails to
+    /// satisfy loop enthalpy closure.
+    pub fn energy_imbalance(&self) -> f64 {
+        let q_evap: f64 = self.hxs.iter().filter(|h| h.evap).map(|h| h.q).sum();
+        let q_cond: f64 = self.hxs.iter().filter(|h| !h.evap).map(|h| -h.q).sum();
+        let q_in = q_evap + (1.0 - self.comp.f_loss) * self.comp.p_shaft;
+        let scale = q_cond.abs().max(q_in.abs()).max(self.comp.p_shaft.abs()).max(1.0);
+        (q_cond - q_in).abs() / scale
+    }
+
     /// Damped Newton iteration from `x`: (solution, residual norm, iterations).
     fn newton(&mut self, x0: Vec<f64>) -> (Vec<f64>, f64, usize) {
         let mut x = x0;
@@ -777,9 +835,11 @@ impl Loop {
         let n = x.len();
         let mut r = self.eval(&x, false);
         let mut nr = norm(&r);
+        let mut best_sol = (x.clone(), nr);
         let mut it = 0;
         // finite-difference step: fine, coarser after a stalled line search (kinks of the heat exchanger marches)
         let mut fd = 1e-6;
+        let mut stalls = 0usize;
         while it < 60 && nr > 1e-8 {
             it += 1;
             let mut jac = vec![vec![0.0; n]; n];
@@ -813,6 +873,9 @@ impl Loop {
                 lam *= 0.5;
             }
             let (xn, rn, nn) = best.unwrap();
+            if nn < best_sol.1 {
+                best_sol = (xn.clone(), nn);
+            }
             if nn >= nr {
                 if fd < 1e-4 {
                     fd = 1e-4;
@@ -821,14 +884,26 @@ impl Loop {
                 if nr < 1e-5 {
                     break;
                 }
+                stalls += 1;
+                if stalls >= 4 {
+                    break;
+                }
             } else {
                 fd = 1e-6;
+                if nn < 0.999 * nr {
+                    stalls = 0;
+                } else {
+                    stalls += 1;
+                    if stalls >= 6 {
+                        break;
+                    }
+                }
             }
             x = xn;
             r = rn;
             nr = nn;
         }
-        (x, nr, it)
+        (best_sol.0, best_sol.1, it)
     }
 
     /// Compressor stopped: no flow, pressures equalized at the saturation pressure of the mean

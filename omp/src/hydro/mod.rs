@@ -31,6 +31,8 @@
 //! has no such option): 'Still water' removes the excitation, the radiation method chooses RIRF convolution or a
 //! state-space approximation. The TDPF step replaces the plain Chrono step: the step size of the study is fixed at assembly.
 
+pub mod bem;
+pub mod bem_h5;
 pub mod link;
 
 use crate::library::{Cat, CompDef, Dim, Domain, ParamDef, Side, choice, file, int, interface, num, text, boolean, vec3};

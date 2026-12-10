@@ -710,8 +710,8 @@ impl Net {
         (r, j)
     }
 
-    /// Newton iteration for the free node pressures; returns the iteration count.
-    fn newton(&mut self) -> usize {
+    /// Newton iteration for the free node pressures; returns `(iterations, converged)`.
+    fn newton(&mut self) -> (usize, bool) {
         let nn = self.nodes.len();
         // nodes that no branch reaches (an unwired port) keep their pressure
         let mut linked = vec![false; nn];
@@ -724,6 +724,21 @@ impl Net {
             linked[m.node[1]] = true;
         }
         let free: Vec<usize> = (0..nn).filter(|&i| !self.is_fixed(i) && linked[i]).collect();
+        let mut p_floor = vec![1.0_f64; nn];
+        for i in 0..nn {
+            if !self.steady {
+                if let Some(c) = &self.nodes[i].cav {
+                    // Explicit vapour-cavity tracking handles pinning at p_vap in cavity_pass();
+                    // keep a positive sub-vapour complementarity floor so cavity_pass() still
+                    // triggers p < p_vap without ever permitting negative absolute pressures or
+                    // stalling Newton on the intermediate pass before pinning.
+                    p_floor[i] = 0.5 * c.p_vap.max(1.0);
+                    continue;
+                }
+            }
+            // Physical cavitation floor: liquid absolute pressure cannot fall below vapour pressure.
+            p_floor[i] = self.fluids[self.nodes[i].fluid].p_vap(self.nodes[i].t).max(1.0);
+        }
         let mut p: Vec<f64> = (0..nn).map(|i| self.nodes[i].fixed.unwrap_or(self.nodes[i].p)).collect();
         for i in 0..nn {
             if let Some(c) = &self.nodes[i].cav {
@@ -732,10 +747,22 @@ impl Net {
                 }
             }
         }
+        for &i in &free {
+            if p[i] < p_floor[i] {
+                p[i] = p_floor[i];
+            }
+        }
         let nf = free.len();
-        let norm = |r: &[f64]| free.iter().map(|&i| r[i].abs()).fold(0.0, f64::max);
+        let is_cavitating = |i: usize, pv: &[f64], rv: &[f64]| {
+            pv[i] <= p_floor[i] + 1e-6 * p_floor[i].max(1.0) && rv[i] < 0.0
+        };
+        let norm = |pv: &[f64], rv: &[f64]| {
+            free.iter()
+                .map(|&i| if is_cavitating(i, pv, rv) { 0.0 } else { rv[i].abs() })
+                .fold(0.0, f64::max)
+        };
         let (mut r, mut jm) = self.eval(&p, true);
-        let mut nr = norm(&r);
+        let mut nr = norm(&p, &r);
         let mut it = 0;
         let scale = |net: &Net| net.branches.iter().map(|b| b.mdot.abs()).fold(0.0, f64::max) + net.nodes.iter().map(|n| n.src.abs()).fold(0.0, f64::max);
         let mut converged = nf == 0;
@@ -744,27 +771,33 @@ impl Net {
                 converged = true;
                 break;
             }
+            let active: Vec<usize> = free.iter().copied().filter(|&i| !is_cavitating(i, &p, &r)).collect();
+            let na = active.len();
+            if na == 0 {
+                converged = true;
+                break;
+            }
             it += 1;
-            let mut a = vec![0.0; nf * nf];
-            let mut rhs = vec![0.0; nf];
-            for (ii, &i) in free.iter().enumerate() {
+            let mut a = vec![0.0; na * na];
+            let mut rhs = vec![0.0; na];
+            for (ii, &i) in active.iter().enumerate() {
                 rhs[ii] = -r[i];
-                for (jj, &j) in free.iter().enumerate() {
-                    a[ii * nf + jj] = jm[i * nn + j];
+                for (jj, &j) in active.iter().enumerate() {
+                    a[ii * na + jj] = jm[i * nn + j];
                 }
             }
-            if solve_dense(&mut a, &mut rhs, nf).is_err() {
+            if solve_dense(&mut a, &mut rhs, na).is_err() {
                 break;
             }
             let mut alpha = 1.0;
             let mut trial = p.clone();
             let mut accepted = false;
             for _ in 0..12 {
-                for (ii, &i) in free.iter().enumerate() {
-                    trial[i] = (p[i] + alpha * rhs[ii]).max(-1e9);
+                for (ii, &i) in active.iter().enumerate() {
+                    trial[i] = (p[i] + alpha * rhs[ii]).max(p_floor[i]);
                 }
                 let (r2, _) = self.eval(&trial, false);
-                if norm(&r2) < (1.0 - 1e-4 * alpha) * nr {
+                if norm(&trial, &r2) < (1.0 - 1e-4 * alpha) * nr {
                     accepted = true;
                     break;
                 }
@@ -772,14 +805,16 @@ impl Net {
             }
             if !accepted {
                 // accept the shortest step: the residual may be at its floor
-                for (ii, &i) in free.iter().enumerate() {
-                    trial[i] = (p[i] + alpha * rhs[ii]).max(-1e9);
+                for (ii, &i) in active.iter().enumerate() {
+                    trial[i] = (p[i] + alpha * rhs[ii]).max(p_floor[i]);
                 }
             }
+            let p_prev = p;
             p = trial;
             let (r2, j2) = self.eval(&p, true);
-            let n2 = norm(&r2);
-            let stalled = (nr - n2).abs() <= 1e-15 * nr.max(1e-30) && !accepted;
+            let n2 = norm(&p, &r2);
+            let active_changed = free.iter().any(|&i| is_cavitating(i, &p_prev, &r) != is_cavitating(i, &p, &r2));
+            let stalled = (nr - n2).abs() <= 1e-15 * nr.max(1e-30) && !accepted && !active_changed;
             r = r2;
             jm = j2;
             nr = n2;
@@ -787,18 +822,16 @@ impl Net {
                 break;
             }
         }
-        if !converged && nr > 1e-8 + 1e-6 * scale(self) {
-            self.nonconv += 1;
-        }
+        let ok = converged || nr <= 1e-8 + 1e-6 * scale(self);
         for i in 0..nn {
             self.nodes[i].p = p[i];
         }
         // final flows at the solution
         let (r, _) = self.eval(&p, false);
-        self.resid = norm(&r);
+        self.resid = norm(&p, &r);
         // the residual of a pinned (vapour) node is its net inflow: the cavity volume update uses it
         self.last_r = r;
-        it
+        (it, ok)
     }
 }
 
@@ -851,16 +884,33 @@ impl Net {
 
     fn run_passes(&mut self) -> usize {
         let mut total = 0;
+        let mut last_ok = true;
         let passes = if self.steady { 1 } else { 5 };
         for pass in 0..passes {
-            total += self.newton();
+            let (it, ok) = self.newton();
+            total += it;
+            last_ok = ok;
             if self.steady || !self.nodes.iter().any(|n| n.cav.is_some()) {
                 break;
             }
             let changed = self.cavity_pass();
-            if !changed || pass + 1 == passes {
+            if !changed {
                 break;
             }
+            if pass + 1 == passes {
+                // Ensure newly pinned cavity nodes sit at p_vap rather than the sub-vapour trigger.
+                for n in self.nodes.iter_mut() {
+                    if let Some(c) = &n.cav
+                        && c.pinned
+                    {
+                        n.p = c.p_vap;
+                    }
+                }
+                break;
+            }
+        }
+        if !last_ok {
+            self.nonconv += 1;
         }
         self.iters = total;
         total

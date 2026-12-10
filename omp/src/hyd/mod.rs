@@ -227,6 +227,30 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if choice_of(c, "drive") == defs::PUMP_DRIVES[1] && !wired(c.id, "shaft") {
                     err(out, Some(c.id), "the shaft drive needs a shaft wired to the 'shaft' interface".into());
                 }
+                if choice_of(c, "drive") != defs::PUMP_DRIVES[1] && wired(c.id, "shaft") {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "the 'shaft' interface is wired, but 'Drive' is '{}' — the shaft connection is ignored (switch 'Drive' to '{}' to use it)",
+                            choice_of(c, "drive"),
+                            defs::PUMP_DRIVES[1]
+                        ),
+                    );
+                }
+            }
+            "hyd_hx" => {
+                if choice_of(c, "secondary") == defs::HX_SECONDARY[1] && (wired(c.id, "in2") || wired(c.id, "out2")) {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "secondary liquid interface ('in2'/'out2') is wired, but 'Side 2' is '{}' — the liquid connections are ignored (switch 'Side 2' to '{}' to use them)",
+                            defs::HX_SECONDARY[1],
+                            defs::HX_SECONDARY[0]
+                        ),
+                    );
+                }
             }
             "hyd_pipe" => {
                 for (k, what) in [("len", "length"), ("d", "diameter")] {
@@ -276,6 +300,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if choice_of(c, "drive") == defs::PLUNGER_DRIVES[1] && !wired(c.id, "shaft") {
                     err(out, Some(c.id), "the shaft drive needs a cam shaft wired to the 'shaft' interface".into());
                 }
+                if choice_of(c, "drive") != defs::PLUNGER_DRIVES[1] && wired(c.id, "shaft") {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "the 'shaft' interface is wired, but 'Cam drive' is '{}' — the shaft connection is ignored (switch 'Cam drive' to '{}' to use it)",
+                            choice_of(c, "drive"),
+                            defs::PLUNGER_DRIVES[1]
+                        ),
+                    );
+                }
                 if let (Some(Value::Func(crate::model::FnSpec::Const { v: hs })), Some(hc)) = (c.params.get("h_spill"), num_of(c, "h_close"))
                     && *hs <= hc
                 {
@@ -286,25 +321,45 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if !wired(c.id, "in") {
                     err(out, Some(c.id), "the liquid interface 'in' is not wired: connect the injector to its supply line".into());
                 }
-                let peer_kind = |interface: &str| -> Vec<String> {
+                let peer_ids_of_kind = |interface: &str, kind: &str| -> std::collections::HashSet<u32> {
                     p.connections
                         .iter()
                         .filter_map(|x| {
-                            if x.a.comp == c.id && x.a.interface == interface {
-                                p.comp(x.b.comp).map(|o| o.kind.clone())
+                            let other = if x.a.comp == c.id && x.a.interface == interface {
+                                Some(x.b.comp)
                             } else if x.b.comp == c.id && x.b.interface == interface {
-                                p.comp(x.a.comp).map(|o| o.kind.clone())
+                                Some(x.a.comp)
                             } else {
                                 None
-                            }
+                            };
+                            other.filter(|&oid| p.comp(oid).is_some_and(|o| o.kind == kind))
                         })
                         .collect()
                 };
-                if choice_of(c, "drive") == defs::INJ_DRIVES[1] && !peer_kind("act").iter().any(|k| k == "el_piezo") {
+                let piezos = peer_ids_of_kind("act", "el_piezo");
+                if choice_of(c, "drive") == defs::INJ_DRIVES[1] && piezos.is_empty() {
                     err(out, Some(c.id), "the piezo drive needs the 'act' interface wired to the 'act' interface of an Piezo Stack Actuator".into());
                 }
-                if wired(c.id, "cyl") && !peer_kind("cyl").iter().any(|k| k == "gas_cylinder") {
+                if piezos.len() > 1 {
+                    err(out, Some(c.id), "wire 'act' to at most one Piezo Stack Actuator".into());
+                }
+                if choice_of(c, "drive") != defs::INJ_DRIVES[1] && wired(c.id, "act") {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "the 'act' interface is wired, but 'Needle drive' is '{}' — the piezo actuator connection is ignored (switch 'Needle drive' to '{}' to use it)",
+                            choice_of(c, "drive"),
+                            defs::INJ_DRIVES[1]
+                        ),
+                    );
+                }
+                let cyls = peer_ids_of_kind("cyl", "gas_cylinder");
+                if wired(c.id, "cyl") && cyls.is_empty() {
                     err(out, Some(c.id), "wire 'cyl' to the 'inj' interface of an Engine Cylinder".into());
+                }
+                if cyls.len() > 1 {
+                    err(out, Some(c.id), "wire 'cyl' to at most one Engine Cylinder".into());
                 }
             }
             "hyd_setup" => {
@@ -323,6 +378,25 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             _ => {}
+        }
+    }
+    for c in p.components.iter().filter(|c| c.kind == "el_piezo") {
+        let injs: std::collections::HashSet<u32> = p
+            .connections
+            .iter()
+            .filter_map(|x| {
+                let other = if x.a.comp == c.id && x.a.interface == "act" {
+                    Some(x.b.comp)
+                } else if x.b.comp == c.id && x.b.interface == "act" {
+                    Some(x.a.comp)
+                } else {
+                    None
+                };
+                other.filter(|&oid| p.comp(oid).is_some_and(|o| o.kind == "hyd_injector"))
+            })
+            .collect();
+        if injs.len() > 1 {
+            warn(out, Some(c.id), "piezo actuator 'act' is wired to multiple Injector Nozzles (use one actuator per injector)".into());
         }
     }
 }

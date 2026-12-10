@@ -213,12 +213,15 @@ pub fn defs() -> Vec<CompDef> {
                 .when("model", &["Geometry"])
                 .when("fringing", &["true"]),
             num("window_len", "Window length G (McLyman)", "Geometry", "m", 0.02)
+                .when("model", &["Geometry"])
                 .when("fringing", &["true"])
                 .when("fringing_model", &["McLyman"]),
             num("slot_pitch", "Slot pitch τ_s (Carter)", "Geometry", "m", 0.01)
+                .when("model", &["Geometry"])
                 .when("fringing", &["true"])
                 .when("fringing_model", &["Carter"]),
             num("slot_opening", "Slot opening b_s (Carter)", "Geometry", "m", 0.003)
+                .when("model", &["Geometry"])
                 .when("fringing", &["true"])
                 .when("fringing_model", &["Carter"]),
             vec3("axis", "Motion axis (3D mech)", "Motion", "-", [0.0, 0.0, 1.0]).when("model", &["Geometry"]),
@@ -430,9 +433,9 @@ pub fn defs() -> Vec<CompDef> {
     let mut fem_pm_params = pm_params();
     fem_pm_params.insert(0, text("region", "Region tag", "Geometry", "magnet"));
     fem_pm_params.push(choice("dir_mode", "Magnetization pattern", "Orientation", DIR_MODES, DIR_MODES[0]));
-    fem_pm_params.push(vec3("dir", "Magnetization direction", "Orientation", "-", [0.0, 1.0, 0.0]));
-    fem_pm_params.push(int("pole_pairs", "Pole pairs (Halbach / radial)", "Orientation", 4));
-    fem_pm_params.push(vec3("origin", "Pattern center", "Orientation", "m", [0.0, 0.0, 0.0]));
+    fem_pm_params.push(vec3("dir", "Magnetization direction", "Orientation", "-", [0.0, 1.0, 0.0]).when("dir_mode", &["Uniform"]));
+    fem_pm_params.push(int("pole_pairs", "Pole pairs (Halbach / radial)", "Orientation", 4).when("dir_mode", &["Radial", "Halbach"]));
+    fem_pm_params.push(vec3("origin", "Pattern center", "Orientation", "m", [0.0, 0.0, 0.0]).when("dir_mode", &["Radial", "Halbach"]));
     v.push(cm(
         "mag_magnet",
         "FE Permanent Magnet Region",

@@ -10,6 +10,7 @@
 //! network, see [`reactor`]). The other components are property calculators and parameter sweeps with no volume that
 //! could exchange heat or mass, so they have no interfaces.
 
+pub mod cryo_tank;
 mod reactor;
 mod study;
 

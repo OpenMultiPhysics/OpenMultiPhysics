@@ -1045,6 +1045,9 @@ pub struct Circuit {
     quiet_restart: bool,
     /// the max-hold channels are reset by the result recorder at its output instants ([`Circuit::reset_holds`])
     hold_by_reader: bool,
+    /// the next committed stage starts immediately after a restart / initialization: meters integrate
+    /// with the right-endpoint value instead of trapezoidal averaging against a pre-event or eps-step sample
+    meter_restart: bool,
 }
 
 /// State saved at the start of a step so that a rejected step can be repeated.
@@ -1058,6 +1061,7 @@ struct Snap {
     gates: Vec<bool>,
     ctrls: Option<Vec<Controller>>,
     restart: bool,
+    meter_restart: bool,
     h_last: f64,
     sl_cur: Vec<(f64, f64)>,
     sl_prev: Vec<f64>,
@@ -1304,6 +1308,7 @@ impl Circuit {
             t_step_end: 0.0,
             quiet_restart: false,
             hold_by_reader: false,
+            meter_restart: true,
         };
         // channel labels from a dummy emission
         let mut labels = vec![];
@@ -2015,7 +2020,7 @@ impl Circuit {
 
     /// Source values of a stage ending at `t_src` (edges: the value just before the end), machine companions,
     /// behavioral logic delays, and solenoid stroke predictions.
-    fn prepare_stage(&mut self, t0: f64, h: f64, t_src: f64, cf: Coef) {
+    fn prepare_stage(&mut self, t0: f64, h: f64, t_src: f64, cf: Coef) -> Result<(), String> {
         let edge = self.opts.locate_events;
         let adc_sig = self.adc_signals();
         let x = &self.x;
@@ -2026,14 +2031,32 @@ impl Circuit {
                     s.last = s.wave.eval(tv);
                 }
                 Kind::Pmsm(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
                     if let Some(lr) = e.pmsm_lut.as_deref_mut() {
                         lr.prepare(m, t0, h, cf);
                     } else {
                         m.prepare(t0, h, cf);
                     }
                 }
-                Kind::Im(m) => m.prepare(t0, h, cf),
-                Kind::Solenoid(s) => s.prepare(t0, h),
+                Kind::Im(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                    m.prepare(t0, h, cf);
+                }
+                Kind::Dcm(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                }
+                Kind::Solenoid(s) => {
+                    if s.mech.ext && (!s.mech.ext_w0.is_finite() || !s.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                    s.prepare(t0, h);
+                }
                 Kind::Comparator(c) => c.prepare_step(h),
                 Kind::Schmitt(s) => s.prepare_step(h),
                 Kind::Gate(g) => {
@@ -2069,13 +2092,14 @@ impl Circuit {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// One solved and committed stage of length `h` from `t0` (sources evaluated at `t_src`).
     /// Returns `(flipped, converged)`.
     fn run_stage(&mut self, cf: Coef, h: f64, t0: f64, t_src: f64, frozen: bool) -> Result<(bool, bool), String> {
         self.t = t0;
-        self.prepare_stage(t0, h, t_src, cf);
+        self.prepare_stage(t0, h, t_src, cf)?;
         let (flipped, converged) = self.solve_step_core(Mode::Tran { h, cf }, t0 + h, frozen)?;
         if !converged && self.opts.step_halving {
             return Ok((flipped, false));
@@ -2095,7 +2119,9 @@ impl Circuit {
     /// Consistent initialization at the start of a step after a switching event: the circuit is solved once
     /// with the dynamic states frozen (a tiny backward-Euler step) in the new topology, which gives the state
     /// derivatives (capacitor currents, inductor voltages, machine terminal voltages) the trapezoidal stage needs.
-    fn refresh_derivs(&mut self, t0: f64, h: f64) -> Result<(), String> {
+    /// Returns `Ok(true)` if any capacitive / semiconductor charge state jumped impulsively over the `eps` step
+    /// (signaling the caller to use L-stable backward Euler instead of trapezoidal `b1 = -1` ringing).
+    fn refresh_derivs(&mut self, t0: f64, h: f64) -> Result<bool, String> {
         let eps = (1e-3 * h).max(1e-18);
         let cf = Coef::be(eps);
         let nn = self.n_nodes;
@@ -2104,14 +2130,32 @@ impl Circuit {
             match &mut e.kind {
                 Kind::V(s) | Kind::I(s) => s.last = s.wave.eval(if locate { if s.wave.has_edges() { t0 + 1e-6 * h } else { t0 } } else { t0 + h }),
                 Kind::Pmsm(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
                     if let Some(lr) = e.pmsm_lut.as_deref_mut() {
                         lr.prepare(m, t0, eps, cf);
                     } else {
                         m.prepare(t0, eps, cf);
                     }
                 }
-                Kind::Im(m) => m.prepare(t0, eps, cf),
-                Kind::Solenoid(s) => s.prepare(t0, eps),
+                Kind::Im(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                    m.prepare(t0, eps, cf);
+                }
+                Kind::Dcm(m) => {
+                    if m.mech.ext && (!m.mech.ext_w0.is_finite() || !m.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                }
+                Kind::Solenoid(s) => {
+                    if s.mech.ext && (!s.mech.ext_w0.is_finite() || !s.mech.ext_acc.is_finite()) {
+                        return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
+                    }
+                    s.prepare(t0, eps);
+                }
                 _ => {}
             }
         }
@@ -2121,11 +2165,15 @@ impl Circuit {
         self.lu_tol = 1e-18;
         solved?;
         let x = self.x.clone();
+        let mut impulsive = false;
         for e in self.elems.iter_mut() {
             let br = e.br;
             match &mut e.kind {
                 Kind::C { a, b, c, v0, i0, .. } => {
                     let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    if (v - *v0).abs() > 0.05 * (1.0 + v.abs().max(v0.abs())) {
+                        impulsive = true;
+                    }
                     *i0 = *c * cf.a0 * (v - *v0);
                 }
                 Kind::Ind(l) => {
@@ -2149,7 +2197,13 @@ impl Circuit {
                         Self::volt(&x, m.nodes[2]),
                         Self::volt(&x, m.nodes[3]),
                     ];
+                    let q_old = m.q0;
                     m.refresh_derivs(v, cf);
+                    for k in 0..4 {
+                        if (m.eval.q[k] - q_old[k]).abs() > 0.05 * (1e-13 + m.eval.q[k].abs().max(q_old[k].abs())) {
+                            impulsive = true;
+                        }
+                    }
                 }
                 Kind::Bjt(bj) => {
                     let v = [
@@ -2157,9 +2211,21 @@ impl Circuit {
                         Self::volt(&x, bj.int_nodes[1]),
                         Self::volt(&x, bj.int_nodes[2]),
                     ];
+                    let q_old = bj.q0;
                     bj.refresh_derivs(v, cf);
+                    for k in 0..3 {
+                        if (bj.eval.q[k] - q_old[k]).abs() > 0.05 * (1e-13 + bj.eval.q[k].abs().max(q_old[k].abs())) {
+                            impulsive = true;
+                        }
+                    }
                 }
-                Kind::Shockley(s) => s.refresh_derivs(Self::volt(&x, s.a) - Self::volt(&x, s.k), cf),
+                Kind::Shockley(s) => {
+                    let q_old = s.q0;
+                    s.refresh_derivs(Self::volt(&x, s.a) - Self::volt(&x, s.k), cf);
+                    if (s.q_d - q_old).abs() > 0.05 * (1e-13 + s.q_d.abs().max(q_old.abs())) {
+                        impulsive = true;
+                    }
+                }
                 Kind::SatInd(s) => {
                     let cur = x[nn - 1 + br];
                     let v = Self::volt(&x, s.p) - Self::volt(&x, s.n);
@@ -2181,26 +2247,24 @@ impl Circuit {
                     o.refresh_derivs(v_nodes, x[nn - 1 + br], cf);
                 }
                 // quantities integrated by the trapezoidal rule start from their value in the new topology
+                // (meters do NOT take the artificial eps = 1e-3·h impulse sample — `meter_restart` makes
+                // `commit` integrate the first post-restart stage with its right-endpoint value instead)
                 Kind::Sw(s) => {
                     let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
                     let (i_tr, i_d) = s.currents(v);
                     s.p_cond = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
                 }
-                Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
-                Kind::Ammeter(m) => {
-                    m.val = x[nn - 1 + br];
-                    m.pw = Self::volt(&x, m.p) * m.val;
-                }
                 _ => {}
             }
         }
+        self.meter_restart = true;
         if self.opts.adaptive {
             let mut cur = std::mem::take(&mut self.sl_cur);
             self.slots(&mut cur);
             self.sl_cur = cur;
             self.prev_valid = false;
         }
-        Ok(())
+        Ok(impulsive)
     }
 
     // ---- state variables for the error control
@@ -2380,6 +2444,7 @@ impl Circuit {
         sn.legs.clone_from(&self.legs);
         sn.gates.clone_from(&self.gates);
         sn.restart = self.restart;
+        sn.meter_restart = self.meter_restart;
         sn.h_last = self.h_last;
         sn.sl_cur.clone_from(&self.sl_cur);
         sn.sl_prev.clone_from(&self.sl_prev);
@@ -2403,6 +2468,7 @@ impl Circuit {
         self.legs.clone_from(&sn.legs);
         self.gates.clone_from(&sn.gates);
         self.restart = sn.restart;
+        self.meter_restart = sn.meter_restart;
         self.h_last = sn.h_last;
         self.sl_cur.clone_from(&sn.sl_cur);
         self.sl_prev.clone_from(&sn.sl_prev);
@@ -2427,7 +2493,7 @@ impl Circuit {
         self.unfrozen = false;
         let max_tries = if self.opts.step_halving { 32 } else { 24 };
         loop {
-            match self.try_step(h_want, t_end, h_force, tries >= max_tries, tries > 0)? {
+            match self.try_step(h_want, t_end, h_force, tries >= max_tries, tries > 0, rej)? {
                 Out::Done(h) => return Ok(h),
                 Out::Retry(h) => {
                     self.restore_snapshot();
@@ -2439,7 +2505,7 @@ impl Circuit {
         }
     }
 
-    fn try_step(&mut self, h_want: f64, t_end: f64, h_force: Option<f64>, force: bool, rejected: bool) -> Result<Out, String> {
+    fn try_step(&mut self, h_want: f64, t_end: f64, h_force: Option<f64>, force: bool, rejected: bool, can_retry: bool) -> Result<Out, String> {
         let t0 = self.t;
         let locate = self.opts.locate_events;
         let adaptive = self.opts.adaptive;
@@ -2478,9 +2544,23 @@ impl Circuit {
         let restart_step = self.restart;
         let quiet = std::mem::take(&mut self.quiet_restart);
         self.restart = false;
-        let be_step = std::mem::take(&mut self.be_retry);
+        let can_halve = can_retry && self.opts.step_halving && !force && h > 2.0 * MIN_CIRCUIT_STEP;
+        let mut be_step = std::mem::take(&mut self.be_retry);
+        let mut impulsive = false;
         if restart_step {
-            self.refresh_derivs(t0, h)?;
+            match self.refresh_derivs(t0, h) {
+                Ok(imp) => {
+                    impulsive = imp;
+                    if imp {
+                        be_step = true;
+                    }
+                }
+                Err(_) if can_halve => {
+                    self.be_retry = true;
+                    return Ok(Out::Retry((0.5 * h).max(MIN_CIRCUIT_STEP)));
+                }
+                Err(e) => return Err(e),
+            }
         }
         let h_ev_min = (1e-3 * self.h_sub).max(1e-18);
         let mut frozen = locate && !force && self.has_nat && !self.unfrozen;
@@ -2503,7 +2583,6 @@ impl Circuit {
             CircuitMethod::Trapezoidal | CircuitMethod::Bdf2 => restart_step || self.h_last <= 0.0,
             CircuitMethod::BackwardEuler => false,
         };
-        let can_halve = self.opts.step_halving && !force && h > 2.0 * MIN_CIRCUIT_STEP;
         let mut sg: Option<Vec<(f64, f64)>> = None;
         let mut t_a = t0;
         if comp {
@@ -2526,7 +2605,7 @@ impl Circuit {
                 }
                 self.stats.unconverged += 1;
             }
-            if fl && !restart_step && !force {
+            if can_retry && fl && !restart_step && !force {
                 // a switch state changed inside the step (unlocated event): redo the step as a restart step
                 self.be_retry = true;
                 return Ok(Out::Retry(h));
@@ -2567,7 +2646,7 @@ impl Circuit {
                 }
                 self.stats.unconverged += 1;
             }
-            if fl && !restart_step && !force {
+            if can_retry && fl && !restart_step && !force {
                 self.be_retry = true;
                 return Ok(Out::Retry(h));
             }
@@ -2593,7 +2672,7 @@ impl Circuit {
                 }
                 self.stats.unconverged += 1;
             }
-            if fl && !restart_step && !force && !be_step && method != CircuitMethod::BackwardEuler {
+            if can_retry && fl && !restart_step && !force && !be_step && method != CircuitMethod::BackwardEuler {
                 self.be_retry = true;
                 return Ok(Out::Retry(h));
             }
@@ -2622,7 +2701,7 @@ impl Circuit {
         }
         // error control
         let mut err = 0.0;
-        if adaptive && !force {
+        if adaptive && !force && !impulsive {
             err = self.lte_norm(&s0, sg.as_deref(), &fp, hp, pv, h);
             if err > 1.0 && h > self.h_lo * (1.0 + 1e-9) {
                 let pw = if comp || method != CircuitMethod::BackwardEuler { 3.0 } else { 2.0 };
@@ -2717,6 +2796,7 @@ impl Circuit {
         }
         let partners = &self.partners;
         let stage_frozen = self.stage_frozen;
+        let meter_restart = self.meter_restart;
         for (ei, e) in self.elems.iter_mut().enumerate() {
             let br = e.br;
             match &mut e.kind {
@@ -2875,17 +2955,30 @@ impl Circuit {
                 }
                 Kind::Voltmeter(m) => {
                     let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
-                    // trapezoidal accumulation (m.val: value at the start of the stage)
-                    m.acc += 0.5 * (m.val + v) * h;
-                    m.acc2 += 0.5 * (m.val * m.val + v * v) * h;
+                    if meter_restart {
+                        // right-endpoint rule on the first stage after a restart avoids mixing
+                        // pre-event values or artificial refresh_derivs impulses into running RMS / mean
+                        m.acc += v * h;
+                        m.acc2 += v * v * h;
+                    } else {
+                        // trapezoidal accumulation (m.val: value at the start of the stage)
+                        m.acc += 0.5 * (m.val + v) * h;
+                        m.acc2 += 0.5 * (m.val * m.val + v * v) * h;
+                    }
                     m.val = v;
                 }
                 Kind::Ammeter(m) => {
                     let cur = x[nn - 1 + br];
                     let pw = Self::volt(&x, m.p) * cur;
-                    m.acc += 0.5 * (m.val + cur) * h;
-                    m.acc2 += 0.5 * (m.val * m.val + cur * cur) * h;
-                    m.e += 0.5 * (m.pw + pw) * h;
+                    if meter_restart {
+                        m.acc += cur * h;
+                        m.acc2 += cur * cur * h;
+                        m.e += pw * h;
+                    } else {
+                        m.acc += 0.5 * (m.val + cur) * h;
+                        m.acc2 += 0.5 * (m.val * m.val + cur * cur) * h;
+                        m.e += 0.5 * (m.pw + pw) * h;
+                    }
                     m.val = cur;
                     m.pw = pw;
                 }
@@ -3007,6 +3100,7 @@ impl Circuit {
             }
         }
         self.sw_bad = bad;
+        self.meter_restart = false;
         self.t = t1;
     }
 
@@ -3160,7 +3254,10 @@ impl Circuit {
         let h_fix = dt / n;
         self.h_sub = h_fix;
         let adaptive = self.opts.adaptive;
-        self.h_lo = if self.opts.h_min > 0.0 { self.opts.h_min } else { 1e-4 * h_fix };
+        // Default auto floor 1e-2 * h_fix gives 100x adaptive edge refinement while preventing
+        // pathological step collapse (e.g. 1e-11 s on unresolved picofarad PCB parasitics);
+        // an explicit user `h_min > 0` overrides this floor directly.
+        self.h_lo = if self.opts.h_min > 0.0 { self.opts.h_min } else { 1e-2 * h_fix };
         self.h_hi = if self.opts.h_max > 0.0 { self.opts.h_max } else { 8.0 * h_fix };
         self.h_hi = self.h_hi.max(self.h_lo);
         if adaptive && self.h_try <= 0.0 {
@@ -3234,12 +3331,101 @@ impl Circuit {
             } else {
                 1e-6
             };
-            if self.refresh_derivs(0.0, h_init).is_ok() {
-                let x = self.x.clone();
+            if let Ok(mut imp) = self.refresh_derivs(0.0, h_init) {
+                let has_semi = self
+                    .elems
+                    .iter()
+                    .any(|e| matches!(e.kind, Kind::Mosfet(_) | Kind::Bjt(_) | Kind::Shockley(_) | Kind::OpAmp(_)));
+                let sync_semi = |elems: &mut [Elem], x: &[f64], nn: usize| {
+                    for e in elems.iter_mut() {
+                        let br = e.br;
+                        match &mut e.kind {
+                            Kind::Mosfet(m) => {
+                                let v = [
+                                    Self::volt(x, m.nodes[0]),
+                                    Self::volt(x, m.nodes[1]),
+                                    Self::volt(x, m.nodes[2]),
+                                    Self::volt(x, m.nodes[3]),
+                                ];
+                                m.sync_voltages(v);
+                                m.q0 = m.eval.q;
+                                m.qm = m.eval.q;
+                                m.iq0 = [0.0; 4];
+                                m.i_term = m.eval.i_dc;
+                            }
+                            Kind::Bjt(bj) => {
+                                let v = [
+                                    Self::volt(x, bj.int_nodes[0]),
+                                    Self::volt(x, bj.int_nodes[1]),
+                                    Self::volt(x, bj.int_nodes[2]),
+                                ];
+                                bj.v_op = v;
+                                bj.eval = bj.params.eval_intrinsic(v[0], v[1], v[2], bj.tj);
+                                bj.q0 = bj.eval.q;
+                                bj.qm = bj.eval.q;
+                                bj.iq0 = [0.0; 3];
+                                bj.i_term = bj.eval.i_dc;
+                            }
+                            Kind::Shockley(s) => {
+                                s.update_newton(Self::volt(x, s.a) - Self::volt(x, s.k), None);
+                                s.q0 = s.q_d;
+                                s.qm = s.q_d;
+                                s.iq0 = 0.0;
+                                s.i_tot = s.id_dc;
+                            }
+                            Kind::OpAmp(o) => {
+                                let v_nodes = [
+                                    Self::volt(x, o.inp),
+                                    Self::volt(x, o.inm),
+                                    Self::volt(x, o.out),
+                                    Self::volt(x, o.vdd),
+                                    Self::volt(x, o.vss),
+                                ];
+                                let v1 = x[nn - 1 + br];
+                                o.update_newton(v_nodes, v1);
+                                o.vid0 = o.vid_op;
+                                o.vidm = o.vid_op;
+                                o.icin0 = 0.0;
+                                o.v1_0 = v1;
+                                o.v1_m = v1;
+                                o.icp0 = 0.0;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
                 let nn = self.n_nodes;
+                if has_semi {
+                    // Equilibrate semiconductor intrinsic charges with the held C/L initial conditions so
+                    // step 1 does not see a spurious capacitive-divider mismatch between `q0` and `C.v0`.
+                    sync_semi(&mut self.elems, &self.x, nn);
+                    for _ in 0..8 {
+                        let x_prev = self.x.clone();
+                        match self.refresh_derivs(0.0, h_init) {
+                            Ok(imp_next) => {
+                                imp = imp_next;
+                                sync_semi(&mut self.elems, &self.x, nn);
+                                let max_dv = self.x.iter().zip(&x_prev).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+                                if max_dv < 1e-6 {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                self.x = x_prev;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let x = self.x.clone();
                 for e in self.elems.iter_mut() {
                     let br = e.br;
                     match &mut e.kind {
+                        Kind::Voltmeter(m) => m.val = Self::volt(&x, m.p) - Self::volt(&x, m.n),
+                        Kind::Ammeter(m) if !imp => {
+                            m.val = x[nn - 1 + br];
+                            m.pw = Self::volt(&x, m.p) * m.val;
+                        }
                         Kind::C { i0, i, .. } => *i = *i0,
                         Kind::Sw(s) => {
                             let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);

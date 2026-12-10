@@ -1,7 +1,7 @@
-//! Polynomial Chaos Expansion (PCE) surrogate with orthonormal Hermite, Legendre, and Jacobi
-//! bases, hyperbolic/total-degree truncation, best-LOO `Q^2` degree selection via `faer` thin QR
-//! / augmented ridge QR, and Mara–Tarantola (2012) correlated + Sudret (2008) analytical Sobol
-//! sensitivity indices.
+//! Polynomial Chaos Expansion (PCE) surrogate with orthonormal Hermite, Legendre, Jacobi, and
+//! discrete Stieltjes (for empirical distributions) bases, hyperbolic/total-degree truncation,
+//! best-LOO `Q^2` degree selection via `faer` thin QR / augmented ridge QR, and Mara–Tarantola
+//! (2012) correlated + Sudret (2008) analytical Sobol sensitivity indices.
 
 use crate::opt::copula::{norm_inv_cdf, GaussianCopula, PreparedMarginal};
 use crate::opt::samplers::SobolSeq;
@@ -18,6 +18,12 @@ pub enum PolyFamily {
     Legendre,
     /// Normalized Jacobi polynomials on `u = 2*(x - lo)/(hi - lo) - 1` for `Beta(alpha, beta)`.
     Jacobi { alpha: f64, beta: f64 },
+    /// Discrete orthonormal polynomials constructed via the Stieltjes procedure (Gautschi 2004,
+    /// §2.2.3) on standardized empirical atoms `t = (x - mean) / std`:
+    /// `beta[k] * psi_{k+1}(t) = (t - alpha[k]) * psi_k(t) - beta[k-1] * psi_{k-1}(t)`
+    /// (`beta[-1] = 0`, `psi_0(t) = 1`), guaranteeing exact discrete orthonormality
+    /// `sum_i w_i psi_a(t_i) psi_b(t_i) = delta_{ab}` and unbiased PCE moments `c_0 = E[Y]`.
+    DiscreteStieltjes { alpha: Vec<f64>, beta: Vec<f64> },
 }
 
 #[derive(Clone, Debug)]
@@ -27,8 +33,107 @@ enum InputMap {
     LogNormal { mu_ln: f64, sigma_ln: f64 },
     Uniform { lo: f64, hi: f64 },
     Beta { lo: f64, hi: f64 },
+    Empirical { mean: f64, std: f64 },
     MarginCdfToStdNormal(PreparedMarginal),
     CopulaNataf,
+}
+
+/// Builds the exact discrete orthonormal polynomial recurrence `(alpha, beta)` via the Stieltjes
+/// procedure on empirical support atoms `xs` with cumulative weights `cum`, returning
+/// `(PolyFamily::DiscreteStieltjes, InputMap::Empirical, max_valid_degree)`.
+fn build_empirical_stieltjes(
+    xs: &[f64],
+    cum: &[f64],
+    max_deg: usize,
+) -> (PolyFamily, InputMap, usize) {
+    let m = xs.len();
+    if m == 0 {
+        return (
+            PolyFamily::DiscreteStieltjes {
+                alpha: Vec::new(),
+                beta: Vec::new(),
+            },
+            InputMap::Empirical {
+                mean: 0.0,
+                std: 1.0,
+            },
+            0,
+        );
+    }
+    let mut ws = Vec::with_capacity(m);
+    let mut w_sum = 0.0;
+    for i in 0..m {
+        let prev = if i == 0 { 0.0 } else { cum[i - 1] };
+        let w = (cum[i] - prev).max(0.0);
+        ws.push(w);
+        w_sum += w;
+    }
+    if w_sum <= 0.0 {
+        let w = 1.0 / m as f64;
+        ws.fill(w);
+    } else {
+        for w in &mut ws {
+            *w /= w_sum;
+        }
+    }
+
+    let mean: f64 = xs.iter().zip(&ws).map(|(&x, &w)| w * x).sum();
+    let var: f64 = xs
+        .iter()
+        .zip(&ws)
+        .map(|(&x, &w)| w * (x - mean).powi(2))
+        .sum();
+    if m <= 1 || var <= 1e-30 {
+        return (
+            PolyFamily::DiscreteStieltjes {
+                alpha: Vec::new(),
+                beta: Vec::new(),
+            },
+            InputMap::Empirical { mean, std: 1.0 },
+            0,
+        );
+    }
+
+    let std = var.sqrt();
+    let ts: Vec<f64> = xs.iter().map(|&x| (x - mean) / std).collect();
+    let deg = max_deg.min(m - 1);
+    let mut alpha = Vec::with_capacity(deg);
+    let mut beta = Vec::with_capacity(deg);
+    let mut v_prev = vec![0.0; m];
+    let mut v_cur = vec![1.0; m];
+    let mut beta_prev = 0.0;
+
+    for _ in 0..deg {
+        let a_k: f64 = ws
+            .iter()
+            .zip(&ts)
+            .zip(&v_cur)
+            .map(|((&w, &t), &vc)| w * t * vc * vc)
+            .sum();
+        let mut r = Vec::with_capacity(m);
+        let mut norm_sq = 0.0;
+        for i in 0..m {
+            let ri = (ts[i] - a_k) * v_cur[i] - beta_prev * v_prev[i];
+            norm_sq += ws[i] * ri * ri;
+            r.push(ri);
+        }
+        let b_k = norm_sq.max(0.0).sqrt();
+        if !b_k.is_finite() || b_k <= 1e-14 {
+            break;
+        }
+        alpha.push(a_k);
+        beta.push(b_k);
+        v_prev = v_cur;
+        v_cur = r.into_iter().map(|ri| ri / b_k).collect();
+        beta_prev = b_k;
+    }
+
+    let eff_deg = alpha.len();
+    (
+        PolyFamily::DiscreteStieltjes { alpha, beta },
+        InputMap::Empirical { mean, std },
+        eff_deg,
+    )
 }
 
 fn jacobi_inv_norms(alpha: f64, beta: f64, deg: usize) -> Vec<f64> {
@@ -108,6 +213,14 @@ fn eval_1d_basis_with_norms(
             };
             for k in 1..=deg {
                 out[k] = p[k] * inv[k];
+            }
+        }
+        PolyFamily::DiscreteStieltjes { alpha, beta } => {
+            let n_rec = deg.min(alpha.len()).min(beta.len());
+            for k in 0..n_rec {
+                let prev = if k > 0 { out[k - 1] } else { 0.0 };
+                let b_prev = if k > 0 { beta[k - 1] } else { 0.0 };
+                out[k + 1] = ((t - alpha[k]) * out[k] - b_prev * prev) / beta[k];
             }
         }
     }
@@ -241,20 +354,27 @@ impl Pce {
             any
         });
 
-        let (basis, maps): (Vec<PolyFamily>, Vec<InputMap>) = match vars {
+        let req_deg = max_degree.max(1);
+        let (basis, maps, dim_max_deg): (Vec<PolyFamily>, Vec<InputMap>, Vec<usize>) = match vars {
             None => (
                 vec![PolyFamily::Legendre; d],
                 vec![InputMap::UnitLegendre; d],
+                vec![req_deg; d],
             ),
             Some(vs) => {
                 if vs.len() != d {
                     return Err("PCE vars length mismatch".into());
                 }
                 if has_corr && copula.is_some() {
-                    (vec![PolyFamily::Hermite; d], vec![InputMap::CopulaNataf; d])
+                    (
+                        vec![PolyFamily::Hermite; d],
+                        vec![InputMap::CopulaNataf; d],
+                        vec![req_deg; d],
+                    )
                 } else {
                     let mut bs = Vec::with_capacity(d);
                     let mut ms = Vec::with_capacity(d);
+                    let mut dm = Vec::with_capacity(d);
                     for v in vs {
                         match &v.dist {
                             Distribution::Normal { mean, std } => {
@@ -263,6 +383,7 @@ impl Pce {
                                     mean: *mean,
                                     std: *std,
                                 });
+                                dm.push(req_deg);
                             }
                             Distribution::LogNormal { mu_ln, sigma_ln } => {
                                 bs.push(PolyFamily::Hermite);
@@ -270,10 +391,12 @@ impl Pce {
                                     mu_ln: *mu_ln,
                                     sigma_ln: *sigma_ln,
                                 });
+                                dm.push(req_deg);
                             }
                             Distribution::Uniform { lo, hi } => {
                                 bs.push(PolyFamily::Legendre);
                                 ms.push(InputMap::Uniform { lo: *lo, hi: *hi });
+                                dm.push(req_deg);
                             }
                             Distribution::Beta { alpha, beta, lo, hi } => {
                                 bs.push(PolyFamily::Jacobi {
@@ -281,24 +404,48 @@ impl Pce {
                                     beta: *beta,
                                 });
                                 ms.push(InputMap::Beta { lo: *lo, hi: *hi });
+                                dm.push(req_deg);
+                            }
+                            Distribution::Empirical { .. } => {
+                                let pm = PreparedMarginal::from_dist(&v.dist)?;
+                                if let PreparedMarginal::Empirical { xs, cum } = pm {
+                                    let (fam, map, eff_deg) =
+                                        build_empirical_stieltjes(&xs, &cum, req_deg);
+                                    bs.push(fam);
+                                    ms.push(map);
+                                    dm.push(eff_deg);
+                                } else {
+                                    bs.push(PolyFamily::Hermite);
+                                    ms.push(InputMap::MarginCdfToStdNormal(pm));
+                                    dm.push(req_deg);
+                                }
                             }
                             other => {
                                 bs.push(PolyFamily::Hermite);
                                 ms.push(InputMap::MarginCdfToStdNormal(
                                     PreparedMarginal::from_dist(other)?,
                                 ));
+                                dm.push(req_deg);
                             }
                         }
                     }
-                    (bs, ms)
+                    (bs, ms, dm)
                 }
             }
         };
 
+        let filtered_indices = |deg: usize| -> Vec<Vec<usize>> {
+            multi_indices(d, deg, q_norm)
+                .into_iter()
+                .filter(|alpha| alpha.iter().enumerate().all(|(j, &a)| a <= dim_max_deg[j]))
+                .collect()
+        };
+
         // Feasible maximum degree under 0.85 * n ceiling, then select degree maximizing LOO Q^2
-        let mut deg_max = max_degree.max(1);
+        let global_dim_cap: usize = dim_max_deg.iter().copied().sum();
+        let mut deg_max = req_deg.min(global_dim_cap);
         let max_p = ((n as f64 * 0.85).floor() as usize).max(2);
-        while deg_max > 1 && multi_indices(d, deg_max, q_norm).len() > max_p {
+        while deg_max > 1 && filtered_indices(deg_max).len() > max_p {
             deg_max -= 1;
         }
 
@@ -355,8 +502,9 @@ impl Pce {
         }
         let mut best: Option<FitCand> = None;
 
-        for cand_deg in 1..=deg_max {
-            let indices = multi_indices(d, cand_deg, q_norm);
+        let deg_start_cand = if deg_max == 0 { 0 } else { 1 };
+        for cand_deg in deg_start_cand..=deg_max {
+            let indices = filtered_indices(cand_deg);
             let p_terms = indices.len();
             let mut psi = Mat::<f64>::zeros(n, p_terms);
             for i in 0..n {
@@ -945,6 +1093,7 @@ fn map_scalar(map: &InputMap, x: f64) -> f64 {
         InputMap::Uniform { lo, hi } | InputMap::Beta { lo, hi } => {
             2.0 * ((x - lo) / (hi - lo).max(1e-15)) - 1.0
         }
+        InputMap::Empirical { mean, std } => (x - mean) / std.max(1e-15),
         InputMap::MarginCdfToStdNormal(pm) => {
             let u = pm.cdf_midstep(x);
             norm_inv_cdf(u)

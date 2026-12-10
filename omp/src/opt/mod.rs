@@ -140,7 +140,9 @@ pub use engine::{
     OptMsg,
 };
 pub use onnx_npu::{
-    probe_npu_runtime, CompiledPinnInference, InferenceBackend, NpuRuntimeInfo,
+    encode_json_mlp_onnx, probe_npu_runtime, CompiledPinnInference, InferenceBackend,
+    JsonMlpLayerSpec, JsonMlpSpec, NpuRuntimeInfo, OnnxModelSession, PolicyActivation,
+    WeightMatrix,
 };
 pub use schema::*;
 

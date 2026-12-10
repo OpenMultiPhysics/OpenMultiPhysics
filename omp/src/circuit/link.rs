@@ -19,6 +19,94 @@ use num_complex::Complex64;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Standardized scalar interface signal history for multi-rate co-simulation extrapolation
+/// (Busch 2016, ZAMM 96(9):1061–1081; Arnold et al. 2013).
+///
+/// Tracks the three most recent sample values `(u0, u_m1, u_m2)` and previous macro step `h_m1` [s].
+/// Over the current macro step `s in [0, h]`:
+/// - Smooth regime: First-Order Hold (FOH) `u(s) = u0 + ((u0 - u_m1) / h_m1) * s`, raising
+///   coupling convergence from O(H) to O(H^2).
+/// - Discontinuity / event / kink regime: drops automatically to Zero-Order Hold (ZOH) `u(s) = u0`
+///   when `event_zoh == true`, fewer than two samples are recorded, `h_m1 <= 0`, or the second-difference
+///   kink indicator triggers: `|u0 - 2*u_m1 + u_m2| > 0.25 * (|u0 - u_m1| + floor)`.
+#[derive(Clone, Copy, Debug)]
+pub struct InterfaceHistory {
+    pub u0: f64,
+    pub u_m1: f64,
+    pub u_m2: f64,
+    pub h_m1: f64,
+    pub event_zoh: bool,
+    pub samples: u8,
+    pub floor: f64,
+}
+
+impl Default for InterfaceHistory {
+    fn default() -> Self {
+        Self::new(1e-6)
+    }
+}
+
+impl InterfaceHistory {
+    pub fn new(floor: f64) -> Self {
+        Self {
+            u0: 0.0,
+            u_m1: 0.0,
+            u_m2: 0.0,
+            h_m1: 0.0,
+            event_zoh: false,
+            samples: 0,
+            floor: floor.max(1e-12),
+        }
+    }
+
+    /// Records a new sample `u` obtained after advancing by `h_prev` [s].
+    pub fn push(&mut self, u: f64, h_prev: f64) {
+        if !u.is_finite() {
+            return;
+        }
+        self.u_m2 = self.u_m1;
+        self.u_m1 = self.u0;
+        self.u0 = u;
+        self.h_m1 = if h_prev > 0.0 && h_prev.is_finite() { h_prev } else { 0.0 };
+        self.samples = self.samples.saturating_add(1).min(3);
+    }
+
+    /// Arms a one-step order drop to ZOH after a detected discontinuity or event crossing.
+    pub fn mark_event(&mut self) {
+        self.event_zoh = true;
+    }
+
+    /// Clears the one-step ZOH order-drop flag once the safe ZOH step has been consumed.
+    pub fn clear_event(&mut self) {
+        self.event_zoh = false;
+    }
+
+    /// True when the second-difference kink indicator detects a slope discontinuity.
+    pub fn is_kink(&self) -> bool {
+        if self.samples < 3 {
+            return false;
+        }
+        let d2 = (self.u0 - 2.0 * self.u_m1 + self.u_m2).abs();
+        let d1 = (self.u0 - self.u_m1).abs();
+        d2 > 0.25 * (d1 + self.floor.max(1e-12))
+    }
+
+    /// Evaluates the interface signal at offset `s in [0, h]` [s] into the current macro step `h` [s],
+    /// using FOH when smooth and dropping to ZOH when `event_zoh` is armed or a kink is detected.
+    pub fn extrapolate(&self, s: f64, h: f64) -> f64 {
+        if self.event_zoh || self.samples < 2 || self.h_m1 <= 1e-15 || self.is_kink() || !s.is_finite() || !h.is_finite() {
+            return self.u0;
+        }
+        let sc = s.clamp(0.0, h.max(0.0));
+        self.u0 + ((self.u0 - self.u_m1) / self.h_m1) * sc
+    }
+
+    /// Exact step-averaged value `(1/h) * ∫_0^h u(s) ds` over a macro step of length `h` [s].
+    pub fn mean_over_step(&self, h: f64) -> f64 {
+        self.extrapolate(0.5 * h, h)
+    }
+}
+
 /// Coupling of a machine to a Chrono shaft: the machine element, the shaft and the externally
 /// driven torque item.
 #[derive(Clone, Debug)]
@@ -58,6 +146,14 @@ pub struct Runtime {
     saved_legs: HashMap<(String, String), Vec<Option<FnSpec>>>,
     saved_loads: HashMap<String, FnSpec>,
     live_locked: HashSet<(String, String)>,
+    /// Standardized FOH/ZOH shaft-speed histories for multi-rate motor coupling.
+    pub(crate) motor_omega_hist: Vec<InterfaceHistory>,
+    /// Cumulative thermostat switching count from previous macro step (event localization).
+    pub(crate) last_thermostat_ops: u64,
+    /// Previous and latest signed `el_thermostat` temperature margin `T - T_thresh` [K].
+    pub(crate) prev_thermostat_margin: Option<f64>,
+    pub(crate) last_thermostat_margin: Option<f64>,
+    pub(crate) last_thermostat_dt: f64,
 }
 
 impl Runtime {
@@ -584,22 +680,159 @@ impl Built {
     /// mean of the extrapolated speed over the step: the damper then removes c·ω(t), and the net torque is
     /// T_em(ω̂) + c·(ω̄ − ω(t)), which equals T_em at ω̄ = ω for any c, while the part −c·ω(t) is integrated implicitly by Chrono.
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
+        self.step_with(dt, |_, _| {})
+    }
+
+    /// True if any active physics domain requires a strictly constant macro time step
+    /// (hydraulic Method-of-Characteristics wave pipes or Chrono::FSI-TDPF wave hydrodynamics).
+    pub fn has_fixed_grid_domain(&self) -> bool {
+        self.hyd.as_ref().is_some_and(|h| !h.net.moc.is_empty()) || self.hydro.is_some()
+    }
+
+    /// Signed temperature margin `T - T_thresh` [K] closest to zero across all `el_thermostat`
+    /// elements in the circuit (switches when the margin crosses 0).
+    pub fn thermostat_guard_margin(&self) -> Option<f64> {
+        let rt = self.circuit.as_ref()?;
+        let mut best: Option<f64> = None;
+        for e in &rt.circuit.elems {
+            if let Kind::R { heat: Some(h), .. } = &e.kind
+                && let Some(hy) = &h.hyst
+            {
+                let m = if hy.open_on_rise {
+                    if hy.closed {
+                        Some(h.t - hy.t_hi)
+                    } else if !hy.latch {
+                        Some(h.t - hy.t_lo)
+                    } else {
+                        None
+                    }
+                } else if !hy.closed {
+                    Some(h.t - hy.t_hi)
+                } else {
+                    Some(h.t - hy.t_lo)
+                };
+                if let Some(v) = m
+                    && v.is_finite()
+                    && best.is_none_or(|b| v.abs() < b.abs())
+                {
+                    best = Some(v);
+                }
+            }
+        }
+        best
+    }
+
+    /// Linear secant time-to-crossing estimate [s] for any `el_thermostat` temperature approaching
+    /// its active threshold `T_hi` or `T_lo`.
+    pub fn thermostat_time_estimate(&self) -> Option<f64> {
+        let rt = self.circuit.as_ref()?;
+        let (g0, g1) = (rt.prev_thermostat_margin?, rt.last_thermostat_margin?);
+        if rt.last_thermostat_dt <= 1e-15 {
+            return None;
+        }
+        let dg_dt = (g1 - g0) / rt.last_thermostat_dt;
+        if g1 * dg_dt < 0.0 && dg_dt.abs() > 1e-15 {
+            let dt_c = -g1 / dg_dt;
+            (dt_c.is_finite() && dt_c > 0.0).then_some(dt_c)
+        } else {
+            None
+        }
+    }
+
+    /// Arms a one-step ZOH order-drop on all interface extrapolators after a discrete event
+    /// or energy-residual excursion.
+    fn arm_zoh_order_drop(&mut self) {
+        if let Some(rt) = self.circuit.as_mut() {
+            for h in &mut rt.motor_omega_hist {
+                h.mark_event();
+            }
+        }
+    }
+
+    /// Counts total switching operations across all `el_thermostat` elements.
+    fn thermostat_ops_total(circuit: &Circuit) -> u64 {
+        circuit
+            .elems
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::R { heat: Some(h), .. } => h.hyst.map(|hy| hy.ops),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Like [`Built::step`], invoking `on_substep(self, t_sub)` after each intermediate mechanics substep
+    /// (`k + 1 < n`) when `Study::substeps.mech_dt < dt` and strong CFD–Chrono sub-iteration coupling is inactive
+    /// (strong coupling uses state save/restore sub-iterations, so rejected iterations are never sampled).
+    pub(crate) fn step_with<F>(&mut self, dt: f64, on_substep: F) -> Result<(), String>
+    where
+        F: FnMut(&mut Self, f64),
+    {
         let t0 = self.sim.time();
-        if let Some(mut ctl) = self.control.take() {
+        let sub_n = |phys_dt: f64| -> usize { (dt / phys_dt).ceil().clamp(1.0, 10_000.0) as usize };
+        let mut step_event = false;
+        let n_term_before = self.sim.newton_terminated();
+
+        let control_dt = self.substeps.control_dt;
+        let run_control = if control_dt > dt * (1.0 + 1e-9) {
+            if !self.mr.control_started {
+                self.mr.control_started = true;
+                self.mr.control_acc = 0.0;
+                true
+            } else {
+                self.mr.control_acc += dt;
+                if self.mr.control_acc >= control_dt - 1e-12 {
+                    self.mr.control_acc = 0.0;
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if run_control
+            && let Some(mut ctl) = self.control.take()
+        {
             let r = ctl.step(self, t0);
+            let fired = ctl.take_fired_transitions();
             self.control = Some(ctl);
+            if fired > 0 {
+                self.mr.events_localized += fired;
+                step_event = true;
+                self.arm_zoh_order_drop();
+            }
             r?;
         }
+        // Snapshot motor shaft predictions for post-step Sadjina (2017) power-bond residual check.
+        let mut motor_bonds: Vec<(MotorLink, f64, f64, f64)> = Vec::new();
+        let track_power_bond = self.substeps.use_power_bond();
         if let Some(mut rt) = self.circuit.take() {
             let t0 = rt.circuit.t;
             if let Some(mag) = self.mag.as_mut() {
                 mag.prepare_circuit_ports(t0, dt, &mut rt.circuit, &mut self.sim)?;
             }
+            if rt.motor_omega_hist.len() != rt.links.len() {
+                rt.motor_omega_hist.resize(rt.links.len(), InterfaceHistory::new(1e-3));
+            }
+            let adaptive_extrap = self.substeps.any_active();
             let mut w_bar = Vec::with_capacity(rt.links.len());
-            for l in &rt.links {
+            let mut w_start = Vec::with_capacity(rt.links.len());
+            for (li, l) in rt.links.iter().enumerate() {
                 let s = self.link_state(l);
                 sync_machine(&mut rt.circuit.elems[l.elem].kind, s, t0);
-                w_bar.push(s[1] + 0.5 * dt * s[2]);
+                w_start.push(s[1]);
+                let wb = if adaptive_extrap {
+                    let hist = &mut rt.motor_omega_hist[li];
+                    hist.push(s[1], dt);
+                    let zoh_drop = hist.event_zoh || hist.is_kink();
+                    let v = if zoh_drop { s[1] } else { s[1] + 0.5 * dt * s[2] };
+                    hist.clear_event();
+                    v
+                } else {
+                    s[1] + 0.5 * dt * s[2]
+                };
+                w_bar.push(wb);
             }
             let r = rt.circuit.advance(dt);
             if r.is_ok() {
@@ -621,58 +854,351 @@ impl Built {
                 }
                 super::piezo::hysteresis_step(&mut rt.piezo, &mut rt.circuit.elems);
                 push_electrodes(&mut self.sim, &rt);
-                for (l, wb) in rt.links.iter().zip(w_bar) {
+                for ((l, wb), w0) in rt.links.iter().zip(w_bar).zip(w_start) {
                     if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                        self.sim.shaft_torque_set(l.item, m.t_int / dt + l.damp * wb);
+                        let t_avg = m.t_int / dt;
+                        self.sim.shaft_torque_set(l.item, t_avg + l.damp * wb);
+                        if track_power_bond {
+                            motor_bonds.push((l.clone(), w0, wb, t_avg));
+                        }
                     }
+                }
+                let ops_now = Self::thermostat_ops_total(&rt.circuit);
+                if ops_now > rt.last_thermostat_ops {
+                    self.mr.events_localized += ops_now - rt.last_thermostat_ops;
+                    rt.last_thermostat_ops = ops_now;
+                    step_event = true;
                 }
             }
             self.circuit = Some(rt);
             r?;
         }
         if let Some(mut mag) = self.mag.take() {
-            let r = mag.step_transient(t0, dt, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
-            if r.is_ok() {
-                mag.commit_step(dt);
-                if let Some(th) = self.thermal.as_mut() {
+            let mag_dt = self.substeps.mag_dt;
+            let r = if mag_dt > 0.0 && mag_dt < dt * (1.0 - 1e-9) {
+                let n = sub_n(mag_dt);
+                let dt_sub = dt / n as f64;
+                let mut res = Ok(());
+                for k in 0..n {
+                    let t_sub = t0 + k as f64 * dt_sub;
+                    res = mag.step_transient(t_sub, dt_sub, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
+                    if res.is_err() {
+                        break;
+                    }
+                    mag.commit_step(dt_sub);
+                }
+                if res.is_ok()
+                    && let Some(th) = self.thermal.as_mut()
+                {
                     mag.push_heat_to_thermal(th, dt);
                 }
-            }
+                res
+            } else if mag_dt > dt * (1.0 + 1e-9) {
+                self.mr.mag_acc += dt;
+                if self.mr.mag_acc >= mag_dt - 1e-12 {
+                    let dt_mag = self.mr.mag_acc;
+                    self.mr.mag_acc = 0.0;
+                    let t_mag0 = t0 + dt - dt_mag;
+                    let res = mag.step_transient(t_mag0, dt_mag, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
+                    if res.is_ok() {
+                        mag.commit_step(dt_mag);
+                        if let Some(th) = self.thermal.as_mut() {
+                            mag.push_heat_to_thermal(th, dt_mag);
+                        }
+                    }
+                    res
+                } else {
+                    Ok(())
+                }
+            } else {
+                let res = mag.step_transient(t0, dt, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
+                if res.is_ok() {
+                    mag.commit_step(dt);
+                    if let Some(th) = self.thermal.as_mut() {
+                        mag.push_heat_to_thermal(th, dt);
+                    }
+                }
+                res
+            };
             self.mag = Some(mag);
             r?;
         }
-        self.gas_step(dt)?;
-        // strong CFD–Chrono coupling: the sub-iterations take the CFD calls and the Chrono step together
-        let strong = self.cfd_strong();
-        if !strong {
-            self.cfd_step(t0, dt)?;
+        let gas_dt = self.substeps.gas_dt;
+        if gas_dt > 0.0 && gas_dt < dt * (1.0 - 1e-9) {
+            let n = sub_n(gas_dt);
+            let dt_sub = dt / n as f64;
+            for _ in 0..n {
+                self.gas_step(dt_sub)?;
+            }
+        } else if gas_dt > dt * (1.0 + 1e-9) {
+            self.mr.gas_acc += dt;
+            if self.mr.gas_acc >= gas_dt - 1e-12 {
+                let dt_g = self.mr.gas_acc;
+                self.mr.gas_acc = 0.0;
+                self.gas_step(dt_g)?;
+            }
+        } else {
+            self.gas_step(dt)?;
         }
-        self.refrig_step(t0, dt)?;
-        self.hyd_step(t0, dt)?;
+        // strong CFD–Chrono coupling: the sub-iterations take the CFD calls and the Chrono step together.
+        // Weakly coupled GPU LBM with added-mass ratio < 0.8 can overlap asynchronously with CPU Chrono substeps.
+        let strong = self.cfd_strong();
+        let mut async_cfd_pending: Option<(f64, f64)> = None;
+        if !strong {
+            let cfd_dt = self.substeps.cfd_dt;
+            let try_async = self.substeps.use_async_cfd()
+                && self.cfd.as_ref().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
+            if cfd_dt > dt * (1.0 + 1e-9) {
+                self.mr.cfd_acc += dt;
+                if !self.mr.cfd_started || self.mr.cfd_acc >= cfd_dt - 1e-12 {
+                    let dt_cfd = self.mr.cfd_acc;
+                    self.mr.cfd_started = true;
+                    self.mr.cfd_acc = 0.0;
+                    let t_cfd0 = t0 + dt - dt_cfd;
+                    let started = if try_async && let Some(cfd) = self.cfd.as_mut() {
+                        cfd.begin_async_step(&mut self.sim, t_cfd0, dt_cfd)?
+                    } else {
+                        false
+                    };
+                    if started {
+                        async_cfd_pending = Some((t_cfd0 + dt_cfd, dt_cfd));
+                    } else {
+                        self.cfd_step(t_cfd0, dt_cfd)?;
+                    }
+                } else if let Some(cfd) = self.cfd.as_mut() {
+                    let mech_dt = self.substeps.mech_dt;
+                    let dt_drag = if mech_dt > 0.0 && mech_dt < dt * (1.0 - 1e-9) {
+                        dt / sub_n(mech_dt) as f64
+                    } else {
+                        dt
+                    };
+                    cfd.refresh_cloud_drag(&mut self.sim, dt_drag);
+                }
+            } else if cfd_dt > 0.0 && cfd_dt < dt * (1.0 - 1e-9) {
+                let n = sub_n(cfd_dt);
+                let dt_sub = dt / n as f64;
+                for k in 0..n {
+                    self.cfd_step(t0 + k as f64 * dt_sub, dt_sub)?;
+                }
+            } else {
+                let started = if try_async && let Some(cfd) = self.cfd.as_mut() {
+                    cfd.begin_async_step(&mut self.sim, t0, dt)?
+                } else {
+                    false
+                };
+                if started {
+                    async_cfd_pending = Some((t0 + dt, dt));
+                } else {
+                    self.cfd_step(t0, dt)?;
+                }
+            }
+        }
+        self.sph_step(t0, dt)?;
+        self.mpm_step(dt)?;
+        let thermal_dt = self.substeps.thermal_dt;
+        let thermal_coarse = thermal_dt > dt * (1.0 + 1e-9);
+        let thermal_sub = thermal_dt > 0.0 && thermal_dt < dt * (1.0 - 1e-9);
+        let thermal_will_run = self.thermal.is_some() && (!thermal_coarse || self.mr.thermal_acc + dt >= thermal_dt - 1e-12);
+        let refrig_dt = self.substeps.refrig_dt;
+        if refrig_dt > 0.0 && refrig_dt < dt * (1.0 - 1e-9) {
+            let n = sub_n(refrig_dt);
+            let dt_sub = dt / n as f64;
+            for k in 0..n {
+                let publish = k + 1 == n && thermal_will_run;
+                self.refrig_step_publish(t0 + k as f64 * dt_sub, dt_sub, publish)?;
+            }
+        } else if refrig_dt > dt * (1.0 + 1e-9) {
+            self.mr.refrig_acc += dt;
+            if self.mr.refrig_acc >= refrig_dt - 1e-12 {
+                let dt_r = self.mr.refrig_acc;
+                self.mr.refrig_acc = 0.0;
+                self.refrig_step_publish(t0 + dt - dt_r, dt_r, true)?;
+            }
+        } else {
+            self.refrig_step_publish(t0, dt, thermal_will_run)?;
+        }
+        let hyd_dt = self.substeps.hyd_dt;
+        let hyd_override = self.has_fixed_grid_domain()
+            && self.hyd.is_some()
+            && hyd_dt > 0.0
+            && (hyd_dt < dt * (1.0 - 1e-9) || hyd_dt > dt * (1.0 + 1e-9));
+        if hyd_override && !self.log.iter().any(|s| s.contains("hydraulic multi-rate step overridden")) {
+            self.log.push(format!(
+                "note: hydraulic multi-rate step overridden ({} s -> {} s): fixed-grid domain (MOC wave pipes / TDPF) requires the constant study step",
+                crate::model::fmt_num(hyd_dt),
+                crate::model::fmt_num(dt),
+            ));
+        }
+        if !hyd_override && hyd_dt > 0.0 && hyd_dt < dt * (1.0 - 1e-9) {
+            let n = sub_n(hyd_dt);
+            let dt_sub = dt / n as f64;
+            for k in 0..n {
+                let publish = k + 1 == n && thermal_will_run;
+                self.hyd_step_publish(t0 + k as f64 * dt_sub, dt_sub, publish)?;
+            }
+        } else if !hyd_override && hyd_dt > dt * (1.0 + 1e-9) {
+            self.mr.hyd_acc += dt;
+            if self.mr.hyd_acc >= hyd_dt - 1e-12 {
+                let dt_h = self.mr.hyd_acc;
+                self.mr.hyd_acc = 0.0;
+                self.hyd_step_publish(t0 + dt - dt_h, dt_h, true)?;
+            }
+        } else {
+            self.hyd_step_publish(t0, dt, thermal_will_run)?;
+        }
         if let Some(rom) = self.rom.as_mut() {
             rom.before(&mut self.sim, self.thermal.as_mut(), dt)?;
         }
-        if let Some(th) = self.thermal.as_mut() {
-            th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
+        let mut thermal_dt_run: Option<f64> = None;
+        if self.thermal.is_some() {
+            if thermal_coarse {
+                self.mr.thermal_acc += dt;
+                if self.mr.thermal_acc >= thermal_dt - 1e-12 {
+                    let dt_th = self.mr.thermal_acc;
+                    self.mr.thermal_acc = 0.0;
+                    thermal_dt_run = Some(dt_th);
+                    if let Some(th) = self.thermal.as_mut() {
+                        th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt - dt_th, dt_th);
+                    }
+                }
+            } else {
+                thermal_dt_run = Some(dt);
+                if let Some(th) = self.thermal.as_mut() {
+                    th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
+                }
+            }
         }
         if strong {
             self.cfd_coupled_step(t0, dt)?;
         } else {
-            self.chrono_step(dt)?;
+            self.chrono_step_with(dt, on_substep)?;
         }
-        if let Some(th) = self.thermal.as_mut() {
-            th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt)?;
+        if let Some((t_cfd1, dt_cfd)) = async_cfd_pending {
+            if let Some(cfd) = self.cfd.as_mut() {
+                cfd.finish_async_step(&mut self.sim, t_cfd1, dt_cfd)?;
+            }
+            self.mr.async_cfd_steps += 1;
+        }
+        if let Some(dt_th) = thermal_dt_run
+            && let Some(th) = self.thermal.as_mut()
+        {
+            if self.substeps.use_adaptive_thermal() {
+                let (dt_tol, _v_imp, _tol_e) = self.substeps.accuracy_tols();
+                if self.mr.thermal_dt_cur <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
+                    self.mr.thermal_dt_cur = thermal_dt;
+                }
+                let (n_sub, min_h, max_h) = th.after_adaptive(
+                    &mut self.sim,
+                    self.circuit.as_mut().map(|r| &mut r.circuit),
+                    t0 + dt,
+                    dt_th,
+                    dt_tol,
+                    &mut self.mr.thermal_dt_cur,
+                )?;
+                self.mr.thermal_steps_taken += n_sub;
+                if min_h > 0.0 {
+                    self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { min_h } else { self.mr.thermal_dt_min.min(min_h) };
+                }
+                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
+            } else if thermal_sub {
+                let n = sub_n(thermal_dt);
+                let dt_sub = dt_th / n as f64;
+                for k in 0..n {
+                    let t_sub = t0 + (k + 1) as f64 * dt_sub;
+                    th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t_sub, dt_sub)?;
+                }
+                self.mr.thermal_steps_taken += n as u64;
+                self.mr.thermal_dt_cur = dt_sub;
+                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { dt_sub } else { self.mr.thermal_dt_min.min(dt_sub) };
+                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_sub);
+            } else {
+                th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt_th)?;
+                self.mr.thermal_steps_taken += 1;
+                self.mr.thermal_dt_cur = dt_th;
+                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { dt_th } else { self.mr.thermal_dt_min.min(dt_th) };
+                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_th);
+            }
             if let Some(mag) = self.mag.as_mut() {
                 mag.pull_temp_from_thermal(th);
             }
             // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
             // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
             if let Some(rt) = self.circuit.as_mut() {
+                let ops_now = Self::thermostat_ops_total(&rt.circuit);
+                if ops_now > rt.last_thermostat_ops {
+                    self.mr.events_localized += ops_now - rt.last_thermostat_ops;
+                    rt.last_thermostat_ops = ops_now;
+                    step_event = true;
+                }
                 rt.circuit.collect();
+            }
+        }
+        // Track el_thermostat temperature margin T - T_hi / T - T_lo when adaptive thermal or AutoAdaptive is active.
+        if (self.substeps.use_adaptive_thermal() || self.substeps.mode == crate::model::SteppingMode::AutoAdaptive)
+            && self.circuit.is_some()
+        {
+            let margin_now = self.thermostat_guard_margin();
+            if let Some(rt) = self.circuit.as_mut() {
+                rt.prev_thermostat_margin = rt.last_thermostat_margin;
+                rt.last_thermostat_margin = margin_now;
+                rt.last_thermostat_dt = dt;
             }
         }
         if let Some(rom) = self.rom.as_mut() {
             rom.after(&mut self.sim, self.thermal.as_ref(), dt)?;
+        }
+        // Sadjina (2017) power-bond energy residual monitor across CFD, thermal, and motor ports.
+        if track_power_bond {
+            let mut de_bond = 0.0_f64;
+            let mut e_transfer = 0.0_f64;
+            if let Some(cfd) = self.cfd.as_ref() {
+                let (es_c, de_c) = cfd.power_bond_work(dt);
+                if de_c.is_finite() && es_c.is_finite() {
+                    de_bond += de_c.abs();
+                    e_transfer += es_c.abs();
+                }
+            }
+            if let Some(th) = self.thermal.as_ref() {
+                let (de_t, es_t) = th.coupling_power_bond();
+                if de_t.is_finite() && es_t.is_finite() {
+                    de_bond += de_t.abs();
+                    e_transfer += es_t.abs();
+                }
+            }
+            for (l, w0, wb, t_avg) in motor_bonds {
+                let w1 = self.link_state(&l)[1];
+                let w_mid = 0.5 * (w0 + w1);
+                de_bond += (t_avg * (w_mid - wb) * dt).abs();
+                e_transfer += (t_avg * w_mid * dt).abs();
+            }
+            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 {
+                de_bond / e_transfer.max(1e-6)
+            } else {
+                0.0
+            };
+            if eps_e.is_finite() {
+                self.mr.power_bond_max_eps = self.mr.power_bond_max_eps.max(eps_e);
+                let (_dt_tol, _v_imp, tol_e) = self.substeps.accuracy_tols();
+                if eps_e > tol_e {
+                    step_event = true;
+                    if eps_e > 5.0 * tol_e {
+                        let n_warn = self.log.iter().filter(|s| s.contains("power-bond residual")).count();
+                        if n_warn < 5 {
+                            self.log.push(format!(
+                                "warning: power-bond residual eps_E = {eps_e:.3e} exceeds 5x tolerance ({:.3e}) at t = {:.4} s: dropping interface extrapolation to ZOH (consider reducing Study dt or tightening accuracy preset)",
+                                5.0 * tol_e,
+                                t0 + dt
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if self.sim.newton_terminated() > n_term_before {
+            step_event = true;
+        }
+        if step_event {
+            self.arm_zoh_order_drop();
         }
         Ok(())
     }
@@ -2511,7 +3037,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         .filter(|(_, ci)| !ci.taken)
         .filter_map(|(cid, ci)| project.comp(*cid).map(|c| (c.name.clone(), ci.legs.clone())))
         .collect();
-    cx.log.push(format!("circuit: {} nodes, {} elements, {} output channels, {} motor(s) coupled to Chrono shafts", circuit.n_nodes, circuit.elems.len(), nl, links.len()));
+    let n_links = links.len();
+    cx.log.push(format!("circuit: {} nodes, {} elements, {} output channels, {} motor(s) coupled to Chrono shafts", circuit.n_nodes, circuit.elems.len(), nl, n_links));
     Ok(Some(Runtime {
         circuit,
         links,
@@ -2526,6 +3053,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         saved_legs: HashMap::new(),
         saved_loads: HashMap::new(),
         live_locked: HashSet::new(),
+        motor_omega_hist: vec![InterfaceHistory::new(1e-3); n_links],
+        last_thermostat_ops: 0,
+        prev_thermostat_margin: None,
+        last_thermostat_margin: None,
+        last_thermostat_dt: 0.0,
     }))
 }
 
@@ -2914,13 +3446,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, id, "the grid voltage sense pins a, b, c must be connected (the phase voltages of the grid)".into());
                 }
             }
+            "el_dac" => {
+                let adcs = nets.partners(c.id, "sig_in").iter().filter(|(pid, pt)| pt == "sig_out" && p.comp(*pid).is_some_and(|x| x.kind == "el_adc")).count();
+                if adcs > 1 {
+                    err(out, id, "sig_in is wired to more than one ADC (el_adc)".into());
+                }
+            }
             _ => {}
         }
     }
     // a converter with two controllers
     for c in comps.iter().filter(|c| matches!(c.kind.as_str(), "el_inverter3" | "el_hbridge")) {
         let n = nets.partners(c.id, "cmd").iter().filter(|(id, pt)| pt != "cmd" || *id != c.id).count();
-        let ctl = nets.partners(c.id, "cmd").iter().filter(|(id, _)| p.comp(*id).map(|x| matches!(x.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl")).unwrap_or(false)).count();
+        let ctl = nets.partners(c.id, "cmd").iter().filter(|(id, _)| p.comp(*id).map(|x| matches!(x.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl")).unwrap_or(false)).count();
         if ctl > 1 {
             err(out, Some(c.id), "more than one controller is wired to the cmd interface".into());
         }

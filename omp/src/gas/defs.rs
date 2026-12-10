@@ -421,7 +421,13 @@ pub fn defs() -> Vec<CompDef> {
         "▭",
         "Expansion chamber between the pipes wired to 'in' and 'out': a short wide duct. Its transmission loss is 10·log10(1 + ¼(m − 1/m)²·sin²(kL)) for the area ratio m.",
         vec![g("in", Side::Left), g("out", Side::Right)],
-        vec![num("length", "Chamber length", "Main", "m", 0.3), num("d", "Chamber diameter", "Main", "m", 0.15), num("dx", "Cell size", "Discretization", "m", 0.01), num("T0", "Gas temperature", "Main", "K", 300.0)],
+        vec![
+            num("length", "Chamber length", "Main", "m", 0.3),
+            num("d", "Chamber diameter", "Main", "m", 0.15),
+            num("dx", "Cell size", "Discretization", "m", 0.01),
+            num("T0", "Gas temperature", "Main", "K", 300.0),
+            boolean("losses", "Viscothermal losses", "Acoustics", true).when("@study", FREQ_STUDY),
+        ],
     ));
     v.push(cg(
         "gas_throttle",

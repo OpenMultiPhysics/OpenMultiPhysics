@@ -125,7 +125,7 @@ fn kind_defs() -> Vec<CompDef> {
             num("E_wall", "Wall Young's modulus", "Wave", "GPa", 200.0).when("mode", &["Wave (method of characteristics)"]).when("wall", &["Elastic wall (E, thickness)"]).help("Steel ≈ 200, aluminium 70, copper 120, reinforced hydraulic hose 0.1–1, PVC 3. A very large value gives a rigid pipe."),
             num("t_wall", "Wall thickness", "Wave", "mm", 2.0).when("mode", &["Wave (method of characteristics)"]).when("wall", &["Elastic wall (E, thickness)"]),
             num("poisson", "Poisson ratio", "Wave", "-", 0.3).when("mode", &["Wave (method of characteristics)"]).when("wall", &["Elastic wall (E, thickness)"]),
-            choice("anchoring", "Support", "Wave", ANCHORING, ANCHORING[0]).when("mode", &["Wave (method of characteristics)"]).help("Wall coefficient c₁ of the wave speed a = √(B/ρ/(1 + c₁·B·D/(E·e))): 1 − ν² anchored, 1 − ν/2 anchored at the upstream end only."),
+            choice("anchoring", "Support", "Wave", ANCHORING, ANCHORING[0]).when("mode", &["Wave (method of characteristics)"]).when("wall", &["Elastic wall (E, thickness)"]).help("Wall coefficient c₁ of the wave speed a = √(B/ρ/(1 + c₁·B·D/(E·e))): 1 − ν² anchored, 1 − ν/2 anchored at the upstream end only."),
             int("nseg", "Reaches (resolution)", "Wave", 10).when("mode", &["Wave (method of characteristics)"]).help("Minimum number of reaches per pipe: the hydraulic step is the shortest of L/(a·N) over all wave pipes (Courant number 1); each pipe then has round(L/(a·Δt)) reaches and a wave speed adjusted to make that an integer."),
             choice("unsteady", "Unsteady friction", "Wave", UNSTEADY, UNSTEADY[0]).when("mode", &["Wave (method of characteristics)"]).help("Zielke's convolution of the flow acceleration with the laminar weighting function (Zielke 1968), or the Vardy–Brown turbulent one (Vardy & Brown 2003), as a sum of exponentials (one recursion per term; 20 terms fitted to the weighting function, or Trikha's three terms, which over-damp the fundamental by about 25 %). Damps and disperses the pressure waves as measured."),
             num("re_ref", "Reynolds number (Vardy–Brown)", "Wave", "-", 1e5).when("mode", &["Wave (method of characteristics)"]).when("unsteady", &["Vardy–Brown (turbulent)"]),
@@ -468,13 +468,15 @@ pub fn dynamic_interfaces(c: &Component) -> Option<Vec<InterfaceDef>> {
     if c.kind != "hyd_pipe" {
         return None;
     }
-    let mut v = vec![lq("in", Side::Left), lq("out", Side::Right), ht("heat", Side::Top)];
+    let mut v = vec![lq("in", Side::Left), lq("out", Side::Right)];
     let n = int_param(c, "nsub", 1).clamp(1, MAX_SUB);
     let per = matches!(c.params.get("heat_mode"), Some(Value::Choice(s)) if s == HEAT_MODES[1]);
     if per && n > 1 {
         for i in 1..=n {
             v.push(ht(&format!("heat_{i}"), if i % 2 == 0 { Side::Bottom } else { Side::Top }));
         }
+    } else {
+        v.push(ht("heat", Side::Top));
     }
     Some(v)
 }

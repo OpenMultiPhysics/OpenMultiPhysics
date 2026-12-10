@@ -72,7 +72,7 @@ impl Batt {
 
     /// Open-circuit voltage of the pack at the present state of charge.
     pub fn ocv_pack(&self) -> f64 {
-        self.ns * self.ocv.eval(self.soc)
+        self.ns * self.ocv.eval(self.soc.clamp(0.0, 1.0))
     }
 
     /// Thevenin parameters (R_eff, E) of a step of length `h` (None: DC operating point).
@@ -109,7 +109,8 @@ impl Batt {
         // reversible (entropic) heat of the cells: −i·T·dU/dT per cell
         let t = self.heat.as_ref().map(|h| h.t).unwrap_or(25.0) + K0;
         q -= self.ns * i * t * self.dudt * h;
-        self.soc -= i * h / self.q.max(1e-30);
+        // Coulomb counting clamped to physical [0, 1] state-of-charge bounds
+        self.soc = (self.soc - i * h / self.q.max(1e-30)).clamp(0.0, 1.0);
         self.ah += i * h;
         self.e_out += 0.5 * (self.i * self.v + i * v) * h;
         self.i = i;
@@ -224,43 +225,70 @@ impl Pv {
     }
 
     /// Refreshes I_ph, I_0 and a for the temperature and the irradiance at time `t`.
+    /// Clamps T_K >= 1 K, I_sc > 0, and V_oc > 0 so linear datasheet temperature extrapolation
+    /// remains well-posed and strictly positive at extreme cell temperatures.
     pub fn refresh(&mut self, t: f64) {
         self.g = self.irr.eval(t).max(0.0);
         let tc = self.temp();
         let dt = tc - 25.0;
-        self.a = self.n_id * self.ns * 1.380_649e-23 * (tc + K0) / 1.602_176_634e-19;
-        let isc = self.isc * (1.0 + self.a_isc * dt);
-        let voc = self.voc * (1.0 + self.b_voc * dt);
+        let t_k = (tc + K0).max(1.0);
+        self.a = self.n_id * self.ns * 1.380_649e-23 * t_k / 1.602_176_634e-19;
+        let isc = (self.isc * (1.0 + self.a_isc * dt)).max(1e-12);
+        let voc = (self.voc * (1.0 + self.b_voc * dt)).max(0.05 * self.voc.max(1e-3));
         let a = self.a.max(1e-9);
-        self.i0 = (isc - voc / self.rsh).max(1e-30) / ((voc / a).min(700.0).exp() - 1.0);
-        let iph_ref = isc * (1.0 + self.rs / self.rsh) + self.i0 * ((isc * self.rs / a).min(700.0).exp() - 1.0);
+        let rsh = self.rsh.max(1e-12);
+        let denom = (voc / a).clamp(1e-6, 700.0).exp_m1();
+        self.i0 = (isc - voc / rsh).max(1e-30) / denom;
+        let iph_ref = isc * (1.0 + self.rs.max(0.0) / rsh) + self.i0 * (isc * self.rs.max(0.0) / a).clamp(-700.0, 700.0).exp_m1();
         self.iph = iph_ref * self.g / 1000.0;
     }
 
     /// Current out of + at the terminal voltage `v` and dI/dV (safeguarded Newton on the implicit equation).
     pub fn current(&self, v: f64, guess: f64) -> (f64, f64) {
         let a = self.a.max(1e-9);
+        let rsh = self.rsh.max(1e-12);
+        let rs = self.rs.max(0.0);
+        let v = if v.is_finite() { v } else { 0.0 };
+        let guess = if guess.is_finite() { guess } else { 0.0 };
         let f = |i: f64| {
-            let x = (v + i * self.rs) / a;
-            let e = if x > 80.0 { 80f64.exp() * (1.0 + x - 80.0) } else { x.exp() };
+            let x = (v + i * rs) / a;
+            let e = if x > 80.0 {
+                80f64.exp() * (1.0 + x - 80.0)
+            } else if x < -700.0 {
+                0.0
+            } else {
+                x.exp()
+            };
             let de = if x > 80.0 { 80f64.exp() } else { e };
-            let d = self.i0 / a * de + 1.0 / self.rsh;
-            (self.iph - self.i0 * (e - 1.0) - (v + i * self.rs) / self.rsh - i, d)
+            let d = self.i0 / a * de + 1.0 / rsh;
+            (self.iph - self.i0 * (e - 1.0) - (v + i * rs) / rsh - i, d)
         };
-        // bracket (f decreases with i)
-        let span = 1.0 + self.iph.abs() + guess.abs();
+        if rs == 0.0 {
+            let (fi, d) = f(0.0);
+            return (fi, -d);
+        }
+        // bracket (f is strictly decreasing with i)
+        let span = (1.0 + self.iph.abs() + guess.abs()).min(1e12);
         let (mut lo, mut hi) = (guess - span, guess + span);
         for _ in 0..80 {
             if f(lo).0 >= 0.0 {
                 break;
             }
-            lo -= 2.0 * (hi - lo);
+            let next = lo - 2.0 * (hi - lo);
+            if !next.is_finite() {
+                break;
+            }
+            lo = next;
         }
         for _ in 0..80 {
             if f(hi).0 <= 0.0 {
                 break;
             }
-            hi += 2.0 * (hi - lo);
+            let next = hi + 2.0 * (hi - lo);
+            if !next.is_finite() {
+                break;
+            }
+            hi = next;
         }
         let mut i = guess.clamp(lo, hi);
         for _ in 0..200 {
@@ -270,7 +298,8 @@ impl Pv {
             } else {
                 hi = i;
             }
-            let mut inew = i + fi / (1.0 + d * self.rs);
+            let denom = 1.0 + d * rs;
+            let mut inew = if denom.is_finite() && denom > 0.0 { i + fi / denom } else { 0.5 * (lo + hi) };
             if !(inew > lo && inew < hi) {
                 inew = 0.5 * (lo + hi);
             }
@@ -281,7 +310,8 @@ impl Pv {
             }
         }
         let d = f(i).1;
-        (i, -d / (1.0 + d * self.rs))
+        let g = if d.is_finite() && (1.0 + d * rs) > 0.0 { -d / (1.0 + d * rs) } else { -1.0 / rs.max(1e-12) };
+        (i, g)
     }
 
     /// Accepts the step: energy delivered, heat of the cells (absorbed irradiance minus electrical output).

@@ -1,9 +1,9 @@
-//! Chrono::Sensor components: IMU (`sens_imu`), GPS (`sens_gps`), camera (`sens_camera`), lidar (`sens_lidar`) and radar
-//! (`sens_radar`).
+//! Body sensors: Chrono::Sensor components — IMU (`sens_imu`), GPS (`sens_gps`), camera (`sens_camera`), lidar
+//! (`sens_lidar`) and radar (`sens_radar`) — plus the core Chrono contact wrench sensor (`sensor_contact`).
 //!
-//! Each sensor is mounted on a rigid body through its `body` interface at a position `offset` in the body frame. The
-//! dynamic sensors (IMU, GPS) read the state of the Chrono body; the IMU and GPS readings are also control-signal outputs
-//! (interfaces `ax` … `wz`, `lat` … `up`) that can be wired to the inputs of the control blocks (`ctl_*`).
+//! Each sensor is mounted on a rigid body through its `body` interface (at a position `offset` in the body frame for
+//! Chrono::Sensor components). Dynamic and contact sensors expose control-signal outputs (interfaces `ax` … `wz`,
+//! `lat` … `up`, and `fn` … `fz` on `sensor_contact`) that can be wired directly to control blocks (`ctl_*`).
 //!
 //! # Readings (SI units)
 //! * **IMU**: accelerometer, the specific force of the sensor point, `f = a_P − g` [m/s²] (a body at rest on a support
@@ -18,14 +18,21 @@
 //!   standard deviation `noise` [m] per axis.
 //! * **Camera / lidar / radar** (ray tracing backend needed, `omp_sensor_available() == 2`): summary channels of the
 //!   last frame (colour: mean RGB and luminance range; depth: mean, min, max depth and valid fraction; lidar: returns and
-//!   range / intensity statistics; radar: detections, range statistics, mean relative speed and mean amplitude). The
-//!   images, point clouds and detection lists themselves are not stored in the results and there is no viewer for them
-//!   yet. Cameras, lidars and radars see the rigid bodies (their box, sphere, cylinder, ellipsoid, hull or
-//!   mesh shape); FE parts, particle clouds and point masses are not part of the rendered scene.
+//!   range / intensity statistics; radar: detections, range statistics, mean relative speed and mean amplitude). When
+//!   `store_raw` is enabled on a camera or lidar (off by default to keep results compact), each captured RGBA8/depth
+//!   frame or XYZI point cloud is also retained in [`SensorRawCapture`] for `CaseResult::sensor_raw`, `pyomp` and export.
+//!   Cameras, lidars and radars see the rigid bodies (their box, sphere, cylinder, ellipsoid, hull or mesh shape); FE
+//!   parts, particle clouds and point masses are not part of the rendered scene.
+//! * **Contact force sensor** (`sensor_contact`, works without `Chrono::Sensor`): per-body or per-body-pair contact
+//!   wrench (`fn`, `ft`, `fx`, `fy`, `fz` [N], `tx`, `ty`, `tz` [N·m] about the body CoM, and `n_contacts` [-]) read
+//!   directly from Chrono's `ChContactContainer`.
 
+pub mod contact;
 pub mod link;
 
-use crate::library::{Cat, CompDef, Dim, Domain, ParamDef, Side, choice, int, interface, num, vec3};
+pub use contact::CONTACT;
+
+use crate::library::{Cat, CompDef, Dim, Domain, ParamDef, Side, boolean, choice, int, interface, num, vec3};
 use crate::model::{Project, StudyKind};
 use crate::validate::Issue;
 
@@ -35,9 +42,103 @@ pub const CAMERA: &str = "sens_camera";
 pub const LIDAR: &str = "sens_lidar";
 pub const RADAR: &str = "sens_radar";
 
+/// A captured raw RGBA8 camera frame (`sens_camera`, Color mode, `store_raw = true`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CameraRgbaFrame {
+    /// Simulation time stamp when the frame was captured [s].
+    pub t: f64,
+    /// Image width [px].
+    pub width: u32,
+    /// Image height [px].
+    pub height: u32,
+    /// Packed RGBA8 pixels in row-major order (`4 * width * height` bytes, 0..=255 per channel).
+    pub rgba: Vec<u8>,
+}
+
+/// A captured raw depth camera frame (`sens_camera`, Depth mode, `store_raw = true`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CameraDepthFrame {
+    /// Simulation time stamp when the frame was captured [s].
+    pub t: f64,
+    /// Image width [px].
+    pub width: u32,
+    /// Image height [px].
+    pub height: u32,
+    /// Ray distance per pixel [m] in row-major order (`width * height` entries; misses hold camera `max_depth`).
+    pub depth: Vec<f32>,
+}
+
+/// A captured raw LiDAR XYZI point cloud in the sensor frame (`sens_lidar`, `store_raw = true`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LidarPointCloud {
+    /// Simulation time stamp when the scan was captured [s].
+    pub t: f64,
+    /// Valid returns as `[x, y, z, intensity]` (`x, y, z` in metres [m] in the sensor frame; `intensity` dimensionless [-]).
+    pub points: Vec<[f32; 4]>,
+}
+
+/// Raw frame or point-cloud sequence captured by one sensor component when `store_raw = true`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SensorRawData {
+    CameraRgba(Vec<CameraRgbaFrame>),
+    CameraDepth(Vec<CameraDepthFrame>),
+    Lidar(Vec<LidarPointCloud>),
+}
+
+/// Captured raw sensor buffers for one component, attached to `CaseResult::sensor_raw`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SensorRawCapture {
+    /// Component name on the model map.
+    pub comp: String,
+    /// Component kind (`sens_camera` or `sens_lidar`).
+    pub kind: String,
+    /// Chronological sequence of captured frames or point clouds.
+    pub data: SensorRawData,
+}
+
+impl SensorRawCapture {
+    /// Number of captured frames or scans.
+    pub fn len(&self) -> usize {
+        match &self.data {
+            SensorRawData::CameraRgba(v) => v.len(),
+            SensorRawData::CameraDepth(v) => v.len(),
+            SensorRawData::Lidar(v) => v.len(),
+        }
+    }
+
+    /// Whether no frames or scans have been captured yet.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Most recently captured RGBA8 frame, if this capture holds color camera frames.
+    pub fn latest_rgba(&self) -> Option<&CameraRgbaFrame> {
+        match &self.data {
+            SensorRawData::CameraRgba(v) => v.last(),
+            _ => None,
+        }
+    }
+
+    /// Most recently captured depth frame, if this capture holds depth camera frames.
+    pub fn latest_depth(&self) -> Option<&CameraDepthFrame> {
+        match &self.data {
+            SensorRawData::CameraDepth(v) => v.last(),
+            _ => None,
+        }
+    }
+
+    /// Most recently captured LiDAR XYZI point cloud, if this capture holds LiDAR scans.
+    pub fn latest_lidar(&self) -> Option<&LidarPointCloud> {
+        match &self.data {
+            SensorRawData::Lidar(v) => v.last(),
+            _ => None,
+        }
+    }
+}
+
 /// Whether `kind` is a sensor component.
 pub fn is_sensor(kind: &str) -> bool {
-    matches!(kind, IMU | GPS | CAMERA | LIDAR | RADAR)
+    matches!(kind, IMU | GPS | CAMERA | LIDAR | RADAR | CONTACT)
 }
 
 pub const CAMERA_MODES: &[&str] = &["Color (RGBA)", "Depth"];
@@ -59,6 +160,7 @@ pub fn signal_outputs(kind: &str) -> &'static [(&'static str, &'static str)] {
             ("wz", "angular velocity z"),
         ],
         GPS => &[("lat", "latitude"), ("lon", "longitude"), ("alt", "altitude"), ("east", "east"), ("north", "north"), ("up", "up")],
+        CONTACT => contact::SIGNALS,
         _ => &[],
     }
 }
@@ -145,7 +247,7 @@ pub fn defs() -> Vec<CompDef> {
             "Camera",
             "◉",
             "Chrono::Sensor ChCameraSensor / ChDepthCamera (ray tracing)",
-            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. The images are not stored in the results and there is no image viewer yet. Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The camera sees the rigid bodies (their shapes); FE parts, particle clouds and point masses are not rendered.",
+            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. Enable 'Store raw frames' (store_raw) to also retain the full RGBA8 or float depth buffers in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The camera sees the rigid bodies (their shapes); FE parts, particle clouds and point masses are not rendered.",
             {
                 let mut p = vec![
                     num("rate", "Frame rate", "Sampling", "Hz", 10.0),
@@ -154,6 +256,7 @@ pub fn defs() -> Vec<CompDef> {
                     int("height", "Height", "Camera", 48).help("Image height in pixels."),
                     num("fov", "Horizontal field of view", "Camera", "deg", 60.0),
                     vec3("light", "Light position", "Scene", "m", [0.0, 0.0, 20.0]).help("Position of a white point light that lights the scene."),
+                    boolean("store_raw", "Store raw frames", "Output", false).help("Retain every captured RGBA8 or float depth image buffer in CaseResult::sensor_raw (off by default so results stay small and fast)."),
                 ];
                 p.extend(mount_params(true));
                 p
@@ -164,7 +267,7 @@ pub fn defs() -> Vec<CompDef> {
             "Lidar",
             "☄",
             "Chrono::Sensor ChLidarSensor (ray tracing)",
-            "Spinning lidar on a rigid body (scan axis along the body z axis, zero azimuth along the sensor x axis): a point cloud of h_samples x v_channels range measurements over the horizontal field of view and the vertical angle range up to the maximum distance. Result channels are summaries of the last scan: the number of returns, the mean, nearest and farthest range, the mean intensity and the number of scans. The point clouds are not stored in the results and there is no point cloud viewer yet. Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The lidar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no returns.",
+            "Spinning lidar on a rigid body (scan axis along the body z axis, zero azimuth along the sensor x axis): a point cloud of h_samples x v_channels range measurements over the horizontal field of view and the vertical angle range up to the maximum distance. Result channels are summaries of the last scan: the number of returns, the mean, nearest and farthest range, the mean intensity and the number of scans. Enable 'Store raw point clouds' (store_raw) to also retain every captured XYZI point cloud in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The lidar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no returns.",
             {
                 let mut p = vec![
                     num("rate", "Scan rate", "Sampling", "Hz", 10.0),
@@ -174,6 +277,7 @@ pub fn defs() -> Vec<CompDef> {
                     num("v_max", "Upper vertical angle", "Lidar", "deg", 15.0),
                     num("v_min", "Lower vertical angle", "Lidar", "deg", -15.0),
                     num("max_dist", "Maximum distance", "Lidar", "m", 100.0),
+                    boolean("store_raw", "Store raw point clouds", "Output", false).help("Retain every captured XYZI point cloud in CaseResult::sensor_raw (off by default so results stay small and fast)."),
                 ];
                 p.extend(mount_params(true));
                 p
@@ -198,6 +302,7 @@ pub fn defs() -> Vec<CompDef> {
                 p
             },
         ),
+        contact::def(),
     ]
 }
 
@@ -208,18 +313,25 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
         let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
         let num = |k: &str| pp.num(k).ok();
+        let needs_chrono_sensor = c.kind != CONTACT;
         let render = matches!(c.kind.as_str(), CAMERA | LIDAR | RADAR);
-        let avail = crate::chrono::sensor_available();
-        if avail == 0 {
-            err(out, UNAVAILABLE.into());
-        } else if render && avail < 2 {
-            err(out, NO_RENDER.into());
+        if needs_chrono_sensor {
+            let avail = crate::chrono::sensor_available();
+            if avail == 0 {
+                err(out, UNAVAILABLE.into());
+            } else if render && avail < 2 {
+                err(out, NO_RENDER.into());
+            }
         }
         if p.study.kind != StudyKind::Transient {
             err(out, "sensors need a Transient study".into());
         }
         if !p.connections.iter().any(|k| (k.a.comp == c.id && k.a.interface == "body") || (k.b.comp == c.id && k.b.interface == "body")) {
             err(out, "wire 'body' to the rigid body that carries the sensor".into());
+        }
+        if c.kind == CONTACT {
+            contact::validate(c, p, out);
+            continue;
         }
         match num("rate") {
             Some(r) if !(r > 0.0) => err(out, "the sample rate must be > 0".into()),

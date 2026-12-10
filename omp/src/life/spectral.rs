@@ -8,19 +8,22 @@
 //! $E[0] = \sqrt{m_2/m_0}$ and peak rate $E[P] = \sqrt{m_4/m_2}$ [1/s]; irregularity factors
 //! $\alpha_i = m_i / \sqrt{m_0 m_{2i}}$. With the S-N law of stress ranges $N S^k = K$
 //! ([`crate::life::sn::SnCurve::k_exp`], [`crate::life::sn::SnCurve::k_const`]) the expected damage
-//! in time $T$ is $D = E[P]\, T\, E[S^k] / K$.
+//! in time $T$ is $D = E[0]\, T\, E[S^k] / K$ for Bendat's narrow-band approximation and
+//! $D = E[P]\, T\, E[S^k] / K$ for Dirlik's wide-band range density.
 //!
-//! * Narrow band: ranges $S = 2A$ with Rayleigh amplitudes, $E[S^k] = (2\sqrt{2 m_0})^k\, \Gamma(1 + k/2)$.
+//! * Narrow band (Bendat 1964): ranges $S = 2A$ with Rayleigh amplitudes at the zero-upcrossing
+//!   rate $E[0] = \sqrt{m_2/m_0}$, $E[S^k] = (2\sqrt{2 m_0})^k\, \Gamma(1 + k/2)$,
+//!   $D_{NB} = E[0]\, T\, E[S^k] / K$.
 //! * Dirlik (1985): $E[S^k] = (2\sqrt{m_0})^k \left[D_1 Q^k \Gamma(1+k) + (\sqrt2)^k \Gamma(1+k/2)(D_2 |R|^k + D_3)\right]$ with
 //!   $x_m = (m_1/m_0)\sqrt{m_2/m_4}$, $\gamma = m_2/\sqrt{m_0 m_4}$, $D_1 = 2(x_m - \gamma^2)/(1+\gamma^2)$,
 //!   $R = (\gamma - x_m - D_1^2)/(1 - \gamma - D_1 + D_1^2)$, $D_2 = (1 - \gamma - D_1 + D_1^2)/(1 - R)$, $D_3 = 1 - D_1 - D_2$,
 //!   $Q = 1.25(\gamma - D_3 - D_2 R)/D_1$. This is the mean of $S^k$ under the density
 //!   $p(S) = \frac{1}{2\sqrt{m_0}}\left[\frac{D_1}{Q} e^{-Z/Q} + \frac{D_2 Z}{R^2} e^{-Z^2/2R^2} + D_3 Z e^{-Z^2/2}\right]$, $Z = S/(2\sqrt{m_0})$.
-//! * Tovo-Benasciutti: $D_{TB} = [b + (1-b)\alpha_2^{k-1}]\, D_{NB}^{E[0]}$, the narrow-band damage taken with the
-//!   zero-upcrossing rate $E[0]$ instead of $E[P]$, and
+//! * Tovo-Benasciutti: $D_{TB} = [b + (1-b)\alpha_2^{k-1}]\, D_{NB}$, weighting Bendat's narrow-band
+//!   damage $D_{NB}$ (at the zero-upcrossing rate $E[0]$) with
 //!   $b = \frac{(\alpha_1 - \alpha_2)\left[1.112(1 + \alpha_1\alpha_2 - (\alpha_1+\alpha_2)) e^{2.11\alpha_2} + (\alpha_1 - \alpha_2)\right]}{(\alpha_2 - 1)^2}$.
-//!   (Checked against a Monte-Carlo rainflow count of band-limited white noise: 0.608 / 0.530 against 0.567 / 0.510
-//!   for k = 3 / 5 at $\alpha_2$ = 0.75, and 0.955 against 0.965 at $\alpha_2$ = 0.975.)
+//!   (For flat band-limited white noise 20..2000 Hz at $\alpha_2 = 0.749$, $D_{TB}/D_{NB} = 0.812 / 0.707$
+//!   and $D_{DK}/D_{NB} = 0.808 / 0.752$ for $k = 3 / 5$.)
 //! * Steinberg three-band: the response is Gaussian, so $1\sigma$, $2\sigma$ and $3\sigma$ levels act
 //!   during 68.3 %, 27.1 % and 4.33 % of the time. With the natural frequency $f_n$ and
 //!   $N_j = N_{ref} (Z_{allow} / (j \sigma_Z))^b$ ($b$ = 6.4 for electronics, $N_{ref} = 2\cdot10^7$ at the allowable
@@ -251,9 +254,10 @@ pub fn narrow_band_range_moment(m: &Moments, k: f64) -> f64 {
     (2.0 * (2.0 * m.m0).sqrt()).powf(k) * gamma(1.0 + 0.5 * k)
 }
 
-/// Narrow-band damage in `t` seconds for $N S^k = K$ (every peak is a cycle).
+/// Narrow-band damage (Bendat 1964) in `t` seconds for $N S^k = K$: Rayleigh range distribution at the
+/// mean zero-upcrossing rate $E[0^+] = \sqrt{m_2 / m_0}$, $D_{NB} = E[0^+]\, t\, E[S^k] / K$.
 pub fn damage_narrow_band(m: &Moments, k: f64, kc: f64, t: f64) -> f64 {
-    m.ep() * t * narrow_band_range_moment(m, k) / kc
+    m.e0() * t * narrow_band_range_moment(m, k) / kc
 }
 
 /// Dirlik damage in `t` seconds; falls back to the narrow-band value when the coefficients degenerate.
@@ -275,12 +279,11 @@ pub fn tovo_benasciutti_b(m: &Moments) -> f64 {
     (num / den).clamp(0.0, 1.0)
 }
 
-/// Tovo-Benasciutti damage in `t` seconds: the narrow-band damage at the zero-upcrossing rate
-/// E[0] times $b + (1-b)\alpha_2^{k-1}$.
+/// Tovo-Benasciutti damage in `t` seconds: Bendat's narrow-band damage (`damage_narrow_band`,
+/// evaluated at the zero-upcrossing rate $E[0^+]$) times $b + (1 - b)\alpha_2^{k-1}$.
 pub fn damage_tovo_benasciutti(m: &Moments, k: f64, kc: f64, t: f64) -> f64 {
     let b = tovo_benasciutti_b(m);
-    let d_nb_zero = m.e0() * t * narrow_band_range_moment(m, k) / kc;
-    (b + (1.0 - b) * m.alpha2().powf(k - 1.0)) * d_nb_zero
+    (b + (1.0 - b) * m.alpha2().powf(k - 1.0)) * damage_narrow_band(m, k, kc, t)
 }
 
 /// Time fractions of the 1, 2 and 3 sigma levels (Steinberg).

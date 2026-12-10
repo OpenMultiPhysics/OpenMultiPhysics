@@ -1,8 +1,14 @@
-//! Runtime of the sensor components: creates the Chrono::Sensor sensors at assembly, updates the sensor manager after every
-//! Chrono step, and keeps the held readings in a buffer read by the result channels.
+//! Runtime of the sensor components: creates Chrono::Sensor sensors and contact-wrench sensors at
+//! assembly, updates them after every Chrono step, keeps held scalar readings in a shared buffer
+//! read by result channels and control blocks, and optionally records raw RGBA/depth frames and
+//! LiDAR point clouds when `store_raw = true`.
 
-use super::{CAMERA, CAMERA_MODES, GPS, IMU, LIDAR, RADAR};
-use crate::assemble::{Ctx, P, Probe};
+use super::contact::{ContactSensorItem, resolve_counterpart_body};
+use super::{
+    CAMERA, CAMERA_MODES, CONTACT, CameraDepthFrame, CameraRgbaFrame, GPS, IMU, LIDAR,
+    LidarPointCloud, RADAR, SensorRawCapture, SensorRawData,
+};
+use crate::assemble::{Ctx, P, Probe, Target};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::Project;
 use std::collections::HashMap;
@@ -51,8 +57,8 @@ impl Rng {
 enum Kind {
     Imu { acc: i32, gyro: i32, sig_acc: f64, sig_gyro: f64 },
     Gps { id: i32, lat0: f64, lon0: f64, alt0: f64, sigma: f64 },
-    Camera { id: i32, depth: bool },
-    Lidar { id: i32, max_pts: usize },
+    Camera { id: i32, depth: bool, width: usize, height: usize, raw_idx: Option<usize> },
+    Lidar { id: i32, max_pts: usize, max_dist: f64, raw_idx: Option<usize> },
     Radar { id: i32, max_pts: usize },
 }
 
@@ -67,9 +73,13 @@ struct Item {
     rng: Rng,
 }
 
-/// The sensors of a model.
+/// The sensors of a model (Chrono::Sensor items and `sensor_contact` wrenches).
 pub struct SensorRt {
+    has_chrono_sensor: bool,
     items: Vec<Item>,
+    contacts: Vec<ContactSensorItem>,
+    /// raw frames / point clouds for `sens_camera` / `sens_lidar` components with `store_raw = true`
+    raw: Vec<SensorRawCapture>,
     /// held readings of all sensors (the result channels read it through `Probe::Vt`)
     out: Vec<f64>,
     pub buf: Arc<Mutex<Vec<f64>>>,
@@ -91,6 +101,7 @@ pub fn channel_names(kind: &str, depth: bool) -> Vec<(&'static str, &'static str
         CAMERA if depth => vec![("mean depth", "m"), ("nearest depth", "m"), ("farthest depth", "m"), ("valid pixel fraction", "-"), ("frames", "-")],
         CAMERA => vec![("mean red", "-"), ("mean green", "-"), ("mean blue", "-"), ("darkest luminance", "-"), ("brightest luminance", "-"), ("frames", "-")],
         RADAR => vec![("detections", "-"), ("mean range", "m"), ("nearest range", "m"), ("farthest range", "m"), ("mean relative speed", "m/s"), ("mean amplitude", "-"), ("scans", "-")],
+        CONTACT => super::contact::CHANNELS.to_vec(),
         _ => vec![("returns", "-"), ("mean range", "m"), ("nearest range", "m"), ("farthest range", "m"), ("mean intensity", "-"), ("scans", "-")],
     }
 }
@@ -115,17 +126,32 @@ pub fn gps_local(lat: f64, lon: f64, alt: f64, lat0: f64, lon0: f64, alt0: f64) 
 }
 
 /// Creates the sensors; None without sensor components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interfaces: &HashMap<(u32, String), FrameRef>) -> Result<Option<SensorRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    mech_interfaces: &HashMap<(u32, String), FrameRef>,
+    targets: &HashMap<(u32, String), Target>,
+) -> Result<Option<SensorRt>, String> {
     let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| super::is_sensor(&c.kind)).collect();
     if comps.is_empty() {
         return Ok(None);
     }
-    let avail = crate::chrono::sensor_available();
-    if avail == 0 {
-        return Err(format!("{}: {}", comps[0].name, super::UNAVAILABLE));
-    }
-    cx.sim.sensor_manager_init(0, false)?;
+    let has_chrono_sensor = comps.iter().any(|c| c.kind != CONTACT);
+    let avail = if has_chrono_sensor {
+        let a = crate::chrono::sensor_available();
+        if a == 0 {
+            let first = comps.iter().find(|c| c.kind != CONTACT).unwrap();
+            return Err(format!("{}: {}", first.name, super::UNAVAILABLE));
+        }
+        cx.sim.sensor_manager_init(0, false)?;
+        a
+    } else {
+        0
+    };
     let mut items = vec![];
+    let mut contacts = vec![];
+    let mut raw: Vec<SensorRawCapture> = vec![];
     let mut out: Vec<f64> = vec![];
     let mut names: Vec<(String, Vec<(&'static str, &'static str)>, usize)> = vec![];
     for c in &comps {
@@ -135,7 +161,17 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
             Some(FrameRef::Body(b)) if *b >= 0 => *b,
             _ => return Err(ctx("wire 'body' to a rigid body".into())),
         };
-        if matches!(c.kind.as_str(), CAMERA | LIDAR) && avail < 2 {
+        if c.kind == CONTACT {
+            let counterpart = resolve_counterpart_body(cx, project, targets, &p.text("counterpart")).map_err(ctx)?;
+            let rate = p.num("rate").map_err(ctx)?.max(0.0);
+            let chans = channel_names(CONTACT, false);
+            let base = out.len();
+            out.extend(std::iter::repeat_n(0.0, chans.len()));
+            names.push((c.name.clone(), chans, base));
+            contacts.push(ContactSensorItem { body, counterpart, base, rate, next_t: 0.0 });
+            continue;
+        }
+        if matches!(c.kind.as_str(), CAMERA | LIDAR | RADAR) && avail < 2 {
             return Err(ctx(super::NO_RENDER.into()));
         }
         let rate = p.num("rate").map_err(ctx)? as f32;
@@ -158,9 +194,23 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
                 depth = p.choice("mode") == CAMERA_MODES[1];
                 let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
                 let fov = p.num("fov").map_err(ctx)?.to_radians() as f32;
+                let w = p.int("width").map_err(ctx)?.max(1);
+                let h = p.int("height").map_err(ctx)?.max(1);
                 cx.sim.sensor_add_point_light(p.vec3("light").map_err(ctx)?, [1.0; 3], 500.0).map_err(ctx)?;
-                let id = cx.sim.sensor_add_camera(body, rate, off, q, p.int("width").map_err(ctx)?, p.int("height").map_err(ctx)?, fov, depth).map_err(ctx)?;
-                Kind::Camera { id, depth }
+                let id = cx.sim.sensor_add_camera(body, rate, off, q, w, h, fov, depth).map_err(ctx)?;
+                let raw_idx = if p.boolean("store_raw") {
+                    let idx = raw.len();
+                    let data = if depth {
+                        SensorRawData::CameraDepth(vec![])
+                    } else {
+                        SensorRawData::CameraRgba(vec![])
+                    };
+                    raw.push(SensorRawCapture { comp: c.name.clone(), kind: c.kind.clone(), data });
+                    Some(idx)
+                } else {
+                    None
+                };
+                Kind::Camera { id, depth, width: w as usize, height: h as usize, raw_idx }
             }
             RADAR => {
                 let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
@@ -184,6 +234,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
             _ => {
                 let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
                 let (hs, vc) = (p.int("h_samples").map_err(ctx)?, p.int("v_channels").map_err(ctx)?);
+                let max_dist = p.num("max_dist").map_err(ctx)?.max(0.0);
                 let id = cx
                     .sim
                     .sensor_add_lidar(
@@ -196,10 +247,21 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
                         p.num("hfov").map_err(ctx)?.to_radians() as f32,
                         p.num("v_max").map_err(ctx)?.to_radians() as f32,
                         p.num("v_min").map_err(ctx)?.to_radians() as f32,
-                        p.num("max_dist").map_err(ctx)? as f32,
+                        max_dist as f32,
                     )
                     .map_err(ctx)?;
-                Kind::Lidar { id, max_pts: (hs.max(1) as usize) * (vc.max(1) as usize) }
+                let raw_idx = if p.boolean("store_raw") {
+                    let idx = raw.len();
+                    raw.push(SensorRawCapture {
+                        comp: c.name.clone(),
+                        kind: c.kind.clone(),
+                        data: SensorRawData::Lidar(vec![]),
+                    });
+                    Some(idx)
+                } else {
+                    None
+                };
+                Kind::Lidar { id, max_pts: (hs.max(1) as usize) * (vc.max(1) as usize), max_dist, raw_idx }
             }
         };
         let chans = channel_names(&c.kind, depth);
@@ -220,14 +282,46 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
             cx.ch(&name, n, u, Probe::Vt(buf.clone(), base + i));
         }
     }
-    cx.log.push(format!("sensors: {} sensor(s), Chrono::Sensor level {avail}", items.len()));
-    Ok(Some(SensorRt { items, out, buf }))
+    let total = items.len() + contacts.len();
+    if has_chrono_sensor {
+        cx.log.push(format!("sensors: {total} sensor(s) ({} Chrono::Sensor level {avail}, {} contact)", items.len(), contacts.len()));
+    } else {
+        cx.log.push(format!("sensors: {} contact force sensor(s)", contacts.len()));
+    }
+    Ok(Some(SensorRt { has_chrono_sensor, items, contacts, raw, out, buf }))
 }
 
 impl SensorRt {
-    /// Updates the sensor manager at the current Chrono time and takes up the new samples.
+    /// Captured raw camera frames and LiDAR point clouds (empty unless `store_raw = true`).
+    pub fn raw_captures(&self) -> &[SensorRawCapture] {
+        &self.raw
+    }
+
+    /// Moves all captured raw camera frames and LiDAR point clouds out of the runtime (zero-copy hand-off to `CaseResult`).
+    pub fn take_raw_captures(&mut self) -> Vec<SensorRawCapture> {
+        std::mem::take(&mut self.raw)
+    }
+
+    /// Latest captured RGBA8 frame for camera component `comp`, if `store_raw = true` and at least one frame arrived.
+    pub fn latest_camera_rgba(&self, comp: &str) -> Option<&CameraRgbaFrame> {
+        self.raw.iter().find(|r| r.comp == comp).and_then(SensorRawCapture::latest_rgba)
+    }
+
+    /// Latest captured depth frame for depth camera component `comp`, if `store_raw = true` and at least one frame arrived.
+    pub fn latest_camera_depth(&self, comp: &str) -> Option<&CameraDepthFrame> {
+        self.raw.iter().find(|r| r.comp == comp).and_then(SensorRawCapture::latest_depth)
+    }
+
+    /// Latest captured LiDAR XYZI point cloud for lidar component `comp`, if `store_raw = true` and at least one scan arrived.
+    pub fn latest_lidar(&self, comp: &str) -> Option<&LidarPointCloud> {
+        self.raw.iter().find(|r| r.comp == comp).and_then(SensorRawCapture::latest_lidar)
+    }
+
+    /// Updates Chrono::Sensor (if present) and all contact force sensors at the current Chrono time.
     pub fn update(&mut self, sim: &mut Sim) -> Result<(), String> {
-        sim.sensor_update()?;
+        if self.has_chrono_sensor {
+            sim.sensor_update()?;
+        }
         for it in self.items.iter_mut() {
             let o = &mut self.out[it.base..];
             match it.kind.clone() {
@@ -270,7 +364,7 @@ impl SensorRt {
                         o[6] = r[3];
                     }
                 }
-                Kind::Camera { id, depth } => {
+                Kind::Camera { id, depth, width, height, raw_idx } => {
                     if let Some(r) = sim.sensor_get_camera_summary(id)?
                         && r[7] != it.stamp[0]
                     {
@@ -281,23 +375,41 @@ impl SensorRt {
                         let m = if depth { 4 } else { 5 };
                         o[..m].copy_from_slice(&r[2..2 + m]);
                         o[m] = it.frames as f64;
+                        if let Some(ridx) = raw_idx {
+                            if depth {
+                                if let Some((w, h, ts, buf)) = sim.sensor_get_camera_depth(id, width * height)?
+                                    && let SensorRawData::CameraDepth(frames) = &mut self.raw[ridx].data
+                                {
+                                    frames.push(CameraDepthFrame { t: ts, width: w, height: h, depth: buf });
+                                }
+                            } else if let Some((w, h, ts, buf)) = sim.sensor_get_camera_rgba(id, width * height * 4)?
+                                && let SensorRawData::CameraRgba(frames) = &mut self.raw[ridx].data
+                            {
+                                frames.push(CameraRgbaFrame { t: ts, width: w, height: h, rgba: buf });
+                            }
+                        }
                     }
                 }
-                Kind::Lidar { id, max_pts } => {
+                Kind::Lidar { id, max_pts, max_dist, raw_idx } => {
                     let (pts, ts) = sim.sensor_get_lidar(id, max_pts)?;
                     // a scan without returns is a valid scan: only a missing buffer has no (finite) time stamp
                     if ts.is_finite() && ts != it.stamp[0] {
                         it.stamp[0] = ts;
                         it.frames += 1;
                         let (mut n, mut sum, mut lo, mut hi, mut isum) = (0usize, 0.0, f64::INFINITY, 0.0f64, 0.0);
+                        let mut valid_pts: Vec<[f32; 4]> = if raw_idx.is_some() { Vec::with_capacity(pts.len()) } else { Vec::new() };
+                        let r_cap = if max_dist > 0.0 { max_dist * 1.01 } else { 1.0e6 };
                         for q in &pts {
                             let d = ((q[0] as f64).powi(2) + (q[1] as f64).powi(2) + (q[2] as f64).powi(2)).sqrt();
-                            if d.is_finite() && d > 1e-3 {
+                            if d.is_finite() && d > 1e-3 && d <= r_cap {
                                 n += 1;
                                 sum += d;
                                 lo = lo.min(d);
                                 hi = hi.max(d);
                                 isum += q[3] as f64;
+                                if raw_idx.is_some() {
+                                    valid_pts.push(*q);
+                                }
                             }
                         }
                         let nf = n.max(1) as f64;
@@ -307,6 +419,11 @@ impl SensorRt {
                         o[3] = hi;
                         o[4] = isum / nf;
                         o[5] = it.frames as f64;
+                        if let Some(ridx) = raw_idx
+                            && let SensorRawData::Lidar(scans) = &mut self.raw[ridx].data
+                        {
+                            scans.push(LidarPointCloud { t: ts, points: valid_pts });
+                        }
                     }
                 }
                 Kind::Radar { id, max_pts } => {
@@ -337,6 +454,12 @@ impl SensorRt {
                         o[6] = it.frames as f64;
                     }
                 }
+            }
+        }
+        if !self.contacts.is_empty() {
+            let t = sim.time();
+            for ct in self.contacts.iter_mut() {
+                ct.sample(sim, t, &mut self.out)?;
             }
         }
         if let Ok(mut b) = self.buf.lock() {

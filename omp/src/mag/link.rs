@@ -6180,7 +6180,26 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
 
     // Per-component physical parameter and numerical-artifact checks
+    let any_wired = |cid: u32, iface: &str| {
+        p.connections.iter().any(|x| (x.a.comp == cid && x.a.interface == iface) || (x.b.comp == cid && x.b.interface == iface))
+    };
     for c in &comps {
+        if matches!(c.kind.as_str(), "mag_winding" | "mag_magnet" | "mag_motion_link" | "mag_field_probe")
+            && let Some(&nid) = net_of.get(&(c.id, "domain".into()))
+            && let Some(members) = net_members.get(&nid)
+        {
+            let doms: HashSet<u32> = members
+                .iter()
+                .filter_map(|(cid, _)| {
+                    p.comp(*cid)
+                        .filter(|x| matches!(x.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d"))
+                        .map(|x| x.id)
+                })
+                .collect();
+            if doms.len() > 1 {
+                err(out, Some(c.id), "is wired to more than one magnetic FE domain".into());
+            }
+        }
         let q = P { comp: c, project: p, case: 0 };
         match c.kind.as_str() {
             "mag_core" => {
@@ -6253,6 +6272,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "mag_reluctance" => {
+                if any_wired(c.id, "shaft") && any_wired(c.id, "mech") {
+                    err(
+                        out,
+                        Some(c.id),
+                        "wire either 'shaft' or 'mech', not both (when both are wired, 'mech' is ignored)".into(),
+                    );
+                }
                 if q.choice("model") == "Direct reluctance" {
                     if q.num("R_mag").unwrap_or(0.0) <= 0.0 {
                         err(out, Some(c.id), "reluctance R_mag must be positive".into());

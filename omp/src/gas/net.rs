@@ -1932,6 +1932,28 @@ impl Runtime {
             let (p, vv) = (self.vols[vi].p, self.vols[vi].v);
             let kinetics = matches!(self.cyls[ci].comb, Comb::Kinetics(_));
             let fe_ivc = if kinetics { mech.fuel_energy(&self.vols[vi].y) * self.vols[vi].m } else { 0.0 };
+            // Direct-injected fuel energy delivered to this cylinder over the step (for kinetics
+            // cylinders, IVC resets cyc_supplied to the trapped charge, so post-IVC DI adds on top).
+            let mut fe_di_step = 0.0;
+            if kinetics {
+                for f in &self.flows {
+                    if let FlowKind::FuelInj(inj) = &f.kind
+                        && inj.direct
+                        && inj.cyl == ci
+                        && f.mdot_mean > 0.0
+                    {
+                        fe_di_step += f.mdot_mean * dt * mech.fuel_energy(&inj.y);
+                    }
+                }
+                if let Some((y, mass, soi, dur, _)) = &self.cyls[ci].di {
+                    let phi_now = self.cyls[ci].cycle_deg(self.cyls[ci].theta);
+                    let pos = (phi_now - soi).rem_euclid(self.cyls[ci].period);
+                    if pos < *dur && *dur > 0.0 {
+                        let md = mass / (dur.to_radians() / self.cyls[ci].omega.abs().max(1e-6));
+                        fe_di_step += md * dt * mech.fuel_energy(y);
+                    }
+                }
+            }
             let c = &mut self.cyls[ci];
             let phi = c.cycle_deg(c.theta);
             if p > c.cyc_pmax.0 {
@@ -1939,13 +1961,16 @@ impl Runtime {
             }
             // IVC reference state (Woschni motored pressure); a new closed cycle without combustion yet
             let ivc = c.valves[0].close;
-            if crossed(c.phi_prev, phi, ivc, c.period) {
+            let crossed_ivc = crossed(c.phi_prev, phi, ivc, c.period);
+            if crossed_ivc {
                 c.ivc = Some((p, vv, self.vols[vi].t));
                 c.comb_seen = false;
                 if kinetics {
                     // fuel energy of the trapped charge (auto-ignition models)
                     c.cyc_supplied = fe_ivc;
                 }
+            } else if fe_di_step > 0.0 {
+                c.cyc_supplied += fe_di_step;
             }
             // cycle end at −period/2 (gas-exchange TDC)
             if phi < c.phi_prev - 0.5 * c.period {
@@ -2522,14 +2547,23 @@ impl Runtime {
                 if s.ca50.is_finite() {
                     out.push((n.clone(), "CA50".into(), s.ca50, "deg".into()));
                 }
+                // Indicated thermal efficiency is only defined for a firing cycle that produces
+                // net positive work from non-negligible combustion heat release. On motored or
+                // misfired cycles (s.work <= 0, or trace pre-ignition heat << supplied fuel / work),
+                // omit efficiency metrics rather than emitting unphysical ratios.
+                let fired = s.work > 0.0 && s.fuel_energy > 1e-3 && s.fuel_energy >= 0.02 * s.fuel_supplied;
                 if s.fuel_energy > 0.0 {
                     out.push((n.clone(), "fuel energy released per cycle".into(), s.fuel_energy, "J".into()));
-                    out.push((n.clone(), "indicated efficiency (per energy released)".into(), s.work / s.fuel_energy, "-".into()));
+                    if fired && s.work <= 1.05 * s.fuel_energy {
+                        out.push((n.clone(), "indicated efficiency (per energy released)".into(), s.work / s.fuel_energy, "-".into()));
+                    }
                 }
                 if s.fuel_supplied > 0.0 {
                     // fuel conversion efficiency: work over the lower heating value of the fuel in the charge
                     out.push((n.clone(), "fuel energy supplied per cycle".into(), s.fuel_supplied, "J".into()));
-                    out.push((n, "indicated efficiency".into(), s.work / s.fuel_supplied, "-".into()));
+                    if fired && s.work <= 1.05 * s.fuel_supplied {
+                        out.push((n, "indicated efficiency".into(), s.work / s.fuel_supplied, "-".into()));
+                    }
                 }
             }
         }

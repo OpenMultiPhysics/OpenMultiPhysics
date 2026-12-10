@@ -22,7 +22,7 @@
 //! equivalent load must then come from such an analysis.
 
 /// Bearing family.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BearingKind {
     Ball,
     Roller,

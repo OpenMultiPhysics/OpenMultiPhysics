@@ -25,6 +25,8 @@ pub mod fluid;
 pub mod frost;
 pub mod hxgeom;
 pub mod link;
+pub mod safety;
+pub mod scop;
 
 use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind};
@@ -379,6 +381,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         return;
     }
     let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
+    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
     if !matches!(p.study.kind, StudyKind::Transient | StudyKind::Static) {
         err(out, None, "refrigerant cycles run in the Transient and Static studies".into());
     }
@@ -452,6 +455,124 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
         if drive.starts_with("Shaft") && !wired(l.comp, "shaft") {
             err(out, Some(l.comp), "the shaft drive needs a shaft wired to the 'shaft' interface".into());
+        }
+        if !drive.starts_with("Shaft") && wired(l.comp, "shaft") {
+            warn(
+                out,
+                Some(l.comp),
+                format!(
+                    "the 'shaft' interface is wired, but 'Drive' is '{drive}' — the shaft connection is ignored (switch 'Drive' to '{}' to use it)",
+                    DRIVES[2]
+                ),
+            );
+        }
+        if !drive.starts_with("Thermostat") && wired(l.comp, "sensor") {
+            warn(
+                out,
+                Some(l.comp),
+                format!(
+                    "the 'sensor' interface is wired, but 'Drive' is '{drive}' — the thermal sensor connection is ignored (switch 'Drive' to '{}' to use it)",
+                    DRIVES[1]
+                ),
+            );
+        }
+    }
+    let first_case = p.cases.cases.iter().position(|cs| cs.active).unwrap_or(0);
+    let num_val = |c: &crate::model::Component, key: &str| -> Option<f64> {
+        match c.params.get(key) {
+            Some(crate::model::Value::Num(v)) => Some(*v),
+            Some(crate::model::Value::Param(name)) => p.cases.value(name, first_case),
+            None => crate::library::def(&c.kind)
+                .and_then(|d| d.param(key))
+                .and_then(|d| if let crate::model::Value::Num(v) = d.default { Some(v) } else { None }),
+            _ => None,
+        }
+    };
+    let fn_has_negative = |spec: &FnSpec, t_end: f64| -> bool {
+        match spec {
+            FnSpec::Const { v } => *v < 0.0,
+            FnSpec::Ramp { y0, slope } => *y0 < 0.0 || (*y0 + *slope * t_end.max(0.0)) < 0.0,
+            FnSpec::Sine { amp, offset, .. } => *offset - amp.abs() < 0.0,
+            FnSpec::Step { y0, y1, .. } => *y0 < 0.0 || *y1 < 0.0,
+            FnSpec::Pulse { value, .. } => *value < 0.0,
+            FnSpec::Table { pts } => pts.iter().any(|pt| pt[1] < 0.0),
+            FnSpec::File { pts, scale, .. } => pts.iter().any(|pt| pt[1] * *scale < 0.0),
+            FnSpec::Poly { .. } => spec.eval(0.0) < 0.0 || spec.eval(t_end.max(0.0)) < 0.0,
+        }
+    };
+    for c in p.components.iter().filter(|c| is_refrig(&c.kind)) {
+        match c.kind.as_str() {
+            "ref_compressor" => {
+                if num_val(c, "disp").is_some_and(|v| v <= 0.0) {
+                    err(out, Some(c.id), "compressor displacement must be positive".into());
+                }
+                if num_val(c, "eta_is").is_some_and(|v| v <= 0.0 || v > 1.0) {
+                    err(out, Some(c.id), "compressor isentropic efficiency must lie in (0, 1]".into());
+                }
+                if num_val(c, "eta_motor").is_some_and(|v| v <= 0.0 || v > 1.0) {
+                    err(out, Some(c.id), "compressor motor efficiency must lie in (0, 1]".into());
+                }
+                if num_val(c, "f_loss").is_some_and(|v| v < 0.0 || v >= 1.0) {
+                    err(out, Some(c.id), "compressor shell heat loss fraction must lie in [0, 1)".into());
+                }
+                if num_val(c, "tau").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "compressor start-up time constant cannot be negative".into());
+                }
+                if choice(c.id, "closure") == CLOSURES[1] && num_val(c, "charge").is_some_and(|v| v <= 0.0) {
+                    err(out, Some(c.id), "refrigerant charge must be positive".into());
+                }
+                let drive = choice(c.id, "drive");
+                if drive == DRIVES[0] {
+                    if let Some(crate::model::Value::Func(spec)) = c.params.get("rpm")
+                        && fn_has_negative(spec, p.study.t_end)
+                    {
+                        err(out, Some(c.id), "compressor speed cannot be negative".into());
+                    }
+                } else if drive == DRIVES[1] {
+                    if num_val(c, "rpm_on").is_some_and(|v| v < 0.0) {
+                        err(out, Some(c.id), "compressor speed cannot be negative".into());
+                    }
+                } else if drive == DRIVES[2] && num_val(c, "rpm_static").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "compressor speed cannot be negative".into());
+                }
+            }
+            "ref_condenser" | "ref_evaporator" => {
+                if num_val(c, "ua").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "conductance UA cannot be negative".into());
+                }
+                if num_val(c, "ua1").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "single-phase conductance factor cannot be negative".into());
+                }
+                if num_val(c, "dp").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "rated pressure drop cannot be negative".into());
+                }
+                if choice(c.id, "geometry") == GEOMETRY[0] && num_val(c, "vol").is_some_and(|v| v < 0.0) {
+                    err(out, Some(c.id), "internal volume cannot be negative".into());
+                }
+                if choice(c.id, "secondary") == SECONDARY[0] {
+                    if num_val(c, "flow").is_some_and(|v| v < 0.0) {
+                        err(out, Some(c.id), "secondary mass flow cannot be negative".into());
+                    }
+                    if num_val(c, "cp").is_some_and(|v| v <= 0.0) {
+                        err(out, Some(c.id), "secondary specific heat must be positive".into());
+                    }
+                }
+            }
+            "ref_valve" => {
+                let mode = choice(c.id, "mode");
+                if mode == VALVES[1] && num_val(c, "cda").is_some_and(|v| v <= 0.0) {
+                    err(out, Some(c.id), "orifice flow area C_d·A must be positive".into());
+                }
+                if mode == VALVES[3] && num_val(c, "cda_max").is_some_and(|v| v <= 0.0) {
+                    err(out, Some(c.id), "electronic valve full-open flow area C_d·A must be positive".into());
+                }
+            }
+            "ref_ihx" => {
+                if num_val(c, "eps").is_some_and(|v| v < 0.0 || v > 1.0) {
+                    err(out, Some(c.id), "internal heat exchanger effectiveness must lie in [0, 1]".into());
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -22,11 +22,13 @@
 //! on the structure through the modal radiation impedance (two-way: added mass and radiation damping, wet natural
 //! frequencies, fluid-loaded point-force response).
 
+pub mod bpm;
 pub mod link;
 pub mod lns;
 pub mod rayleigh;
 pub mod special;
 pub mod tmm;
+pub mod transducer;
 
 use crate::library::{boolean, choice, int, interface, num, text, vec3, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
 use crate::model::Project;

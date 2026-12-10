@@ -61,11 +61,20 @@ pub struct LoopRt {
 /// difference is handed back in the next step.
 #[derive(Clone, Copy, Debug, Default)]
 struct Settle {
-    /// heat into the refrigerant [W] handed to the thermal node in the last step, and that step's length [s] (0: none)
+    /// heat into the refrigerant [W] handed to the thermal node in the last published step, and that step's length [s] (0: none)
     q: f64,
     dt: f64,
     /// energy the node still owes the refrigerant [J]
     debt: f64,
+    /// cumulative thermal energy [J] and elapsed thermal time [s] at the previous settlement
+    th_e_prev: f64,
+    th_t_prev: f64,
+    /// multi-rate macro-step accumulators when refrigerant substeps run before thermal advances:
+    /// time-weighted integrals of sensible heat [J], conductance [J/K], g·T_sec [J], and duration [s]
+    acc_e: f64,
+    acc_g: f64,
+    acc_gtsec: f64,
+    acc_dt: f64,
 }
 
 /// Speeds [rpm] between which a quasi-steady shaft-driven compressor spins up: it does not pump below
@@ -130,9 +139,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         } else {
             None
         };
+        let disp = p.num("disp").map_err(&ce)? * 1e-6;
+        if disp <= 0.0 {
+            return Err(ce("compressor displacement must be positive".into()));
+        }
         let comp = Compressor {
             comp: cc.name.clone(),
-            disp: p.num("disp").map_err(&ce)? * 1e-6,
+            disp,
             eta_v,
             eta_is: p.num("eta_is").map_err(&ce)?.clamp(0.05, 1.0),
             map,
@@ -192,7 +205,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                             "Parallel flow" => Arr::Parallel,
                             _ => Arr::Cross,
                         };
-                        Sec::Stream { c: (q.num("flow").map_err(&e)? * q.num("cp").map_err(&e)?).max(0.0), arr }
+                        let flow = q.num("flow").map_err(&e)?;
+                        let cp = q.num("cp").map_err(&e)?;
+                        if flow < 0.0 {
+                            return Err(e("secondary mass flow cannot be negative".into()));
+                        }
+                        if cp <= 0.0 {
+                            return Err(e("secondary specific heat must be positive".into()));
+                        }
+                        Sec::Stream { c: flow * cp, arr }
                     };
                     let ext = match thermal.as_mut() {
                         Some(th) => th.ext_attach(c.id, "heat").map_err(&e)?,
@@ -453,7 +474,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         cx.log.push(format!("{}: dynamic refrigerant loop, {} control volumes, charge {:.4} kg", l.lp.comp.comp, d.volumes(), d.charge));
         l.dynamic = Some(Box::new(d));
     }
-    rt.update(&mut cx.sim, thermal.as_mut(), 0.0, None, !transient)?;
+    rt.update(&mut cx.sim, thermal.as_mut(), 0.0, None, !transient, true)?;
     let labels = rt.labels();
     rt.outputs();
     for (i, (c, n, u)) in labels.into_iter().enumerate() {
@@ -692,16 +713,31 @@ impl RefRt {
 
     /// Inputs at time `t` (secondary temperatures, speeds, setpoints), cycle solve or dynamic step,
     /// coupling to the thermal network and the shafts. `dt`: the step (None: initial state or a Static
-    /// iteration).
-    fn update(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, steady: bool) -> Result<(), String> {
+    /// iteration). When `publish` is false (intermediate multi-rate substep before thermal runs), heat
+    /// exchanges are accumulated in time and published once on the final substep (`publish == true`).
+    fn update(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, steady: bool, publish: bool) -> Result<(), String> {
         for l in self.loops.iter_mut() {
-            // what the thermal network took from each node in the step it just finished, against the
-            // heat the refrigerant received in that step
+            // What the thermal network took from each node since the last settlement, against what the
+            // refrigerant received. Guarded on `dt_th > 0` so intermediate refrigerant substeps never
+            // re-settle against stale thermal heat.
             if let (Some(th), Some(_)) = (thermal.as_deref(), dt) {
                 for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
-                    if let (Some(i), true) = (hx.ext, st.dt > 0.0) {
-                        st.debt += (st.q - th.ext_heat(i)) * st.dt;
-                        st.dt = 0.0;
+                    if let Some(i) = hx.ext {
+                        let (e_cum, t_cum, dt_last_macro) = th.ext_energy(i);
+                        let dt_th = t_cum - st.th_t_prev;
+                        if st.dt > 0.0 && dt_th > 1e-15 {
+                            if (dt_th - st.dt).abs() <= 1e-9 * st.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * st.dt {
+                                st.debt += (st.q - th.ext_heat(i)) * st.dt;
+                            } else {
+                                st.debt += st.q * st.dt - (e_cum - st.th_e_prev);
+                            }
+                            st.dt = 0.0;
+                            st.th_e_prev = e_cum;
+                            st.th_t_prev = t_cum;
+                        } else if st.dt == 0.0 {
+                            st.th_e_prev = e_cum;
+                            st.th_t_prev = t_cum;
+                        }
                     }
                 }
             }
@@ -726,7 +762,7 @@ impl RefRt {
             let live = l.dynamic.is_some();
             // quasi-steady: a shaft-driven compressor spinning up between SPIN_LO and SPIN_HI pumps with a smooth ramp
             let ramp = if l.drive == Drive::Shaft && !live { smoothstep((l.n_eff - SPIN_LO) / (SPIN_HI - SPIN_LO)) } else { f64::from(l.n_eff > 1.0) };
-            let run = ramp > 0.0;
+            let mut run = ramp > 0.0;
             if let Some(d) = l.dynamic.as_mut() {
                 match dt {
                     Some(h) => d.advance(&mut l.lp, h)?,
@@ -736,33 +772,71 @@ impl RefRt {
                     l.make_diagram();
                 }
             } else if run {
-                // below SPIN_HI the cycle is solved at SPIN_HI and scaled
-                l.lp.comp.n = if ramp < 1.0 { SPIN_HI } else { l.n_eff };
-                let r = l.lp.solve();
-                self.solves += 1;
-                if r > 5e-3 {
+                if !steady && let Some(reason) = l.lp.out_of_envelope() {
                     self.n_warn += 1;
                     if self.warnings.len() < 5 {
-                        self.warnings.push(format!("{}: the cycle did not converge at t = {t:.3} s (residual {r:.2e}, {} iterations{})", l.lp.comp.comp, l.lp.iterations, l.lp.hint()));
+                        self.warnings.push(format!("{}: compressor tripped at t = {t:.3} s ({reason})", l.lp.comp.comp));
+                    }
+                    l.lp.idle();
+                    l.lp.started = false;
+                    run = false;
+                } else {
+                    // below SPIN_HI the cycle is solved at SPIN_HI and scaled
+                    l.lp.comp.n = if ramp < 1.0 { SPIN_HI } else { l.n_eff };
+                    let r = l.lp.solve();
+                    self.solves += 1;
+                    let bad_solve = r > 5e-3;
+                    // In transient quasi-steady operation, never publish an unconverged iterate that violates
+                    // the First Law (h_end != h_suc) or a cycle whose pressure ratio collapsed to no lift
+                    // (p_high -> p_low, where shaft work vanishes and COP diverges): trip the compressor off
+                    // for this step so energy balances close identically across the thermal coupling.
+                    let no_lift = !steady && l.lp.p_high < 1.01 * l.lp.p_low;
+                    let trip = !steady && (no_lift || (bad_solve && (l.lp.energy_imbalance() > 0.02 || l.lp.p_high < 1.05 * l.lp.p_low)));
+                    if bad_solve || no_lift {
+                        self.n_warn += 1;
+                        if self.warnings.len() < 5 {
+                            if bad_solve {
+                                self.warnings.push(format!(
+                                    "{}: the cycle did not converge at t = {t:.3} s (residual {r:.2e}, {} iterations{}{})",
+                                    l.lp.comp.comp,
+                                    l.lp.iterations,
+                                    l.lp.hint(),
+                                    if trip { "; compressor tripped off for this step" } else { "" }
+                                ));
+                            } else {
+                                self.warnings.push(format!(
+                                    "{}: the high pressure ({:.2} bar) collapsed to the low pressure ({:.2} bar, no compression lift) at t = {t:.3} s; compressor tripped off for this step",
+                                    l.lp.comp.comp,
+                                    l.lp.p_high / 1e5,
+                                    l.lp.p_low / 1e5
+                                ));
+                            }
+                        }
+                    }
+                    if trip {
+                        l.lp.idle();
+                        l.lp.started = false;
+                        run = false;
+                    } else {
+                        if ramp < 1.0 {
+                            l.lp.comp.mdot *= ramp;
+                            l.lp.comp.p_shaft *= ramp;
+                            for hx in l.lp.hxs.iter_mut() {
+                                // the conductance dQ/dT_sec scales with the duty: the linearization q + g·(T − T_sec) stays consistent
+                                hx.q *= ramp;
+                                hx.q_lat *= ramp;
+                                hx.g *= ramp;
+                            }
+                            for ix in l.lp.ihx.iter_mut() {
+                                ix.q *= ramp;
+                            }
+                            l.lp.comp.n = l.n_eff;
+                        }
+                        let w = (l.lp.comp.n * 2.0 * PI / 60.0).max(1e-9);
+                        l.lp.comp.torque = l.lp.comp.p_shaft / w;
+                        l.make_diagram();
                     }
                 }
-                if ramp < 1.0 {
-                    l.lp.comp.mdot *= ramp;
-                    l.lp.comp.p_shaft *= ramp;
-                    for hx in l.lp.hxs.iter_mut() {
-                        // the conductance dQ/dT_sec scales with the duty: the linearization q + g·(T − T_sec) stays consistent
-                        hx.q *= ramp;
-                        hx.q_lat *= ramp;
-                        hx.g *= ramp;
-                    }
-                    for ix in l.lp.ihx.iter_mut() {
-                        ix.q *= ramp;
-                    }
-                    l.lp.comp.n = l.n_eff;
-                }
-                let w = (l.lp.comp.n * 2.0 * PI / 60.0).max(1e-9);
-                l.lp.comp.torque = l.lp.comp.p_shaft / w;
-                l.make_diagram();
             } else {
                 l.lp.idle();
             }
@@ -785,19 +859,48 @@ impl RefRt {
                         // the node is the air: it gives up the sensible part, the latent part comes with its moisture
                         let qs = hx.q - hx.q_lat;
                         let qr = if exchanging { qs } else { 0.0 };
-                        // the energy the node still owes the refrigerant is settled in this step; the debt is a
-                        // running total: the payment is part of the node's exchange of this step, so the next
-                        // update books it against the debt
-                        let extra = match dt {
-                            Some(h) if h > 0.0 => st.debt / h,
-                            _ => 0.0,
-                        };
-                        if exchanging && hx.g > 1e-12 {
-                            th.ext_set(i, hx.g, hx.t_sec - qs / hx.g, extra);
+                        let g_eff = if exchanging && hx.g > 1e-12 { hx.g } else { 0.0 };
+                        if let Some(h) = dt {
+                            if publish && st.acc_dt == 0.0 {
+                                // Single-step fast path (Fixed mode): bit-identical to single-rate settlement.
+                                let extra = if h > 0.0 { st.debt / h } else { 0.0 };
+                                if g_eff > 0.0 {
+                                    th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, extra);
+                                } else {
+                                    th.ext_set(i, 0.0, hx.t_sec, qr + extra);
+                                }
+                                (st.q, st.dt) = (qr, h);
+                            } else {
+                                st.acc_e += qr * h;
+                                st.acc_g += g_eff * h;
+                                st.acc_gtsec += g_eff * hx.t_sec * h;
+                                st.acc_dt += h;
+                                if publish && st.acc_dt > 0.0 {
+                                    let dt_tot = st.acc_dt;
+                                    let g_bar = st.acc_g / dt_tot;
+                                    let qr_bar = st.acc_e / dt_tot;
+                                    let extra = st.debt / dt_tot;
+                                    if g_bar > 1e-12 {
+                                        let t_sec_bar = st.acc_gtsec / st.acc_g;
+                                        th.ext_set(i, g_bar, t_sec_bar - qr_bar / g_bar, extra);
+                                    } else {
+                                        th.ext_set(i, 0.0, hx.t_sec, qr_bar + extra);
+                                    }
+                                    (st.q, st.dt) = (qr_bar, dt_tot);
+                                    st.acc_e = 0.0;
+                                    st.acc_g = 0.0;
+                                    st.acc_gtsec = 0.0;
+                                    st.acc_dt = 0.0;
+                                }
+                            }
                         } else {
-                            th.ext_set(i, 0.0, hx.t_sec, qr + extra);
+                            if g_eff > 0.0 {
+                                th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, 0.0);
+                            } else {
+                                th.ext_set(i, 0.0, hx.t_sec, qr);
+                            }
+                            (st.q, st.dt) = (qr, 0.0);
                         }
-                        (st.q, st.dt) = (qr, dt.unwrap_or(0.0));
                     }
                 }
             }
@@ -808,9 +911,15 @@ impl RefRt {
             }
             if let Some(h) = dt {
                 let (qc, qh, pin) = l.duties();
-                l.e_cool += qc * h;
-                l.e_heat += qh * h;
-                l.e_in += pin * h;
+                if qc.is_finite() {
+                    l.e_cool += qc * h;
+                }
+                if qh.is_finite() {
+                    l.e_heat += qh * h;
+                }
+                if pin.is_finite() && pin > 0.0 {
+                    l.e_in += pin * h;
+                }
                 l.t_total += h;
                 if run {
                     l.t_on += h;
@@ -822,7 +931,13 @@ impl RefRt {
 
     /// One study step from `t0` (before the thermal network and Chrono advance).
     pub fn step(&mut self, sim: &mut crate::chrono::Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64) -> Result<(), String> {
-        self.update(sim, thermal, t0 + dt, Some(dt), false)?;
+        self.step_publish(sim, thermal, t0, dt, true)
+    }
+
+    /// Advances the refrigerant loops over a substep `dt` from `t0`, publishing accumulated thermal
+    /// exchanges and debt settlement to the thermal network only when `publish` is true.
+    pub fn step_publish(&mut self, sim: &mut crate::chrono::Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
+        self.update(sim, thermal, t0 + dt, Some(dt), false, publish)?;
         self.outputs();
         Ok(())
     }
@@ -833,7 +948,7 @@ impl RefRt {
         let mut last: Vec<f64> = vec![];
         let (mut converged, mut dev) = (true, 0.0);
         for _ in 0..200 {
-            self.update(sim, thermal.as_deref_mut(), 0.0, None, true)?;
+            self.update(sim, thermal.as_deref_mut(), 0.0, None, true, true)?;
             let Some(th) = thermal.as_deref_mut() else { break };
             th.steady()?;
             let now: Vec<f64> = self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
@@ -852,7 +967,7 @@ impl RefRt {
             self.n_warn += 1;
             self.warnings.push(format!("the refrigerant loops and the thermal network did not reach a steady state within 200 iterations (largest change of a heat exchanger temperature {dev:.2e} K); the Static result is not converged"));
         }
-        self.update(sim, thermal, 0.0, None, true)?;
+        self.update(sim, thermal, 0.0, None, true, true)?;
         self.outputs();
         for l in &self.loops {
             if l.lp.running() && l.lp.residual > 1e-3 {
@@ -1094,12 +1209,20 @@ impl RefRt {
 
     /// Run metrics: mean COP, energies, duty cycle (Transient), or the operating point (Static).
     pub fn metrics(&self, out: &mut Vec<(String, String, f64, String)>) {
+        let safe_cop = |num: f64, den: f64| -> f64 {
+            if num.is_finite() && den.is_finite() && den > 1e-9 && num > 0.0 {
+                let v = num / den;
+                if v.is_finite() { v } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
         for l in &self.loops {
             let c = l.lp.comp.comp.clone();
-            let mut m = |n: &str, v: f64, u: &str| out.push((c.clone(), n.to_string(), v, u.to_string()));
+            let mut m = |n: &str, v: f64, u: &str| out.push((c.clone(), n.to_string(), if v.is_finite() { v } else { 0.0 }, u.to_string()));
             if l.t_total > 0.0 {
-                m("mean COP cooling", if l.e_in > 0.0 { l.e_cool / l.e_in } else { 0.0 }, "-");
-                m("mean COP heating", if l.e_in > 0.0 { l.e_heat / l.e_in } else { 0.0 }, "-");
+                m("mean COP cooling", safe_cop(l.e_cool, l.e_in), "-");
+                m("mean COP heating", safe_cop(l.e_heat, l.e_in), "-");
                 m("cooling energy", l.e_cool / 3.6e6, "kWh");
                 m("heating energy", l.e_heat / 3.6e6, "kWh");
                 m("energy input", l.e_in / 3.6e6, "kWh");
@@ -1109,8 +1232,8 @@ impl RefRt {
                 m("cooling capacity", qc, "W");
                 m("heating capacity", qh, "W");
                 m("power input", pin, "W");
-                m("COP cooling", if pin > 0.0 { qc / pin } else { 0.0 }, "-");
-                m("COP heating", if pin > 0.0 { qh / pin } else { 0.0 }, "-");
+                m("COP cooling", safe_cop(qc, pin), "-");
+                m("COP heating", safe_cop(qh, pin), "-");
                 m("suction pressure", l.lp.p_low / 1e5, "bar");
                 m("discharge pressure", l.lp.p_high / 1e5, "bar");
             }
@@ -1166,7 +1289,7 @@ impl RefRt {
                 qc,
                 qh,
                 pin,
-                if pin > 0.0 { format!(", COP {:.2} (heating {:.2})", qc / pin, qh / pin) } else { String::new() }
+                if pin.is_finite() && pin > 1e-9 && qc.is_finite() && qh.is_finite() { format!(", COP {:.2} (heating {:.2})", (qc / pin).max(0.0), (qh / pin).max(0.0)) } else { String::new() }
             );
         }
         for l in &self.loops {
@@ -1192,18 +1315,19 @@ impl LoopRt {
         if self.dynamic.is_none() && self.lp.comp.mdot <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
-        let qc: f64 = self.lp.hxs.iter().filter(|h| h.evap).map(|h| h.q).sum();
-        let qh: f64 = self.lp.hxs.iter().filter(|h| !h.evap).map(|h| -h.q).sum();
-        let pin = if self.drive == Drive::Shaft { self.lp.comp.p_shaft } else { self.lp.comp.p_shaft / self.lp.comp.eta_motor };
+        let qc: f64 = self.lp.hxs.iter().filter(|h| h.evap).map(|h| if h.q.is_finite() { h.q } else { 0.0 }).sum();
+        let qh: f64 = self.lp.hxs.iter().filter(|h| !h.evap).map(|h| if h.q.is_finite() { -h.q } else { 0.0 }).sum();
+        let p_sh = if self.lp.comp.p_shaft.is_finite() { self.lp.comp.p_shaft } else { 0.0 };
+        let pin = if self.drive == Drive::Shaft { p_sh } else { p_sh / self.lp.comp.eta_motor };
         (qc, qh, pin)
     }
 }
 
 impl crate::assemble::Built {
     /// Advances the refrigerant loops over a study step (after the CFD domains, before the thermal network and Chrono).
-    pub(crate) fn refrig_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
+    pub(crate) fn refrig_step_publish(&mut self, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
         if let Some(r) = self.refrig.as_mut() {
-            r.step(&mut self.sim, self.thermal.as_mut(), t0, dt)?;
+            r.step_publish(&mut self.sim, self.thermal.as_mut(), t0, dt, publish)?;
         }
         Ok(())
     }

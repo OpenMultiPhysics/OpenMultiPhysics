@@ -42,11 +42,20 @@ const LPM: f64 = 60_000.0;
 /// Energy bookkeeping of one wall coupling against its thermal node (see the module documentation).
 #[derive(Clone, Copy, Debug, Default)]
 struct Settle {
-    /// heat into the liquid [W] handed to the thermal node in the last step, and that step's length [s] (0: none)
+    /// heat into the liquid [W] handed to the thermal node in the last published step, and that step's length [s] (0: none)
     q: f64,
     dt: f64,
     /// energy the node still owes the liquid [J]
     debt: f64,
+    /// cumulative thermal energy [J] and elapsed thermal time [s] at the previous settlement
+    th_e_prev: f64,
+    th_t_prev: f64,
+    /// multi-rate macro-step accumulators when hydraulic substeps run before thermal advances:
+    /// time-weighted integrals of wall heat [J], conductance [J/K], g·T_f [J], and duration [s]
+    acc_e: f64,
+    acc_g: f64,
+    acc_gt: f64,
+    acc_dt: f64,
 }
 
 /// A coupling of cells of a branch to the heat interface of a thermal node.
@@ -1387,10 +1396,18 @@ impl HydRt {
 
     /// Advances the liquid networks over a study step from `t0` (before the thermal network and Chrono).
     pub fn step(&mut self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64) -> Result<(), String> {
+        self.step_publish(sim, thermal, t0, dt, true)
+    }
+
+    /// Advances the liquid networks over a substep `dt` from `t0`. When `publish` is false (intermediate
+    /// multi-rate substep before the thermal network runs), wall heat exchanges are accumulated in time
+    /// and published to the thermal network once on the final substep (`publish == true`), with debt
+    /// settlement divided by the full macro-step duration rather than `dt`.
+    pub fn step_publish(&mut self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
         if self.dt_build > 0.0 && (dt - self.dt_build).abs() > 1e-6 * self.dt_build && !self.net.moc.is_empty() {
             return Err(format!("the wave pipes were built for the study step {} s: the step must stay constant", crate::model::fmt_num(self.dt_build)));
         }
-        self.advance(sim, thermal, t0 + dt, Some(dt))?;
+        self.advance(sim, thermal, t0 + dt, Some(dt), publish)?;
         self.outputs();
         Ok(())
     }
@@ -1401,7 +1418,7 @@ impl HydRt {
         let mut last: Vec<f64> = vec![];
         let (mut converged, mut dev) = (true, 0.0);
         for _ in 0..200 {
-            self.advance(sim, thermal.as_deref_mut(), 0.0, None)?;
+            self.advance(sim, thermal.as_deref_mut(), 0.0, None, true)?;
             let Some(th) = thermal.as_deref_mut() else { break };
             if self.exts.is_empty() {
                 break;
@@ -1419,7 +1436,7 @@ impl HydRt {
             self.n_warn += 1;
             self.warnings.push(format!("the liquid lines and the thermal network did not reach a steady state within 200 iterations (largest change of a wall temperature {dev:.2e} K); the Static result is not converged"));
         }
-        self.advance(sim, thermal, 0.0, None)?;
+        self.advance(sim, thermal, 0.0, None, true)?;
         self.outputs();
         Ok(())
     }
@@ -1437,13 +1454,25 @@ impl HydRt {
 
     /// Inputs at time `t`, hydraulic substeps and energy step over `dt` (None: steady state), coupling to the thermal
     /// network, the shafts and the bodies.
-    fn advance(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>) -> Result<(), String> {
-        // what the thermal network took from each node in the step it just finished, against what the liquid received
+    fn advance(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, publish: bool) -> Result<(), String> {
+        // What the thermal network took from each node since the last settlement, against what the liquid received.
+        // Guarded on `dt_th > 0` so intermediate hydraulic substeps before thermal runs never re-settle against stale heat.
         if let (Some(th), Some(_)) = (thermal.as_deref(), dt) {
             for e in self.exts.iter_mut() {
-                if e.st.dt > 0.0 {
-                    e.st.debt += (e.st.q - th.ext_heat(e.ext)) * e.st.dt;
+                let (e_cum, t_cum, dt_last_macro) = th.ext_energy(e.ext);
+                let dt_th = t_cum - e.st.th_t_prev;
+                if e.st.dt > 0.0 && dt_th > 1e-15 {
+                    if (dt_th - e.st.dt).abs() <= 1e-9 * e.st.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * e.st.dt {
+                        e.st.debt += (e.st.q - th.ext_heat(e.ext)) * e.st.dt;
+                    } else {
+                        e.st.debt += e.st.q * e.st.dt - (e_cum - e.st.th_e_prev);
+                    }
                     e.st.dt = 0.0;
+                    e.st.th_e_prev = e_cum;
+                    e.st.th_t_prev = t_cum;
+                } else if e.st.dt == 0.0 {
+                    e.st.th_e_prev = e_cum;
+                    e.st.th_t_prev = t_cum;
                 }
             }
         }
@@ -1468,16 +1497,49 @@ impl HydRt {
                     gt += c.g_eff * c.t_f;
                     q += c.q_wall;
                 }
-                let extra = match dt {
-                    Some(h) if h > 0.0 => e.st.debt / h,
-                    _ => 0.0,
-                };
-                if g > 1e-12 {
-                    th.ext_set(e.ext, g, gt / g, extra);
+                if let Some(h) = dt {
+                    if publish && e.st.acc_dt == 0.0 {
+                        // Single-step fast path (Fixed mode): bit-identical to single-rate settlement.
+                        let extra = if h > 0.0 { e.st.debt / h } else { 0.0 };
+                        if g > 1e-12 {
+                            th.ext_set(e.ext, g, gt / g, extra);
+                        } else {
+                            th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), extra);
+                        }
+                        e.st.q = q;
+                        e.st.dt = h;
+                    } else {
+                        e.st.acc_e += q * h;
+                        e.st.acc_g += g * h;
+                        e.st.acc_gt += gt * h;
+                        e.st.acc_dt += h;
+                        if publish && e.st.acc_dt > 0.0 {
+                            let dt_tot = e.st.acc_dt;
+                            let g_bar = e.st.acc_g / dt_tot;
+                            let q_bar = e.st.acc_e / dt_tot;
+                            let extra = e.st.debt / dt_tot;
+                            if g_bar > 1e-12 {
+                                th.ext_set(e.ext, g_bar, e.st.acc_gt / e.st.acc_g, extra);
+                            } else {
+                                th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), extra);
+                            }
+                            e.st.q = q_bar;
+                            e.st.dt = dt_tot;
+                            e.st.acc_e = 0.0;
+                            e.st.acc_g = 0.0;
+                            e.st.acc_gt = 0.0;
+                            e.st.acc_dt = 0.0;
+                        }
+                    }
                 } else {
-                    th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), extra);
+                    if g > 1e-12 {
+                        th.ext_set(e.ext, g, gt / g, 0.0);
+                    } else {
+                        th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), 0.0);
+                    }
+                    e.st.q = q;
+                    e.st.dt = 0.0;
                 }
-                e.st = Settle { q, dt: dt.unwrap_or(0.0), debt: e.st.debt };
             }
         }
         // shaft torques and body forces
@@ -2319,7 +2381,7 @@ impl crate::assemble::Built {
     /// Advances the liquid networks over a study step (after the circuit, the gas networks and the refrigerant loops,
     /// before the thermal network and Chrono), with the exchanges of piezo-driven injectors (stack stroke in, needle
     /// force out) and of injectors spraying into gas cylinders (cylinder pressure in, injected mass flow out).
-    pub(crate) fn hyd_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
+    pub(crate) fn hyd_step_publish(&mut self, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
         let Some(h) = self.hyd.as_mut() else { return Ok(()) };
         if let Some(cr) = self.circuit.as_ref() {
             h.take_strokes(&cr.circuit.elems);
@@ -2327,7 +2389,7 @@ impl crate::assemble::Built {
         if let Some(g) = self.gas.as_ref() {
             h.take_back_pressures(&g.net);
         }
-        h.step(&mut self.sim, self.thermal.as_mut(), t0, dt)?;
+        h.step_publish(&mut self.sim, self.thermal.as_mut(), t0, dt, publish)?;
         if let Some(cr) = self.circuit.as_mut() {
             h.put_loads(&mut cr.circuit.elems);
         }

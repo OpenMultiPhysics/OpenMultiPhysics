@@ -691,6 +691,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 err(out, Some(c.id), "radiates the vibration of a frequency response (Steady State) or a Transient study (or switch on fluid loading for the Modal study)".into());
             }
         } else {
+            if !wired(p, c.id, "body").is_empty() {
+                warn(
+                    out,
+                    Some(c.id),
+                    format!(
+                        "the 'body' interface is wired, but 'Velocity field' is '{}' — the connected body is ignored (switch 'Velocity field' to '{}' to radiate from an FE surface)",
+                        q.choice("source"),
+                        RAD_FE
+                    ),
+                );
+            }
             for x in parse_points(&q.text("obs")) {
                 if x[2] <= 0.0 {
                     warn(out, Some(c.id), "an observation point is not in front of the baffle (z > 0): the Rayleigh integral is valid in the half space z > 0 only".into());

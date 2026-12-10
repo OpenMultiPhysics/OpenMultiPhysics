@@ -10,7 +10,7 @@ pub fn build() -> Project {
     );
     let src = b.add("gas_source", "Source", 100.0, 100.0, &[("q_amp", n(1e-4)), ("anechoic", Value::Bool(true))]);
     let inlet = b.add("gas_pipe", "Inlet", 280.0, 100.0, &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))]);
-    let mu = b.add("gas_muffler", "Chamber", 460.0, 100.0, &[("length", n(0.3)), ("d", n(0.12)), ("dx", n(0.01))]);
+    let mu = b.add("gas_muffler", "Chamber", 460.0, 100.0, &[("length", n(0.3)), ("d", n(0.12)), ("dx", n(0.01)), ("losses", Value::Bool(true))]);
     let outlet = b.add("gas_pipe", "Outlet", 640.0, 100.0, &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))]);
     let amb = b.add("gas_ambient", "Open end", 820.0, 100.0, &[("term", ch("Anechoic"))]);
     b.con(src, "node", inlet, "a");

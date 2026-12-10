@@ -12,10 +12,12 @@ pub const EY: f64 = 10e9;
 pub const GXZ: f64 = 5e9;
 /// Load on every node of the tip edge [N]; the strip is meshed with 5 elements across the width, so 6 nodes carry it.
 pub const NODE_LOAD: f64 = 2.0;
+#[allow(dead_code)]
 pub const TIP_NODES: f64 = 6.0;
 
 /// Euler-Bernoulli tip deflection of the cantilever strip with the modulus `e` along its length, plus the shear deflection with shear modulus `g`
 /// and shear correction 5/6: delta = P L^3 / (3 E I) + P L / (kappa G t b).
+#[allow(dead_code)]
 pub fn tip_deflection(e: f64) -> f64 {
     let p = NODE_LOAD * TIP_NODES;
     let i = WIDTH * THICKNESS.powi(3) / 12.0;

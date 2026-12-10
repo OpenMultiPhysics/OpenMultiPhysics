@@ -4,13 +4,17 @@ use crate::common::*;
 
 #[test]
 fn all_demos_run() {
+    let mut skipped_slow = 0usize;
+    let mut skipped_cfd = 0usize;
     for d in demos() {
         let p = (d.build)();
         if std::env::var("OMP_SKIP_SLOW").is_ok() && (d.topic == "Vehicle" || d.topic.starts_with("Acoustics")) {
+            skipped_slow += 1;
             continue;
         }
         // CFD examples need `omp-lbm` and a compute device (GPU) and run for minutes: opt in with OMP_RUN_CFD=1
         if (d.id.starts_with("cfd_") || p.components.iter().any(|c| c.kind == "cfd_domain")) && std::env::var("OMP_RUN_CFD").is_err() {
+            skipped_cfd += 1;
             continue;
         }
         for (i, c) in p.cases.cases.iter().enumerate() {
@@ -31,5 +35,10 @@ fn all_demos_run() {
                 assert!(r.data[k].iter().all(|v| v.is_finite()), "{}: {}:{} not finite", d.name, ch.comp, ch.name);
             }
         }
+    }
+    if skipped_slow > 0 || skipped_cfd > 0 {
+        eprintln!(
+            "skipped: {skipped_slow} slow Vehicle/Acoustics demos (OMP_SKIP_SLOW), {skipped_cfd} GPU CFD demos (set OMP_RUN_CFD=1 to run)"
+        );
     }
 }

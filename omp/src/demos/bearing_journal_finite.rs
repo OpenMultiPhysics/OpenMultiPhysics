@@ -16,5 +16,6 @@ pub fn build() -> Project {
     s.t_end = 0.15;
     s.dt = 5e-4;
     s.out_dt = 2e-3;
+    s.max_iters = 20;
     p
 }

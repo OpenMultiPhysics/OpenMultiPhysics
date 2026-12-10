@@ -32,7 +32,7 @@ pub fn build() -> Project {
     s.t_end = 1.5;
     s.dt = 1e-3;
     s.out_dt = 0.01;
-    s.integrator = Integrator::Hht;
-    s.solver_qr = false;
+    s.integrator = Integrator::EulerImplicitLinearized;
+    s.solver_qr = true;
     b.p
 }

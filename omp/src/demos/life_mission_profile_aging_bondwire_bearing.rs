@@ -19,7 +19,7 @@ pub fn build() -> Project {
     b.add("ctl_life_aging", "Insulation", 420.0, 180.0, &[("meas", txt("HotSpot | out")), ("t_unit", ch("°C")), ("model", ch("Arrhenius (insulation)")), ("l_ref", n(20000.0)), ("t_ref_c", n(105.0)), ("ea_ev", n(1.0))]);
     b.add("ctl_life_aging", "Rule10K", 420.0, 300.0, &[("meas", txt("HotSpot | out")), ("t_unit", ch("°C")), ("model", ch("10 K rule")), ("l_ref", n(20000.0)), ("t_ref_c", n(105.0)), ("doubling", n(10.0))]);
     b.add("ctl_life_bondwire", "BondWires", 420.0, 420.0, &[("meas", txt("Junction | out")), ("t_unit", ch("°C")), ("model", Value::Param("bw".into())), ("a", n(302500.0)), ("alpha", n(-5.039)), ("ea_ev", n(0.6172852)), ("t_on", n(10.0)), ("i_foot", n(100.0)), ("v_class", n(1200.0)), ("d_wire", n(300.0)), ("gate", n(1.0))]);
-    b.add("ctl_life_bearing", "Bearing", 420.0, 560.0, &[("meas", txt("Load | out")), ("speed_meas", txt("Speed | out")), ("type", Value::Param("brg".into())), ("c_dyn", n(100000.0)), ("life_mod", ch("Basic L10 (a_ISO = 1)"))]);
+    b.add("ctl_life_bearing", "Bearing", 420.0, 560.0, &[("meas", txt("Load | out")), ("speed_meas", txt("Speed | out")), ("type", Value::Param("brg".into())), ("c_dyn", n(100000.0)), ("life_mod", ch("Basic L10"))]);
     b.p.cases.cases = vec![
         Case { name: "Bayerer, roller".into(), active: true },
         Case { name: "LESIT, ball".into(), active: true },

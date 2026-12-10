@@ -40,9 +40,9 @@ fn has_dim_agrees_with_every_registered_dim_string() {
 
 #[test]
 fn complexity_levels_are_ordered_named_and_all_used() {
-    assert!(Complexity::Simple < Complexity::Intermediate && Complexity::Intermediate < Complexity::Advanced);
-    assert_eq!(Complexity::ALL, [Complexity::Simple, Complexity::Intermediate, Complexity::Advanced]);
-    assert_eq!(Complexity::ALL.map(|c| c.name()), ["Simple", "Intermediate", "Advanced"]);
+    assert!(Complexity::Simple < Complexity::Intermediate && Complexity::Intermediate < Complexity::Advanced && Complexity::Advanced < Complexity::Flagship);
+    assert_eq!(Complexity::ALL, [Complexity::Simple, Complexity::Intermediate, Complexity::Advanced, Complexity::Flagship]);
+    assert_eq!(Complexity::ALL.map(|c| c.name()), ["Simple", "Intermediate", "Advanced", "Flagship"]);
     let all = demos();
     for c in Complexity::ALL {
         assert!(all.iter().any(|d| d.complexity == c), "no example is tagged {}", c.name());

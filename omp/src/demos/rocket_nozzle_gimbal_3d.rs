@@ -1,7 +1,39 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::gas::nozzle::{bell_geom, BellSpec, CHEM_FROZEN, DOMAIN_EXT, INIT_STEADY, MODEL_3D, SRC_GEOM};
+use crate::geom::{BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset, RegionTag};
+use crate::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
 use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
+
+fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
+    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("inconel_718").unwrap());
+    m.id = id.into();
+    m.name = name.into();
+    m.color = app.color;
+    m.appearance = Some(app);
+    m
+}
+
+fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
+    let mut asset = GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D3,
+        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
+        ..Default::default()
+    };
+    for (fname, op, shape) in ops {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature {
+            id,
+            name: fname.into(),
+            enabled: true,
+            op,
+            region: None,
+            shape,
+        });
+    }
+    asset
+}
 
 /// The H2/O2 bell of `rocket_nozzle` (7 MPa, O/F 6, ε 40, r_t 25 mm) on the 3D finite-volume model with an
 /// external region, in a 150 m/s cross flow at a 5 bar ambient, on an engine body gimballed at the throat and
@@ -17,6 +49,45 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
     );
     let mut wall = crate::geom::convert::from_geom2d(&bell_geom(&BellSpec::default()).expect("bell geom"), "NozzleWall");
     wall.mesh_spec = None;
+
+    // Authentic aerospace rocket-engine PBR materials (copper cooling manifold, Inconel bell, gold MLI)
+    b.p.materials.extend([
+        custom_mat(
+            "cu_c11000",
+            "regen_chamber_copper",
+            "Copper-Alloy Regenerative Combustion Chamber",
+            MaterialAppearance {
+                color: [198, 126, 78, 255],
+                metallic: 0.90,
+                roughness: 0.24,
+                ..Default::default()
+            },
+        ),
+        custom_mat(
+            "inconel_718",
+            "inconel_bell_nozzle",
+            "Inconel 718 / Carbon-Phenolic Rao Bell",
+            MaterialAppearance {
+                color: [78, 72, 68, 255],
+                metallic: 0.85,
+                roughness: 0.32,
+                emissive: [46, 16, 6],
+                emissive_strength: 0.35,
+                ..Default::default()
+            },
+        ),
+        custom_mat(
+            "al_6061_t6",
+            "mli_gold_foil",
+            "Brushed Gold MLI Thermal Foil",
+            MaterialAppearance {
+                color: [218, 172, 62, 255],
+                metallic: 0.90,
+                roughness: 0.25,
+                ..Default::default()
+            },
+        ),
+    ]);
     b.add(
         "gas_setup",
         "GasSetup",
@@ -71,6 +142,7 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
     );
     let wall_id = b.add_geom(wall);
     b.bind_geom_ext(noz, wall_id, None, Some("wall"));
+    b.p.comp_mut(noz).unwrap().material = Some("inconel_bell_nozzle".into());
     let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", n(5.0e5)), ("T", f(FnSpec::Const { v: 300.0 }))]);
     let eng = b.add(
         "body",
@@ -78,13 +150,64 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
         420.0,
         20.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(80.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(0.8333, 2.0833, 2.0833)),
             ("pos", v3(0.186, 0.0, 0.0)),
         ],
     );
-    b.set_geom(eng, cyl_asset("Engine", [-0.1125, 0.0, 0.0], [0.1125, 0.0, 0.0], 0.05));
+    // Multi-feature regeneratively cooled H2/O2 combustion chamber upstream of throat (x = -0.186):
+    // revolved chamber + ellipsoidal injector dome, coolant manifold rings, propellant ducts & TVC clevis lugs
+    let chamber_xr: Vec<[f64; 2]> = vec![
+        [-0.115, 0.0],
+        [-0.115, 0.052],
+        [-0.088, 0.062],
+        [0.075, 0.062],
+        [0.108, 0.058],
+        [0.132, 0.044],
+        [0.148, 0.024],
+        [0.154, 0.0],
+    ];
+    let chamber_revol = GeomOp::Revolve2D {
+        profile: Box::new(ExtrudeTarget::Inline {
+            features: vec![GeomFeature {
+                id: 1,
+                name: "ChamberProfile".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::Polygon { pts: chamber_xr.iter().map(|&p| pv2(p)).collect() },
+            }],
+        }),
+        origin: pv3([0.0, 0.0, 0.0]),
+        rot_deg: pv3([0.0, 0.0, 0.0]),
+        axis_origin: pv3([0.0, 0.0, 0.0]),
+        axis_dir: pv3([1.0, 0.0, 0.0]),
+        angle_deg: pnum(360.0),
+    };
+    b.set_geom(
+        eng,
+        compound_asset(
+            "Engine",
+            "regen_chamber_copper",
+            [198, 126, 78],
+            vec![
+                ("CombustionChamberDome", BoolOpOrMod::Union, chamber_revol),
+                ("AftCoolantManifold", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([-0.095, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.064), minor: pnum(0.012) }),
+                ("FwdInjectorManifold", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.085, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.064), minor: pnum(0.012) }),
+                ("GimbalThrustMountCone", BoolOpOrMod::Union, GeomOp::Cone { a: pv3([0.140, 0.0, 0.0]), b: pv3([0.196, 0.0, 0.0]), ra: pnum(0.046), rb: pnum(0.022) }),
+                ("GimbalMountFlange", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.194, 0.0, 0.0]), b: pv3([0.210, 0.0, 0.0]), radius: pnum(0.036) }),
+                ("LoxFeedDuct", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.045, 0.082, 0.0]), b: pv3([0.095, 0.082, 0.0]), radius: pnum(0.018) }),
+                ("LoxTurbopumpVolute", BoolOpOrMod::Union, GeomOp::Sphere { center: pv3([0.015, 0.095, 0.0]), radius: pnum(0.034) }),
+                ("Lh2FeedDuct", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.045, -0.082, 0.0]), b: pv3([0.095, -0.082, 0.0]), radius: pnum(0.018) }),
+                ("Lh2TurbopumpVolute", BoolOpOrMod::Union, GeomOp::Sphere { center: pv3([0.015, -0.095, 0.0]), radius: pnum(0.034) }),
+                ("TvcPitchLugPosZ", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.055, 0.0, 0.080]), size: pv3([0.045, 0.024, 0.042]), rot_deg: pv3([0.0; 3]) }),
+                ("TvcYawLugPosY", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.055, 0.080, 0.0]), size: pv3([0.045, 0.042, 0.024]), rot_deg: pv3([0.0; 3]) }),
+            ],
+        ),
+    );
+    b.p.comp_mut(eng).unwrap().material = Some("regen_chamber_copper".into());
     let gnd = b.add("ground", "Ground", 120.0, 20.0, &[]);
     let gim = b.add("universal", "Gimbal", 270.0, 20.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let tp = b.add("rsda", "TVCpitch", 270.0, -90.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0)), ("k", n(1.0e7)), ("c", n(8.0e3))]);

@@ -38,16 +38,15 @@ pub fn build() -> Project {
     let mut b = B::new(
         "Ogden rubber strip - Treloar uniaxial (multiphysics)",
         &format!("A natural-rubber strip (0.1 × 0.01 × 0.01 m, Hexa 8) clamped at one end and pulled by a nominal stress of 0.3 MPa in a nonlinear static study. \
-         The material is the library preset 'Natural Rubber (Ogden, Treloar)' (Ogden 1972 coefficients for the Treloar 1944 data: μ = 0.63, 0.0012, -0.01 MPa, α = 1.3, 5.0, -2.0; initial shear modulus 0.4225 MPa), \
-         written to the part by the material library (ogden_mu1..3, ogden_a1..3). The bulk modulus is set to 20 MPa (K/G ≈ 47, nearly incompressible) because the Hexa 8 element locks with the preset's 200 MPa. \
+         The material is the library preset 'Natural Rubber (Ogden, Treloar)' (Ogden 1972 coefficients for the Treloar 1944 data: μ = 0.63, 0.0012, -0.01 MPa, α = 1.3, 5.0, -2.0; initial shear modulus 0.4225 MPa; bulk modulus 200 MPa, K/G ≈ 473), \
+         written to the part by the material library (ogden_mu1..3, ogden_a1..3, kappa). \
          Check: incompressible uniaxial Ogden, P(λ) = Σ μ_i (λ^(α_i-1) - λ^(-α_i/2-1)) = 0.3 MPa gives λ = {check} (the neo-Hookean material with the same initial modulus gives λ = 1.30: the Ogden terms stiffen it at larger stretch, the strain-stiffening of rubber). \
-         The clamped end and the slight compressibility change it by a few per cent."),
+         The clamped end restrains lateral contraction over roughly one strip width, reducing the tip displacement by about 1–2%."),
     );
     b.p.materials.push(mat.clone());
     let mut params: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     params.insert("physics".into(), ch("Hyperelastic Ogden (multiphysics)"));
     apply_material_to_component_params(&mat, &MaterialState::default(), &[], "fe_solid", &mut params);
-    params.insert("kappa".into(), n(20e6));
     params.insert("element".into(), ch("Hexa 8 (corotational)"));
     params.insert("gravity".into(), Value::Bool(false));
     let ps: Vec<(&str, Value)> = params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();

@@ -68,7 +68,7 @@ pub fn build() -> Project {
         &[
             ("formulation", ch("Time-harmonic (MQS)")),
             ("depth", n(0.05)),
-            ("elem", ch("Tri3")),
+            ("elem", ch("Tri6")),
             ("size", n(0.0025)),
             ("air_bc", ch("Dirichlet A=0")),
             ("freq", n(50.0)),

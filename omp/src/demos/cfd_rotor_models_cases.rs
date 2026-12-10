@@ -71,6 +71,6 @@ Treat this example as a demonstration of how the three models are set up and wha
     s.gravity = [0.0; 3];
     s.t_end = 0.05;
     s.dt = 0.005;
-    s.out_dt = 0.0025;
+    s.out_dt = 0.005;
     b.p
 }

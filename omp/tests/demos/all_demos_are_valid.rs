@@ -24,8 +24,10 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // the quadcopter air lattice has no temperature field (cooling uses the local propeller-wash convection correlation at T0)
     ("cfd_drone", "its fluid has no temperature field"),
     // demos intentionally run with linearized Euler for fast cable / spring / explicit-SMC-contact / co-simulated motor execution
+    ("ancf_slope_clamp", "Euler implicit, linearized"),
     ("cable_mass", "Euler implicit, linearized"),
     ("cables_sparse_direct", "Euler implicit, linearized"),
+    ("fowt_15mw_bem_tdpf_moorings", "Euler implicit, linearized"),
     ("spring_chain", "Euler implicit, linearized"),
     ("fea_contacts", "Euler implicit, linearized"),
     ("mag_motor_torque_vib", "Euler implicit, linearized"),
@@ -38,8 +40,6 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("fea_contacts", "shear (parasitic bending) locking"),
     ("fea_contacts_nsc", "shear (parasitic bending) locking"),
     ("thermo_bar", "shear (parasitic bending) locking"),
-    // rubber compression benchmark at ν = 0.45 using multiphysics Hexa 8
-    ("hyperelastic", "volumetric locking"),
     // uniaxial bar under axial load with a clamped, fully constrained end: no bending, so the Hexa 8 thickness resolution is irrelevant
     ("fea_j2_plastic_bar", "shear (parasitic bending) locking"),
     // axial wave in a bar (explicit Leapfrog, mass lumping study): the mode is extension, with no bending to lock; the 40 x 2 x 2 mesh keeps the 1600-step run short
@@ -50,17 +50,47 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // RBE2 / RBE3 comparison of a thin plate: the RBE2 plate is in uniaxial strain (no bending), its tip deflection equals P t / (M A) to 4 digits;
     // both plates share the mesh, and a 5-element thickness on the 100 x 100 mm face would mean 12 500 elements per plate for no gain
     ("fea_rbe2_rigid_pad", "shear (parasitic bending) locking"),
-    // Ogden rubber strip: the preset's nu = 0.4995 is a vestige, the model uses the bulk modulus kappa = 20 MPa (K/G = 47) because the Hexa 8 element locks at the
-    // preset's 200 MPa; the remaining locking costs about 2 % of the tip stretch (32.0 mm against 32.7 mm of the incompressible theory), which the description states
-    ("fea_ogden_treloar", "volumetric locking"),
     // FE slab under a uniform hydrostatic pressure, clamped on its whole underside: compression with no bending; 20 mm tetrahedra keep the VOF coupling cheap
     ("cfd_vof_fe_hydrostatic_slab_3d", "shear (parasitic bending) locking"),
     // FW-H of a sphere wake at U = 0.2274 m/s (Mach 6.6e-4): the free-stream convection of the sound is negligible at this Mach number
     ("cfd_fwh_sphere_wake_3d", "assumes a medium at rest"),
     // droplets evaporate in a still, isothermal chamber at T0 (d^2-law with constant D_v and the droplet temperature given): the gas temperature does not enter the check
     ("cfd_spray_droplets_evaporation_erosion", "has no temperature field"),
-    // 1 kHz eddy-current shield uses coarse Tri3 mesh (0.0025 m vs δ ≈ 2.09 mm) kept fast for demo runtime
-    ("mag_transformer_eddy", "electromagnetic skin depth"),
+    ("cfd_droplet_wet_bulb_cases", "has no temperature field"),
+    // ANCF cable inclined-slope clamp cases deliberately include a linear static baseline alongside nonlinear static
+    ("ancf_slope_clamp_inclined_cases", "linear Static study ignores nonlinear/geometric stiffness"),
+    // ANCF shell 3443 static benchmark intentionally exercises the 4-node 3443 element on rectangular geometry
+    ("shells_ancf_3443_static", "ANCF shells assume rectangular elements"),
+    ("shells_ancf_3443_static", "uses full 3D continuum elasticity and full quadrature without EAS/ANS/SRI"),
+    // damped forced oscillator runs explicit Euler II at tiny ω·dt = 1.3e-3 specifically to showcase automatic periodic-stop
+    ("forced_oscillator_periodic", "explicit Euler is unconditionally unstable for undamped oscillation"),
+    // Hooke stiff-contact rebound demo intentionally showcases DAE-safe Newmark (γ = 0.6, β = 0.32) vs HHT-α
+    ("contact_hooke_stiff", "Newmark (γ = 0.6, β = 0.32)"),
+    // ANCF hexahedron static and Drucker-Prager plasticity demos intentionally use single/regular brick geometry
+    ("hexa_ancf_3843_static", "ANCF hexahedra assume brick-shaped elements"),
+    ("fe_drucker_prager_triaxial", "ANCF hexahedra assume brick-shaped elements"),
+    ("fe_drucker_prager_uniaxial_tension_cases", "ANCF hexahedra assume brick-shaped elements"),
+    ("fe_drucker_prager_cap_compaction", "ANCF hexahedra assume brick-shaped elements"),
+    // FEA node-to-segment and shell-beam contact demos intentionally use linearized Euler (and coarse Tet4 / rectangular ANCF shell) for fast contact execution
+    ("fea_contacts_node_segments", "shear (parasitic bending) locking"),
+    ("fea_contacts_node_segments", "Euler implicit, linearized"),
+    ("fe_contact_shell_beam_surface_node_cases", "ANCF shells assume rectangular elements"),
+    ("fe_contact_shell_beam_surface_node_cases", "Euler implicit, linearized"),
+    // sedan coastdown brake-template case study compares Shafts brakes against Simple brakes on purpose
+    ("sedan_coastdown_brake_templates_cases", "Shafts brakes: with the direct solvers and ADMM"),
+    // axisymmetric solenoid far-field case study compares linear Tri3 against quadratic Tri6 with on-axis probes
+    ("mag_axi_solenoid_far_field_cases", "cannot evaluate L'Hôpital's rule"),
+    // 3D edge-element ring-coil case study compares pure Regularized gauge against Tree-cotree gauge
+    ("mag_ring_coil_edge_3d_cases", "pure 'Regularized' edge gauge without tree-cotree elimination"),
+    // 3D eddy-loss aluminium sphere demo uses a 45 mm coarse Tet4 mesh at 8 Hz (δ ≈ 30 mm) to keep demo runtime short
+    ("mag_sphere_eddy_loss_edge_harmonic_3d", "under-resolved eddy-current skin layers"),
+    // closed-reactor composition/motoring/chemistry demos intentionally run closed cylinders (zero valve lift) and isolated vessels (including a frozen-chemistry reference case)
+    ("gas_composition_forms_closed_elements", "an unconnected valve interface opens to the ambient"),
+    ("gas_cylinder_motored_adiabatic_closed_cycle_heat_transfer_cases", "an unconnected valve interface opens to the ambient"),
+    ("gas_chemistry_models_closed_reactors", "no gas interface is connected and the chemistry is frozen"),
+    ("gas_chemistry_models_closed_reactors", "both ends are closed and nothing is connected"),
+    // two-fluid heated-wall case study includes an unheated reference case (Heated side walls = None) in case 0
+    ("twofluid_heated_wall_side_fixed_bubble_cases", "boiling without heated walls"),
 ];
 
 #[test]

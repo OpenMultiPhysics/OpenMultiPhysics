@@ -43,6 +43,10 @@ fn industry_examples_balance() {
 
     // ---------------------------------------------------------------- cold room
     if !omp::gas::cantera::available() {
+        if std::env::var("OMP_REQUIRE_CANTERA").as_deref() == Ok("1") {
+            panic!("Cantera is not available (OMP_REQUIRE_CANTERA=1)");
+        }
+        eprintln!("skipped: Cantera not available (ref_cold_room)");
         return;
     }
     let (c, g, ta) = (400e3, 35.0, 303.15);

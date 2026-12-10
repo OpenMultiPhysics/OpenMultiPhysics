@@ -500,6 +500,7 @@ pub fn build() -> Project {
     s.dt = 5e-4;
     s.out_dt = 5e-4;
     s.integrator = Integrator::Hht;
+    s.max_iters = 20;
     s.gravity = [0.0, 0.0, -9.81];
     b.p
 }

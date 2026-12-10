@@ -270,8 +270,12 @@ jobs:
           esac
 
       # ---- OpenMultiPhysics --------------------------------------------------------------------------
+      # Compile dependencies and the omp library in parallel first, then link the binaries one at a time (-j 1)
+      # so concurrent ThinLTO links do not exhaust the 16 GB RAM of hosted Linux / Windows runners.
       - name: Build omp (dist)
-        run: cargo build --profile dist -p omp --bins --locked
+        run: |
+          cargo build --profile dist -p omp --lib --locked
+          cargo build --profile dist -p omp --bins --locked -j 1
 
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
       # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.
@@ -434,7 +438,7 @@ jobs:
         run: |
           PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
           [ -n "$PKG" ] || { echo "::error::no package folder in dist/"; exit 1; }
-          for f in LICENSE THIRD_PARTY_NOTICES.md LICENSE-chrono README.md README-omp.md README-wbm.md \
+          for f in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md LICENSE-chrono README.md README-omp.md README-wbm.md \
                    README-cfd-protocol.md RUN.txt licenses/INVENTORY.txt licenses/rust/RUST_CRATES.txt \
                    licenses/chrono/LICENSE.txt licenses/cantera/LICENSE.txt licenses/opencascade/LGPL-2.1.txt; do
             [ -s "$PKG/$f" ] || { echo "::error::$f is missing from the package"; exit 1; }

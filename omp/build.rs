@@ -371,7 +371,40 @@ fn main() {
     let mut conf = Command::new("cmake");
     conf.arg("-S").arg(manifest.join("bridge")).arg("-B").arg(&out);
     conf.arg(format!("-DChrono_DIR={}", cfg.display()));
-    conf.arg(format!("-DCMAKE_PREFIX_PATH={}", chrono_dir.display()));
+    let mut prefix_paths = vec![chrono_dir.display().to_string()];
+    if let Ok(existing) = env::var("CMAKE_PREFIX_PATH") {
+        for p in env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() {
+                prefix_paths.push(p.display().to_string());
+            }
+        }
+    }
+    // Chrono::FSI-TDPF links HDF5. On Linux and Windows, prebuilt Chrono packages record the build machine's
+    // HDF5_DIR in ChronoConfig.cmake; point CMake at the Cantera conda environment's HDF5 (matching ABI) instead.
+    // On macOS, Chrono uses Homebrew's hdf5, not the conda environment.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        && env::var("HDF5_DIR").is_err()
+        && env::var("HDF5_ROOT").is_err()
+    {
+        if let Some(d) = &cantera_dir {
+            let hdf5_prefix = if d.join("Library").is_dir() { d.join("Library") } else { d.clone() };
+            prefix_paths.push(hdf5_prefix.display().to_string());
+            let hdf5_cfg = [
+                hdf5_prefix.join("cmake"),
+                hdf5_prefix.join("lib/cmake/hdf5"),
+                hdf5_prefix.join("share/cmake/hdf5"),
+            ]
+            .into_iter()
+            .find(|p| p.join("hdf5-config.cmake").exists() || p.join("HDF5Config.cmake").exists());
+            if let Some(cfg_dir) = hdf5_cfg {
+                conf.arg(format!("-DHDF5_DIR={}", cfg_dir.display()));
+            } else if hdf5_prefix.join("include/H5Cpp.h").exists() {
+                conf.arg(format!("-DHDF5_ROOT={}", hdf5_prefix.display()));
+                conf.arg("-DHDF5_NO_FIND_PACKAGE_CONFIG_FILE=ON");
+            }
+        }
+    }
+    conf.arg(format!("-DCMAKE_PREFIX_PATH={}", prefix_paths.join(";")));
     conf.arg("-DCMAKE_BUILD_TYPE=Release");
     if let Ok(tc) = env::var("CMAKE_TOOLCHAIN_FILE") {
         conf.arg(format!("-DCMAKE_TOOLCHAIN_FILE={tc}"));

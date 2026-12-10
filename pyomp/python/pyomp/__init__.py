@@ -45,7 +45,34 @@ for _name in ("libomp_fmu.so", "libomp_fmu.dylib", "omp_fmu.dll"):
         break
 
 from . import _native  # noqa: E402
-from ._api import Env, Model, Results, Stepper, load_example, open, tools  # noqa: E402,A004
+from . import topopt  # noqa: E402
+from ._api import (  # noqa: E402,A004
+    BoxSpace,
+    CpuTensor,
+    Env,
+    Model,
+    Results,
+    Stepper,
+    VecEnv,
+    as_dlpack,
+    load_example,
+    open,
+    tools,
+)
 
 __version__ = _native.__version__
-__all__ = ["Model", "Results", "Stepper", "Env", "open", "load_example", "tools", "__version__"]
+__all__ = [
+    "Model",
+    "Results",
+    "Stepper",
+    "Env",
+    "VecEnv",
+    "BoxSpace",
+    "CpuTensor",
+    "as_dlpack",
+    "open",
+    "load_example",
+    "tools",
+    "topopt",
+    "__version__",
+]

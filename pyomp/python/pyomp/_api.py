@@ -6,14 +6,30 @@ pandas DataFrames when pandas is installed.
 """
 from __future__ import annotations
 
+import ctypes
+import itertools
 import json
+import sys
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from . import _native
 
-__all__ = ["Model", "Results", "Stepper", "Env", "open", "load_example", "tools"]
+__all__ = [
+    "Model",
+    "Results",
+    "Stepper",
+    "Env",
+    "VecEnv",
+    "BoxSpace",
+    "CpuTensor",
+    "as_dlpack",
+    "open",
+    "load_example",
+    "tools",
+]
 
 Number = Union[int, float]
 
@@ -58,6 +74,280 @@ def _pandas():
 def tools() -> List[str]:
     """Names of all tools of the model editor (`Model.call(name, **arguments)`)."""
     return list(_native.Session().tool_names())
+
+
+# -- zero-copy CPU DLPack exchange (standard DLManagedTensor C ABI via ctypes PyCapsule) ------------------
+
+_DL_CPU = 1
+_DL_INT = 0
+_DL_UINT = 1
+_DL_FLOAT = 2
+_DL_COMPLEX = 5
+_DL_BOOL = 6
+_DLTENSOR_NAME = b"dltensor"
+_NATIVE_BYTEORDER = "<" if sys.byteorder == "little" else ">"
+
+
+class _DLDevice(ctypes.Structure):
+    _fields_ = [
+        ("device_type", ctypes.c_int32),
+        ("device_id", ctypes.c_int32),
+    ]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint8),
+        ("bits", ctypes.c_uint8),
+        ("lanes", ctypes.c_uint16),
+    ]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("device", _DLDevice),
+        ("ndim", ctypes.c_int32),
+        ("dtype", _DLDataType),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)),
+        ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DL_DELETER_TYPE = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+_DLManagedTensor._fields_ = [
+    ("dl_tensor", _DLTensor),
+    ("manager_ctx", ctypes.c_void_p),
+    ("deleter", _DL_DELETER_TYPE),
+]
+
+_PYCAPSULE_DESTRUCTOR_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _PYCAPSULE_DESTRUCTOR_TYPE]
+_PyCapsule_New.restype = ctypes.py_object
+
+_PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+_PyCapsule_IsValid.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_PyCapsule_IsValid.restype = ctypes.c_int
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+_DL_LOCK = threading.Lock()
+_DL_NEXT_ID = itertools.count(1)
+_DL_ACTIVE: Dict[int, "_DLContext"] = {}
+
+_NP_TO_DL_DTYPE: Dict[np.dtype, Tuple[int, int, int]] = {
+    np.dtype(np.bool_): (_DL_BOOL, 8, 1),
+    np.dtype(np.int8): (_DL_INT, 8, 1),
+    np.dtype(np.int16): (_DL_INT, 16, 1),
+    np.dtype(np.int32): (_DL_INT, 32, 1),
+    np.dtype(np.int64): (_DL_INT, 64, 1),
+    np.dtype(np.uint8): (_DL_UINT, 8, 1),
+    np.dtype(np.uint16): (_DL_UINT, 16, 1),
+    np.dtype(np.uint32): (_DL_UINT, 32, 1),
+    np.dtype(np.uint64): (_DL_UINT, 64, 1),
+    np.dtype(np.float16): (_DL_FLOAT, 16, 1),
+    np.dtype(np.float32): (_DL_FLOAT, 32, 1),
+    np.dtype(np.float64): (_DL_FLOAT, 64, 1),
+    np.dtype(np.complex64): (_DL_COMPLEX, 64, 1),
+    np.dtype(np.complex128): (_DL_COMPLEX, 128, 1),
+}
+
+
+class _DLContext:
+    """Retains strong references to the backing NumPy array, shape/strides C arrays, and DLManagedTensor."""
+
+    __slots__ = ("array", "shape_buf", "strides_buf", "managed")
+
+    def __init__(self, array: np.ndarray, shape_buf: Any, strides_buf: Any, managed: _DLManagedTensor) -> None:
+        self.array = array
+        self.shape_buf = shape_buf
+        self.strides_buf = strides_buf
+        self.managed = managed
+
+
+def _dl_managed_deleter_fn(
+    managed_ptr: Any,
+    _lock: threading.Lock = _DL_LOCK,
+    _active: Dict[int, _DLContext] = _DL_ACTIVE,
+) -> None:
+    if not managed_ptr:
+        return
+    key = managed_ptr.contents.manager_ctx
+    if key:
+        with _lock:
+            _active.pop(int(key), None)
+
+
+_DL_MANAGED_DELETER = _DL_DELETER_TYPE(_dl_managed_deleter_fn)
+
+
+def _dl_capsule_destructor_fn(
+    cap_ptr: int,
+    _is_valid: Any = _PyCapsule_IsValid,
+    _get_ptr: Any = _PyCapsule_GetPointer,
+    _name: bytes = _DLTENSOR_NAME,
+    _cast: Any = ctypes.cast,
+    _ptr_type: Any = ctypes.POINTER(_DLManagedTensor),
+    _del: Any = _dl_managed_deleter_fn,
+) -> None:
+    if not cap_ptr:
+        return
+    if _is_valid(cap_ptr, _name):
+        ptr = _get_ptr(cap_ptr, _name)
+        if ptr:
+            _del(_cast(ptr, _ptr_type))
+
+
+_DL_CAPSULE_DESTRUCTOR = _PYCAPSULE_DESTRUCTOR_TYPE(_dl_capsule_destructor_fn)
+
+
+class CpuTensor:
+    """Zero-copy CPU DLPack wrapper around a NumPy array (`kDLCPU = 1, device_id = 0`).
+
+    Implements the standard Python DLPack exchange protocol (`__dlpack__`, `__dlpack_device__`)
+    via a `ctypes` `DLManagedTensor` / `PyCapsule` (`"dltensor"`), compatible with
+    `numpy.from_dlpack`, `torch.from_dlpack`, and `jax.dlpack.from_dlpack` without requiring
+    PyTorch or JAX. The backing NumPy array stays alive until the consumer frees the capsule
+    (or an unconsumed capsule is garbage-collected).
+    """
+
+    def __init__(self, array: Any) -> None:
+        arr = array if isinstance(array, np.ndarray) else np.asarray(array)
+        if arr.dtype.byteorder not in ("=", "|", _NATIVE_BYTEORDER):
+            arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("="))
+        if arr.ndim > 0 and any(s % arr.itemsize != 0 or s < 0 for s in arr.strides):
+            arr = np.ascontiguousarray(arr)
+        key_dtype = np.dtype(arr.dtype.newbyteorder("="))
+        if key_dtype not in _NP_TO_DL_DTYPE:
+            raise TypeError(f"dtype '{arr.dtype}' is not supported by DLPack")
+        self._array = arr
+        self._dl_dtype = _NP_TO_DL_DTYPE[key_dtype]
+
+    @property
+    def array(self) -> np.ndarray:
+        """Backing NumPy ndarray."""
+        return self._array
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return tuple(self._array.shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self._array.dtype
+
+    @property
+    def ndim(self) -> int:
+        return int(self._array.ndim)
+
+    @property
+    def size(self) -> int:
+        return int(self._array.size)
+
+    def numpy(self) -> np.ndarray:
+        """Returns the backing NumPy ndarray without copying."""
+        return self._array
+
+    def __dlpack_device__(self) -> Tuple[int, int]:
+        return (_DL_CPU, 0)
+
+    def __dlpack__(
+        self,
+        stream: Optional[int] = None,
+        *,
+        max_version: Optional[Tuple[int, int]] = None,
+        dl_device: Optional[Tuple[int, int]] = None,
+        copy: Optional[bool] = None,
+    ) -> Any:
+        if stream is not None:
+            raise ValueError(f"CPU DLPack tensor expects stream=None, got {stream!r}")
+        if dl_device is not None and tuple(dl_device) != (_DL_CPU, 0):
+            raise BufferError(f"CPU DLPack tensor only supports device ({_DL_CPU}, 0), got {dl_device!r}")
+        arr = self._array.copy() if copy else self._array
+        ndim = arr.ndim
+        if ndim > 0:
+            shape_buf = (ctypes.c_int64 * ndim)(*arr.shape)
+            strides_buf = (ctypes.c_int64 * ndim)(*(s // arr.itemsize for s in arr.strides))
+            shape_ptr = ctypes.cast(shape_buf, ctypes.POINTER(ctypes.c_int64))
+            strides_ptr = ctypes.cast(strides_buf, ctypes.POINTER(ctypes.c_int64))
+        else:
+            shape_buf = None
+            strides_buf = None
+            shape_ptr = ctypes.POINTER(ctypes.c_int64)()
+            strides_ptr = ctypes.POINTER(ctypes.c_int64)()
+
+        code, bits, lanes = self._dl_dtype
+        key = next(_DL_NEXT_ID)
+        managed = _DLManagedTensor(
+            dl_tensor=_DLTensor(
+                data=ctypes.c_void_p(arr.ctypes.data),
+                device=_DLDevice(_DL_CPU, 0),
+                ndim=ndim,
+                dtype=_DLDataType(code, bits, lanes),
+                shape=shape_ptr,
+                strides=strides_ptr,
+                byte_offset=0,
+            ),
+            manager_ctx=ctypes.c_void_p(key),
+            deleter=_DL_MANAGED_DELETER,
+        )
+        ctx = _DLContext(arr, shape_buf, strides_buf, managed)
+        with _DL_LOCK:
+            _DL_ACTIVE[key] = ctx
+        try:
+            return _PyCapsule_New(ctypes.addressof(managed), _DLTENSOR_NAME, _DL_CAPSULE_DESTRUCTOR)
+        except Exception:
+            with _DL_LOCK:
+                _DL_ACTIVE.pop(key, None)
+            raise
+
+    def __repr__(self) -> str:
+        return f"CpuTensor(shape={self.shape}, dtype={self.dtype.name}, device=(1, 0))"
+
+
+def as_dlpack(arr: Any) -> CpuTensor:
+    """Wraps a NumPy array (or array-like) as a zero-copy CPU DLPack `CpuTensor`."""
+    if isinstance(arr, CpuTensor):
+        return arr
+    return CpuTensor(arr)
+
+
+def _decode_camera_rgba(raw: Optional[Tuple[int, int, float, bytes]]) -> Optional[np.ndarray]:
+    if raw is None:
+        return None
+    w, h, _t, buf = raw
+    return np.frombuffer(buf, dtype=np.uint8).reshape(int(h), int(w), 4).copy()
+
+
+def _decode_camera_depth(raw: Optional[Tuple[int, int, float, bytes]]) -> Optional[np.ndarray]:
+    if raw is None:
+        return None
+    w, h, _t, buf = raw
+    return np.frombuffer(buf, dtype="<f4").reshape(int(h), int(w)).copy()
+
+
+def _decode_lidar_points(raw: Optional[Tuple[float, int, bytes]]) -> Optional[np.ndarray]:
+    if raw is None:
+        return None
+    _t, n, buf = raw
+    return np.frombuffer(buf, dtype="<f4").reshape(int(n), 4).copy()
+
+
+def _maybe_stack(arrays: List[Optional[np.ndarray]], stack: bool) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
+    if stack and arrays and all(a is not None for a in arrays):
+        first_shape = arrays[0].shape  # type: ignore[union-attr]
+        if all(a.shape == first_shape for a in arrays):  # type: ignore[union-attr]
+            return np.stack(arrays, axis=0)  # type: ignore[arg-type]
+    return arrays
 
 
 class Results:
@@ -363,6 +653,62 @@ class Model:
         """A Gymnasium-style environment (`reset`, `step`) on this model, see `Env`."""
         return Env(self.stepper(case, inputs, outputs), reward=reward, t_end=t_end, action_repeat=action_repeat)
 
+    def vec_env(
+        self,
+        num_envs: int,
+        inputs: Optional[Sequence[str]] = None,
+        outputs: Optional[Sequence[str]] = None,
+        reward: Optional[Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]] = None,
+        t_end: Optional[float] = None,
+        action_repeat: int = 1,
+        case: int = 0,
+        auto_reset: bool = False,
+    ) -> "VecEnv":
+        """Rayon-parallel vectorized environment owning `num_envs` (`1..=256`) independent instances, see `VecEnv`."""
+        return VecEnv(
+            json.dumps(self.project, default=_jsonable),
+            num_envs=num_envs,
+            case=case,
+            inputs=inputs,
+            outputs=outputs,
+            reward=reward,
+            t_end=t_end,
+            action_repeat=action_repeat,
+            auto_reset=auto_reset,
+        )
+
+
+class BoxSpace:
+    """Lightweight Gymnasium-compatible continuous box space (requires no `gymnasium` dependency)."""
+
+    def __init__(self, low: np.ndarray, high: np.ndarray, dtype: Any = np.float64):
+        self.low = np.asarray(low, dtype=dtype)
+        self.high = np.asarray(high, dtype=dtype)
+        if self.low.shape != self.high.shape:
+            raise ValueError(f"low shape {self.low.shape} does not match high shape {self.high.shape}")
+        self.shape = tuple(self.low.shape)
+        self.dtype = np.dtype(dtype)
+        self._rng = np.random.default_rng()
+
+    def seed(self, seed: Optional[int] = None) -> int:
+        if seed is None:
+            seed = int(np.random.SeedSequence().entropy)
+        self._rng = np.random.default_rng(seed)
+        return seed
+
+    def sample(self, rng: Optional[np.random.Generator] = None) -> np.ndarray:
+        gen = self._rng if rng is None else rng
+        lo = np.where(np.isfinite(self.low), self.low, -1.0)
+        hi = np.where(np.isfinite(self.high), self.high, 1.0)
+        return gen.uniform(lo, hi).astype(self.dtype, copy=False)
+
+    def contains(self, x: Any) -> bool:
+        arr = np.asarray(x, dtype=self.dtype)
+        return arr.shape == self.shape and bool(np.all(arr >= self.low) and np.all(arr <= self.high))
+
+    def __repr__(self) -> str:
+        return f"BoxSpace(shape={self.shape}, dtype={self.dtype.name})"
+
 
 class Stepper:
     """A model stepped by the caller: `step(u) -> y` with the real-time machinery, without a clock.
@@ -371,6 +717,7 @@ class Stepper:
     valves, PID set-points, ...) named 'Component | label'; outputs are result channels named 'Component | channel'.
     `inputs` / `outputs` choose which ones the arrays of `step` hold (default: all). A value stays set until it is set
     again; an input never set keeps the model's own function of time. One `step` is one study step `dt`.
+    Long native calls (`__init__`, `step`, `advance`, `reset`) release the Python GIL.
     """
 
     def __init__(self, project_json: str, case: int = 0, inputs: Optional[Sequence[str]] = None, outputs: Optional[Sequence[str]] = None):
@@ -398,22 +745,52 @@ class Stepper:
         return self._s.time()
 
     @property
+    def can_reset_in_place(self) -> bool:
+        """True when `reset()` can restore the `t = 0` snapshot in-place without re-assembling."""
+        return bool(self._s.can_reset_in_place())
+
+    @property
     def input_low(self) -> np.ndarray:
-        return np.array([self.input_info[i]["min"] for i in self._in])
+        return np.array([self.input_info[i]["min"] for i in self._in], dtype=np.float64)
 
     @property
     def input_high(self) -> np.ndarray:
-        return np.array([self.input_info[i]["max"] for i in self._in])
+        return np.array([self.input_info[i]["max"] for i in self._in], dtype=np.float64)
 
     def outputs(self) -> np.ndarray:
         """The selected outputs now."""
         y = np.frombuffer(self._s.sample(), dtype="<f8")
-        return y[self._out]
+        return y[self._out].copy()
 
     def reset(self) -> np.ndarray:
-        """Back to time 0 (the model is assembled again); returns the outputs."""
+        """Back to time 0 (fast in-place restore when supported, full rebuild fallback otherwise); returns the outputs."""
         self._s.reset()
         return self.outputs()
+
+    def reset_in_place(self) -> Tuple[np.ndarray, bool]:
+        """Back to time 0; returns `(outputs, used_in_place)`."""
+        used = bool(self._s.reset_in_place())
+        return self.outputs(), used
+
+    def reset_full(self) -> np.ndarray:
+        """Forces full re-assembly back to time 0; returns the outputs."""
+        self._s.reset_full()
+        return self.outputs()
+
+    def set_gravity(self, g: Sequence[Number]) -> None:
+        """Updates gravity `[gx, gy, gz]` [m/s^2] in-place without rebuilding."""
+        arr = np.asarray(g, dtype=float).reshape(-1)
+        if arr.size != 3:
+            raise ValueError(f"gravity needs 3 components, got {arr.size}")
+        self._s.set_gravity([float(arr[0]), float(arr[1]), float(arr[2])])
+
+    def set_case_param(self, name: str, value: Number) -> None:
+        """Updates a numeric case parameter for the active case (applied on next `reset()`)."""
+        self._s.set_case_param(str(name), float(value))
+
+    def set_param(self, component: str, key: str, value: Number) -> None:
+        """Updates a numeric component parameter by name and key (applied on next `reset()`)."""
+        self._s.set_param(str(component), str(key), float(value))
 
     def _set(self, u: Union[None, Mapping[str, Number], Sequence[Number], np.ndarray]) -> None:
         if u is None:
@@ -430,9 +807,15 @@ class Stepper:
 
     def step(self, u: Union[None, Mapping[str, Number], Sequence[Number], np.ndarray] = None, n: int = 1) -> np.ndarray:
         """Sets the inputs `u` (an array in the order of `input_names`, a dict, or None to keep them), takes `n` steps, returns the outputs."""
+        count = max(1, int(n))
+        if u is not None and not isinstance(u, Mapping):
+            vals = np.asarray(u, dtype=float).reshape(-1)
+            if vals.size != len(self._in):
+                raise ValueError(f"{vals.size} input value(s) given, {len(self._in)} expected: {self.input_names}")
+            raw = self._s.step_selected(self._in, [float(v) for v in vals], count, self._out)
+            return np.frombuffer(raw, dtype="<f8").copy()
         self._set(u)
-        for _ in range(max(1, int(n))):
-            self._s.step()
+        self._s.step_n(count)
         return self.outputs()
 
     def advance(self, seconds: float, u=None) -> np.ndarray:
@@ -441,15 +824,33 @@ class Stepper:
         self._s.advance(seconds)
         return self.outputs()
 
+    def sensor_names(self) -> List[Tuple[str, str]]:
+        """Raw-capturing perception sensors (`sens_camera` / `sens_lidar` with `store_raw = true`), as `(name, kind)` pairs."""
+        return list(self._s.sensor_names())
+
+    def camera_rgba(self, name: str) -> Optional[np.ndarray]:
+        """Latest RGBA8 frame of color camera `name` as `(H, W, 4)` `uint8`, or `None` when no frame has arrived yet."""
+        return _decode_camera_rgba(self._s.camera_rgba(str(name)))
+
+    def camera_depth(self, name: str) -> Optional[np.ndarray]:
+        """Latest depth frame of depth camera `name` as `(H, W)` `float32` [m], or `None` when no frame has arrived yet."""
+        return _decode_camera_depth(self._s.camera_depth(str(name)))
+
+    def lidar_points(self, name: str) -> Optional[np.ndarray]:
+        """Latest LiDAR XYZI point cloud of `name` as `(N, 4)` `float32` (`x, y, z` [m], intensity), or `None` when none yet."""
+        return _decode_lidar_points(self._s.lidar_points(str(name)))
+
     def log(self) -> List[str]:
         """Warnings of the solvers since the last call."""
         return list(self._s.take_log())
 
 
 class Env:
-    """Gymnasium-style environment around a `Stepper` (no gymnasium dependency).
+    """Gymnasium-style environment around a `Stepper` (no hard gymnasium dependency).
 
-    * `reset(seed=None) -> (obs, info)`; `step(action) -> (obs, reward, terminated, truncated, info)`.
+    * `reset(seed=None, options=None) -> (obs, info)`; `step(action) -> (obs, reward, terminated, truncated, info)`.
+    * `observation_space` / `action_space`: lightweight `BoxSpace` instances; call `as_gymnasium()` for a genuine
+      `gymnasium.Env` wrapper when `gymnasium` is installed.
     * observations: the selected outputs; actions: the selected inputs, clipped to the range of the controls
       (`action_low`, `action_high`).
     * `reward(obs, action, time) -> float` (default 0); `terminated` when an observation is not finite, `truncated` at
@@ -466,15 +867,37 @@ class Env:
         self.action_high = stepper.input_high
         self.observation_names = list(stepper.output_names)
         self.action_names = list(stepper.input_names)
+        self._np_random = np.random.default_rng()
+        self._observation_space = BoxSpace(
+            low=np.full(len(self.observation_names), -np.inf, dtype=np.float64),
+            high=np.full(len(self.observation_names), np.inf, dtype=np.float64),
+        )
+        self._action_space = BoxSpace(low=self.action_low, high=self.action_high)
 
     @property
     def dt(self) -> float:
         """Simulated time of one `step` [s]."""
         return self.stepper.dt * self.action_repeat
 
-    def reset(self, seed: Optional[int] = None) -> Tuple[np.ndarray, dict]:
-        obs = self.stepper.reset()
-        return obs, {"time": 0.0}
+    @property
+    def observation_space(self) -> BoxSpace:
+        return self._observation_space
+
+    @property
+    def action_space(self) -> BoxSpace:
+        return self._action_space
+
+    def reset(self, seed: Optional[int] = None, options: Optional[Mapping[str, Any]] = None) -> Tuple[np.ndarray, dict]:
+        if seed is not None:
+            self._np_random = np.random.default_rng(seed)
+            self._action_space.seed(seed)
+            self._observation_space.seed(seed)
+        if isinstance(options, Mapping) and options.get("full_reset"):
+            obs = self.stepper.reset_full()
+            used_in_place = False
+        else:
+            obs, used_in_place = self.stepper.reset_in_place()
+        return obs, {"time": 0.0, "in_place_reset": used_in_place}
 
     def step(self, action) -> Tuple[np.ndarray, float, bool, bool, dict]:
         a = np.clip(np.asarray(action, dtype=float).reshape(-1), self.action_low, self.action_high)
@@ -484,6 +907,347 @@ class Env:
         terminated = bool(not np.all(np.isfinite(obs)))
         truncated = bool(t >= self.t_end - 1e-9 * max(1.0, self.t_end))
         return obs, r, terminated, truncated, {"time": t}
+
+    def sensor_names(self) -> List[Tuple[str, str]]:
+        """Raw-capturing perception sensors (`sens_camera` / `sens_lidar` with `store_raw = true`), as `(name, kind)` pairs."""
+        return self.stepper.sensor_names()
+
+    def camera_rgba(self, name: str) -> Optional[np.ndarray]:
+        """Latest RGBA8 frame of color camera `name` as `(H, W, 4)` `uint8`, or `None`."""
+        return self.stepper.camera_rgba(name)
+
+    def camera_depth(self, name: str) -> Optional[np.ndarray]:
+        """Latest depth frame of depth camera `name` as `(H, W)` `float32` [m], or `None`."""
+        return self.stepper.camera_depth(name)
+
+    def lidar_points(self, name: str) -> Optional[np.ndarray]:
+        """Latest LiDAR XYZI point cloud of `name` as `(N, 4)` `float32`, or `None`."""
+        return self.stepper.lidar_points(name)
+
+    def close(self) -> None:
+        """No-op for Gymnasium API compatibility."""
+
+    def as_gymnasium(self):
+        """Returns a genuine `gymnasium.Env` wrapper around this environment (requires `gymnasium` installed)."""
+        try:
+            import gymnasium as gym
+        except ImportError as e:  # pragma: no cover
+            raise ImportError("as_gymnasium() requires gymnasium: pip install gymnasium") from e
+
+        inner = self
+
+        class _GymEnv(gym.Env):
+            metadata = {"render_modes": []}
+
+            def __init__(self) -> None:
+                super().__init__()
+                self._inner = inner
+                self.observation_space = gym.spaces.Box(
+                    low=inner.observation_space.low.copy(),
+                    high=inner.observation_space.high.copy(),
+                    dtype=np.float64,
+                )
+                self.action_space = gym.spaces.Box(
+                    low=inner.action_space.low.copy(),
+                    high=inner.action_space.high.copy(),
+                    dtype=np.float64,
+                )
+
+            def reset(self, *, seed=None, options=None):
+                super().reset(seed=seed)
+                return self._inner.reset(seed=seed, options=options)
+
+            def step(self, action):
+                return self._inner.step(action)
+
+            def close(self):
+                self._inner.close()
+
+        return _GymEnv()
+
+
+class VecEnv:
+    """Rayon-parallel CPU vectorized environment owning `num_envs` (`1..=256`) independent `CoSim` instances.
+
+    * All `num_envs` environments step and reset in parallel across CPU cores in Rust via Rayon with the Python GIL
+      released, using fast in-place `t = 0` resets whenever the model supports them.
+    * `reset(indices=None, seed=None, options=None) -> (obs, infos)` where `obs` has shape `(num_envs, obs_dim)`.
+    * `step(actions) -> (obs, rewards, terminateds, truncateds, infos)` returning stacked NumPy arrays:
+      - `obs`: `float64` of shape `(num_envs, obs_dim)`
+      - `rewards`: `float64` of shape `(num_envs,)`
+      - `terminateds`: `bool` of shape `(num_envs,)`
+      - `truncateds`: `bool` of shape `(num_envs,)`
+      - `infos`: dict with `"time"` (`float64` of shape `(num_envs,)`)
+    * `reward(obs, actions, times) -> ndarray` takes batched arrays `(N, obs_dim), (N, act_dim), (N,)` and returns
+      a 1D `float64` array of shape `(N,)` (default: zeros).
+    * Exposes Gymnasium-compatible `observation_space`, `action_space`, `single_observation_space`,
+      `single_action_space` without requiring `gymnasium`, plus `as_gymnasium()` when `gymnasium` is installed.
+    """
+
+    def __init__(
+        self,
+        project_json: str,
+        num_envs: int,
+        case: int = 0,
+        inputs: Optional[Sequence[str]] = None,
+        outputs: Optional[Sequence[str]] = None,
+        reward: Optional[Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]] = None,
+        t_end: Optional[float] = None,
+        action_repeat: int = 1,
+        auto_reset: bool = False,
+    ):
+        n = int(num_envs)
+        if n < 1 or n > 256:
+            raise ValueError(f"num_envs must be in 1..=256, got {num_envs}")
+        self._v = _native.NativeVecEnv(project_json, n, int(case))
+        self.num_envs = n
+        self.input_info: List[dict] = json.loads(self._v.inputs())
+        self.output_info: List[dict] = json.loads(self._v.outputs())
+        in_names = [i["name"] for i in self.input_info]
+        out_names = [o["name"] for o in self.output_info]
+        self._in = list(range(len(in_names))) if inputs is None else [_find(in_names, name, "input") for name in inputs]
+        self._out = list(range(len(out_names))) if outputs is None else [_find(out_names, name, "output") for name in outputs]
+        self._v.set_selection(self._in, self._out)
+        self.action_names = [in_names[i] for i in self._in]
+        self.observation_names = [out_names[i] for i in self._out]
+        self.action_low = np.array([self.input_info[i]["min"] for i in self._in], dtype=np.float64)
+        self.action_high = np.array([self.input_info[i]["max"] for i in self._in], dtype=np.float64)
+        self.reward = reward
+        self.t_end = self._v.t_end() if t_end is None else float(t_end)
+        self.action_repeat = max(1, int(action_repeat))
+        self.auto_reset = bool(auto_reset)
+        self._np_random = np.random.default_rng()
+
+        obs_dim = len(self._out)
+        self._single_observation_space = BoxSpace(
+            low=np.full(obs_dim, -np.inf, dtype=np.float64),
+            high=np.full(obs_dim, np.inf, dtype=np.float64),
+        )
+        self._single_action_space = BoxSpace(low=self.action_low, high=self.action_high)
+        self._observation_space = BoxSpace(
+            low=np.full((self.num_envs, obs_dim), -np.inf, dtype=np.float64),
+            high=np.full((self.num_envs, obs_dim), np.inf, dtype=np.float64),
+        )
+        self._action_space = BoxSpace(
+            low=np.broadcast_to(self.action_low, (self.num_envs, len(self._in))).copy(),
+            high=np.broadcast_to(self.action_high, (self.num_envs, len(self._in))).copy(),
+        )
+
+    @property
+    def dt(self) -> float:
+        """Simulated time of one `step` [s]."""
+        return self._v.dt() * self.action_repeat
+
+    @property
+    def times(self) -> np.ndarray:
+        """Current simulation time [s] of each environment, shape `(num_envs,)`."""
+        return np.frombuffer(self._v.times(), dtype="<f8").copy()
+
+    @property
+    def can_reset_in_place(self) -> bool:
+        """True when all environments can restore their `t = 0` snapshot in-place."""
+        return bool(self._v.can_reset_in_place())
+
+    @property
+    def single_observation_space(self) -> BoxSpace:
+        return self._single_observation_space
+
+    @property
+    def single_action_space(self) -> BoxSpace:
+        return self._single_action_space
+
+    @property
+    def observation_space(self) -> BoxSpace:
+        return self._observation_space
+
+    @property
+    def action_space(self) -> BoxSpace:
+        return self._action_space
+
+    def outputs(self) -> np.ndarray:
+        """Current stacked observations across all environments, shape `(num_envs, obs_dim)`."""
+        obs_bytes, _ = self._v.sample()
+        return np.frombuffer(obs_bytes, dtype="<f8").reshape(self.num_envs, len(self._out)).copy()
+
+    def reset(
+        self,
+        indices: Optional[Sequence[int]] = None,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[np.ndarray, dict]:
+        """Resets all environments (`indices=None`) or only the given environment indices in parallel via Rayon.
+
+        Returns `(obs, infos)` with `obs.shape == (num_envs, obs_dim)` and
+        `infos == {"time": ndarray(num_envs,), "in_place_reset": ndarray(num_envs, bool)}`.
+        """
+        if seed is not None:
+            self._np_random = np.random.default_rng(seed)
+            self._action_space.seed(seed)
+            self._single_action_space.seed(seed)
+            self._observation_space.seed(seed)
+            self._single_observation_space.seed(seed)
+        if indices is None and isinstance(options, Mapping) and "indices" in options:
+            indices = options["indices"]
+        idx_arg = None if indices is None else [int(i) for i in indices]
+        obs_bytes, times_bytes, in_place = self._v.reset(idx_arg)
+        obs = np.frombuffer(obs_bytes, dtype="<f8").reshape(self.num_envs, len(self._out)).copy()
+        times = np.frombuffer(times_bytes, dtype="<f8").copy()
+        return obs, {"time": times, "in_place_reset": np.asarray(in_place, dtype=bool)}
+
+    def _normalize_actions(self, actions: Any) -> np.ndarray:
+        n_in = len(self._in)
+        if n_in == 0:
+            if actions is None:
+                return np.empty((self.num_envs, 0), dtype=np.float64)
+            arr = np.asarray(actions, dtype=np.float64)
+            if arr.size != 0:
+                raise ValueError(f"model has 0 selected inputs, got actions of shape {arr.shape}")
+            return np.empty((self.num_envs, 0), dtype=np.float64)
+        arr = np.asarray(actions, dtype=np.float64)
+        if arr.ndim == 1 and n_in == 1 and arr.shape[0] == self.num_envs:
+            arr = arr.reshape(self.num_envs, 1)
+        elif arr.shape != (self.num_envs, n_in):
+            raise ValueError(f"actions must have shape ({self.num_envs}, {n_in}), got {arr.shape}")
+        return np.clip(arr, self.action_low, self.action_high)
+
+    def step(self, actions: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+        """Steps all `num_envs` environments in parallel across CPU cores via Rayon (GIL released).
+
+        Returns `(obs, rewards, terminateds, truncateds, infos)` with stacked NumPy arrays.
+        """
+        a = self._normalize_actions(actions)
+        obs_bytes, times_bytes = self._v.step(
+            np.ascontiguousarray(a, dtype="<f8").tobytes(),
+            self.action_repeat,
+            True,
+        )
+        obs = np.frombuffer(obs_bytes, dtype="<f8").reshape(self.num_envs, len(self._out)).copy()
+        times = np.frombuffer(times_bytes, dtype="<f8").copy()
+        if self.reward is None:
+            rewards = np.zeros(self.num_envs, dtype=np.float64)
+        else:
+            r = np.asarray(self.reward(obs, a, times), dtype=np.float64)
+            if r.shape != (self.num_envs,):
+                raise ValueError(f"VecEnv reward(obs, actions, times) must return shape ({self.num_envs},), got {r.shape}")
+            rewards = r.copy()
+        terminateds = ~np.all(np.isfinite(obs), axis=1)
+        truncateds = times >= (self.t_end - 1e-9 * max(1.0, self.t_end))
+        infos: Dict[str, Any] = {"time": times}
+        if self.auto_reset:
+            done = np.flatnonzero(terminateds | truncateds)
+            if done.size > 0:
+                infos["final_observation"] = obs.copy()
+                infos["final_time"] = times.copy()
+                obs, reset_info = self.reset(indices=done.tolist())
+                infos["time"] = reset_info["time"]
+                infos["in_place_reset"] = reset_info["in_place_reset"]
+        return obs, rewards, terminateds, truncateds, infos
+
+    def set_gravity(self, g: Sequence[Number], env_index: Optional[int] = None) -> None:
+        """Updates gravity `[gx, gy, gz]` [m/s^2] in-place on `env_index` (or all envs when `None`)."""
+        arr = np.asarray(g, dtype=float).reshape(-1)
+        if arr.size != 3:
+            raise ValueError(f"gravity needs 3 components, got {arr.size}")
+        g3 = [float(arr[0]), float(arr[1]), float(arr[2])]
+        targets = range(self.num_envs) if env_index is None else [int(env_index)]
+        for i in targets:
+            self._v.set_gravity(i, g3)
+
+    def set_case_param(self, name: str, value: Number, env_index: Optional[int] = None) -> None:
+        """Updates a numeric case parameter on `env_index` (or all envs when `None`; applied on next reset)."""
+        targets = range(self.num_envs) if env_index is None else [int(env_index)]
+        for i in targets:
+            self._v.set_case_param(i, str(name), float(value))
+
+    def set_param(self, component: str, key: str, value: Number, env_index: Optional[int] = None) -> None:
+        """Updates a numeric component parameter on `env_index` (or all envs when `None`; applied on next reset)."""
+        targets = range(self.num_envs) if env_index is None else [int(env_index)]
+        for i in targets:
+            self._v.set_param(i, str(component), str(key), float(value))
+
+    def sensor_names(self) -> List[Tuple[str, str]]:
+        """Raw-capturing perception sensors (`sens_camera` / `sens_lidar` with `store_raw = true`), as `(name, kind)` pairs."""
+        return list(self._v.sensor_names())
+
+    def camera_rgba(self, name: str, stack: bool = True) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
+        """Latest RGBA8 frames of color camera `name` across all environments.
+
+        Returns a stacked `(num_envs, H, W, 4)` `uint8` array when `stack=True` and every environment has a matching
+        frame; otherwise returns a list of length `num_envs` containing `(H, W, 4)` `uint8` arrays or `None`.
+        """
+        frames = [_decode_camera_rgba(raw) for raw in self._v.camera_rgba(str(name))]
+        return _maybe_stack(frames, stack)
+
+    def camera_depth(self, name: str, stack: bool = True) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
+        """Latest depth frames of depth camera `name` across all environments.
+
+        Returns a stacked `(num_envs, H, W)` `float32` [m] array when `stack=True` and every environment has a matching
+        frame; otherwise returns a list of length `num_envs` containing `(H, W)` `float32` arrays or `None`.
+        """
+        frames = [_decode_camera_depth(raw) for raw in self._v.camera_depth(str(name))]
+        return _maybe_stack(frames, stack)
+
+    def lidar_points(self, name: str, stack: bool = True) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
+        """Latest LiDAR XYZI point clouds of `name` across all environments.
+
+        Returns a stacked `(num_envs, N, 4)` `float32` array when `stack=True` and every environment has a scan with the
+        same point count `N`; otherwise returns a list of length `num_envs` containing `(N_i, 4)` `float32` arrays or `None`.
+        """
+        scans = [_decode_lidar_points(raw) for raw in self._v.lidar_points(str(name))]
+        return _maybe_stack(scans, stack)
+
+    def close(self) -> None:
+        """No-op for Gymnasium API compatibility."""
+
+    def as_gymnasium(self):
+        """Returns a genuine `gymnasium.vector.VectorEnv` wrapper (requires `gymnasium` installed)."""
+        try:
+            import gymnasium as gym
+        except ImportError as e:  # pragma: no cover
+            raise ImportError("as_gymnasium() requires gymnasium: pip install gymnasium") from e
+
+        inner = self
+
+        class _GymVecEnv(gym.vector.VectorEnv):
+            metadata = {"render_modes": []}
+
+            def __init__(self) -> None:
+                self._inner = inner
+                self.num_envs = inner.num_envs
+                self.single_observation_space = gym.spaces.Box(
+                    low=inner.single_observation_space.low.copy(),
+                    high=inner.single_observation_space.high.copy(),
+                    dtype=np.float64,
+                )
+                self.single_action_space = gym.spaces.Box(
+                    low=inner.single_action_space.low.copy(),
+                    high=inner.single_action_space.high.copy(),
+                    dtype=np.float64,
+                )
+                self.observation_space = gym.spaces.Box(
+                    low=inner.observation_space.low.copy(),
+                    high=inner.observation_space.high.copy(),
+                    dtype=np.float64,
+                )
+                self.action_space = gym.spaces.Box(
+                    low=inner.action_space.low.copy(),
+                    high=inner.action_space.high.copy(),
+                    dtype=np.float64,
+                )
+                self.closed = False
+
+            def reset(self, *, seed=None, options=None):
+                indices = options.get("indices") if isinstance(options, Mapping) else None
+                return self._inner.reset(indices=indices, seed=seed, options=options)
+
+            def step(self, actions):
+                return self._inner.step(actions)
+
+            def close(self, **kwargs):
+                self.closed = True
+                self._inner.close()
+
+        return _GymVecEnv()
 
 
 def open(path: str) -> Model:  # noqa: A001 - mirrors the builtin on purpose: pyomp.open("model.json")

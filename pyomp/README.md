@@ -26,21 +26,54 @@ t, T = res.time(), res["Plant | temperature"]       # NumPy arrays
 | Cases and studies | case parameters (`"[name]"` in attributes), `run(cases=...)`, `sweep(param, values, outputs)` to a pandas DataFrame |
 | Results | `Results`: `time()`, `get(channel, case)` / `res["Component \| channel"]` as NumPy arrays, `metrics()`, `to_frame()` (pandas), `export_vtkhdf()`, `save()` (compressed HDF5 `.ompr`) |
 | Physics-AI datasets | `Model.export_dataset(path)`: `.npz`, `.h5` (h5py), `.parquet` / `.csv`, native `.ompr` / `.vtkhdf`. X = case parameters, Y = channel histories of all cases |
-| Real-time / RL / co-simulation | `Model.stepper()` -> `Stepper.step(u) -> y`, `Model.env()` -> Gymnasium-style `Env.reset()` / `Env.step(action)` |
+| Real-time / RL / co-simulation | `Model.stepper()` -> `Stepper.step(u) -> y`, `Model.env()` -> Gymnasium-style `Env` (`as_gymnasium()`), `Model.vec_env(num_envs)` -> Rayon-parallel `VecEnv` |
+| Perception & DLPack | `sensor_names()`, `camera_rgba(name)`, `camera_depth(name)`, `lidar_points(name)` on `Stepper` / `Env` / `VecEnv`; zero-copy `as_dlpack(arr)` / `CpuTensor` (`__dlpack__`) |
 | FMI | `Model.export_fmu(path, version="2.0" or "3.0")`, see below |
 
 The editing functions are the tools of the AI assistant and the MCP server (the tool layer in `omp/src/mcp/tools.rs`),
 so every component kind, attribute and study setting of the application is available and a new library component needs
 no change in `pyomp`. Arguments and results are exactly those the tools document (`Model.tool_info("add_component")`).
 
-### `step(u) -> y`
+### `step(u) -> y` and Rayon-parallel `VecEnv`
 
 `Stepper` is `omp::cosim::CoSim`: the assembly and the live controls of the interactive real-time mode (`omp/src/realtime.rs`)
 without a clock or a thread. Inputs are the live controls of the model (heat sources, voltage / current sources, drive
 references, motors, valves, PID set-points, ...), named `"Component | label"`; outputs are result channels, named
 `"Component | channel"`. A set input is held until set again, an input never set keeps the function of time of the model.
-One `step` is one study step `dt` (`Env(action_repeat=n)` takes n per action). The model must have a Transient study.
-`examples/rl_step_loop.py` tunes a proportional controller by random search with it.
+One `step` is one study step `dt` (`Env(action_repeat=n)` and `VecEnv(action_repeat=n)` take `n` per action). The model
+must have a Transient study. `examples/rl_step_loop.py` tunes a proportional controller by random search with it.
+
+`Stepper.reset()` uses a fast in-place `t = 0` snapshot restore (`CoSim::reset_in_place`) whenever all active domains
+support in-place checkpointing (Chrono bodies, joints, shafts, FEA / multiphysics solids, and lumped thermal networks),
+falling back transparently to full re-assembly when another co-simulated domain is present, contacts are active at reset
+time, or parameters were mutated via `set_case_param` / `set_param`.
+
+`Model.vec_env(num_envs, ...)` creates `1..=256` independent `CoSim` instances in Rust (`NativeVecEnv`) and steps/resets
+all of them in parallel across CPU cores via Rayon with the Python GIL released, returning stacked NumPy arrays
+`(obs, rewards, terminateds, truncateds, infos)`. Both `Env` and `VecEnv` expose lightweight Gymnasium-compatible
+`observation_space` / `action_space` (`BoxSpace`) with no hard `gymnasium` dependency, plus `as_gymnasium()` to wrap
+them as genuine `gymnasium.Env` / `gymnasium.vector.VectorEnv` objects when `gymnasium` is installed.
+`examples/rl_to_multiphysics_sim2real.py` demonstrates parallel CEM policy search on `VecEnv`, zero-copy DLPack
+observation hand-off, `ctl_onnx` JSON weight export, and closed-loop mechanical + motor-thermal sim-to-real validation.
+
+### Live Perception Buffers & Zero-Copy DLPack
+
+When a `sens_camera` or `sens_lidar` component has `store_raw = True` (and Chrono::Sensor is built with a ray-tracing
+backend), `Stepper`, `Env`, and `VecEnv` expose the latest live perception buffers with the Python GIL released during
+native extraction:
+
+* `sensor_names()` -> list of `(component_name, kind)` tuples for raw-capturing sensors.
+* `camera_rgba(name)` -> `(H, W, 4)` `uint8` RGBA8 image (or `None` before the first frame). On `VecEnv`, returns a
+  stacked `(num_envs, H, W, 4)` array when every environment has a matching frame (or a per-env list otherwise).
+* `camera_depth(name)` -> `(H, W)` `float32` depth image in meters (or `None`; stacked `(num_envs, H, W)` on `VecEnv`).
+* `lidar_points(name)` -> `(N, 4)` `float32` XYZI point cloud in the sensor frame (or `None`; stacked `(num_envs, N, 4)`
+  on `VecEnv` when all scans share `N`, otherwise a per-env list).
+
+`pyomp.as_dlpack(arr)` wraps any native-endian NumPy array (observations, images, depth maps, point clouds) in a
+zero-copy CPU `CpuTensor` implementing `__dlpack__(stream=None)` and `__dlpack_device__() -> (1, 0)` (`kDLCPU = 1`) via
+the standard `DLManagedTensor` `PyCapsule` ABI. It hands memory directly to `numpy.from_dlpack`, `torch.from_dlpack`, or
+`jax.dlpack.from_dlpack` without copying or requiring PyTorch/JAX at import time, keeping the backing array alive until
+the consumer releases the capsule.
 
 ### Datasets
 
@@ -93,7 +126,11 @@ The extension is built with `abi3-py39`: one wheel per platform serves Python 3.
 
 ## Limits
 
-* `run_study` and the construction of a `Stepper` hold the GIL while they work; a `Stepper` must stay on the thread that created it.
-* A `Stepper` assembles the model once per `reset()`; a model change (new attribute values) needs a new `Stepper`.
+* Long native calls (`run_study`, `Stepper` construction/stepping/reset, `VecEnv` stepping/reset) release the Python GIL;
+  each `Stepper` and `VecEnv` guards its solver state with an exclusive `Mutex` so no two threads access the same Chrono
+  system concurrently.
+* `Stepper.reset()` / `VecEnv.reset()` restore in-place when eligible (Chrono mechanics/FEA + lumped thermal, zero active
+  contacts at reset time); models using other co-simulated domains or mutated via `set_case_param` / `set_param` fall back
+  to full re-assembly automatically.
 * Steps are fixed: `dt` of the study. Variable inputs are held per step (zero-order hold).
 * Only a Transient study can be stepped.

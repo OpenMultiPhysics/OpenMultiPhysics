@@ -12,7 +12,7 @@ from the exact libraries it ships (licenses/bundled/), the licenses of all Rust 
 
 * Project Chrono — multibody, finite element, vehicle, modal, peridynamics and multicore simulation.
   Copyright (c) 2014 and later, projectchrono.org. BSD 3-Clause License (licenses/chrono/).
-  OpenMultiPhysics ships a modified version (https://github.com/keonjoe/chrono, branch develop).
+  OpenMultiPhysics ships a modified version (https://github.com/OpenMultiPhysics/chrono, branch develop).
   Several example models are ports of Chrono demo and benchmark programs, and the vehicle data in
   data/vehicle is Chrono's. https://projectchrono.org
   Cite: A. Tasora et al., "Chrono: An open source multi-physics dynamics engine", 2016.

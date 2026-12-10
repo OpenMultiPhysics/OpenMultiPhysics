@@ -1,6 +1,6 @@
 [submodule "chrono"]
 	path = chrono
-	url = https://github.com/keonjoe/chrono.git
+	url = https://github.com/OpenMultiPhysics/chrono.git
 	branch = develop
 [submodule "cantera"]
 	path = cantera

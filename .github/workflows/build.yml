@@ -73,7 +73,7 @@ jobs:
         with:
           fetch-depth: 0     # full history and all tags: the app version comes from the newest vX.Y.Z tag (omp/build.rs)
           fetch-tags: true
-          submodules: true   # chrono (keonjoe/chrono, develop); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
+          submodules: true   # chrono (OpenMultiPhysics/chrono, develop); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
 
       # ---- system dependencies ----------------------------------------------------------------
       - name: Dependencies (Linux)
@@ -206,7 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the keonjoe/chrono release first)"; exit 1; }
+          scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }
           CFG="$(find build/chrono -name ChronoConfig.cmake 2>/dev/null | head -1)"
           # every package must contain Chrono::Multicore (and its Thrust headers)
           [ -n "$CFG" ] && grep -Eqi 'Chrono_MULTICORE_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \

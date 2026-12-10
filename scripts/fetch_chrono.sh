@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Downloads prebuilt Project Chrono release packages from https://github.com/keonjoe/chrono
+# Downloads prebuilt Project Chrono release packages from https://github.com/OpenMultiPhysics/chrono
 # for the current platform (Linux x86_64, Windows x86_64, macOS Apple Silicon arm64)
 # and extracts them into build/chrono (or $OMP_CHRONO_DIR).
 #
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REPO="${CHRONO_REPO:-keonjoe/chrono}"
+REPO="${CHRONO_REPO:-OpenMultiPhysics/chrono}"
 DEST="${OMP_CHRONO_DIR:-$ROOT/build/chrono}"
 
 case "$(uname -s)" in

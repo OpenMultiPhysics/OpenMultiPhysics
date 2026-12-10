@@ -12,6 +12,9 @@
 //! - [`assembly`]: Multi-part [`assembly::AssemblyAsset`], pure-Rust URDF import/export, 3MF
 //!   ZIP/XML import, binary & ASCII STL and OBJ import, and exact broad-phase AABB + narrow-phase
 //!   Möller triangle-triangle interference & clearance checking.
+//! - [`mjcf`]: Pure-Rust MJCF (MuJoCo XML) importer (`import_mjcf_str`, `import_mjcf_file`) and
+//!   [`AssemblyAsset`] converter (`mjcf_to_assembly`) covering defaults, assets, recursive bodies,
+//!   geom inertia synthesis, joints, sites, actuators, tendons, and equality constraints.
 //! - [`mates`]: Kinematic joint mapping across all 17 OMP/Chrono constraint families plus spatial
 //!   Grübler–Kutzbach mobility, closed-loop over-constraint diagnostics, and auto-fix suggestions.
 //! - [`prep`]: CAD defeaturing, vertex-welding mesh healing & watertightness audit,
@@ -21,6 +24,7 @@
 pub mod assembly;
 pub mod brep;
 pub mod mates;
+pub mod mjcf;
 pub mod prep;
 pub mod sketch;
 
@@ -37,6 +41,9 @@ pub use brep::{
 pub use mates::{
     AssemblyJoint, JointKind, JointMotorKind, JointMotorSpec, MateMigrationReport, MateSuggestion,
     OmpJointMapping, migrate_joints,
+};
+pub use mjcf::{
+    MjcfModel, import_mjcf_file, import_mjcf_str, is_mjcf_xml, mjcf_to_assembly,
 };
 pub use prep::{
     BeamExtractResult, BeamProfile, DefeatureReport, FluidVolumeMode, HealReport,

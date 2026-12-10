@@ -9,3 +9,4 @@ description = "OpenMultiPhysics parametric 2D sketcher, 3D B-rep feature kernel,
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 flate2 = "1.1"
+roxmltree = "0.21"

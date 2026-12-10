@@ -270,12 +270,19 @@ jobs:
           esac
 
       # ---- OpenMultiPhysics --------------------------------------------------------------------------
-      # Compile dependencies and the omp library in parallel first, then link the binaries one at a time (-j 1)
-      # so concurrent ThinLTO links do not exhaust the 16 GB RAM of hosted Linux / Windows runners.
+      # Compile dependencies and the omp library first (throttled to -j 2 on Linux so faer + solidcraft + the C++
+      # bridge do not exceed 16 GB RAM), then link each binary one at a time WITHOUT -j 1 so rustc's ThinLTO
+      # jobserver keeps all CPU cores busy while avoiding concurrent ThinLTO links.
       - name: Build omp (dist)
         run: |
-          cargo build --profile dist -p omp --lib --locked
-          cargo build --profile dist -p omp --bins --locked -j 1
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            CMAKE_BUILD_PARALLEL_LEVEL=2 cargo build --profile dist -p omp --lib --locked -j 2
+          else
+            cargo build --profile dist -p omp --lib --locked
+          fi
+          for bin in omp omp-cli omp-mcp omp-stream omp-worker omp-server; do
+            cargo build --profile dist -p omp --bin "$bin" --locked
+          done
 
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
       # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.

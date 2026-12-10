@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Outer deep ocean-blue ring for universal / light-background clarity -->
+    <linearGradient id="ringBlue" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#155799"/>
+      <stop offset="55%" stop-color="#0F3F7A"/>
+      <stop offset="100%" stop-color="#0B2E59"/>
+    </linearGradient>
+
+    <!-- Water gradients -->
+    <linearGradient id="waterMain" x1="8%" y1="78%" x2="92%" y2="12%">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="45%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="waterHi" x1="15%" y1="80%" x2="90%" y2="15%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+
+    <!-- Earth gradients -->
+    <linearGradient id="earthBright" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#86EFAC"/>
+      <stop offset="100%" stop-color="#22C55E"/>
+    </linearGradient>
+    <linearGradient id="earthMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="earthDeep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+
+    <!-- Fire gradients -->
+    <linearGradient id="fireOuter" x1="30%" y1="95%" x2="70%" y2="8%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="52%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="fireCore" x1="45%" y1="95%" x2="55%" y2="10%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="52%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FEF08A"/>
+    </linearGradient>
+
+    <!-- Air gradients (steel-slate to sky-blue for crisp light & universal contrast) -->
+    <linearGradient id="airLightBright" x1="12%" y1="85%" x2="88%" y2="15%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="50%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="airLightMid" x1="10%" y1="80%" x2="90%" y2="20%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="55%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <clipPath id="innerClip">
+      <circle cx="256" cy="256" r="204"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#innerClip)" transform="translate(256 256) scale(1.19) translate(-256 -256)">
+    <!-- 1. WATER -->
+    <g id="water">
+      <path d="M 94 172 C 126 112, 200 78, 278 86 C 238 98, 204 114, 174 138 C 148 134, 122 146, 94 172 Z" fill="url(#waterHi)"/>
+      <path d="M 78 232 C 108 176, 152 160, 198 134 C 234 114, 266 98, 304 96 C 264 116, 240 146, 206 176 C 166 210, 118 206, 78 232 Z" fill="url(#waterMain)"/>
+      <path d="M 80 280 C 106 232, 150 214, 194 196 C 226 182, 246 162, 260 142 C 254 176, 232 206, 196 226 C 154 248, 112 246, 80 280 Z" fill="url(#waterHi)"/>
+    </g>
+
+    <!-- 2. EARTH -->
+    <g id="earth">
+      <polygon points="402,190 434,218 424,302 390,252" fill="url(#earthDeep)"/>
+      <polygon points="402,190 434,218 414,244 388,220" fill="url(#earthBright)"/>
+      <path d="M 264 150 L 284 138 L 284 216 L 374 268 L 364 285 L 264 227 Z" fill="url(#earthMid)"/>
+      <path d="M 264 150 L 284 138 L 284 216 L 264 227 Z" fill="url(#earthBright)" opacity="0.5"/>
+      <path d="M 254 239 L 294 262 L 286 282 L 254 260 Z" fill="url(#earthDeep)"/>
+      <path d="M 254 239 L 294 262 L 283 269 L 254 249 Z" fill="url(#earthBright)" opacity="0.55"/>
+      <path d="M 296 122 L 316 110 L 316 196 L 390 239 L 380 256 L 296 207 Z" fill="url(#earthBright)"/>
+      <path d="M 316 196 L 390 239 L 380 256 L 296 207 Z" fill="url(#earthDeep)"/>
+      <polygon points="372,110 416,136 416,188 372,214 328,188 328,136" fill="url(#earthMid)"/>
+      <polygon points="372,110 416,136 372,162 328,136" fill="url(#earthBright)"/>
+      <polygon points="372,162 416,136 416,188 372,214" fill="url(#earthDeep)"/>
+      <polygon points="372,126 402,144 402,180 372,198 342,180 342,144" fill="#4ADE80" opacity="0.32"/>
+      <polygon points="372,126 402,144 372,162 342,144" fill="#BBF7D0" opacity="0.72"/>
+    </g>
+
+    <!-- 3. FIRE -->
+    <g id="fire">
+      <path d="M 366 410 C 406 378, 418 320, 390 264 C 392 304, 378 336, 356 362 C 368 378, 368 394, 366 410 Z" fill="url(#fireOuter)"/>
+      <path d="M 284 426 C 250 408, 246 360, 270 318 C 268 336, 276 348, 286 350 C 282 320, 296 286, 302 258 C 328 284, 340 318, 336 346 C 350 336, 360 322, 364 306 C 378 338, 374 388, 344 416 C 324 434, 300 435, 284 426 Z" fill="url(#fireOuter)"/>
+      <path d="M 298 422 C 280 404, 282 374, 300 346 C 306 328, 306 308, 304 296 C 322 318, 326 346, 322 372 C 332 364, 342 354, 346 342 C 354 368, 346 402, 324 418 C 312 426, 304 426, 298 422 Z" fill="url(#fireCore)"/>
+    </g>
+
+    <!-- 4. AIR -->
+    <g id="air">
+      <path d="M 90 294 C 90 356, 138 408, 212 424 C 230 428, 244 428, 256 424 C 224 408, 176 398, 144 366 C 118 340, 104 316, 90 294 Z" fill="url(#airLightMid)"/>
+      <path d="M 104 304 C 120 258, 170 238, 212 230 C 234 226, 246 212, 252 196 C 252 224, 238 248, 210 260 C 170 276, 144 298, 148 330 C 152 358, 180 374, 206 366 C 232 358, 242 334, 236 310 C 230 290, 212 278, 194 284 C 178 289, 172 306, 180 320 C 187 332, 202 334, 211 326 C 216 321, 215 312, 208 310 C 202 308, 197 312, 198 317 C 190 318, 187 308, 193 301 C 201 292, 216 296, 222 310 C 228 326, 218 344, 200 348 C 180 352, 162 336, 162 314 C 162 286, 188 268, 214 272 C 242 276, 256 304, 252 336 C 248 368, 224 392, 190 392 C 144 392, 112 356, 104 304 Z" fill="url(#airLightBright)"/>
+      <path d="M 162 394 C 188 406, 216 408, 244 400 C 228 416, 196 418, 162 394 Z" fill="url(#airLightBright)"/>
+    </g>
+  </g>
+
+  <!-- Bold deep ocean-blue outer ring -->
+  <circle cx="256" cy="256" r="226" fill="none" stroke="url(#ringBlue)" stroke-width="24"/>
+</svg>

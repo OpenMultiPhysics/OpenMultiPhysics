@@ -1,4 +1,10 @@
-# OpenMultiPhysics
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="omp/assets/logo-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="omp/assets/logo-wordmark-light.svg">
+    <img alt="OpenMultiPhysics" src="omp/assets/logo-wordmark-light.svg" height="72">
+  </picture>
+</p>
 
 OpenMultiPhysics is a desktop application for building, solving and post-processing
 multibody and multiphysics models. You place components on a 2D **model map** — rigid bodies,

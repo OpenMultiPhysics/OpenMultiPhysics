@@ -1,126 +1,135 @@
 #!/usr/bin/env python3
-"""Generates the OpenMultiPhysics application icon (pure standard library, no PIL needed).
+"""Generates the OpenMultiPhysics application icons from omp/assets/logo-icon.svg.
 
-The icon is a rounded square (deep blue to teal) with a small model map: three wired nodes, one connection drawn
-as a wave. Everything is rendered analytically (signed distance fields, one-pixel anti-aliasing) at each size, so
-the small sizes are crisp.
+The icon is a rounded square (deep navy to ocean teal) framing the circular four-element
+multiphysics crest (Water, Earth, Fire, Air in clockwise order).
 
-Outputs (committed, so a build does not need Python):
+Outputs (committed, so a build does not need Python or an SVG rasterizer):
   omp/assets/icon.png        512 x 512, used at run time (eframe window icon) and for the Linux package
   omp/assets/icon-1024.png   1024 x 1024, source of the macOS .icns that scripts/package.sh builds with iconutil
   omp/assets/omp.ico         16 .. 256 px, embedded into omp.exe by omp/build.rs (Windows taskbar / Explorer)
 
+Supported SVG rasterizers (checked in order, no Python packages required):
+  rsvg-convert, resvg, inkscape, or macOS built-in qlmanage.
+
 Usage: python3 scripts/make_icon.py
 """
-import math
 import os
+import shutil
 import struct
+import subprocess
+import tempfile
 import zlib
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OUT = os.path.join(ROOT, "omp", "assets")
+SVG = os.path.join(OUT, "logo-icon.svg")
 
 
-def smooth(d, w):
-    """coverage of a shape whose signed distance at the pixel centre is d (negative inside), pixel width w"""
-    t = 0.5 - d / w
-    return 0.0 if t <= 0 else 1.0 if t >= 1 else t * t * (3 - 2 * t)
+def find_rasterizer():
+    for name in ("rsvg-convert", "resvg", "inkscape", "qlmanage"):
+        path = shutil.which(name)
+        if path:
+            return name, path
+    raise RuntimeError(
+        "No SVG rasterizer found. Install rsvg-convert (librsvg), resvg, or inkscape "
+        "(macOS uses built-in qlmanage automatically)."
+    )
 
 
-def seg_dist(px, py, ax, ay, bx, by):
-    dx, dy = bx - ax, by - ay
-    t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
-    t = 0.0 if t < 0 else 1.0 if t > 1 else t
-    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+def render_svg_png(rasterizer, svg_path, size, tmpdir):
+    """Render svg_path to an RGBA PNG of size x size and return its raw PNG bytes."""
+    name, exe = rasterizer
+    out_png = os.path.join(tmpdir, f"icon_{size}.png")
+    if name == "rsvg-convert":
+        subprocess.run([exe, "-w", str(size), "-h", str(size), "-o", out_png, svg_path], check=True)
+    elif name == "resvg":
+        subprocess.run([exe, "-w", str(size), "-h", str(size), svg_path, out_png], check=True)
+    elif name == "inkscape":
+        subprocess.run([exe, "--export-type=png", f"--export-width={size}", f"--export-height={size}",
+                        f"--export-filename={out_png}", svg_path], check=True)
+    elif name == "qlmanage":
+        sub = os.path.join(tmpdir, f"ql_{size}")
+        os.makedirs(sub, exist_ok=True)
+        subprocess.run([exe, "-t", "-s", str(size), "-o", sub, svg_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out_png = os.path.join(sub, os.path.basename(svg_path) + ".png")
+    else:
+        raise RuntimeError(f"Unsupported rasterizer: {name}")
+    with open(out_png, "rb") as f:
+        return f.read()
 
 
-def rrect_dist(px, py, cx, cy, hx, hy, r):
-    qx, qy = abs(px - cx) - hx + r, abs(py - cy) - hy + r
-    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+def paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
 
 
-# node centres and colours of the model map
-TOP = (0.50, 0.285)
-LEFT = (0.275, 0.665)
-RIGHT = (0.725, 0.665)
-ORANGE = (255, 150, 40)
-CYAN = (70, 215, 235)
-LIME = (160, 235, 110)
-WIRE = (240, 247, 252)
-WAVE_AMP = 0.058
-WAVE_CYCLES = 1.5
-
-
-def wave_y(x):
-    u = (x - LEFT[0]) / (RIGHT[0] - LEFT[0])
-    return LEFT[1] + WAVE_AMP * math.sin(2 * math.pi * WAVE_CYCLES * u) * math.sin(math.pi * u) ** 0.5
-
-
-def wave_dist(px, py):
-    if px < LEFT[0] - 0.05 or px > RIGHT[0] + 0.05:
-        return 1.0
-    x = min(max(px, LEFT[0]), RIGHT[0])
-    h = 1e-3
-    slope = (wave_y(min(x + h, RIGHT[0])) - wave_y(max(x - h, LEFT[0]))) / (2 * h)
-    return abs(py - wave_y(x)) / math.sqrt(1 + slope * slope) if LEFT[0] <= px <= RIGHT[0] else math.hypot(px - x, py - wave_y(x))
-
-
-def over(dst, src, a):
-    """dst = (r, g, b, alpha) straight alpha, src colour with coverage a"""
-    if a <= 0:
-        return dst
-    ra = dst[3]
-    oa = a + ra * (1 - a)
-    return tuple((src[i] * a + dst[i] * ra * (1 - a)) / oa for i in range(3)) + (oa,)
-
-
-def pixel(px, py, w):
-    d = rrect_dist(px, py, 0.5, 0.5, 0.455, 0.455, 0.215)
-    cov = smooth(d, w)
-    if cov <= 0:
-        return (0, 0, 0, 0.0)
-    t = min(max((px * 0.45 + py * 0.9) / 1.35, 0.0), 1.0)
-    bg = (int(16 + (14 - 16) * t), int(34 + (118 - 34) * t), int(76 + (150 - 76) * t))
-    glow = max(0.0, 1.0 - math.hypot(px - 0.3, py - 0.12) / 0.55) * 0.16   # soft highlight at the top left
-    bg = tuple(min(255, c + 255 * glow * 0.35) for c in bg)
-    out = bg + (1.0,)
-    wire_w = 0.026
-    for a, b in ((TOP, LEFT), (TOP, RIGHT)):
-        out = over(out, WIRE, smooth(seg_dist(px, py, a[0], a[1], b[0], b[1]) - wire_w / 2, w) * 0.92)
-    out = over(out, WIRE, smooth(wave_dist(px, py) - wire_w / 2, w) * 0.92)
-    for (cx, cy), col in ((TOP, ORANGE), (LEFT, CYAN), (RIGHT, LIME)):
-        r = math.hypot(px - cx, py - cy)
-        out = over(out, (12, 28, 62), smooth(r - 0.118, w) * 0.55)       # dark halo
-        out = over(out, WIRE, smooth(r - 0.098, w))                      # white ring
-        out = over(out, col, smooth(r - 0.072, w))                       # coloured core
-        out = over(out, (255, 255, 255), smooth(math.hypot(px - cx + 0.02, py - cy + 0.022) - 0.02, w) * 0.45)
-    return (out[0], out[1], out[2], out[3] * cov)
-
-
-def render(size):
-    w = 1.0 / size
+def decode_png_rgba(data):
+    """Pure-stdlib decoder for non-interlaced 8-bit RGB/RGBA PNGs -> (width, height, list[bytes])."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("Not a PNG file")
+    pos = 8
+    w = h = color_type = bit_depth = None
+    idat = bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        tag = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if bit_depth != 8 or comp != 0 or filt != 0 or interlace != 0 or color_type not in (2, 6):
+                raise ValueError(f"Unsupported PNG format: depth={bit_depth} type={color_type} interlace={interlace}")
+        elif tag == b"IDAT":
+            idat += chunk
+        elif tag == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
     rows = []
-    for j in range(size):
-        py = (j + 0.5) / size
-        row = bytearray()
-        for i in range(size):
-            r, g, b, a = pixel((i + 0.5) / size, py, w)
-            row += bytes((int(r + 0.5), int(g + 0.5), int(b + 0.5), int(a * 255 + 0.5)))
-        rows.append(bytes(row))
-    return rows
-
-
-def png_bytes(size, rows):
-    def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    raw = b"".join(b"\x00" + r for r in rows)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    prev = bytes(stride)
+    idx = 0
+    for _ in range(h):
+        ftype = raw[idx]
+        idx += 1
+        scan = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                scan[i] = (scan[i] + scan[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                scan[i] = (scan[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                a = scan[i - bpp] if i >= bpp else 0
+                scan[i] = (scan[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                a = scan[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                scan[i] = (scan[i] + paeth(a, b, c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"Unknown PNG filter type {ftype}")
+        prev = bytes(scan)
+        if bpp == 4:
+            rows.append(prev)
+        else:
+            rgba = bytearray()
+            for i in range(0, stride, 3):
+                rgba += prev[i:i + 3] + b"\xff"
+            rows.append(bytes(rgba))
+    return w, h, rows
 
 
 def dib_bytes(size, rows):
-    """classic ICO image: BITMAPINFOHEADER (height doubled), bottom-up BGRA pixels, 1-bit AND mask"""
+    """Classic ICO image: BITMAPINFOHEADER (height doubled), bottom-up BGRA pixels, 1-bit AND mask."""
     hdr = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0)
     px = bytearray()
     for r in reversed(rows):
@@ -132,29 +141,47 @@ def dib_bytes(size, rows):
 
 
 def main():
+    if not os.path.isfile(SVG):
+        raise FileNotFoundError(f"Source SVG not found: {SVG}")
+    rasterizer = find_rasterizer()
+    print(f"using {rasterizer[0]} to render {os.path.relpath(SVG, ROOT)}", flush=True)
     os.makedirs(OUT, exist_ok=True)
-    cache = {}
 
-    def rows_for(s):
-        if s not in cache:
-            print(f"rendering {s}x{s}", flush=True)
-            cache[s] = render(s)
-        return cache[s]
+    with tempfile.TemporaryDirectory(prefix="omp_icon_") as tmpdir:
+        cache = {}
 
-    for name, s in (("icon.png", 512), ("icon-1024.png", 1024)):
-        with open(os.path.join(OUT, name), "wb") as f:
-            f.write(png_bytes(s, rows_for(s)))
-    sizes = [16, 24, 32, 48, 64, 128, 256]
-    images = [(s, png_bytes(s, rows_for(s)) if s >= 128 else dib_bytes(s, rows_for(s))) for s in sizes]
-    ico = struct.pack("<HHH", 0, 1, len(images))
-    off = 6 + 16 * len(images)
-    body = b""
-    for s, data in images:
-        ico += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), off)
-        off += len(data)
-        body += data
-    with open(os.path.join(OUT, "omp.ico"), "wb") as f:
-        f.write(ico + body)
+        def png_for(s):
+            if s not in cache:
+                print(f"rendering {s}x{s}", flush=True)
+                cache[s] = render_svg_png(rasterizer, SVG, s, tmpdir)
+            return cache[s]
+
+        for name, s in (("icon.png", 512), ("icon-1024.png", 1024)):
+            with open(os.path.join(OUT, name), "wb") as f:
+                f.write(png_for(s))
+
+        sizes = [16, 24, 32, 48, 64, 128, 256]
+        images = []
+        for s in sizes:
+            png = png_for(s)
+            if s >= 128:
+                images.append((s, png))
+            else:
+                w, h, rows = decode_png_rgba(png)
+                if w != s or h != s:
+                    raise ValueError(f"Expected {s}x{s} PNG, got {w}x{h}")
+                images.append((s, dib_bytes(s, rows)))
+
+        ico = struct.pack("<HHH", 0, 1, len(images))
+        off = 6 + 16 * len(images)
+        body = b""
+        for s, data in images:
+            ico += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), off)
+            off += len(data)
+            body += data
+        with open(os.path.join(OUT, "omp.ico"), "wb") as f:
+            f.write(ico + body)
+
     print("wrote", ", ".join(os.path.join("omp/assets", n) for n in ("icon.png", "icon-1024.png", "omp.ico")))
 
 

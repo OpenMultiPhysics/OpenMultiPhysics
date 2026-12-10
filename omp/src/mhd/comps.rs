@@ -1,0 +1,683 @@
+//! Model-map components for liquid-metal MHD blanket ducts and general-purpose academic
+//! 6-group point kinetics + passive natural-circulation thermosyphon thermal-hydraulics:
+//!
+//! | Kind | Physics core | Outputs |
+//! |---|---|---|
+//! | `mhd_blanket_duct` | Liquid-metal PbLi / NaK-78 / FLiBe MHD duct CHT ([`super::hartmann`]) | `Hartmann number`, `pressure drop (Pa)`, axial `T_bulk(x)` & `T_wall(x)`, 1D/2D velocity |
+//! | `th_point_kinetics` | 6-group delayed-neutron point kinetics + thermosyphon ([`super::point_kinetics`]) | `normalized power`, `coolant T (K)`, `natural circulation flow (kg/s)`, reactivity |
+//!
+//! # Governing equations (SI units)
+//!
+//! * **Liquid-Metal MHD Blanket Duct (`mhd_blanket_duct`)** — Hartmann (1937); Shercliff (1953);
+//!   Hunt (1965); Jauch et al. (1986); Serrano-López et al. (2013):
+//!   Hartmann number $Ha = B a \sqrt{\sigma/\mu}$, Stuart number $N = Ha^2/Re$, magnetic Reynolds
+//!   number $Re_m = \mu_0 \sigma \bar{u} a$. Axial pressure drop integrates the exact Hunt (1965)
+//!   series (reducing to Shercliff 1953 for insulating walls $c_H = 0$). Axial energy balance
+//!   $\dot{m} c_p dT_b/dx = q''_w P_w + q''' A$ with liquid-metal MHD Nusselt correlation bridging
+//!   Poiseuille ($Nu = 8.235$) to Hartmann plug flow ($Nu = 12$) and Lyon turbulent Peclet enhancement.
+//!
+//! * **Academic Point Kinetics & Passive Thermosyphon (`th_point_kinetics`)** — Strictly general-purpose
+//!   textbook physics (EAR §734.7 public-domain safe harbor): Duderstadt & Hamilton (1976);
+//!   Keepin et al. (1957) U-235 6-group delayed neutrons; Way & Wigner (1948) decay heat;
+//!   Todreas & Kazimi (2011) Boussinesq natural-circulation thermosyphon:
+//!   $$\frac{dn}{dt} = \frac{\rho(t) - \beta}{\Lambda} n + \sum_{i=1}^6 \lambda_i C_i, \qquad
+//!     \frac{dC_i}{dt} = \frac{\beta_i}{\Lambda} n - \lambda_i C_i,$$
+//!   with linear Doppler & coolant reactivity feedback $\rho = \rho_{\text{ext}} + \alpha_f(T_f - T_{f,0}) + \alpha_c(T_c - T_{c,0})$
+//!   integrated by L-stable 2-stage Rosenbrock ROS2, coupled to the passive buoyancy thermosyphon
+//!   $(L/A) d\dot{m}/dt = g \rho_0 \beta_{\text{th}} (T_{\text{hot}} - T_{\text{cold}})\Delta z - \frac{K}{2\rho_0 A^2}\dot{m}|\dot{m}|$,
+//!   whose steady-state analytical flow rate is $\dot{m}_{\text{ss}} = (2 g \rho_0^2 \beta_{\text{th}} Q \Delta z A^2 / (c_p K))^{1/3}$.
+
+use super::hartmann::{
+    MhdBlanketDuct, MhdDuctSolver2d, MhdFluid, hartmann_channel_exact, hartmann_number,
+    magnetic_reynolds,
+};
+use super::point_kinetics::{
+    DecayHeatCurve, KEEPIN_U235_6GROUP, PointKineticsParams, PointKineticsSolver,
+    ThermosyphonConfig, ThermosyphonLoop, inhour_omega, prompt_jump_ratio,
+};
+use crate::assemble::P;
+use crate::library::{Cat, CompDef, Dim, Physics, boolean, choice, int, num};
+use crate::model::{Component, Project, Value};
+use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
+use crate::validate::Issue;
+use crate::wbm_link::FieldResult;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const MHD_BLANKET_DUCT: &str = "mhd_blanket_duct";
+pub const TH_POINT_KINETICS: &str = "th_point_kinetics";
+
+/// All MHD and academic point-kinetics / thermosyphon component kinds.
+pub const KINDS: &[&str] = &[MHD_BLANKET_DUCT, TH_POINT_KINETICS];
+
+pub const MHD_FLUIDS: &[&str] = &["Pb-17Li", "NaK-78", "FLiBe"];
+pub const PK_MODES: &[&str] = &[
+    "Reactivity step (ROS2 + feedback)",
+    "Decay-heat thermosyphon (shutdown)",
+];
+
+pub fn is_mhd(kind: &str) -> bool {
+    KINDS.contains(&kind)
+}
+
+pub fn has_mhd(p: &Project) -> bool {
+    p.components.iter().any(|c| is_mhd(&c.kind))
+}
+
+/// Whether the model holds only `mhd_blanket_duct` / `th_point_kinetics` components.
+pub fn mhd_only(p: &Project) -> bool {
+    has_mhd(p) && p.components.iter().all(|c| is_mhd(&c.kind))
+}
+
+/// Physics filter classification for library panels.
+pub fn physics(kind: &str) -> Vec<Physics> {
+    match kind {
+        MHD_BLANKET_DUCT => vec![Physics::Fluids, Physics::Magnetic, Physics::Thermal],
+        TH_POINT_KINETICS => vec![Physics::Fluids, Physics::Thermal],
+        _ => vec![Physics::Thermal],
+    }
+}
+
+/// Model-reference notes for `omp::docs`.
+pub fn notes(kind: &str) -> &'static str {
+    match kind {
+        MHD_BLANKET_DUCT => "Liquid-metal and molten-salt magnetohydrodynamic (MHD) rectangular blanket duct conjugate heat transfer study.\n\n\
+- Fluids: open-literature thermophysical and electrical conductivity correlations for Pb-17Li (Jauch et al. 1986), NaK-78, and FLiBe (Serrano-López et al. 2013).\n\
+- Pressure drop: exact Hunt (1965) analytical series for conducting Hartmann walls (conductance ratio c_H), reducing to Shercliff (1953) for electrically insulating walls (c_H = 0).\n\
+- Heat transfer: axial enthalpy balance with MHD Nusselt correlation bridging Poiseuille (Nu = 8.235) to Hartmann plug flow (Nu = 12) and magnetic turbulence suppression.\n\
+- Optional 2D cross-section: coupled sparse FVM solver for (u, b_x) capturing Hunt side-wall jets.\n\
+- Runs on its own (standalone study component).",
+        TH_POINT_KINETICS => "General-purpose academic 6-group delayed-neutron point kinetics coupled with a passive single-phase natural-circulation thermosyphon loop.\n\n\
+- Point kinetics: Keepin (1957) 6-group U-235 delayed-neutron data solved by L-stable 2-stage Rosenbrock ROS2 (Duderstadt & Hamilton 1976) with Doppler fuel and coolant temperature reactivity feedback.\n\
+- Passive decay-heat thermosyphon: open Way–Wigner (1948) empirical decay-heat curve driving Boussinesq buoyancy circulation against quadratic loop friction (Todreas & Kazimi 2011).\n\
+- Outputs: time histories for normalized power, coolant temperature (K), fuel temperature (K), natural circulation flow (kg/s), plus prompt-jump, Inhour, and steady-state thermosyphon flow references.\n\
+- Runs on its own (standalone study component).",
+        _ => "",
+    }
+}
+
+/// Library definitions for `mhd_blanket_duct` and `th_point_kinetics`.
+pub fn defs() -> Vec<CompDef> {
+    vec![
+        CompDef {
+            kind: MHD_BLANKET_DUCT,
+            name: "MHD Blanket Duct (CHT)",
+            dim: Dim::D1,
+            cat: Cat::Thermal,
+            also: &[Dim::D2],
+            icon: "MHD",
+            chrono: "MHD: Hartmann / Shercliff / Hunt duct pressure drop & CHT solver",
+            description: "Liquid-metal (Pb-17Li, NaK-78) or molten-salt (FLiBe) rectangular MHD blanket duct conjugate heat transfer study. Computes Hartmann, Stuart, and magnetic Reynolds numbers, Hunt/Shercliff MHD pressure drop, pumping power, axial bulk and wall temperature profiles T_bulk(x) and T_wall(x), 1D Hartmann velocity profile, and optional 2D (u, b_x) cross-section field. Runs on its own (no connections).",
+            interfaces: vec![],
+            params: vec![
+                choice("fluid", "Working fluid", "Fluid & Field", MHD_FLUIDS, MHD_FLUIDS[0]),
+                num("b_field", "Transverse magnetic field B", "Fluid & Field", "T", 4.0),
+                num("length", "Duct axial length L", "Duct Geometry", "m", 2.0),
+                num("half_height_a", "Half-height a (along B)", "Duct Geometry", "m", 0.05),
+                num("half_width_b", "Half-width b (perp. to B)", "Duct Geometry", "m", 0.05),
+                num("wall_conductance", "Hartmann wall conductance ratio c_H", "Duct Geometry", "-", 0.0)
+                    .help("c_H = 0: electrically insulating Shercliff duct; c_H > 0: conducting Hunt Hartmann walls."),
+                num("mass_flow", "Coolant mass flow rate", "Thermal-Hydraulics", "kg/s", 20.0),
+                num("t_inlet", "Coolant inlet temperature", "Thermal-Hydraulics", "K", 600.0),
+                num("wall_heat_flux", "Uniform wall heat flux q''", "Thermal-Hydraulics", "W/m²", 2.5e5),
+                num("vol_heat", "Volumetric internal heating q'''", "Thermal-Hydraulics", "W/m³", 0.0),
+                int("n_axial", "Axial discretization cells", "Discretization", 40),
+                boolean("solve_2d_profile", "Solve 2D (u, b_x) cross-section", "Discretization", false)
+                    .help("Solves the coupled 2D quarter-duct FVM momentum-induction equations (16x16) for peak-to-mean jet velocity."),
+            ],
+        },
+        CompDef {
+            kind: TH_POINT_KINETICS,
+            name: "Point Kinetics & Thermosyphon",
+            dim: Dim::D0,
+            cat: Cat::Thermal,
+            also: &[Dim::D1],
+            icon: "PK",
+            chrono: "Thermal-hydraulics: 6-group ROS2 point kinetics & passive thermosyphon loop",
+            description: "General-purpose textbook 6-group delayed-neutron point kinetics (Keepin U-235, L-stable ROS2) with Doppler/coolant reactivity feedback coupled to a passive single-phase natural-circulation thermosyphon loop (Way–Wigner decay heat, Todreas–Kazimi Boussinesq momentum/energy balance). Outputs normalized power, coolant temperature, and natural circulation mass flow rate. Runs on its own (no connections).",
+            interfaces: vec![],
+            params: vec![
+                choice("mode", "Transient scenario", "Scenario", PK_MODES, PK_MODES[0]),
+                num("p0", "Nominal thermal power P0", "Kinetics", "W", 1.0e6),
+                num("rho_step_dollars", "Step reactivity insertion", "Kinetics", "$", 0.25)
+                    .when("mode", &PK_MODES[..1])
+                    .help("External step reactivity in dollars (1$ = β_total ≈ 0.006495). Stay below 1$ for delayed-supercritical transients."),
+                num("alpha_fuel", "Doppler fuel feedback α_f", "Kinetics", "1/K", -2.5e-5)
+                    .when("mode", &PK_MODES[..1]),
+                num("alpha_coolant", "Coolant temperature feedback α_c", "Kinetics", "1/K", -1.5e-4)
+                    .when("mode", &PK_MODES[..1]),
+                num("lambda_gen", "Prompt neutron generation time Λ", "Kinetics", "s", 5.0e-5)
+                    .when("mode", &PK_MODES[..1]),
+                num("t_operation", "Pre-shutdown operation time", "Decay Heat", "s", 86_400.0)
+                    .when("mode", &PK_MODES[1..2])
+                    .help("Operating duration prior to shutdown for the Way–Wigner (1948) empirical decay-heat law."),
+                num("loop_height", "Thermosyphon elevation Δz", "Thermosyphon Loop", "m", 6.0),
+                num("loop_length", "Circulation loop length", "Thermosyphon Loop", "m", 18.0),
+                num("flow_area", "Reference loop flow area", "Thermosyphon Loop", "m²", 0.05),
+                num("k_loss", "Total loop loss coefficient K_tot", "Thermosyphon Loop", "-", 12.0),
+                num("hx_ua", "Heat sink conductance UA", "Thermosyphon Loop", "W/K", 5.0e4),
+                num("t_sink", "Ultimate heat sink temperature", "Thermosyphon Loop", "K", 313.15),
+                num("duration", "Transient duration", "Time Integration", "s", 60.0),
+                num("dt", "Time step", "Time Integration", "s", 0.1),
+            ],
+        },
+    ]
+}
+
+// ------------------------------------------------------------------------------------ param helpers
+
+fn local_default(kind: &str, key: &str) -> Option<Value> {
+    defs()
+        .into_iter()
+        .find(|d| d.kind == kind)
+        .and_then(|d| d.param(key).map(|p| p.default.clone()))
+}
+
+fn p_num(p: &P<'_>, key: &str) -> Result<f64, String> {
+    if p.comp.params.contains_key(key) {
+        return p.num(key);
+    }
+    match local_default(&p.comp.kind, key) {
+        Some(Value::Num(v)) => Ok(v),
+        Some(Value::Int(i)) => Ok(i as f64),
+        _ => p.num(key),
+    }
+}
+
+fn p_int(p: &P<'_>, key: &str) -> Result<i32, String> {
+    Ok(p_num(p, key)?.round() as i32)
+}
+
+fn p_bool(p: &P<'_>, key: &str) -> bool {
+    if p.comp.params.contains_key(key) {
+        return p.boolean(key);
+    }
+    matches!(local_default(&p.comp.kind, key), Some(Value::Bool(true)))
+}
+
+fn p_choice(p: &P<'_>, key: &str) -> String {
+    if p.comp.params.contains_key(key) {
+        return p.choice(key);
+    }
+    local_default(&p.comp.kind, key)
+        .map(|v| v.display())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------------------------ validation
+
+pub fn validate(project: &Project, out: &mut Vec<Issue>) {
+    let comps: Vec<&Component> = project.components.iter().filter(|c| is_mhd(&c.kind)).collect();
+    if comps.is_empty() {
+        return;
+    }
+    let err = |out: &mut Vec<Issue>, id: u32, msg: String| {
+        out.push(Issue { error: true, comp: Some(id), conn: None, msg });
+    };
+    if !mhd_only(project) {
+        for c in &comps {
+            err(
+                out,
+                c.id,
+                "MHD / point-kinetics study components run on their own: place them in a model without other component families".into(),
+            );
+        }
+        return;
+    }
+
+    for c in comps {
+        let p = P { comp: c, project, case: 0 };
+        let check_pos = |out: &mut Vec<Issue>, key: &str| match p_num(&p, key) {
+            Ok(v) if v.is_finite() && v > 0.0 => {}
+            Ok(v) => err(out, c.id, format!("'{key}' must be positive (got {v})")),
+            Err(e) => err(out, c.id, e),
+        };
+        let check_nonneg = |out: &mut Vec<Issue>, key: &str| match p_num(&p, key) {
+            Ok(v) if v.is_finite() && v >= 0.0 => {}
+            Ok(v) => err(out, c.id, format!("'{key}' must not be negative (got {v})")),
+            Err(e) => err(out, c.id, e),
+        };
+
+        match c.kind.as_str() {
+            MHD_BLANKET_DUCT => {
+                for k in ["length", "half_height_a", "half_width_b", "mass_flow", "t_inlet"] {
+                    check_pos(out, k);
+                }
+                for k in ["b_field", "wall_conductance", "wall_heat_flux", "vol_heat"] {
+                    check_nonneg(out, k);
+                }
+                if p_int(&p, "n_axial").unwrap_or(0) < 4 {
+                    err(out, c.id, "'n_axial' must be at least 4".into());
+                }
+            }
+            TH_POINT_KINETICS => {
+                for k in [
+                    "p0",
+                    "lambda_gen",
+                    "t_operation",
+                    "loop_height",
+                    "loop_length",
+                    "flow_area",
+                    "k_loss",
+                    "hx_ua",
+                    "t_sink",
+                    "duration",
+                    "dt",
+                ] {
+                    check_pos(out, k);
+                }
+                if let (Ok(dt), Ok(dur)) = (p_num(&p, "dt"), p_num(&p, "duration"))
+                    && dt > dur
+                {
+                    err(out, c.id, "time step 'dt' must not exceed 'duration'".into());
+                }
+                if let Ok(rho_d) = p_num(&p, "rho_step_dollars")
+                    && (!rho_d.is_finite() || rho_d >= 0.99)
+                {
+                    err(out, c.id, "'rho_step_dollars' must be finite and strictly below 0.99 $ (delayed-critical regime)".into());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ execution helpers
+
+fn push_metric(res: &mut CaseResult, comp: &str, name: impl Into<String>, value: f64, unit: &str) {
+    res.metrics.push((comp.to_string(), name.into(), value, unit.to_string()));
+}
+
+fn push_scalar_channel(res: &mut CaseResult, comp: &str, name: &str, unit: &str, value: f64) {
+    if res.time.is_empty() {
+        res.time = vec![0.0];
+    }
+    let n = res.time.len();
+    res.channels.push(ChannelMeta { comp: comp.into(), name: name.into(), unit: unit.into() });
+    res.data.push(vec![value; n]);
+}
+
+fn push_series(res: &mut CaseResult, comp: &str, name: &str, unit: &str, t: &[f64], y: &[f64]) {
+    if res.time.is_empty() {
+        res.time = t.to_vec();
+    }
+    let n = res.time.len();
+    let data = if n == t.len() {
+        y.to_vec()
+    } else {
+        let mut v = y.to_vec();
+        v.resize(n, *y.last().unwrap_or(&f64::NAN));
+        v
+    };
+    res.channels.push(ChannelMeta { comp: comp.into(), name: name.into(), unit: unit.into() });
+    res.data.push(data);
+}
+
+fn push_curve(
+    res: &mut CaseResult,
+    comp: &str,
+    name: impl Into<String>,
+    x_name: &str,
+    x_unit: &str,
+    unit: &str,
+    x: Vec<f64>,
+    y: Vec<f64>,
+) {
+    if x.len() < 2 {
+        return;
+    }
+    res.curves.push(Curve {
+        comp: comp.into(),
+        name: name.into(),
+        x_name: x_name.into(),
+        x_unit: x_unit.into(),
+        unit: unit.into(),
+        x,
+        y,
+        log_x: false,
+        log_y: false,
+        domain: CurveDomain::Other,
+    });
+}
+
+// ------------------------------------------------------------------------------------ component executors
+
+fn run_mhd_blanket_duct(
+    p: &P<'_>,
+    res: &mut CaseResult,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let comp = p.comp.name.as_str();
+    let fluid_str = p_choice(p, "fluid");
+    let fluid = match fluid_str.as_str() {
+        "NaK-78" => MhdFluid::NaK78,
+        "FLiBe" => MhdFluid::Flibe,
+        _ => MhdFluid::PbLi,
+    };
+    let a = p_num(p, "half_height_a")?;
+    let b = p_num(p, "half_width_b")?;
+    let length = p_num(p, "length")?;
+    let c_h = p_num(p, "wall_conductance")?;
+    let b_field = p_num(p, "b_field")?;
+    let mdot = p_num(p, "mass_flow")?;
+    let t_inlet = p_num(p, "t_inlet")?;
+    let q_wall = p_num(p, "wall_heat_flux")?;
+    let q_vol = p_num(p, "vol_heat")?;
+    let n_axial = p_int(p, "n_axial")?.clamp(4, 400) as usize;
+    let solve_2d = p_bool(p, "solve_2d_profile");
+
+    let duct = MhdBlanketDuct {
+        fluid,
+        length_m: length,
+        half_height_a_m: a,
+        half_width_b_m: b,
+        wall_conductance_c_h: c_h,
+        b_field_t: b_field,
+        wall_heat_flux_w_m2: q_wall,
+        volumetric_nuclear_heat_w_m3: q_vol,
+        t_inlet_k: t_inlet,
+        mass_flow_kg_s: mdot,
+        n_axial,
+    };
+
+    let sol = duct.solve();
+
+    let area = 4.0 * a * b;
+    let t_mid = sol.t_bulk_k[sol.t_bulk_k.len() / 2];
+    let props_mid = fluid.props(t_mid);
+    let u_mean = mdot / (props_mid.rho_kg_m3 * area);
+    let ha_mid = hartmann_number(b_field, a, props_mid.sigma_s_m, props_mid.mu_pa_s);
+    let re_m = magnetic_reynolds(u_mean, a, props_mid.sigma_s_m);
+
+    // 1D exact Hartmann velocity profile across y/a in [-1, 1]
+    let n_prof = 41usize;
+    let y_norm: Vec<f64> = (0..n_prof)
+        .map(|i| -1.0 + 2.0 * (i as f64) / ((n_prof - 1) as f64))
+        .collect();
+    let u_prof: Vec<f64> = y_norm
+        .iter()
+        .map(|&eta| hartmann_channel_exact(eta * a, a, ha_mid, u_mean, props_mid.mu_pa_s).0)
+        .collect();
+
+    push_curve(res, comp, "T_bulk(x)", "axial position x", "m", "K", sol.x_m.clone(), sol.t_bulk_k.clone());
+    push_curve(res, comp, "T_wall(x)", "axial position x", "m", "K", sol.x_m.clone(), sol.t_wall_k.clone());
+    push_curve(res, comp, "Hartmann velocity u(y/a)", "y / a", "-", "m/s", y_norm, u_prof);
+
+    let t_out_bulk = sol.t_bulk_k.last().copied().unwrap_or(t_inlet);
+    let t_wall_peak = sol.t_wall_k.iter().copied().fold(t_inlet, f64::max);
+
+    push_metric(res, comp, "Hartmann number", sol.hartmann, "-");
+    push_metric(res, comp, "Stuart number", sol.stuart, "-");
+    push_metric(res, comp, "magnetic Reynolds number", re_m, "-");
+    push_metric(res, comp, "pressure drop", sol.dp_total_pa, "Pa");
+    push_metric(res, comp, "pumping power", sol.pumping_power_w, "W");
+    push_metric(res, comp, "heat removed", sol.heat_removed_w, "W");
+    push_metric(res, comp, "outlet bulk temperature", t_out_bulk, "K");
+    push_metric(res, comp, "peak wall temperature", t_wall_peak, "K");
+
+    push_scalar_channel(res, comp, "Hartmann number", "-", sol.hartmann);
+    push_scalar_channel(res, comp, "pressure drop", "Pa", sol.dp_total_pa);
+    push_scalar_channel(res, comp, "outlet bulk T", "K", t_out_bulk);
+    push_scalar_channel(res, comp, "peak wall T", "K", t_wall_peak);
+
+    if solve_2d {
+        let ny = 16usize;
+        let nz = 16usize;
+        let s2d = MhdDuctSolver2d {
+            half_height_a_m: a,
+            half_width_b_m: b,
+            ny,
+            nz,
+            c_hartmann: c_h,
+            c_side: 0.0,
+        };
+        let r2d = s2d.solve(b_field, u_mean, props_mid)?;
+        push_metric(res, comp, "2D peak-to-mean velocity", r2d.peak_to_mean_velocity, "-");
+        push_metric(res, comp, "2D pressure gradient", r2d.dp_dx_pa_m, "Pa/m");
+
+        // Build structured cell-wise 2D velocity field on quarter-duct [0, a] x [0, b]
+        let dy = a / ny as f64;
+        let dz = b / nz as f64;
+        let mut verts = Vec::with_capacity(4 * ny * nz);
+        let mut tris = Vec::with_capacity(2 * ny * nz);
+        let mut vals = Vec::with_capacity(4 * ny * nz);
+        for iy in 0..ny {
+            for iz in 0..nz {
+                let y0 = (iy as f64 * dy) as f32;
+                let y1 = ((iy + 1) as f64 * dy) as f32;
+                let z0 = (iz as f64 * dz) as f32;
+                let z1 = ((iz + 1) as f64 * dz) as f32;
+                let base = verts.len() as u32;
+                verts.extend([[z0, y0, 0.0], [z1, y0, 0.0], [z1, y1, 0.0], [z0, y1, 0.0]]);
+                tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+                let u = r2d.u_m_s[iy * nz + iz] as f32;
+                vals.extend([[u, 0.0]; 4]);
+            }
+        }
+        res.fields.push(FieldResult {
+            comp: comp.into(),
+            name: "axial velocity u(z, y)".into(),
+            unit: "m/s".into(),
+            freqs: vec![0.0],
+            verts,
+            tris,
+            kinds: vec![0; 2 * ny * nz],
+            lines: vec![
+                [[0.0, 0.0, 0.0], [b as f32, 0.0, 0.0]],
+                [[b as f32, 0.0, 0.0], [b as f32, a as f32, 0.0]],
+                [[b as f32, a as f32, 0.0], [0.0, a as f32, 0.0]],
+                [[0.0, a as f32, 0.0], [0.0, 0.0, 0.0]],
+            ],
+            points: vec![],
+            values: vec![vals],
+            ..Default::default()
+        });
+    }
+
+    log(format!(
+        "{comp}: {fluid_str} MHD duct (B = {b_field:.2} T, c_H = {c_h:.3}): Ha = {:.1}, dP = {:.1} Pa, T_out = {t_out_bulk:.2} K, T_wall_max = {t_wall_peak:.2} K",
+        sol.hartmann, sol.dp_total_pa
+    ));
+    Ok(())
+}
+
+fn run_point_kinetics(
+    p: &P<'_>,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let comp = p.comp.name.as_str();
+    let mode = p_choice(p, "mode");
+    let decay_mode = mode.starts_with("Decay-heat");
+
+    let p0 = p_num(p, "p0")?;
+    let rho_step_dollars = p_num(p, "rho_step_dollars")?;
+    let alpha_fuel = p_num(p, "alpha_fuel")?;
+    let alpha_coolant = p_num(p, "alpha_coolant")?;
+    let lambda_gen = p_num(p, "lambda_gen")?;
+    let t_operation = p_num(p, "t_operation")?;
+    let duration = p_num(p, "duration")?;
+    let dt = p_num(p, "dt")?;
+
+    let ts_cfg = ThermosyphonConfig {
+        delta_z_m: p_num(p, "loop_height")?,
+        loop_length_m: p_num(p, "loop_length")?,
+        flow_area_m2: p_num(p, "flow_area")?,
+        k_loss_total: p_num(p, "k_loss")?,
+        hx_ua_w_k: p_num(p, "hx_ua")?,
+        t_sink_k: p_num(p, "t_sink")?,
+        ..ThermosyphonConfig::default()
+    };
+
+    let n_steps = (duration / dt).round().max(1.0) as usize;
+    let mut times = Vec::with_capacity(n_steps + 1);
+    let mut norm_powers = Vec::with_capacity(n_steps + 1);
+    let mut powers_w = Vec::with_capacity(n_steps + 1);
+    let mut cool_temps = Vec::with_capacity(n_steps + 1);
+    let mut fuel_temps = Vec::with_capacity(n_steps + 1);
+    let mut flows = Vec::with_capacity(n_steps + 1);
+    let mut reactivities = Vec::with_capacity(n_steps + 1);
+
+    let beta_tot: f64 = KEEPIN_U235_6GROUP.iter().map(|g| g.beta).sum();
+    let rho_ext = rho_step_dollars * beta_tot;
+
+    if decay_mode {
+        let decay = DecayHeatCurve::WignerWay { t_operation_s: t_operation };
+        let q_init = decay.power_w(p0, 1.0);
+        let m_ss_init = ts_cfg.steady_state_flow_kg_s(q_init);
+        let t_c0 = ts_cfg.t_sink_k + q_init / ts_cfg.hx_ua_w_k;
+        let t_h0 = t_c0 + q_init / (m_ss_init * ts_cfg.cp_j_kg_k).max(1.0);
+        let mut loop_sol = ThermosyphonLoop::new(ts_cfg.clone(), m_ss_init, 0.5 * (t_h0 + t_c0));
+        loop_sol.t_hot_k = t_h0;
+        loop_sol.t_cold_k = t_c0;
+
+        times.push(0.0);
+        norm_powers.push(decay.fraction(1.0));
+        powers_w.push(q_init);
+        cool_temps.push(0.5 * (t_h0 + t_c0));
+        fuel_temps.push(t_h0);
+        flows.push(m_ss_init);
+        reactivities.push(0.0);
+
+        for k in 0..n_steps {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::run::STOPPED.into());
+            }
+            let t_now = (k + 1) as f64 * dt;
+            let frac = decay.fraction(t_now);
+            let q = p0 * frac;
+            let st = loop_sol.step(q, dt);
+            times.push(st.time_s);
+            norm_powers.push(frac);
+            powers_w.push(q);
+            cool_temps.push(0.5 * (st.t_hot_k + st.t_cold_k));
+            fuel_temps.push(st.t_hot_k);
+            flows.push(st.mdot_kg_s);
+            reactivities.push(0.0);
+            progress((k + 1) as f32 / n_steps as f32);
+        }
+
+        let q_end = powers_w.last().copied().unwrap_or(0.0);
+        let m_ss_end = ts_cfg.steady_state_flow_kg_s(q_end);
+        push_metric(res, comp, "analytical steady-state flow", m_ss_end, "kg/s");
+    } else {
+        // Initialize passive thermosyphon + fuel at exact equilibrium for nominal power P0
+        let m_ss_0 = ts_cfg.steady_state_flow_kg_s(p0);
+        let t_c0 = ts_cfg.t_sink_k + p0 / ts_cfg.hx_ua_w_k;
+        let t_h0 = t_c0 + p0 / (m_ss_0 * ts_cfg.cp_j_kg_k).max(1.0);
+        let t_cool0 = 0.5 * (t_h0 + t_c0);
+        let mut pk_params = PointKineticsParams {
+            groups: KEEPIN_U235_6GROUP.to_vec(),
+            lambda_gen_s: lambda_gen,
+            p0_w: p0,
+            alpha_fuel_1_k: alpha_fuel,
+            alpha_coolant_1_k: alpha_coolant,
+            t_coolant_ref_k: t_cool0,
+            ..PointKineticsParams::default()
+        };
+        pk_params.t_fuel_ref_k = t_cool0 + p0 / pk_params.fuel_coolant_ua_w_k;
+
+        let mut pk = PointKineticsSolver::new(pk_params, 1.0);
+        let mut loop_sol = ThermosyphonLoop::new(ts_cfg.clone(), m_ss_0, t_cool0);
+        loop_sol.t_hot_k = t_h0;
+        loop_sol.t_cold_k = t_c0;
+
+        times.push(0.0);
+        norm_powers.push(1.0);
+        powers_w.push(p0);
+        cool_temps.push(t_cool0);
+        fuel_temps.push(pk.t_fuel_k);
+        flows.push(m_ss_0);
+        reactivities.push(rho_step_dollars);
+
+        for k in 0..n_steps {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::run::STOPPED.into());
+            }
+            let t_cool_avg = 0.5 * (loop_sol.t_hot_k + loop_sol.t_cold_k);
+            let pk_st = pk.step_ros2(rho_ext, t_cool_avg, dt);
+            let q_to_coolant = pk.params.fuel_coolant_ua_w_k * (pk_st.t_fuel_k - t_cool_avg);
+            let ts_st = loop_sol.step(q_to_coolant.max(0.0), dt);
+            times.push(pk_st.time_s);
+            norm_powers.push(pk_st.norm_power);
+            powers_w.push(pk_st.power_w);
+            cool_temps.push(0.5 * (ts_st.t_hot_k + ts_st.t_cold_k));
+            fuel_temps.push(pk_st.t_fuel_k);
+            flows.push(ts_st.mdot_kg_s);
+            reactivities.push(pk_st.reactivity_dollars);
+            progress((k + 1) as f32 / n_steps as f32);
+        }
+
+        let pj = prompt_jump_ratio(rho_ext, beta_tot);
+        push_metric(res, comp, "prompt jump ratio", pj, "-");
+        if rho_ext > 0.0 {
+            let omega = inhour_omega(rho_ext, lambda_gen, &KEEPIN_U235_6GROUP);
+            push_metric(res, comp, "Inhour asymptotic rate", omega, "1/s");
+        }
+        push_metric(res, comp, "analytical steady-state flow", m_ss_0, "kg/s");
+    }
+
+    let n_final = norm_powers.last().copied().unwrap_or(1.0);
+    let n_peak = norm_powers.iter().copied().fold(0.0_f64, f64::max);
+    let t_cool_final = cool_temps.last().copied().unwrap_or(ts_cfg.t_sink_k);
+    let flow_final = flows.last().copied().unwrap_or(0.0);
+
+    push_series(res, comp, "normalized power", "-", &times, &norm_powers);
+    push_series(res, comp, "thermal power", "W", &times, &powers_w);
+    push_series(res, comp, "coolant T", "K", &times, &cool_temps);
+    push_series(res, comp, "fuel T", "K", &times, &fuel_temps);
+    push_series(res, comp, "natural circulation flow", "kg/s", &times, &flows);
+    push_series(res, comp, "reactivity", "$", &times, &reactivities);
+
+    push_curve(res, comp, "normalized power", "time", "s", "-", times.clone(), norm_powers);
+    push_curve(res, comp, "coolant T", "time", "s", "K", times.clone(), cool_temps);
+    push_curve(res, comp, "natural circulation flow", "time", "s", "kg/s", times, flows);
+
+    push_metric(res, comp, "final normalized power", n_final, "-");
+    push_metric(res, comp, "peak normalized power", n_peak, "-");
+    push_metric(res, comp, "final coolant T", t_cool_final, "K");
+    push_metric(res, comp, "final natural circulation flow", flow_final, "kg/s");
+
+    log(format!(
+        "{comp}: {mode} (duration {duration:.1} s): n_peak = {n_peak:.3}, n_final = {n_final:.3}, T_cool = {t_cool_final:.2} K, mdot = {flow_final:.3} kg/s"
+    ));
+    Ok(())
+}
+
+/// Runs every `mhd_blanket_duct` and `th_point_kinetics` component in `project`.
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let comps: Vec<&Component> = project.components.iter().filter(|c| is_mhd(&c.kind)).collect();
+    let n = comps.len().max(1);
+    for (i, comp) in comps.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::run::STOPPED.into());
+        }
+        let p = P { comp, project, case };
+        let mut sub = |f: f32| progress((i as f32 + f.clamp(0.0, 1.0)) / n as f32);
+        match comp.kind.as_str() {
+            MHD_BLANKET_DUCT => run_mhd_blanket_duct(&p, res, log)?,
+            TH_POINT_KINETICS => run_point_kinetics(&p, res, cancel, &mut sub, log)?,
+            _ => {}
+        }
+    }
+    progress(1.0);
+    Ok(())
+}
+
+/// Convenience standalone runner constructing an empty `CaseResult` and executing [`run`].
+pub fn run_standalone(project: &Project, case: usize) -> Result<CaseResult, String> {
+    let mut res = crate::run::empty_result(project, case);
+    let cancel = AtomicBool::new(false);
+    let mut logs = Vec::new();
+    run(project, case, &mut res, &cancel, &mut |_| {}, &mut |s| logs.push(s))?;
+    res.log = logs;
+    Ok(res)
+}

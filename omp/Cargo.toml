@@ -90,6 +90,6 @@ name = "omp-server"
 path = "src/bin/omp-server.rs"
 
 # omp-stream's Zenoh transport (`stream::zenoh_tx`) is written behind `cfg(feature = "zenoh")` but the optional dependency
-# is not declared yet (about 300 crates in Cargo.lock): declare the name so the cfg does not warn
+# is not declared yet (about 300 crates in Cargo.lock; add `zenoh = { version = "1.10", optional = true, default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream"] }` when online): declare the name so the cfg does not warn
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zenoh"))'] }

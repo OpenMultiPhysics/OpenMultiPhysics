@@ -30,8 +30,8 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 fn install_signal_handlers() {
     #[cfg(unix)]
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as usize as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as usize as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 }
 
@@ -95,7 +95,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        let mut value = |i: &mut usize| -> String {
+        let value = |i: &mut usize| -> String {
             *i += 1;
             args.get(*i).cloned().unwrap_or_else(|| fail(format!("{a} needs a value")))
         };

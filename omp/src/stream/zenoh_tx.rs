@@ -15,7 +15,7 @@
 
 use super::transport::{Packet, Transport};
 use super::StreamError;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zenoh::Wait;
 
@@ -46,7 +46,7 @@ fn json_list(v: &[String]) -> String {
 pub struct ZenohTransport {
     session: zenoh::Session,
     subs: Vec<zenoh::pubsub::Subscriber<()>>,
-    rx: Receiver<Packet>,
+    rx: Arc<Mutex<Vec<Packet>>>,
     retained: Vec<(String, Vec<u8>)>,
     last_retained: Instant,
     label: String,
@@ -69,14 +69,17 @@ impl ZenohTransport {
             config.insert_json5("scouting/multicast/enabled", if on { "true" } else { "false" }).map_err(|e| bad("scouting/multicast/enabled", &e))?;
         }
         let session = zenoh::open(config).wait().map_err(|e| StreamError::Transport(format!("Zenoh open failed: {e}")))?;
-        let (tx, rx) = mpsc::channel::<Packet>();
+        let rx: Arc<Mutex<Vec<Packet>>> = Arc::new(Mutex::new(Vec::new()));
         let mut subs = Vec::new();
         for key in &cfg.subscribe {
-            let tx = tx.clone();
+            let queue = Arc::clone(&rx);
             let sub = session
                 .declare_subscriber(key.clone())
                 .callback(move |sample| {
-                    let _ = tx.send(Packet::data(sample.key_expr().as_str(), sample.payload().to_bytes().into_owned(), false));
+                    let pkt = Packet::data(sample.key_expr().as_str(), sample.payload().to_bytes().into_owned(), false);
+                    if let Ok(mut g) = queue.lock() {
+                        g.push(pkt);
+                    }
                 })
                 .wait()
                 .map_err(|e| StreamError::Transport(format!("Zenoh subscription '{key}' failed: {e}")))?;
@@ -111,9 +114,8 @@ impl Transport for ZenohTransport {
     }
 
     fn poll(&mut self, out: &mut Vec<Packet>) -> Result<(), StreamError> {
-        while let Ok(p) = self.rx.try_recv() {
-            out.push(p);
-        }
+        let mut g = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        out.append(&mut *g);
         Ok(())
     }
 

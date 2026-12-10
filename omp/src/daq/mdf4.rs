@@ -105,6 +105,7 @@ enum Conv {
     Linear(f64, f64),
     Rational([f64; 6]),
     Table { interp: bool, pairs: Vec<(f64, f64)> },
+    #[allow(dead_code)]
     Unsupported(u8),
 }
 

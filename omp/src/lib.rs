@@ -14,6 +14,7 @@
 //! * [`wbm_link`] — WBM acoustics as an additional analysis
 //! * [`gas`] — gas dynamics, combustion and engines (`gas_*` components, Cantera)
 //! * [`cfd`] — computational fluid dynamics (`cfd_*` components, `omp-lbm` lattice Boltzmann helper process)
+//! * [`sph`] — Lagrangian Smoothed Particle Hydrodynamics (`sph_*` components, pure-Rust DFSPH & δ-WCSPH)
 //! * [`refrig`] — refrigeration and heat pump cycles with real refrigerants (`ref_*` components, Cantera pure fluids)
 //! * [`chem`] — chemistry, mixture thermodynamics and transport studies (`chem_*` components, Cantera)
 //! * [`audio`] — audio clips (WAV) from the acoustic results of a run
@@ -51,12 +52,15 @@ pub const VERSION: &str = env!("OMP_VERSION");
 
 /// 1D duct acoustics (transfer-matrix mufflers, LNS thermoviscous losses) and Rayleigh-integral radiation of baffled surfaces.
 pub mod acoustics1d;
+pub mod am;
+pub mod apps;
 pub mod assemble;
 pub mod assimilate;
 pub mod attest;
 pub mod audio;
 pub mod audit;
 pub mod bearing;
+pub mod biomed;
 pub mod cfd;
 pub mod chem;
 pub mod chrono;
@@ -71,20 +75,26 @@ pub mod delphi_dc;
 pub mod demos;
 pub mod diff;
 pub mod docs;
+pub mod drivetrain;
+pub mod electrochem;
 pub mod export;
 pub mod expr;
 pub mod fe;
 pub mod fluids;
 pub mod fmu_export;
 pub mod fmu_import;
+pub mod gears;
 pub mod geom;
 pub mod geom2d;
 pub mod gltf_export;
 pub mod gas;
 pub mod hash;
 pub mod hdf5;
+pub mod html3d;
 pub mod hyd;
 pub mod hydro;
+pub mod hydroelastic;
+pub mod impact;
 pub mod layout_flow;
 pub mod library;
 pub mod life;
@@ -92,9 +102,13 @@ pub mod mag;
 pub mod materials;
 pub mod mcp;
 pub mod mechviz;
+pub mod mhd;
 pub mod migrate;
 pub mod model;
+pub mod mpm;
 pub mod opt;
+pub mod optics;
+pub mod pcb;
 pub mod pcm;
 pub mod pde;
 pub mod pkg;
@@ -107,6 +121,7 @@ pub mod radiation;
 pub mod realtime;
 pub mod recorder;
 pub mod refrig;
+pub mod robotics;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod render;
 pub mod report;
@@ -115,16 +130,23 @@ pub mod run;
 pub mod scope;
 pub mod scorecard;
 pub mod sensors;
+pub mod soft;
+pub mod sph;
 pub mod stream;
 pub mod studies;
 pub mod subassembly;
+pub mod tendon;
 pub mod thermal_net;
 pub mod thermviz;
+pub mod topopt;
+pub mod turbo;
 pub mod units;
 pub mod usd_export;
+pub mod usd_import;
 pub mod usercode;
 pub mod validate;
 pub mod valvetrain;
+pub mod vbd;
 pub mod vehicle;
 pub mod versions;
 /// WBM acoustics as an additional analysis (`wbm/link.rs`).

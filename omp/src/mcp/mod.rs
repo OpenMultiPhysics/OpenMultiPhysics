@@ -9,6 +9,7 @@
 //! * [`attach`] — images and files attached to a chat message (scaled PNG / JPEG, PDF, text, models)
 //! * [`config`] — assistant settings in the user's config folder
 //! * [`setup`] — setup instructions (assistant window, README)
+//! * [`trace`] — durable step-by-step agent traces (plans, decisions, problems, corrections, search)
 
 pub mod acp;
 pub mod attach;
@@ -20,6 +21,7 @@ mod e8;
 pub mod llm;
 mod opt;
 pub(crate) mod params;
+pub mod pcb;
 pub mod prompt;
 mod render;
 pub mod server;
@@ -28,3 +30,5 @@ pub mod spec;
 mod sub;
 mod summary;
 pub mod tools;
+pub mod topopt;
+pub mod trace;

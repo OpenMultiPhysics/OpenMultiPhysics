@@ -5084,6 +5084,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mpm"
+version = "0.5.0"
+dependencies = [
+ "bytemuck",
+ "cubecl",
+ "cudarc",
+ "objc2-metal 0.3.2",
+ "pollster 0.4.0",
+ "rayon",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "wgpu-hal",
+]
+
+[[package]]
 name = "multiversion"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5946,6 +5962,7 @@ name = "omp-cad"
 version = "0.5.0"
 dependencies = [
  "flate2",
+ "roxmltree",
  "serde",
  "serde_json",
 ]
@@ -6915,6 +6932,7 @@ version = "0.5.0"
 dependencies = [
  "omp",
  "pyo3",
+ "rayon",
  "serde_json",
 ]
 
@@ -10268,6 +10286,22 @@ checksum = "b53d0f7f2d0182759a549f1f313ce16b07d8f9ba93098157b5fa10ee3e61117f"
 dependencies = [
  "quote",
  "unsynn",
+]
+
+[[package]]
+name = "vbd"
+version = "0.5.0"
+dependencies = [
+ "bytemuck",
+ "cubecl",
+ "cudarc",
+ "objc2-metal 0.3.2",
+ "pollster 0.4.0",
+ "rayon",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]

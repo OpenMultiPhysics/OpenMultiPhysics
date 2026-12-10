@@ -90,7 +90,7 @@ impl Cat {
             Cat::Thermal => "Heat transfer (lumped thermal network)",
             Cat::Gas => "Gas dynamics, combustion & engines (Cantera)",
             Cat::Chemistry => "Chemistry (Cantera)",
-            Cat::Cfd => "CFD (lattice Boltzmann and finite volume)",
+            Cat::Cfd => "CFD (LBM, SPH and finite volume)",
             Cat::Refrigeration => "Refrigeration & heat pumps (real refrigerants, Cantera)",
             Cat::Valvetrain => "Valvetrain (cams, followers, springs, hydraulic and camless actuation)",
             Cat::Hydraulics => "Liquid hydraulics & coolant loops (pipes, pumps, valves, water hammer)",
@@ -232,14 +232,18 @@ pub struct ParamDef {
     pub show: Option<(&'static str, &'static [&'static str])>,
     /// second visibility condition (both must hold)
     pub show2: Option<(&'static str, &'static [&'static str])>,
+    /// additional visibility conditions (3rd and beyond; all must hold)
+    pub show_extra: Vec<(&'static str, &'static [&'static str])>,
 }
 
 impl ParamDef {
     pub fn when(mut self, key: &'static str, vals: &'static [&'static str]) -> Self {
         if self.show.is_none() {
             self.show = Some((key, vals));
-        } else {
+        } else if self.show2.is_none() {
             self.show2 = Some((key, vals));
+        } else {
+            self.show_extra.push((key, vals));
         }
         self
     }
@@ -303,7 +307,7 @@ impl ParamDef {
                 }
             }
         };
-        test(&self.show) && test(&self.show2)
+        test(&self.show) && test(&self.show2) && self.show_extra.iter().all(|c| test(&Some(*c)))
     }
 }
 
@@ -353,7 +357,7 @@ pub fn housing_axis(group: &'static str) -> ParamDef {
 }
 
 fn pd(key: &'static str, label: &'static str, group: &'static str, kind: ParamKind, default: Value) -> ParamDef {
-    ParamDef { key, label, group, kind, default, help: "", show: None, show2: None }
+    ParamDef { key, label, group, kind, default, help: "", show: None, show2: None, show_extra: Vec::new() }
 }
 pub fn num(key: &'static str, label: &'static str, group: &'static str, unit: &'static str, v: f64) -> ParamDef {
     pd(key, label, group, ParamKind::Num(unit), Value::Num(v))
@@ -571,8 +575,8 @@ fn more_chrono() -> Vec<CompDef> {
             also: &[],
             icon: "⁘",
             chrono: "ChParticleCloud",
-            description: "Many identical spherical particles (granular material) simulated efficiently as one group. They collide with each other and with contact-enabled bodies and floors.",
-            interfaces: vec![],
+            description: "Many identical spherical particles (granular material) simulated efficiently as one group. They collide with each other and with contact-enabled bodies and floors. Wire 'domain' to a CFD Fluid Domain to couple the particles to the fluid flow (Schiller–Naumann drag, buoyancy, and optional two-way reaction).",
+            interfaces: vec![interface("domain", Domain::Fluid, false, Side::Top)],
             params: vec![
                 int("n", "Number of particles", "Main", 200),
                 num("radius", "Particle radius", "Main", "m", 0.01),
@@ -582,6 +586,8 @@ fn more_chrono() -> Vec<CompDef> {
                 num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
                 num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
                 int("seed", "Random seed", "Main", 1),
+                boolean("cfd_buoyancy", "Fluid buoyancy (when wired to CFD)", "CFD", true),
+                boolean("cfd_two_way", "Two-way fluid coupling (momentum feedback)", "CFD", false),
             ],
         },
         CompDef {
@@ -604,7 +610,7 @@ fn more_chrono() -> Vec<CompDef> {
                 num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
                 num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
                 boolean("bin", "Walled bin", "Container", true).help("adds a fixed floor and four walls around the fill volume"),
-                num("bin_height", "Wall height", "Container", "m", 0.5),
+                num("bin_height", "Wall height", "Container", "m", 0.5).when("bin", &["true"]),
                 int("seed", "Random seed", "Main", 1).help("seed of the small random offsets that break the lattice symmetry"),
             ],
         },
@@ -951,17 +957,28 @@ fn fe_parts() -> Vec<CompDef> {
         choice("plasticity", "Plasticity", "Plasticity", &["None", "J2 (von Mises)", "Drucker-Prager", "Drucker-Prager cap"], "None")
             .when("element", &["Hexa ANCF 3813_9"])
             .help("Finite-strain elastoplasticity of the Hexa ANCF 3813_9 element (Hencky strain, return mapping). Use J2 for metals and Drucker-Prager (with cap) for soils and granular media."),
-        num("yield", "Yield stress", "Plasticity", "Pa", 2e5).when("element", &["Hexa ANCF 3813_9"]),
-        num("hardening_slope", "Hardening slope", "Plasticity", "Pa", 0.0).when("element", &["Hexa ANCF 3813_9"]),
-        num("friction_angle", "Friction angle", "Plasticity", "deg", 10.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
-        num("dilatancy", "Dilatancy angle", "Plasticity", "deg", 0.0).when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
+        num("yield", "Yield stress", "Plasticity", "Pa", 2e5)
+            .when("element", &["Hexa ANCF 3813_9"])
+            .when("plasticity", &["J2 (von Mises)", "Drucker-Prager", "Drucker-Prager cap"]),
+        num("hardening_slope", "Hardening slope", "Plasticity", "Pa", 0.0)
+            .when("element", &["Hexa ANCF 3813_9"])
+            .when("plasticity", &["J2 (von Mises)", "Drucker-Prager", "Drucker-Prager cap"]),
+        num("friction_angle", "Friction angle", "Plasticity", "deg", 10.0)
+            .when("element", &["Hexa ANCF 3813_9"])
+            .when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
+        num("dilatancy", "Dilatancy angle", "Plasticity", "deg", 0.0)
+            .when("element", &["Hexa ANCF 3813_9"])
+            .when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"]),
         choice("dp_match", "Meaning of the yield stress", "Plasticity", &["Shear", "Compression", "Tension"], "Shear")
+            .when("element", &["Hexa ANCF 3813_9"])
             .when("plasticity", &["Drucker-Prager", "Drucker-Prager cap"])
             .help("Which test the Yield stress belongs to (linear Drucker-Prager cone √J2 + η·p = ξ·c with η = tan φ/√3, p = tr σ/3 positive in tension). Shear: ξ = 1/√3, the intercept q = √(3 J2) of the cone on the q axis (pure-shear strength c/√3, uniaxial compressive strength c/(1 − tan φ/3)). Compression: ξ = (1 − tan φ/3)/√3, so the uniaxial compressive strength is the Yield stress. Tension: ξ = (1 + tan φ/3)/√3, so the uniaxial tensile strength is the Yield stress."),
         num("cap_beta", "Cap ratio β", "Plasticity", "-", 0.0)
+            .when("element", &["Hexa ANCF 3813_9"])
             .when("plasticity", &["Drucker-Prager cap"])
             .help("Shape of the elliptical cap: its extent along the pressure axis relative to its height, (p − p_t + a)²/β² + J2/η² = a² with the cone apex pressure p_t = ξ·c/η and the hardening distance a. 0 selects 0.5·tan(friction angle) (cap eccentricity 0.5)."),
         text("cap_hardening", "Cap hardening table", "Plasticity", "0:1e6, 0.02:2e6, 0.05:6e6")
+            .when("element", &["Hexa ANCF 3813_9"])
             .when("plasticity", &["Drucker-Prager cap"])
             .help("Hydrostatic compression strength of the cap p_b [Pa] versus the plastic volumetric compaction α (> 0 when the soil compacts), as 'α:p_b' pairs separated by commas or lines, α increasing, at least two pairs; the first pair gives the initial cap position. The table is extrapolated linearly outside its range. The compaction hardens the cap: a(α) = (p_b + p_t)/(1 + β) is the distance between the cone apex and the cone-cap junction."),
         num("sy", "Yield stress σ_y", "Plasticity", "Pa", 2.5e8).when("physics", &["Elastoplastic J2 (multiphysics)"]),
@@ -987,14 +1004,7 @@ fn fe_parts() -> Vec<CompDef> {
         boolean("gravity", "Self weight (automatic gravity)", "Material", true).when("physics", &["Elastic (corotational / ANCF)", "Thermo-elastic (multiphysics)", "Hyperelastic Neo-Hookean (multiphysics)", "Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)", "Elastoplastic J2 (multiphysics)"]),
     ]);
     p.extend(contact_params());
-    let mut red = reduction_params();
-    for r in red.iter_mut() {
-        if r.show.is_none() {
-            r.show = Some(("physics", PH_ELASTIC));
-        } else {
-            r.show2 = Some(("physics", PH_ELASTIC));
-        }
-    }
+    let red: Vec<ParamDef> = reduction_params().into_iter().map(|r| r.when("physics", PH_ELASTIC)).collect();
     p.extend(red);
     let _ = PH_MECH_MP;
     v.push(CompDef {
@@ -1321,6 +1331,12 @@ fn build_library() -> Vec<CompDef> {
             description: "Rigid body bound to a 3D Geometry Asset (or a Point mass when unbound). Mass and inertia come from the asset volume and density, from the asset scaled to a given mass, or are given explicitly.",
             interfaces: vec![interface("frame", Mech, true, Right)],
             params: vec![
+                choice("shape", "Shape", "Geometry", &["From Geometry Asset", "Capsule", "Cone"], "From Geometry Asset")
+                    .help("Use a bound 3D Geometry Asset (default), or a built-in native Chrono collision primitive (Capsule or Cone)."),
+                num("radius", "Radius", "Geometry", "m", 0.05).when("shape", &["Capsule", "Cone"]),
+                num("height", "Height", "Geometry", "m", 0.2).when("shape", &["Capsule", "Cone"])
+                    .help("Capsule: length of the cylindrical middle section (total length = height + 2·radius). Cone: base-to-apex height."),
+                choice("axis", "Symmetry axis", "Geometry", &["X", "Y", "Z"], "Z").when("shape", &["Capsule", "Cone"]),
                 choice("mass_mode", "Mass properties", "Mass", &["From density", "Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia", "Point mass"], "From density"),
                 num("density", "Density", "Mass", "kg/m³", 1000.0).when("mass_mode", &["From density"]),
                 num("mass", "Mass", "Mass", "kg", 1.0).when("mass_mode", &["Given mass (scaled inertia)", "Given mass and inertia", "Given mass, COM and inertia", "Point mass"]),
@@ -1368,6 +1384,39 @@ fn build_library() -> Vec<CompDef> {
                 num("young", "Contact stiffness (Young's modulus)", "Main", "Pa", 2e7),
                 num("rolling_friction", "Rolling friction coefficient", "Main", "m", 0.0).help(ROLLING_HELP),
                 num("spinning_friction", "Spinning friction coefficient", "Main", "m", 0.0).help(SPINNING_HELP),
+            ],
+        },
+        CompDef {
+            kind: "heightfield",
+            name: "Heightfield Terrain",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[],
+            icon: "⛰",
+            chrono: "ChBody + ChTriangleMeshConnected (collision)",
+            description: "Standalone rigid elevation-grid terrain (no Chrono::Vehicle required) with watertight connected triangle-mesh collision for any contact-enabled rigid body, robot, or particle.",
+            interfaces: vec![interface("frame", Mech, true, Top)],
+            params: vec![
+                choice("preset", "Surface", "Main", &["Flat", "Sinusoidal", "Ridged", "Bowl", "Ramp", "CSV Grid"], "Sinusoidal"),
+                int("nx", "Grid samples X", "Main", 33),
+                int("ny", "Grid samples Y", "Main", 33),
+                num("lx", "Extent X", "Main", "m", 10.0),
+                num("ly", "Extent Y", "Main", "m", 10.0),
+                num("amplitude", "Height amplitude", "Main", "m", 0.25).when("preset", &["Sinusoidal", "Ridged", "Bowl", "Ramp"]),
+                num("wavelength", "Wavelength", "Main", "m", 4.0).when("preset", &["Sinusoidal", "Ridged"]),
+                file("csv_file", "Elevation CSV grid", "Main", "CSV elevation grid (row-major ny x nx)", &["csv", "txt"]).when("preset", &["CSV Grid"])
+                    .help("Row-major grid of elevations [m]: ny rows, nx comma- or whitespace-separated values per row (row 0 = -ly/2, col 0 = -lx/2)."),
+                vec3("pos", "Position", "Placement", "m", [0.0; 3]),
+                vec3("rot", "Orientation (Euler XYZ)", "Placement", "deg", [0.0; 3]),
+                boolean("fixed", "Fixed in space", "Placement", true),
+                num("mass", "Mass", "Placement", "kg", 100.0).when("fixed", &["false"]),
+                num("swept_radius", "Collision swept radius", "Contact", "m", 0.002)
+                    .help("Outward sphere-swept thickness of the collision triangle mesh (0 = exact zero-offset surface)."),
+                num("friction", "Friction coefficient", "Contact", "-", 0.6),
+                num("restitution", "Restitution", "Contact", "-", 0.2),
+                num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e7),
+                num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).help(ROLLING_HELP),
+                num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).help(SPINNING_HELP),
             ],
         },
         CompDef {
@@ -1894,6 +1943,11 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::pde::fvm::model::defs());
     v.extend(crate::pde::fvm::twofluid_model::defs());
     v.extend(crate::pde::solid::model::defs());
+    v.extend(crate::pde::rf_topopt_comps::defs());
+    v.extend(crate::topopt::comps::defs());
+    v.extend(crate::electrochem::comps::defs());
+    v.extend(crate::mhd::comps::defs());
+    v.extend(crate::soft::cavity_link::defs());
     v.extend(crate::control::defs());
     v.extend(crate::control_blocks::block_defs());
     v.extend(crate::rom::couple::defs());
@@ -1903,9 +1957,14 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::valvetrain::defs());
     v.extend(crate::hydro::defs());
     v.extend(crate::sensors::defs());
+    v.extend(crate::tendon::defs());
+    v.extend(crate::hydroelastic::defs());
+    v.extend(crate::mpm::defs());
+    v.extend(crate::vbd::defs());
     v.extend(crate::hyd::defs());
     v.extend(crate::chem::defs());
     v.extend(crate::cfd::defs());
+    v.extend(crate::sph::defs());
     v.extend(crate::vehicle::defs());
     v
 }
@@ -2124,6 +2183,21 @@ impl CompDef {
         if crate::pde::solid::model::is_solid(k) {
             return crate::pde::solid::model::physics(k);
         }
+        if crate::pde::rf_topopt_comps::is_rf_topopt(k) {
+            return crate::pde::rf_topopt_comps::physics(k);
+        }
+        if crate::topopt::comps::is_topopt_comp(k) {
+            return crate::topopt::comps::physics(k);
+        }
+        if crate::electrochem::comps::is_echem(k) {
+            return crate::electrochem::comps::physics(k);
+        }
+        if crate::mhd::comps::is_mhd(k) {
+            return crate::mhd::comps::physics(k);
+        }
+        if crate::soft::cavity_link::is_soft(k) {
+            return crate::soft::cavity_link::physics(k);
+        }
         if crate::wbm_link::is_wbm(k) || crate::wbm_link::is_acoustic(k) {
             return vec![Physics::Acoustics];
         }
@@ -2147,6 +2221,9 @@ impl CompDef {
         // control blocks act on thermal and electrical inputs
         if crate::control::is_control(k) {
             return vec![Physics::Electric, Physics::Thermal];
+        }
+        if crate::sph::is_sph(k) {
+            return vec![Physics::Cfd, Physics::Thermal];
         }
         if crate::cfd::is_cfd(k) {
             let mut v = vec![Physics::Cfd];

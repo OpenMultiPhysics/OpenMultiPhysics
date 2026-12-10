@@ -208,6 +208,26 @@ fn dc_sweep_props() -> Json {
     })
 }
 
+/// Per-physics multi-rate time-step settings (`set_study` helper keeping `json!` nesting shallow).
+fn multirate_props() -> Json {
+    json!({
+        "stepping_mode": st("co-simulation stepping mode: fixed (legacy) | auto_adaptive | custom_multi_rate"),
+        "accuracy_preset": st("adaptive tolerance tier: draft (dT=5 K, v_imp=0.10 m/s, eps_E=0.02) | standard (2 K, 0.05 m/s, 0.005) | tight (0.5 K, 0.01 m/s, 0.001)"),
+        "adaptive_mech": bo("enable activity-aware adaptive mechanics stepping, contact TOI gating, and FEA hibernation (automatically on in auto_adaptive)"),
+        "adaptive_thermal": bo("enable Söderlind H211b adaptive thermal stepping for Arrhenius reactions and PCM mushy zones (automatically on in auto_adaptive)"),
+        "async_cfd": bo("enable pipelined asynchronous CPU-Chrono / GPU-LBM overlap when weakly coupled (automatically on in auto_adaptive)"),
+        "power_bond_monitor": bo("enable Sadjina power-bond interface energy residual monitor and ZOH order-drop guardrail (automatically on in auto_adaptive)"),
+        "mech_dt": nu("per-physics Chrono mechanics / contact / DEM / FEA time step [s] (0 = follow Study dt; smaller than dt sub-steps Chrono inside each macro step)"),
+        "cfd_dt": nu("per-physics CFD LBM exchange interval [s] (0 = follow Study dt; larger than dt runs CFD at a coarser cadence, smaller sub-steps CFD)"),
+        "thermal_dt": nu("per-physics lumped thermal network time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
+        "gas_dt": nu("per-physics 1D gas network time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
+        "hyd_dt": nu("per-physics hydraulics / liquid network time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
+        "refrig_dt": nu("per-physics refrigerant loop time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
+        "mag_dt": nu("per-physics magnetics transient time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
+        "control_dt": nu("per-physics control blocks & PID sampling interval [s] (0 = follow Study dt; larger runs at a coarser sampling cadence)")
+    })
+}
+
 trait WithProps {
     fn with_props(self, extra: Json) -> Json;
 }
@@ -301,7 +321,7 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "interface_a": st("only connections at this interface of a"), "interface_b": st("only connections at this interface of b")}), &["a"])),
         t("set_connection_points", Edits, "Set explicit polyline bend points [[x, y], ...] on an existing connection to route it with clean 90° horizontal/vertical turns around boxes or crossings. Pass an empty list [] to clear bend points back to a direct line.",
             obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a (optional when only one connection joins a and b)"), "interface_b": st("interface of b (optional when only one connection joins a and b)"), "points": json!({"type": "array", "description": "ordered bend points [[x, y], ...] in canvas units from a toward b (empty [] clears bend points)", "items": {"type": "array", "items": {"type": "number"}}})}), &["a", "b", "points"])),
-        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family, buckling = linear buckling load factors and modes of the applied loads), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*), explicit-integrator mass lumping (explicit_lumping, explicit_ck, explicit_cr), periodic steady-state auto-stop (auto_stop_periodic, periodic_*), state checkpoint restart_file / save_checkpoint_file. The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
+        t("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family, buckling = linear buckling load factors and modes of the applied loads), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), multi-rate and adaptive stepping (stepping_mode, accuracy_preset, adaptive_mech, adaptive_thermal, async_cfd, power_bond_monitor, mech_dt, cfd_dt, thermal_dt, gas_dt, hyd_dt, refrig_dt, mag_dt, control_dt), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*), explicit-integrator mass lumping (explicit_lumping, explicit_ck, explicit_cr), periodic steady-state auto-stop (auto_stop_periodic, periodic_*), state checkpoint restart_file / save_checkpoint_file. The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
                 "kind": st("transient | static | modal | frequency | dc_sweep | buckling (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only"), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
                 "integrator": st("euler_linearized | euler_implicit | hht | newmark | leapfrog | euler_explicit | euler_semi_implicit"), "solver": st("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor"),
@@ -317,7 +337,7 @@ fn build_defs() -> Vec<ToolDef> {
                 "circuit_method": st("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)"), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-15"), "circuit_sw_points": nu("circuit steps per switching period"),
                 "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
                 "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
-                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props()).with_props(dc_sweep_props())),
+                "flame_transport": st("mixture_averaged | multicomponent | unity_lewis"), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props()).with_props(dc_sweep_props()).with_props(multirate_props())),
         t("set_model_info", Edits, "Rename the model or change its description.",
             obj(json!({"name": st("model name"), "description": st("description")}), &[])),
         t("set_case_param", Edits, "Create or change a case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case.",
@@ -347,8 +367,8 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"a": st("case A .vtu"), "b": st("case B .vtu"), "field": st("field (default: all common scalars)"), "method": st("mapping when the meshes differ (default consistent)"), "output": st("write <field>_diff on the mesh of A to this .vtu")}), &["a", "b"])),
         t("get_mag_field_summary", ReadOnly, "Structured JSON magnetics summary of the last run: peak |B|, stored energy / co-energy, winding flux linkages and inductances, core / eddy / copper losses, electromagnetic forces and torques, permanent-magnet demagnetization margins, 0D reluctance branch operating points, harmonic MQS spectrum peaks, and per-region field statistics (2D planar, axisymmetric, and 3D domains).",
             obj(json!({"case": int("case index (default: all cases with magnetics results)"), "domain": st("optional substring filter on domain / component name"), "frame": int("optional frame index (default: last frame)")}), &[])),
-        t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples. Filter by complexity (simple, intermediate, advanced) and dim (0D, 1D, 2D, 3D).", physics_words())),
-            obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)"), "complexity": st("only examples of this complexity: simple | intermediate | advanced"), "dim": st("only examples with this model dimension: 0D | 1D | 2D | 3D (an example may have several, e.g. 0D+3D)")}), &[])),
+        t("list_examples", ReadOnly, leak(format!("Search the built-in example models, which are grouped by physics ({}; an example belongs to every physics it simulates) and then by problem type (topic). Without a query or physics lists the groups and topics; with a query (words matched against id, name, topic, physics, dimension, Chrono demo) and/or a physics filter lists matching examples. Filter by complexity (simple, intermediate, advanced, flagship) and dim (0D, 1D, 2D, 3D).", physics_words())),
+            obj(json!({"query": st("search words"), "physics": st(&format!("only examples of this physics: {}", physics_words())), "limit": int("most results (default 25)"), "complexity": st("only examples of this complexity: simple | intermediate | advanced | flagship"), "dim": st("only examples with this model dimension: 0D | 1D | 2D | 3D (an example may have several, e.g. 0D+3D)")}), &[])),
         t("load_example", Replaces, "Open a built-in example model (replaces the open model; the app can undo it).", obj(json!({"name": st("example id, number or part of its name (list_examples)")}), &["name"])),
         t("new_model", Replaces, "Start an empty model.", obj(json!({"name": st("model name")}), &[])),
         t("open_model", Files, "Open a model file (.json, .ompr, .vtkhdf, .h5, or .hdf5, with results if it has any); replaces the open model.", obj(json!({"path": st("file path")}), &["path"])),
@@ -384,7 +404,9 @@ fn build_defs() -> Vec<ToolDef> {
                 "fps": nu("USDA: time codes per second (default: from the frame times, else 24)"),
                 "lights": bo("USDA: write a dome and a distant light (default true)"),
                 "displacement_scale": nu("GLB / HTML3D: deformation amplification factor (default 1.0)"),
-                "colormap": st("GLB / HTML3D: scalar field colormap ('turbo', 'viridis', 'coolwarm', 'plasma', default 'turbo')"),
+                "colormap": st("GLB / HTML3D: scalar field colormap ('default', 'turbo', 'viridis', 'diverging', 'phase', 'coolwarm', 'plasma')"),
+                "viewer_mode": st("HTML3D: 'interactive' (default: Three.js + lazy MuTracer ray tracing + offline fallback), 'raytraced' (auto-start MuTracer), or 'offline' (zero-CDN glTF WebGL2)"),
+                "initial_field": st("HTML3D: optional initial scalar field key to activate on load"),
                 "title": st("HTML3D: optional viewer page title (default: project name)")
             }), &["path"])),
         t("export_fmu", Files, "Write the open model as a Co-Simulation FMU (a .fmu file, FMI 2.0 or 3.0) that other tools can import: the live controls of the model (actuators, sources, heat sources, set-points, ...: the inputs of the real-time mode) become input variables, its result channels ('Component | channel', as in get_results) become outputs, and its case parameters become parameters (a drop-down case parameter becomes a String parameter). The FMU advances the model by the study step of the transient study per internal step; communication steps must be multiples of it. The model must have a Transient study. The FMU also needs the omp-fmu shared library (cargo build --release -p omp-fmu, or OMP_FMU_LIB): without it the file holds the description and resources only, and the result says so.",
@@ -550,6 +572,13 @@ fn build_defs() -> Vec<ToolDef> {
                 "name": st("optional override name for the imported assembly"),
                 "format": st("optional format override: urdf | 3mf | stl | obj (inferred from file extension)"),
                 "fixed": bo("for single-part STL/OBJ imports, mark the placed instance fixed in space (default false)")
+            }), &["path"])),
+        t("import_robot", Files, "Turnkey unified robot importer for MJCF (.xml/.mjcf), URDF (.urdf), and OpenUSD UsdPhysics (.usda) files: replaces the open model with a validated OMP Project, optionally attaching leaf contact wrench sensors (sensor_contact) and an IK (ctl_ik) or placeholder ONNX/MLP (ctl_onnx) controller.",
+            obj(json!({
+                "path": st("path to .xml (MJCF), .urdf (URDF), or .usda (UsdPhysics) robot file on disk"),
+                "controller": st("optional controller scaffold: none | ik | onnx (default none)"),
+                "add_contact_sensors": bo("attach sensor_contact components to leaf colliding bodies (default false)"),
+                "model_name": st("optional override name for the imported model")
             }), &["path"])),
         t("cad_define_joint", Edits, "Add or update a kinematic AssemblyJoint (any of the 17 OMP/Chrono joint families plus optional limits and motor) between two part instances (or ground) in a CAD assembly.",
             obj(json!({
@@ -738,6 +767,11 @@ fn build_defs() -> Vec<ToolDef> {
     v.extend(super::render::defs());
     // spec-to-verified-model synthesis, ROMs, evidence packs, packages, remote workers
     v.extend(super::e8::defs());
+    // fast-loop PCB layout and 2.5D/3D chiplet packaging physics evaluation and optimization
+    v.extend(super::pcb::defs());
+    // durable agent traces: plans, decisions, problems, engineer corrections, search & export
+    v.extend(super::trace::defs());
+    v.extend(super::topopt::defs());
     v
 }
 
@@ -909,6 +943,7 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
     coerce_args(&def.schema, &mut args);
     let args = former_names(name, args);
     check_args(def, &args)?;
+    let started = std::time::Instant::now();
     let out = match name {
         "run_study" => run_study(acc, &args, cancel),
         "export_fmu" => export_fmu(acc, &args),
@@ -927,13 +962,65 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
         "validate_spec" | "synthesize_from_spec" | "train_rom" | "predict_rom" | "train_field_rom" | "save_rom" | "export_rom" | "attest_model" | "pkg_search" | "pkg_install" | "run_on_workers" => {
             super::e8::call(acc, name, &args, cancel).unwrap_or_else(|| Err(format!("tool '{name}' is not implemented")))
         }
+        "trace_plan" | "trace_log" | "trace_search" | "trace_get" | "trace_export" => {
+            super::trace::call(acc, name, &args).unwrap_or_else(|| Err(format!("tool '{name}' is not implemented")))
+        }
+        "define_implicit_geometry" | "check_implicit_dfm" | "run_topopt_workflow" | "export_implicit_cad" => {
+            super::topopt::call(acc, name, &args, cancel).unwrap_or_else(|| Err(format!("tool '{name}' is not implemented")))
+        }
         _ => {
             let (n, a) = (name.to_string(), args.clone());
             let effect = def.effect;
             acc.edit(name, Box::new(move |c| edit_tool(c, &n, &a, effect).map(Json::String))).map(|j| j.as_str().unwrap_or("").to_string())
         }
     };
-    out.map(|s| clip(&s, MAX_OUT)).map_err(|e| clip(&e, 3000))
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let clipped = out.map(|s| clip(&s, MAX_OUT)).map_err(|e| clip(&e, 3000));
+    if !name.starts_with("trace_")
+        && let Some(tid) = super::trace::active_trace_id()
+    {
+        let is_run_tool = matches!(
+            name,
+            "run_study" | "run_doe" | "run_optimization" | "run_monte_carlo" | "run_reliability" | "run_mop" | "synthesize_from_spec" | "attest_model" | "calibrate_model" | "run_topopt_workflow"
+        );
+        let want_snap = is_run_tool || matches!(def.effect, Effect::Edits | Effect::Replaces | Effect::Runs) || matches!(name, "save_model" | "open_model" | "load_example" | "new_model");
+        let (post_snap, run_info) = if want_snap {
+            if is_run_tool {
+                if let Some((snap, case_count)) = super::trace::capture_snapshot_and_cases(acc) {
+                    let (status, summary_text) = match &clipped {
+                        Ok(t) => {
+                            let failed = t.contains(": FAILED") || t.contains("FAILED in ");
+                            let st = if failed { "failed" } else { "ok" };
+                            let brief: String = t.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect::<Vec<_>>().join(" | ");
+                            (st.to_string(), clip(&brief, 240))
+                        }
+                        Err(e) => ("failed".to_string(), clip(e, 240)),
+                    };
+                    let ts = crate::attest::utc_string(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    let run = super::trace::RunLink {
+                        timestamp: ts,
+                        tool_name: name.to_string(),
+                        study_kind: snap.study_kind.clone(),
+                        model_name: snap.model_name.clone(),
+                        model_sha256: snap.sha256.clone(),
+                        case_count,
+                        status,
+                        duration_ms: elapsed_ms,
+                        summary: summary_text,
+                    };
+                    (Some(snap), Some(run))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (super::trace::capture_snapshot(acc), None)
+            }
+        } else {
+            (None, None)
+        };
+        super::trace::record_tool_call_on(&tid, name, &args, &clipped, elapsed_ms, post_snap.as_ref(), run_info);
+    }
+    clipped
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1250,6 +1337,30 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "cad_sketch_constraint" => cad_tools::cad_sketch_constraint(c.project, a),
         "cad_add_feature" => cad_tools::cad_add_feature(c.project, a),
         "cad_import_assembly" => cad_tools::cad_import_assembly(c.project, a),
+        "import_robot" => {
+            let path = s_arg(a, "path").ok_or_else(|| "missing required 'path'".to_string())?;
+            let controller = match s_arg(a, "controller") {
+                Some(s) => crate::robotics::RobotControllerKind::parse(s)?,
+                None => crate::robotics::RobotControllerKind::None,
+            };
+            let opts = crate::robotics::RobotImportOptions {
+                controller,
+                add_contact_sensors: b_arg(a, "add_contact_sensors")?.unwrap_or(false),
+                model_name: s_arg(a, "model_name").map(str::to_string),
+            };
+            let (proj, rep) = crate::robotics::import_robot_from_path(std::path::Path::new(path), &opts)?;
+            *c.project = proj;
+            *c.path = None;
+            c.results.clear();
+            *c.opt_result = None;
+            *c.mc_result = None;
+            c.surrogates.clear();
+            c.design_log.clear();
+            c.results_changed = true;
+            c.opt_mc_changed = true;
+            c.replaced = true;
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
         "cad_define_joint" => cad_tools::cad_define_joint(c.project, a),
         "cad_migrate_assembly_joints" => cad_tools::cad_migrate_assembly_joints(c.project, a),
         "cad_expose_parameter" => cad_tools::cad_expose_parameter(c.project, a),
@@ -1262,7 +1373,11 @@ fn edit_tool(c: &mut Ctx, name: &str, a: &Json, effect: Effect) -> Result<String
         "manage_tables" => mat_tools::manage_tables(c, a),
         "post_structural" => post_tools::post_structural(c, a),
         "analyze_psychoacoustics" => post_tools::analyze_psychoacoustics(c, a),
-        other => match super::sub::call(c, other, a).or_else(|| super::opt::call(c, other, a)).or_else(|| super::daq::call(c, other, a)) {
+        other => match super::sub::call(c, other, a)
+            .or_else(|| super::opt::call(c, other, a))
+            .or_else(|| super::daq::call(c, other, a))
+            .or_else(|| super::pcb::call(c, other, a))
+        {
             Some(r) => r,
             None => Err(format!("tool '{other}' is not implemented")),
         },
@@ -1414,7 +1529,43 @@ fn conn_str(p: &Project, c: &Connection) -> String {
 fn study_str(s: &Study) -> String {
     let mut t = format!("study: {}", s.kind.name());
     match s.kind {
-        StudyKind::Transient => t += &format!(", t_end={} s, dt={} s, out_dt={} s, {}", fmt_num(s.t_end), fmt_num(s.dt), fmt_num(s.out_dt), s.integrator.name()),
+        StudyKind::Transient => {
+            t += &format!(", t_end={} s, dt={} s, out_dt={} s, {}", fmt_num(s.t_end), fmt_num(s.dt), fmt_num(s.out_dt), s.integrator.name());
+            if !s.substeps.is_default() {
+                let mut parts: Vec<String> = Vec::new();
+                if s.substeps.mode != crate::model::SteppingMode::Fixed {
+                    parts.push(format!("mode={}", s.substeps.mode.name()));
+                    parts.push(format!("accuracy={}", s.substeps.accuracy.name()));
+                }
+                for (flag, name) in [
+                    (s.substeps.adaptive_mech, "adaptive_mech"),
+                    (s.substeps.adaptive_thermal, "adaptive_thermal"),
+                    (s.substeps.async_cfd, "async_cfd"),
+                    (s.substeps.power_bond_monitor, "power_bond_monitor"),
+                ] {
+                    if flag {
+                        parts.push(name.to_string());
+                    }
+                }
+                for (k, v) in [
+                    ("mech_dt", s.substeps.mech_dt),
+                    ("cfd_dt", s.substeps.cfd_dt),
+                    ("thermal_dt", s.substeps.thermal_dt),
+                    ("gas_dt", s.substeps.gas_dt),
+                    ("hyd_dt", s.substeps.hyd_dt),
+                    ("refrig_dt", s.substeps.refrig_dt),
+                    ("mag_dt", s.substeps.mag_dt),
+                    ("control_dt", s.substeps.control_dt),
+                ] {
+                    if v > 0.0 {
+                        parts.push(format!("{k}={} s", fmt_num(v)));
+                    }
+                }
+                if !parts.is_empty() {
+                    t += &format!("; multi-rate: {}", parts.join(", "));
+                }
+            }
+        }
         StudyKind::Static if s.static_continuation == crate::model::StaticContinuation::ArcLength => {
             t += &format!(", arc-length continuation to load factor {} (first increment {}, at most {} steps)", fmt_num(s.arc_lambda_end), fmt_num(s.arc_dlambda), s.arc_steps)
         }
@@ -2386,6 +2537,43 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
     if let Some(v) = step_arg(a, "out_dt", min_dt)? {
         next.out_dt = v;
     }
+    if let Some(v) = s_arg(a, "stepping_mode") {
+        next.substeps.mode = crate::model::SteppingMode::parse(v)
+            .ok_or_else(|| "stepping_mode must be fixed, auto_adaptive, or custom_multi_rate".to_string())?;
+    }
+    if let Some(v) = s_arg(a, "accuracy_preset") {
+        next.substeps.accuracy = crate::model::AccuracyPreset::parse(v)
+            .ok_or_else(|| "accuracy_preset must be draft, standard, or tight".to_string())?;
+    }
+    if let Some(v) = b_arg(a, "adaptive_mech")? {
+        next.substeps.adaptive_mech = v;
+    }
+    if let Some(v) = b_arg(a, "adaptive_thermal")? {
+        next.substeps.adaptive_thermal = v;
+    }
+    if let Some(v) = b_arg(a, "async_cfd")? {
+        next.substeps.async_cfd = v;
+    }
+    if let Some(v) = b_arg(a, "power_bond_monitor")? {
+        next.substeps.power_bond_monitor = v;
+    }
+    for (key, floor, slot) in [
+        ("mech_dt", crate::model::MIN_TIME_STEP, &mut next.substeps.mech_dt),
+        ("cfd_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.cfd_dt),
+        ("thermal_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.thermal_dt),
+        ("gas_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.gas_dt),
+        ("hyd_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.hyd_dt),
+        ("refrig_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.refrig_dt),
+        ("mag_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.mag_dt),
+        ("control_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.control_dt),
+    ] {
+        if let Some(v) = f_arg(a, key)? {
+            if v < 0.0 || (v != 0.0 && (!v.is_finite() || v < floor)) {
+                return Err(format!("'{key}' must be 0 (follow Study dt) or at least {} s", fmt_num(floor)));
+            }
+            *slot = v;
+        }
+    }
     if let Some(v) = s_arg(a, "integrator") {
         next.integrator = match norm(v).as_str() {
             "eulerimplicitlinearized" | "linearized" | "eulerlinearized" | "eulerimplicitlinear" => Integrator::EulerImplicitLinearized,
@@ -2972,7 +3160,7 @@ fn list_examples(a: &Json) -> Result<String, String> {
         None => None,
     };
     let cx_f = match s_arg(a, "complexity").map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => Some(crate::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).ok_or("complexity must be simple, intermediate or advanced")?),
+        Some(c) => Some(crate::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).ok_or("complexity must be simple, intermediate, advanced or flagship")?),
         None => None,
     };
     let dim_f = match s_arg(a, "dim").map(str::trim).filter(|d| !d.is_empty()) {
@@ -3313,15 +3501,14 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
             export::export_spice(&path, c.project, &opts)?
         }
         ExportFormat::Glb | ExportFormat::Html3d => {
-            let colormap = match s_arg(a, "colormap") {
-                None => crate::gltf_export::Colormap::Turbo,
-                Some(cm) => match norm(cm).as_str() {
-                    "turbo" => crate::gltf_export::Colormap::Turbo,
-                    "viridis" => crate::gltf_export::Colormap::Viridis,
-                    "coolwarm" => crate::gltf_export::Colormap::Coolwarm,
-                    "plasma" => crate::gltf_export::Colormap::Plasma,
-                    _ => return Err(format!("unknown colormap '{cm}' (use turbo, viridis, coolwarm, or plasma)")),
-                },
+            let cmap_raw = s_arg(a, "colormap").map(norm);
+            let colormap = match cmap_raw.as_deref() {
+                None | Some("turbo") => crate::gltf_export::Colormap::Turbo,
+                Some("viridis") => crate::gltf_export::Colormap::Viridis,
+                Some("coolwarm") | Some("diverging") => crate::gltf_export::Colormap::Coolwarm,
+                Some("plasma") => crate::gltf_export::Colormap::Plasma,
+                Some("default") | Some("phase") if fmt == ExportFormat::Html3d => crate::gltf_export::Colormap::Turbo,
+                Some(cm) => return Err(format!("unknown colormap '{cm}' (use turbo, viridis, coolwarm, or plasma)")),
             };
             let opts = crate::gltf_export::GlbOptions {
                 frame: u_arg(a, "frame")?,
@@ -3338,8 +3525,24 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
             if fmt == ExportFormat::Glb {
                 export::export_glb(&path, c.results, case, &opts)?
             } else {
+                let mode = match s_arg(a, "viewer_mode") {
+                    None => crate::html3d::HtmlViewerMode::Interactive,
+                    Some(m) => crate::html3d::HtmlViewerMode::parse(m).ok_or_else(|| {
+                        format!("unknown viewer_mode '{m}' (use interactive, raytraced, or offline)")
+                    })?,
+                };
+                let mut h_opts = crate::html3d::Html3dOptions::from_glb_options(&opts, mode);
+                h_opts.animate = b_arg(a, "animate")?.unwrap_or(true);
+                if let Some(cm) = cmap_raw {
+                    h_opts.colormap = match cm.as_str() {
+                        "coolwarm" => "diverging".into(),
+                        "plasma" => "turbo".into(),
+                        other => other.into(),
+                    };
+                }
+                h_opts.initial_field = s_arg(a, "initial_field").map(str::to_string);
                 let title = s_arg(a, "title").unwrap_or(&c.project.name);
-                export::export_html3d(&path, title, c.results, case, &opts)?
+                export::export_html3d(&path, title, c.results, case, &h_opts)?
             }
         }
     };
@@ -5704,7 +5907,7 @@ mod cad_tools {
         PointRef, Sketch2D, SketchConstraint, SketchPlane, Transform3D, compute_mass_props,
         defeature_solid, evaluate_part, extract_beam_centerline, extract_closed_loops,
         extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf, import_dxf_sketch,
-        import_obj, import_stl, import_urdf, measure_interference, migrate_joints, solve_sketch,
+        import_mjcf_str, import_obj, import_stl, import_urdf, is_mjcf_xml, measure_interference, migrate_joints, mjcf_to_assembly, solve_sketch,
     };
     use std::collections::{BTreeMap, HashMap};
     use std::path::Path;
@@ -6560,9 +6763,21 @@ mod cad_tools {
         let fixed_single = b_arg(a, "fixed")?.unwrap_or(false);
 
         let mut asm = match ext.as_str() {
-            "urdf" | "xml" => {
+            "urdf" => {
                 let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
                 import_urdf(&text)?
+            }
+            "mjcf" => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+                mjcf_to_assembly(&import_mjcf_str(&text)?)
+            }
+            "xml" => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+                if is_mjcf_xml(&text) {
+                    mjcf_to_assembly(&import_mjcf_str(&text)?)
+                } else {
+                    import_urdf(&text)?
+                }
             }
             "3mf" => {
                 let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;

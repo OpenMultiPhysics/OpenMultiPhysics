@@ -9,7 +9,8 @@
 
 use super::config;
 use super::server::Backend;
-use super::tools::{self, Access, EditFn};
+use super::tools::{self, Access, EditFn, Effect};
+use super::trace::{self, TraceStatus};
 use serde_json::{Value as Json, json};
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -56,6 +57,7 @@ impl Access for UiAccess {
 pub struct Bridge {
     pub port: u16,
     stop: Arc<AtomicBool>,
+    external_trace: Arc<Mutex<Option<String>>>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -80,7 +82,9 @@ impl Bridge {
         config::write_private(&dir.join("token"), &token).map_err(|e| format!("{}: {e}", dir.display()))?;
         config::write_private(&dir.join("current.port"), &format!("{port}\n{}\n", std::process::id())).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
+        let external_trace: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let st = stop.clone();
+        let ext = external_trace.clone();
         std::thread::Builder::new()
             .name("omp-mcp-bridge".into())
             .spawn(move || {
@@ -89,17 +93,25 @@ impl Bridge {
                         break;
                     }
                     let Ok(conn) = conn else { continue };
-                    let (access, token) = (access.clone(), token.clone());
-                    let _ = std::thread::Builder::new().stack_size(8 << 20).spawn(move || handle(conn, access, &token));
+                    let (access, token, ext) = (access.clone(), token.clone(), ext.clone());
+                    let _ = std::thread::Builder::new().stack_size(8 << 20).spawn(move || handle(conn, access, &token, ext));
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Bridge { port, stop })
+        Ok(Bridge { port, stop, external_trace })
     }
 
     /// Stops listening and removes the port file (if it is still ours).
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        let tid = self.external_trace.lock().ok().and_then(|mut g| g.take());
+        if let Some(tid) = tid {
+            let _ = trace::update_trace(&tid, |t| {
+                if t.status == TraceStatus::Active {
+                    t.finish(TraceStatus::Completed, None);
+                }
+            });
+        }
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
         let f = config::control_dir().join("current.port");
         if std::fs::read_to_string(&f).ok().and_then(|t| t.lines().next().and_then(|l| l.trim().parse::<u16>().ok())) == Some(self.port) {
@@ -119,7 +131,14 @@ fn reply(stream: &mut TcpStream, v: Json) {
     let _ = stream.flush();
 }
 
-fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str) {
+fn should_start_external_trace(tool: &str) -> bool {
+    if matches!(tool, "trace_plan" | "trace_log" | "save_model" | "open_model" | "load_example" | "new_model") {
+        return true;
+    }
+    tools::tool_def(tool).is_some_and(|d| matches!(d.effect, Effect::Edits | Effect::Replaces | Effect::Runs))
+}
+
+fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_trace: Arc<Mutex<Option<String>>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut line = String::new();
     {
@@ -137,11 +156,36 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str) {
         return reply(&mut stream, json!({"ok": true, "text": "OpenMultiPhysics"}));
     }
     let args = req.get("args").cloned().unwrap_or(Json::Null);
+
+    // If no in-app assistant trace is active, lazily start/reuse a bridge session trace for external MCP clients
+    let scoped_trace = if trace::global_active_trace_id().is_none() {
+        let existing = external_trace.lock().ok().and_then(|g| g.clone());
+        if let Some(tid) = existing {
+            Some(tid)
+        } else if should_start_external_trace(&tool) {
+            let snap = trace::capture_snapshot(access.as_ref());
+            let mut g = external_trace.lock().unwrap_or_else(|e| e.into_inner());
+            let tid = g.get_or_insert_with(|| trace::ensure_external_trace("External MCP client", snap.as_ref())).clone();
+            Some(tid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     let c2 = cancel.clone();
     // the tool runs on a thread of its own: this one watches for the client going away
-    if std::thread::Builder::new().stack_size(64 << 20).spawn(move || drop(tx.send(tools::call_tool(access.as_ref(), &tool, &args, &c2)))).is_err() {
+    if std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let _guard = scoped_trace.map(|tid| trace::enter_thread_trace(tid, None));
+            drop(tx.send(tools::call_tool(access.as_ref(), &tool, &args, &c2)));
+        })
+        .is_err()
+    {
         return reply(&mut stream, json!({"ok": false, "error": "cannot start a thread"}));
     }
     let _ = stream.set_read_timeout(None);
@@ -215,9 +259,24 @@ pub fn call_remote(port: u16, token: &str, name: &str, args: &Json, cancel: &Arc
     Err(CallError::Failed(e))
 }
 
-/// Whether an app answers at `port`.
+/// Whether an app answers at `port` (bounded to 1.5 s so MCP `initialize` never stalls).
 pub fn ping(port: u16, token: &str) -> bool {
-    call_remote(port, token, "__ping", &Json::Null, &Arc::new(AtomicBool::new(false))).is_ok()
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let (tx, rx) = channel();
+    let token = token.to_string();
+    let Ok(_) = std::thread::Builder::new().name("omp-mcp-ping".into()).spawn(move || {
+        let _ = tx.send(call_remote(port, &token, "__ping", &Json::Null, &c2).is_ok());
+    }) else {
+        return false;
+    };
+    match rx.recv_timeout(Duration::from_millis(1500)) {
+        Ok(ok) => ok,
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 /// The MCP server's backend: the running app when there is one, else an in-memory session.

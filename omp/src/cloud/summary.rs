@@ -31,6 +31,8 @@ pub fn light(r: &CaseResult) -> CaseResult {
     o.mag = None;
     o.mag_3d = None;
     o.harmonics.clear();
+    o.sensor_raw.clear();
+    o.topopt = None;
     o
 }
 

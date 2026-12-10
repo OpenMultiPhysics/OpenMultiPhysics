@@ -127,7 +127,7 @@ macro_rules! features_text {
 - Studies: set_study kind 'buckling' (linear buckling: critical load factors of the applied loads, n_modes of them, as metrics and buckling modes; apply a reference load, the result is the factor that multiplies it) and kind 'static' with static_continuation 'arc_length' (arc_lambda_end, arc_dlambda, arc_steps: follows the equilibrium path of the loads and gravity past limit points and snap-through; the frames are load-factor steps, not time). A nonlinear static run (static_nonlinear) with load control stops at a limit point: switch to arc length when it fails to converge near the peak.\n\
 - fe_solid physics: 'Elastoplastic J2 (multiphysics)' (sy, h_iso, Voce sigma_inf / voce_delta; plastic strain), 'Hyperelastic Mooney-Rivlin (multiphysics)' and 'Hyperelastic Ogden (multiphysics)' (large strain, rubber; use Static / Transient nonlinear solves) next to Neo-Hookean and Thermo-elastic. fe_rbe3 (interfaces 'nodes' to a face or connection area of a corotational / ANCF solid, 'ref' to a rigid body) is a load-distributing coupling without stiffening the face; fe_rbe2 (same interfaces; also beam / shell nodes; 'cm' Nastran component digits, default 123456) is the rigid coupling: the face moves as a rigid body with the reference (stiffens it); bolt_pretension ('a' and 'b' on the two cut faces of corotational / ANCF solids, axis, force [N], lock time t_lock, ref_mass) clamps a joint to a preload (channels 'section closure', 'bolt force').\n\
 - bearing_rolling (ISO 281 ball / roller, Hertz contact, load zone, EHL film) and bearing_journal (short / finite hydrodynamic film: eccentricity, attitude angle, film thickness, Sommerfeld number, friction torque, power loss) sit between a shaft body 'A' (inner ring) and a housing 'B' (outer ring), z along the bearing axis. They add stiffness and damping, so use a direct solver or ADMM, not BB / APGD / PSOR. ctl_life_bearing turns the radial / axial load and speed into ISO 281 bearing life.\n\
-- pde_field_2d (scalar field on a 2D domain, P1 / P2; physics Generic (Poisson), Heat conduction, Electrostatics, Acoustics (Helmholtz); Static, Transient, Modal, Frequency studies; boundary conditions by group; no Chrono system needed, the field is a result frame set) and fvm_flow_2d (2D incompressible finite-volume flow, SIMPLEC steady / PISO transient; shapes Channel, Lid-driven cavity, Backward-facing step, Flat plate or a bound Geometry). fvm_flow_2d turbulence: Laminar, 'k-ω SST', 'GEKO (generalised k-ω)' (geko_csep, geko_cnw, geko_cmix, geko_cjet), 'Reynolds stress (SSG/LRR-ω)'; transition = true adds the γ laminar-turbulent transition to the two-equation models (needs a first-cell y+ near 1); hybrid 'DDES shielding' gives RANS in the boundary layer and LES (sgs, e.g. WALE) elsewhere; energy = true adds heat transfer, and radiation 'Discrete ordinates (gray)' radiative exchange with the walls. Each runs only in a model made of its own kind of component alone (no other kinds, so no couplings); read the probe channels, the balance metrics and for fvm the y+ metric after a run.\n\
+- pde_field_2d (scalar field on a 2D domain, P1 / P2; physics Generic (Poisson), Heat conduction, Electrostatics, Acoustics (Helmholtz); Static, Transient, Modal, Frequency studies; boundary conditions by group; no Chrono system needed, the field is a result frame set) and fvm_flow_2d (2D incompressible finite-volume flow, SIMPLEC steady / PISO transient; shapes Channel, Lid-driven cavity, Backward-facing step, Flat plate or a bound Geometry). fvm_flow_2d turbulence: Laminar, 'k-ω SST', 'GEKO (generalised k-ω)' (geko_csep, geko_cnw, geko_cmix, geko_cjet, geko_ccorner, geko_ccurv), 'Reynolds stress (SSG/LRR-ω)'; transition = true adds the γ laminar-turbulent transition to the two-equation models (needs a first-cell y+ near 1); hybrid 'DDES shielding' gives RANS in the boundary layer and LES (sgs, e.g. WALE) elsewhere; energy = true adds heat transfer, and radiation 'Discrete ordinates (gray)' radiative exchange with the walls. Each runs only in a model made of its own kind of component alone (no other kinds, so no couplings); read the probe channels, the balance metrics and for fvm the y+ metric after a run.\n\
 - Duct acoustics: duct_source - duct_pipe / duct_chamber / duct_transition / duct_stub / duct_helmholtz / duct_perforated ... - duct_end on the duct acoustic domain is a transfer-matrix muffler chain; a Frequency study (f_min, f_max, n_freq) gives transmission loss, insertion loss and input impedance as curves. rayl_radiator (Rayleigh integral in a rigid baffle: analytic piston or plate, or the vibration of an FE part wired to 'body') gives radiated power, sound power level, radiation efficiency and SPL at the observation points as spectra (Frequency study; with fluid_loading it runs in the Modal study).\n\
 - Reduced-order models and user code: ctl_rom runs a ROM from a .omprom file or embedded in the model (source / rom_data) inside a signal graph (a dynamic operator-inference / DMD ROM or a parametric field ROM with probe indices), ctl_wasm runs a sandboxed WebAssembly (or builtin:pi) module with state (module, params, n_in, n_out, fuel). A field ROM comes from the tools: run the cases of a parametric model, train_field_rom (source pde_field, node_field, part_temperature, stress or channels), save_rom to a .omprom (the file that ctl_rom and the ROM explorer load), export_rom for a C99 / ONNX decoder.\n\
 - Hydraulics: liquid-line components hyd_* (pipes with water hammer, pumps, valves; liquid line domain); hyd_plunger is a cam-driven plunger element of an injection pump (wire 'in' / 'out' liquid and 'shaft'; channels lift, chamber pressure, delivery per stroke), hyd_injector a needle / nozzle with a drive on 'act' (an el_piezo 'act' stack or a solenoid; channels needle lift, injection rate, injected mass). el_piezo is a stack actuator with pins p, n and 'act' (nominal voltage, free stroke, blocking force, capacitance, moving mass).\n\
@@ -199,6 +199,17 @@ macro_rules! platform_tools_text {
     };
 }
 
+/// Agent trace continuity, planning, decisions, problems and engineer corrections: shared by both prompts.
+macro_rules! trace_text {
+    () => {
+        "Agent traces & engineering continuity (trace_search, trace_plan, trace_log, trace_get, trace_export):\n\
+- Before retrying a failing setup, meshing/convergence fix, or recurring model design, call trace_search (set this_model=true for the open model) to check past decisions, problems & resolutions, and engineer corrections.\n\
+- For multi-step engineering tasks, post a concise step checklist with trace_plan and update step statuses (pending, in_progress, done, failed, skipped) as work advances.\n\
+- Record key engineering decisions with trace_log (kind='decision' or 'option', stating chosen, alternatives considered, and rationale), non-trivial problems and their fixes (kind='problem' with resolution), and manual engineer overrides (kind='correction').\n\
+- Use trace_get to inspect a full trace (including linked model SHA-256 fingerprints and simulation runs) and trace_export (markdown or json) to export or share the engineering record.\n"
+    };
+}
+
 pub const SERVER_INSTRUCTIONS: &str = concat!(
     "\
 OpenMultiPhysics builds multibody / multiphysics models (physics by Project Chrono: rigid bodies, joints, \
@@ -246,6 +257,8 @@ get_results gives more detail or time series. If a run fails, read the error and
     synthesis_text!(),
     "\n",
     platform_tools_text!(),
+    "\n",
+    trace_text!(),
     "\n\
 Units are SI (m, kg, s, N, Pa, rad unless an attribute says otherwise, e.g. degrees for angles of orientation; a text with a unit such as \"20 mm\" is converted). \
 Functions of time can be numbers, \"sine(amp, freq_hz)\", objects like {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, {\"type\":\"ramp\",\"y0\":0,\"slope\":1} or tables [[t, y], …]. \
@@ -291,6 +304,8 @@ Functions of time: a number, \"sine(amp, freq_hz)\", {\"type\":\"step\",\"t0\":0
     synthesis_text!(),
     "\n",
     platform_tools_text!(),
+    "\n",
+    trace_text!(),
     "\n\
 The user can attach images (a pasted screenshot of a model map or a result plot, a sketch, a datasheet or a drawing with dimensions) and files (PDF, text, CSV and other \
 data, source code) to a message. Text files arrive inline as <file name=\"...\"> blocks (cut at 200 kB with a note). Say what you read from an attachment, take dimensions and \

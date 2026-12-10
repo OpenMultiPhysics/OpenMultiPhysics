@@ -7,9 +7,10 @@ use super::attach::{Attachment, File, FileKind, clean_name, fmt_size};
 use super::config::{AcpAgent, AcpOption, Provider, Settings};
 use super::summary::clip;
 use super::tools::{self, Access};
+use super::trace::{self, AgentTrace, ModelLinkRole, PlanStep, TraceStatus, TraceStepKind};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -41,12 +42,17 @@ pub enum Event {
     Status(String),
     /// the session options an ACP agent offers now
     Options(AcpAgent, Vec<AcpOption>),
+    /// updated live execution plan for the current trace
+    Plan(Vec<PlanStep>),
+    /// ID of the durable agent trace created or updated for this conversation
+    Trace(String),
     Done,
     Failed(String),
 }
 
 struct Reply {
     text: String,
+    thinking: String,
     calls: Vec<ToolCall>,
     blocks: Vec<Json>,
 }
@@ -220,7 +226,7 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     if status >= 400 {
         return Err(http_error(status, &v, "ANTHROPIC_API_KEY"));
     }
-    let mut r = Reply { text: String::new(), calls: vec![], blocks: vec![] };
+    let mut r = Reply { text: String::new(), thinking: String::new(), calls: vec![], blocks: vec![] };
     if let Some(a) = v["content"].as_array()
         && a.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
     {
@@ -233,6 +239,14 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
                     r.text.push('\n');
                 }
                 r.text += b["text"].as_str().unwrap_or("");
+            }
+            Some("thinking") => {
+                if let Some(th) = b["thinking"].as_str().filter(|s| !s.trim().is_empty()) {
+                    if !r.thinking.is_empty() {
+                        r.thinking.push('\n');
+                    }
+                    r.thinking += th;
+                }
             }
             Some("tool_use") => r.calls.push(ToolCall { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), args: b["input"].clone() }),
             _ => {}
@@ -338,7 +352,8 @@ fn parse_openai(v: &Json) -> Result<Reply, String> {
     if m.is_null() {
         return Err(format!("unexpected reply: {}", clip(&v.to_string(), 300)));
     }
-    let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), calls: vec![], blocks: vec![] };
+    let thinking = m["reasoning_content"].as_str().or_else(|| m["reasoning"].as_str()).unwrap_or("").to_string();
+    let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), thinking, calls: vec![], blocks: vec![] };
     for (i, c) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
         let args = match &c["function"]["arguments"] {
             Json::Object(_) => c["function"]["arguments"].clone(),
@@ -376,29 +391,105 @@ fn complete(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
 /// The tool-use loop for one user message: asks the model, runs the tool calls it makes against
 /// `access`, and repeats until it answers in text (or `cancel`, an error or the step limit).
 /// `history` ends with the user's message; everything new is reported through `tx` and `wake`.
-/// `agent` holds the ACP agent process between messages.
-pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Access>, cancel: Arc<AtomicBool>, tx: Sender<Event>, wake: impl Fn(), agent: acp::Slot) {
+/// `agent` holds the ACP agent process between messages. `trace_id`, when given, resumes recording
+/// into an existing durable agent trace instead of creating a new one.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent(
+    settings: Settings,
+    mut history: Vec<Turn>,
+    access: Arc<dyn Access>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Event>,
+    wake: impl Fn(),
+    agent: acp::Slot,
+    trace_id: Option<String>,
+) {
     // an ACP agent (signed in with its own account) runs the loop itself and edits the model
     // through omp-mcp and the app's endpoint, so `access` is not used
     if settings.provider == Provider::Acp {
-        return acp::run(&settings, &history, &agent, &cancel, &tx, &wake);
+        return acp::run(&settings, &history, &agent, &cancel, &tx, &wake, trace_id);
     }
     let send = |e: Event| {
         let _ = tx.send(e);
         wake();
     };
+
+    let user_prompt = history
+        .iter()
+        .rev()
+        .find_map(|t| if let Turn::User { text, .. } = t { Some(text.as_str()) } else { None })
+        .unwrap_or("");
+    let provider_label = match settings.provider {
+        Provider::Anthropic => format!("Anthropic ({})", settings.anthropic.model),
+        Provider::OpenAi => format!("OpenAI ({})", settings.openai.model),
+        Provider::Acp => settings.acp.agent.label().to_string(),
+    };
+    let initial_snap = trace::capture_snapshot(access.as_ref());
+    let dir = trace::traces_dir();
+    let tid = match trace_id.filter(|id| trace::load_trace(&dir, id).is_ok()) {
+        Some(existing_id) => {
+            let prompt_owned = user_prompt.to_string();
+            let snap_clone = initial_snap.clone();
+            let _ = trace::update_trace(&existing_id, |t| {
+                t.status = TraceStatus::Active;
+                if let Some(s) = snap_clone.as_ref() {
+                    let role = if t.model_links.is_empty() { ModelLinkRole::Initial } else { ModelLinkRole::Modified };
+                    t.link_model(role, s);
+                }
+                let clipped_prompt = clip(prompt_owned.trim(), 2000);
+                let has_activity = t.steps.iter().any(|s| matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run));
+                let has_other_prompt = t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
+                if !clipped_prompt.is_empty() && (has_activity || has_other_prompt) {
+                    let sha = snap_clone.as_ref().map(|s| s.sha256.clone());
+                    t.add_step(TraceStepKind::Prompt, "Follow-up prompt", clipped_prompt, None, None, None, None, sha);
+                }
+            });
+            existing_id
+        }
+        None => {
+            let t = AgentTrace::new(user_prompt, &provider_label, initial_snap.as_ref());
+            let id = t.id.clone();
+            let _ = trace::save_trace(&dir, &t);
+            id
+        }
+    };
+    send(Event::Trace(tid.clone()));
+    let tx_plan = Mutex::new(tx.clone());
+    let _trace_guard = trace::enter_thread_trace(
+        tid.clone(),
+        Some(Arc::new(move |steps| {
+            if let Ok(sender) = tx_plan.lock() {
+                let _ = sender.send(Event::Plan(steps));
+            }
+        })),
+    );
+
     let mut seen_calls: HashSet<String> = HashSet::new();
     for _ in 0..settings.max_steps.max(1) {
         if cancel.load(Ordering::Relaxed) {
+            let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
             return;
         }
         send(Event::Status("thinking…".into()));
         let reply = match complete(&settings, &history) {
             Ok(r) => r,
-            Err(e) => return send(Event::Failed(e)),
+            Err(e) => {
+                let _ = trace::update_trace(&tid, |t| {
+                    t.record_problem("llm_error", None, clip(&e, 160), clip(&e, 600));
+                    t.finish(TraceStatus::Failed, Some(&e));
+                });
+                return send(Event::Failed(e));
+            }
         };
         if cancel.load(Ordering::Relaxed) {
+            let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
             return;
+        }
+        if !reply.thinking.trim().is_empty() {
+            let thought = clip(reply.thinking.trim(), 1800);
+            let _ = trace::update_trace(&tid, |t| {
+                t.add_step(TraceStepKind::Reasoning, "Model reasoning", thought, None, None, None, None, None);
+            });
         }
         // providers may repeat ids; keep them unique within a conversation
         let mut blocks = reply.blocks;
@@ -418,14 +509,22 @@ pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Acc
                 c
             })
             .collect();
-        let turn = Turn::Assistant { text: reply.text.trim().to_string(), calls: calls.clone(), blocks };
+        let text_trimmed = reply.text.trim().to_string();
+        let turn = Turn::Assistant { text: text_trimmed.clone(), calls: calls.clone(), blocks };
         history.push(turn.clone());
         send(Event::Turn(turn));
         if calls.is_empty() {
+            let _ = trace::update_trace(&tid, |t| {
+                if !text_trimmed.is_empty() {
+                    t.add_step(TraceStepKind::AssistantReply, "Assistant reply", clip(&text_trimmed, 2000), None, None, Some(true), None, None);
+                }
+                t.finish(TraceStatus::Completed, Some(&text_trimmed));
+            });
             return send(Event::Done);
         }
         for c in calls {
             if cancel.load(Ordering::Relaxed) {
+                let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
                 return;
             }
             send(Event::Status(format!("running {}…", c.name)));
@@ -439,7 +538,12 @@ pub fn run_agent(settings: Settings, mut history: Vec<Turn>, access: Arc<dyn Acc
             send(Event::Turn(turn));
         }
     }
-    send(Event::Failed(format!("stopped after {} steps without a final answer (raise the step limit in Settings, or ask it to continue)", settings.max_steps)));
+    let msg = format!("stopped after {} steps without a final answer (raise the step limit in Settings, or ask it to continue)", settings.max_steps);
+    let _ = trace::update_trace(&tid, |t| {
+        t.record_problem("step_limit", None, clip(&msg, 160), msg.clone());
+        t.finish(TraceStatus::Failed, Some(&msg));
+    });
+    send(Event::Failed(msg));
 }
 
 #[cfg(test)]

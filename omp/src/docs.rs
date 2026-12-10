@@ -22,7 +22,10 @@ pub fn param_help(kind: &str, key: &str) -> String {
 /// circuit, control, heat, magnetic, hydraulic, refrigerant, gas, duct, sensor, valvetrain, CFD, acoustic and
 /// chemistry kinds take their own help, the component-specific notes of [`specific`] and [`domain_neutral`] only.
 fn generic_applies(kind: &str) -> bool {
-    const OTHER_DOMAINS: &[&str] = &["el_", "ctl_", "th_", "mag_", "hyd_", "ref_", "gas_", "duct_", "sens_", "vt_", "cfd_", "ac_", "chem_"];
+    const OTHER_DOMAINS: &[&str] = &[
+        "el_", "ctl_", "th_", "mag_", "hyd_", "ref_", "gas_", "duct_", "sens_", "vt_",
+        "cfd_", "sph_", "mpm_", "vbd_", "ac_", "chem_", "echem_", "mhd_", "rf_", "topopt_", "soft_",
+    ];
     if OTHER_DOMAINS.iter().any(|p| kind.starts_with(p)) {
         return false;
     }
@@ -88,6 +91,8 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         ("vehicle_driver", "speed") => "Target speed of the path-follower driver's PID speed controller.",
         ("body", "pos") => "Position (m) of the body's reference frame origin in absolute coordinates.",
         ("body", "inertia") => "Principal moments of inertia Ixx, Iyy, Izz (kg·m²) about the center of mass, along the body axes.",
+        ("heightfield", "swept_radius") => "Outward sphere-swept thickness (m) of the connected triangle mesh collision layer (0 = exact zero-offset surface).",
+        ("heightfield", "csv_file") => "Row-major CSV elevation grid (ny rows of nx elevations in meters over [-lx/2, +lx/2] × [-ly/2, +ly/2]).",
         ("rack_pinion", "radius") => "Pitch radius of the pinion: one pinion turn moves the rack 2π·r.",
         ("vehicle_driver", "radius") => "Radius of the circular path.",
         ("convection_bc", "h") => "Heat transfer coefficient h: heat flux q = h·(T − T∞) through the face.",
@@ -170,6 +175,8 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         ("ac_mic", "layout") => "How the microphone positions are given: one point, a typed list, a line array or a circular arc array. Each point gives its own SPL spectrum.",
         ("lin_actuator", "offset") => "Base distance d0 of d(t) = d0 + f(t) between the two points; a negative value takes the initial distance.",
         ("particle_cloud", "n") => "Number of particles in the cloud.",
+        ("particle_cloud", "cfd_buoyancy") => "Applies Archimedes fluid buoyancy F_b = −ρ_f·V_p·g to each particle inside the wired CFD Fluid Domain.",
+        ("particle_cloud", "cfd_two_way") => "Deposits the equal-and-opposite particle drag reaction (−F_d) back onto the CFD lattice via volume forces (two-way CFD–DEM momentum coupling).",
         ("vehicle_terrain", "n") => "Bekker–Wong sinkage exponent n: p = (Kc/b + Kφ)·zⁿ.",
         ("planetary", "t0") => "Ordinary (Willis) ratio t0 = −z_ring / z_sun of the planetary gear set: ω_ring − ω_carrier = t0·(ω_sun − ω_carrier).",
         ("cfd_domain", "dim") => "Lattice dimension and velocity set (`omp-lbm`): 2D (D2Q9, x–y plane), 3D (D3Q19), or 3D (D3Q27). D3Q27 adds the 8 diagonal speeds for higher isotropy at higher VRAM and bandwidth cost.",
@@ -397,6 +404,7 @@ fn notes(kind: &str) -> &'static str {
         "rom_shaft" => "A reduced dynamical model on a 1D shaft: input the shaft speed [rad/s or rpm], first output the load torque [N·m] (sense: load or drive). It is coupled through an implicit damper equal to the ROM's step admittance plus an explicit torque, with the reaction on the housing interface. Channels: speed, load torque, power, energy absorbed, coupling residual.",
         "ground" => "The absolute (fixed) frame. Any connector interface left unconnected also attaches to ground (see [[manual:Connection rules]]).",
         "floor" => "A fixed contact surface backed by a 2D/3D Geometry Asset. Only [[body|bodies]] and FE parts with contact enabled interact with it (see [[manual:Contact]]).",
+        "heightfield" => "A standalone rigid elevation-grid terrain (`ChBody` with a watertight `ChTriangleMeshConnected` collision and visual surface) that requires no `Chrono::Vehicle`. Any contact-enabled [[body|rigid body]], robot, capsule, cone, or particle cloud collides with it under SMC or NSC contact. Presets generate analytic surfaces (Flat, Sinusoidal, Ridged, Bowl, Ramp), or 'CSV Grid' loads a row-major `ny × nx` elevation table [m]. Channels: contact forces (x, y, z, |F|) and, when unfixed, body kinematics.",
         "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "parallel" | "orthogonal" => "Kinematic joints constrain the frames of the two connected owners. Wired to FE node sets (faces, connection areas), they act through a rigid ‘spider’ frame at the set's centroid. The resolved location appears below the attributes and in the 3D preview (see [[manual:Joint locations]]).",
         "tsda" => "Translational spring-damper-actuator between two points. Channels: length, length rate, force.",
         "bearing_rolling" | "bearing_journal" => "Bearing between a shaft (A, inner ring) and a housing (B, outer ring), applied as a force law in the load frame (z along the bearing axis). It contributes stiffness and damping matrices (numerical Jacobian), so it needs a direct solver or ADMM (not BB / APGD / PSOR; see [[manual:Studies and solvers]]). The rolling bearing reports the radial and axial load and the speed, the inputs of the ISO 281 Bearing Life monitor.",
@@ -445,10 +453,26 @@ fn notes(kind: &str) -> &'static str {
 - IMU: accelerometer = specific force of the sensor point a − g [m/s²] (a body at rest on a support reads +g upwards, a body in free fall reads zero) and gyroscope = angular velocity of the body in the body frame [rad/s]. Channels: acceleration x / y / z, angular velocity x / y / z, sample time. Gaussian noise of standard deviation 'Accelerometer noise' / 'Gyroscope noise' is added to every new sample, reproducibly from the seed.\n\
 - GPS: latitude and longitude [deg], altitude [m] and the local east, north and up offsets [m] of the sensor point on a spherical Earth of radius 6 371 000 m about the reference position (model x = east, y = north, z = up). Gaussian position noise per axis.\n\
 - Example: [[example:sens_imu_gps_spring_mass]].",
-        "sens_camera" | "sens_lidar" => "Chrono::Sensor ray-traced camera and lidar on a rigid body (wire 'body'), mounted at 'Mounting position' with yaw and pitch (positive pitch points down). Both need a Transient study and a Chrono built with a ray-tracing backend (Metal on macOS, OptiX or Vulkan); the model check names the missing option. The IMU and GPS work without one.\n\n\
+        "sens_camera" | "sens_lidar" => "Chrono::Sensor ray-traced camera and lidar on a rigid body (wire 'body'), mounted at 'Mounting position' with yaw and pitch (positive pitch points down). Both need a Transient study and a Chrono built with a ray-tracing backend (Metal on macOS, OptiX or Vulkan); the model check names the missing option. The IMU, GPS and Contact force sensor work without one.\n\n\
 - Scene: the sensors see the rigid bodies only (their box, sphere, cylinder, ellipsoid, hull or mesh shapes). FE parts, particle clouds and point masses are invisible to them; the model check warns when the model has such parts.\n\
-- Results: summaries of the last frame, as channels. The images and point clouds themselves are not stored in the results and there is no viewer for them yet. Camera, colour: mean red, green and blue, darkest and brightest luminance, frames. Camera, depth: mean, nearest and farthest depth [m], valid pixel fraction, frames. Lidar: returns, mean, nearest and farthest range [m], mean intensity, scans.\n\
+- Results: summaries of the last frame, as channels. Camera, colour: mean red, green and blue, darkest and brightest luminance, frames. Camera, depth: mean, nearest and farthest depth [m], valid pixel fraction, frames. Lidar: returns, mean, nearest and farthest range [m], mean intensity, scans. Set 'Store raw frames' / 'Store raw point clouds' (store_raw = true; default false) to also retain every captured RGBA8/depth image or XYZI point cloud in CaseResult::sensor_raw.\n\
 - Camera: looks along the sensor x axis, with the horizontal field of view, image size and frame rate given; a white point light at 'Light position' lights the scene. Lidar: scan axis along the body z axis, zero azimuth along the sensor x axis, h_samples × v_channels range measurements over the horizontal field of view and the vertical angle range, up to the maximum distance.",
+        "sensor_contact" => "Measures the contact wrench acting on the wired rigid body ('body'), optionally filtered to contacts against a single named counterpart body ('counterpart'; empty sums all contacts on the body). Works in any Transient study without requiring Chrono::Sensor or ray tracing.\n\n\
+- Channels: summed normal force magnitude fn [N], summed tangential friction magnitude ft [N], net world-frame contact force fx / fy / fz [N], net world-frame contact torque tx / ty / tz [N·m] about the body center of mass, and active contact count n_contacts [-].\n\
+- Control signals: exposes fn, ft, fx, fy, fz as Domain::Signal outputs on the right side for ctl_* blocks (hybrid force control, grasp or foot-contact monitoring).\n\
+- Sampling: rate = 0 Hz samples every Chrono step; a positive rate samples with zero-order hold.",
+        "spatial_tendon" => "Massless, unilateral elastic tendon routed through an ordered JSON list of 3D waypoints ('path_json') attached to rigid bodies or ground: terminal 'anchor' points, sliding 'pinhole' eyelets with wrap-angle friction, and circular 'roller' pulleys with exact tangent entry/exit geometry, arc wrap angle, and smooth tanh-regularized Euler–Eytelwein capstan friction T_out = T_in·exp(±μθ). Applies exact equal-and-opposite world forces and roller friction torques to every touched body.\n\n\
+- Winch & control: wire the optional 'shaft' interface for electric-motor winch payout (rest length shrinks by r_winch·Δθ with exact −r_winch·T_0 shaft reaction torque), or drive 'payout' via a time function or ctl_actuator / ctl_pid block. Exposes 'tension' and 'length' as Domain::Signal outputs.\n\
+- Channels: length [m], length_rate [m/s], tension_start [N], tension_end [N], capstan_ratio [-], wrap_angle [rad], winch_torque [N·m].",
+        "mimic_joint" => "Couples two existing 1-DOF joints ('master' and 'slave' — any combination of revolute, prismatic, motor_rot, or motor_lin) so q_slave = ratio·q_master + offset via a compliant PD law Q = −(k_p·e + k_d·ė) without adding redundant kinematic constraints.\n\n\
+- Bilateral coupling: when 'bilateral' is true (default), applies exact virtual-work reaction −ratio·Q back onto the master joint so energy and momentum balances close identically. Set 'max_effort' > 0 to clamp |Q|.\n\
+- Control signals & channels: exposes 'error' and 'effort' as Domain::Signal outputs; records master_coord, slave_coord, error, error_rate, effort, and master_reaction.",
+        "hydroelastic_contact" => "Compliant hydroelastic surface-patch contact between two rigid bodies ('body_a' and 'body_b', or 'ground') using analytical 3D Signed Distance Fields (Box, Sphere, Cylinder, Capsule, Plane, analytical helical ISO-metric ThreadedBolt / ThreadedNut) or narrow-band voxelized SDFs constructed from bound CAD/STL triangle meshes ('FromGeom').\n\n\
+- Pressure & dissipation: static pressure p = E_h·max(0, −φ)/d_ref modulated by Hunt–Crossley nonlinear normal dissipation p_eff = p·max(0, 1 + d·v_approach) and smooth tanh-regularized Coulomb friction μ·p_eff·tanh(||v_t||/v_eps).\n\
+- Conservation & channels: integrates forces and moments over adaptive clipped surface patches with exact equal-and-opposite action–reaction closure between body A and body B. Records fn [N], ft [N], net wrench on body A (fx, fy, fz [N]; tx, ty, tz [N·m]), patch_area [m²], peak_pressure [Pa], and max_penetration [m], and exposes scalar outputs as Domain::Signal ports.",
+        "vbd_body" => "Primal graph-colored Unified Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cables/rods. Executes atomic-free GPU color sweeps via omp-vbd (CubeCL wgpu Metal/Vulkan/DX12 + CUDA) or an in-process Rayon CPU fallback, with two-way penalty contact and smooth Coulomb friction against Chrono rigid bodies named in 'coupled_bodies'.\n\n\
+- Substeps & sweeps: increase 'substeps' and 'iterations' for stiff materials or high-speed rigid impact; use objective Rayleigh 'damping' to settle oscillations without dragging rigid motion.\n\
+- Channels: vertex_count [-], kinetic_energy [J], elastic_energy [J], com_x / com_y / com_z [m], max_disp [m], rigid_fx / rigid_fy / rigid_fz [N].",
         "ctl_fmu" => "Runs a Functional Mock-up Unit (FMI 2.0 or 3.0 Co-Simulation, from any tool or exported by OpenMultiPhysics, see [[manual:FMI: FMU export and import (Co-Simulation)]]) inside the control signal graph. Up to six wired inputs set Real input variables of the FMU and up to six wired outputs return Real output variables.\n\n\
 - Variables: 'Input variables' and 'Output variables' list names of Real variables of the FMU, separated by ';'. in1, in2, … set the first, second, … input variable and out1, out2, … return the output variables. A missing file or variable is a model error that lists the variables of the FMU.\n\
 - Start values and parameters: 'name=value; name=value', applied before the initialization mode is left. The type of the variable decides how the value is read (Real, Integer, Boolean as true / false, String), so string parameters select FMU variants.\n\
@@ -465,6 +489,19 @@ fn notes(kind: &str) -> &'static str {
 - Parameters: numbers separated by ',' or ';' passed to omp_init. 'Wired inputs' (0 … 6) are passed to omp_step after [t, dt]; 'Outputs' (1 … 6) is the number of values omp_step returns.\n\
 - Sandbox: a WebAssembly module has no imports (no files, network, clock or environment), at most 16 MiB of memory and a fuel budget per call ('Fuel per step', about one unit per executed instruction): a module that uses it up stops the run with a 'fuel exhausted' error. A trap or a non-finite output also stops the run, naming the module and the entry point. Native plugins are not sandboxed.\n\
 - Example: [[example:ctl_wasm_pi_thermal]] (analytic check).",
+        "ctl_onnx" => "Runs a neural / reinforcement-learning control policy inside the control signal graph: up to eight wired observation inputs (in1 … in8) and eight action outputs (out1 … out8).\n\n\
+- Model: accepts either a float32/float64 ONNX model (.onnx, loaded dynamically via libonnxruntime with no compile-time binary dependency) or pure-Rust JSON MLP weights (.json file in 'Policy model file', or inline 'Inline MLP weights (JSON)', requiring no external runtime). Relative paths search the working folder and OMP_ONNX_DIR.\n\
+- Timing & latency: 'Policy update rate' (Hz) decimates inference to T_p = 1/rate with zero-order hold between ticks (0 evaluates every step). 'Latency delay steps' adds a discrete z^-d FIFO ring buffer (zero-initialized) in policy ticks for sim-to-real inference and actuator delay.\n\
+- Action limits: every raw policy output is scaled and clamped as y = clamp(action_scale · a, action_min, action_max). Non-finite outputs or runtime errors stop the run cleanly.",
+        "ctl_ik" => "Solves damped Levenberg–Marquardt nonlinear inverse kinematics for a serial articulated chain up to 8-DOF (revolute and prismatic joints).\n\n\
+- Wiring: inputs tx, ty, tz [m] and optional orientation rx, ry, rz [rad] (Euler XYZ / Cardan Z-Y-X by default, or SO(3) rotation vector); outputs out1 … out8 give joint targets [rad or m].\n\
+- Chain & state: supply a JSON chain spec in 'Kinematic chain (JSON)' or pick a built-in preset ('Planar 2R', '3R Spatial', '6R Articulated'). Warm-starts internally from 'q0' or from live joint channels in 'q_meas' ('Component | channel; ...') while respecting joint limits and null-space posture regularization ('posture_weight').",
+        "ctl_diff_ik" => "Maps desired operational-space TCP twist in1 … in6 = [vx, vy, vz, wx, wy, wz] [m/s, rad/s] to joint velocity commands out1 … out8 [rad/s or m/s] via damped least squares: q̇ = J†_λ ẋ_d + (I − J†_λ J) k_null (q0 − q).\n\n\
+- State: reads live joint positions from 'q_meas' when set, or integrates internal joint state q_{k+1} = clamp(q_k + q̇·Δt, q_min, q_max) from 'q0'.",
+        "ctl_osc" => "Operational-space hybrid force/motion controller (Khatib 1987) using Featherstone CRBA/RNEA inertia and task-space inertia decoupling Λ = (J M⁻¹ Jᵀ + λ² I)⁻¹.\n\n\
+- Hybrid selection: 'Motion selection [sx, sy, sz]' assigns each Cartesian axis in [0, 1] (1 = motion control tracking tx/ty/tz, 0 = force control tracking fd / f_target).\n\
+- Wiring: wire target position (tx, ty, tz) [m], desired force (fd) [N], and measured contact force (fx, fy, fz) [N] directly from sensor_contact; read joint positions and velocities via 'q_meas' and 'qd_meas' ('Component | channel; ...'); outputs joint efforts out1 … out8 [N·m or N].\n\
+- Sign convention: with 'Measured force is reaction ON robot' enabled (default, matching sensor_contact), positive f_target / fd regulates positive contact reaction force acting on the end-effector.",
         "th_pcm" | "th_pcm_slab" => "Latent-heat storage (phase-change material, PCM) by the enthalpy method. The specific enthalpy is h(T, φ) = c_s·(T − T_sol) + (c_l − c_s)·φ·(T − T_sol) + L·φ [J/kg], zero at the solidus T_sol = T_m − ΔT/2, with c_s and c_l the specific heats of the solid and the liquid and L the latent heat of fusion. The liquid fraction φ rises smoothly (half cosine) over the melting range T_m ± ΔT/2, so the temperature rests on a plateau near T_m while the material charges or discharges. The step is backward Euler on the stored energy, m·Δh = ΣQ·Δt: the latent heat is resolved for any step length and energy is conserved.\n\n\
 - Supercooling: with ΔT_sc > 0 freezing starts ΔT_sc below the melting range, and φ keeps its history (a partly molten material freezes only after the temperature has fallen onto the cooling branch). 'Initial liquid fraction' −1 starts in equilibrium at the initial temperature; a value in [0, 1] sets a supercooled liquid or an overheated solid.\n\
 - Material: 'Material (id or name)' takes the melting range, latent heat, specific heats and conductivities from a phase-change Material of the project or the built-in library (for example paraffin_rt42); empty uses the attributes.\n\
@@ -478,11 +515,18 @@ fn notes(kind: &str) -> &'static str {
 - Example: [[example:th_delphi_datacenter_rack]].",
         k if crate::circuit::is_circuit(k) => crate::circuit::notes(k),
         k if crate::mag::is_magnetic(k) => crate::mag::defs::notes(k),
+        k if crate::electrochem::comps::is_echem(k) => crate::electrochem::comps::notes(k),
+        k if crate::mhd::comps::is_mhd(k) => crate::mhd::comps::notes(k),
+        k if crate::pde::rf_topopt_comps::is_rf_topopt(k) => crate::pde::rf_topopt_comps::notes(k),
+        k if crate::topopt::comps::is_topopt_comp(k) => crate::topopt::comps::notes(k),
+        k if crate::soft::cavity_link::is_soft(k) => crate::soft::cavity_link::notes(k),
         k if crate::thermal_net::is_thermal(k) => crate::thermal_net::notes(k),
         k if crate::life::is_life(k) => crate::life::notes(k),
         k if crate::control::is_control(k) => crate::control::notes(k),
         k if crate::gas::is_gas(k) => crate::gas::notes(k),
         k if crate::cfd::is_cfd(k) => crate::cfd::notes(k),
+        k if crate::sph::is_sph(k) => crate::sph::notes(k),
+        k if crate::mpm::is_mpm(k) => crate::mpm::notes(k),
         k if crate::refrig::is_refrig(k) => crate::refrig::notes(k),
         k if crate::hyd::is_hyd(k) => crate::hyd::notes(k),
         k if crate::valvetrain::is_vt(k) => crate::valvetrain::notes(k),

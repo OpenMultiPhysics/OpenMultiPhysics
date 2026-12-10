@@ -105,7 +105,7 @@ fn run_cases_collect(p: &Project, cases: &[usize], mut log: impl FnMut(usize, &s
 const USAGE: &str = "\
 usage: omp-cli <command> [arguments]
 
-  list [physics] [--complexity simple|intermediate|advanced] [--dim 0D|1D|2D|3D]
+  list [physics] [--complexity simple|intermediate|advanced|flagship] [--dim 0D|1D|2D|3D]
                                          the built-in examples (physics: %PHYSICS%)
   info [--require-cantera] [--require-lbm]   versions and data folders of the loaded libraries
   licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
@@ -269,6 +269,7 @@ struct ExportCliArgs {
     vtk: VtkOptions,
     touchstone: TouchstoneOptions,
     spice: SpiceOptions,
+    viewer_mode: omp::html3d::HtmlViewerMode,
 }
 
 fn export_usage() -> &'static str {
@@ -290,8 +291,9 @@ fn export_usage() -> &'static str {
        --frame <N>                                frame / frequency index (default: last frame for .vtu, or all frames for .vtkhdf)\n\
        --domain <name>                            filter by component/domain name\n\
        --all-frames                               export all frames (.vtu + ParaView .pvd collection; .vtkhdf embeds /VTKHDF/Steps)\n\
-     glTF 2.0 (.glb) / Offline WebGL2 3D Viewer (.html):\n\
-       --format glb | html3d                      exports deformed 3D meshes and rigid bodies with vertex colormap\n\
+     glTF 2.0 (.glb) / Interactive Three.js + MuTracer 3D HTML Viewer (.html):\n\
+       --format glb | html3d                      exports 3D meshes, rigid bodies, CFD, magnetics, acoustics, modes, and harmonics\n\
+       --viewer-mode <interactive|raytraced|offline>  HTML3D engine: Three.js + lazy MuTracer (default), auto-start MuTracer, or offline WebGL2\n\
      Touchstone (.s1p/.s2p) options:\n\
        --z0 <ohms>                                reference impedance Z0 [Ohm] (default: 50)\n\
        --param <S|Z|Y>                            network parameter type (default: S)\n\
@@ -316,6 +318,7 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
     let mut vtk = VtkOptions::default();
     let mut touchstone = TouchstoneOptions::default();
     let mut spice = SpiceOptions::default();
+    let mut viewer_mode = omp::html3d::HtmlViewerMode::Interactive;
     let mut chan_filters: Vec<String> = vec![];
 
     let need_val = |args: &[String], i: usize, flag: &str| -> String {
@@ -444,6 +447,14 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
                 i += 1;
             }
             "--reciprocal" => touchstone.reciprocal = true,
+            "--viewer-mode" => {
+                let v = need_val(args, i, a);
+                viewer_mode = omp::html3d::HtmlViewerMode::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: unknown --viewer-mode '{v}' (use interactive, raytraced, or offline)");
+                    std::process::exit(1);
+                });
+                i += 1;
+            }
             "--no-analysis" => spice.include_analysis = false,
             "--no-node-map" => spice.include_node_map = false,
             x if x.starts_with('-') => {
@@ -487,6 +498,7 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
         vtk,
         touchstone,
         spice,
+        viewer_mode,
     }
 }
 
@@ -501,6 +513,7 @@ fn run_export_dispatch(
     vtk: &VtkOptions,
     touchstone: &TouchstoneOptions,
     spice: &SpiceOptions,
+    viewer_mode: omp::html3d::HtmlViewerMode,
     model_dir: Option<&Path>,
 ) -> Result<export::ExportSummary, String> {
     let glb = || omp::gltf_export::GlbOptions { appearances: omp::materials::component_appearances(project), texture_dir: model_dir.map(|d| d.to_path_buf()), ..Default::default() };
@@ -520,7 +533,15 @@ fn run_export_dispatch(
         }
         ExportFormat::Spice => export::export_spice(out_path, project, spice),
         ExportFormat::Glb => export::export_glb(out_path, results, case, &glb()),
-        ExportFormat::Html3d => export::export_html3d(out_path, &project.name, results, case, &glb()),
+        ExportFormat::Html3d => {
+            let h_opts = omp::html3d::Html3dOptions {
+                mode: viewer_mode,
+                appearances: omp::materials::component_appearances(project),
+                texture_dir: model_dir.map(|d| d.to_path_buf()),
+                ..Default::default()
+            };
+            export::export_html3d(out_path, &project.name, results, case, &h_opts)
+        }
     }
 }
 
@@ -1195,7 +1216,7 @@ fn main() {
                 }));
             let want_cx = flag("--complexity").map(|c| {
                 omp::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).unwrap_or_else(|| {
-                    eprintln!("unknown complexity '{c}': use simple, intermediate or advanced");
+                    eprintln!("unknown complexity '{c}': use simple, intermediate, advanced or flagship");
                     std::process::exit(2)
                 })
             });
@@ -1358,7 +1379,7 @@ fn main() {
         Some("render") => render_command(&args),
         Some("export-usd") => {
             use omp::render::export::{CameraParams, CameraSpec, FrameSel, StillRequest, StillSource};
-            const USAGE: &str = "usage: omp-cli export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]";
+            const USAGE: &str = "usage: omp-cli export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--physics | --physics-only] [--run]";
             fn die(msg: &str) -> ! {
                 eprintln!("error: {msg}");
                 std::process::exit(1)
@@ -1376,6 +1397,14 @@ fn main() {
             let camera = flag("--camera").map_or(CameraSpec::Fit, |c| CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e))));
             let fps = flag("--fps").map(|v| v.parse::<f64>().ok().filter(|f| *f > 0.0 && f.is_finite()).unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')"))));
             let loaded = load_full_or_exit(Some(&name));
+            if has("--physics-only") {
+                let report = omp::usd_export::export_usd_physics_project(&loaded.project, Path::new(&out)).unwrap_or_else(|e| die(&e));
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                println!("wrote {} ({} physics prims)", out, report.prims);
+                return;
+            }
             let mut results = loaded.results;
             if results.is_empty() && has("--run") {
                 results = run_cases_collect(&loaded.project, &[0], |_, _| {});
@@ -1399,6 +1428,7 @@ fn main() {
                 appearances: omp::materials::component_appearances(&loaded.project),
                 texture_dir: omp::render::export::model_dir(Path::new(&name)),
                 lights: !has("--no-lights"),
+                physics_project: if has("--physics") { Some(loaded.project.clone()) } else { None },
                 ..Default::default()
             };
             let req = StillRequest { width, height, camera, ..Default::default() };
@@ -1415,6 +1445,64 @@ fn main() {
                 eprintln!("warning: {w}");
             }
             println!("wrote {} ({} prims, {} time samples){}", out, report.prims, report.time_samples, if report.files.len() > 1 { format!(" + {} texture file(s)", report.files.len() - 1) } else { String::new() });
+        }
+        Some("import-usd") => {
+            const USAGE: &str = "usage: omp-cli import-usd <scene.usda> --out <model.json>";
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let (Some(src), Some(out)) = (args.get(2).filter(|a| !a.starts_with("--")).cloned(), flag("--out")) else {
+                eprintln!("{USAGE}");
+                std::process::exit(1);
+            };
+            let proj = omp::usd_import::import_usd_physics_file(Path::new(&src)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let json = serde_json::to_string_pretty(&proj).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            std::fs::write(&out, json).unwrap_or_else(|e| {
+                eprintln!("error: cannot write {out}: {e}");
+                std::process::exit(1);
+            });
+            println!("imported {} ({} components, {} connections) -> {}", src, proj.components.len(), proj.connections.len(), out);
+        }
+        Some("import-robot") => {
+            const USAGE: &str = "usage: omp-cli import-robot <robot.(xml|urdf|usda)> --out <model.json> [--controller none|ik|onnx] [--contact-sensors] [--name <name>]";
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let (Some(src), Some(out)) = (args.get(2).filter(|a| !a.starts_with("--")).cloned(), flag("--out")) else {
+                eprintln!("{USAGE}");
+                std::process::exit(1);
+            };
+            let controller = flag("--controller")
+                .map(|s| omp::robotics::RobotControllerKind::parse(&s))
+                .transpose()
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                })
+                .unwrap_or(omp::robotics::RobotControllerKind::None);
+            let opts = omp::robotics::RobotImportOptions {
+                controller,
+                add_contact_sensors: args.iter().any(|a| a == "--contact-sensors"),
+                model_name: flag("--name"),
+            };
+            let (proj, rep) = omp::robotics::import_robot_from_path(Path::new(&src), &opts).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let json = serde_json::to_string_pretty(&proj).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            std::fs::write(&out, json).unwrap_or_else(|e| {
+                eprintln!("error: cannot write {out}: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "imported {} [{}] -> {} ({} bodies, {} joints, {} motors, {} tendons, {} contact sensors, controller={}, validation_errors={})",
+                src, rep.format, out, rep.bodies, rep.joints, rep.motors, rep.tendons, rep.contact_sensors.len(), rep.controller_kind, rep.validation_errors
+            );
         }
         Some("render-check") => {
             let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
@@ -1636,6 +1724,7 @@ fn main() {
                 &cli.vtk,
                 &cli.touchstone,
                 &cli.spice,
+                cli.viewer_mode,
                 omp::render::export::model_dir(Path::new(&cli.input)).as_deref(),
             ) {
                 Ok(sum) => {
@@ -1784,6 +1873,7 @@ fn main() {
                         &VtkOptions::default(),
                         &TouchstoneOptions::default(),
                         &spice_opts,
+                        omp::html3d::HtmlViewerMode::Interactive,
                         omp::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0"))).as_deref(),
                     ) {
                         Ok(sum) => println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note),
@@ -3243,12 +3333,30 @@ fn run_cad_cli(args: &[String]) {
     };
 
     let asm = match ext.as_str() {
-        "urdf" | "xml" => {
+        "urdf" => {
             let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error: cannot read '{}': {e}", path.display());
                 std::process::exit(1);
             });
             omp_cad::import_urdf(&text)
+        }
+        "mjcf" => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            omp_cad::import_mjcf_str(&text).map(|m| omp_cad::mjcf_to_assembly(&m))
+        }
+        "xml" => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read '{}': {e}", path.display());
+                std::process::exit(1);
+            });
+            if omp_cad::is_mjcf_xml(&text) {
+                omp_cad::import_mjcf_str(&text).map(|m| omp_cad::mjcf_to_assembly(&m))
+            } else {
+                omp_cad::import_urdf(&text)
+            }
         }
         "3mf" => {
             let bytes = std::fs::read(path).unwrap_or_else(|e| {

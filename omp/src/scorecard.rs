@@ -1,22 +1,26 @@
 //! Public Open V&V Accuracy Scorecard for OpenMultiPhysics.
 //!
-//! Runs a curated suite of 12 fast (<5 s each) built-in physics benchmarks spanning FEA solids,
+//! Runs a curated suite of 19 fast (<5 s each) built-in physics benchmarks spanning FEA solids,
 //! FEA beams, modal analysis, multibody dynamics, electrical circuits (transient & AC),
 //! magnetics (0D nonlinear reluctance & 3D FEM/Biot–Savart), thermal conduction, 1D gas/exhaust
-//! acoustics, 3D wave-based acoustics (WBM), and transcritical CO2 refrigeration, comparing each
-//! simulated quantity against its closed-form analytic or first-law reference solution:
+//! acoustics, 3D wave-based acoustics (WBM), transcritical CO2 refrigeration, ASME structural
+//! post-processing, ISO 532-1 psychoacoustics, Cantera kinetics/PSR, JEDEC compact thermal
+//! networks, composite classical laminate theory, explicit symplectic integration, and embedded
+//! B-rep CAD inertia, comparing each simulated quantity against its closed-form analytic,
+//! equilibrium/conservation, or reference solution:
 //!
 //! 1. **FEA / Solids (`csg_bracket`)**: Static equilibrium resultant reaction on the clamped bore,
-//!    $|R| = \sqrt{F_x^2 + F_z^2} = \sqrt{500^2 + 2000^2} = 2061.5528\text{ N}$.
+//!    $\mathbf{R} = (-500, 0, +2000)\text{ N}$, $|R| = \sqrt{F_x^2 + F_z^2} = 2061.5528\text{ N}$.
 //! 2. **FEA / Beams (`beams_static`)**: Timoshenko cantilever tip deflection under tip load $F$,
 //!    $\delta = \frac{F L^3}{3 E I} + \frac{F L}{\kappa G A}$ with $\kappa = 5/6$,
 //!    $G = E / (2(1 + \nu))$, $I = w_y w_z^3 / 12$, $A = w_y w_z$ ($\delta = 3.05356\text{ mm}$).
 //! 3. **Modal (`cantilever_modal`)**: First weak-axis Euler–Bernoulli cantilever bending mode,
 //!    $f_1 = \frac{\beta_1^2}{2\pi L^2}\sqrt{\frac{E I}{\rho A}}$ with $\beta_1 = 1.8751040687$
 //!    ($f_1 = 0.070941\text{ Hz}$).
-//! 4. **Mechanics (`spring_mass_cases`, case 0)**: Underdamped harmonic oscillator period after the
-//!    impulse bump, $T_d = \frac{2\pi}{\omega_n \sqrt{1 - \zeta^2}}$ with $\omega_n = \sqrt{k/m}$
-//!    and $\zeta = c / (2\sqrt{k m})$ ($T_d = 0.445403\text{ s}$).
+//! 4. **Mechanics (`spring_mass_cases`, all 3 cases)**: Underdamped harmonic oscillator period after
+//!    the impulse bump across $k \in \{2000, 5000, 15000\}\text{ N/m}$,
+//!    $T_d = \frac{2\pi}{\omega_n \sqrt{1 - \zeta^2}}$ with $\omega_n = \sqrt{k/m}$
+//!    and $\zeta = c / (2\sqrt{k m})$ ($T_d = 0.445403\text{ s}$ for case 0).
 //! 5. **Electrical / Transient (`el_rc_step`)**: Exact RC step response at one time constant
 //!    $t = \tau = R C = 1\text{ ms}$, $v_C(\tau) = V(1 - e^{-1}) = 3.160603\text{ V}$.
 //! 6. **Electrical / AC (`el_rlc_ac`)**: Minimum input impedance magnitude of a series RLC filter
@@ -28,15 +32,29 @@
 //!    $B_z(0) = \left(\frac{4}{5}\right)^{3/2}\frac{\mu_0 N I}{R} = 2.24794\times 10^{-3}\text{ T}$.
 //! 9. **Thermal / 3D FE (`thermal`)**: Steady 1D heat conduction across a slab (Tetra 4_P),
 //!    $T_{\text{hot}} = T_0 + \frac{q L}{k} = 400.0\text{ K}$.
-//! 10. **Gas / Acoustics (`gas_muffler_tl`)**: Expansion-chamber peak plane-wave transmission loss,
-//!     $\text{TL}_{\max} = 10\log_{10}\!\left(1 + \frac{1}{4}\left(m - \frac{1}{m}\right)^2\right)
+//! 10. **Gas / Acoustics (`gas_muffler_tl`, lossless)**: Expansion-chamber peak plane-wave
+//!     transmission loss, $\text{TL}_{\max} = 10\log_{10}\!\left(1 + \frac{1}{4}\left(m - \frac{1}{m}\right)^2\right)
 //!     = 13.1709\text{ dB}$ for area ratio $m = (0.12 / 0.04)^2 = 9$.
 //! 11. **Acoustics / WBM (`wbm_pulsating_sphere`)**: Exact monopole acoustic sound power radiated
-//!     by a pulsating sphere of radius $a$ and surface velocity amplitude $v$ at mid-sweep
-//!     frequency $f$, $W(f) = \frac{1}{2}\rho_0 c_0 (4\pi a^2) v^2 \frac{(k a)^2}{1 + (k a)^2}$.
+//!     by a pulsating sphere of radius $a$ and surface velocity amplitude $v$ across the frequency
+//!     band, $W(f) = \frac{1}{2}\rho_0 c_0 (4\pi a^2) v^2 \frac{(k a)^2}{1 + (k a)^2}$.
 //! 12. **Refrigeration (`ref_co2_heat_pump`, case 2 = 90 bar)**: First-law loop energy balance of a
 //!     transcritical R-744 heat pump,
 //!     $Q_{\text{gas cooler}} = Q_{\text{evaporator}} + (1 - f_{\text{loss}})\, P_{\text{shaft}}$.
+//! 13. **Structural Post**: ASME BPVC Sec. VIII Div. 2 SCL membrane ($P_m$), bending ($P_b$), and
+//!     quadratic peak ($F$) stress linearization.
+//! 14. **Psychoacoustics**: ISO 532-1:2017 Zwicker free-field loudness for a 1 kHz 60 dB SPL tone
+//!     (4.00 sone reference).
+//! 15. **Chemistry**: Cantera ROP identity, H2/O2 CVODES sensitivity, and stoichiometric CH4/air
+//!     steady finite-rate PSR ($\tau = 50\text{ ms}$) with HP equilibrium bound, enthalpy
+//!     conservation, and species balance residual.
+//! 16. **Electronics**: JEDEC JESD51-14 2-resistor compact thermal package (`th_delphi`) vs exact
+//!     steady junction temperature.
+//! 17. **Composites**: NAFEMS R0031 `[0/90/0]` Classical Laminate Theory `D11`, `D22`, `D66`, and
+//!     `B = 0` symmetry check.
+//! 18. **Explicit**: Symplectic Leapfrog undamped harmonic oscillator period and bounded energy.
+//! 19. **CAD + Materials**: Embedded B-rep prism mass and principal inertias (`Ixx`, `Iyy`, `Izz`)
+//!     with Al 6061-T6 density.
 
 use crate::geom::{GeomOp, ParamNum};
 use crate::mag::MU0;
@@ -59,7 +77,7 @@ pub struct BenchmarkSpec {
     pub title: &'static str,
     pub quantity: &'static str,
     pub unit: &'static str,
-    /// Pass/fail relative error threshold [%].
+    /// Criterion relative error threshold [%].
     pub tol_pct: f64,
     /// Human-readable governing formula / reference description.
     pub formula: &'static str,
@@ -130,8 +148,8 @@ pub enum BenchStatus {
 impl BenchStatus {
     pub fn label(self) -> &'static str {
         match self {
-            BenchStatus::Pass => "PASS",
-            BenchStatus::Fail => "FAIL",
+            BenchStatus::Pass => "MEETS",
+            BenchStatus::Fail => "OUTSIDE",
             BenchStatus::Skipped => "SKIP",
             BenchStatus::Error => "ERROR",
             BenchStatus::Timeout => "TIMEOUT",
@@ -259,11 +277,19 @@ fn kind_num(p: &Project, kind: &str, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn build_demo(id: &str) -> Result<Project, String> {
+    crate::demos::demos()
+        .into_iter()
+        .find(|d| d.id == id)
+        .map(|d| (d.build)())
+        .ok_or_else(|| format!("built-in demo '{id}' not found"))
+}
+
 // -------------------------------------------------------------------------------------------------
-// 12 verified benchmark evaluators
+// 19 verified benchmark evaluators
 // -------------------------------------------------------------------------------------------------
 
-/// 1. CSG bracket static equilibrium reaction resultant |R| = sqrt(500^2 + 2000^2) N.
+/// 1. CSG bracket static equilibrium reaction vector (-500, 0, +2000) N and |R| = sqrt(500^2 + 2000^2) N.
 fn eval_csg_bracket(p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
     let support_name = p
         .components
@@ -273,6 +299,15 @@ fn eval_csg_bracket(p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
         .unwrap_or("Support1");
     let measured = channel_last(r, support_name, "reaction |F|")?;
     let reference = 500.0_f64.hypot(2000.0);
+    let fx = channel_last(r, support_name, "reaction Fx")?;
+    let fy = channel_last(r, support_name, "reaction Fy")?;
+    let fz = channel_last(r, support_name, "reaction Fz")?;
+    let vec_tol = 1e-5 * reference;
+    if (fx - (-500.0)).abs() > vec_tol || fy.abs() > vec_tol || (fz - 2000.0).abs() > vec_tol {
+        return Err(format!(
+            "reaction vector ({fx:.4}, {fy:.4}, {fz:.4}) N deviates from (-500, 0, +2000) N by > {vec_tol:.4} N"
+        ));
+    }
     Ok((measured, reference))
 }
 
@@ -305,34 +340,78 @@ fn eval_cantilever_modal(_p: &Project, r: &CaseResult) -> Result<(f64, f64), Str
     Ok((measured, reference))
 }
 
-/// 4. Spring-mass damped oscillation period (case 0: m = 10 kg, k = 2000 N/m, c = 20 N*s/m).
-fn eval_spring_mass_period(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
-    let z = channel_slice(r, "Mass", "position z")?;
-    let pts: Vec<(f64, f64)> = r
-        .time
+/// 4. Spring-mass damped oscillation period across all 3 stiffness cases (m = 10 kg, c = 20 N*s/m,
+///    k = 2000 / 5000 / 15000 N/m), subtracting exact static equilibrium z_eq = -l0 + m*g_z/k and
+///    measuring same-direction crossings.
+fn eval_spring_mass_period() -> Result<(f64, f64), String> {
+    let p = build_demo("spring_mass_cases")?;
+    let m = comp_num(&p, "Mass", "mass", 10.0);
+    let l0 = comp_num(&p, "Suspension", "l0", 0.5);
+    let g_z = p.study.gravity[2];
+    let k_vals = p
+        .cases
+        .params
         .iter()
-        .copied()
-        .zip(z.iter().copied())
-        .filter(|(t, v)| *t > 0.6 && v.is_finite())
-        .collect();
-    if pts.len() < 10 {
-        return Err("insufficient free-oscillation samples for t > 0.6 s".into());
+        .find(|cp| cp.name == "k")
+        .map(|cp| cp.values.clone())
+        .unwrap_or_else(|| vec![2000.0, 5000.0, 15000.0]);
+    let c_vals = p
+        .cases
+        .params
+        .iter()
+        .find(|cp| cp.name == "c")
+        .map(|cp| cp.values.clone())
+        .unwrap_or_else(|| vec![20.0; k_vals.len()]);
+    if k_vals.len() < 3 {
+        return Err(format!("expected 3 spring_mass_cases stiffness cases, found {}", k_vals.len()));
     }
-    let mean = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
-    let crossings: Vec<f64> = pts
-        .windows(2)
-        .filter(|w| (w[0].1 - mean) * (w[1].1 - mean) < 0.0)
-        .map(|w| w[0].0 + (w[1].0 - w[0].0) * (mean - w[0].1) / (w[1].1 - w[0].1))
-        .collect();
-    if crossings.len() < 3 {
-        return Err(format!("too few mean crossings ({})", crossings.len()));
+
+    let mut case0_pair: Option<(f64, f64)> = None;
+    for (ci, &k) in k_vals.iter().enumerate() {
+        let c = c_vals.get(ci).copied().unwrap_or(20.0);
+        let (res, timed_out) = run_with_timeout(&p, ci, 15.0);
+        if timed_out {
+            return Err(format!("spring_mass_cases case {ci} (k = {k} N/m) timed out"));
+        }
+        if let Some(e) = res.error {
+            return Err(format!("spring_mass_cases case {ci} failed: {e}"));
+        }
+        let z = channel_slice(&res, "Mass", "position z")?;
+        let pts: Vec<(f64, f64)> = res
+            .time
+            .iter()
+            .copied()
+            .zip(z.iter().copied())
+            .filter(|(t, v)| *t > 0.6 && v.is_finite())
+            .collect();
+        if pts.len() < 10 {
+            return Err(format!("case {ci}: insufficient free-oscillation samples for t > 0.6 s"));
+        }
+        let z_eq = -l0 + m * g_z / k;
+        // Same-direction (upward) crossings of exact static equilibrium z_eq eliminate mean bias.
+        let crossings: Vec<f64> = pts
+            .windows(2)
+            .filter(|w| (w[0].1 - z_eq) < 0.0 && (w[1].1 - z_eq) >= 0.0 && (w[1].1 - w[0].1) > 1e-12)
+            .map(|w| w[0].0 + (w[1].0 - w[0].0) * (z_eq - w[0].1) / (w[1].1 - w[0].1))
+            .collect();
+        if crossings.len() < 3 {
+            return Err(format!("case {ci} (k = {k}): too few upward z_eq crossings ({})", crossings.len()));
+        }
+        let measured = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
+        let wn = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        let reference = 2.0 * PI / (wn * (1.0 - zeta * zeta).sqrt());
+        let rel_err_pct = (measured - reference).abs() / reference * 100.0;
+        if rel_err_pct > 0.5 {
+            return Err(format!(
+                "case {ci} (k = {k} N/m): period {measured:.6} s vs exact {reference:.6} s (err {rel_err_pct:.4}% > 0.5%)"
+            ));
+        }
+        if ci == 0 {
+            case0_pair = Some((measured, reference));
+        }
     }
-    let measured = 2.0 * (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
-    let (m, k, c) = (10.0_f64, 2000.0_f64, 20.0_f64);
-    let wn = (k / m).sqrt();
-    let zeta = c / (2.0 * (k * m).sqrt());
-    let reference = 2.0 * PI / (wn * (1.0 - zeta * zeta).sqrt());
-    Ok((measured, reference))
+    case0_pair.ok_or_else(|| "missing case 0 result for spring_mass_cases".to_string())
 }
 
 /// 5. RC step response voltage at t = tau = RC = 1 ms: v_C(tau) = 5*(1 - e^-1).
@@ -344,23 +423,38 @@ fn eval_rc_step(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
     Ok((measured, reference))
 }
 
-/// 6. Series RLC AC sweep: minimum input impedance |Z| at resonance equals R = 10 Ohm.
-fn eval_rlc_ac_zmin(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
+/// 6. Series RLC AC sweep: minimum input impedance |Z| at resonance equals R = 10 Ohm and occurs
+///    within one frequency grid bin of f_0 = 1 / (2*pi*sqrt(L*C)).
+fn eval_rlc_ac_zmin(p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
     let sp = r
         .spectra
         .iter()
         .find(|s| s.comp == "Zin" && s.name == "|Z|")
         .ok_or_else(|| "spectrum 'Zin | |Z|' not found".to_string())?;
-    let measured = sp
+    if sp.freq.is_empty() || sp.freq.len() != sp.data.len() {
+        return Err("spectrum 'Zin | |Z|' has mismatched or empty frequency/data arrays".into());
+    }
+    let (min_idx, measured) = sp
         .data
         .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f64::INFINITY, f64::min);
-    if !measured.is_finite() {
-        return Err("no finite impedance samples in 'Zin | |Z|'".into());
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, &v)| (i, v))
+        .ok_or_else(|| "no finite impedance samples in 'Zin | |Z|'".to_string())?;
+    let r_val = comp_num(p, "R1", "r", 10.0);
+    let l_val = comp_num(p, "L1", "l", 1e-3);
+    let c_val = comp_num(p, "C1", "c", 1e-5);
+    let f0 = 1.0 / (2.0 * PI * (l_val * c_val).sqrt());
+    let f_lo = if min_idx > 0 { sp.freq[min_idx - 1] } else { sp.freq[0] };
+    let f_hi = if min_idx + 1 < sp.freq.len() { sp.freq[min_idx + 1] } else { sp.freq[min_idx] };
+    if !(f0 >= f_lo && f0 <= f_hi) {
+        return Err(format!(
+            "RLC resonant minimum at {:.2} Hz is more than one grid bin from f_0 = {f0:.2} Hz (bin [{f_lo:.2}, {f_hi:.2}] Hz)",
+            sp.freq[min_idx]
+        ));
     }
-    Ok((measured, 10.0))
+    Ok((measured, r_val))
 }
 
 /// 7. Nonlinear saturable M19 C-core equilibrium flux density B_c solving Ampere's law.
@@ -397,8 +491,23 @@ fn eval_thermal_1d(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
     Ok((measured, reference))
 }
 
-/// 10. Expansion chamber muffler first-passband peak transmission loss (m = 9 -> 13.1709 dB).
-fn eval_gas_muffler_tl(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
+/// 10. Lossless expansion chamber muffler first-passband peak transmission loss (m = 9 -> 13.1709 dB).
+///     Disables viscothermal wall losses on pipes and chamber so the benchmark verifies the exact
+///     lossless plane-wave transfer-matrix formula TL_max = 10*log10(1 + 0.25*(m - 1/m)^2).
+fn eval_gas_muffler_tl() -> Result<(f64, f64), String> {
+    let mut p = build_demo("gas_muffler_tl")?;
+    for c in &mut p.components {
+        if matches!(c.kind.as_str(), "gas_pipe" | "gas_muffler") {
+            c.params.insert("losses".into(), Value::Bool(false));
+        }
+    }
+    let (r, timed_out) = run_with_timeout(&p, 0, 15.0);
+    if timed_out {
+        return Err("gas_muffler_tl lossless run timed out".into());
+    }
+    if let Some(e) = r.error {
+        return Err(e);
+    }
     let sp = r
         .spectra
         .iter()
@@ -419,7 +528,8 @@ fn eval_gas_muffler_tl(_p: &Project, r: &CaseResult) -> Result<(f64, f64), Strin
     Ok((measured, reference))
 }
 
-/// 11. Pulsating sphere acoustic radiated sound power (WBM exact monopole radiation resistance).
+/// 11. Pulsating sphere acoustic radiated sound power (WBM exact monopole radiation resistance
+///     verified across all frequencies in the sweep band).
 fn eval_wbm_pulsating_sphere(p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
     let sp = r
         .spectra
@@ -428,12 +538,6 @@ fn eval_wbm_pulsating_sphere(p: &Project, r: &CaseResult) -> Result<(f64, f64), 
         .ok_or_else(|| "spectrum 'radiated power' not found".to_string())?;
     if sp.freq.is_empty() || sp.data.len() != sp.freq.len() {
         return Err("radiated power spectrum is empty".into());
-    }
-    let idx = sp.freq.len() / 2;
-    let freq = sp.freq[idx];
-    let measured = sp.data[idx];
-    if !measured.is_finite() {
-        return Err(format!("non-finite radiated power at {freq} Hz"));
     }
     let c0 = kind_num(p, "ac_domain", "c", 340.0);
     let rho0 = kind_num(p, "ac_domain", "rho", 1.225);
@@ -451,8 +555,27 @@ fn eval_wbm_pulsating_sphere(p: &Project, r: &CaseResult) -> Result<(f64, f64), 
             })
         })
         .unwrap_or(0.2);
-    let ka = 2.0 * PI * freq / c0 * a;
-    let reference = 0.5 * rho0 * c0 * 4.0 * PI * a * a * v * v * (ka * ka) / (1.0 + ka * ka);
+    let exact_at = |freq: f64| -> f64 {
+        let ka = 2.0 * PI * freq / c0 * a;
+        0.5 * rho0 * c0 * 4.0 * PI * a * a * v * v * (ka * ka) / (1.0 + ka * ka)
+    };
+    for (&freq, &got) in sp.freq.iter().zip(sp.data.iter()) {
+        if !got.is_finite() {
+            return Err(format!("non-finite radiated power at {freq} Hz"));
+        }
+        let exact = exact_at(freq);
+        let rel_err = (got - exact).abs() / exact.max(1e-30);
+        if rel_err > 1e-6 {
+            return Err(format!(
+                "radiated power at {freq:.1} Hz: {got:.6e} W vs exact {exact:.6e} W (rel err {:.3e} > 1e-6)",
+                rel_err
+            ));
+        }
+    }
+    let idx = sp.freq.len() / 2;
+    let freq = sp.freq[idx];
+    let measured = sp.data[idx];
+    let reference = exact_at(freq);
     Ok((measured, reference))
 }
 
@@ -477,9 +600,23 @@ fn eval_asme_sec_viii() -> Result<(f64, f64), String> {
         let sxx = 100.0e6 + 200.0e6 * xi + 50.0e6 * (xi * xi - 1.0 / 3.0);
         [sxx, 0.0, 0.0, 0.0, 0.0, 0.0]
     })?;
-    let measured_pb = res.bending.von_mises;
-    let reference_pb = 200.0e6;
-    Ok((measured_pb, reference_pb))
+    let ref_pm = 100.0e6_f64;
+    let ref_pb = 200.0e6_f64;
+    let ref_peak = 50.0e6_f64 * (2.0 / 3.0);
+    if (res.membrane.von_mises - ref_pm).abs() / ref_pm > 1e-8 {
+        return Err(format!(
+            "ASME membrane stress Pm = {:.6e} Pa vs exact {ref_pm:.6e} Pa",
+            res.membrane.von_mises
+        ));
+    }
+    for (side, peak) in [("start", res.peak_start.von_mises), ("end", res.peak_end.von_mises)] {
+        if (peak - ref_peak).abs() / ref_peak > 1e-8 {
+            return Err(format!(
+                "ASME peak stress F ({side}) = {peak:.6e} Pa vs exact {ref_peak:.6e} Pa"
+            ));
+        }
+    }
+    Ok((res.bending.von_mises, ref_pb))
 }
 
 /// 14. ISO 532-1:2017 Zwicker free-field loudness on 1 kHz pure tone @ 60 dB SPL (4.00 sone reference).
@@ -495,7 +632,9 @@ fn eval_iso532_1_loudness() -> Result<(f64, f64), String> {
     Ok((out.loudness_sone, 4.0))
 }
 
-/// 15. Cantera v3.2 kinetics: H2/O2 CVODES sensitivity ranks H + O2 <=> O + OH #1 and steady CH4/air PSR reaches burning branch.
+/// 15. Cantera v3.2 kinetics: H2/O2 CVODES sensitivity ranks H + O2 <=> O + OH #1 and steady CH4/air
+///     PSR (tau = 50 ms) satisfies HP equilibrium bound, adiabatic enthalpy conservation, and steady
+///     species balance residual.
 fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
     let gas = crate::chem::KineticsGas::new("h2o2.yaml", "")?;
     let names = gas.species_names();
@@ -545,7 +684,49 @@ fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
     yg[io2g] = mo / mt;
     yg[in2g] = mn / mt;
     let psr = gri.psr_steady(300.0, 101_325.0, &yg, 0.05, 1e-3, 0.0)?;
-    Ok((psr.t_out, 2225.0))
+
+    // Exact HP equilibrium upper bound (infinite residence time adiabatic flame temperature ~2225.5 K).
+    let ct_eq = crate::gas::cantera::Gas::new("gri30.yaml", "")?;
+    let (t_eq, _) = ct_eq.equilibrate("HP", 300.0, 101_325.0, &yg)?;
+    if !(psr.t_out < t_eq && t_eq - psr.t_out < 60.0) {
+        return Err(format!(
+            "PSR T_out = {:.2} K violates burning-branch physical bound below HP equilibrium T_eq = {t_eq:.2} K",
+            psr.t_out
+        ));
+    }
+
+    // Adiabatic first-law enthalpy conservation: h(T_out, p, Y_out) == h(T_in, p, Y_in).
+    let h_in = gri.props(300.0, 101_325.0, &yg)?.h;
+    let h_out = gri.props(psr.t_out, 101_325.0, &psr.y_out)?.h;
+    let h_rel_err = (h_out - h_in).abs() / 2.8e6;
+    if h_rel_err >= 1e-4 {
+        return Err(format!(
+            "adiabatic PSR enthalpy balance error {h_rel_err:.3e} >= 1e-4 (h_in={h_in:.1}, h_out={h_out:.1} J/kg)"
+        ));
+    }
+
+    // Steady species mass balance residual: mdot*(Y_k - Y_{k,in}) == V * W_k * omega_k.
+    let mech = crate::gas::thermo::load("gri30.yaml", "")?;
+    let rop_psr = gri.rop(psr.t_out, 101_325.0, &psr.y_out)?;
+    let mut max_sp_res = 0.0_f64;
+    for (k, sp_name) in gn.iter().enumerate() {
+        let Some(mi) = mech.index(sp_name) else {
+            return Err(format!("GRI-3.0 species '{sp_name}' missing from thermo mechanism"));
+        };
+        let mw = mech.species[mi].w;
+        let lhs = psr.mdot * (psr.y_out[k] - yg[k]);
+        let rhs = psr.volume * mw * rop_psr.net_production_rates[k];
+        let res_k = (lhs - rhs).abs() / psr.mdot.max(1e-30);
+        max_sp_res = max_sp_res.max(res_k);
+    }
+    if max_sp_res >= 1e-4 {
+        return Err(format!(
+            "steady PSR species balance max residual {max_sp_res:.3e} >= 1e-4"
+        ));
+    }
+
+    // Exact finite-rate GRI-3.0 steady PSR temperature at tau = 50 ms, stoichiometric CH4/air, 300 K, 1 atm.
+    Ok((psr.t_out, 2194.14))
 }
 
 /// 16. JEDEC JESD51-14 2-Resistor (`th_delphi`) compact package network vs exact analytic T_J.
@@ -589,7 +770,7 @@ fn eval_jedec_2r_delphi() -> Result<(f64, f64), String> {
     Ok((measured, t_ref))
 }
 
-/// 17. NAFEMS R0031 [0/90/0] laminated strip CLT bending stiffness D11.
+/// 17. NAFEMS R0031 [0/90/0] laminated strip CLT bending stiffnesses D11, D22, D66 and B == 0.
 fn eval_nafems_r0031_clt() -> Result<(f64, f64), String> {
     let mat = crate::comp::PlyMaterial::nafems_r0031();
     let layup = crate::comp::LaminateLayup {
@@ -606,11 +787,30 @@ fn eval_nafems_r0031_clt() -> Result<(f64, f64), String> {
     let delta = 1.0 - 0.4 * nu21;
     let q11 = 100.0e9 / delta;
     let q22 = 5.0e9 / delta;
+    let q66 = 3.0e9;
     let d11_exact = (0.248e-9 * q11 + 0.002e-9 * q22) / 3.0;
+    let d22_exact = (0.248e-9 * q22 + 0.002e-9 * q11) / 3.0;
+    let d66_exact = 0.250e-9 * q66 / 3.0;
+    if (abd.d[1][1] - d22_exact).abs() / d22_exact > 1e-8 {
+        return Err(format!("CLT D22 = {:.8e} vs exact {d22_exact:.8e} N*m", abd.d[1][1]));
+    }
+    if (abd.d[2][2] - d66_exact).abs() / d66_exact > 1e-8 {
+        return Err(format!("CLT D66 = {:.8e} vs exact {d66_exact:.8e} N*m", abd.d[2][2]));
+    }
+    let b_max = abd
+        .b
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if b_max > 1e-12 {
+        return Err(format!("symmetric [0/90/0] layup has non-zero coupling max|B| = {b_max:.3e} N"));
+    }
     Ok((abd.d[0][0], d11_exact))
 }
 
-/// 18. Explicit Leapfrog timestepper: undamped harmonic oscillator period T = 2*pi*sqrt(m/k).
+/// 18. Explicit Leapfrog timestepper: undamped harmonic oscillator period T = 2*pi*sqrt(m/k) and
+///     bounded symplectic mechanical energy drift < 1e-4.
 fn eval_leapfrog_explicit() -> Result<(f64, f64), String> {
     let mut proj = Project::default();
     proj.study.kind = crate::model::StudyKind::Transient;
@@ -649,6 +849,16 @@ fn eval_leapfrog_explicit() -> Result<(f64, f64), String> {
         return Err(e);
     }
     let x = channel_slice(&res, "Mass", "position x")?;
+    let vx = channel_slice(&res, "Mass", "velocity x")?;
+    let e0 = 0.5 * 100.0 * 0.1 * 0.1;
+    let max_drift = x
+        .iter()
+        .zip(vx.iter())
+        .map(|(&xi, &vi)| ((0.5 * 1.0 * vi * vi + 0.5 * 100.0 * xi * xi) - e0).abs() / e0)
+        .fold(0.0_f64, f64::max);
+    if max_drift >= 1e-4 {
+        return Err(format!("Leapfrog relative energy drift {max_drift:.3e} >= 1e-4"));
+    }
     let crossings: Vec<f64> = res
         .time
         .iter()
@@ -667,7 +877,7 @@ fn eval_leapfrog_explicit() -> Result<(f64, f64), String> {
     Ok((measured, reference))
 }
 
-/// 19. CAD & Unified Materials: LM sketch + extruded prism + Al 6061-T6 exact Izz = m*(w^2 + d^2)/12.
+/// 19. CAD & Unified Materials: B-rep box + Al 6061-T6 mass and principal inertias Ixx, Iyy, Izz.
 fn eval_cad_e9_al6061_inertia() -> Result<(f64, f64), String> {
     let mat = crate::materials::find_builtin_material("al_6061_t6").ok_or("al_6061_t6 missing")?;
     let rho = mat.resolve(&crate::materials::MaterialState::default(), &[]).rho;
@@ -689,8 +899,26 @@ fn eval_cad_e9_al6061_inertia() -> Result<(f64, f64), String> {
     )?;
     let bodies = host.bodies_si();
     let b = bodies.first().ok_or_else(|| "the CAD engine produced no body".to_string())?;
+    let mass = b.volume_m3 * rho;
+    let ref_mass = rho * w * d * h;
+    let ixx = b.inertia_unit_m5[0] * rho;
+    let iyy = b.inertia_unit_m5[1] * rho;
     let izz = b.inertia_unit_m5[2] * rho;
-    let ref_izz = (rho * w * d * h) * (w * w + d * d) / 12.0;
+    let ref_ixx = ref_mass * (d * d + h * h) / 12.0;
+    let ref_iyy = ref_mass * (w * w + h * h) / 12.0;
+    let ref_izz = ref_mass * (w * w + d * d) / 12.0;
+    for (label, got, exact) in [("mass", mass, ref_mass), ("Ixx", ixx, ref_ixx), ("Iyy", iyy, ref_iyy)] {
+        if (got - exact).abs() / exact > 1e-6 {
+            return Err(format!("Al 6061-T6 box {label} = {got:.8e} vs exact {exact:.8e}"));
+        }
+    }
+    let off_diag = b.inertia_unit_m5[3..6]
+        .iter()
+        .map(|v| (v * rho).abs())
+        .fold(0.0_f64, f64::max);
+    if off_diag > 1e-10 * ref_izz {
+        return Err(format!("axis-aligned box has non-zero product of inertia {off_diag:.3e} kg*m^2"));
+    }
     Ok((izz, ref_izz))
 }
 
@@ -703,8 +931,8 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "CSG bracket static equilibrium",
         quantity: "Support1 | reaction |F|",
         unit: "N",
-        tol_pct: 0.1,
-        formula: "sqrt(500^2 + 2000^2) = 2061.5528 N",
+        tol_pct: 1e-4,
+        formula: "R=(-500,0,+2000) N, |R|=2061.5528 N",
         needs_cantera: false,
         eval: eval_csg_bracket,
         standalone: None,
@@ -742,14 +970,14 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "Mechanics",
         demo_id: "spring_mass_cases",
         case_idx: 0,
-        title: "Damped spring-mass oscillation period",
+        title: "Damped spring-mass oscillation period (all 3 cases)",
         quantity: "Mass | position z (period, t > 0.6 s)",
         unit: "s",
-        tol_pct: 2.0,
+        tol_pct: 0.5,
         formula: "2*pi/(omega_n*sqrt(1 - zeta^2))",
         needs_cantera: false,
-        eval: eval_spring_mass_period,
-        standalone: None,
+        eval: eval_noop,
+        standalone: Some(eval_spring_mass_period),
     },
     BenchmarkSpec {
         id: "circuit_rc_step_tau",
@@ -773,7 +1001,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Series RLC AC resonant impedance",
         quantity: "min(Zin | |Z|)",
         unit: "Ohm",
-        tol_pct: 1.0,
+        tol_pct: 0.1,
         formula: "|Z(f0)| = R = 10.0 Ohm",
         needs_cantera: false,
         eval: eval_rlc_ac_zmin,
@@ -815,7 +1043,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "1D steady heat conduction (Tetra 4_P)",
         quantity: "Slab | hot temperature mean",
         unit: "K",
-        tol_pct: 0.2,
+        tol_pct: 1e-4,
         formula: "T0 + q*L/k = 400.0 K",
         needs_cantera: false,
         eval: eval_thermal_1d,
@@ -826,14 +1054,14 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "Gas / Acoustics",
         demo_id: "gas_muffler_tl",
         case_idx: 0,
-        title: "Expansion chamber muffler peak TL",
+        title: "Expansion chamber muffler peak TL (lossless)",
         quantity: "max(Source | transmission loss, f <= 450 Hz)",
         unit: "dB",
-        tol_pct: 5.0,
-        formula: "10*log10(1 + 0.25*(m - 1/m)^2) = 13.17 dB",
+        tol_pct: 0.1,
+        formula: "10*log10(1 + 0.25*(m - 1/m)^2) = 13.1709 dB",
         needs_cantera: false,
-        eval: eval_gas_muffler_tl,
-        standalone: None,
+        eval: eval_noop,
+        standalone: Some(eval_gas_muffler_tl),
     },
     BenchmarkSpec {
         id: "wbm_pulsating_sphere",
@@ -841,9 +1069,9 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         demo_id: "wbm_pulsating_sphere",
         case_idx: 0,
         title: "Pulsating sphere radiated sound power",
-        quantity: "radiated power (mid-sweep)",
+        quantity: "radiated power (full sweep)",
         unit: "W",
-        tol_pct: 2.0,
+        tol_pct: 1e-4,
         formula: "0.5*rho*c*(4*pi*a^2)*v^2*(ka)^2/(1+(ka)^2)",
         needs_cantera: false,
         eval: eval_wbm_pulsating_sphere,
@@ -868,10 +1096,10 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "Structural Post",
         demo_id: "",
         case_idx: 0,
-        title: "ASME Sec. VIII stress linearization (Pb)",
+        title: "ASME Sec. VIII stress linearization (Pm, Pb, F)",
         quantity: "bending.von_mises",
         unit: "Pa",
-        tol_pct: 0.1,
+        tol_pct: 1e-6,
         formula: "6/t^2 * int(sigma(x)*x dx) = 200 MPa",
         needs_cantera: false,
         eval: eval_noop,
@@ -899,8 +1127,8 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Cantera ROP, sensitivity & CH4 PSR",
         quantity: "T_psr (stoich CH4/air, tau=50 ms)",
         unit: "K",
-        tol_pct: 1.5,
-        formula: "GRI-3.0 adiabatic burning branch ~2225 K",
+        tol_pct: 0.2,
+        formula: "GRI-3.0 finite-rate PSR (tau=50 ms) = 2194.14 K (< T_eq)",
         needs_cantera: true,
         eval: eval_noop,
         standalone: Some(eval_cantera_g6_kinetics),
@@ -913,7 +1141,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "JEDEC JESD51-14 2-Resistor (th_delphi)",
         quantity: "Pkg | temperature (steady T_J)",
         unit: "K",
-        tol_pct: 1.0,
+        tol_pct: 0.01,
         formula: "(P + Tc/Rjc + Tb/Rjb)/(1/Rjc + 1/Rjb)",
         needs_cantera: false,
         eval: eval_noop,
@@ -924,10 +1152,10 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "Composites",
         demo_id: "",
         case_idx: 0,
-        title: "NAFEMS R0031 [0/90/0] CLT bending D11",
+        title: "NAFEMS R0031 [0/90/0] CLT bending D11/D22/D66",
         quantity: "ABD.D[0][0]",
         unit: "N*m",
-        tol_pct: 0.1,
+        tol_pct: 1e-6,
         formula: "sum Q_bar_11 * (z_k^3 - z_{k-1}^3)/3",
         needs_cantera: false,
         eval: eval_noop,
@@ -941,7 +1169,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Chrono Leapfrog explicit oscillator period",
         quantity: "Mass | position x period",
         unit: "s",
-        tol_pct: 1.0,
+        tol_pct: 0.01,
         formula: "2*pi*sqrt(m/k) = 0.628319 s",
         needs_cantera: false,
         eval: eval_noop,
@@ -952,10 +1180,10 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "CAD + Materials",
         demo_id: "",
         case_idx: 0,
-        title: "Embedded B-rep CAD + Al 6061-T6 Izz",
+        title: "Embedded B-rep CAD + Al 6061-T6 inertia",
         quantity: "BodyTessSi.inertia_unit_m5[2] * rho",
         unit: "kg*m^2",
-        tol_pct: 1.0,
+        tol_pct: 1e-4,
         formula: "m * (w^2 + d^2) / 12",
         needs_cantera: false,
         eval: eval_noop,
@@ -963,7 +1191,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
     },
 ];
 
-/// Returns all 12 built-in V&V benchmark specifications.
+/// Returns all 19 built-in V&V benchmark specifications.
 pub fn benchmarks() -> &'static [BenchmarkSpec] {
     BENCHMARKS
 }
@@ -1178,22 +1406,34 @@ fn md_escape(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
+fn fmt_tol_pct(tol_pct: f64) -> String {
+    if tol_pct < 0.01 {
+        format!("{tol_pct:.1e}%")
+    } else {
+        format!("{tol_pct:.2}%")
+    }
+}
+
 /// Renders the list of benchmark specifications as a terminal table.
 pub fn format_list_text(specs: &[&BenchmarkSpec]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "OpenMultiPhysics V&V Scorecard Benchmarks ({} total):\n", specs.len());
     let _ = writeln!(
         out,
-        "{:<24} {:<16} {:<22} {:>6}  {}",
+        "{:<24} {:<16} {:<22} {:>8}  {}",
         "ID", "Domain", "Demo", "Tol%", "Analytic / Reference"
     );
-    let _ = writeln!(out, "{}", "-".repeat(104));
+    let _ = writeln!(out, "{}", "-".repeat(106));
     for s in specs {
         let ct = if s.needs_cantera { " [Cantera]" } else { "" };
         let _ = writeln!(
             out,
-            "{:<24} {:<16} {:<22} {:>5.2}%  {}{ct}",
-            s.id, s.domain, s.demo_id, s.tol_pct, s.formula
+            "{:<24} {:<16} {:<22} {:>8}  {}{ct}",
+            s.id,
+            s.domain,
+            s.demo_id,
+            fmt_tol_pct(s.tol_pct),
+            s.formula
         );
     }
     out
@@ -1208,12 +1448,12 @@ pub fn format_list_markdown(specs: &[&BenchmarkSpec]) -> String {
     for s in specs {
         let _ = writeln!(
             out,
-            "| `{}` | {} | `{}` | {} | {:.2}% | {} |",
+            "| `{}` | {} | `{}` | {} | {} | {} |",
             md_escape(s.id),
             md_escape(s.domain),
             md_escape(s.demo_id),
             md_escape(s.quantity),
-            s.tol_pct,
+            fmt_tol_pct(s.tol_pct),
             md_escape(s.formula)
         );
     }
@@ -1233,15 +1473,15 @@ pub fn format_text(report: &ScorecardReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  Result: {}/{} passed, {} failed, {} skipped ({:.2} s total)\n",
+        "  Result: {}/{} meets criterion, {} outside, {} skipped ({:.2} s total)\n",
         report.passed, report.total, report.failed, report.skipped, report.total_wall_time_s
     );
     let _ = writeln!(
         out,
-        "{:<6} {:<16} {:<22} {:>12} {:>12} {:<5} {:>8} {:>7} {:>6}",
+        "{:<7} {:<16} {:<22} {:>12} {:>12} {:<5} {:>8} {:>8} {:>6}",
         "Status", "Domain", "Demo", "Measured", "Reference", "Unit", "Err%", "Tol%", "Wall"
     );
-    let _ = writeln!(out, "{}", "-".repeat(104));
+    let _ = writeln!(out, "{}", "-".repeat(106));
     for o in &report.outcomes {
         let m = o.measured.map(fmt_num).unwrap_or_else(|| "-".into());
         let r = o.reference.map(fmt_num).unwrap_or_else(|| "-".into());
@@ -1251,7 +1491,7 @@ pub fn format_text(report: &ScorecardReport) -> String {
             .unwrap_or_else(|| "-".into());
         let _ = writeln!(
             out,
-            "{:<6} {:<16} {:<22} {:>12} {:>12} {:<5} {:>8} {:>6.2}% {:>5.2}s",
+            "{:<7} {:<16} {:<22} {:>12} {:>12} {:<5} {:>8} {:>8} {:>5.2}s",
             o.status.label(),
             o.domain,
             o.demo_id,
@@ -1259,11 +1499,11 @@ pub fn format_text(report: &ScorecardReport) -> String {
             r,
             o.unit,
             e,
-            o.tol_pct,
+            fmt_tol_pct(o.tol_pct),
             o.wall_time_s
         );
         if let Some(d) = &o.detail {
-            let _ = writeln!(out, "       note: {d}");
+            let _ = writeln!(out, "        note: {d}");
         }
     }
     let _ = writeln!(out, "\n{}", crate::attest::DISCLAIMER);
@@ -1283,7 +1523,7 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
     );
     let _ = writeln!(
         out,
-        "- **Summary:** **{}/{} passed**, {} failed, {} skipped in **{:.2} s**\n",
+        "- **Summary:** **{}/{} meets criterion**, {} outside, {} skipped in **{:.2} s**\n",
         report.passed, report.total, report.failed, report.skipped, report.total_wall_time_s
     );
     let _ = writeln!(
@@ -1300,7 +1540,7 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
             .unwrap_or_else(|| "-".into());
         let _ = writeln!(
             out,
-            "| **{}** | {} | {} (`{}`) | {} | {} | {} | {} | {:.2}% | {:.2} |",
+            "| **{}** | {} | {} (`{}`) | {} | {} | {} | {} | {} | {:.2} |",
             o.status.label(),
             md_escape(&o.domain),
             md_escape(&o.title),
@@ -1309,7 +1549,7 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
             r,
             md_escape(&o.unit),
             e,
-            o.tol_pct,
+            fmt_tol_pct(o.tol_pct),
             o.wall_time_s
         );
     }
@@ -1339,7 +1579,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scorecard_has_twelve_valid_builtin_demos() {
+    fn scorecard_has_all_valid_builtin_demos() {
         let specs = benchmarks();
         assert_eq!(specs.len(), 19);
         let all_demos = crate::demos::demos();
@@ -1413,8 +1653,8 @@ mod tests {
             }],
         };
         assert!(rep.all_passed());
-        assert!(format_text(&rep).contains("PASS"));
-        assert!(format_markdown(&rep).contains("| **PASS** |"));
+        assert!(format_text(&rep).contains("MEETS"));
+        assert!(format_markdown(&rep).contains("| **MEETS** |"));
         assert!(format_markdown(&rep).contains("not a regulatory certification"));
         assert!(format_text(&rep).contains("Professional Engineer (PE) sign-off"));
         let j = serde_json::to_string_pretty(&rep).expect("json");

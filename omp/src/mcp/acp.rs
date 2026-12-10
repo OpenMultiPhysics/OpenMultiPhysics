@@ -23,14 +23,15 @@ use super::config::{self, AcpAgent, AcpCfg, AcpOption, Settings};
 use super::llm::{Event, ToolCall, Turn};
 use super::setup;
 use super::summary::clip;
+use super::trace::{self, AgentTrace, PlanStatus, PlanStep, TraceStatus, TraceStepKind};
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const CANCELLED: &str = "cancelled";
 /// The name of the MCP server in the agent's session (tool names carry it).
@@ -203,6 +204,12 @@ struct Run<'a> {
     wake: &'a dyn Fn(),
     /// message text received and not yet shown
     text: String,
+    /// thought text accumulated since the last reasoning trace entry
+    thought: String,
+    /// assistant reply text accumulated across this prompt turn for trace final summary
+    reply_text: String,
+    /// active durable trace ID for this prompt turn (if any)
+    trace_id: Option<String>,
     tools: HashMap<String, Tool>,
     status: &'static str,
 }
@@ -229,9 +236,31 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Flushes accumulated agent thought chunks into the active trace as a reasoning step.
+    fn flush_thought(&mut self) {
+        let raw = std::mem::take(&mut self.thought);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(tid) = self.trace_id.as_deref() {
+            let detail = clip(trimmed, 2000);
+            let _ = trace::update_trace(tid, |t| {
+                t.add_step(TraceStepKind::Reasoning, "Agent reasoning", detail, None, None, None, None, None);
+            });
+        }
+    }
+
     /// Shows the text received so far as an assistant turn (with `calls` as its tool calls).
     fn flush(&mut self, calls: Vec<ToolCall>) {
+        self.flush_thought();
         let text = std::mem::take(&mut self.text).trim().to_string();
+        if !text.is_empty() {
+            if !self.reply_text.is_empty() {
+                self.reply_text.push('\n');
+            }
+            self.reply_text.push_str(&text);
+        }
         if !text.is_empty() || !calls.is_empty() {
             self.emit(Event::Turn(Turn::Assistant { text, calls, blocks: vec![] }));
         }
@@ -256,7 +285,36 @@ impl<'a> Run<'a> {
                 }
                 self.status("writing…");
             }
-            Some("agent_thought_chunk") => self.status("thinking…"),
+            Some("agent_thought_chunk") => {
+                if let Some(t) = u["content"]["text"].as_str()
+                    && self.thought.len() < 4000
+                {
+                    self.thought.push_str(t);
+                }
+                self.status("thinking…");
+            }
+            Some("plan") => {
+                let steps: Vec<PlanStep> = u["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| {
+                        let title = e["content"].as_str().or_else(|| e["title"].as_str())?.trim();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let status = e["status"].as_str().map(PlanStatus::parse).unwrap_or(PlanStatus::Pending);
+                        let note = e["note"].as_str().map(str::trim).unwrap_or("").to_string();
+                        Some(PlanStep { title: title.to_string(), status, note })
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    self.emit(Event::Plan(steps.clone()));
+                    if let Some(tid) = self.trace_id.as_deref() {
+                        let _ = trace::update_trace(tid, |t| t.set_plan(steps));
+                    }
+                }
+            }
             Some("tool_call") | Some("tool_call_update") => {
                 let Some(id) = u["toolCallId"].as_str() else { return };
                 let t = self.tools.entry(id.to_string()).or_insert_with(|| Tool { name: String::new(), args: json!({}), ident: String::new(), shown: false, done: false });
@@ -307,19 +365,36 @@ impl<'a> Run<'a> {
             ident += " ";
             ident += &t.ident;
         }
-        let allowed = ident.to_lowercase().contains(MCP_NAME) || reads_attachment(&params["toolCall"]);
+        let allowed = ident.to_lowercase().contains(MCP_NAME)
+            || is_mcp_wrapper_for(&params["toolCall"], MCP_NAME)
+            || reads_attachment(&params["toolCall"]);
         let options = params["options"].as_array().cloned().unwrap_or_default();
         let pick = |kinds: &[&str]| kinds.iter().find_map(|k| options.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str().map(str::to_string));
         let chosen = if allowed { pick(&["allow_once", "allow_always"]) } else { pick(&["reject_once", "reject_always"]) };
         if !allowed {
             let title = params["toolCall"]["title"].as_str().or_else(|| self.tools.get(id).map(|t| t.name.as_str())).unwrap_or("a tool").to_string();
-            self.emit(Event::Turn(Turn::Note(format!("blocked: the agent asked to use {title}; only OpenMultiPhysics tools are allowed here"))));
+            let note = format!("blocked: the agent asked to use {title}; only OpenMultiPhysics tools are allowed here");
+            if let Some(tid) = self.trace_id.as_deref() {
+                let n = note.clone();
+                let _ = trace::update_trace(tid, |t| {
+                    t.add_step(TraceStepKind::Note, "Blocked non-OMP tool", n, None, None, Some(false), None, None);
+                });
+            }
+            self.emit(Event::Turn(Turn::Note(note)));
         }
         Ok(match chosen {
             Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o}}),
             None => json!({"outcome": {"outcome": "cancelled"}}),
         })
     }
+}
+
+/// Whether a generic MCP-call wrapper targets `server` (e.g. `call_mcp_tool` with `ServerName`).
+fn is_mcp_wrapper_for(call: &Json, server: &str) -> bool {
+    ["ServerName", "serverName", "server_name"]
+        .iter()
+        .filter_map(|k| call["rawInput"][*k].as_str())
+        .any(|s| s.eq_ignore_ascii_case(server))
 }
 
 /// A permission request to read only files of [`attach_dir`] (the files attached to a message).
@@ -463,6 +538,45 @@ fn rpc_message(e: &Json) -> String {
     match e["data"].as_str().or_else(|| e["data"]["details"].as_str()) {
         Some(d) if !d.is_empty() => format!("{m}: {d}"),
         _ => m.to_string(),
+    }
+}
+
+/// Runs `omp-mcp --version` once per binary build before ACP `session/new`, so OS first-launch
+/// verification and dynamic library loading finish before the ACP server's MCP preload deadline.
+fn prewarm_mcp_exe(exe: &str, cancel: &AtomicBool) {
+    static WARMED: OnceLock<Mutex<Option<(String, Option<SystemTime>)>>> = OnceLock::new();
+    let mtime = std::fs::metadata(exe).and_then(|m| m.modified()).ok();
+    let key = (exe.to_string(), mtime);
+    let slot = WARMED.get_or_init(|| Mutex::new(None));
+    if slot.lock().ok().is_some_and(|g| g.as_ref() == Some(&key)) {
+        return;
+    }
+    let Some(path) = config::find_exe(exe) else { return };
+    let Ok(mut cmd) = config::command(&path, &["--version".to_string()]) else { return };
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return };
+    let start = Instant::now();
+    let mut finished = false;
+    while start.elapsed() < Duration::from_secs(20) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                finished = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break,
+        }
+    }
+    if !finished {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else if let Ok(mut g) = slot.lock() {
+        *g = Some(key);
     }
 }
 
@@ -610,10 +724,12 @@ impl Conn {
         c.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
         c.embedded_ok = r["agentCapabilities"]["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
         c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+        let mcp_exe = setup::mcp_exe();
+        prewarm_mcp_exe(&mcp_exe, cancel);
         let params = json!({
             "cwd": config::config_dir().join("acp").display().to_string(),
             // OMP_APP_PID: omp-mcp ends itself when this app is gone, even if the agent outlives it
-            "mcpServers": [{"name": MCP_NAME, "command": setup::mcp_exe(), "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}, {"name": "OMP_APP_PID", "value": std::process::id().to_string()}]}],
+            "mcpServers": [{"name": MCP_NAME, "command": mcp_exe, "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}, {"name": "OMP_APP_PID", "value": std::process::id().to_string()}]}],
         });
         let mut r = c.call("session/new", params.clone(), run, cancel, Some(Duration::from_secs(60)));
         // not signed in yet: let the agent use an account login it already has
@@ -736,7 +852,7 @@ fn model_option(models: &Json) -> Option<AcpOption> {
 pub fn connect(settings: &Settings, slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
     let cfg = &settings.acp;
     let key = cfg.process_key();
-    let mut run = Run { tx, wake, text: String::new(), tools: HashMap::new(), status: "" };
+    let mut run = Run { tx, wake, text: String::new(), thought: String::new(), reply_text: String::new(), trace_id: None, tools: HashMap::new(), status: "" };
     let conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
     let opened = match conn {
         Some(c) => Ok(c),
@@ -779,12 +895,59 @@ fn transcript(history: &[Turn]) -> String {
 }
 
 /// One user message through the agent. `history` ends with the message; everything new is
-/// reported through `tx` and `wake`.
-pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
+/// reported through `tx` and `wake`. `trace_id`, when given, resumes recording into an existing
+/// durable agent trace.
+pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn(), trace_id: Option<String>) {
     let cfg = &settings.acp;
     let Some(Turn::User { text: user, attachments }) = history.last() else { return };
     let key = cfg.process_key();
-    let mut run = Run { tx, wake, text: String::new(), tools: HashMap::new(), status: "" };
+
+    let provider_label = format!("ACP ({})", cfg.agent.label());
+    let dir = trace::traces_dir();
+    let tid = match trace_id.filter(|id| trace::load_trace(&dir, id).is_ok()) {
+        Some(existing_id) => {
+            let user_owned = user.clone();
+            let _ = trace::update_trace(&existing_id, |t| {
+                t.status = TraceStatus::Active;
+                let clipped_prompt = clip(user_owned.trim(), 2000);
+                let has_activity = t.steps.iter().any(|s| matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run));
+                let has_other_prompt = t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
+                if !clipped_prompt.is_empty() && (has_activity || has_other_prompt) {
+                    t.add_step(TraceStepKind::Prompt, "Follow-up prompt", clipped_prompt, None, None, None, None, None);
+                }
+            });
+            existing_id
+        }
+        None => {
+            let t = AgentTrace::new(user, &provider_label, None);
+            let id = t.id.clone();
+            let _ = trace::save_trace(&dir, &t);
+            id
+        }
+    };
+
+    let mut run = Run {
+        tx,
+        wake,
+        text: String::new(),
+        thought: String::new(),
+        reply_text: String::new(),
+        trace_id: Some(tid.clone()),
+        tools: HashMap::new(),
+        status: "",
+    };
+    run.emit(Event::Trace(tid.clone()));
+
+    let tx_plan = Mutex::new(tx.clone());
+    let _global_guard = trace::enter_global_trace(
+        tid.clone(),
+        Some(Arc::new(move |steps| {
+            if let Ok(sender) = tx_plan.lock() {
+                let _ = sender.send(Event::Plan(steps));
+            }
+        })),
+    );
+
     // the agent of the conversation so far, unless the settings changed
     let mut conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
     let mut reused = conn.is_some();
@@ -794,7 +957,13 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
             None => match Conn::open(cfg, key.clone(), &mut run, cancel) {
                 Ok(c) => c,
                 Err(e) => {
-                    if e != CANCELLED {
+                    if e == CANCELLED {
+                        let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
+                    } else {
+                        let _ = trace::update_trace(&tid, |t| {
+                            t.record_problem("acp_error", None, clip(&e, 160), clip(&e, 600));
+                            t.finish(TraceStatus::Failed, Some(&e));
+                        });
                         run.emit(Event::Failed(e));
                     }
                     return;
@@ -809,10 +978,16 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
                 continue;
             }
             Err(p) => {
-                if let Err(e) = c.finish(p, cfg)
-                    && e != CANCELLED
-                {
-                    run.emit(Event::Failed(e));
+                if let Err(e) = c.finish(p, cfg) {
+                    if e == CANCELLED {
+                        let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
+                    } else {
+                        let _ = trace::update_trace(&tid, |t| {
+                            t.record_problem("acp_error", None, clip(&e, 160), clip(&e, 600));
+                            t.finish(TraceStatus::Failed, Some(&e));
+                        });
+                        run.emit(Event::Failed(e));
+                    }
                 }
                 return;
             }
@@ -833,7 +1008,13 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
         let sid = c.session_id.clone();
         let blocks = match prompt_blocks(attachments, c.image_ok, c.embedded_ok, prompt) {
             Ok(b) => b,
-            Err(e) => return run.emit(Event::Failed(e)),
+            Err(e) => {
+                let _ = trace::update_trace(&tid, |t| {
+                    t.record_problem("acp_error", None, clip(&e, 160), clip(&e, 600));
+                    t.finish(TraceStatus::Failed, Some(&e));
+                });
+                return run.emit(Event::Failed(e));
+            }
         };
         let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": blocks}), &mut run, cancel, None);
         let outcome = match r {
@@ -861,15 +1042,33 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
                 }
             }
         };
+        run.flush_thought();
         // the process keeps the conversation: leave it for the next message unless stopped
         let keep = matches!(outcome, Some(Ok(()))) && !cancel.load(Ordering::Relaxed);
         if keep && let Ok(mut g) = slot.lock() {
             *g = Some(c);
         }
+        let final_reply = run.reply_text.trim().to_string();
         match outcome {
-            Some(Ok(())) => run.emit(Event::Done),
-            Some(Err(e)) => run.emit(Event::Failed(e)),
-            None => {}
+            Some(Ok(())) => {
+                let _ = trace::update_trace(&tid, |t| {
+                    if !final_reply.is_empty() {
+                        t.add_step(TraceStepKind::AssistantReply, "Assistant reply", clip(&final_reply, 2000), None, None, Some(true), None, None);
+                    }
+                    t.finish(TraceStatus::Completed, if final_reply.is_empty() { None } else { Some(&final_reply) });
+                });
+                run.emit(Event::Done);
+            }
+            Some(Err(e)) => {
+                let _ = trace::update_trace(&tid, |t| {
+                    t.record_problem("acp_error", None, clip(&e, 160), clip(&e, 600));
+                    t.finish(TraceStatus::Failed, Some(&e));
+                });
+                run.emit(Event::Failed(e));
+            }
+            None => {
+                let _ = trace::update_trace(&tid, |t| t.finish(TraceStatus::Stopped, None));
+            }
         }
         return;
     }

@@ -45,7 +45,7 @@ pub fn has_contact(c: &Component) -> bool {
         Some(Value::Choice(s)) => s.clone(),
         _ => String::new(),
     };
-    matches!(c.kind.as_str(), "floor" | "conveyor" | "particle_cloud" | "granular" | "peri_solid" | "feeder")
+    matches!(c.kind.as_str(), "floor" | "heightfield" | "conveyor" | "particle_cloud" | "granular" | "peri_solid" | "feeder")
         || (c.kind == "body" && matches!(c.params.get("collide"), Some(Value::Bool(true))))
         || (matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid") && !choice("contact").is_empty() && choice("contact") != "None")
         || crate::vehicle::is_vehicle(&c.kind)
@@ -60,6 +60,15 @@ impl RunScope {
                 s.circuit = true;
             } else if k.starts_with("mag_") {
                 s.magnetic = true;
+            } else if crate::electrochem::comps::is_echem(k)
+                || crate::mhd::comps::is_mhd(k)
+                || crate::pde::rf_topopt_comps::is_rf_topopt(k)
+                || crate::topopt::comps::is_topopt_comp(k)
+                || crate::soft::cavity_link::is_soft(k)
+            {
+                // Self-contained vertical study components carry their own sweep/time parameters
+                // and do not require Chrono mechanics settings in Run Setup.
+                s.chem = true;
             } else if crate::thermal_net::is_thermal(k) {
                 s.thermal = true;
             } else if crate::gas::is_gas(k) {

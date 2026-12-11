@@ -233,11 +233,14 @@ impl App {
     }
 
     fn poll_run(&mut self) {
-        if let Some(r) = &mut self.run {
+        let Some(id) = self.run.as_mut().map(|r| {
             r.poll_in_flight = true;
-            let url = self.url(&format!("/runs/{}", net::encode(&r.id)));
-            net::get(url, self.json_sink(Msg::Status));
-        }
+            r.id.clone()
+        }) else {
+            return;
+        };
+        let url = self.url(&format!("/runs/{}", net::encode(&id)));
+        net::get(url, self.json_sink(Msg::Status));
     }
 
     fn load_results(&mut self) {

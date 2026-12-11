@@ -507,17 +507,19 @@ jobs:
           PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
           [ -n "$PKG" ] || { echo "::error::no package folder in dist/"; exit 1; }
           EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
-          export OMP_RENDER_ALLOW_CPU_ADAPTER=1
           case "$RUNNER_OS" in
             Linux)
               ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)"
               [ -n "$ICD" ] || { echo "::error::lavapipe ICD (lvp_icd*.json) not found"; ls /usr/share/vulkan/icd.d/ || true; exit 1; }
               echo "lavapipe ICD: $ICD"
               export VK_DRIVER_FILES="$ICD" VK_ICD_FILENAMES="$ICD"
+              export OMP_RENDER_ALLOW_CPU_ADAPTER=1
               export OMP_RENDERER=vulkan OMP_REQUIRE_RENDER_GPU=1 ;;
             Windows)
-              export OMP_RENDERER=dx12 OMP_REQUIRE_RENDER_GPU=1 ;;
+              # Windows Server 2025 WARP software DX12 stalls on ray-query path tracing; run render-caps + CPU raster
+              export OMP_RENDERER=dx12 ;;
             macOS)
+              export OMP_RENDER_ALLOW_CPU_ADAPTER=1
               export OMP_RENDERER=metal ;;
           esac
           bash scripts/ci_render_smoke.sh "$PKG/omp-cli$EXE" render-smoke

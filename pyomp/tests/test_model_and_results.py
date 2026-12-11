@@ -51,7 +51,10 @@ def test_run_gives_numpy_results_matching_the_step_response(po):
 
 def test_channel_lookup_by_part_of_the_name(po):
     res = make(po).run(timeout_s=120)
-    assert np.array_equal(res["Plant | temperature"], res["plant | temp"])
+    assert np.array_equal(res["Ambient | heat flow out"], res["heat flow out"])
+    assert np.array_equal(res["Plant | temperature"], res["plant | temperature"])
+    with pytest.raises(KeyError):
+        res["plant | temp"]  # ambiguous: Plant | temperature and Plant | temperature (°C)
     with pytest.raises(KeyError):
         res["no such channel"]
 

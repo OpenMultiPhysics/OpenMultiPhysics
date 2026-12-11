@@ -1,263 +1,425 @@
-<p align="left">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="omp/assets/logo-wordmark-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="omp/assets/logo-wordmark-light.svg">
-    <img alt="OpenMultiPhysics" src="omp/assets/logo-wordmark-light.svg" height="72">
+    <img alt="OpenMultiPhysics" src="omp/assets/logo-wordmark-light.svg" height="84">
   </picture>
 </p>
 
-OpenMultiPhysics is a desktop application for building, solving and post-processing
-multibody and multiphysics models. You place components on a 2D **model map** — rigid bodies,
-finite element parts, joints, springs, motors, power-train shafts, loads and supports,
-vehicles, acoustic domains, electrical circuits (power converters, electric drives, compact transistors, analog/mixed-signal & digital ICs), magnetic networks and finite-element domains, lumped
-thermal networks, gas dynamics and combustion networks (engine cylinders, intake and exhaust
-systems, mufflers, gas turbines, detonation engines), refrigeration and heat pump cycles with real refrigerants, CFD flow domains with immersed bodies and propellers — wire them together, and run a study. All structural and multibody physics is
-computed by [Project Chrono](https://projectchrono.org); steady-state acoustics is computed by
-the wave based method (WBM) crate in this repository; circuits, drives and heat networks are
-solved by a pure-Rust engine co-simulated with Chrono; magnetics (0D reluctance networks and 2D/3D FEM) by a pure-Rust solver using `faer` sparse direct algebra; gas dynamics, engines and exhaust
-acoustics by a pure-Rust finite-volume network with chemistry, thermodynamics and transport from
-[Cantera](https://cantera.org); vapor-compression refrigeration cycles by a dynamic finite-volume solver (and a quasi-steady cycle solver) on Cantera's real-fluid equations of state; 2D / 3D fluid flow by the pure-Rust lattice Boltzmann engine
-[`omp-lbm`](lbm/PROTOCOL.md) on the GPU (CubeCL `wgpu` on Metal/Vulkan/DX12 and optional CUDA driver runtime), co-simulated with the mechanics and heat transfer.
+<h3 align="center">Open-Source, GPU-Accelerated Multiphysics &amp; System Simulation for Engineers, Researchers, and AI Agents</h3>
 
-It is written in Rust (egui GUI, headless CLI, MCP server) on top of a thin C++ bridge to
-Chrono, can be driven by a language model (built-in assistant or any MCP client), and is
-packaged as self-contained archives for Linux, Windows and macOS.
+<p align="center">
+  <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat" height="20"></a>
+  <img alt="Platforms: Linux | macOS | Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat" height="20">
+  <a href="BENCHMARKS.md"><img alt="Open V&amp;V Scorecard: 19/19 Meets Criterion" src="https://img.shields.io/badge/Open%20V%26V%20Scorecard-19%2F19%20meets%20criterion-brightgreen?style=flat" height="20"></a>
+  <img alt="Components: 357" src="https://img.shields.io/badge/components-357-teal?style=flat" height="20">
+  <img alt="Examples: 628" src="https://img.shields.io/badge/examples-628%20built--in-orange?style=flat" height="20">
+  <img alt="MCP Tools: 129" src="https://img.shields.io/badge/AI%20%2F%20MCP%20tools-129-purple?style=flat" height="20">
+</p>
 
-## What it does
+<p align="center">
+  <a href="#flagship-multiphysics-gallery">Demos</a> •
+  <a href="#physics-domains--solver-methods">Solvers</a> •
+  <a href="#why-openmultiphysics-in-20262027">2026/2027 Highlights</a> •
+  <a href="#application-areas">Applications</a> •
+  <a href="#open-vv-accuracy--performance-scorecard">Scorecard</a> •
+  <a href="#documentation--physics-guides">Physics Docs</a> •
+  <a href="#building-from-source">Build Instructions</a> •
+  <a href="#contributing">Contributing</a> •
+  <a href="BIBLIOGRAPHY.md">Bibliography</a>
+</p>
 
-| Area | Highlights |
+---
+
+**OpenMultiPhysics** unifies 0D/1D system modeling and 2D/3D continuum physics inside one fast, self-contained Rust desktop application, headless CLI, Python SDK (`pyomp`), web portal, and MCP server. Built from the ground up to be **multi-platform and hardware-agnostic**, it runs natively on **Linux, macOS (Apple Silicon), and Windows** across **Apple Metal, Vulkan, DirectX 12, and optional CUDA GPUs** alongside multi-core CPUs (Apple Accelerate, Intel oneMKL, pure-Rust `faer` &amp; Rayon) — avoiding OS, cloud, and GPU vendor lock-in while delivering workstation-class performance across laptops, desktops, and compute nodes.
+
+Designed as an **AI-native modeling environment**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **129 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
+
+---
+
+## Flagship Multiphysics Gallery
+
+Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --run --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software:
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/cfd_drone.gif" alt="5-Domain Electric Quadcopter Take-Off" width="100%"><br>
+      <strong>5-Domain Electric Quadcopter Take-Off</strong> (<code>cfd_drone</code>)<br>
+      <sub>GPU LBM 3D rotor airflow volume + PMSM drives + ESCs + battery thermal + aeroacoustics</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/aeroelastic_wing_flutter.gif" alt="3D Aeroelastic Wing Flutter FSI" width="100%"><br>
+      <strong>3D Aeroelastic Flexible Wing Flutter</strong> (<code>aeroelastic_wing_flutter_vg</code>)<br>
+      <sub>Two-way GPU LBM airflow volume + Reissner shell FEA fluid–structure interaction</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/ev_battery_crush.gif" alt="EV Battery Pole-Impact Crush to Thermal Runaway" width="100%"><br>
+      <strong>EV Battery Pole-Impact Crush &amp; Runaway</strong> (<code>ev_battery_pole_impact_crush</code>)<br>
+      <sub>3D elastoplastic indentation &rarr; internal short &rarr; 4-stage Arrhenius thermal runaway &amp; venting</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/mpm_excavation.gif" alt="GPU MLS-MPM Granular Soil Excavation" width="100%"><br>
+      <strong>GPU MLS-MPM Granular Soil Excavation</strong> (<code>mpm_bucket_mesh_excavation</code>)<br>
+      <sub>Cross-vendor GPU Drucker–Prager continuum sand two-way coupled to curved blade mesh</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/vbd_cloth_drape.gif" alt="GPU Vertex Block Descent Cloth Drape" width="100%"><br>
+      <strong>GPU Vertex Block Descent (VBD) Contact</strong> (<code>vbd_cloth_drape_contact</code>)<br>
+      <sub>Atomic-free graph-colored nonlinear cloth draping &amp; unilateral friction (1.26 s on Metal)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/humanoid_leg_codesign.gif" alt="Humanoid 3-DOF Actuator Co-Design" width="100%"><br>
+      <strong>Humanoid 3-DOF Actuator Co-Design</strong> (<code>humanoid_leg_actuator_codesign</code>)<br>
+      <sub>FOC PMSM electric drives, rolling bearings, IMU feedback &amp; electro-thermal co-design</sub>
+    </td>
+  </tr>
+</table>
+
+> Reproduce any animation locally in one command, e.g.:
+> `omp-cli render cfd_drone --run --frames 0:200:4 --preset pt --spp 384 --volume speed --env studio,ground=catcher --video gif --out cfd_drone.png`
+
+---
+
+## Physics Domains &amp; Solver Methods
+
+Every domain below is natively co-simulated on one model map — combining exact analytical/direct linear algebra, GPU-accelerated continuum kernels, and adaptive multi-rate time integration:
+
+| Physics Domain | Supported Solver Methods | Accuracy, Speed &amp; Engineering Highlights |
+|---|---|---|
+| **Multibody, Contact, Vehicles &amp; Robotics** | Project Chrono (Euler implicit, HHT, Newmark, symplectic Leapfrog, SMC/NSC contact, **Chrono::Multicore** OpenMP), hydroelastic SDF pressure-patch contact, Featherstone 6D RNEA/CRBA/ABA + analytical derivatives, spatial tendons | Double-precision Bullet collision; **0.003%** ISO thread axial load error, **< 0.01%** capstan tension error, **9.94&times;10⁻⁹ m** IK tracking; automatic multi-core scaling for large granular &amp; vehicle models; **60 Hz** interactive real-time mode &amp; bit-exact parallel `pyomp.VecEnv` RL |
+| **Structural FEA, Composites &amp; Fracture** | Chrono::FEA (Euler/Timoshenko/IGA/ANCF beams &amp; shells, corotational/ANCF bricks, tets), peridynamics, Craig–Bampton/Herting reduction, pure-Rust 2D/3D `solid_*` (mortar contact, CZM, J-integral, CLT composites, Johnson–Cook, Nitinol SMA), Apple Accelerate / Intel oneMKL Pardiso / `faer` + AMG / `wgpu` GPU Krylov | **0.0000%** static equilibrium, Timoshenko deflection, ASME Sec. VIII SCL &amp; NAFEMS R0031 CLT error; **0.1274%** modal bending error; direct sparse solves on Apple Silicon &amp; x86_64 without extra solver licenses |
+| **GPU Lattice Boltzmann CFD (`omp-lbm`)** | Pure-Rust CubeCL (`wgpu` Metal/Vulkan/DX12 + optional CUDA) `D2Q9` / `D3Q19` / `D3Q27` Esoteric Pull in-place LBM (`FP32` / `FP16S`), Smagorinsky–Lilly LES, VOF free surface + Airy/JONSWAP waves, immersed-boundary FSI (staggered &amp; strong Aitken/IQN-ILS), thermal/species/MHD, Lagrangian particles | Memory-bandwidth-optimal shifted `FP16S` halves VRAM &amp; doubles throughput; performance-weighted heterogeneous **multi-GPU** domain decomposition across any vendor's GPUs; coupled directly to Chrono bodies, thermal nets, Cantera exhaust &amp; FW-H aeroacoustics |
+| **GPU MPM &amp; VBD Continua (`omp-mpm`, `omp-vbd`)** | CubeCL GPU + Rayon CPU **MLS-MPM / APIC** (explicit &amp; implicit; Drucker–Prager sand, snow, Neo-Hookean, viscous) and atomic-free graph-colored **Vertex Block Descent (VBD / AVBD)** (cloth, Neo-Hookean tet solids, cables, spatial-hash self-collision &amp; IRLS friction) | **0.43 s** Metal GPU sand slump (`mass_err = 8.38e-8`, CPU/GPU parity `4.85e-7 m`); **1.26 s** Metal GPU nonlinear cloth drape with zero interpenetration; two-way SDF/mesh contact with Chrono rigid bodies |
+| **Lagrangian SPH &amp; 2D FVM Flow** | Pure-Rust multi-core **DFSPH** &amp; **$\delta$-WCSPH** (`sph_*`, Carreau–Yasuda rheology, thermal, surface tension); 2D incompressible **FVM** (`SIMPLEC`/`SIMPLE`/`PISO`, $k\text{-}\omega$ SST, GEKO, RSM, DDES, WALE LES, $S_N$ discrete-ordinates radiation, cavitation, Euler–Euler RPI wall boiling) | Meshless free-surface &amp; violent slosh FSI via SPH plus RANS/LES/two-fluid boiling with discrete-adjoint shape optimization in 2D FVM |
+| **Electrical Circuits, Semiconductors, PCB &amp; Electrochemistry** | Pure-Rust MNA (TR-BDF2 / trapezoidal / BDF2, adaptive LTE, located switching events, Newton step-halving to `1e-15 s`, dense &rarr; `faer` sparse LU), EKV v2.6 MOSFETs, Gummel–Poon BJTs, FOC/V/Hz drives, KiCad/IPC-2581 L0–L3 PCB SI/PI/PDN + AC adjoints, DFN P2D/SPMe batteries &amp; fuel cells | **0.0002%** RC transient &amp; **0.0006%** RLC AC resonance error; sub-10 ms L0 PCB rule/impedance checks to full 2.5D thermal/warpage &amp; AC-adjoint decap optimization; strong electro-thermal-mechanical coupling |
+| **Magnetics, MHD, STOP Optics &amp; RF** | Pure-Rust 0D MMNA reluctance (PCHIP $B(H)$, Steinmetz/iGSE/Bertotti loss, Jiles–Atherton hysteresis), 2D planar/axisymmetric FEM + fixed-topology sliding-band mortar (Arkkio/MST/virtual work), 3D scalar &amp; $H(\mathrm{curl})$ Whitney edge FEM (tree-cotree gauge, Hiptmair–Xu AMS), Hartmann MHD FVM, 3D ray-traced Zernike/MTF STOP, 2D UPML RF | **0.0000%** nonlinear M19 C-core saturation &amp; **0.0029%** 3D Helmholtz FEM accuracy; zero remeshing noise on rotating machines via sliding-band mortar; seamless FE-to-optics STOP athermalization |
+| **Heat Transfer, Radiation, AM &amp; Bioheat** | Implicit multi-rate lumped thermal networks (H211b adaptive step control), BVH ray-cast surface-to-surface gray-diffuse radiation (Oppenheim), 1D Stefan-front PCM &amp; moist air, JEDEC 2R / 7-port DELPHI, 4-stage battery runaway kinetics, induction hardening &amp; LPBF inherent-strain FEM, Pennes bioheat | **0.0000%** 3D FE conduction &amp; JEDEC JESD51-14 error; couples seamlessly across electrical self-heating, FE temperature fields, CFD convective cooling, coolant loops, and gas walls |
+| **Gas Dynamics, Combustion &amp; Propulsion** | Quasi-1D &amp; 2D/3D shock-capturing finite-volume Euler (HLLC/HLLE, MUSCL/Venkatakrishnan, SSP-RK2, double-flux multicomponent contacts), [Cantera](https://cantera.org) v3.2 detailed kinetics / equilibrium / flames / ROS2 stiff ODEs, IC engines, turbo &amp; PD compressors, rocket nozzles | **0.0000%** muffler transmission loss &amp; **0.0124%** Cantera $\text{CH}_4$ PSR accuracy; captures shocks, detonation waves, surge, and detailed chemical kinetics coupled directly to crank mechanics and 3D CFD plumes |
+| **Real-Fluid Refrigeration &amp; Liquid Hydraulics** | Pure-Rust multiparameter **Helmholtz EOS** (13 pure fluids + 4 **GERG-2008** blends) &amp; Cantera cryogens with dynamic/quasi-steady FV loops (AHRI 540, EN 14825 SCOP, frost/defrost); 1D hydraulic damped-Newton networks &amp; **Method of Characteristics (MOC)** water hammer with viscoelastic hoses &amp; Rayleigh–Plesset cavitation | **0.0000%** transcritical $\text{CO}_2$ (90 bar) first-law energy balance; zero C++ CoolProp dependency with millisecond tabulated property lookups; resolves column separation, pressure surges, and thermal transport |
+| **Acoustics, Vibro-Acoustics &amp; Psychoacoustics** | **Wave Based Method (WBM)** Trefftz solver &amp; hybrid FE–WB (`wbm`, Accelerate / oneMKL sparse direct + parallel frequency sweeps), 1D thermoviscous TMM ducts, Rayleigh fluid-loaded radiation, modal-FE `vibroacoustic_cavity`, FW-H Formulation 1A / BPM rotor noise, ISO 532-1 Zwicker loudness, EPNL &amp; KEMAR binaural audio | **0.0000%** pulsating-sphere radiated power error; dramatically fewer DOFs than conventional acoustic FEM at mid/high frequencies; direct playback &amp; WAV synthesis of simulated sound fields |
+| **Embedded B-Rep CAD, Optimization, TopOpt &amp; PINNs** | Embedded NURBS/B-rep CAD (`solidcraft` + `omp-cad` + optional OpenCASCADE), **4-mode Topology Optimization** (MMC/MMV, Level-Set, SIMP/RAMP + Langelaar AM overhang + MMA/GCMMA, TPMS lattices), forward AD (`Dual64`/`DualC64`) &amp; exact discrete adjoints, pure-Rust `MlpPinn` / GP / PCE / Co-Kriging / POD-DMD-OpInf ROMs, BO / CMA-ES / NSGA-II / UQ / EnKF-UKF | **0.0000%** signed-tetrahedron B-rep inertia accuracy; single-factorization exact adjoint sensitivities accelerate high-dimensional inverse design &amp; lights-out parametric CAD rebuilds by orders of magnitude |
+| **Physically Based 3D Rendering** | Native `wgpu` GPU **Raster**, **Enhanced** (ray-traced shadows/AO/reflections + à-trous denoiser), and progressive **Path Traced / Offline** (compute BVH &amp; hardware ray queries, Woodcock volume ray-marching, water/glass refraction, CC0 HDRIs, 16-bit PNG / 32-bit OpenEXR AOVs, GIF/MP4, optional Intel OIDN) | Publication-ready legend-faithful visualizations &amp; animations directly inside the GUI, CLI (`omp-cli render`), and MCP tools — zero external post-rendering pipeline required |
+
+---
+
+## Purpose &amp; Project Goals
+
+Modern products — 800 V electric powertrains, liquid-cooled AI compute pods, eVTOL aircraft, humanoid actuators, 2.5D chiplet packages, and offshore wind turbines — fail at the **interfaces between physics domains**, not inside isolated silos. Traditional CAE stacks split those domains across incompatible tools, proprietary binary formats, and per-core licensing walls that stall rapid iteration and block automated AI design loops.
+
+OpenMultiPhysics is built around five core goals:
+
+1. **True Strong &amp; Modular Multiphysics on One Canvas:** Wire **357 components** across **14 physical interface domains** (Mechanics, Shafts, Vehicles, Acoustics, Electrical, Magnetic, Signal, Heat, Gas, Fluid, Refrigerant, Valvetrain, Liquid, Duct) and **0D/1D/2D/3D** fidelities on one visual model map — backed by [Project Chrono](https://projectchrono.org), [Cantera](https://cantera.org), pure-Rust PDE/circuit/magnetics/EOS solvers, and GPU continuum kernels.
+2. **Vendor-Neutral GPU Acceleration Everywhere:** Run Lattice Boltzmann CFD (`omp-lbm`), Material Point Method (`omp-mpm`), Vertex Block Descent (`omp-vbd`), sparse Krylov linear algebra (`omp::pde::gpu`), and path-traced rendering natively on **Apple Metal, Vulkan, DirectX 12, and optional CUDA** via CubeCL and `wgpu`.
+3. **AI-Native &amp; Differentiable from Day One:** Give engineers and AI agents first-class programmatic control through **129 MCP tools**, built-in ACP agent integration, forward-mode AD &amp; discrete adjoints, pure-Rust PINNs/surrogates, topology optimization, and vectorized Python RL (`pyomp.VecEnv`).
+4. **Clean-Room Open Science &amp; Verifiable Accuracy:** Derive every constitutive law, solver, and correlation from peer-reviewed papers, textbooks, and open standards (documented in [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md)) and verify continuously against closed-form analytical and public benchmark criteria ([`BENCHMARKS.md`](BENCHMARKS.md)).
+5. **Zero Local Gatekeeping (`MIT OR Apache-2.0`):** Keep every physics solver, local CPU core, local GPU, Python binding, FMU export, VTKHDF/OpenUSD pipeline, and MCP server 100% permissive and open source.
+
+---
+
+## Why OpenMultiPhysics in 2026/2027
+
+Designed for the workflows defining next-generation Computer-Aided Engineering:
+
+| Pillar | State-of-the-Art Capabilities in OpenMultiPhysics |
 |---|---|
-| **Model map** | Drag components from a library (0D / 1D / 2D / 3D × rigid bodies, flexible bodies, connections, boundary conditions, analyses, plus a vehicle group). Connect them by dragging between boxes or in **Edit connections** mode (click one component, then another); lines attach to the facing sides of the boxes and interfaces are chosen automatically or in a popup when several fit. A **physics filter** (Acoustics · CFD · Chemistry · Electrical · Fluids & combustion · Magnetics · Mechanics · Thermal) narrows the library tree. Live model check, undo / redo, 3D preview of the assembled model. |
-| **Studies** | **Transient** (Chrono time steppers: Euler implicit, HHT, Newmark), **static** equilibrium (linear / Newton), **modal** analysis (Chrono::Modal, undamped and damped), **steady state (frequency domain)** (linearized Chrono response, circuit AC sweep, time-harmonic MQS magnetics, gas acoustics, WBM), and **DC sweep** (`DcSweep`: 1D linear/log and nested 2D circuit parametric sweeps). Parametric **cases** run in parallel. |
-| **Rigid & multibody** | Bodies from primitives, convex hulls or meshes; all Chrono joints, motors, springs, bushings, gears, belts; SMC or NSC contact; conveyors, particle clouds, granular material. Large contact models run on **Chrono::Multicore** automatically. |
-| **Finite elements** | FE line / shell / solid parts exposing every Chrono::FEA element (Euler, IGA, Timoshenko, ANCF beams and shells, corotational and ANCF bricks, tetrahedra), multiphysics (thermal, thermo-elastic, Neo-Hookean, electrostatics), CSG geometry and CAD / STL / mesh import (with surface patches: B-rep faces, groups or smooth regions that areas and loads can select), graded tetrahedral and uniform hexahedral meshing with boundary-quality checks, connection areas, Craig-Bampton reduction, peridynamics. |
-| **Electrical, transistors & logic** | Pure-Rust MNA circuit engine (TR-BDF2 / trapezoidal / BDF2 / backward Euler, adaptive LTE, located switching events, Newton step-halving down to `1e-15 s`, `dc_op` Gmin/source/pseudo-transient continuation, dense LU switching to `faer` sparse LU at `sparse_threshold`, DC sweep, AC small-signal sweep): passives, saturable inductors and electromechanical solenoids, transformers, controlled sources, Shockley and PWL diodes, power MOSFETs/IGBTs, EKV v2.6 NMOS/PMOS and Gummel–Poon NPN/PNP BJTs (`omp-device/v1` JSON import + optional standalone `scripts/import_tdb.py`), behavioral op-amps, comparators, Schmitt triggers, CMOS/tri-state logic gates, DFF/D-latch, clock/pattern sources, N-bit ADC/DAC, converters, PMSM/induction/DC drives with FOC/V/Hz/DC controllers, batteries, Peltier, PV, thermostats, and voice-coil transducers ([details](omp/README.md#electrical-circuits-power-electronics-and-drives)). |
-| **Magnetics** | Pure-Rust 0D, 2D planar/axisymmetric, and 3D magnetic solver suite (`mag_*`): 0D MMNA reluctance networks (fringing, PCHIP $B(H)$, Steinmetz/iGSE/Bertotti core loss, scalar Jiles–Atherton hysteresis, PM demagnetization), 2D planar $A_z$ and singularity-free axisymmetric $u = r A_\phi$ FEM (`Tri3`/`Tri6`, circular/linear fixed-topology sliding-band mortar, Arkkio/MST/virtual-work torque and force, nodal FE load mapping), and 3D `Tet4`/`Tet10` scalar ($\phi_m/\phi_r$/two-potential + analytic Biot–Savart coils) and `Tet4` $H(\mathrm{curl})$ $\mathbf{A}$–$V$ Whitney edge elements (tree-cotree gauge), coupled to electrical circuits, thermal networks, `ctl_pid`, and Chrono mechanics ([details](omp/README.md#magnetics-mag_)). |
-| **Heat transfer** | Lumped thermal network (thermal masses, conduction, convection, radiation, coolant flow with pump, fixed temperatures, heat sources, exothermic reactions with Arrhenius kinetics, heat pipes with a capillary limit, shaft-driven coolant pumps); electrical components carry a heat interface and heat themselves; heat interfaces wire to painted surfaces of thermal FE parts to couple the network with the finite element temperature field. A cross-domain **PID controller** measures any result channel and drives a heat source, pump speed (through a speed motor on its shaft), fan film coefficient, fixed temperature, electrical source, drive reference, Chrono motor / torque set-point, valve opening or compressor speed (battery cooling, thermoelectric fridge, liquid-cooled power electronics, cruise control). Gas volumes, pipes and engine cylinders have heat interfaces to the same network. |
-| **Vehicles** | 19 predefined Chrono::Vehicle models, JSON vehicles, vehicles assembled from subsystem templates, tracked vehicles, rigid and SCM terrains, drivers and vehicle performance metrics. |
-| **Gas dynamics & combustion** | Cantera mechanisms (thermodynamics, equilibrium, detailed kinetics, flame speeds) or calibrated global chemistry; 0D volumes, plenums and combustors; quasi-1D shock-capturing pipes (tapered, conical, horn, tabulated), mufflers, Helmholtz / quarter-wave resonators; valves, orifices, nozzles with thrust, turbo compressors (surge) and turbines; **engine cylinders** (Wiebe or Cantera kinetics, direct injection, Woschni / Hohenberg) driving Chrono crank shafts or 3D pistons; reactive annuli for rotating detonation engines; exhaust noise at microphones and plane-wave transmission loss in the frequency domain. Stand-alone **chemistry** studies (equilibrium, properties, transport, ignition delay, flame speed) and a reactor time history whose wall can exchange heat with a thermal network, with reaction-path diagrams of the results. |
-| **Refrigeration & heat pumps** | Vapor-compression loops with phase change in R-134a, R-744 (CO2, sub- and transcritical), R-718 (water), R-50 (methane) and the cryogens nitrogen, oxygen and hydrogen, properties tabulated from Cantera's pure-fluid equations of state; compressors (volumetric / isentropic efficiency; speed, thermostat or Chrono-shaft drive), segmented ε-NTU condensers / gas coolers and evaporators (air or water streams in cross / counter / parallel flow, or walls), thermostatic, capillary / orifice and high-pressure control valves, receivers, suction accumulators, internal heat exchangers; subcooling or refrigerant-charge closures; dynamic transients with refrigerant mass and energy storage, pressure drops, pressure equalization and refrigerant migration while a compressor stands (or quasi-steady); coupled to the thermal network (cold rooms, cabinets, cascade exchangers) and to motors; p–h and T–s diagrams. |
-| **CFD (lattice Boltzmann)** | Pure-Rust GPU engine [`omp-lbm`](lbm/PROTOCOL.md) (CubeCL `wgpu` on Metal / Vulkan / DX12 + optional CUDA driver runtime): 2D (`D2Q9`) and 3D (`D3Q19` / `D3Q27`, `FP32` or `FP16S` storage, Smagorinsky–Lilly LES, multi-GPU and intra-GPU sub-domains) fluid domains with far-field / periodic / wall faces, single-phase VOF free surface (`cfd_liquid`), Lagrangian point particles (`cfd_particles`), an optional temperature field with buoyancy or a passive one, and transported gas species; **gas inlets** that feed the exhaust of a gas network (mass, enthalpy, composition conserved) into the box; **immersed bodies** that move with Chrono bodies (fluid force and torque back on them) and exchange heat with the thermal network (convection correlation from the local flow, or the resolved temperature field); **propellers and fans** (actuator disks with blade element theory, or resolved blades) spun by Chrono shafts (aerodynamic torque on the shaft, thrust on the mount, C_T / C_P / figure of merit, tonal rotor noise as the source of a wave based acoustic model); flow probes; domains that follow a flying body; a CFD result view of the flow field. |
-| **Acoustics** | WBM acoustics as an additional analysis: sound radiated by a vibrating rigid body *or flexible FE Solid Part* (from a transient or a frequency-domain study), acoustic models built on the map (fluid domains, obstacles, walls, sources, plane waves, microphone arrays), or any model of the WBM application; CFD rotors act as tonal sources of a wave based model. Hybrid FE–wave based solver with native sparse solvers (Apple Accelerate, Intel oneMKL Pardiso) and parallel frequency sweeps. |
-| **Optimization, surrogates & UQ** | Pure-Rust `omp/src/opt/` subsystem: DOE (`MaximinLhs`, `Sobol`, `Halton`, `Ccd`), `BayesianOpt` (Matérn-5/2 ARD GP), active IPOP-`CmaEs`, `Nsga2`, `Bobyqa`, `NelderMead`, `LbfgsB` (`slsqp_penalty`), `MultiFidelity` (`CoKriging` & surrogate screening), pure-Rust `MlpPinn` / `Rbf` / `Pce` surrogates, forward AD (`Dual64`, `DualC64`) + Tier-A discrete adjoints, and correlated `GaussianCopula` Monte Carlo UQ (Sobol indices, $P_f$, $\beta$, $C_p/C_{pk}$). |
-| **AI assistant & MCP** | A built-in chat **assistant** (signed-in ACP agents — Claude Code, Codex, Antigravity — or Anthropic / OpenAI-compatible APIs including local Ollama / LM Studio) and an **MCP server** (`omp-mcp`) for Claude Desktop, Claude Code, Antigravity, Cursor and other MCP clients: both build, edit, run and inspect models through the same tool layer, working live in the open window with undo. Screenshots and files can be attached to a chat message ([details](omp/README.md#ai-assistant-and-mcp)). |
-| **3D rendering** | Every 3D view has a render preset: Raster, Enhanced (ray-traced shadows, ambient occlusion and reflections, denoised) and Path traced (progressive, with refraction), on the application's own `wgpu` device (Metal, Vulkan, DX12) with a compute-shader BVH tracer and hardware ray queries where the adapter has them. Data-faithful colors that follow the legend, CFD and 3D magnetics volumes, free-surface water, glass, emission and texture materials, HDR environments, shadow catcher. **Render export** and `omp-cli render` write PNG, 16-bit PNG and OpenEXR (with albedo, normal, depth and field-value layers) stills, sequences along orbit, keyframe or follow camera paths, GIF and MP4 videos, with optional Intel Open Image Denoise; `.usda` (OpenUSD) and glTF export for other renderers. See [3D rendering](omp/README.md#3d-rendering). |
-| **Results** | Time histories or FFT plots, frequency-response and acoustic spectra, 3D animation colored by displacement / stress / temperature / named scalar fields, force and moment vectors, mode shapes and operating deflection shapes, 3D pressure-field viewer, engine indicator diagrams (p–V, heat release, IMEP per cycle), reaction-path diagrams, metrics, CSV export, PNG / GIF / MP4 export of animations, models saved together with their results. |
+| **Agentic &amp; AI-Native CAE** | **129 MCP tools** (`omp-mcp`) plus a built-in chat assistant supporting signed-in **ACP coding agents** (Claude Code, Codex, Antigravity) and Anthropic / OpenAI-compatible / local Ollama &amp; LM Studio models — authoring, validating, running, optimizing, and rendering live in the GUI with full undo. |
+| **Cross-Vendor GPU Physics** | Three pure-Rust CubeCL (`wgpu` Metal/Vulkan/DX12 + CUDA) GPU engines: **`omp-lbm`** (D2Q9/D3Q19/D3Q27, FP16S/FP32, LES, VOF free surface, Airy/JONSWAP waves, particles, MHD, weighted multi-GPU), **`omp-mpm`** (explicit/implicit MLS-MPM/APIC sand, snow, soft solids), and **`omp-vbd`** (graph-colored cloth, Neo-Hookean solids, cables, self-collision) — plus `wgpu` GPU CSR SpMV/CG/BiCGStab. |
+| **Differentiable Physics, TopOpt &amp; PINNs** | Forward AD (`Dual64`/`DualC64`) and **exact discrete adjoints** across structural, thermal, Darcy–Brinkman fluid/CHT, nonlinear magnetics, Wirtinger RF/acoustics, and PCB PDN `Z(f)`. **4-mode Topology Optimization** (MMC/MMV, Level-Set, SIMP/RAMP + Langelaar AM overhang + MMA/GCMMA, graded TPMS Gyroid/Schwarz-P lattices). Pure-Rust **`MlpPinn`**, ARD Matérn-5/2 GP, PCE, Co-Kriging, `Mop` surrogate tournament, ONNX NPU export, Bayesian optimization, CMA-ES, NSGA-II, FORM/SORM/Subset reliability, and POD/DMD/OpInf ROMs. |
+| **Embodied AI, Robotics &amp; Real-Time Digital Twins** | Clean-room **Featherstone 6D dynamics** (RNEA/CRBA/ABA) + analytical derivatives, LM &amp; differential IK, Khatib operational-space force/motion control, iLQR &amp; Hermite–Simpson direct collocation, URDF &amp; **MuJoCo MJCF** import, **`ctl_onnx`** neural policy blocks, Rayon-parallel **`pyomp.VecEnv`** (1–256 envs, zero-copy **DLPack** camera/LiDAR tensors), **60 Hz interactive real-time mode**, and **`omp-stream`** (WebSocket / MQTT / Zenoh + online EnKF/LETKF/UKF data assimilation). |
+| **Open Standards, Embedded CAD &amp; Verification** | Embedded parametric B-rep CAD (`solidcraft` + `omp-cad` + optional OpenCASCADE STEP/IGES), bidirectional **OpenUSD (`.usda` + `UsdPhysics`)**, **glTF 2.0 (`.glb`)**, offline WebGL2 HTML, pure-Rust **ParaView VTKHDF 2.1**, **FMI 2.0 &amp; 3.0** co-simulation (`omp-fmu`), **KiCad 7–9 &amp; IPC-2581** PCB import, **ASAM MDF4** DAQ import, sandboxed **WebAssembly (`wasmi`)** user code, and Ed25519 hash-signed **evidence packs (`omp-cli attest`)**. |
+| **Physically Based 3D Path Tracing** | Built-in `wgpu` **Raster**, **Enhanced** (ray-traced shadows, AO &amp; reflections + à-trous denoiser), and **Path Traced / Offline** presets (compute BVH &amp; hardware ray queries) with legend-faithful field colormaps, CFD &amp; 3D magnetics volume ray-marching, water/glass refraction, CC0 HDRIs, 16-bit PNG &amp; 32-bit OpenEXR AOVs, GIF/MP4 export, and optional Intel OIDN. |
 
-## Repository layout
+---
 
-| Path | Contents |
-|---|---|
-| [`omp/`](omp/README.md) | **OpenMultiPhysics** application: GUI (`omp`), CLI (`omp-cli`), MCP server (`omp-mcp`), model, assembly, studies, component library, circuit engine (`src/circuit`), magnetics (`src/mag`), lumped thermal network (`src/thermal_net.rs`), optimization / surrogates / PINNs / UQ (`src/opt`), AI assistant and MCP tool layer (`src/mcp`), examples (`src/demos`, WBM examples in `src/demos/wbm`), the Chrono bridge (`bridge/`, C++), integration tests (`tests/`, one test per file). Full user documentation: [`omp/README.md`](omp/README.md). |
-| [`wbm/`](wbm/README.md) | **WBM acoustics** crate: wave based method solver for 2D / 3D steady-state acoustics (Pluymers 2006, Bergen 2010) with hybrid FE–WB, its own GUI (`wbm`) and CLI (`wbm-cli`), validation tests and models. Documentation: [`wbm/README.md`](wbm/README.md). |
-| `cantera/` | [Cantera](https://github.com/Cantera/cantera) v3.2.0 sources (git submodule), optional chemistry of the gas dynamics network: `scripts/fetch_cantera.sh` downloads the prebuilt conda-forge package into `build/cantera` (used by CI), `scripts/build_cantera.sh` builds these sources there instead. |
-| [`lbm/`](lbm/PROTOCOL.md) | **Lattice Boltzmann CFD engine** (`omp-lbm`, MIT OR Apache-2.0): an independent implementation from the published lattice Boltzmann literature: pure-Rust GPU solver on CubeCL (`wgpu` for Metal/Vulkan/DX12 + optional CUDA driver runtime), supporting `D2Q9` / `D3Q19` / `D3Q27`, `FP32` / `FP16S`, Smagorinsky–Lilly LES, thermal advection–diffusion (`D2Q5` / `D3Q7`), transported species and Arrhenius reactions, moving solids and immersed-boundary coupling, VOF free surface, Lagrangian particles, and multi-GPU / intra-GPU sub-domains. Protocol specification: [`lbm/PROTOCOL.md`](lbm/PROTOCOL.md). |
-| `chrono/` | Project Chrono sources (git submodule, `OpenMultiPhysics/chrono` `develop`), with upstream-targeted physics and solver fixes. Its own CI builds the prebuilt release packages that OpenMultiPhysics consumes. |
-| `solidcraft/` | The embedded parametric CAD engine of the geometry editor: a reduced, modified copy of [SolidCraft](https://github.com/tangency-labs/solidcraft) (git submodule, [`keonjoe/solidcraft-embedded`](https://github.com/keonjoe/solidcraft-embedded)) with its own license files (see [License](#license)). The OpenMultiPhysics editor is based on SolidCraft and is not endorsed by its maintainers. |
-| `scripts/` | `fetch_cantera.sh` (prebuilt Cantera), `build_cantera.sh` (Cantera from source), `build_chrono.sh` (local Chrono build, with the Chrono unit tests unless `OMP_CHRONO_TESTS=OFF`; run them with `ctest --test-dir build/chrono -R <name>`), `fetch_chrono.sh` (prebuilt Chrono packages), `fetch_thrust.sh` (Thrust headers for Chrono::Multicore), `fetch_occt_windows.sh`, `import_tdb.py` (optional standalone stdlib converter from local `transistordatabase` JSON to `omp-device/v1`), `package.sh` (portable archive). |
-| `.github/workflows/` | Cross-platform build and packaging of OpenMultiPhysics. |
-| `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/` | License of OpenMultiPhysics (MIT or Apache 2.0, at your option), copyright notice, acknowledgements of the software it builds on, and their license texts (see [License](#license)). |
+## Application Areas
 
-```
-Rust GUI / CLI (omp)  ──►  model map · run & case setup · results
+OpenMultiPhysics ships with **628 ready-to-run examples** (**32 flagship**, 152 advanced, 316 intermediate, 128 simple) across **47 engineering topics**:
+
+| Industry &amp; Application Area | Coupled Physics &amp; Capabilities | Flagship Examples |
+|---|---|---|
+| **EV Powertrains, 800 V SiC Drives &amp; Battery Safety** | 3D elastoplastic pole crush &rarr; internal short &rarr; 4-stage Arrhenius runaway &amp; venting; DFN P2D/SPMe Li-ion cells; WLTP multi-loop heat-pump thermal management; 800 V SiC IPM drive + 2-stage gearbox NVH + solder/bondwire life; WLTC IPM rotor topology optimization | `ev_battery_pole_impact_crush`, `ev_battery_pack_runaway_propagation`, `sic_edrive_800v_nvh_life`, `ev_multiloop_thermal_wltp`, `topopt_ipm_motor_wltc`, `opt_ev_battery_cold_plate_pareto` |
+| **AI Data Centers, PCB SI/PI &amp; 2.5D Chiplets** | Multi-rack 4&times;120 kW direct-to-chip liquid cooling pods with N+1 CDU failover &amp; heat reuse; JEDEC JESD51-14 2R / 7-port DELPHI thermal models; KiCad 7–9 &amp; IPC-2581 L0–L3 SI/PI/PDN/thermal/warpage with AC-adjoint decap optimization; TSV spreading &amp; CTE warpage | `ai_datacenter_liquid_cooling_pod`, `pcb_chiplet_2p5d_tsv_thermal_warpage`, `pcb_buck_hot_loop_thermal`, `topopt_coldplate_cht` |
+| **Aerospace, eVTOL, Propulsion &amp; Aeroacoustics** | 3D GPU LBM rotor wakes + FW-H Formulation 1A &amp; BPM broadband noise + 14 CFR Part 36 EPNL; 3D LBM + Reissner shell aeroelastic flutter; 3D VOF cryogenic propellant sloshing + PID TVC gimbal; Cantera finite-rate rocket nozzles | `quad_evtol_aero_acoustics_epnl`, `cfd_drone`, `aeroelastic_wing_flutter_vg`, `cryo_slosh_tvc_nozzle_3d`, `rocket_nozzle_gimbal_3d` |
+| **Robotics, Autonomous Systems &amp; Embodied AI** | Humanoid 3-DOF FOC PMSM actuator &amp; bearing thermal co-design; autonomous wheel-loader 3D DEM/MPM excavation with LiDAR/Camera/IMU; hydroelastic thread contact; Euler–Eytelwein spatial tendons; ONNX policy control &amp; vectorized RL (`pyomp.VecEnv`) | `humanoid_leg_actuator_codesign`, `electric_wheel_loader_dig_cycle`, `mpm_bucket_mesh_excavation`, `vbd_cloth_drape_contact`, `robot_quadruped_onnx_policy` |
+| **Clean Energy, Grid SST/BESS &amp; Offshore Wind** | 15 MW floating offshore wind turbine (3D BEM, Chrono::FSI-TDPF waves, ANCF catenary moorings, RDO under wave uncertainty); Kaimal wind + LVRT grid fault + WEC bearing fatigue; 1 MW SiC SST + BESS hum/fault; R-290 &amp; 150 &deg;C steam heat pumps with PCM storage; PbLi MHD fusion blanket CHT | `fowt_15mw_bem_tdpf_moorings`, `wind_gearbox_grid_fault_wec`, `grid_sic_sst_bess_hum_fault`, `r290_monobloc_heat_pump_scop`, `industrial_steam_hp_pcm_tes`, `fusion_pbli_mhd_blanket_cht` |
+| **Photonics (STOP), RF &amp; Generative Structures** | Coupled structural–thermal–optical performance (FE deformation &rarr; 3D ray tracing &rarr; Zernike wavefronts &rarr; FFT PSF/MTF &rarr; adjoint athermalization); 2D UPML RF waveguide &amp; acoustic Wirtinger inverse design; 3D implicit gearbox &amp; graded Gyroid TPMS lattices | `lidar_telescope_stop_athermalization`, `opt_lidar_stop_athermal_adjoint`, `topopt_wave_inverse_design`, `topopt_implicit_gearbox_3d` |
+| **Biomedical Devices &amp; Soft Robotics** | Superelastic Nitinol vascular stent RRF/COF hysteresis &amp; Womersley/Windkessel pulsatile arterial FSI; hyperelastic pneumatic bending actuators; Pennes bioheat / CEM43 thermal dose; stirred bioreactors &amp; microfluidic DEP cell sorting | `nitinol_stent_pulsatile_fsi`, `pneumatic_soft_gripper_bending` |
+| **Vibro-Acoustics, Audio &amp; Automotive NVH** | Hybrid FE–WBM acoustics, 1D thermoviscous duct TMM, Rayleigh fluid-loaded radiation, nonlinear Klippel loudspeakers, ISO 532-1 Zwicker loudness &amp; KEMAR binaural stereo audio synthesis; cross-plane V8 ECU &amp; dual exhaust; vehicle dynamics | `klippel_nonlinear_woofer_binaural`, `gas_engine_v8_ecu`, `nami_scooter` |
+
+---
+
+## Open V&amp;V Accuracy &amp; Performance Scorecard
+
+Run `omp-cli scorecard --md` on any machine to execute the built-in **19-case multi-domain verification suite** against closed-form analytical solutions, conservation laws, and open standards (ASME, ISO, JEDEC, NAFEMS). Full benchmark tables and reproduction commands live in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+### Multi-Domain Scorecard Highlights (**19/19 meets criterion in 3.38 s** on Apple M4 Max)
+
+| Domain | Benchmark (`demo`) | Reference Solution / Open Standard | Relative Error | Wall Time | Status |
+|---|---|---|---:|---:|---|
+| **FEA / Solids** | CSG bracket static equilibrium (`csg_bracket`) | Exact resultant $\|\mathbf{R}\| = 2061.5528\text{ N}$ | **0.0000%** | 2.16 s | Meets criterion |
+| **FEA / Beams** | Timoshenko cantilever deflection (`beams_static`) | Exact shear-flexible beam formula ($\kappa = 5/6$) | **0.0000%** | < 0.01 s | Meets criterion |
+| **Modal** | Cantilever 1st bending mode (`cantilever_modal`) | Euler–Bernoulli eigenvalue ($\beta_1 = 1.875104$) | **0.1274%** | < 0.01 s | Meets criterion |
+| **Electrical** | RC transient &amp; RLC AC resonance (`el_rc_step`, `el_rlc_ac`) | Exact exponential &amp; resonant impedance $\|Z(f_0)\| = R$ | **0.0002% / 0.0006%** | < 0.01 s | Meets criterion |
+| **Magnetics** | M19 C-core saturation &amp; 3D Helmholtz (`mag_c_core_reluctance`, `mag_helmholtz_3d`) | Nonlinear Ampère's law &amp; Biot–Savart centerline $B_z(0)$ | **0.0000% / 0.0029%** | 0.01 / 0.56 s | Meets criterion |
+| **Thermal / Electronics** | 3D FE conduction (`thermal`) &amp; JEDEC JESD51-14 2R (`th_delphi`) | 1D Fourier slab &amp; two-resistor junction temperature | **0.0000%** | 0.02 / < 0.01 s | Meets criterion |
+| **Gas / WBM Acoustics** | Expansion muffler TL (`gas_muffler_tl`) &amp; pulsating sphere (`wbm_pulsating_sphere`) | Plane-wave TL &amp; monopole acoustic power (Pluymers 2006) | **0.0000%** | 0.01 s | Meets criterion |
+| **Refrigeration / Chemistry** | Transcritical $\text{CO}_2$ (`ref_co2_heat_pump`) &amp; Cantera $\text{CH}_4$ PSR | First-law balance (90 bar) &amp; stoichiometric PSR equilibrium | **0.0000% / 0.0124%** | 0.38 / 0.14 s | Meets criterion |
+| **Standards &amp; Post** | ASME Sec. VIII SCL · NAFEMS R0031 CLT · ISO 532-1 Loudness · B-rep Inertia | Open ASME / NAFEMS / ISO / signed-tetrahedron references | **0.0000%** (1.77% ISO 532-1) | < 0.01 s | Meets criterion |
+
+### Verified GPU &amp; Robotics Solver Highlights (Apple M4 Max)
+
+| Engine / Subsystem | Benchmark | Measured Accuracy | Wall Time |
+|---|---|---|---|
+| **GPU MLS-MPM (`omp-mpm`, Metal)** | Drucker–Prager granular sand slump (`mpm_granular_sand_slump`) | `mass_err = 8.38e-8`, CPU/GPU `com_diff = 4.85e-7 m` | **0.43 s** |
+| **GPU VBD (`omp-vbd`, Metal)** | Nonlinear cloth drape over sphere (`vbd_cloth_drape_contact`) | Zero interpenetration, stable unilateral equilibrium | **1.26 s** |
+| **Hydroelastic Contact** | ISO M20&times;3 nut-on-bolt thread rundown (`hydroelastic_nut_bolt_thread`) | **0.003%** axial load error, **1.6%** thread torque error | Fast CPU |
+| **Spatial Tendon / Robotics** | Euler–Eytelwein capstan &amp; 2R IK tracking (`tendon_capstan_benchmark`, `robot_ik_pose_tracking`) | **< 0.01%** tension ratio, **9.94&times;10⁻⁹ m** TCP error | < 1 s |
+| **Vectorized RL (`pyomp.VecEnv`)** | 8 parallel environments, in-place snapshot reset | **Bit-exact** across all **74 channels** (0 ULP drift) | Multi-core |
+
+> **Verification &amp; Engineering Disclaimer:** OpenMultiPhysics is general-purpose engineering simulation software distributed under `MIT OR Apache-2.0`. Scorecard and benchmark outputs document numerical verification against analytical and published reference criteria ("meets criterion"). They do not constitute regulatory certification, product qualification, or a substitute for independent physical testing and Professional Engineer (PE) sign-off on safety-critical designs.
+
+---
+
+## Architecture Overview
+
+```text
+Desktop GUI (omp) · Headless CLI (omp-cli) · Python SDK (pyomp) · Web Portal (omp-web) · MCP Server (omp-mcp)
         │
         ▼
-validate.rs (model rules) · fe/ (geometry, meshing, areas) · assemble.rs (interface network → Chrono objects)
-        │                     circuit/ (MNA, EKV/BJT/logic, drives) · mag/ (0D MMNA, 2D/3D FEM) · thermal_net.rs
-        │  C ABI
-        ▼
-bridge/*.cpp ──► Chrono::Core / FEA / Modal / Multicore / Vehicle / Peridynamics (+ PardisoMKL, MUMPS)
-cfd/ ──pipe──► omp-lbm (pure-Rust CubeCL lattice Boltzmann on wgpu / CUDA)
+Model Map & Validation · Embedded B-Rep CAD (omp-cad / solidcraft) · Multi-Domain Co-Simulation Kernel (omp/src/)
+   ├── Mechanics & FEA Bridge (C++ ABI) ──► Project Chrono (Core · FEA · Modal · Multicore · Vehicle · Peridynamics · FSI-TDPF)
+   ├── Cross-Vendor GPU Solvers (CubeCL) ──► omp-lbm (CFD/VOF/MHD) · omp-mpm (Continuum) · omp-vbd (Soft Bodies/Cloth)
+   ├── Pure-Rust Continuum & Systems     ──► Circuit/PCB/Echem · 0D/2D/3D Magnetics/MHD/Optics · Thermal/Radiation/AM/Bioheat
+   │                                         Hydraulics (MOC) · Real-Fluid Helmholtz EOS & Refrig · SPH · 2D FVM · WBM/1D Acoustics
+   └── Gas & Chemical Kinetics (C ABI)   ──► Cantera v3.2 (Thermodynamics · Equilibrium · Kinetics · Transport · Flames)
         │
         ▼
-run.rs: transient · static · modal · frequency-domain · DC sweep study ──► additional analyses (wbm crate: acoustics)
-        ▲
-opt/ (DOE · BayesianOpt · CMA-ES · NSGA-II · L-BFGS-B · Co-Kriging · MlpPinn · forward AD · Monte Carlo UQ)
-
-mcp/ (tool layer) ◄── in-app assistant (Anthropic / OpenAI-compatible)  ·  omp-mcp (MCP clients)
+Optimization, Adjoints, TopOpt, PINNs, UQ, ROM & Data Assimilation (opt/ · topopt/ · rom/ · assimilate/)
+   └── Interchange & Outputs: VTKHDF 2.1 · OpenUSD (.usda + UsdPhysics) · glTF 2.0 · FMI 2.0/3.0 · Path-Traced PNG/EXR/GIF/MP4
 ```
 
-## Getting started
+---
 
-Requirements: Rust (stable), CMake, a C++17 compiler, Eigen3, and for Chrono::Multicore an
-OpenMP runtime (macOS: `brew install cmake ninja eigen libomp`; Debian / Ubuntu:
-`sudo apt install cmake ninja-build libeigen3-dev`; the GUI also needs the usual X11 / Wayland and
-OpenGL development packages, see `.github/workflows/build.yml`). OpenCASCADE is optional (CAD import).
+## Documentation &amp; Physics Guides
+
+Detailed physics documentation lives alongside each solver module in its subdirectory, while [`omp/README.md`](omp/README.md) serves as the core application manual (UI workflow, 3D rendering, FMI, WebAssembly plugins, DAQ import, `omp-cli attest`, AI assistant &amp; MCP, and validation index).
+
+### Core Manuals &amp; Reference Tables
+
+| Document | Contents |
+|---|---|
+| [`omp/README.md`](omp/README.md) | **Application User Manual**: Model Map, Geometry Editor, Studies, 3D Path-Traced Rendering, `post3d`, FMI 2.0/3.0, WebAssembly (`wasmi`), DAQ Import, Evidence Packs (`attest`), AI Assistant &amp; MCP (`omp-mcp`), Validation |
+| [`BENCHMARKS.md`](BENCHMARKS.md) | **Open V&amp;V Scorecard &amp; GPU Benchmarks**: 19-case verification suite, Apple M4 Max GPU solver timings, and reproduction commands |
+| [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md) | **Comprehensive Literature &amp; Standards Bibliography**: Domain-by-domain table of peer-reviewed papers, textbooks, theses, and open standards mapped to every module and component |
+| [`pyomp/README.md`](pyomp/README.md) | **Python SDK &amp; Vectorized RL (`pyomp`)**: `Model`, `Stepper`, Gymnasium `Env`, `VecEnv`, live camera/LiDAR DLPack tensors |
+| [`web/README.md`](web/README.md) | **Web Portal (`omp-web`)**: Browser-based `egui`/WebGL2 front end for single-user `omp-server` |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | **Contribution Guidelines**: DCO sign-off, clean-room citation standards, Conventional Commits, and per-module testing |
+
+### Subdirectory Physics Guides (`README_<physics>.md`)
+
+| Physics Domain | Documentation | Protocols &amp; Standalone Crates |
+|---|---|---|
+| **Finite Elements, Composites, Fracture, Life &amp; TopOpt** | [`omp/src/fe/README_fea.md`](omp/src/fe/README_fea.md) | Beams/shells/solids, peridynamics, RBE2/3, CLT, ASME SCL, Johnson–Cook, Nitinol, 4-mode TopOpt, `pde/` |
+| **Multibody, Contact, Vehicles, Drivetrain, Sensors &amp; Control** | [`omp/bridge/README_mechanics.md`](omp/bridge/README_mechanics.md) | Chrono::Multicore/Vehicle, bearings, hydroelastic threads, tendons, gears, valvetrain, `hydro_body`, `ctl_*`, `sens_*` |
+| **GPU Material Point Method (MPM)** | [`mpm/README_mpm.md`](mpm/README_mpm.md) | [`mpm/PROTOCOL.md`](mpm/PROTOCOL.md) — Explicit/implicit MLS-MPM/APIC on Metal/Vulkan/DX12/CUDA |
+| **GPU Vertex Block Descent (VBD)** | [`vbd/README_vbd.md`](vbd/README_vbd.md) | [`vbd/PROTOCOL.md`](vbd/PROTOCOL.md) — Graph-colored cloth, Neo-Hookean tet solids &amp; cables |
+| **Robotics, Trajectory Optimization &amp; RL** | [`omp/src/robotics/README_robotics.md`](omp/src/robotics/README_robotics.md) | Featherstone RNEA/CRBA/ABA, IK/OSC, iLQR/collocation, URDF/MJCF, `ctl_onnx`, `pyomp.VecEnv` |
+| **Electrical, Semiconductors, Drives, PCB &amp; Electrochemistry** | [`omp/src/circuit/README_electrical.md`](omp/src/circuit/README_electrical.md) | Pure-Rust MNA, EKV/BJT/logic, FOC drives, KiCad/IPC-2581 PCB SI/PI/chiplets, P2D batteries/fuel cells/DAC |
+| **Magnetics (0D/2D/3D), MHD, STOP Optics &amp; RF** | [`omp/src/mag/README_magnetics.md`](omp/src/mag/README_magnetics.md) | Reluctance MMNA, 2D sliding-band FEM, 3D scalar &amp; $H(\mathrm{curl})$ FEM, Hartmann MHD, Zernike/MTF STOP, RF UPML |
+| **Heat Transfer, Radiation, Electronics Thermal, AM &amp; Bioheat** | [`omp/README_thermal.md`](omp/README_thermal.md) | Lumped thermal networks, S2S radiation, PCM/moist air, JEDEC DELPHI, data centers, battery runaway, LPBF/induction, bioheat |
+| **CFD (GPU LBM, SPH, 2D FVM, Droplets &amp; Flutter)** | [`omp/src/cfd/README_cfd.md`](omp/src/cfd/README_cfd.md) | [`lbm/PROTOCOL.md`](lbm/PROTOCOL.md) — Multi-GPU LBM/VOF/MHD, DFSPH/WCSPH, 2D FVM RANS/LES/boiling, flutter |
+| **Gas Dynamics, Combustion, Engines &amp; Propulsion** | [`omp/src/gas/README_gas.md`](omp/src/gas/README_gas.md) | Shock-capturing 1D/2D/3D Euler, Cantera engines, turbo/PD compressors, RDEs, gimballed rocket nozzles |
+| **Chemistry (Cantera Studies)** | [`omp/src/chem/README_chemistry.md`](omp/src/chem/README_chemistry.md) | Equilibrium, properties, transport, ignition delay, laminar flames, PSR/batch reactors, ROP &amp; sensitivity |
+| **Refrigeration, Real-Fluid EOS &amp; Heat Pumps** | [`omp/src/refrig/README_refrigeration.md`](omp/src/refrig/README_refrigeration.md) | Pure-Rust Helmholtz EOS (13 pure + 4 GERG-2008 blends), AHRI 540 maps, frosting/defrost, EN 14825 SCOP |
+| **Liquid Hydraulics &amp; Coolant Loops** | [`omp/src/hyd/README_hydraulics.md`](omp/src/hyd/README_hydraulics.md) | 18 `hyd_*` components, Newton steady flow, MOC water hammer, viscoelastic hoses, Rayleigh–Plesset cavitation |
+| **Acoustics (WBM, 1D Ducts, Vibro-Acoustics &amp; Psychoacoustics)** | [`omp/src/wbm/README_acoustics.md`](omp/src/wbm/README_acoustics.md) | [`wbm/README.md`](wbm/README.md) — Hybrid FE–WB, thermoviscous TMM, Rayleigh radiation, ISO 532-1, EPNL, KEMAR audio |
+| **Optimization, Surrogates, PINNs, Adjoints, UQ, ROM &amp; DA** | [`omp/src/opt/README_optimization.md`](omp/src/opt/README_optimization.md) | DOE, BO, CMA-ES, NSGA-II, L-BFGS-B, AD/adjoints, `MlpPinn`/GP/PCE/Co-Kriging, reliability, POD/DMD/OpInf, EnKF/UKF |
+
+---
+
+## Building from Source
+
+OpenMultiPhysics builds natively on **macOS (Apple Silicon)**, **Linux (`x86_64`)**, and **Windows (`x86_64`)**, matching the CI recipes in [`.github/workflows/build.yml`](.github/workflows/build.yml). Self-contained release archives are also published on GitHub Releases for tagged `v*` and `rolling` builds.
+
+### Common Prerequisites (All Platforms)
+
+* **Rust (stable)** via [rustup](https://rustup.rs)
+* **Git** (with submodules) and **CMake + Ninja**
+* A **C++17** compiler
+
+Clone the repository with submodules:
 
 ```bash
 git clone --recursive https://github.com/keonjoe/OpenMultiPhysics
 cd OpenMultiPhysics
-scripts/fetch_chrono.sh        # prebuilt Chrono package for this platform (or:)
-scripts/build_chrono.sh        # build the bundled Chrono (core, modal, vehicle, peridynamics, multicore)
-scripts/fetch_cantera.sh       # optional: prebuilt Cantera chemistry (or scripts/build_cantera.sh: from source, needs Boost headers)
-cargo build --release -p lbm --bin omp-lbm             # pure-Rust GPU CFD engine (wgpu + optional CUDA driver runtime)
-cargo run --release -p lbm --bin omp-lbm -- --selftest # optional: run GPU kernel self-tests on all compute devices
-cargo run --release -p omp                             # GUI
-cargo run --release -p omp --bin omp-cli -- list   # examples
-cargo run --release -p omp --bin omp-cli -- info --require-lbm   # verify omp-lbm availability
-cargo run --release -p omp --bin omp-cli -- cfd-devices          # list wgpu / CUDA devices for CFD
-cargo run --release -p omp --bin omp-cli -- run slider_crank
-cargo run --release -p omp --bin omp-cli -- render slider_crank --out slider_crank.png --preset pt   # 3D scene to an image
-cargo run --release -p omp --bin omp-cli -- opt opt_spring_mass_tuning --out opt.ompr
-cargo run --release -p omp --bin omp-cli -- mc  mc_tolerance_stackup_circuit_thermal --out mc.ompr
-cargo run --release -p omp --bin omp-mcp           # MCP server on stdio (see omp/README.md)
-cargo run --release -p wbm --bin wbm               # standalone WBM acoustics application
 ```
 
-`--release` is the development profile: incremental, without link-time optimization, and with `opt-level = 1`
-for the workspace crates (dependencies and the `wbm` / `omp-cad` numerics crates keep `opt-level = 3`), so an
-edit rebuilds quickly. The packages are built with the `dist` profile (`opt-level = 3`, thin LTO, output in
-`target/dist`): use `cargo build --profile dist -p omp --bins` (and `-p lbm --bin omp-lbm`) for the fastest
-executables, for example to measure run times, and `scripts/package.sh` to assemble a package from them.
+---
 
-The GUI's home view (🏠: Start, Recent and Examples pages) holds the **Example library** (237 models: Chrono demo ports, the Nami scooter / steering-column study, application examples (wind-turbine drivetrain, elevator hoist, washing machine), analytical
-validation cases, frequency-response and vibro-acoustic models, electrical circuits and drives,
-robotics, heat transfer, gas dynamics, engines, exhaust acoustics and propulsion (including a rocket nozzle), refrigeration and heat pumps, cold room and engine-cooling systems, a micro-turbine genset, CFD flow and fluid–structure interaction, chemistry studies, the WBM acoustics examples).
-The **🤖 Assistant** button opens the chat window; its **ⓘ Info** tab shows how to connect
-Claude Desktop, Claude Code, Antigravity or Cursor to `omp-mcp`.
+### macOS (Apple Silicon, `arm64`)
 
-## Tests
+1. **Install system dependencies via Homebrew:**
+   ```bash
+   brew install cmake ninja eigen opencascade libomp hdf5
+   export OMP_OCC_DIR="$(brew --prefix opencascade)/lib/cmake/opencascade"
+   ```
+   *(On Apple Silicon, sparse direct solves automatically use **Apple Accelerate** instead of Intel oneMKL, and GPU compute uses **Metal** out of the box.)*
+
+2. **Fetch prebuilt Project Chrono &amp; Cantera (or build locally):**
+   ```bash
+   scripts/fetch_chrono.sh       # fast: prebuilt Chrono (Multicore, FSI-TDPF, double-precision Bullet)
+   # or: scripts/build_chrono.sh # build bundled chrono/ submodule from source
+   scripts/fetch_cantera.sh      # prebuilt Cantera v3.2 (or scripts/build_cantera.sh; needs `brew install boost`)
+   ```
+
+3. **Build OpenMultiPhysics and GPU compute helpers:**
+   ```bash
+   cargo build --release -p omp --bins
+   cargo build --release -p lbm --bin omp-lbm
+   cargo build --release -p mpm --bin omp-mpm
+   cargo build --release -p vbd --bin omp-vbd
+   ```
+
+---
+
+### Linux (Ubuntu / Debian `x86_64`)
+
+1. **Install build, GUI, Vulkan, and optional OpenCASCADE packages:**
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y \
+     cmake ninja-build lld libeigen3-dev patchelf pkg-config libtbb-dev \
+     libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev \
+     libocct-data-exchange-dev libfontconfig1-dev libfreetype-dev libfreeimage-dev \
+     libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+     libgl1-mesa-dev mesa-vulkan-drivers vulkan-tools
+   export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+   export OMP_OCC_DIR="$(dirname "$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1)")"
+   ```
+
+2. **Optional (recommended for large sparse FEA / required for release packages) — Intel oneMKL (`Chrono::PardisoMKL`):**
+   Install `intel-oneapi-mkl-devel` from the Intel oneAPI apt repository and export:
+   ```bash
+   export MKLROOT=/opt/intel/oneapi/mkl/latest
+   export CMAKE_PREFIX_PATH="$MKLROOT"
+   export OMP_EXTRA_LIB_DIRS="$MKLROOT/lib:$MKLROOT/lib/intel64:/opt/intel/oneapi/compiler/latest/lib"
+   ```
+   *(Without oneMKL, sparse direct solves fall back cleanly to Eigen `SparseLU`.)*
+
+3. **Fetch Chrono &amp; Cantera and build:**
+   ```bash
+   scripts/fetch_chrono.sh       # or scripts/build_chrono.sh
+   scripts/fetch_cantera.sh      # or scripts/build_cantera.sh (needs libboost-dev)
+   cargo build --release -p omp --bins
+   cargo build --release -p lbm --bin omp-lbm
+   cargo build --release -p mpm --bin omp-mpm
+   cargo build --release -p vbd --bin omp-vbd
+   ```
+
+---
+
+### Windows (`x86_64`, MSVC)
+
+Run the following from a **Git Bash** shell initialized with the **x64 Native Tools Command Prompt for VS 2022** environment (note: ensure MSVC's `link.exe` precedes Git's `/usr/bin/link.exe` on `PATH`).
+
+1. **Install Eigen3 (`vcpkg`), optional OpenCASCADE, and optional Intel oneMKL:**
+   ```bash
+   # Eigen3 via vcpkg
+   "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 --triplet x64-windows
+   export CMAKE_TOOLCHAIN_FILE="$(cygpath -m "$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake")"
+
+   # Prebuilt OpenCASCADE (fast alternative to building OCCT from source)
+   scripts/fetch_occt_windows.sh build/occt
+   export OMP_OCC_DIR="$(cygpath -m "$PWD/build/occt/$(ls build/occt | grep opencascade- | head -1)/cmake")"
+
+   # Optional: Intel oneMKL for Chrono::PardisoMKL (e.g., conda-forge `mkl-devel` or Intel oneAPI)
+   # export MKLROOT="<path-to-mkl-Library>"
+   # export CMAKE_PREFIX_PATH="$MKLROOT"
+   ```
+
+2. **Fetch Chrono &amp; Cantera and build:**
+   ```bash
+   scripts/fetch_chrono.sh       # or scripts/build_chrono.sh
+   scripts/fetch_cantera.sh      # prebuilt Cantera v3.2 + HDF5 runtime
+   cargo build --release -p omp --bins
+   cargo build --release -p lbm --bin omp-lbm
+   cargo build --release -p mpm --bin omp-mpm
+   cargo build --release -p vbd --bin omp-vbd
+   ```
+   *(If building `omp-lbm` with optional CUDA enabled on Windows, build it with the dynamic CRT `/MD` to match `cubecl-cuda`'s LLVM libraries; see `.github/workflows/build.yml`.)*
+
+---
+
+### Quick Start, Profiles &amp; Tests
 
 ```bash
-cargo test --release -p omp --test thermal                                 # one physics module
-cargo test --release -p omp --test mechanics -- frequency_response_sdof    # one test in a module
-cargo test --release -p omp -p wbm                                         # all tests
-OMP_SKIP_SLOW=1 cargo test --release -p omp                                # skip the vehicle / acoustic example runs
+cargo run --release -p omp                                               # Launch desktop GUI
+cargo run --release -p omp --bin omp-cli -- info --require-lbm           # Verify Chrono, Cantera & GPU helpers
+cargo run --release -p omp --bin omp-cli -- cfd-devices                  # List Metal / Vulkan / DX12 / CUDA GPUs
+cargo run --release -p omp --bin omp-cli -- scorecard --md               # Run 19-case Open V&V Scorecard (~3.4 s)
+cargo run --release -p omp --bin omp-cli -- list --complexity flagship   # List 32 flagship multiphysics demos
+cargo run --release -p omp --bin omp-cli -- run cfd_drone                # Run a flagship demo headless
+cargo run --release -p omp --bin omp-cli -- render cfd_drone --run --preset pt --out drone.png
+cargo run --release -p omp --bin omp-mcp                                 # Start MCP server on stdio (129 tools)
+cargo run --release -p wbm --bin wbm                                     # Standalone WBM acoustics app
 ```
 
-Integration tests in `omp/tests/` are grouped into per-physics-module binaries (`omp/tests/<module>/main.rs`:
-`acoustics`, `cfd`, `circuit`, `contact`, `control`, `core`, `daq`, `demos`, `electrostatics`, `fea`, `fluids`,
-`fmi`, `gas`, `hydraulics`, `life`, `magnetics`, `mechanics`, `mesh`, `opt`, `pde`, `platform`, `post3d`, `refrig`,
-`rom`, `solver`, `stream`, `thermal`, `valvetrain`, `vehicle`; shared helpers in
-`omp/tests/common/`), so individual domains compile and run without building the entire suite.
-`wbm/tests/` uses one file per test. They compare OpenMultiPhysics results with closed-form solutions — free
-fall, compound pendulum, damped oscillator, sliding and rolling on a slope, cantilever
-deflection for every beam / shell / solid element, the large-deflection elastica, simply
-supported beam modes, single-DOF and beam frequency responses, the exact radiation of an
-oscillating sphere, RC / RLC step responses and AC sweeps, buck / boost converters, DC / PMSM /
-induction drives against steady-state formulas, lumped heat networks and electro-thermal
-self-heating against exponential and steady-state solutions, WBM scattering and radiation
-references — and mirror Chrono's
-`benchmark_tests` (pendulum chains, mixer NSC, ANCF beams / shells / bricks, HHT, FEA contact,
-sparse solvers, Chrono::Multicore settling, HMMWV double lane change; the M113 acceleration mirror is marked ignored: it exposes a known issue). See
-the validation tables in [`omp/README.md`](omp/README.md#validation-cargo-test---release--p-omp)
-and [`wbm/README.md`](wbm/README.md#validation-wbm-cli-validate).
+* **Development vs. Distribution profiles:** `--release` is tuned for fast incremental local iteration (`opt-level = 1` for workspace crates, `opt-level = 3` for dependencies and `wbm`/`omp-cad`). For maximum runtime speed, benchmarks, or portable archives, build with `--profile dist` (`opt-level = 3`, thin LTO, output in `target/dist`) and assemble self-contained packages with `scripts/package.sh`.
+* **GPU self-tests:** `omp-lbm --selftest`, `omp-mpm --selftest`, and `omp-vbd --selftest` validate kernels across all detected compute devices.
+* **Per-module integration tests** (`omp/tests/<module>/main.rs` — 41 domain modules):
+  ```bash
+  cargo test --release -p omp --test thermal                               # One physics module
+  cargo test --release -p omp --test mechanics -- frequency_response_sdof  # Single test
+  OMP_SKIP_SLOW=1 cargo test --release -p omp                              # Full fast suite
+  ```
 
-## Continuous integration and packages
+---
 
-`chrono/.github/workflows/build-releases.yml` builds Project Chrono (with Chrono::Multicore,
-Thrust headers, and PardisoMKL on Linux / Windows) and publishes prebuilt packages.
-`.github/workflows/build.yml` fetches those packages, builds OpenMultiPhysics on Linux x86_64,
-Windows x86_64 and macOS arm64, verifies that CAD import, Chrono::Multicore and the sparse
-direct solvers are enabled, and uploads self-contained archives (`scripts/package.sh`: `omp`,
-`omp-cli`, `omp-mcp` (macOS: `OpenMultiPhysics.app` plus the two command line tools), the shared libraries
-grouped below `lib/` (`omp`, `chrono`, `cantera`, `mkl`, `occt`, `runtime`), Chrono vehicle data, the Cantera
-mechanisms, the READMEs and the license files (see [License](#license)); the packaged CLI is smoke-tested against only the bundled libraries, and a package
-without a working Cantera is an error: CI sets `OMP_REQUIRE_CANTERA=1`); tags `v*` publish a release.
+## Contributing
 
-## License
+Contributions from engineers, physicists, numerical analysts, and Rust/C++/GPU developers are warmly welcome! Whether you are adding a new physics component, improving a GPU kernel, building a flagship example model, expanding analytical verification tests, or refining documentation:
 
-OpenMultiPhysics (the code of this repository: `omp/`, `lbm/`, `wbm/`, `cad/`, `omp-fmu/`, `pyomp/`, `web/`,
-`scripts/`) is licensed under either of
+* Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details.
+* **Dual-licensed contributions:** All contributions are accepted under `MIT OR Apache-2.0` (inbound = outbound per Apache-2.0 §5) and require a Developer Certificate of Origin sign-off (`git commit -s`).
+* **Clean-room open literature:** Implement physics from governing equations in peer-reviewed papers, textbooks, theses, or public reports — never copy vendor manuals, proprietary handbooks, copyrighted standards tables, or non-permissive code. Cite every source in code comments and add it to [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md).
+* **Commit style:** Use Conventional Commits (`type(scope): summary`, e.g., `feat(mag): add 3D curl-curl preconditioner`) in the main repository; commits inside the `chrono/` submodule follow `chrono/AGENTS.md` so fixes can be submitted directly upstream to Project Chrono.
+
+---
+
+## License, Third-Party Notices &amp; Trademarks
+
+OpenMultiPhysics (the first-party code of this repository: `omp/`, `lbm/`, `mpm/`, `vbd/`, `wbm/`, `cad/`, `omp-fmu/`, `pyomp/`, `web/`, `scripts/`) is dual-licensed under either of:
 
 * the [Apache License, Version 2.0](LICENSE-APACHE), or
 * the [MIT License](LICENSE-MIT),
 
-at your option (SPDX: `MIT OR Apache-2.0`). Both are permissive, non-copyleft licenses; the Apache License
-also includes an express patent license from contributors.
+at your option (SPDX: `MIT OR Apache-2.0`). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
 
-The libraries it builds on keep their own licenses: see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the texts in [licenses/](licenses). The main ones:
+The libraries it builds on retain their own permissive or dynamically linked licenses — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/):
 
 | Component | License |
 |---|---|
 | Project Chrono, Cantera, SUNDIALS | BSD 3-Clause |
-| Rust crates (`omp`, `lbm` / CubeCL, `wbm`, egui and others), yaml-cpp, fmt | mostly MIT / Apache 2.0 |
-| `wasmi` WebAssembly interpreter (user-code plugins), with `wasmparser` / `wat` | MIT or Apache 2.0 (`wasmparser` / `wat`: Apache 2.0 with LLVM exception, Apache 2.0 or MIT) |
-| Eigen, Spectra | MPL 2.0 (file-level copyleft: applies to their files only) |
-| `smartstring`, `buildid` (Rust crates, through `rhai` and CubeCL) | MPL 2.0, used unmodified; source on crates.io (https://crates.io/crates/smartstring, https://crates.io/crates/buildid) |
-| GCC runtime libraries (`libstdc++`, `libgcc_s`, `libgomp`, `libgfortran`, `libatomic`; Linux packages) | GPL 3 with the GCC Runtime Library Exception 3.1, which permits distribution with programs under other licenses; texts in `licenses/gcc-runtime/` |
-| Open CASCADE (CAD import), FFmpeg in its Windows build | LGPL 2.1, linked as replaceable shared libraries |
-| `ffmpeg` program (MP4 export, `lib/ffmpeg`) | LGPL 2.1 / 3 build without GPL or nonfree parts, run as a separate, replaceable program (source: `lib/ffmpeg/SOURCE.txt`) |
+| Rust crates (`omp`, `lbm` / `mpm` / `vbd` / CubeCL, `wbm`, `egui`, `faer`, etc.), `yaml-cpp`, `fmt` | Mostly MIT / Apache-2.0 |
+| `wasmi` WebAssembly interpreter (`wasmparser` / `wat`) | MIT or Apache-2.0 (with LLVM exception for `wasmparser`/`wat`) |
+| Eigen (`EIGEN_MPL2_ONLY`), Spectra, `smartstring`, `buildid` | MPL 2.0 (file-level copyleft, unmodified) |
+| GCC runtime libraries (`libstdc++`, `libgcc_s`, `libgomp`, `libgfortran`, `libatomic`; Linux packages) | GPL 3 with GCC Runtime Library Exception 3.1 (`licenses/gcc-runtime/`) |
+| Open CASCADE (CAD import), FFmpeg (`lib/ffmpeg`, MP4 export without GPL/nonfree parts) | LGPL 2.1 / 3, replaceable shared library or separate program (`SOURCE.txt`) |
 | Intel oneMKL (Linux / Windows packages) | Intel Simplified Software License (binary redistribution) |
-| Intel Open Image Denoise (optional denoiser of the 3D renderer; not in the packages, downloaded on request by `omp-cli oidn-install`) | Apache 2.0 (its third-party notices are downloaded with it) |
-| `obvhs` (BVH construction of the path tracer), `exr` (OpenEXR files) | `obvhs`: MIT or Apache 2.0; `exr`: BSD 3-Clause |
-| Embedded CAD engine (`solidcraft/`, "based on SolidCraft"), `cadmpeg` file readers | SolidCraft: MIT or Apache 2.0; its `solidcore` geometry kernel (a port of NVIDIA USD BRep) and `cadmpeg`: Apache 2.0; two embedded fonts: SIL OFL 1.1 |
-| Four 1k HDR environment maps (Poly Haven, in `omp/assets/hdri/`) | CC0 1.0 Universal (public domain dedication) |
+| Intel Open Image Denoise (optional opt-in download via `omp-cli oidn-install`) | Apache-2.0 |
+| `obvhs` (path-tracer BVH), `exr` (OpenEXR) | `obvhs`: MIT OR Apache-2.0; `exr`: BSD 3-Clause |
+| Embedded CAD engine (`solidcraft/`, "based on SolidCraft"), `cadmpeg` readers | SolidCraft: MIT OR Apache-2.0; `solidcore` &amp; `cadmpeg`: Apache-2.0; embedded fonts: SIL OFL 1.1 |
+| Four 1k HDR environment maps (Poly Haven, `omp/assets/hdri/`) | CC0 1.0 Universal (public domain) |
 
-Parts that are not covered by this license:
+Submodules not covered by the root license: `chrono/`, `cantera/`, and `solidcraft/` carry their own license files (`solidcraft/LICENSE-BRAND` reserves the SolidCraft name and artwork; copies in [`licenses/solidcraft/`](licenses/solidcraft) and [`licenses/solidcore/`](licenses/solidcore)). `scripts/package.sh` bundles `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, and a crate/library inventory into every archive, `pyomp` wheel, exported FMU, and `omp-web` build, and halts if any GPL library would be shipped (also viewable in-app via **? &rarr; Licenses and acknowledgements** or `omp-cli licenses`).
 
-* `chrono/` and `cantera/` are git submodules with their own license files.
-* `solidcraft/` is a git submodule (a modified copy of SolidCraft) with its own license files: the code is
-  MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), the vendored `solidcore` kernel is Apache-2.0 only
-  (`solidcore/LICENSE`, `solidcore/NOTICE`), and the SolidCraft name, logo and icon artwork are under the
-  SolidCraft Brand Licence (`LICENSE-BRAND`), which gives no right to use them outside SolidCraft. Copies of
-  its license texts are in [licenses/solidcraft](licenses/solidcraft) and [licenses/solidcore](licenses/solidcore).
-
-Trademarks: the SolidCraft name and logo belong to the SolidCraft maintainers; the CAD editor of
-OpenMultiPhysics is based on SolidCraft and is not affiliated with or endorsed by them. The Chrono vehicle
-data (`data/vehicle`) contains models named after real vehicles (for example Gator, Unimog, G-Class, Polaris,
-HMMWV); these names are trademarks of their owners, used for identification only.
-
-`scripts/package.sh` puts `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, the third-party notices, every license text, the licenses of all Rust crates, and
-an inventory of the bundled libraries into each package, and stops if a
-GPL library would be shipped (release builds also stop if a library has no license text). The same
-information is in the application (**? → Licenses and acknowledgements**, `omp-cli licenses`).
-
-The Python wheels of `pyomp` and the FMUs exported by OpenMultiPhysics carry the same texts: `LICENSE-MIT`,
-`LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (in a wheel under `<dist-info>/licenses`, in an FMU
-under `documentation/`). An FMU exported from a plain `cargo build` has no license texts, and its export notes say
-so. The `omp-web` artifact ships the license files and `RUST_CRATES.txt`. Packages do not embed paths of the
-build machine. `scripts/fetch_ffmpeg.sh` downloads a pinned BtbN FFmpeg release and checks its SHA-256.
-
-Product and company names (Abaqus, Nastran, MATLAB, Simulink, SolidCraft, NVIDIA, Omniverse, CUDA, OpenUSD,
-Khronos, glTF, Houdini, NI, LabVIEW, TDMS, ASAM, MDF, Tektronix, Keysight, Rigol, ParaView, Blender, Anthropic,
-Claude, OpenAI, Codex, Cursor, Google, Antigravity, Kubernetes, Slurm, Modelica, and the vehicle names in Chrono's
-vehicle models) are trademarks of their owners, used for identification only. OpenMultiPhysics is not affiliated
-with, sponsored by or endorsed by them. The names "OpenMultiPhysics" and "OMP" and the logo are covered by
-[TRADEMARKS.md](TRADEMARKS.md).
-
-Contributions: see [CONTRIBUTING.md](CONTRIBUTING.md) (MIT OR Apache-2.0, Developer Certificate of Origin sign-off).
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository
-by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or
-conditions.
+**Trademarks:** The names "OpenMultiPhysics" and "OMP" and the logo are covered by [`TRADEMARKS.md`](TRADEMARKS.md). Third-party product, standard, vehicle, and company names (SolidCraft, NVIDIA, Omniverse, CUDA, OpenUSD, Khronos, glTF, Houdini, NI, LabVIEW, TDMS, ASAM, MDF, Tektronix, Keysight, Rigol, ParaView, Blender, KiCad, MuJoCo, Anthropic, Claude, OpenAI, Codex, Cursor, Google, Antigravity, Kubernetes, Slurm, Modelica, and vehicle names in Chrono's vehicle data) are trademarks of their respective owners, used for identification only. OpenMultiPhysics is not affiliated with, sponsored by, or endorsed by them.
 
 ## References
 
-* Project Chrono: <https://projectchrono.org>, A. Tasora et al., *Chrono: An open source
-  multi-physics dynamics engine*, 2016.
-* Lattice Boltzmann CFD (`omp-lbm`, MIT OR Apache-2.0): pure-Rust CubeCL solver using Esoteric Pull in-place streaming
-  and FP16S shifted 16-bit storage after M. Lehmann et al.,
-  *Accuracy and performance of the lattice Boltzmann method with 64-bit, 32-bit, and customized 16-bit number formats*,
-  Phys. Rev. E 106, 015308, 2022, and M. Lehmann, *Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes
-  for the Lattice Boltzmann Method on GPUs*, Computation 10(6), 92, 2022.
-  Rotor noise follows L. Gutin (1936) / M. E. Goldstein,
-  *Aeroacoustics* (1976); convection correlations Churchill & Bernstein (1977), Ranz & Marshall (1952), Churchill & Chu (1975);
-  moving-boundary forces after Wen et al., *J. Comput. Phys.* 266 (2014); battery decomposition kinetics after
-  Hatchard et al., *J. Electrochem. Soc.* 148 (2001).
-* Cantera: D. G. Goodwin, H. K. Moffat, I. Schoegl, R. L. Speth, B. W. Weber, *Cantera: An
-  object-oriented software toolkit for chemical kinetics, thermodynamics, and transport
-  processes*, <https://www.cantera.org> (v3.2). Engine and gas-dynamics models follow
-  J. B. Heywood, *Internal Combustion Engine Fundamentals* (Wiebe, Woschni, valve flow),
-  E. F. Toro, *Riemann Solvers and Numerical Methods for Fluid Dynamics* (HLLC, MUSCL),
-  Moore & Greitzer (compressor characteristic and surge), Westbrook & Dryer (1981, global
-  kinetics), M. L. Munjal, *Acoustics of Ducts and Mufflers*.
-* Circuit, semiconductor and drive models follow the approaches of
-  [PESLite](https://github.com/lonaparte/PESLite), [transistordatabase](https://github.com/upb-lea/transistordatabase)
-  (methodology reference only; zero GPLv3 code or data is bundled, with generic presets from open sources, cited in the code,
-  `omp-device/v1` JSON import, and optional standalone `scripts/import_tdb.py`)
-  and [motulator](https://github.com/Aalto-Electric-Drives/motulator); the circuit calculators follow
-  <https://ajengineering.github.io/circuit-calcs/calc.html>. Compact transistor models follow
-  C. C. Enz, F. Krummenacher, E. A. Vittoz (EKV v2.6 MOSFET, *Analog Integr. Circuits Signal Process.* 8, 1995)
-  and H. K. Gummel, H. C. Poon (*Bell Syst. Tech. J.* 49, 1970). The Nami scooter example is a port of
-  [Nami-Simulator](https://github.com/keonjoe/Nami-Simulator).
-* Magnetics solvers and material/loss models: F. N. Fritsch & R. E. Carlson (1980, monotone PCHIP $B(H)$);
-  C. P. Steinmetz (1892), K. Venkatachalam et al. (PESC 2002, iGSE), G. Bertotti (*IEEE Trans. Magn.* 24, 1988),
-  D. C. Jiles & D. L. Atherton (*J. Magn. Magn. Mater.* 61, 1986); A. Arkkio (1987, air-gap torque),
-  J.-L. Coulomb & G. Meunier (*IEEE Trans. Magn.* 20, 1984, virtual work); O. Biro & K. Preis (*IEEE Trans. Magn.* 25, 1989)
-  and J. B. Manges & Z. J. Cendes (*IEEE Trans. Magn.* 31, 1995, tree-cotree gauge & $H(\mathrm{curl})$ $\mathbf{A}$–$V$);
-  J. D. Hanson & S. P. Hirshman (*Phys. Plasmas* 9, 2002, Biot–Savart straight segments).
-* B. Pluymers, *Wave based modelling methods for steady-state vibro-acoustics*, PhD thesis,
-  KU Leuven, 2006; B. Bergen, *Wave based modelling techniques for unbounded acoustic
-  problems*, PhD thesis, KU Leuven, 2010.
+All peer-reviewed papers, textbooks, theses, technical reports, and open engineering standards used across OpenMultiPhysics — mapped to the exact modules and components where they are implemented — are cataloged in **[`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md)**.

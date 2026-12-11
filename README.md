@@ -255,7 +255,7 @@ OpenMultiPhysics builds natively on **macOS (Apple Silicon)**, **Linux (`x86_64`
 Clone the repository with submodules:
 
 ```bash
-git clone --recursive https://github.com/keonjoe/OpenMultiPhysics
+git clone --recursive https://github.com/OpenMultiPhysics/OpenMultiPhysics
 cd OpenMultiPhysics
 ```
 

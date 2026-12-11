@@ -44,6 +44,10 @@ from pathlib import Path
 LIB_RE = re.compile(r"(\.dll$|\.dylib$|\.so$|\.so\.)", re.I)
 # folders of lib/ that hold helper programs, not libraries
 NOT_LIBS = {"lbm", "ffmpeg"}
+# Linux libraries that the host Python process already loads from the OS (e.g. stdlib ssl/hashlib):
+# bundling a newer conda-forge OpenSSL 3.3+ alongside Python's system OpenSSL 3.0 libcrypto causes
+# `version OPENSSL_3.3.0 not found` when pytest/urllib imports ssl before pyomp.
+LINUX_SKIP_RE = re.compile(r"^lib(ssl|crypto)\.so(\.|$)")
 
 
 def run(*cmd):
@@ -92,6 +96,8 @@ def copy_libs(package: Path, dest: Path, native: Path = None, system: str = "") 
     n = 0
     for real, names in groups.items():
         names = sorted(set(names), key=lambda x: (x != real.name, x))  # the real name first
+        if system == "Linux" and any(LINUX_SKIP_RE.match(x) for x in names):
+            continue
         keep = names if need is None else ([x for x in names if x in need] or [real.name])
         for name in keep:
             if not (dest / name).exists():

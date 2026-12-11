@@ -44,10 +44,10 @@ from pathlib import Path
 LIB_RE = re.compile(r"(\.dll$|\.dylib$|\.so$|\.so\.)", re.I)
 # folders of lib/ that hold helper programs, not libraries
 NOT_LIBS = {"lbm", "ffmpeg"}
-# Linux libraries that the host Python process already loads from the OS (e.g. stdlib ssl/hashlib):
-# bundling a newer conda-forge OpenSSL 3.3+ alongside Python's system OpenSSL 3.0 libcrypto causes
-# `version OPENSSL_3.3.0 not found` when pytest/urllib imports ssl before pyomp.
-LINUX_SKIP_RE = re.compile(r"^lib(ssl|crypto)\.so(\.|$)")
+# Linux libraries that collide with the host Python process's system OpenSSL 3.0 (loaded by stdlib ssl/hashlib):
+# conda-forge's libcurl.so.4 (from HDF5's unused ROS3 VFD) requires OPENSSL_3.2.0 and libssl.so.3 requires
+# OPENSSL_3.3.0; skipping all three lets libhdf5 resolve against the host OS's libcurl/OpenSSL 3 cleanly.
+LINUX_SKIP_RE = re.compile(r"^lib(ssl|crypto|curl)\.so(\.|$)")
 
 
 def run(*cmd):

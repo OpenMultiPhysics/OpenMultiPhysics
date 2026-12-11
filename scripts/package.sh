@@ -639,6 +639,8 @@ verify_windows() {
       ls "$LIBDIR"/mkl/$dep >/dev/null 2>&1 || { echo "   lib/mkl has mkl_rt but no $dep (loaded by mkl_rt at run time)" >&2; bad=1; }
     done
     for f in "${ALL_EXES[@]}"; do
+      # omp-stream does not call wbm/MKL, so MSVC /OPT:REF strips the unused mkl_rt delay-load import
+      case "$(basename "$f")" in omp-stream.exe) continue ;; esac
       # an executable that does not link the bridge (no delay-loaded DLL at all) has nothing to check
       dll_imports "$f" delay | grep -q . || continue
       dll_imports "$f" delay | grep -q '^mkl_rt' || { echo "   $(basename "$f") does not delay-load mkl_rt*.dll (omp/build.rs /DELAYLOAD)" >&2; bad=1; }

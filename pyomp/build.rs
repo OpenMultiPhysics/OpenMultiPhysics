@@ -20,6 +20,17 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-undefined,dynamic_lookup");
         // room in the Mach-O header for scripts/repair_pyomp_wheel.py to replace the build tree rpaths
         println!("cargo:rustc-link-arg=-Wl,-headerpad_max_install_names");
+        // Link Apple Clang's compiler-rt so ___isPlatformVersionAtLeast (emitted by @available checks in
+        // Metal/AppKit dependencies) is resolved in the cdylib rather than left undefined under dynamic_lookup.
+        if let Ok(out) = std::process::Command::new("clang").arg("--print-resource-dir").output()
+            && out.status.success()
+        {
+            let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib/darwin");
+            if dir.join("libclang_rt.osx.a").is_file() {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
     }
     if os == "windows" {
         // the interpreter finds the DLLs through os.add_dll_directory (pyomp/__init__.py)

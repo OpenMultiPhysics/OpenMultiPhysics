@@ -477,7 +477,10 @@ jobs:
             echo "== running packaged omp-cli smoke: $demo"
             OUT="$("$PKG/omp-cli$EXE" run "$demo" 2>&1)"
             printf '%s\n' "$OUT" | tail -10
-            printf '%s\n' "$OUT" | grep -q 'ERROR:' && { echo "::error::$demo reported ERROR"; exit 1; }
+            if printf '%s\n' "$OUT" | grep -q 'ERROR:'; then
+              echo "::error::$demo reported ERROR"
+              exit 1
+            fi
           done
 
       # ---- pyomp: self-contained abi3 wheel ------------------------------------------------------------------------

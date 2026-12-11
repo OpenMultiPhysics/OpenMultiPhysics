@@ -88,7 +88,7 @@ def sim_worker(fmu: str, input_name: str, output_name: str, step: float) -> None
 
 def check_fmu(out_dir: Path, versions) -> None:
     import pyomp as po
-    from fmpy import validate_fmu
+    from fmpy.validation import validate_fmu
 
     tp, m = plant()
     out_dir.mkdir(parents=True, exist_ok=True)

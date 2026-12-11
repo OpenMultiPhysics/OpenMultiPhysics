@@ -517,7 +517,7 @@ jobs:
               export OMP_RENDERER=vulkan OMP_REQUIRE_RENDER_GPU=1 ;;
             Windows)
               # Windows Server 2025 WARP software DX12 stalls on ray-query path tracing; run render-caps + CPU raster
-              export OMP_RENDERER=dx12 ;;
+              export OMP_RENDERER=dx12 OMP_RENDER_SKIP_GPU=1 ;;
             macOS)
               export OMP_RENDER_ALLOW_CPU_ADAPTER=1
               export OMP_RENDERER=metal ;;
@@ -574,7 +574,8 @@ jobs:
         run: |
           REPO="$PWD"
           PKG="$(find "$REPO/dist" -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
-          FMULIB="$(ls "$PKG"/lib/fmu/libomp_fmu.* "$PKG"/lib/fmu/omp_fmu.dll 2>/dev/null | head -1)"
+          FMULIB="$(find "$PKG/lib/fmu" -maxdepth 1 -type f \( -name 'libomp_fmu.*' -o -name 'omp_fmu.dll' \) | head -1)"
+          [ -n "$FMULIB" ] || { echo "::error::omp_fmu library not found in $PKG/lib/fmu"; exit 1; }
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"
           "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-wheel"

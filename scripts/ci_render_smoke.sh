@@ -53,6 +53,11 @@ run_bounded "$LIMIT" "$CLI" render csg_bracket --preset raster --size 640x360 --
 [ -s "$OUT/raster.png.json" ] || { echo "::error::no sidecar raster.png.json"; exit 1; }
 "$PY" -I "$HERE/ci_check_png.py" "$OUT/raster.png" || { echo "::error::raster.png is blank or unreadable"; exit 1; }
 
+if [ "${OMP_RENDER_SKIP_GPU:-}" = "1" ]; then
+  echo "::notice::OMP_RENDER_SKIP_GPU=1 set; skipping GPU path tracer checks (render-caps and CPU raster passed)"
+  exit 0
+fi
+
 # the adapter the renderer would use: `selected.error` is set when there is none (or it cannot run the renderer)
 GPU_ERR="$("$PY" -I -c 'import json,sys; s=json.load(open(sys.argv[1])).get("selected",{}); print(s.get("error","")); print(s.get("summary",""), file=sys.stderr)' "$OUT/render-caps.json")" || GPU_ERR="cannot read render-caps.json"
 if [ -n "$GPU_ERR" ]; then

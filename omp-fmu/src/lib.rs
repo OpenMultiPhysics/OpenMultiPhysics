@@ -611,5 +611,73 @@ pub extern "C" fn fmi3GetOutputDerivatives(_c: *mut c_void, _vr: *const u32, _n:
     unsupported("fmi3GetOutputDerivatives")
 }
 
+// Remaining FMI 3.0 standard C API entry points (Model Exchange, Scheduled Execution, Clocks,
+// additional numeric/binary types, FMU state serialization, derivatives, configuration/event modes).
+// FMI 3.0 loaders (including FMPy) resolve all standard fmi3* symbols at load time via dlsym/GetProcAddress.
+macro_rules! fmi3_unsupported {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(_c: *mut c_void) -> c_int {
+                unsupported(stringify!($name))
+            }
+        )*
+    };
+}
+
+fmi3_unsupported!(
+    fmi3ActivateModelPartition,
+    fmi3CompletedIntegratorStep,
+    fmi3DeserializeFMUState,
+    fmi3EnterConfigurationMode,
+    fmi3EnterContinuousTimeMode,
+    fmi3EnterEventMode,
+    fmi3EvaluateDiscreteStates,
+    fmi3ExitConfigurationMode,
+    fmi3GetAdjointDerivative,
+    fmi3GetBinary,
+    fmi3GetClock,
+    fmi3GetContinuousStateDerivatives,
+    fmi3GetContinuousStates,
+    fmi3GetDirectionalDerivative,
+    fmi3GetEventIndicators,
+    fmi3GetFloat32,
+    fmi3GetInt16,
+    fmi3GetInt64,
+    fmi3GetInt8,
+    fmi3GetIntervalDecimal,
+    fmi3GetIntervalFraction,
+    fmi3GetNominalsOfContinuousStates,
+    fmi3GetNumberOfContinuousStates,
+    fmi3GetNumberOfEventIndicators,
+    fmi3GetNumberOfVariableDependencies,
+    fmi3GetShiftDecimal,
+    fmi3GetShiftFraction,
+    fmi3GetUInt16,
+    fmi3GetUInt32,
+    fmi3GetUInt64,
+    fmi3GetUInt8,
+    fmi3GetVariableDependencies,
+    fmi3SerializeFMUState,
+    fmi3SerializedFMUStateSize,
+    fmi3SetBinary,
+    fmi3SetClock,
+    fmi3SetContinuousStates,
+    fmi3SetFloat32,
+    fmi3SetInt16,
+    fmi3SetInt64,
+    fmi3SetInt8,
+    fmi3SetIntervalDecimal,
+    fmi3SetIntervalFraction,
+    fmi3SetShiftDecimal,
+    fmi3SetShiftFraction,
+    fmi3SetTime,
+    fmi3SetUInt16,
+    fmi3SetUInt32,
+    fmi3SetUInt64,
+    fmi3SetUInt8,
+    fmi3UpdateDiscreteStates,
+);
+
 #[allow(dead_code)]
 const _STATUS_NAMES: [c_int; 2] = [WARNING, DISCARD];

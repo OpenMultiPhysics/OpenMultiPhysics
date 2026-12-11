@@ -68,6 +68,9 @@ impl FmiVersion {
     }
 }
 
+/// Reserved valueReference for the mandatory FMI 3.0 `causality="independent"` time variable.
+const FMI3_TIME_VR: u32 = 0x7FFF_FFFF;
+
 /// Directory below `binaries/` for the platform this library was built for.
 pub fn platform_dir(version: FmiVersion) -> &'static str {
     match version {
@@ -581,6 +584,9 @@ pub fn model_description_xml(spec: &FmuSpec, version: FmiVersion, guid: &str, au
             x += &unit_defs;
             x += &exp;
             x += "  <ModelVariables>\n";
+            x += &format!(
+                "    <Float64 name=\"time\" valueReference=\"{FMI3_TIME_VR}\" description=\"Simulation time\" causality=\"independent\" variability=\"continuous\"/>\n"
+            );
             for i in &spec.inputs {
                 x += &format!(
                     "    <Float64 name=\"{}\" valueReference=\"{}\" description=\"{}\" causality=\"input\" variability=\"continuous\" start=\"{}\"{}{}/>\n",
@@ -627,6 +633,9 @@ pub fn model_description_xml(spec: &FmuSpec, version: FmiVersion, guid: &str, au
             x += "  </ModelVariables>\n  <ModelStructure>\n";
             for o in &spec.outputs {
                 x += &format!("    <Output valueReference=\"{}\"/>\n", o.vr);
+            }
+            for o in &spec.outputs {
+                x += &format!("    <InitialUnknown valueReference=\"{}\"/>\n", o.vr);
             }
             x += "  </ModelStructure>\n</fmiModelDescription>\n";
         }
@@ -1099,6 +1108,9 @@ impl FmuRuntime {
     }
 
     pub fn get_real(&self, vr: u32) -> Result<f64, String> {
+        if vr == FMI3_TIME_VR {
+            return Ok(self.time);
+        }
         match self.slots.get(&vr).copied() {
             Some(VarSlot::Input(k)) => Ok(self.in_vals[k]),
             Some(VarSlot::Output(k)) => Ok(self.y[k]),

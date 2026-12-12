@@ -1,18 +1,25 @@
 //! Bounded numeric inputs. A typed value is checked when the field loses focus (click away or Enter),
 //! never while typing, so `0.03` can be entered even when the minimum is `1e-8` (the intermediate `0`
 //! is not forced to the minimum). A value outside the allowed range is not committed and not changed:
-//! it stays displayed with a red frame and a hover text naming the allowed range, and the stored value
-//! keeps its last valid content. Dragging stays clamped to the range (no typed value is altered).
+//! it stays displayed with a red frame, a high-contrast `!` corner badge and a hover text naming the
+//! allowed range in the displayed unit, and the stored value keeps its last valid content. Dragging
+//! stays clamped to the range (no typed value is altered).
 
 use super::theme;
-use eframe::egui::{self, Color32};
+use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
 
 /// Typed value that was refused; `base` is the stored value it was typed over (a changed stored value
-/// makes the refused text stale).
+/// makes the refused text stale). Compared by bit pattern so `NaN` bases match themselves.
 #[derive(Clone, Copy, Default)]
 struct Refused {
     base: f64,
     bad: f64,
+}
+
+impl Refused {
+    fn matches_base(self, before: f64) -> bool {
+        self.base.to_bits() == before.to_bits()
+    }
 }
 
 /// Whether a typed or computed value `x` is committed: finite and inside `lo..=hi`, or exactly 0 when `zero_ok`.
@@ -30,29 +37,82 @@ pub(super) fn from_display(d: f64, a: f64, b: f64) -> f64 {
     if a == 1.0 && b == 0.0 { d } else { (d - b) / a }
 }
 
+/// Maps the stored range `lo..=hi` into the display unit `d = a·v + b`, swapping bounds when `a < 0`.
+pub(super) fn display_range(lo: f64, hi: f64, a: f64, b: f64) -> (f64, f64) {
+    let map_bound = |x: f64| -> f64 {
+        if x.is_finite() {
+            to_display(x, a, b)
+        } else if x.is_infinite() {
+            if a < 0.0 { -x } else { x }
+        } else {
+            f64::NAN
+        }
+    };
+    if a < 0.0 {
+        (map_bound(hi), map_bound(lo))
+    } else {
+        (map_bound(lo), map_bound(hi))
+    }
+}
+
 /// A dragged value kept inside the range (dragging never produces a typed value). With `zero_ok`, a value between 0
 /// and `lo` snaps to 0 when it is nearer to 0 than to `lo`, else to `lo`, so the drag can reach the "0 = automatic" value.
 pub(super) fn clamp_drag(x: f64, lo: f64, hi: f64, zero_ok: bool) -> f64 {
     if zero_ok && x > 0.0 && x < lo { if x < 0.5 * lo { 0.0 } else { lo } } else { x.max(lo).min(hi) }
 }
 
-/// Allowed range as text for hover messages.
+/// Allowed range as text for hover messages (no unit suffix).
 pub(super) fn range_text(lo: f64, hi: f64) -> String {
+    range_text_unit(lo, hi, "")
+}
+
+/// Allowed range as text for hover messages, with an optional display unit suffix.
+pub(super) fn range_text_unit(lo: f64, hi: f64, unit: &str) -> String {
     let f = |x: f64| omp::model::fmt_sci(x);
+    let u = if unit.is_empty() { String::new() } else { format!(" {unit}") };
     match (lo.is_finite(), hi.is_finite()) {
-        (true, true) => format!("{} to {}", f(lo), f(hi)),
-        (true, false) => format!("at least {}", f(lo)),
-        (false, true) => format!("at most {}", f(hi)),
+        (true, true) => format!("{} to {}{u}", f(lo), f(hi)),
+        (true, false) => format!("at least {}{u}", f(lo)),
+        (false, true) => format!("at most {}{u}", f(hi)),
         (false, false) => "any finite number".into(),
     }
 }
 
-/// Red frame and hover text on `r` for an invalid value. The message replaces the caller's own hover text
-/// while the value is invalid: the returned response is flagged as not enabled, which makes a following
-/// `.on_hover_text(..)` show nothing (egui would stack a second tooltip on the same widget otherwise).
+/// Formats the invalid-value hover message for [`checked_aff_unit`] in the displayed unit.
+pub(super) fn invalid_aff_message(val: f64, lo: f64, hi: f64, a: f64, b: f64, zero_ok: bool, unit: &str, kept_previous: bool) -> String {
+    let d_val = if val.is_finite() { to_display(val, a, b) } else { val };
+    let (d_lo, d_hi) = display_range(lo, hi, a, b);
+    let u = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+    let rt = range_text_unit(d_lo, d_hi, unit);
+    let allowed = if zero_ok {
+        let d_zero = to_display(0.0, a, b);
+        format!("{}{u} or {rt}", omp::model::fmt_sci(d_zero))
+    } else {
+        rt
+    };
+    format!(
+        "Invalid value {}{u}: allowed is {allowed}.{}",
+        omp::model::fmt_sci(d_val),
+        if kept_previous { " The previous valid value is still used." } else { "" }
+    )
+}
+
+/// Red frame, high-contrast `!` corner badge, and hover text on `r` for an invalid value. The message
+/// replaces the caller's own hover text while the value is invalid: the returned response is flagged as
+/// not enabled, which makes a following `.on_hover_text(..)` show nothing (egui would stack a second
+/// tooltip on the same widget otherwise).
 pub(super) fn mark_invalid(ui: &egui::Ui, r: &egui::Response, what: &str) -> egui::Response {
-    let col: Color32 = theme::error(ui.visuals().dark_mode);
-    ui.painter().rect_stroke(r.rect.expand(1.0), 3.0, egui::Stroke::new(1.5, col), egui::StrokeKind::Outside);
+    let dark = ui.visuals().dark_mode;
+    let col: Color32 = theme::error(dark);
+    let ink: Color32 = theme::on_solid(col);
+    let painter = ui.painter();
+    painter.rect_stroke(r.rect.expand(1.0), 3.0, Stroke::new(1.5, col), egui::StrokeKind::Outside);
+    // High-contrast `!` badge on the top-right corner (non-color-only indicator for accessibility)
+    let center = Pos2::new(r.rect.right() - 1.0, r.rect.top() + 1.0);
+    let radius = 5.5;
+    painter.circle_filled(center, radius, col);
+    painter.line_segment([center + Vec2::new(0.0, -3.0), center + Vec2::new(0.0, 0.8)], Stroke::new(1.5, ink));
+    painter.circle_filled(center + Vec2::new(0.0, 2.7), 0.95, ink);
     let mut out = r.clone().on_hover_text(what.to_string());
     out.flags.remove(egui::response::Flags::ENABLED);
     out
@@ -71,7 +131,7 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
 ) -> egui::Response {
     let id = ui.next_auto_id();
     let before = v.to_f64();
-    let refused = ui.data(|d| d.get_temp::<Refused>(id)).filter(|p| p.base == before);
+    let refused = ui.data(|d| d.get_temp::<Refused>(id)).filter(|p| p.matches_base(before));
     let mut d: T = match refused {
         Some(p) => T::from_f64(p.bad),
         None => *v,
@@ -95,28 +155,51 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
             r.flags.remove(egui::response::Flags::CHANGED);
         }
     }
-    let shown_out = bad.is_none() && !(before >= lo && before <= hi);
+    let shown_out = bad.is_none() && !accept(before, lo, hi, false);
     if bad.is_some() || shown_out {
         let val = bad.unwrap_or(before);
-        let msg = format!("Invalid value {}: allowed range is {}.{}", omp::model::fmt_sci(val), range_text(lo, hi), if bad.is_some() { " The previous valid value is still used." } else { "" });
+        let msg = format!(
+            "Invalid value {}: allowed range is {}.{}",
+            omp::model::fmt_sci(val),
+            range_text(lo, hi),
+            if bad.is_some() { " The previous valid value is still used." } else { "" }
+        );
         r = mark_invalid(ui, &r, &msg);
     }
     r
 }
 
-/// Number input showing the stored value `v` as `a·v + b` (display unit), allowed `lo..=hi` in the stored
-/// unit, plus exactly 0 when `zero_ok` (e.g. 0 = automatic time step). Validation on lost focus as in
-/// [`bounded_drag`]. `min_speed` is the minimum drag speed in the stored unit.
-pub(super) fn checked_aff(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64, min_speed: f64, lo: f64, hi: f64, zero_ok: bool) -> egui::Response {
+/// Number input showing the stored value `v` as `a·v + b` (display unit `unit`), allowed `lo..=hi` in the
+/// stored unit, plus exactly 0 when `zero_ok` (e.g. 0 = automatic time step). Validation on lost focus as
+/// in [`bounded_drag`]. `min_speed` is the minimum drag speed in the stored unit. Invalid tooltips report
+/// the entered value and allowed bounds in the displayed unit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn checked_aff_unit(
+    ui: &mut egui::Ui,
+    v: &mut f64,
+    a: f64,
+    b: f64,
+    min_speed: f64,
+    lo: f64,
+    hi: f64,
+    zero_ok: bool,
+    unit: &str,
+) -> egui::Response {
     let ok = |x: f64| accept(x, lo, hi, zero_ok);
     let id = ui.next_auto_id();
     let before = *v;
-    let refused = ui.data(|d| d.get_temp::<Refused>(id)).filter(|p| p.base == before);
+    let refused = ui.data(|d| d.get_temp::<Refused>(id)).filter(|p| p.matches_base(before));
     let mut bad: Option<f64> = refused.map(|p| p.bad);
     let stored = bad.unwrap_or(before);
     let mut d = to_display(stored, a, b);
     let speed = (d.abs() * 0.01).max(min_speed * a.abs());
-    let mut r = ui.add(egui::DragValue::new(&mut d).speed(speed).update_while_editing(false).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci));
+    let mut r = ui.add(
+        egui::DragValue::new(&mut d)
+            .speed(speed)
+            .update_while_editing(false)
+            .custom_formatter(|n, _| omp::model::fmt_sci(n))
+            .custom_parser(omp::model::parse_sci),
+    );
     if r.changed() {
         let mut x = from_display(d, a, b);
         if r.dragged() {
@@ -135,17 +218,136 @@ pub(super) fn checked_aff(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64, min_sp
     let shown_out = bad.is_none() && !ok(before);
     if bad.is_some() || shown_out {
         let val = bad.unwrap_or(before);
-        let rt = range_text(lo, hi);
-        let allowed = if zero_ok { format!("0 or {rt}") } else { rt };
-        let msg = format!("Invalid value {}: allowed is {}.{}", omp::model::fmt_sci(val), allowed, if bad.is_some() { " The previous valid value is still used." } else { "" });
+        let msg = invalid_aff_message(val, lo, hi, a, b, zero_ok, unit, bad.is_some());
         r = mark_invalid(ui, &r, &msg);
     }
     r
 }
 
+/// [`checked_aff_unit`] without a display unit name in the invalid-value tooltip.
+pub(super) fn checked_aff(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64, min_speed: f64, lo: f64, hi: f64, zero_ok: bool) -> egui::Response {
+    checked_aff_unit(ui, v, a, b, min_speed, lo, hi, zero_ok, "")
+}
+
 /// [`bounded_drag`] for a number with the project's scientific-notation formatting / parsing.
 pub(super) fn bounded_sci(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64, speed: f64) -> egui::Response {
     bounded_drag(ui, v, lo, hi, |dv| dv.speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci))
+}
+
+/// Pair of bounded numeric inputs enforcing `min_allowed <= lo < hi <= max_allowed`.
+/// Refuses inverted or out-of-range typed values with an invalid indicator and preserves the previous valid
+/// value. Returns `true` when either bound changed to a new valid value.
+#[allow(dead_code)]
+pub(super) fn bounded_range_pair(ui: &mut egui::Ui, lo: &mut f64, hi: &mut f64, min_allowed: f64, max_allowed: f64, speed: f64) -> bool {
+    let mut changed = false;
+    let id_lo = ui.next_auto_id();
+    let id_hi = id_lo.with("hi");
+    let before_lo = *lo;
+    let before_hi = *hi;
+    let ref_lo = ui.data(|d| d.get_temp::<Refused>(id_lo)).filter(|p| p.matches_base(before_lo));
+    let ref_hi = ui.data(|d| d.get_temp::<Refused>(id_hi)).filter(|p| p.matches_base(before_hi));
+    let mut bad_lo = ref_lo.map(|p| p.bad);
+    let mut bad_hi = ref_hi.map(|p| p.bad);
+    let mut d_lo = bad_lo.unwrap_or(before_lo);
+    let mut d_hi = bad_hi.unwrap_or(before_hi);
+    let eff_speed = speed.max(1e-12);
+
+    ui.horizontal(|ui| {
+        let r_lo = ui.add(
+            egui::DragValue::new(&mut d_lo)
+                .speed(eff_speed)
+                .prefix("min ")
+                .update_while_editing(false)
+                .custom_formatter(|n, _| omp::model::fmt_sci(n))
+                .custom_parser(omp::model::parse_sci),
+        );
+        if r_lo.changed() {
+            let mut x = d_lo;
+            if r_lo.dragged() {
+                let eps = (before_hi.abs() * 1e-6).max(eff_speed * 0.1);
+                let upper = if before_hi.is_finite() { (before_hi - eps).min(max_allowed) } else { max_allowed };
+                x = x.clamp(min_allowed, upper.max(min_allowed));
+            }
+            if accept(x, min_allowed, max_allowed, false) && x < *hi {
+                *lo = x;
+                ui.data_mut(|m| m.remove_temp::<Refused>(id_lo));
+                bad_lo = None;
+                changed = true;
+            } else {
+                ui.data_mut(|m| m.insert_temp(id_lo, Refused { base: before_lo, bad: x }));
+                bad_lo = Some(x);
+            }
+        }
+        let lo_invalid = bad_lo.is_some() || !accept(*lo, min_allowed, max_allowed, false) || !(*lo < *hi);
+        if lo_invalid {
+            let val = bad_lo.unwrap_or(*lo);
+            let msg = if !accept(val, min_allowed, max_allowed, false) {
+                format!(
+                    "Invalid minimum {}: allowed range is {}.{}",
+                    omp::model::fmt_sci(val),
+                    range_text(min_allowed, max_allowed),
+                    if bad_lo.is_some() { " The previous valid value is still used." } else { "" }
+                )
+            } else {
+                format!(
+                    "Invalid range: minimum ({}) must be strictly less than maximum ({}).{}",
+                    omp::model::fmt_sci(val),
+                    omp::model::fmt_sci(*hi),
+                    if bad_lo.is_some() { " The previous valid value is still used." } else { "" }
+                )
+            };
+            mark_invalid(ui, &r_lo, &msg);
+        }
+
+        ui.label("–");
+
+        let r_hi = ui.add(
+            egui::DragValue::new(&mut d_hi)
+                .speed(eff_speed)
+                .prefix("max ")
+                .update_while_editing(false)
+                .custom_formatter(|n, _| omp::model::fmt_sci(n))
+                .custom_parser(omp::model::parse_sci),
+        );
+        if r_hi.changed() {
+            let mut x = d_hi;
+            if r_hi.dragged() {
+                let eps = (before_lo.abs() * 1e-6).max(eff_speed * 0.1);
+                let lower = if before_lo.is_finite() { (before_lo + eps).max(min_allowed) } else { min_allowed };
+                x = x.clamp(lower.min(max_allowed), max_allowed);
+            }
+            if accept(x, min_allowed, max_allowed, false) && *lo < x {
+                *hi = x;
+                ui.data_mut(|m| m.remove_temp::<Refused>(id_hi));
+                bad_hi = None;
+                changed = true;
+            } else {
+                ui.data_mut(|m| m.insert_temp(id_hi, Refused { base: before_hi, bad: x }));
+                bad_hi = Some(x);
+            }
+        }
+        let hi_invalid = bad_hi.is_some() || !accept(*hi, min_allowed, max_allowed, false) || !(*lo < *hi);
+        if hi_invalid {
+            let val = bad_hi.unwrap_or(*hi);
+            let msg = if !accept(val, min_allowed, max_allowed, false) {
+                format!(
+                    "Invalid maximum {}: allowed range is {}.{}",
+                    omp::model::fmt_sci(val),
+                    range_text(min_allowed, max_allowed),
+                    if bad_hi.is_some() { " The previous valid value is still used." } else { "" }
+                )
+            } else {
+                format!(
+                    "Invalid range: maximum ({}) must be strictly greater than minimum ({}).{}",
+                    omp::model::fmt_sci(val),
+                    omp::model::fmt_sci(*lo),
+                    if bad_hi.is_some() { " The previous valid value is still used." } else { "" }
+                )
+            };
+            mark_invalid(ui, &r_hi, &msg);
+        }
+    });
+    changed
 }
 
 #[cfg(test)]
@@ -266,5 +468,41 @@ mod tests {
     #[test]
     fn range_text_uses_the_field_number_format() {
         assert_eq!(range_text(0.1 + 0.2, 1e5), "0.3 to 1e5");
+    }
+
+    #[test]
+    fn invalid_aff_message_reports_celsius_offset_in_display_unit() {
+        // Stored in K, displayed in °C (d = v - 273.15), allowed at least 1 K (-272.15 °C)
+        let (a, b) = (1.0, -273.15);
+        let bad_stored = from_display(-300.0, a, b);
+        let msg = invalid_aff_message(bad_stored, 1.0, f64::INFINITY, a, b, false, "°C", false);
+        assert_eq!(msg, "Invalid value -300 °C: allowed is at least -272.15 °C.");
+    }
+
+    #[test]
+    fn invalid_aff_message_reports_ms_scale_and_zero_ok() {
+        // Stored in s, displayed in ms (d = 1000 * v), allowed 0 or 1e-6..1 s (1e-3..1000 ms)
+        let (a, b) = (1000.0, 0.0);
+        let bad_stored = from_display(2000.0, a, b);
+        let msg = invalid_aff_message(bad_stored, 1e-6, 1.0, a, b, true, "ms", true);
+        assert_eq!(msg, "Invalid value 2000 ms: allowed is 0 ms or 0.001 to 1000 ms. The previous valid value is still used.");
+    }
+
+    #[test]
+    fn display_range_swaps_bounds_for_negative_scale() {
+        // d = -2 * v + 10: stored [1, +inf) maps to (-inf, 8]
+        let (lo, hi) = display_range(1.0, f64::INFINITY, -2.0, 10.0);
+        assert!(lo.is_infinite() && lo.is_sign_negative());
+        assert_eq!(hi, 8.0);
+        let msg = invalid_aff_message(0.0, 1.0, f64::INFINITY, -2.0, 10.0, false, "", false);
+        assert_eq!(msg, "Invalid value 10: allowed is at most 8.");
+    }
+
+    #[test]
+    fn refused_matches_nan_base_by_bits() {
+        let r = Refused { base: f64::NAN, bad: 1.0 };
+        assert!(r.matches_base(f64::NAN), "NaN stored base must match Refused via bit comparison");
+        assert!(!r.matches_base(0.0), "changing stored value from NaN to finite invalidates Refused");
+        assert!(!accept(f64::NAN, f64::NEG_INFINITY, f64::INFINITY, false));
     }
 }

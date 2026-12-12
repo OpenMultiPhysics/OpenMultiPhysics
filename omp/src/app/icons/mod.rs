@@ -21,30 +21,22 @@ pub mod pen;
 pub mod ui;
 pub mod views;
 
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
 use eframe::egui::{self, Atom, Color32, Pos2, Rect, Response, Sense, Stroke, Vec2, epaint::PathShape, pos2, vec2};
 pub use pen::Icon;
-use pen::{GRID, Op, Pen};
+use pen::{GRID, Op, Pen, STROKE};
+pub use ui::GEOM;
 
 /// Default icon size next to body text, in points.
 pub const SIZE: f32 = 16.0;
-
-/// Geometry Editor toolbar icon.
-pub const GEOM: Icon = Icon("geom");
 
 /// Placeholder for a name no module draws (a rounded square with a question mark).
 const MISSING: Icon = Icon("missing");
 
 fn draw(icon: Icon) -> Pen {
     let mut p = Pen::new();
-    if icon.0 == "geom" {
-        // Isometric prism with highlighted top vertex/edges
-        p.poly(&[[12.0, 3.0], [20.5, 7.5], [20.5, 16.5], [12.0, 21.0], [3.5, 16.5], [3.5, 7.5], [12.0, 3.0]]);
-        p.line([3.5, 7.5], [12.0, 12.0]);
-        p.line([20.5, 7.5], [12.0, 12.0]);
-        p.line([12.0, 12.0], [12.0, 21.0]);
-        p.dot([12.0, 12.0], 1.4);
-        return p;
-    }
     if !(ui::draw(icon.0, &mut p) || views::draw(icon.0, &mut p) || comp_mech::draw(icon.0, &mut p) || comp_phys::draw(icon.0, &mut p)) {
         debug_assert!(icon == MISSING || cfg!(test), "icon {:?} is not drawn by any module", icon.0);
         p = Pen::new();
@@ -56,6 +48,22 @@ fn draw(icon: Icon) -> Pen {
     p
 }
 
+/// Evaluates `icon` once per icon name and caches its tessellated [`Op`] list for reuse across frames.
+fn with_ops<R>(icon: Icon, f: impl FnOnce(&[Op]) -> R) -> R {
+    static CACHE: OnceLock<RwLock<HashMap<&'static str, Vec<Op>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(map) = cache.read() {
+        if let Some(ops) = map.get(icon.0) {
+            return f(ops);
+        }
+    }
+    let ops = draw(icon).ops;
+    if let Ok(mut map) = cache.write() {
+        map.entry(icon.0).or_insert_with(|| ops.clone());
+    }
+    f(&ops)
+}
+
 /// Paints `icon` centered in `rect` (square, the smaller side) in `color`.
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let side = rect.width().min(rect.height());
@@ -65,36 +73,70 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let k = side / GRID;
     let o = rect.center() - Vec2::splat(0.5 * side);
     let tp = |p: &pen::P| pos2(o.x + p[0] * k, o.y + p[1] * k);
-    for op in &draw(icon).ops {
-        match op {
-            Op::Path { pts, closed, w } => {
-                let w = (w * k).max(1.0);
-                let stroke = Stroke::new(w, color);
-                let v: Vec<Pos2> = pts.iter().map(tp).collect();
-                // round caps and joins: dots at the vertices of short (hand-placed) polylines;
-                // sampled curves have many points and smooth joins already
-                if v.len() <= 12 {
-                    for p in &v {
-                        painter.circle_filled(*p, 0.5 * w, color);
+    let stroke_style = |w: f32| -> (f32, Color32) {
+        let is_thin = w < STROKE * 0.85;
+        if is_thin {
+            let sw = (w * k).max(0.75);
+            let col = if side < 13.0 { color.gamma_multiply(0.78) } else { color };
+            (sw, col)
+        } else {
+            ((w * k).max(1.0), color)
+        }
+    };
+    with_ops(icon, |ops| {
+        for op in ops {
+            match op {
+                Op::Path { pts, closed, w } => {
+                    let (sw, col) = stroke_style(*w);
+                    let stroke = Stroke::new(sw, col);
+                    let v: Vec<Pos2> = pts.iter().map(tp).collect();
+                    if v.is_empty() {
+                        continue;
                     }
-                } else if !closed {
-                    painter.circle_filled(v[0], 0.5 * w, color);
-                    painter.circle_filled(*v.last().unwrap(), 0.5 * w, color);
+                    // Round end caps and sharp-corner joins for opaque strokes only: translucent
+                    // strokes skip overlapping cap circles so alpha never double-blends into dark
+                    // knots at vertices. Angle check treats all polygons uniformly regardless of
+                    // vertex count while skipping smooth sampled curves.
+                    if col.a() == 255 {
+                        let cap_r = 0.5 * sw;
+                        if v.len() == 1 {
+                            painter.circle_filled(v[0], cap_r, col);
+                            continue;
+                        }
+                        if !*closed {
+                            painter.circle_filled(v[0], cap_r, col);
+                            painter.circle_filled(v[v.len() - 1], cap_r, col);
+                        }
+                        let n = v.len();
+                        let join_range = if *closed { 0..n } else { 1..(n - 1) };
+                        for i in join_range {
+                            let prev = v[(i + n - 1) % n];
+                            let curr = v[i];
+                            let next = v[(i + 1) % n];
+                            let d0 = curr - prev;
+                            let d1 = next - curr;
+                            let (l0, l1) = (d0.length(), d1.length());
+                            if l0 > 1e-4 && l1 > 1e-4 && d0.dot(d1) < 0.95 * l0 * l1 {
+                                painter.circle_filled(curr, cap_r, col);
+                            }
+                        }
+                    }
+                    painter.add(if *closed { PathShape::closed_line(v, stroke) } else { PathShape::line(v, stroke) });
                 }
-                painter.add(if *closed { PathShape::closed_line(v, stroke) } else { PathShape::line(v, stroke) });
-            }
-            Op::Circle { c, r, w } => {
-                painter.circle_stroke(tp(c), r * k, Stroke::new((w * k).max(1.0), color));
-            }
-            Op::Fill { pts } => {
-                let v: Vec<Pos2> = pts.iter().map(tp).collect();
-                painter.add(egui::Shape::convex_polygon(v, color, Stroke::new(0.5 * k, color)));
-            }
-            Op::Dot { c, r } => {
-                painter.circle_filled(tp(c), r * k, color);
+                Op::Circle { c, r, w } => {
+                    let (sw, col) = stroke_style(*w);
+                    painter.circle_stroke(tp(c), r * k, Stroke::new(sw, col));
+                }
+                Op::Fill { pts } => {
+                    let v: Vec<Pos2> = pts.iter().map(tp).collect();
+                    painter.add(egui::Shape::convex_polygon(v, color, Stroke::new(0.5 * k, color)));
+                }
+                Op::Dot { c, r } => {
+                    painter.circle_filled(tp(c), (r * k).max(1.05), color);
+                }
             }
         }
-    }
+    });
 }
 
 /// Icon atom of the default size in the text color of the widget it is part of.
@@ -129,11 +171,21 @@ pub fn tool_button(ui: &mut egui::Ui, icon: Icon, size: f32, tip: &str) -> Respo
 
 /// Icon in front of a label (not interactive).
 pub fn label(ui: &mut egui::Ui, icon: Icon, text: impl Into<egui::WidgetText>) -> Response {
+    let col = ui.visuals().text_color();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        let col = ui.visuals().text_color();
         show(ui, icon, SIZE, col);
         ui.label(text);
+    })
+    .response
+}
+
+/// Icon in front of a label, both tinted with `color` (e.g. weak, disabled, or status color).
+pub fn label_colored(ui: &mut egui::Ui, icon: Icon, text: impl Into<egui::WidgetText>, color: Color32) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        show(ui, icon, SIZE, color);
+        ui.label(text.into().color(color));
     })
     .response
 }
@@ -170,9 +222,72 @@ pub fn physics(p: omp::library::Physics) -> Icon {
 mod tests {
     use super::*;
 
-    /// Every declared icon is drawn, and every component kind of the library has an icon.
+    fn check_bounds_and_non_degenerate(name: &str, ops: &[Op]) {
+        const MIN: f32 = 0.5;
+        const MAX: f32 = 23.5;
+        assert!(!ops.is_empty(), "{name} draws nothing");
+        for (idx, op) in ops.iter().enumerate() {
+            match op {
+                Op::Path { pts, closed, w } => {
+                    assert!(pts.len() >= 2, "{name} op#{idx} has fewer than 2 points");
+                    assert!(*w > 0.0 && w.is_finite(), "{name} op#{idx} has invalid stroke width {w}");
+                    let hw = 0.5 * w;
+                    for (seg, pair) in pts.windows(2).enumerate() {
+                        let d = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                        assert!(d > 1e-4, "{name} op#{idx} seg#{seg} is degenerate ({:?} -> {:?})", pair[0], pair[1]);
+                    }
+                    if *closed {
+                        let first = pts[0];
+                        let last = *pts.last().unwrap();
+                        let d = (first[0] - last[0]).hypot(first[1] - last[1]);
+                        assert!(d > 1e-4, "{name} op#{idx} closed path duplicates start/end ({first:?})");
+                    }
+                    for pt in pts {
+                        assert!(pt[0].is_finite() && pt[1].is_finite(), "{name} op#{idx} has non-finite point {pt:?}");
+                        assert!(
+                            pt[0] - hw >= MIN && pt[0] + hw <= MAX && pt[1] - hw >= MIN && pt[1] + hw <= MAX,
+                            "{name} op#{idx} point {pt:?} (half-w {hw:.2}) exceeds [{MIN}, {MAX}]"
+                        );
+                    }
+                }
+                Op::Circle { c, r, w } => {
+                    assert!(*r > 1e-4 && r.is_finite(), "{name} op#{idx} has degenerate circle radius {r}");
+                    assert!(*w > 0.0 && w.is_finite(), "{name} op#{idx} has invalid stroke width {w}");
+                    let pad = r + 0.5 * w;
+                    assert!(
+                        c[0] - pad >= MIN && c[0] + pad <= MAX && c[1] - pad >= MIN && c[1] + pad <= MAX,
+                        "{name} op#{idx} circle center {c:?} r={r} exceeds [{MIN}, {MAX}]"
+                    );
+                }
+                Op::Fill { pts } => {
+                    assert!(pts.len() >= 3, "{name} op#{idx} fill has fewer than 3 vertices");
+                    let hw = 0.25;
+                    for pt in pts {
+                        assert!(pt[0].is_finite() && pt[1].is_finite(), "{name} op#{idx} has non-finite fill point {pt:?}");
+                        assert!(
+                            pt[0] - hw >= MIN && pt[0] + hw <= MAX && pt[1] - hw >= MIN && pt[1] + hw <= MAX,
+                            "{name} op#{idx} fill point {pt:?} exceeds [{MIN}, {MAX}]"
+                        );
+                    }
+                }
+                Op::Dot { c, r } => {
+                    assert!(*r > 1e-4 && r.is_finite(), "{name} op#{idx} has degenerate dot radius {r}");
+                    assert!(
+                        c[0] - r >= MIN && c[0] + r <= MAX && c[1] - r >= MIN && c[1] + r <= MAX,
+                        "{name} op#{idx} dot center {c:?} r={r} exceeds [{MIN}, {MAX}]"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every declared icon is drawn, `GEOM` and `PHYS_MAGNETIC` are registered in `ui::ALL`,
+    /// and every component kind of the library has an icon.
     #[test]
     fn all_icons_are_drawn_and_all_kinds_mapped() {
+        assert!(ui::ALL.contains(&GEOM), "GEOM missing from ui::ALL");
+        assert!(ui::ALL.contains(&ui::PHYS_MAGNETIC), "PHYS_MAGNETIC missing from ui::ALL");
+
         for set in [ui::ALL, views::ALL, comp_mech::ALL, comp_phys::ALL] {
             for i in set {
                 let mut p = Pen::new();
@@ -180,11 +295,34 @@ mod tests {
                 assert!(!p.ops.is_empty(), "{:?} draws nothing", i.0);
             }
         }
-        for name in ["geom", "component", "phys_acoustics", "phys_chemistry", "phys_electric", "phys_cfd", "phys_fluids", "phys_magnetic", "phys_mechanics", "phys_thermal"] {
-            assert!(!draw(Icon(name)).ops.is_empty(), "{name} not drawn");
+        for table in [comp_mech::BY_KIND, comp_phys::BY_KIND] {
+            for (kind_name, icon) in table {
+                let mut p = Pen::new();
+                assert!(ui::draw(icon.0, &mut p) || views::draw(icon.0, &mut p) || comp_mech::draw(icon.0, &mut p) || comp_phys::draw(icon.0, &mut p), "kind {kind_name} -> {:?} not drawn", icon.0);
+                assert!(!p.ops.is_empty(), "kind {kind_name} -> {:?} draws nothing", icon.0);
+            }
         }
         for d in omp::library::library() {
             assert!(kind(d.kind) != Icon("component"), "component kind {} has no icon", d.kind);
+        }
+    }
+
+    /// Every icon stays inside `[0.5, 23.5]` including stroke half-width and contains no
+    /// zero-length lines, duplicate vertices, or zero-span arcs.
+    #[test]
+    fn all_icons_within_bounds_and_non_degenerate() {
+        for set in [ui::ALL, views::ALL, comp_mech::ALL, comp_phys::ALL] {
+            for icon in set {
+                let ops = draw(*icon).ops;
+                check_bounds_and_non_degenerate(icon.0, &ops);
+                with_ops(*icon, |cached| assert_eq!(cached.len(), ops.len(), "cache mismatch for {}", icon.0));
+            }
+        }
+        for table in [comp_mech::BY_KIND, comp_phys::BY_KIND] {
+            for (_, icon) in table {
+                let ops = draw(*icon).ops;
+                check_bounds_and_non_degenerate(icon.0, &ops);
+            }
         }
     }
 }

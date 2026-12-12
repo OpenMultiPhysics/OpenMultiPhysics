@@ -9,15 +9,15 @@
 
 use super::doc::Doc;
 use super::icons::{self, ui as ic};
-use super::{OmpApp, View, subasm};
-use eframe::egui::{self, Color32, RichText};
-use omp::library::{self, Cat, CompDef, Dim, Physics};
+use super::{OmpApp, View, subasm, theme, viewkit};
+use eframe::egui::{self, RichText};
+use omp::library::{self, Cat, CompDef, Dim, Domain, Physics};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-/// Role of a component in a model (third level of the library tree).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CompType {
+/// Role of a component in a model (third level of the library tree; shared with `home.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CompType {
     Body,
     Device,
     Connection,
@@ -30,8 +30,8 @@ enum CompType {
 
 impl CompType {
     /// Order of the groups in the tree.
-    const ALL: [CompType; 8] = [CompType::Body, CompType::Device, CompType::Connection, CompType::Source, CompType::Boundary, CompType::Control, CompType::Sensor, CompType::Analysis];
-    fn name(self) -> &'static str {
+    pub(super) const ALL: [CompType; 8] = [CompType::Body, CompType::Device, CompType::Connection, CompType::Source, CompType::Boundary, CompType::Control, CompType::Sensor, CompType::Analysis];
+    pub(super) fn name(self) -> &'static str {
         match self {
             CompType::Body => "Bodies",
             CompType::Device => "Elements & devices",
@@ -45,7 +45,7 @@ impl CompType {
     }
 }
 
-fn comp_type(d: &CompDef) -> CompType {
+pub(super) fn comp_type(d: &CompDef) -> CompType {
     let k = d.kind;
     if omp::control::is_control(k) {
         return CompType::Control;
@@ -74,16 +74,16 @@ fn comp_type(d: &CompDef) -> CompType {
 }
 
 /// A library component with the data the filters and the tree need, computed once.
-struct Entry {
-    def: &'static CompDef,
-    phys: Vec<Physics>,
-    ty: CompType,
+pub(super) struct Entry {
+    pub(super) def: &'static CompDef,
+    pub(super) phys: Vec<Physics>,
+    pub(super) ty: CompType,
     /// lower-case text the search looks into: name, kind, physics library and description
-    hay: String,
+    pub(super) hay: String,
 }
 
 /// All library components, sorted by name.
-fn index() -> &'static [Entry] {
+pub(super) fn index() -> &'static [Entry] {
     static IDX: OnceLock<Vec<Entry>> = OnceLock::new();
     IDX.get_or_init(|| {
         let mut v: Vec<Entry> = library::library()
@@ -187,6 +187,7 @@ impl OmpApp {
     }
 
     pub(super) fn library_panel(ui: &mut egui::Ui, doc: &mut Doc, lib_filter: &mut String, lib_physics: &mut BTreeSet<Physics>, lib_open: &mut bool) {
+        let dark = ui.visuals().dark_mode;
         let state_id = egui::Id::unique("comp_library_state");
         let mut st: LibState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
         ui.add_space(4.0);
@@ -198,20 +199,25 @@ impl OmpApp {
                 }
             });
         });
-        ui.add(egui::TextEdit::singleline(&mut *lib_filter).hint_text("search…"));
+        let idx = index();
+        let f_pre = lib_filter.trim().to_lowercase();
+        let match_label = (!f_pre.is_empty()).then(|| {
+            let n = idx.iter().filter(|e| e.hay.contains(&f_pre)).count();
+            format!("{n}")
+        });
+        viewkit::search_box(ui, egui::Id::unique("comp_lib_search"), lib_filter, "Search components…", match_label.as_deref());
         // switch between the two arrangements of filters and tree
         ui.horizontal(|ui| {
             let (label, tip) = if st.by_dim_tree {
-                ("⇄ Tree: dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
+                ("Tree: Dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
             } else {
-                ("⇄ Tree: physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
+                ("Tree: Physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
             };
-            if ui.small_button(label).on_hover_text(tip).clicked() {
+            if ui.add(icons::button(ic::FILTER, label)).on_hover_text(tip).clicked() {
                 st.by_dim_tree = !st.by_dim_tree;
             }
         });
         let by_dim_tree = st.by_dim_tree;
-        let idx = index();
         // filter buttons (several can be on, none = all)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -238,8 +244,8 @@ impl OmpApp {
                     let bit = 1u8 << i;
                     let on = st.dims & bit != 0;
                     let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
-                    let c = dim.color();
-                    if ui.selectable_label(on, RichText::new(dim.short()).color(Color32::from_rgb(c[0], c[1], c[2])).strong()).on_hover_text(format!("{}: {n} components; click to toggle (several dimensions can be combined)", dim.name())).clicked() {
+                    let col = theme::dim_color(dim, dark);
+                    if ui.selectable_label(on, RichText::new(dim.short()).color(col).strong()).on_hover_text(format!("{}: {n} components; click to toggle (several dimensions can be combined)", dim.name())).clicked() {
                         st.dims ^= bit;
                     }
                 }
@@ -265,7 +271,7 @@ impl OmpApp {
         }
         let auto_expand = filtering && filter_changed;
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
-            subasm::library_section(ui, doc);
+            subasm::library_section(ui, doc, &f, auto_expand);
             Self::stdcells_library_section(ui, doc, &f, &phys, auto_expand);
             let items: Vec<&Entry> = idx.iter().filter(|e| e.def.cat != Cat::Vehicle && matches(e)).collect();
             if by_dim_tree {
@@ -274,8 +280,8 @@ impl OmpApp {
                     if of_dim.is_empty() {
                         continue;
                     }
-                    let c = dim.color();
-                    egui::CollapsingHeader::new(RichText::new(dim.name()).color(Color32::from_rgb(c[0], c[1], c[2])).strong())
+                    let col = theme::dim_color(dim, dark);
+                    egui::CollapsingHeader::new(RichText::new(dim.name()).color(col).strong())
                         .id_salt(format!("dim_{}", dim.short()))
                         .default_open(dim == Dim::D3 || auto_expand)
                         .open(auto_expand.then_some(true))
@@ -297,7 +303,7 @@ impl OmpApp {
             // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
             let veh: Vec<&Entry> = idx.iter().filter(|e| e.def.cat == Cat::Vehicle && matches(e)).collect();
             if !veh.is_empty() {
-                let vcol = Color32::from_rgb(110, 200, 140);
+                let vcol = theme::domain_color(Domain::Vehicle, dark);
                 let vid = ui.make_persistent_id("veh_group_open");
                 let mut vopen = ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
                 if auto_expand {

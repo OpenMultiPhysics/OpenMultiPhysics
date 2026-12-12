@@ -63,13 +63,10 @@ impl Cam {
     }
 }
 
-/// (background, text, outline) colors of the theme.
+/// (background, text, outline) colors of the theme (pure neutral greys, zero blue tint).
 pub fn theme(dark: bool) -> (Color32, Color32, Color32) {
-    if dark {
-        (Color32::from_rgb(24, 26, 30), Color32::from_gray(225), Color32::from_gray(150))
-    } else {
-        (Color32::from_rgb(246, 247, 249), Color32::from_gray(30), Color32::from_gray(70))
-    }
+    let text = if dark { Color32::from_gray(220) } else { Color32::from_gray(38) };
+    (super::theme::canvas_fill(dark), text, super::theme::border_default(dark))
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -147,39 +144,228 @@ pub fn playback_space_pressed(ui: &egui::Ui) -> bool {
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
 }
 
-/// Tooltip box at the pointer.
+/// Tooltip box at the pointer, clamped to all four edges of `rect`.
 pub fn tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: bool) {
-    let (_, tc, wall) = theme(dark);
+    let (_, tc, _) = theme(dark);
     let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.0), tc);
-    let mut r = Rect::from_min_size(p + Vec2::new(16.0, 12.0), g.size() + Vec2::splat(12.0));
-    if r.right() > rect.right() {
+    let pad = 2.0;
+    let size = g.size() + Vec2::splat(12.0);
+    let mut r = Rect::from_min_size(p + Vec2::new(16.0, 12.0), size);
+    if r.right() > rect.right() - pad {
         r = r.translate(Vec2::new(-r.width() - 28.0, 0.0));
     }
-    if r.bottom() > rect.bottom() {
-        r = r.translate(Vec2::new(0.0, rect.bottom() - r.bottom()));
+    if r.right() > rect.right() - pad {
+        r = r.translate(Vec2::new((rect.right() - pad) - r.right(), 0.0));
     }
-    painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 235) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 240) });
-    painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall), StrokeKind::Inside);
+    if r.left() < rect.left() + pad {
+        r = r.translate(Vec2::new((rect.left() + pad) - r.left(), 0.0));
+    }
+    if r.bottom() > rect.bottom() - pad {
+        r = r.translate(Vec2::new(0.0, (rect.bottom() - pad) - r.bottom()));
+    }
+    if r.top() < rect.top() + pad {
+        r = r.translate(Vec2::new(0.0, (rect.top() + pad) - r.top()));
+    }
+    painter.rect_filled(r, CornerRadius::same(super::theme::R_SM), super::theme::popover_fill(dark));
+    painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
     painter.galley(r.min + Vec2::splat(6.0), g, tc);
 }
 
-/// Vertical color bar at the right edge of `rect`.
-pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
-    let h = 160.0_f32.min(rect.height() - 70.0).max(40.0);
-    let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, rect.top() + 34.0), Vec2::new(14.0, h));
+/// Configuration for an interactive color-scale legend ([`legend_interactive`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorScaleCfg {
+    pub cmap: wbm::render::Colormap,
+    pub global_range: bool,
+    pub log_scale: bool,
+    pub manual: bool,
+    pub min: f64,
+    pub max: f64,
+    pub auto_cmap: bool,
+}
+
+impl Default for ColorScaleCfg {
+    fn default() -> Self {
+        ColorScaleCfg {
+            cmap: wbm::render::Colormap::Turbo,
+            global_range: false,
+            log_scale: false,
+            manual: false,
+            min: 0.0,
+            max: 1.0,
+            auto_cmap: true,
+        }
+    }
+}
+
+/// Paints a vertical colorbar with a translucent themed backdrop plate and returns the plate `Rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_legend_plate(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    lo: f32,
+    hi: f32,
+    tc: Color32,
+    dark: bool,
+    interactive: bool,
+    cm: &dyn Fn(f32) -> Color32,
+) -> Rect {
+    let font = FontId::proportional(super::theme::FONT_MIN);
+    let g_title = painter.layout_no_wrap(label.to_string(), font.clone(), tc);
+    let g_hi = painter.layout_no_wrap(fmt2(hi as f64), font.clone(), tc);
+    let g_mid = painter.layout_no_wrap(fmt2(0.5 * (lo as f64 + hi as f64)), font.clone(), tc);
+    let g_lo = painter.layout_no_wrap(fmt2(lo as f64), font, tc);
+
+    let pad_x = 8.0;
+    let pad_y = 7.0;
+    let bar_w = 14.0;
+    let tick_gap = 6.0;
+    let title_gap = 6.0;
+    let chevron_w = if interactive { 14.0 } else { 0.0 };
+    let ticks_w = g_hi.size().x.max(g_mid.size().x).max(g_lo.size().x);
+    let inner_w = (ticks_w + tick_gap + bar_w).max(g_title.size().x + chevron_w);
+    let plate_w = (inner_w + 2.0 * pad_x).min((rect.width() - 12.0).max(44.0));
+    let title_h = g_title.size().y.max(13.0);
+    let max_bar_h = (rect.height() - 16.0 - 2.0 * pad_y - title_h - title_gap - 6.0).max(36.0);
+    let bar_h = 160.0_f32.min(max_bar_h);
+    let plate_h = pad_y + title_h + title_gap + bar_h + pad_y + 4.0;
+
+    let left = (rect.right() - 8.0 - plate_w).max(rect.left() + 4.0);
+    let top = (rect.top() + 8.0).min((rect.bottom() - 4.0 - plate_h).max(rect.top() + 4.0));
+    let plate = Rect::from_min_size(Pos2::new(left, top), Vec2::new(plate_w, plate_h));
+
+    painter.rect_filled(plate, CornerRadius::same(super::theme::R_MD), super::theme::scrim_fill(dark));
+    painter.rect_stroke(plate, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+
+    let title_pos = Pos2::new((plate.right() - pad_x - chevron_w - g_title.size().x).max(plate.left() + pad_x), plate.top() + pad_y);
+    painter.galley(title_pos, g_title, tc);
+    if interactive {
+        let chev = Rect::from_center_size(Pos2::new(plate.right() - pad_x - 5.0, plate.top() + pad_y + title_h * 0.5), Vec2::splat(11.0));
+        icons::paint(painter, chev, ui::CHEVRON_DOWN, tc.gamma_multiply(0.85));
+    }
+
+    let bar = Rect::from_min_size(Pos2::new(plate.right() - pad_x - bar_w, plate.top() + pad_y + title_h + title_gap), Vec2::new(bar_w, bar_h));
     let n = 40;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
-        let y1 = bar.bottom() - t0 * h;
-        let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * h;
+        let y1 = bar.bottom() - t0 * bar_h;
+        let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * bar_h;
         painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(lo + (t0 + 0.5 / n as f32) * (hi - lo)));
     }
-    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-    let f = |v: f32| fmt2(v as f64);
-    painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
-    painter.text(bar.left_center() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(0.5 * (lo + hi)), FontId::proportional(11.0), tc);
-    painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
-    painter.text(bar.right_top() + Vec2::new(0.0, -8.0), Align2::RIGHT_BOTTOM, label, FontId::proportional(11.0), tc);
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, super::theme::border_strong(dark)), StrokeKind::Outside);
+
+    let tick_x = bar.left() - tick_gap;
+    let draw_tick = |y: f32, g: std::sync::Arc<egui::Galley>| {
+        let x = (tick_x - g.size().x).max(plate.left() + pad_x);
+        painter.galley(Pos2::new(x, y - 0.5 * g.size().y), g, tc);
+    };
+    draw_tick(bar.top() + 2.0, g_hi);
+    draw_tick(bar.center().y, g_mid);
+    draw_tick(bar.bottom() - 2.0, g_lo);
+
+    plate
+}
+
+/// Vertical color bar at the right edge of `rect` with a translucent themed backdrop plate.
+pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
+    let dark = super::theme::relative_luminance(tc) > 0.35;
+    paint_legend_plate(painter, rect, label, lo, hi, tc, dark, false, cm);
+}
+
+/// Interactive plated color-scale legend. Clicking the colorbar opens a compact popover for selecting
+/// colormap (`Auto` / `Diverging` / `Viridis` / `Turbo` / `Phase`), range mode (`Auto` / `Global` /
+/// `Manual` `[min, max]`), and `Linear` / `Log` scaling. Returns `true` when `cfg` changed.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn legend_interactive(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    id: egui::Id,
+    title: &str,
+    lo: f32,
+    hi: f32,
+    cfg: &mut ColorScaleCfg,
+    color_fn: &dyn Fn(f32) -> Color32,
+) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let (_, tc, _) = theme(dark);
+    let plate = paint_legend_plate(painter, rect, title, lo, hi, tc, dark, true, color_fn);
+    let resp = ui
+        .interact(plate, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click to configure colormap, range and scale");
+
+    let popup = egui::Popup::from_toggle_button_response(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::LEFT_START);
+    let open = popup.is_open();
+    if resp.hovered() || open {
+        painter.rect_stroke(plate, CornerRadius::same(super::theme::R_MD), Stroke::new(1.5, super::theme::accent(dark)), StrokeKind::Inside);
+    }
+
+    let before = *cfg;
+    popup.show(|ui| {
+        ui.set_min_width(210.0);
+        ui.label(egui::RichText::new("Color scale").strong());
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.label("Colormap:");
+            let cur_name = if cfg.auto_cmap { "Auto" } else { cfg.cmap.name() };
+            egui::ComboBox::from_id_salt(id.with("cmap")).selected_text(cur_name).show_ui(ui, |ui| {
+                if ui.selectable_label(cfg.auto_cmap, "Auto").clicked() {
+                    cfg.auto_cmap = true;
+                }
+                for c in wbm::render::Colormap::ALL {
+                    if ui.selectable_label(!cfg.auto_cmap && cfg.cmap == c, c.name()).clicked() {
+                        cfg.auto_cmap = false;
+                        cfg.cmap = c;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(super::theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.label("Range:");
+            if ui.selectable_label(!cfg.manual && !cfg.global_range, "Auto").on_hover_text("Fit to current frame").clicked() {
+                cfg.manual = false;
+                cfg.global_range = false;
+            }
+            if ui.selectable_label(!cfg.manual && cfg.global_range, "Global").on_hover_text("Fit across all frames").clicked() {
+                cfg.manual = false;
+                cfg.global_range = true;
+            }
+            if ui.selectable_label(cfg.manual, "Manual").on_hover_text("Set explicit minimum and maximum").clicked() {
+                if !cfg.manual && !(cfg.min < cfg.max && cfg.min.is_finite() && cfg.max.is_finite()) {
+                    let (a, b) = (lo as f64, hi as f64);
+                    if a < b && a.is_finite() && b.is_finite() {
+                        cfg.min = a;
+                        cfg.max = b;
+                    } else {
+                        cfg.min = 0.0;
+                        cfg.max = 1.0;
+                    }
+                }
+                cfg.manual = true;
+            }
+        });
+
+        if cfg.manual {
+            let span = (cfg.max - cfg.min).abs().max(1e-6);
+            let min_allowed = if cfg.log_scale { 1e-30 } else { f64::NEG_INFINITY };
+            super::numfield::bounded_range_pair(ui, &mut cfg.min, &mut cfg.max, min_allowed, f64::INFINITY, span * 0.01);
+        }
+
+        ui.add_space(super::theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.label("Scale:");
+            ui.selectable_value(&mut cfg.log_scale, false, "Linear");
+            ui.selectable_value(&mut cfg.log_scale, true, "Log").on_hover_text("Logarithmic color mapping (positive magnitudes)");
+        });
+    });
+
+    *cfg != before
 }
 
 /// Complex amplitude as "magnitude ∠ phase°".
@@ -308,11 +494,20 @@ pub fn nice_length(v: f64) -> f64 {
     p * if m >= 5.0 { 5.0 } else if m >= 2.0 { 2.0 } else { 1.0 }
 }
 
-/// Label of a plot axis tick at `v` on a grid of spacing `step`: [`fmt2`], except that a grid finer than
-/// 0.01 gets the decimals it needs (else neighboring ticks would read the same).
+/// Label of a plot axis tick at `v` on a grid of spacing `step`: [`fmt2`], using compact scientific
+/// notation for small-signal grids (`step < 0.01`, `|v| < 0.01`) so plots never print `0.000000125`,
+/// while keeping extra decimals when zoomed into a larger value so neighboring ticks stay distinct.
 pub fn fmt_tick(v: f64, step: f64) -> String {
     if !(step > 0.0) || step >= 0.01 || !v.is_finite() || v == 0.0 {
         return fmt2(v);
+    }
+    if v.abs() < 0.01 {
+        let mdec = (v.abs().log10().floor() - step.log10().floor()).max(2.0).clamp(2.0, 6.0) as usize;
+        let s = format!("{v:.mdec$e}");
+        return match s.split_once('e') {
+            Some((m, e)) => format!("{}e{e}", trim_zeros(m)),
+            None => s,
+        };
     }
     let dec = (-step.log10()).ceil().clamp(2.0, 9.0) as usize;
     trim_zeros(&format!("{v:.dec$}"))
@@ -427,8 +622,20 @@ pub fn now_line(ui: &egui::Ui, tr: &PlotTransform, x: f64, color: Color32) {
     let frame = *tr.frame();
     let px = tr.position_from_point_x(x);
     if px.is_finite() && px >= frame.left() && px <= frame.right() {
-        ui.painter_at(frame).line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, color));
+        let legacy_yellow = Color32::from_rgba_unmultiplied(255, 210, 60, 120);
+        let col = if color == legacy_yellow {
+            super::theme::cursor_now(ui.visuals().dark_mode)
+        } else {
+            super::theme::adapt_for_theme(color, ui.visuals().dark_mode)
+        };
+        ui.painter_at(frame).line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, col));
     }
+}
+
+/// [`now_line`] using the theme-aware cursor color ([`super::theme::cursor_now`]).
+#[allow(dead_code)]
+pub fn now_line_themed(ui: &egui::Ui, tr: &PlotTransform, x: f64) {
+    now_line(ui, tr, x, super::theme::cursor_now(ui.visuals().dark_mode));
 }
 
 fn prefs_id() -> egui::Id {
@@ -516,33 +723,65 @@ impl Orders {
     }
 }
 
-/// Toolbar widgets of [`Orders`]: the switch, the fundamental (Hz or rpm), the line options and the
-/// axis choice. Returns the (possibly changed) setting; `detected` (when given) enables a button that
-/// takes the fundamental from a measured signal.
+/// Toolbar widgets of [`Orders`]: the switch, the fundamental (Hz or rpm), and a compact popover for
+/// line options, axis choice and auto-detection so narrow toolbars never overflow. Returns the
+/// (possibly changed) setting; `detected` (when given) enables a button that takes the fundamental from
+/// a measured signal.
 pub fn orders_controls(ui: &mut egui::Ui, detected: Option<f64>) -> Orders {
     let ctx = ui.ctx().clone();
     let mut o = Orders::get(&ctx);
     let before = o;
-    ui.checkbox(&mut o.on, "orders").on_hover_text("Mark the orders (multiples) of a fundamental frequency in the spectra, e.g. the shaft speed, the line frequency or the engine firing frequency");
-    if o.on {
-        let (mut v, suffix) = if o.rpm { (o.f0 * 60.0, " rpm") } else { (o.f0, " Hz") };
-        let speed = (v.abs() * 0.01).max(0.01);
-        if super::numfield::bounded_drag(ui, &mut v, (1e-3) as f64, (1e7) as f64, |dv| dv.speed(speed).prefix("fundamental ").suffix(suffix)).on_hover_text("Fundamental (order 1)").changed() {
-            o.f0 = if o.rpm { v / 60.0 } else { v };
-        }
-        ui.selectable_value(&mut o.rpm, false, "Hz");
-        ui.selectable_value(&mut o.rpm, true, "rpm").on_hover_text("Rotational speed: fundamental = rpm / 60");
-        ui.checkbox(&mut o.lines, "lines").on_hover_text("Draw a vertical line at the orders");
-        if o.lines {
-            super::numfield::bounded_drag(ui, &mut o.step, (1) as f64, (100) as f64, |dv| dv.speed(0.1).prefix("every ").suffix(". order")).on_hover_text("Spacing of the lines: every n-th order (2 = orders 2, 4, 6 …)");
-            super::numfield::bounded_drag(ui, &mut o.count, (1) as f64, (200) as f64, |dv| dv.speed(0.2).suffix(" lines")).on_hover_text("Number of lines drawn");
-        }
-        ui.checkbox(&mut o.x_orders, "x in orders").on_hover_text("Frequency axis in orders (frequency / fundamental)");
-        if let Some(f) = detected
-            && ui.button("detect").on_hover_text("Take the fundamental from the dominant periodic component of the first selected channel").clicked() {
-                o.f0 = f;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut o.on, "orders").on_hover_text("Mark the orders (multiples) of a fundamental frequency in the spectra, e.g. the shaft speed, the line frequency or the engine firing frequency");
+        if o.on {
+            let (mut v, suffix) = if o.rpm { (o.f0 * 60.0, " rpm") } else { (o.f0, " Hz") };
+            let speed = (v.abs() * 0.01).max(0.01);
+            if super::numfield::bounded_drag(ui, &mut v, 1e-3, 1e7, |dv| dv.speed(speed).prefix("f₀ ").suffix(suffix))
+                .on_hover_text("Fundamental frequency (order 1)")
+                .changed()
+            {
+                o.f0 = if o.rpm { v / 60.0 } else { v };
             }
-    }
+            let summary = if o.x_orders {
+                "x: order"
+            } else if o.lines {
+                "lines"
+            } else {
+                "options"
+            };
+            let btn = ui
+                .add(icons::button(ui::SETTINGS, summary))
+                .on_hover_text("Order lines, Hz/rpm units, x-axis in orders, and auto-detect");
+            egui::Popup::from_toggle_button_response(&btn)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(210.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Unit:");
+                        ui.selectable_value(&mut o.rpm, false, "Hz");
+                        ui.selectable_value(&mut o.rpm, true, "rpm").on_hover_text("Rotational speed: fundamental = rpm / 60");
+                    });
+                    ui.checkbox(&mut o.lines, "Draw order lines").on_hover_text("Draw a vertical line at each harmonic order");
+                    if o.lines {
+                        ui.horizontal(|ui| {
+                            super::numfield::bounded_drag(ui, &mut o.step, 1.0, 100.0, |dv| dv.speed(0.1).prefix("every ").suffix(". order"))
+                                .on_hover_text("Spacing of the lines: every n-th order (2 = orders 2, 4, 6 …)");
+                            super::numfield::bounded_drag(ui, &mut o.count, 1.0, 200.0, |dv| dv.speed(0.2).suffix(" lines"))
+                                .on_hover_text("Number of lines drawn");
+                        });
+                    }
+                    ui.checkbox(&mut o.x_orders, "X axis in orders").on_hover_text("Frequency axis in orders (frequency / fundamental)");
+                    if let Some(f) = detected
+                        && ui
+                            .button("Detect fundamental")
+                            .on_hover_text("Take the fundamental from the dominant periodic component of the first selected channel")
+                            .clicked()
+                    {
+                        o.f0 = f;
+                    }
+                });
+        }
+    });
     if o != before {
         Orders::set(&ctx, o);
     }
@@ -558,8 +797,9 @@ pub fn order_lines(ui: &egui::Ui, tr: &PlotTransform, o: &Orders, xs: &UnitSel) 
     }
     let frame = *tr.frame();
     let painter = ui.painter_at(frame);
-    let (_, tc, _) = theme(ui.visuals().dark_mode);
-    let col = Color32::from_rgb(240, 170, 60);
+    let dark = ui.visuals().dark_mode;
+    let (_, tc, _) = theme(dark);
+    let col = super::theme::order_line(dark);
     let mut last_label = f32::NEG_INFINITY;
     for j in 1..=o.count {
         let k = j * o.step.max(1);
@@ -567,10 +807,16 @@ pub fn order_lines(ui: &egui::Ui, tr: &PlotTransform, o: &Orders, xs: &UnitSel) 
         if !px.is_finite() || px < frame.left() || px > frame.right() {
             continue;
         }
-        let a = if k == 1 { 150 } else { 70 };
+        let a = if k == 1 {
+            if dark { 170 } else { 200 }
+        } else if dark {
+            85
+        } else {
+            115
+        };
         painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(if k == 1 { 1.5 } else { 1.0 }, col.gamma_multiply(a as f32 / 255.0)));
         if px - last_label >= 26.0 {
-            painter.text(Pos2::new(px + 2.0, frame.top() + 2.0), Align2::LEFT_TOP, k.to_string(), FontId::proportional(10.5), if k == 1 { col } else { tc.gamma_multiply(0.7) });
+            painter.text(Pos2::new(px + 2.0, frame.top() + 2.0), Align2::LEFT_TOP, k.to_string(), FontId::proportional(super::theme::FONT_MIN), if k == 1 { col } else { tc.gamma_multiply(0.75) });
             last_label = px;
         }
     }
@@ -657,43 +903,42 @@ fn unit_rows(ui: &mut egui::Ui, sel: &UnitSel) {
 pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, x: Option<(&str, &str)>, y: Option<(&str, &str)>) {
     let ctx = ui.ctx().clone();
     let frame = *tr.frame();
-    let (_, tc, wall) = theme(ui.visuals().dark_mode);
     let dark = ui.visuals().dark_mode;
-    let chip = |ui: &mut egui::Ui, which: &str, name: &str, native: &str, right: bool, x_rect: Option<Rect>| -> Rect {
+    let (_, tc, _) = theme(dark);
+    let chip = |ui: &mut egui::Ui, which: &str, name: &str, native: &str, bottom_right: bool| -> Rect {
         let sel = UnitSel::get(&ctx, native);
         let text = axis_text(name, &sel.shown);
         let editable = !omp::units::alternatives(native).is_empty();
         let painter = ui.painter_at(frame.expand(2.0));
-        let g = painter.layout_no_wrap(text, FontId::proportional(11.0), tc);
-        let size = g.size() + Vec2::new(if editable { 21.0 } else { 10.0 }, 4.0);
-        let pos = if right {
-            Pos2::new(frame.right() - size.x - 4.0, frame.bottom() - size.y - 4.0)
+        let g = painter.layout_no_wrap(text, FontId::proportional(super::theme::FONT_MIN), tc);
+        let size = g.size() + Vec2::new(if editable { 22.0 } else { 10.0 }, 4.0);
+        // X chip at bottom-right; Y chip at top-left (avoids colliding with curves near y = 0 or the X chip).
+        let pos = if bottom_right {
+            Pos2::new((frame.right() - size.x - 4.0).max(frame.left() + 4.0), frame.bottom() - size.y - 4.0)
         } else {
-            let y_base = frame.bottom() - size.y - 4.0;
-            let y = match x_rect {
-                Some(xr) if frame.left() + 4.0 + size.x + 6.0 > xr.left() => (xr.top() - size.y - 4.0).max(frame.top() + 3.0),
-                _ => y_base,
-            };
-            Pos2::new(frame.left() + 4.0, y)
+            Pos2::new(frame.left() + 4.0, frame.top() + 4.0)
         };
         let r = Rect::from_min_size(pos, size);
         let id = resp.id.with(("axis_chip", which));
         let cr = ui.interact(r, id, if editable { egui::Sense::click() } else { egui::Sense::hover() });
         let hot = editable && cr.hovered();
-        let bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, if hot { 245 } else { 190 }) } else { Color32::from_rgba_unmultiplied(255, 255, 255, if hot { 250 } else { 200 }) };
-        painter.rect_filled(r, CornerRadius::same(4), bg);
-        painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, if hot { tc } else { wall.gamma_multiply(0.6) }), StrokeKind::Inside);
+        let bg = if hot { super::theme::popover_fill(dark) } else { super::theme::scrim_fill(dark) };
+        let stroke = if hot { super::theme::border_strong(dark) } else { super::theme::popover_stroke(dark) };
+        painter.rect_filled(r, CornerRadius::same(super::theme::R_SM), bg);
+        painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, stroke), StrokeKind::Inside);
         painter.galley(r.min + Vec2::new(5.0, 2.0), g, tc);
         if editable {
-            icons::paint(&painter, Rect::from_center_size(Pos2::new(r.right() - 9.0, r.center().y), Vec2::splat(11.0)), ui::CHEVRON_DOWN, tc);
+            icons::paint(&painter, Rect::from_center_size(Pos2::new(r.right() - 9.5, r.center().y), Vec2::splat(12.0)), ui::CHEVRON_DOWN, tc);
             let cr = cr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to change the unit");
             egui::Popup::menu(&cr).show(|ui| unit_rows(ui, &sel));
         }
         r
     };
-    let x_rect = x.map(|(n, u)| chip(ui, "x", n, u, true, None));
+    if let Some((n, u)) = x {
+        chip(ui, "x", n, u, true);
+    }
     if let Some((n, u)) = y {
-        chip(ui, "y", n, u, false, x_rect);
+        chip(ui, "y", n, u, false);
     }
     resp.context_menu(|ui| {
         let mut on = legend_on(ui.ctx());
@@ -728,7 +973,7 @@ pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
         Rect::from_min_max(Pos2::new(frame.left() - 56.0, frame.top()), Pos2::new(frame.left(), frame.bottom())),
     ];
     let (ptr, press, down, pressed, delta, scroll, pinch) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin(), i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.delta(), i.smooth_scroll_delta, i.zoom_delta()));
-    let key = egui::Id::unique(("omp_axis_drag", frame.min.x as i32, frame.min.y as i32));
+    let key = pu.response().id.with("omp_axis_drag");
     let mut drag: Option<(usize, Pos2)> = ctx.data(|d| d.get_temp(key));
     if pressed && let Some(p) = press {
         drag = (0..2).find(|d| strips[*d].contains(p)).map(|d| (d, p));
@@ -852,7 +1097,7 @@ impl Hover {
     pub fn paint_with(&self, ui: &egui::Ui, tr: &PlotTransform, x_name: &str, x_unit: &str, show: &dyn Fn(f64) -> f64, show_y: &dyn Fn(f64) -> f64) {
         let Some(x) = self.x else { return };
         let dark = ui.visuals().dark_mode;
-        let (_, tc, wall) = theme(dark);
+        let (bg, tc, _) = theme(dark);
         let frame = *tr.frame();
         let painter = ui.painter_at(frame);
         let px = tr.position_from_point_x(x);
@@ -860,8 +1105,9 @@ impl Hover {
         painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, line_col));
         for (_, col, y, _) in &self.rows {
             let c = tr.position_from_point(&PlotPoint::new(x, *y));
-            painter.circle_filled(c, 5.5, Color32::from_black_alpha(200));
-            painter.circle_filled(c, 3.6, *col);
+            let dot_col = super::theme::adapt_for_theme(*col, dark);
+            painter.circle_filled(c, 5.5, bg);
+            painter.circle_filled(c, 3.6, dot_col);
         }
         if self.rows.is_empty() {
             return;
@@ -869,7 +1115,7 @@ impl Hover {
         let font = FontId::proportional(11.5);
         let head = painter.layout_no_wrap(format!("{x_name} = {}", fmt_unit(show(x), x_unit)).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
         let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {}", fmt_unit(show_y(*y), u)).trim_end().to_string(), font.clone(), tc)).collect();
-        let more = (self.rows.len() > 12).then(|| painter.layout_no_wrap(format!("+{} more", self.rows.len() - 12), FontId::proportional(11.0), tc.gamma_multiply(0.7)));
+        let more = (self.rows.len() > 12).then(|| painter.layout_no_wrap(format!("+{} more", self.rows.len() - 12), FontId::proportional(super::theme::FONT_MIN), tc.gamma_multiply(0.75)));
         let lh = gal.iter().map(|g| g.size().y).fold(0.0, f32::max).max(13.0) + 2.0;
         let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max).max(more.as_ref().map(|m| m.size().x).unwrap_or(0.0)) + 12.0;
         let more_h = more.as_ref().map(|m| m.size().y + 2.0).unwrap_or(0.0);
@@ -877,13 +1123,14 @@ impl Hover {
         let left = if px + 10.0 + w <= frame.right() { px + 10.0 } else { (px - 10.0 - w).max(frame.left() + 2.0) };
         let top = (frame.top() + 26.0).min(frame.bottom() - h - 2.0).max(frame.top() + 2.0);
         let r = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h));
-        painter.rect_filled(r, CornerRadius::same(4), if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 225) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 230) });
-        painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.7)), StrokeKind::Inside);
+        painter.rect_filled(r, CornerRadius::same(super::theme::R_SM), super::theme::popover_fill(dark));
+        painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
         let mut y = r.top() + 6.0;
         painter.galley(Pos2::new(r.left() + 6.0, y), head.clone(), tc);
         y += head.size().y + 2.0;
         for (g, row) in gal.into_iter().zip(&self.rows) {
-            painter.circle_filled(Pos2::new(r.left() + 11.0, y + lh * 0.5 - 1.0), 3.5, row.1);
+            let dot_col = super::theme::adapt_for_theme(row.1, dark);
+            painter.circle_filled(Pos2::new(r.left() + 11.0, y + lh * 0.5 - 1.0), 3.5, dot_col);
             painter.galley(Pos2::new(r.left() + 20.0, y), g, tc);
             y += lh;
         }
@@ -895,21 +1142,16 @@ impl Hover {
 
 // ------------------------------------------------------------------------ quantity selection
 
-/// Colors of the traces of one plot view (the same cycle in every viewer).
-pub const PAL: [Color32; 8] = [
-    Color32::from_rgb(86, 156, 236),
-    Color32::from_rgb(236, 128, 72),
-    Color32::from_rgb(110, 200, 110),
-    Color32::from_rgb(214, 100, 200),
-    Color32::from_rgb(230, 200, 70),
-    Color32::from_rgb(80, 200, 200),
-    Color32::from_rgb(210, 80, 90),
-    Color32::from_rgb(160, 160, 240),
-];
+/// Theme-aware, colorblind-safe trace line color (>= 3.0:1 on canvas in both themes).
+#[allow(dead_code)]
+pub fn pal_for(i: usize, dark: bool) -> Color32 {
+    super::theme::series_line(i, dark)
+}
 
-/// The `i`-th trace color.
-pub fn pal(i: usize) -> Color32 {
-    PAL[i % PAL.len()]
+/// Theme-aware, colorblind-safe trace text / label color (>= 4.5:1 on panels in both themes).
+#[allow(dead_code)]
+pub fn pal_text(i: usize, dark: bool) -> Color32 {
+    super::theme::series_text(i, dark)
 }
 
 /// Tolerance below which a quantity's samples are considered identically zero ("Zero value").
@@ -1052,6 +1294,28 @@ impl QSel {
         self.on.is_empty()
     }
 
+    /// Number of checked quantities across all components.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.on.len()
+    }
+
+    /// Unchecks every quantity while keeping component default-tracking and caches intact.
+    #[allow(dead_code)]
+    pub fn clear_all(&mut self) {
+        self.on.clear();
+    }
+
+    /// Checks every `(component, quantity key)` pair in `items` without duplicating already checked entries.
+    #[allow(dead_code)]
+    pub fn select_all(&mut self, items: impl IntoIterator<Item = (usize, String)>) {
+        for (ci, key) in items {
+            if !self.is_on(ci, &key) {
+                self.on.push((ci, key));
+            }
+        }
+    }
+
     /// Checks the primary quantities (at most two, preferring non-zero ones) of component `ci` the first time it is selected.
     pub fn ensure_defaults(&mut self, ci: usize, qs: &[Qty]) {
         if self.defaulted.contains(&ci) {
@@ -1191,6 +1455,7 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
         return;
     }
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
     let xs = UnitSel::get(&ctx, x.1);
     let gap = ui.spacing().item_spacing.x;
     let min_w = if units.len() >= 4 { 200.0 } else { 150.0 };
@@ -1203,12 +1468,13 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
                 let resp = with_legend(ui, plot((salt, "trace", *unit, &xs.shown, &ys.shown)).width(w).height(h).link_axis(axis, [true, false])).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, Some(axis));
                     for t in traces.iter().filter(|t| t.unit == *unit) {
-                        hv.line(pu, t.label.clone(), t.color, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
+                        let col = super::theme::adapt_for_theme(t.color, dark);
+                        hv.line(pu, t.label.clone(), col, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
                     }
                     hv
                 });
                 if let Some(t) = now {
-                    now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+                    now_line(ui, &resp.transform, xs.v(t), super::theme::cursor_now(dark));
                 }
                 resp.inner.paint(ui, &resp.transform, x.0, &xs.shown);
                 axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
@@ -1232,45 +1498,54 @@ pub struct StatRow {
 
 /// Single-state results (static equilibrium: initial and equilibrium column; modal / frequency base
 /// state): a value table (values in the displayed units) and one bar plot per unit of the last column.
+/// Stacks vertically when the available width is below 580 pt.
 pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRow], h: f32) {
     if rows.is_empty() {
         ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
         return;
     }
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
     let mut units: Vec<&str> = vec![];
     for r in rows {
         if !units.contains(&r.unit.as_str()) {
             units.push(&r.unit);
         }
     }
-    let wt = (ui.available_width() * 0.45).clamp(260.0, 560.0);
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(wt);
-            egui::ScrollArea::both().id_salt((salt, "static_table")).max_height(h).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-                    ui.label(egui::RichText::new("quantity").strong());
-                    for c in cols {
+    let avail_w = ui.available_width();
+    let stacked = avail_w < 580.0;
+
+    let draw_table = |ui: &mut egui::Ui, max_h: f32| {
+        egui::ScrollArea::both().id_salt((salt, "static_table")).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                ui.label(egui::RichText::new("quantity").strong());
+                for c in cols {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new(*c).strong());
-                    }
-                    ui.label(egui::RichText::new("unit").strong());
-                    ui.end_row();
-                    for r in rows {
-                        let ys = UnitSel::get(&ctx, &r.unit);
-                        ui.label(egui::RichText::new(&r.label).color(r.color));
-                        for ci in 0..cols.len() {
+                    });
+                }
+                ui.label(egui::RichText::new("unit").strong());
+                ui.end_row();
+                for r in rows {
+                    let ys = UnitSel::get(&ctx, &r.unit);
+                    let lbl_col = super::theme::adapt_text_for_theme(r.color, dark);
+                    ui.label(egui::RichText::new(&r.label).color(lbl_col));
+                    for ci in 0..cols.len() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             match r.vals.get(ci) {
-                                Some(v) => ui.label(fmt2(ys.v(*v))),
-                                None => ui.label("–"),
+                                Some(v) => ui.label(egui::RichText::new(fmt2(ys.v(*v))).monospace()),
+                                None => ui.label(egui::RichText::new("–").monospace().weak()),
                             };
-                        }
-                        ui.label(egui::RichText::new(&ys.shown).weak());
-                        ui.end_row();
+                        });
                     }
-                });
+                    ui.label(egui::RichText::new(&ys.shown).weak());
+                    ui.end_row();
+                }
             });
         });
+    };
+
+    let draw_bars_panel = |ui: &mut egui::Ui, bar_h: f32| {
         let gap = ui.spacing().item_spacing.x;
         let min_w = if units.len() >= 4 { 200.0 } else { 150.0 };
         let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(min_w);
@@ -1281,14 +1556,23 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                     let items: Vec<&StatRow> = rows.iter().filter(|r| r.unit == *unit).collect();
                     let labels: Vec<String> = items.iter().map(|r| r.label.clone()).collect();
                     let vals: Vec<f64> = items.iter().map(|r| ys.v(r.vals.last().copied().unwrap_or(0.0))).collect();
-                    let bars: Vec<Bar> = items.iter().zip(&vals).enumerate().map(|(j, (r, v))| Bar::new(j as f64, *v).name(&r.label).fill(r.color).width(0.6)).collect();
+                    let bars: Vec<Bar> = items
+                        .iter()
+                        .zip(&vals)
+                        .enumerate()
+                        .map(|(j, (r, v))| Bar::new(j as f64, *v).name(&r.label).fill(super::theme::adapt_for_theme(r.color, dark)).width(0.6))
+                        .collect();
                     let n = items.len();
                     let resp = plot(("static_bars", salt, *unit, &ys.shown))
                         .width(w)
-                        .height(h)
+                        .height(bar_h)
                         .x_axis_formatter(move |m, _| {
                             let i = m.value.round();
-                            if (m.value - i).abs() < 1e-6 && i >= 0.0 { labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default() } else { String::new() }
+                            if (m.value - i).abs() < 1e-6 && i >= 0.0 {
+                                labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
                         })
                         .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect())
                         .show(ui, |pu| {
@@ -1302,7 +1586,7 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                         if j >= 0 && (j as usize) < items.len() && (pv.x - j as f64).abs() <= 0.4 {
                             let idx = j as usize;
                             let txt = format!("{}: {}", items[idx].label, fmt_unit(vals[idx], &ys.shown));
-                            tip(&ui.painter_at(frame), frame, p, &txt, ui.visuals().dark_mode);
+                            tip(&ui.painter_at(frame), frame, p, &txt, dark);
                         }
                     }
                     axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
@@ -1314,7 +1598,26 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
         } else {
             draw_bars(ui);
         }
-    });
+    };
+
+    if stacked {
+        let th = (h * 0.45).max(110.0);
+        let bh = (h - th - 8.0).max(120.0);
+        ui.vertical(|ui| {
+            draw_table(ui, th);
+            ui.add_space(super::theme::SP_SM);
+            draw_bars_panel(ui, bh);
+        });
+    } else {
+        let wt = (avail_w * 0.45).clamp(260.0, 560.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(wt);
+                draw_table(ui, h);
+            });
+            draw_bars_panel(ui, h);
+        });
+    }
 }
 
 // ----------------------------------------------------------------- frequency-domain plots
@@ -1361,15 +1664,14 @@ pub fn unwrapped_phase(z: &[[f64; 2]]) -> Vec<f64> {
     out
 }
 
-/// Bode plot: magnitude `20·log10 |z|` in dB above, unwrapped phase in degrees below, over a logarithmic
-/// frequency axis (the x axis chip shows the unit of the frequency); the two plots share the x axis and
-/// the hover cursor. `now_f` marks the shown frequency; `h` is the height of both together.
-pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32) {
+/// Bode plot with explicit `reset` flag (resets zoom/pan bounds on both stacked plots when `true`).
+pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32, reset: bool) {
     if curves.is_empty() {
         ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
         return;
     }
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
     let xs = UnitSel::get(&ctx, "Hz");
     let lx = |f: f64| xs.v(f).max(1e-30).log10();
     let unf = |x: f64| 10f64.powf(x);
@@ -1380,50 +1682,65 @@ pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f
     let now = now_f.map(lx);
     for part in 0..2 {
         let name = if part == 0 { "magnitude [dB]" } else { "phase [deg]" };
-        let base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| fmt2(unf(m.value)));
+        let mut base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| fmt2(unf(m.value)));
+        if reset {
+            base = base.reset();
+        }
         let base = if part == 0 { with_legend(ui, base) } else { base };
         let resp = base.show(ui, |pu| {
             let mut hv = Hover::begin_scaled(pu, Some(cur), [false, true]);
             for (ci, c) in curves.iter().enumerate() {
+                let col = super::theme::adapt_for_theme(c.color, dark);
                 let pts: Vec<[f64; 2]> = c.f.iter().zip(&c.z).enumerate().filter(|(_, (f, _))| **f > 0.0).map(|(k, (f, z))| [lx(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { phase[ci][k] }]).filter(|p| p[1].is_finite()).collect();
-                hv.line(pu, c.label.clone(), c.color, 1.8, LineStyle::Solid, if part == 0 { "dB" } else { "°" }, pts);
+                hv.line(pu, c.label.clone(), col, 1.8, LineStyle::Solid, if part == 0 { "dB" } else { "°" }, pts);
             }
             hv
         });
         if let Some(x) = now {
-            now_line(ui, &resp.transform, x, Color32::from_rgba_unmultiplied(255, 210, 60, 120));
+            now_line(ui, &resp.transform, x, super::theme::cursor_now(dark));
         }
         resp.inner.paint_with(ui, &resp.transform, "f", &xs.shown, &unf, &|y| y);
         axis_chips(ui, &resp.response, &resp.transform, if part == 1 { Some(("frequency", "Hz")) } else { None }, Some((name, "")));
     }
 }
 
-/// Nyquist plot: the complex response (real part against imaginary part, same scale on both axes, the
-/// mirror image for negative frequencies dashed) with the shown frequency marked and a read-out of the
-/// sample nearest to the pointer. `unit` is the native unit of the values ("" for ratios; then the
-/// critical point −1 is marked).
-pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, now_f: Option<f64>, w: f32, h: f32) {
+/// Bode plot: magnitude `20·log10 |z|` in dB above, unwrapped phase in degrees below, over a logarithmic
+/// frequency axis (the x axis chip shows the unit of the frequency); the two plots share the x axis and
+/// the hover cursor. `now_f` marks the shown frequency; `h` is the height of both together.
+pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32) {
+    bode_ex(ui, salt, curves, now_f, h, false);
+}
+
+/// Nyquist plot with explicit `reset` flag (resets zoom/pan bounds when `true`).
+#[allow(clippy::too_many_arguments)]
+pub fn nyquist_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, now_f: Option<f64>, w: f32, h: f32, reset: bool) {
     if curves.is_empty() {
         ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
         return;
     }
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
     let ys = UnitSel::get(&ctx, unit);
     let fs = UnitSel::get(&ctx, "Hz");
     let conv = |c: &FreqCurve| -> Vec<[f64; 2]> { c.z.iter().map(|z| [ys.v(z[0]), ys.v(z[1])]).collect() };
     let data: Vec<Vec<[f64; 2]>> = curves.iter().map(conv).collect();
-    let resp = with_legend(ui, plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0)).show(ui, |pu| {
+    let mut base = plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0);
+    if reset {
+        base = base.reset();
+    }
+    let resp = with_legend(ui, base).show(ui, |pu| {
         axis_input(pu, [true, true]);
         for (c, d) in curves.iter().zip(&data) {
-            pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(c.color).width(1.8));
-            pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(c.color.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));
+            let col = super::theme::adapt_for_theme(c.color, dark);
+            pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(col).width(1.8));
+            pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(col.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));
             if let Some(f) = now_f
                 && let Some(k) = c.f.iter().enumerate().min_by(|a, b| (a.1 - f).abs().partial_cmp(&(b.1 - f).abs()).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0) {
-                    pu.points(Points::new("", PlotPoints::from(vec![d[k]])).color(c.color).radius(4.5).filled(true).allow_hover(false));
+                    pu.points(Points::new("", PlotPoints::from(vec![d[k]])).color(col).radius(4.5).filled(true).allow_hover(false));
                 }
         }
         if unit.is_empty() {
-            pu.points(Points::new("−1 + j0", PlotPoints::from(vec![[-1.0, 0.0]])).color(Color32::from_rgb(235, 80, 70)).shape(egui_plot::MarkerShape::Cross).radius(6.0));
+            pu.points(Points::new("−1 + j0", PlotPoints::from(vec![[-1.0, 0.0]])).color(super::theme::error(dark)).shape(egui_plot::MarkerShape::Cross).radius(6.0));
         }
     });
     let tr = &resp.transform;
@@ -1442,7 +1759,6 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
             let (c, q) = (&curves[ci], data[ci][k]);
             let s = tr.position_from_point(&PlotPoint::new(q[0], q[1]));
             let painter = ui.painter_at(*tr.frame());
-            let dark = ui.visuals().dark_mode;
             let ring_col = if dark { Color32::WHITE } else { Color32::from_gray(30) };
             painter.circle_stroke(s, 6.0, Stroke::new(1.5, ring_col));
             let mag = q[0].hypot(q[1]);
@@ -1454,6 +1770,14 @@ pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, 
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
+}
+
+/// Nyquist plot: the complex response (real part against imaginary part, same scale on both axes, the
+/// mirror image for negative frequencies dashed) with the shown frequency marked and a read-out of the
+/// sample nearest to the pointer. `unit` is the native unit of the values ("" for ratios; then the
+/// critical point −1 is marked).
+pub fn nyquist(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, now_f: Option<f64>, w: f32, h: f32) {
+    nyquist_ex(ui, salt, curves, unit, now_f, w, h, false);
 }
 
 /// A phasor of a [`phasor_diagram`]: `z = [re, im]` amplitude in `unit`.
@@ -1474,6 +1798,7 @@ pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option
         ui.label(egui::RichText::new("Check voltages / currents in the tree on the left to see their phasors.").weak());
         return;
     }
+    let ctx = ui.ctx().clone();
     let dark = ui.visuals().dark_mode;
     let (bg, tc, wall) = theme(dark);
     let mut units: Vec<&str> = vec![];
@@ -1484,13 +1809,19 @@ pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option
     }
     ui.horizontal_top(|ui| {
         let (resp, p) = ui.allocate_painter(Vec2::splat(h), egui::Sense::hover());
-        p.rect_filled(resp.rect, 4.0, bg);
+        p.rect_filled(resp.rect, super::theme::R_SM, bg);
+        p.rect_stroke(resp.rect, super::theme::R_SM, Stroke::new(1.0, super::theme::border_subtle(dark)), StrokeKind::Inside);
         let c = resp.rect.center();
-        let rad = 0.5 * h - 12.0;
+        let rad = (0.5 * h - 14.0).max(16.0);
         p.circle_stroke(c, rad, Stroke::new(1.0, wall.gamma_multiply(0.5)));
         p.line_segment([c - Vec2::new(rad, 0.0), c + Vec2::new(rad, 0.0)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
         p.line_segment([c - Vec2::new(0.0, rad), c + Vec2::new(0.0, rad)], Stroke::new(1.0, wall.gamma_multiply(0.4)));
-        for it in items {
+
+        let hover_pos = resp.hover_pos().filter(|pt| resp.rect.contains(*pt));
+        let mut hovered: Option<(f32, usize, Pos2)> = None;
+        let mut tips: Vec<Option<Pos2>> = vec![None; items.len()];
+
+        for (idx, it) in items.iter().enumerate() {
             let g = units.iter().position(|u| *u == it.unit).unwrap_or(0);
             let m = items.iter().filter(|x| x.unit == it.unit).map(|x| x.z[0].hypot(x.z[1])).fold(0.0, f64::max);
             let a = it.z[0].hypot(it.z[1]);
@@ -1499,22 +1830,69 @@ pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option
             }
             let scale = (0.92 - 0.22 * g as f32).max(0.3);
             let q = c + Vec2::new(it.z[0] as f32, -it.z[1] as f32) / m as f32 * rad * scale;
-            arrow(&p, c, q, it.color, 2.0, 9.0);
-            p.text(q + Vec2::new(4.0, -4.0), Align2::LEFT_BOTTOM, &it.tag, FontId::proportional(11.0), it.color);
+            tips[idx] = Some(q);
+            if let Some(hp) = hover_pos {
+                let dist = seg_dist(hp, c, q).min(hp.distance(q) * 0.7);
+                if dist < 10.0 && hovered.is_none_or(|b| dist < b.0) {
+                    hovered = Some((dist, idx, q));
+                }
+            }
+        }
+
+        let hovered_idx = hovered.map(|x| x.1);
+        let clip_inner = resp.rect.shrink(4.0);
+        for (idx, it) in items.iter().enumerate() {
+            let Some(q) = tips[idx] else { continue };
+            let col = super::theme::adapt_for_theme(it.color, dark);
+            let txt_col = super::theme::adapt_text_for_theme(it.color, dark);
+            let is_hot = hovered_idx == Some(idx);
+            arrow(&p, c, q, col, if is_hot { 3.0 } else { 2.0 }, if is_hot { 10.5 } else { 9.0 });
+            let tag_g = p.layout_no_wrap(it.tag.clone(), FontId::proportional(super::theme::FONT_MIN), txt_col);
+            let raw_pos = Pos2::new(q.x + 4.0, q.y - 4.0 - tag_g.size().y);
+            let clamped = Pos2::new(
+                raw_pos.x.clamp(clip_inner.left(), (clip_inner.right() - tag_g.size().x).max(clip_inner.left())),
+                raw_pos.y.clamp(clip_inner.top() + 14.0, (clip_inner.bottom() - tag_g.size().y).max(clip_inner.top())),
+            );
+            p.galley(clamped, tag_g, txt_col);
             if let Some(th) = theta {
+                let g = units.iter().position(|u| *u == it.unit).unwrap_or(0);
+                let m = items.iter().filter(|x| x.unit == it.unit).map(|x| x.z[0].hypot(x.z[1])).fold(0.0, f64::max);
+                let scale = (0.92 - 0.22 * g as f32).max(0.3);
                 let (s, co) = th.sin_cos();
                 let inst = (it.z[0] as f32 * co - it.z[1] as f32 * s) / m as f32 * rad * scale;
                 let pp = c + Vec2::new(inst, 0.0);
-                p.circle_filled(pp, 3.0, it.color);
-                p.line_segment([q, pp], Stroke::new(0.8, it.color.gamma_multiply(0.5)));
+                p.circle_filled(pp, 3.0, col);
+                p.line_segment([q, pp], Stroke::new(0.8, col.gamma_multiply(0.5)));
             }
         }
-        p.text(resp.rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if units.len() > 1 { "phasors (one scale per unit)" } else { "phasors" }, FontId::proportional(10.5), tc);
-        ui.vertical(|ui| {
-            for it in items {
-                ui.label(egui::RichText::new(format!("{}  {}: {}", it.tag, it.label, phasor_text([it.z[0] as f32, it.z[1] as f32], &it.unit))).color(it.color));
-            }
-        });
+        p.text(
+            resp.rect.left_top() + Vec2::new(6.0, 4.0),
+            Align2::LEFT_TOP,
+            if units.len() > 1 { "phasors (one scale per unit)" } else { "phasors" },
+            FontId::proportional(super::theme::FONT_MIN),
+            tc,
+        );
+        if let (Some(hp), Some((_, idx, q))) = (hover_pos, hovered) {
+            let it = &items[idx];
+            let ys = UnitSel::get(&ctx, &it.unit);
+            let z_disp = [(it.z[0] * ys.a) as f32, (it.z[1] * ys.a) as f32];
+            p.circle_stroke(q, 5.5, Stroke::new(1.5, tc));
+            tip(&p, resp.rect, hp, &format!("{}  {}\n{}", it.tag, it.label, phasor_text(z_disp, &ys.shown)), dark);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(ui.scope_id().with("phasor_list"))
+            .max_height(h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    for it in items {
+                        let ys = UnitSel::get(&ctx, &it.unit);
+                        let z_disp = [(it.z[0] * ys.a) as f32, (it.z[1] * ys.a) as f32];
+                        let col = super::theme::adapt_text_for_theme(it.color, dark);
+                        ui.label(egui::RichText::new(format!("{}  {}: {}", it.tag, it.label, phasor_text(z_disp, &ys.shown))).color(col));
+                    }
+                });
+            });
     });
 }
 
@@ -1733,19 +2111,32 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
         return;
     }
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
+    let fs = UnitSel::get(&ctx, "Hz");
+    let f0_hdr = format!("f₀ [{}]", fs.shown);
+    let num_cell = |ui: &mut egui::Ui, text: String| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let rt = egui::RichText::new(text).monospace();
+            ui.label(rt);
+        });
+    };
     egui::ScrollArea::both().id_salt((salt, "ee_scroll")).max_height(h).auto_shrink([false, true]).show(ui, |ui| {
         egui::Grid::new((salt, "ee_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-            for hd in ["quantity", "mean", "RMS", "AC RMS", "pk–pk", "ripple", "f₀ [Hz]", "fundamental", "phase", "THD"] {
-                ui.label(egui::RichText::new(hd).strong());
+            ui.label(egui::RichText::new("quantity").strong());
+            for hd in ["mean", "RMS", "AC RMS", "pk–pk", "ripple", f0_hdr.as_str(), "fundamental", "phase", "THD"] {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(hd).strong());
+                });
             }
             ui.end_row();
             for r in rows {
                 let ys = UnitSel::get(&ctx, &r.unit);
                 let u = if ys.shown.is_empty() || ys.shown == "-" { String::new() } else { format!(" {}", ys.shown) };
-                ui.label(egui::RichText::new(format!("{}{}", r.label, if u.is_empty() { String::new() } else { format!(" [{}]", ys.shown) })).color(r.color));
+                let col = super::theme::adapt_text_for_theme(r.color, dark);
+                ui.label(egui::RichText::new(format!("{}{}", r.label, if u.is_empty() { String::new() } else { format!(" [{}]", ys.shown) })).color(col));
                 let Some(s) = &r.st else {
                     for _ in 0..9 {
-                        ui.label("–");
+                        num_cell(ui, "–".into());
                     }
                     ui.end_row();
                     continue;
@@ -1758,20 +2149,275 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
                 } else {
                     ys.a * s.rms
                 };
-                ui.label(fmt2(ys.v(s.mean)));
-                ui.label(fmt2(rms_shown));
-                ui.label(fmt2(ys.a * ac_rms));
-                ui.label(d(s.pk_pk()));
-                ui.label(s.ripple_pct().map(|p| fmt_pct(p)).unwrap_or("–".into()));
-                ui.label(s.f0.map(fmt2).unwrap_or("–".into()));
-                ui.label(if s.f0.is_some() { d(s.amp1) } else { "–".into() });
-                ui.label(if s.f0.is_some() { fmt_deg(s.phase1.to_degrees()) } else { "–".into() });
-                ui.label(s.thd.map(|t| fmt_pct(100.0 * t)).unwrap_or("–".into()));
+                num_cell(ui, fmt2(ys.v(s.mean)));
+                num_cell(ui, fmt2(rms_shown));
+                num_cell(ui, fmt2(ys.a * ac_rms));
+                num_cell(ui, d(s.pk_pk()));
+                num_cell(ui, s.ripple_pct().map(fmt_pct).unwrap_or_else(|| "–".into()));
+                num_cell(ui, s.f0.map(|f| fmt2(fs.v(f))).unwrap_or_else(|| "–".into()));
+                num_cell(ui, if s.f0.is_some() { d(s.amp1) } else { "–".into() });
+                num_cell(ui, if s.f0.is_some() { fmt_deg(s.phase1.to_degrees()) } else { "–".into() });
+                num_cell(ui, s.thd.map(|t| fmt_pct(100.0 * t)).unwrap_or_else(|| "–".into()));
                 ui.end_row();
             }
         });
     });
     ui.label(egui::RichText::new("Over the last full periods of the dominant frequency f₀ (up to 20; the whole run for a signal without one). Ripple = pk–pk / |mean|; THD = harmonics 2 … 50 over the fundamental; phase of A·cos(2π f₀ t + φ).").small().weak());
+}
+
+// ----------------------------------------------------------------- reusable shared UI widgets
+
+/// Severity level for [`status_banner`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+/// Full-width wrapping status banner with a themed background, border, severity icon and readable text.
+#[allow(dead_code)]
+pub fn status_banner(ui: &mut egui::Ui, sev: Severity, msg: &str) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, fg, icon) = match sev {
+        Severity::Info => (super::theme::info_bg(dark), super::theme::info(dark), ui::INFO),
+        Severity::Success => (super::theme::success_bg(dark), super::theme::success(dark), ui::CHECK),
+        Severity::Warn => (super::theme::warn_bg(dark), super::theme::warn(dark), ui::WARNING),
+        Severity::Error => (super::theme::error_bg(dark), super::theme::error(dark), ui::ERROR),
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, fg.gamma_multiply(0.45)))
+        .corner_radius(super::theme::R_MD)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = super::theme::SP_SM;
+                icons::show(ui, icon, 15.0, fg);
+                ui.add(egui::Label::new(egui::RichText::new(msg).color(fg)).wrap());
+            });
+        });
+}
+
+/// Centered empty-state panel with an icon, bold title and wrapping muted hint.
+#[allow(dead_code)]
+pub fn empty_state(ui: &mut egui::Ui, icon: super::icons::Icon, title: &str, hint: &str) {
+    let dark = ui.visuals().dark_mode;
+    let weak = ui.visuals().weak_text_color();
+    ui.vertical_centered(|ui| {
+        ui.add_space(super::theme::SP_LG);
+        egui::Frame::NONE
+            .fill(super::theme::card_fill(dark, false))
+            .stroke(Stroke::new(1.0, super::theme::card_stroke(dark)))
+            .corner_radius(super::theme::R_LG)
+            .inner_margin(egui::Margin::symmetric(20, 16))
+            .show(ui, |ui| {
+                ui.set_max_width(380.0);
+                ui.vertical_centered(|ui| {
+                    icons::show(ui, icon, 28.0, weak);
+                    ui.add_space(super::theme::SP_SM);
+                    ui.label(egui::RichText::new(title).strong().size(14.0));
+                    if !hint.is_empty() {
+                        ui.add_space(super::theme::SP_XS);
+                        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
+                    }
+                });
+            });
+        ui.add_space(super::theme::SP_LG);
+    });
+}
+
+/// Compact KPI / metric card with a muted label, tabular monospace value, optional unit and accent color.
+#[allow(dead_code)]
+pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, accent: Option<Color32>) {
+    let dark = ui.visuals().dark_mode;
+    let adapted = accent.map(|c| super::theme::adapt_text_for_theme(c, dark));
+    let frame = egui::Frame::NONE
+        .fill(super::theme::card_fill(dark, false))
+        .stroke(Stroke::new(1.0, super::theme::card_stroke(dark)))
+        .corner_radius(super::theme::R_MD)
+        .inner_margin(egui::Margin::symmetric(10, 8));
+    let inner = frame.show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(egui::RichText::new(label).small().weak());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut val_rt = egui::RichText::new(value).monospace().strong().size(15.0);
+                if let Some(c) = adapted {
+                    val_rt = val_rt.color(c);
+                }
+                ui.label(val_rt);
+                if !unit.is_empty() && unit != "-" {
+                    ui.label(egui::RichText::new(unit).small().weak());
+                }
+            });
+        });
+    });
+    if let Some(c) = accent {
+        let strip_col = super::theme::adapt_for_theme(c, dark);
+        let r = inner.response.rect;
+        let strip = Rect::from_min_max(Pos2::new(r.left() + 1.0, r.top() + 4.0), Pos2::new(r.left() + 3.5, r.bottom() - 4.0));
+        ui.painter().rect_filled(strip, CornerRadius::same(1), strip_col);
+    }
+}
+
+/// Standardized search input with leading search icon, optional match count label, clear button and `Esc` to clear.
+/// Returns `true` when `query` was modified.
+#[allow(dead_code)]
+pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &str, match_label: Option<&str>) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+    let active = !query.is_empty();
+    let icon_col = if active { super::theme::accent(dark) } else { ui.visuals().weak_text_color() };
+    let row_h = ui.spacing().interact_size.y.max(22.0);
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        icons::show(ui, ui::SEARCH, 14.0, icon_col);
+        let avail = ui.available_width();
+        let reserve = if active { 26.0 } else { 0.0 } + if match_label.is_some() { 56.0 } else { 0.0 };
+        let resp = ui.add(
+            egui::TextEdit::singleline(query)
+                .id(id)
+                .hint_text(hint)
+                .desired_width((avail - reserve).max(80.0)),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+        if resp.has_focus() && active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            query.clear();
+            changed = true;
+        }
+        if let Some(ml) = match_label {
+            ui.label(egui::RichText::new(ml).small().weak());
+        }
+        if active && icons::tool_button(ui, ui::CLOSE, 13.0, "Clear search (Esc)").clicked() {
+            query.clear();
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Mutable playback state bound to [`playback_bar`].
+#[allow(dead_code)]
+pub struct PlaybackState<'a> {
+    pub playing: &'a mut bool,
+    pub looping: &'a mut bool,
+    pub frame: &'a mut usize,
+    pub n_frames: usize,
+    pub speed: &'a mut f32,
+    /// Current simulation time [s] (displayed via [`fmt_time`]; `None` shows frame numbers only).
+    pub time_s: Option<f64>,
+    /// Total simulation duration [s] (appended as `/ total` when `Some`).
+    pub total_s: Option<f64>,
+}
+
+/// Unified wrapping playback toolbar: Skip Start, Step -1, Play/Pause (with Spacebar shortcut),
+/// Step +1, Loop toggle, Speed selector, frame scrubber and tabular time readout.
+/// Returns `true` when the user changed the frame or toggled playback.
+#[allow(dead_code)]
+pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
+    let mut changed = false;
+    let last = st.n_frames.saturating_sub(1);
+    if *st.frame > last {
+        *st.frame = last;
+    }
+
+    if st.n_frames > 1 && playback_space_pressed(ui) {
+        if !*st.playing && *st.frame >= last && !*st.looping {
+            *st.frame = 0;
+        }
+        *st.playing = !*st.playing;
+        changed = true;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = super::theme::SP_XS;
+
+        if ui
+            .add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(super::icons::views::SKIP_START)))
+            .on_hover_text("Jump to first frame")
+            .clicked()
+        {
+            *st.frame = 0;
+            changed = true;
+        }
+
+        if ui
+            .add_enabled(st.n_frames > 1 && *st.frame > 0, egui::Button::new(icons::atom(ui::CHEVRON_LEFT)))
+            .on_hover_text("Previous frame")
+            .clicked()
+        {
+            *st.playing = false;
+            *st.frame = st.frame.saturating_sub(1);
+            changed = true;
+        }
+
+        let play_icon = if *st.playing { ui::PAUSE } else { ui::PLAY };
+        let play_tip = if *st.playing { "Pause playback (Space)" } else { "Play animation (Space)" };
+        if ui
+            .add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(play_icon)))
+            .on_hover_text(play_tip)
+            .clicked()
+        {
+            if !*st.playing && *st.frame >= last && !*st.looping {
+                *st.frame = 0;
+            }
+            *st.playing = !*st.playing;
+            changed = true;
+        }
+
+        if ui
+            .add_enabled(st.n_frames > 1 && *st.frame < last, egui::Button::new(icons::atom(ui::CHEVRON_RIGHT)))
+            .on_hover_text("Next frame")
+            .clicked()
+        {
+            *st.playing = false;
+            *st.frame = (*st.frame + 1).min(last);
+            changed = true;
+        }
+
+        loop_toggle(ui, st.looping);
+
+        const SPEEDS: [f32; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0];
+        let spd_label = format!("{}×", fmt2(*st.speed as f64));
+        egui::ComboBox::from_id_salt(ui.scope_id().with("playback_speed"))
+            .width(56.0)
+            .selected_text(spd_label)
+            .show_ui(ui, |ui| {
+                for s in SPEEDS {
+                    if ui.selectable_label((*st.speed - s).abs() < 1e-4, format!("{}×", fmt2(s as f64))).clicked() {
+                        *st.speed = s;
+                    }
+                }
+            });
+
+        if st.n_frames > 1 {
+            let mut f_idx = *st.frame;
+            if ui
+                .add(egui::Slider::new(&mut f_idx, 0..=last).show_value(false))
+                .on_hover_text("Scrub animation frame")
+                .changed()
+            {
+                *st.frame = f_idx;
+                changed = true;
+            }
+        }
+
+        let readout = match (st.time_s, st.total_s) {
+            (Some(t), Some(tot)) => format!("{} / {}", fmt_time(t), fmt_time(tot)),
+            (Some(t), None) => fmt_time(t),
+            (None, _) => format!("{} / {}", if st.n_frames == 0 { 0 } else { *st.frame + 1 }, st.n_frames),
+        };
+        ui.label(egui::RichText::new(readout).monospace());
+    });
+
+    changed
 }
 
 #[cfg(test)]
@@ -1866,10 +2512,13 @@ mod tests {
         assert_eq!(fmt_tick(0.5, 0.5), "0.5");
         assert_eq!(fmt_tick(1234.0, 100.0), "1234");
         assert_eq!(fmt_tick(0.0, 0.001), "0");
-        // finer than 0.01: decimals of the grid, not fmt2
+        // finer than 0.01 around a macro value: decimals of the grid so neighboring ticks stay distinct
         assert_eq!(fmt_tick(0.501, 0.001), "0.501");
         assert_eq!(fmt_tick(0.502, 0.001), "0.502");
-        assert_eq!(fmt_tick(0.0005, 0.0001), "0.0005");
+        // small-signal plots use scientific notation instead of 0.000000125
+        assert_eq!(fmt_tick(0.0005, 0.0001), "5e-4");
+        assert_eq!(fmt_tick(1.25e-7, 1e-8), "1.25e-7");
+        assert_eq!(fmt_tick(1.001e-4, 1e-7), "1.001e-4");
     }
 
     #[test]

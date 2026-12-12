@@ -278,7 +278,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "torsion_spring" => {
             spiral(p, [12.0, 12.0], 1.5, 8.5, 2.25, 0.0);
-            p.line([12.0 + 1.5, 12.0], [12.0 + 1.5, 12.0]);
+            p.dot([13.5, 12.0], 1.1);
         }
         "gear_spring" => {
             gear_wheel(p, [8.0, 12.0], 6.0, 4.2, 6, 0.0);
@@ -334,12 +334,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([12.0, 12.0], [16.6, 7.4]);
             p.arc([12.0, 12.0], 4.0, -45.0, 0.0);
         }
-        "engine_piston" => {
-            p.poly(&[[8.0, 14.0], [8.0, 3.5], [16.0, 3.5], [16.0, 14.0]]);
-            p.rect(8.0, 8.0, 16.0, 11.0, 0.5);
-            p.line([12.0, 11.0], [12.0, 15.5]);
-            p.circle([12.0, 18.5], 3.0);
-        }
+        "engine_piston" => return super::views::draw("engine", p),
         "planetary" => {
             let c = [12.0, 12.0];
             p.circle(c, 9.5);
@@ -462,14 +457,12 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.circle([14.3, 12.2], 2.2);
         }
         "fe_solid" => {
-            p.closed(&[[12.0, 2.5], [20.0, 7.2], [20.0, 16.8], [12.0, 21.5], [4.0, 16.8], [4.0, 7.2]]);
-            p.poly(&[[4.0, 7.2], [12.0, 11.9], [20.0, 7.2]]);
-            p.line([12.0, 11.9], [12.0, 21.5]);
+            super::ui::draw("cube", p);
             p.thin(|p| {
-                p.line([8.0, 4.9], [16.0, 9.5]);
-                p.line([16.0, 4.9], [8.0, 9.5]);
-                p.line([8.0, 14.4], [8.0, 19.1]);
-                p.line([16.0, 14.4], [16.0, 19.1]);
+                p.line([8.0, 5.25], [16.0, 9.75]);
+                p.line([16.0, 5.25], [8.0, 9.75]);
+                p.line([8.0, 14.25], [8.0, 18.75]);
+                p.line([16.0, 14.25], [16.0, 18.75]);
             });
         }
         "peri_solid" => {
@@ -644,10 +637,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             }
         }
 
-        "motor_m" => {
-            p.circle([12.0, 12.0], 9.0);
-            m_letter(p, [12.0, 12.0], 3.4, 3.2);
-        }
+        "motor_m" => return super::views::draw("motor", p),
         "linear_motor" => {
             block_on_rail(p, 4.5, 13.5, 18.0, 10.0);
             p.arrow([15.5, 8.0], [21.5, 8.0], 2.6);
@@ -670,7 +660,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([15.0, 12.0], [19.0, 12.0]);
             p.circle([20.5, 12.0], 1.5);
             p.arrow([9.0, 19.5], [19.0, 19.5], 2.4);
-            p.arrow([9.0, 19.5], [4.5, 19.5], 0.0);
+            p.arrow([9.0, 19.5], [4.5, 19.5], 2.4);
         }
         "point_spline" => {
             p.bezier([2.5, 17.0], [8.0, 3.0], [14.0, 21.0], [21.5, 7.0]);
@@ -753,12 +743,12 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(4.5, 15.5, 19.5, 21.0, 1.0);
         }
         "thermometer_bc" => {
-            p.arc([12.0, 6.5], 2.6, 180.0, 360.0);
-            p.line([9.4, 6.5], [9.4, 14.2]);
-            p.line([14.6, 6.5], [14.6, 14.2]);
-            p.arc([12.0, 17.5], 4.2, -51.0, 231.0);
-            p.line([12.0, 9.5], [12.0, 16.5]);
-            p.dot([12.0, 17.5], 1.5);
+            p.line([9.5, 13.0], [9.5, 5.5]);
+            p.arc([12.0, 5.5], 2.5, 180.0, 360.0);
+            p.line([14.5, 5.5], [14.5, 13.0]);
+            p.arc([12.0, 16.8], 4.2, 306.5, 593.5);
+            p.line([12.0, 9.0], [12.0, 16.0]);
+            p.dot([12.0, 16.8], 1.5);
         }
         "heat_flux" => {
             for x in [6.0, 12.0, 18.0] {
@@ -775,14 +765,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([2.5, 19.0], [21.5, 19.0]);
             hatch(p, 7.0, 21.5, 19.0, 4.0, 2.0);
         }
-        "radiation_sun" => {
-            let c = [12.0, 12.0];
-            p.circle(c, 3.6);
-            for i in 0..8 {
-                let a = i as f32 * 45.0;
-                p.line(pt(c, 6.2, a), pt(c, 9.0, a));
-            }
-        }
+        "radiation_sun" => return super::ui::draw("sun", p),
         "flame" => {
             p.bezier([12.0, 21.5], [6.5, 21.5], [4.5, 15.0], [8.5, 10.5]);
             p.bezier([8.5, 10.5], [11.0, 8.0], [11.5, 5.0], [11.0, 2.5]);
@@ -791,9 +774,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.bezier([12.0, 18.5], [9.8, 18.5], [9.8, 15.5], [12.0, 13.0]);
             p.bezier([12.0, 13.0], [14.2, 15.5], [14.2, 18.5], [12.0, 18.5]);
         }
-        "voltage_bolt" => {
-            p.closed(&[[13.5, 2.5], [5.5, 13.5], [11.0, 13.5], [10.0, 21.5], [18.5, 10.0], [12.5, 10.0]]);
-        }
+        "voltage_bolt" => return super::ui::draw("phys_electric", p),
         "space_charge" => {
             // charge cloud: dashed region with plus signs
             p.rect(3.5, 4.5, 20.5, 19.5, 3.0);
@@ -803,17 +784,13 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([13.0, 12.0], [19.0, 12.0]);
         }
         "surface_charge" => {
-            // charged boundary: a surface line with plus signs above it
-            p.line([3.0, 17.5], [21.0, 17.5]);
-            p.line([4.0, 12.0], [4.0, 17.5]);
-            p.line([8.0, 12.0], [8.0, 17.5]);
-            p.line([12.0, 12.0], [12.0, 17.5]);
-            p.line([16.0, 12.0], [16.0, 17.5]);
-            p.line([20.0, 12.0], [20.0, 17.5]);
-            p.line([4.0, 6.5], [4.0, 10.5]);
-            p.line([2.0, 8.5], [6.0, 8.5]);
-            p.line([14.0, 6.5], [14.0, 10.5]);
-            p.line([12.0, 8.5], [16.0, 8.5]);
+            // charged boundary: surface with substrate hatching and plus signs above it
+            p.line([3.0, 17.0], [21.0, 17.0]);
+            p.thin(|p| hatch(p, 7.5, 20.0, 17.0, 5.5, 2.8));
+            for cx in [7.5, 16.5] {
+                p.line([cx, 6.5], [cx, 11.5]);
+                p.line([cx - 2.5, 9.0], [cx + 2.5, 9.0]);
+            }
         }
         "dielectric_region" => {
             // capacitor plates with a dielectric slab between them
@@ -860,11 +837,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[15.0, 7.5], [9.5, 7.5], [9.5, 16.5], [15.0, 16.5]]);
             p.line([9.5, 12.0], [14.0, 12.0]);
         }
-        "speaker_waves" => {
-            p.closed(&[[3.0, 9.5], [7.0, 9.5], [12.0, 5.0], [12.0, 19.0], [7.0, 14.5], [3.0, 14.5]]);
-            p.arc([12.0, 12.0], 5.5, -50.0, 50.0);
-            p.arc([12.0, 12.0], 9.5, -50.0, 50.0);
-        }
+        "speaker_waves" => return super::ui::draw("phys_acoustics", p),
         "vibro_cavity" => {
             // air box with a vibrating wall (wavy top) and pressure waves inside
             p.poly(&[[3.0, 8.0], [3.0, 20.0], [21.0, 20.0], [21.0, 8.0]]);

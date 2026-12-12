@@ -151,6 +151,7 @@ struct ContourSample {
     x: f64,
     y: f64,
     z: f64,
+    case_idx: usize,
     case_name: String,
 }
 
@@ -188,6 +189,10 @@ pub struct Contour2dState {
     pub n_levels: usize,
     pub show_markers: bool,
     pub show_labels: bool,
+    pan: [f64; 2],
+    zoom: f64,
+    selected_case: Option<usize>,
+    z_search: String,
     cache: Option<ContourCache>,
 }
 
@@ -202,6 +207,10 @@ impl Default for Contour2dState {
             n_levels: 6,
             show_markers: true,
             show_labels: true,
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            selected_case: None,
+            z_search: String::new(),
             cache: None,
         }
     }
@@ -236,6 +245,7 @@ pub enum RTab {
     Thermal,
     Chemistry,
     Vehicle,
+    Sensors,
     Audio,
     Table,
     Log,
@@ -245,6 +255,8 @@ pub enum RTab {
 /// State for the compact Structural Post-Processing utility (ASME Sec. VIII linearization,
 /// load-case combination, and Modal Assurance Criterion matrix) in the results inspector.
 pub struct StructPostState {
+    /// Detached Structural Post-Processing window visibility.
+    open: bool,
     // ASME Sec. VIII Div. 2 Stress Classification Line (SCL)
     scl_start: [f64; 3],
     scl_end: [f64; 3],
@@ -261,11 +273,14 @@ pub struct StructPostState {
     mac_case_a: usize,
     mac_case_b: usize,
     mac_matrix: Option<(String, String, Vec<f64>, Vec<f64>, Vec<Vec<f64>>)>,
+    /// Status banner for CSV export/copy inside the Structural Post window.
+    export_status: Option<(bool, String)>,
 }
 
 impl Default for StructPostState {
     fn default() -> Self {
         Self {
+            open: false,
             scl_start: [0.0, 0.0, -0.01],
             scl_end: [0.0, 0.0, 0.01],
             scl_samples: 51,
@@ -279,6 +294,7 @@ impl Default for StructPostState {
             mac_case_a: 0,
             mac_case_b: 1,
             mac_matrix: None,
+            export_status: None,
         }
     }
 }
@@ -289,6 +305,7 @@ impl StructPostState {
         self.comb_factors.clear();
         self.comb_result = None;
         self.mac_matrix = None;
+        self.export_status = None;
     }
 }
 
@@ -345,6 +362,8 @@ pub struct ResultsView {
     pub thermal: super::thermal_view::ThermView,
     /// vehicles by subsystem: plan view, dashboard and quantities
     pub vehicle: super::vehicle_view::VehicleView,
+    /// raw camera RGBA/depth frames and LiDAR point clouds (`CaseResult::sensor_raw`)
+    pub sensor: super::sensor_view::SensorView,
     /// frame of the Animation tab with the deformable terrain accumulated up to it: ((case, frame, frames), snapshot)
     soil_snap: Option<((usize, usize, usize), Snapshot)>,
     /// deformable terrain accumulated up to the frame shown last (stepped forward frame by frame)
@@ -397,6 +416,35 @@ pub struct ResultsView {
     render_export: super::render_export::RenderExport,
     /// compact structural post-processing utility (ASME / load comb / MAC)
     struct_post: StructPostState,
+    /// robotics TCP trajectory & live continuum/contact HUD overlay state
+    robotics_ov: super::robotics_viz::RoboticsOverlayState,
+    /// Per-tab isolated search filters (self.filter serves Plots channel tree)
+    filter_spectra: String,
+    filter_contour: String,
+    filter_summary: String,
+    filter_log: String,
+    spec_ref_search: String,
+    /// Plot enhancements: X-vs-Y channel plotting, subplot splitting, log-Y axis, dual A/B cursors
+    xy_mode: bool,
+    xy_x_chan: Option<(String, String)>,
+    split_subplots: bool,
+    log_y: bool,
+    cursors_on: bool,
+    cursor_a: Option<f64>,
+    cursor_b: Option<f64>,
+    cursor_drag: Option<u8>,
+    /// Summary table sorting (0=Component, 1=Name, 2=Unit, 3=First case value)
+    summary_sort_col: usize,
+    summary_sort_asc: bool,
+    /// Log severity filter: 0 = all, 1 = warnings & errors, 2 = errors only
+    log_sev_filter: u8,
+    /// CSV export mode & last I/O status banner `(is_ok, message)`
+    csv_single_table: bool,
+    io_status: Option<(bool, String)>,
+    /// Cached FFT spectra keyed by `(case_idx, channel_idx, time_ptr, sample_len)`
+    fft_cache: HashMap<(usize, usize, usize, usize), Vec<[f64; 2]>>,
+    /// Cached dominant fundamental frequency for `orders_controls`
+    fundamental_cache: Option<((String, String, usize, usize), Option<f64>)>,
 }
 
 /// Judges a (time-stamped) log line: 2 = error, 1 = warning, 3 = progress / time-step line (dimmed),
@@ -445,9 +493,30 @@ pub fn log_color(kind: u8, ui: &egui::Ui) -> Option<Color32> {
         1 => Some(super::theme::warn(dark)),
         3 => Some(ui.visuals().weak_text_color()),
         4 => Some(super::theme::accent(dark)),
-        5 => Some(if dark { Color32::from_rgb(120, 205, 130) } else { Color32::from_rgb(25, 110, 50) }),
+        5 => Some(super::theme::success(dark)),
         _ => None,
     }
+}
+
+/// Human-readable study kind name (avoids raw `Debug` formatting in headers).
+fn study_kind_label(kind: StudyKind) -> &'static str {
+    match kind {
+        StudyKind::Transient => "Transient",
+        StudyKind::Static => "Static",
+        StudyKind::Modal => "Modal",
+        StudyKind::Buckling => "Buckling",
+        StudyKind::Frequency => "Frequency Response",
+        StudyKind::DcSweep => "DC Sweep",
+    }
+}
+
+/// True when any structural post-processing tool applies (FEA stress, multi-case load combination, or 2+ modal cases).
+fn has_structural_post(results: &[CaseResult]) -> bool {
+    let has_stress = results.iter().any(|r| {
+        r.frames.iter().any(|f| f.stress.iter().any(|s| s.iter().any(|x| x.is_finite() && *x != 0.0)))
+    });
+    let modal_count = results.iter().filter(|r| !r.modes.is_empty()).count();
+    has_stress || results.len() >= 2 || modal_count >= 2
 }
 
 /// One line of a run log, colored by its kind: the time stamp is always dimmed, errors are red,
@@ -456,7 +525,7 @@ pub fn log_label(ui: &mut egui::Ui, l: &str) {
     use egui::text::{LayoutJob, TextFormat};
     let kind = log_kind(l);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let font = egui::FontId::monospace(font.size * 0.9);
+    let font = egui::FontId::monospace((font.size * 0.9).max(super::theme::FONT_MIN));
     let weak = ui.visuals().weak_text_color();
     let base = ui.visuals().text_color();
     let (stamp, text) = match l.split_once("] ") {
@@ -537,6 +606,7 @@ impl Default for ResultsView {
             mechanics: Default::default(),
             thermal: Default::default(),
             vehicle: Default::default(),
+            sensor: Default::default(),
             soil_snap: None,
             soil_acc: Default::default(),
             t_range_cache: Default::default(),
@@ -564,24 +634,49 @@ impl Default for ResultsView {
             export: Default::default(),
             render_export: Default::default(),
             struct_post: StructPostState::default(),
+            robotics_ov: Default::default(),
+            filter_spectra: String::new(),
+            filter_contour: String::new(),
+            filter_summary: String::new(),
+            filter_log: String::new(),
+            spec_ref_search: String::new(),
+            xy_mode: false,
+            xy_x_chan: None,
+            split_subplots: false,
+            log_y: false,
+            cursors_on: false,
+            cursor_a: None,
+            cursor_b: None,
+            cursor_drag: None,
+            summary_sort_col: 0,
+            summary_sort_asc: true,
+            log_sev_filter: 0,
+            csv_single_table: false,
+            io_status: None,
+            fft_cache: HashMap::new(),
+            fundamental_cache: None,
         }
     }
 }
 
-const FORCE_COL: Color32 = Color32::from_rgb(255, 120, 60);
-const CONTACT_COL: Color32 = Color32::from_rgb(90, 220, 120);
-const MOMENT_COL: Color32 = Color32::from_rgb(200, 120, 255);
-
-const PAL: [Color32; 8] = [
-    Color32::from_rgb(86, 156, 236),
-    Color32::from_rgb(236, 128, 72),
-    Color32::from_rgb(110, 200, 110),
-    Color32::from_rgb(214, 100, 200),
-    Color32::from_rgb(230, 200, 70),
-    Color32::from_rgb(80, 200, 200),
-    Color32::from_rgb(210, 80, 90),
-    Color32::from_rgb(160, 160, 240),
-];
+fn force_col(dark: bool) -> Color32 {
+    super::theme::series_line(1, dark)
+}
+fn contact_col(dark: bool) -> Color32 {
+    super::theme::series_line(2, dark)
+}
+fn moment_col(dark: bool) -> Color32 {
+    super::theme::series_line(3, dark)
+}
+fn force_text_col(dark: bool) -> Color32 {
+    super::theme::series_text(1, dark)
+}
+fn contact_text_col(dark: bool) -> Color32 {
+    super::theme::series_text(2, dark)
+}
+fn moment_text_col(dark: bool) -> Color32 {
+    super::theme::series_text(3, dark)
+}
 
 /// Search match: every word of `filter` (case-insensitive) occurs in one of `parts`.
 fn matches_filter(filter: &str, parts: &[&str]) -> bool {
@@ -800,6 +895,7 @@ impl ResultsView {
             || (self.tab == RTab::Mechanics && !super::mech_view::has_data(r))
             || (self.tab == RTab::Thermal && !super::thermal_view::has_data(r))
             || (self.tab == RTab::Vehicle && !super::vehicle_view::has_data(r))
+            || (self.tab == RTab::Sensors && !super::sensor_view::has_data(r))
         {
             self.tab = if !has_vis { RTab::Plots } else { RTab::Animation };
         }
@@ -817,11 +913,20 @@ impl ResultsView {
         self.mechanics.refit();
         self.thermal.refit();
         self.vehicle.refit();
+        self.sensor.reset();
         self.soil_snap = None;
         self.soil_acc = Default::default();
         self.t_range_cache.set(None);
         self.arrow_max.set(None);
         self.contour.cache = None;
+        self.contour.pan = [0.0, 0.0];
+        self.contour.zoom = 1.0;
+        self.contour.selected_case = None;
+        self.fft_cache.clear();
+        self.fundamental_cache = None;
+        self.cursor_a = None;
+        self.cursor_b = None;
+        self.cursor_drag = None;
         if self.tab == RTab::Modes && !tab_available(RTab::Modes, results) {
             self.tab = RTab::Plots;
         }
@@ -936,107 +1041,180 @@ impl ResultsView {
                 .resizable(true)
                 .show(ui, |ui| self.tree(ui, results, opt_result, mc_result, topopt_result));
         }
-        ui.horizontal_wrapped(|ui| {
-            for (t, icon, name) in [
-                (RTab::Plots, views::PLOT, "Plots"),
-                (RTab::Animation, views::ANIMATION, "Animation"),
-                (RTab::Vehicle, views::VEHICLE, "Vehicle"),
-                (RTab::Flow, views::FLOW, "Flow"),
-                (RTab::Engine, views::ENGINE, "Engine"),
-                (RTab::Cfd, ui::PHYS_CFD, "CFD"),
-                (RTab::Nozzle, views::NOZZLE, "Nozzle"),
-                (RTab::PdeField, views::FIELD, "PDE field"),
-                (RTab::Magnetics, views::MAGNET, "Magnetics"),
-                (RTab::Circuit, views::BOLT, "Circuit"),
-                (RTab::Timing, views::TIMING, "Timing"),
-                (RTab::Motor, views::MOTOR, "Motor"),
-                (RTab::Mechanics, views::MECHANICS, "Mechanics"),
-                (RTab::Thermal, views::THERMOMETER, "Thermal"),
-                (RTab::Chemistry, ui::PHYS_CHEMISTRY, "Chemistry"),
-                (RTab::Modes, views::MODES, "Modes"),
-                (RTab::Spectra, views::SPECTRUM, "Spectra"),
-                (RTab::Curves, views::CURVES, "Curves"),
-                (RTab::Fields, views::FIELD, "Fields"),
-                (RTab::Audio, views::SPEAKER, "Audio"),
-                (RTab::Table, views::TABLE, "Summary"),
-                (RTab::Log, views::LOG, "Log"),
-                (RTab::DesignSpace, views::TARGET, "Design Space"),
-            ] {
-                if !tab_available_full(t, results, has_opt_mc) {
-                    continue;
+        ui.scope(|ui| {
+            let sp = ui.spacing_mut();
+            sp.item_spacing = egui::vec2(4.0, 3.0);
+            sp.button_padding = egui::vec2(6.0, 3.0);
+            ui.horizontal_wrapped(|ui| {
+                for (t, icon, name) in [
+                    (RTab::Plots, views::PLOT, "Plots"),
+                    (RTab::Animation, views::ANIMATION, "Animation"),
+                    (RTab::Vehicle, views::VEHICLE, "Vehicle"),
+                    (RTab::Flow, views::FLOW, "Flow"),
+                    (RTab::Engine, views::ENGINE, "Engine"),
+                    (RTab::Cfd, ui::PHYS_CFD, "CFD"),
+                    (RTab::Nozzle, views::NOZZLE, "Nozzle"),
+                    (RTab::PdeField, views::FIELD, "PDE Field"),
+                    (RTab::Magnetics, views::MAGNET, "Magnetics"),
+                    (RTab::Circuit, views::BOLT, "Circuit"),
+                    (RTab::Timing, views::TIMING, "Timing"),
+                    (RTab::Motor, views::MOTOR, "Motor"),
+                    (RTab::Mechanics, views::MECHANICS, "Mechanics"),
+                    (RTab::Thermal, views::THERMOMETER, "Thermal"),
+                    (RTab::Chemistry, ui::PHYS_CHEMISTRY, "Chemistry"),
+                    (RTab::Modes, views::MODES, "Modes"),
+                    (RTab::Spectra, views::SPECTRUM, "Spectra"),
+                    (RTab::Curves, views::CURVES, "Curves"),
+                    (RTab::Fields, views::FIELD, "Fields"),
+                    (RTab::Sensors, views::DOT_CROSS, "Sensors"),
+                    (RTab::Audio, views::SPEAKER, "Audio"),
+                    (RTab::Table, views::TABLE, "Summary"),
+                    (RTab::Log, views::LOG, "Log"),
+                    (RTab::DesignSpace, views::TARGET, "Design Space"),
+                ] {
+                    if !tab_available_full(t, results, has_opt_mc) {
+                        continue;
+                    }
+                    if ui.add(icons::selectable(self.tab == t, icon, name)).clicked() {
+                        self.tab = t;
+                    }
                 }
-                let mut r = ui.add(icons::selectable(self.tab == t, icon, name));
-                if t == RTab::DesignSpace && self.tab == t {
-                    r = r.on_hover_text(if self.ds_tree { "Click again to hide the Design Space sidebar" } else { "Click again to show the Design Space sidebar" });
-                }
-                if r.clicked() {
-                    if t == RTab::DesignSpace && self.tab == t {
+                if self.tab == RTab::DesignSpace {
+                    ui.separator();
+                    if ui
+                        .add(icons::selectable(self.ds_tree, ui::SLIDERS, "Sidebar"))
+                        .on_hover_text(if self.ds_tree { "Hide the Design Space summary sidebar" } else { "Show the Design Space summary sidebar" })
+                        .clicked()
+                    {
                         self.ds_tree = !self.ds_tree;
                     }
-                    self.tab = t;
                 }
-            }
-            ui.separator();
-            if self.tab == RTab::Plots && can_contour {
-                ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSweep, "Time / Sweep");
-                ui.selectable_value(&mut self.plot_mode, PlotMode::Contour2d, "2D Contour Map")
-                    .on_hover_text("2D operating-point contour / carpet map across any two numeric case parameters");
                 ui.separator();
-            }
-            if ((self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
-                || matches!(self.tab, RTab::Spectra | RTab::Curves | RTab::Chemistry | RTab::DesignSpace))
-                && ui.button("Reset views").on_hover_text("Fit every plot back to its data (undo panning and zooming)").clicked()
-            {
-                match self.tab {
-                    RTab::Plots | RTab::Spectra => self.reset_plots = true,
-                    RTab::Curves => self.curves.reset_views(),
-                    RTab::Chemistry => self.chem.reset_views(),
-                    RTab::DesignSpace => self.opt_view.reset_views(),
-                    _ => {}
+                if self.tab == RTab::Plots {
+                    ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSweep, "Time / Sweep");
+                    let c_resp = ui
+                        .add_enabled(
+                            can_contour,
+                            egui::Button::selectable(self.plot_mode == PlotMode::Contour2d, "2D Contour Map"),
+                        )
+                        .on_hover_text("2D operating-point contour / carpet map across any two numeric case parameters")
+                        .on_disabled_hover_text("Requires at least 2 simulated cases and 2 numeric case parameters");
+                    if c_resp.clicked() && can_contour {
+                        self.plot_mode = PlotMode::Contour2d;
+                    }
+                    ui.separator();
                 }
-            }
-            if self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && kind == StudyKind::Transient {
-                ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
-                let ee_tip = if self.fft {
-                    "Time-domain RMS / THD read-outs are unavailable while FFT is enabled"
-                } else {
-                    "Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency"
-                };
-                ui.add_enabled(!self.fft, egui::Checkbox::new(&mut self.ee_on, "RMS / THD"))
-                    .on_disabled_hover_text(ee_tip)
-                    .on_hover_text(ee_tip);
-            }
-            if (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
-                || matches!(
+                if matches!(
                     self.tab,
-                    RTab::Spectra
-                        | RTab::Curves
-                        | RTab::Chemistry
-                        | RTab::Flow
-                        | RTab::Engine
-                        | RTab::Cfd
-                        | RTab::Magnetics
-                        | RTab::Circuit
-                        | RTab::Motor
-                        | RTab::Mechanics
-                        | RTab::Thermal
-                        | RTab::Vehicle
-                        | RTab::DesignSpace
-                )
-            {
-                viewkit::legend_checkbox(ui);
-            }
-            if !results.is_empty() && self.tab != RTab::DesignSpace && ui.button("Export CSV…").on_hover_text("Selected channels of every case, in the units shown in the plots").clicked() {
-                self.export_csv(ui.ctx(), results);
-            }
+                    RTab::Plots | RTab::Spectra | RTab::Curves | RTab::Chemistry | RTab::DesignSpace | RTab::Audio | RTab::PdeField
+                ) && ui
+                    .button("Reset Views")
+                    .on_hover_text("Fit every plot / viewport back to its data (undo panning and zooming)")
+                    .clicked()
+                {
+                    match self.tab {
+                        RTab::Plots if self.plot_mode == PlotMode::Contour2d => {
+                            self.contour.pan = [0.0, 0.0];
+                            self.contour.zoom = 1.0;
+                        }
+                        RTab::Plots | RTab::Spectra => self.reset_plots = true,
+                        RTab::Curves => self.curves.reset_views(),
+                        RTab::Chemistry => self.chem.reset_views(),
+                        RTab::DesignSpace => self.opt_view.reset_views(),
+                        RTab::Audio => self.audio.reset_plots = true,
+                        RTab::PdeField => self.pde.cam.fitted = false,
+                        _ => {}
+                    }
+                }
+                if self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && kind == StudyKind::Transient {
+                    ui.checkbox(&mut self.fft, "FFT").on_hover_text("Single-sided amplitude spectrum of the selected channels");
+                    let ee_tip = if self.fft {
+                        "Time-domain RMS / THD read-outs are unavailable while FFT is enabled"
+                    } else {
+                        "Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency"
+                    };
+                    ui.add_enabled(!self.fft, egui::Checkbox::new(&mut self.ee_on, "RMS / THD"))
+                        .on_disabled_hover_text(ee_tip)
+                        .on_hover_text(ee_tip);
+                }
+                if (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
+                    || matches!(
+                        self.tab,
+                        RTab::Spectra
+                            | RTab::Curves
+                            | RTab::Chemistry
+                            | RTab::Flow
+                            | RTab::Engine
+                            | RTab::Cfd
+                            | RTab::Magnetics
+                            | RTab::Circuit
+                            | RTab::Motor
+                            | RTab::Mechanics
+                            | RTab::Thermal
+                            | RTab::Vehicle
+                            | RTab::Audio
+                            | RTab::PdeField
+                            | RTab::DesignSpace
+                    )
+                {
+                    viewkit::legend_checkbox(ui);
+                }
+                if !results.is_empty() && has_structural_post(results) {
+                    if ui
+                        .add(icons::selectable(self.struct_post.open, ui::SLIDERS, "Structural Post"))
+                        .on_hover_text("Open detachable Structural Post-Processing window (ASME Sec. VIII linearization, load combinations, MAC matrix)")
+                        .clicked()
+                    {
+                        self.struct_post.open = !self.struct_post.open;
+                    }
+                }
+                if !results.is_empty() && self.tab != RTab::DesignSpace {
+                    let menu = egui::containers::menu::MenuButton::new("Export CSV…").config(
+                        egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                    );
+                    menu.ui(ui, |ui| {
+                        ui.label(RichText::new("CSV Export Format").strong());
+                        ui.radio_value(&mut self.csv_single_table, true, "Clean Single Table (selected channels)")
+                            .on_hover_text("One rectangular table with header row and numeric columns (no # section comments) for spreadsheets / pandas");
+                        ui.radio_value(&mut self.csv_single_table, false, "Full Multi-Section Export")
+                            .on_hover_text("Includes channels, metrics, modes, curves and spectra separated by # section comments");
+                        ui.separator();
+                        if ui.button("Save CSV…").clicked() {
+                            ui.close();
+                            self.export_csv(ui.ctx(), results);
+                        }
+                        if ui.button("Copy Plot CSV").on_hover_text("Copy selected channels as a clean single-table CSV to clipboard").clicked() {
+                            ui.close();
+                            match self.build_single_table_csv(ui.ctx(), results) {
+                                Ok(csv) => {
+                                    ui.ctx().copy_text(csv);
+                                    self.io_status = Some((true, "Copied selected plot channels as CSV to clipboard.".into()));
+                                }
+                                Err(msg) => {
+                                    self.io_status = Some((false, msg));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         });
+        if let Some((ok, msg)) = self.io_status.clone() {
+            ui.horizontal(|ui| {
+                let sev = if ok { viewkit::Severity::Success } else { viewkit::Severity::Warn };
+                viewkit::status_banner(ui, sev, &msg);
+                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    self.io_status = None;
+                }
+            });
+        }
         ui.separator();
         let fft_view = (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && self.fft && kind == StudyKind::Transient)
             || (self.tab == RTab::Spectra && self.spec_mode == SpecMode::Amplitude)
             || self.tab == RTab::Audio;
         if fft_view {
             let detected = if self.tab == RTab::Plots {
-                self.selected.first().and_then(|(c, n)| results.iter().find_map(|r| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n).and_then(|k| viewkit::fundamental(&r.time, &r.data[k]))))
+                self.cached_fundamental(results)
             } else {
                 None
             };
@@ -1072,6 +1250,13 @@ impl ResultsView {
             RTab::Timing => self.timing_tab(ui, results),
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Vehicle => self.vehicle_tab(ui, results),
+            RTab::Sensors => {
+                let c = self.anim_case.min(results.len() - 1);
+                if let Some(t) = self.cursor_time(results) {
+                    self.sensor.sync_anim_time(t);
+                }
+                self.sensor.show(ui, results, c);
+            }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.audio.show(ui, results, c);
@@ -1136,8 +1321,39 @@ impl ResultsView {
                     self.export.status_note("open the Animation tab and use Export… for the screen-capture export");
                 }
             }
+            if self.struct_post.open && has_structural_post(results) {
+                let mut open = self.struct_post.open;
+                let anim_case = self.anim_case;
+                let sp = &mut self.struct_post;
+                super::detach::native_window(
+                    ui.ctx(),
+                    "results_structural_post",
+                    "Structural Post-Processing",
+                    [780.0, 580.0],
+                    &mut open,
+                    |ui| Self::structural_post_window(sp, anim_case, ui, results),
+                );
+                self.struct_post.open = open;
+            }
         }
         ds_action
+    }
+
+    /// Cached dominant fundamental frequency of the first selected channel (avoids per-frame recompute).
+    fn cached_fundamental(&mut self, results: &[CaseResult]) -> Option<f64> {
+        let (c, n) = self.selected.first()?.clone();
+        let (r, k) = results.iter().find_map(|r| {
+            r.channels.iter().position(|ch| ch.comp == c && ch.name == n).map(|k| (r, k))
+        })?;
+        let key = (c, n, r.time.as_ptr() as usize, r.data[k].len());
+        if let Some((ref ck, val)) = self.fundamental_cache
+            && *ck == key
+        {
+            return val;
+        }
+        let val = viewkit::fundamental(&r.time, &r.data[k]);
+        self.fundamental_cache = Some((key, val));
+        val
     }
 
     fn tree(
@@ -1154,41 +1370,82 @@ impl ResultsView {
             });
             return;
         }
-        ui.label(RichText::new("Cases").strong());
-        let pick_3d = results.len() > 1 && matches!(self.tab, RTab::Animation | RTab::Modes | RTab::Fields | RTab::Flow | RTab::Engine | RTab::Cfd | RTab::Nozzle | RTab::PdeField | RTab::Magnetics | RTab::Circuit | RTab::Timing | RTab::Motor | RTab::Mechanics | RTab::Thermal | RTab::Vehicle | RTab::Audio);
-        for (i, r) in results.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if pick_3d && ui.radio(self.anim_case == i, "").on_hover_text("Case shown in this view").clicked() {
-                    self.anim_case = i;
-                    self.mode = self.mode.min(r.modes.len().saturating_sub(1));
-                    self.view.fitted = false;
-                    self.fields.view.fitted = false;
-                    self.flow.fitted = false;
-                    self.flow.reset_sel(r);
-                    self.engine.reset(r);
-                    self.cfd.reset();
-                    self.cfd3.reset();
-                    self.nozzle.reset();
-                    self.pde.reset();
-                    self.audio.reset();
-                    self.mag.refit();
-                    self.timing.refit();
-                    self.circuit.refit();
-                    self.motor.refit();
-                    self.mechanics.refit();
-                    self.thermal.refit();
-                    self.vehicle.refit();
-                }
-                ui.checkbox(&mut self.case_on[i], &r.case_name);
-                if let Some(e) = &r.error {
-                    icons::show(ui, ui::WARNING, 14.0, Color32::from_rgb(230, 90, 70)).on_hover_text(e);
-                } else {
-                    ui.label(RichText::new(viewkit::fmt_time(r.wall_time)).small().weak());
+        let dark = ui.visuals().dark_mode;
+        let single_case_view = matches!(
+            self.tab,
+            RTab::Animation
+                | RTab::Modes
+                | RTab::Fields
+                | RTab::Flow
+                | RTab::Engine
+                | RTab::Cfd
+                | RTab::Nozzle
+                | RTab::PdeField
+                | RTab::Magnetics
+                | RTab::Circuit
+                | RTab::Timing
+                | RTab::Motor
+                | RTab::Mechanics
+                | RTab::Thermal
+                | RTab::Vehicle
+                | RTab::Sensors
+                | RTab::Audio
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cases").strong());
+            if results.len() > 1 {
+                ui.label(RichText::new(format!("({})", results.len())).small().weak());
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("res_cases")
+            .max_height(180.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, r) in results.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if single_case_view {
+                            let picked = if results.len() > 1 {
+                                ui.radio(self.anim_case == i, &r.case_name)
+                                    .on_hover_text("Case shown in this single-case viewer")
+                                    .clicked()
+                            } else {
+                                ui.label(&r.case_name);
+                                false
+                            };
+                            if picked {
+                                self.anim_case = i;
+                                self.mode = self.mode.min(r.modes.len().saturating_sub(1));
+                                self.view.fitted = false;
+                                self.fields.view.fitted = false;
+                                self.flow.fitted = false;
+                                self.flow.reset_sel(r);
+                                self.engine.reset(r);
+                                self.cfd.reset();
+                                self.cfd3.reset();
+                                self.nozzle.reset();
+                                self.pde.reset();
+                                self.audio.reset();
+                                self.mag.refit();
+                                self.timing.refit();
+                                self.circuit.refit();
+                                self.motor.refit();
+                                self.mechanics.refit();
+                                self.thermal.refit();
+                                self.vehicle.refit();
+                                self.sensor.reset();
+                            }
+                        } else {
+                            ui.checkbox(&mut self.case_on[i], &r.case_name);
+                        }
+                        if let Some(e) = &r.error {
+                            icons::show(ui, ui::WARNING, 14.0, super::theme::error(dark)).on_hover_text(e);
+                        } else {
+                            ui.label(RichText::new(viewkit::fmt_time(r.wall_time)).small().weak());
+                        }
+                    });
                 }
             });
-        }
-        ui.separator();
-        self.structural_post_section(ui, results);
         ui.separator();
         // the selector follows the open view
         match self.tab {
@@ -1250,6 +1507,10 @@ impl ResultsView {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("veh_tree").show(ui, |ui| self.vehicle.tree(ui, c, &results[c]));
             }
+            RTab::Sensors => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("sensor_tree").show(ui, |ui| self.sensor.tree(ui, &results[c]));
+            }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.audio.tree(ui, results, c);
@@ -1266,70 +1527,130 @@ impl ResultsView {
         }
     }
 
-    /// Compact collapsible Structural Post utility (ASME Sec. VIII stress linearization,
-    /// multi-case load combination, and Modal Assurance Criterion matrix).
-    fn structural_post_section(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        egui::CollapsingHeader::new(RichText::new("Structural Post (stress linearization / load combinations / MAC)").small().strong())
-            .id_salt("res_struct_post_g1")
-            .default_open(false)
-            .show(ui, |ui| {
-                let sp = &mut self.struct_post;
-                // 1. ASME Sec. VIII Div. 2 Stress Linearization
-                egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Linearization").small().strong())
-                    .id_salt("g1_asme_scl")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        let case_peak_mpa = results
-                            .get(self.anim_case.min(results.len().saturating_sub(1)))
-                            .and_then(|r| r.frames.last())
-                            .map(|f| {
-                                f.stress
-                                    .iter()
-                                    .flat_map(|v| v.iter())
-                                    .copied()
-                                    .filter(|v| v.is_finite())
-                                    .fold(0.0f32, f32::max) as f64
-                                    * 1e-6
-                            })
-                            .unwrap_or(0.0);
-                        if case_peak_mpa > 0.0 {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Active FE peak: {case_peak_mpa:.1} MPa")).small().weak());
-                                if ui.small_button("Seed").on_hover_text("Seed membrane stress from active case peak FE von Mises stress").clicked() {
-                                    sp.scl_mem_mpa = case_peak_mpa * 0.65;
-                                    sp.scl_bend_mpa = case_peak_mpa * 0.25;
-                                    sp.scl_peak_mpa = case_peak_mpa * 0.10;
-                                }
-                            });
-                        }
-                        egui::Grid::new("g1_scl_grid").num_columns(2).spacing([6.0, 3.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Start [m]").small());
-                            ui.horizontal(|ui| {
-                                for c in &mut sp.scl_start {
-                                    ui.add(egui::DragValue::new(c).speed(0.001).max_decimals(4));
-                                }
-                            });
-                            ui.end_row();
-                            ui.label(RichText::new("End [m]").small());
-                            ui.horizontal(|ui| {
-                                for c in &mut sp.scl_end {
-                                    ui.add(egui::DragValue::new(c).speed(0.001).max_decimals(4));
-                                }
-                            });
-                            ui.end_row();
-                            ui.label(RichText::new("Samples").small());
-                            super::numfield::bounded_drag(ui, &mut sp.scl_samples, (3) as f64, (201) as f64, |dv| dv);
-                            ui.end_row();
-                            ui.label(RichText::new("σ_m / σ_b / σ_F").small())
-                                .on_hover_text("Membrane, bending, and quadratic peak stress profile [MPa] sampled along the Stress Classification Line");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut sp.scl_mem_mpa).speed(1.0).suffix(" MPa"));
-                                ui.add(egui::DragValue::new(&mut sp.scl_bend_mpa).speed(1.0));
-                                ui.add(egui::DragValue::new(&mut sp.scl_peak_mpa).speed(1.0));
-                            });
-                            ui.end_row();
+    /// Detachable Structural Post-Processing utility (ASME Sec. VIII Div. 2 stress linearization,
+    /// multi-case load combination, and full-size Modal Assurance Criterion matrix with CSV export).
+    fn structural_post_window(sp: &mut StructPostState, anim_case: usize, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let len_u = UnitSel::get(&ctx, "m");
+        let str_u = UnitSel::get(&ctx, "MPa");
+        let freq_u = UnitSel::get(&ctx, "Hz");
+        let unit_inv = |u: &UnitSel, shown: f64| -> f64 {
+            if u.a.abs() > 1e-30 { (shown - u.b) / u.a } else { shown }
+        };
+
+        if let Some((ok, msg)) = sp.export_status.clone() {
+            ui.horizontal(|ui| {
+                let sev = if ok { viewkit::Severity::Success } else { viewkit::Severity::Error };
+                viewkit::status_banner(ui, sev, &msg);
+                if ui.small_button("×").clicked() {
+                    sp.export_status = None;
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        let save_or_copy = |ui: &mut egui::Ui, sp_status: &mut Option<(bool, String)>, default_name: &str, csv: String| {
+            if ui.small_button("Copy CSV").clicked() {
+                ui.ctx().copy_text(csv);
+                *sp_status = Some((true, format!("Copied {default_name} to clipboard.")));
+            } else if ui.small_button("Export CSV…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name(default_name)
+                    .save_file()
+                {
+                    match std::fs::write(&path, csv) {
+                        Ok(()) => *sp_status = Some((true, format!("Saved {}", path.display()))),
+                        Err(e) => *sp_status = Some((false, format!("Failed to save CSV: {e}"))),
+                    }
+                }
+            }
+        };
+
+        egui::ScrollArea::vertical().id_salt("struct_post_win_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            // 1. ASME Sec. VIII Div. 2 Stress Linearization
+            egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Div. 2 Stress Linearization").strong())
+                .id_salt("g1_asme_scl")
+                .default_open(true)
+                .show(ui, |ui| {
+                    let case_peak_mpa = results
+                        .get(anim_case.min(results.len().saturating_sub(1)))
+                        .and_then(|r| r.frames.last())
+                        .map(|f| {
+                            f.stress
+                                .iter()
+                                .flat_map(|v| v.iter())
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(0.0f32, f32::max) as f64
+                                * 1e-6
+                        })
+                        .unwrap_or(0.0);
+                    if case_peak_mpa > 0.0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Active FE peak: {}",
+                                    viewkit::fmt_unit(str_u.v(case_peak_mpa), &str_u.shown)
+                                ))
+                                .weak(),
+                            );
+                            if ui
+                                .small_button("Seed from Peak")
+                                .on_hover_text("Seed membrane, bending and peak stress from active case peak FE von Mises stress")
+                                .clicked()
+                            {
+                                sp.scl_mem_mpa = case_peak_mpa * 0.65;
+                                sp.scl_bend_mpa = case_peak_mpa * 0.25;
+                                sp.scl_peak_mpa = case_peak_mpa * 0.10;
+                            }
                         });
-                        if ui.small_button("Linearize SCL").clicked() {
+                    }
+                    egui::Grid::new("g1_scl_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label(format!("Start [{}]", len_u.shown));
+                        ui.horizontal_wrapped(|ui| {
+                            for (axis, c) in ["x ", "y ", "z "].into_iter().zip(&mut sp.scl_start) {
+                                let mut disp = len_u.v(*c);
+                                if super::numfield::bounded_drag(ui, &mut disp, -1e6, 1e6, |dv| dv.speed(0.001).prefix(axis).max_decimals(4)).changed() {
+                                    *c = unit_inv(&len_u, disp);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(format!("End [{}]", len_u.shown));
+                        ui.horizontal_wrapped(|ui| {
+                            for (axis, c) in ["x ", "y ", "z "].into_iter().zip(&mut sp.scl_end) {
+                                let mut disp = len_u.v(*c);
+                                if super::numfield::bounded_drag(ui, &mut disp, -1e6, 1e6, |dv| dv.speed(0.001).prefix(axis).max_decimals(4)).changed() {
+                                    *c = unit_inv(&len_u, disp);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Samples");
+                        super::numfield::bounded_drag(ui, &mut sp.scl_samples, 3.0, 201.0, |dv| dv);
+                        ui.end_row();
+                        ui.label(format!("σ_m / σ_b / σ_F [{}]", str_u.shown))
+                            .on_hover_text("Membrane, bending, and quadratic peak stress profile sampled along the Stress Classification Line");
+                        ui.horizontal_wrapped(|ui| {
+                            let mut sm_d = str_u.v(sp.scl_mem_mpa);
+                            if super::numfield::bounded_drag(ui, &mut sm_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_m ")).changed() {
+                                sp.scl_mem_mpa = unit_inv(&str_u, sm_d);
+                            }
+                            let mut sb_d = str_u.v(sp.scl_bend_mpa);
+                            if super::numfield::bounded_drag(ui, &mut sb_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_b ")).changed() {
+                                sp.scl_bend_mpa = unit_inv(&str_u, sb_d);
+                            }
+                            let mut sf_d = str_u.v(sp.scl_peak_mpa);
+                            if super::numfield::bounded_drag(ui, &mut sf_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_F ")).changed() {
+                                sp.scl_peak_mpa = unit_inv(&str_u, sf_d);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Linearize SCL").clicked() {
                             let p0 = sp.scl_start;
                             let p1 = sp.scl_end;
                             let dx = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -1348,40 +1669,64 @@ impl ResultsView {
                                 [sxx, 0.0, 0.0, 0.0, 0.0, 0.0]
                             }));
                         }
-                        if let Some(res) = &sp.scl_result {
-                            match res {
-                                Ok(r) => {
-                                    ui.label(RichText::new(format!("t = {:.4} m ({} pts)", r.thickness, r.samples.len())).small().weak());
-                                    ui.label(RichText::new(format!("P_m: vM {:.2} MPa, S_int {:.2} MPa", r.membrane.von_mises * 1e-6, r.membrane.stress_intensity * 1e-6)).small());
-                                    ui.label(RichText::new(format!("P_b: vM {:.2} MPa, S_int {:.2} MPa", r.bending.von_mises * 1e-6, r.bending.stress_intensity * 1e-6)).small());
-                                    ui.label(RichText::new(format!("P_m+P_b (end): {:.2} MPa · F: {:.2} MPa", r.membrane_plus_bending_end.von_mises * 1e-6, r.peak_end.von_mises * 1e-6)).small());
-                                }
-                                Err(e) => {
-                                    ui.colored_label(Color32::from_rgb(230, 100, 80), RichText::new(e).small());
-                                }
-                            }
+                        if let Some(Ok(r)) = &sp.scl_result {
+                            let mut csv = format!("category,von_mises [{}],stress_intensity [{}]\n", str_u.shown, str_u.shown);
+                            csv.push_str(&format!("P_m,{},{}\n", str_u.v(r.membrane.von_mises * 1e-6), str_u.v(r.membrane.stress_intensity * 1e-6)));
+                            csv.push_str(&format!("P_b,{},{}\n", str_u.v(r.bending.von_mises * 1e-6), str_u.v(r.bending.stress_intensity * 1e-6)));
+                            csv.push_str(&format!("P_m+P_b (end),{},{}\n", str_u.v(r.membrane_plus_bending_end.von_mises * 1e-6), str_u.v(r.membrane_plus_bending_end.stress_intensity * 1e-6)));
+                            csv.push_str(&format!("F (end),{},{}\n", str_u.v(r.peak_end.von_mises * 1e-6), str_u.v(r.peak_end.stress_intensity * 1e-6)));
+                            save_or_copy(ui, &mut sp.export_status, "scl_linearization.csv", csv);
                         }
                     });
-
-                // 2. Multi-case Load Combination
-                if !results.is_empty() {
-                    if sp.comb_factors.len() != results.len() {
-                        sp.comb_factors = vec![1.0; results.len()];
+                    if let Some(res) = &sp.scl_result {
+                        match res {
+                            Ok(r) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Thickness t = {} ({} pts)",
+                                        viewkit::fmt_unit(len_u.v(r.thickness), &len_u.shown),
+                                        r.samples.len()
+                                    ))
+                                    .weak(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    viewkit::kpi_card(ui, "P_m (vM)", &viewkit::fmt2(str_u.v(r.membrane.von_mises * 1e-6)), &str_u.shown, None);
+                                    viewkit::kpi_card(ui, "P_m (S_int)", &viewkit::fmt2(str_u.v(r.membrane.stress_intensity * 1e-6)), &str_u.shown, None);
+                                    viewkit::kpi_card(ui, "P_b (vM)", &viewkit::fmt2(str_u.v(r.bending.von_mises * 1e-6)), &str_u.shown, None);
+                                    viewkit::kpi_card(ui, "P_m + P_b", &viewkit::fmt2(str_u.v(r.membrane_plus_bending_end.von_mises * 1e-6)), &str_u.shown, None);
+                                    viewkit::kpi_card(ui, "Peak F", &viewkit::fmt2(str_u.v(r.peak_end.von_mises * 1e-6)), &str_u.shown, None);
+                                });
+                            }
+                            Err(e) => {
+                                viewkit::status_banner(ui, viewkit::Severity::Error, e);
+                            }
+                        }
                     }
-                    egui::CollapsingHeader::new(RichText::new("Load Combination").small().strong())
-                        .id_salt("g1_load_comb")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let rule_name = |r: CombinationRule| match r {
-                                CombinationRule::Linear => "Linear (Σ α·v)",
-                                CombinationRule::Srss => "SRSS (√Σ (α·v)²)",
-                                CombinationRule::Abs => "Abs (Σ |α·v|)",
-                                CombinationRule::Min => "Min envelope",
-                                CombinationRule::Max => "Max envelope",
-                            };
+                });
+
+            ui.separator();
+
+            // 2. Multi-case Load Combination
+            if !results.is_empty() {
+                if sp.comb_factors.len() != results.len() {
+                    sp.comb_factors = vec![1.0; results.len()];
+                }
+                egui::CollapsingHeader::new(RichText::new("Load Combination").strong())
+                    .id_salt("g1_load_comb")
+                    .default_open(results.len() >= 2)
+                    .show(ui, |ui| {
+                        let rule_name = |r: CombinationRule| match r {
+                            CombinationRule::Linear => "Linear (Σ α·v)",
+                            CombinationRule::Srss => "SRSS (√Σ (α·v)²)",
+                            CombinationRule::Abs => "Abs (Σ |α·v|)",
+                            CombinationRule::Min => "Min Envelope",
+                            CombinationRule::Max => "Max Envelope",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Rule");
                             egui::ComboBox::from_id_salt("g1_comb_rule")
                                 .selected_text(rule_name(sp.comb_rule))
-                                .width(160.0)
+                                .width(180.0)
                                 .show_ui(ui, |ui| {
                                     for r in [
                                         CombinationRule::Linear,
@@ -1393,13 +1738,7 @@ impl ResultsView {
                                         ui.selectable_value(&mut sp.comb_rule, r, rule_name(r));
                                     }
                                 });
-                            for (i, r) in results.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut sp.comb_factors[i]).speed(0.05).prefix("α="));
-                                    ui.label(RichText::new(&r.case_name).small());
-                                });
-                            }
-                            if ui.small_button("Combine Load Cases").clicked() {
+                            if ui.button("Combine Load Cases").clicked() {
                                 let weighted: Vec<(f64, &CaseResult)> = results
                                     .iter()
                                     .enumerate()
@@ -1407,71 +1746,104 @@ impl ResultsView {
                                     .collect();
                                 sp.comb_result = Some(combine_load_cases(&weighted, sp.comb_rule));
                             }
-                            if let Some(res) = &sp.comb_result {
-                                match res {
-                                    Ok(c) => {
-                                        let max_u = c
-                                            .nodal_displacements
-                                            .iter()
-                                            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-                                            .fold(0.0f64, f64::max);
-                                        ui.label(RichText::new(format!("{} channels · {} metrics · max |u| = {:.3e} m", c.channels.len(), c.metrics.len(), max_u)).small().weak());
-                                        for (comp, name, val, unit) in c.metrics.iter().take(6) {
-                                            ui.label(RichText::new(format!("{comp}.{name}: {} {unit}", omp::model::fmt_sci(*val))).small());
-                                        }
-                                        if c.metrics.is_empty() {
-                                            for (ch, series) in c.channels.iter().zip(&c.data).take(5) {
-                                                let peak = series.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
-                                                ui.label(RichText::new(format!("{}.{}: peak {:.4} {}", ch.comp, ch.name, peak, ch.unit)).small());
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        ui.colored_label(Color32::from_rgb(230, 100, 80), RichText::new(e).small());
-                                    }
+                            if let Some(Ok(c)) = &sp.comb_result {
+                                let mut csv = String::from("kind,component,name,value,unit\n");
+                                for (comp, name, val, unit) in &c.metrics {
+                                    let us = UnitSel::get(&ctx, unit);
+                                    csv.push_str(&format!("metric,{comp},{name},{},{}\n", us.v(*val), us.shown));
                                 }
+                                for (ch, series) in c.channels.iter().zip(&c.data) {
+                                    let us = UnitSel::get(&ctx, &ch.unit);
+                                    let peak = series.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+                                    csv.push_str(&format!("channel_peak,{},{},{},{}\n", ch.comp, ch.name, us.v(peak), us.shown));
+                                }
+                                save_or_copy(ui, &mut sp.export_status, "load_combination.csv", csv);
                             }
                         });
-                }
-
-                // 3. Modal Assurance Criterion (MAC) matrix when 2+ modal cases exist
-                let modal_cases: Vec<usize> = results
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| !r.modes.is_empty())
-                    .map(|(i, _)| i)
-                    .collect();
-                if modal_cases.len() >= 2 {
-                    if !modal_cases.contains(&sp.mac_case_a) {
-                        sp.mac_case_a = modal_cases[0];
-                    }
-                    if !modal_cases.contains(&sp.mac_case_b) {
-                        sp.mac_case_b = modal_cases[1];
-                    }
-                    egui::CollapsingHeader::new(RichText::new("MAC Matrix (Modal Correlation)").small().strong())
-                        .id_salt("g1_mac_matrix")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("g1_mac_a")
-                                    .selected_text(&results[sp.mac_case_a].case_name)
-                                    .width(95.0)
-                                    .show_ui(ui, |ui| {
-                                        for &ci in &modal_cases {
-                                            ui.selectable_value(&mut sp.mac_case_a, ci, &results[ci].case_name);
-                                        }
-                                    });
-                                ui.label("vs");
-                                egui::ComboBox::from_id_salt("g1_mac_b")
-                                    .selected_text(&results[sp.mac_case_b].case_name)
-                                    .width(95.0)
-                                    .show_ui(ui, |ui| {
-                                        for &ci in &modal_cases {
-                                            ui.selectable_value(&mut sp.mac_case_b, ci, &results[ci].case_name);
-                                        }
-                                    });
+                        egui::ScrollArea::vertical().id_salt("g1_comb_factors").max_height(130.0).show(ui, |ui| {
+                            egui::Grid::new("g1_comb_grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                                for (i, r) in results.iter().enumerate() {
+                                    super::numfield::bounded_drag(ui, &mut sp.comb_factors[i], -1e4, 1e4, |dv| dv.speed(0.05).prefix("α = "));
+                                    ui.label(&r.case_name);
+                                    ui.end_row();
+                                }
                             });
-                            if ui.small_button("Compute MAC").clicked() {
+                        });
+                        if let Some(res) = &sp.comb_result {
+                            match res {
+                                Ok(c) => {
+                                    let max_u = c
+                                        .nodal_displacements
+                                        .iter()
+                                        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                                        .fold(0.0f64, f64::max);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} channels · {} metrics · max |u| = {}",
+                                            c.channels.len(),
+                                            c.metrics.len(),
+                                            viewkit::fmt_unit(len_u.v(max_u), &len_u.shown)
+                                        ))
+                                        .weak(),
+                                    );
+                                    for (comp, name, val, unit) in c.metrics.iter().take(12) {
+                                        let us = UnitSel::get(&ctx, unit);
+                                        ui.label(format!("{comp}.{name}: {}", viewkit::fmt_unit(us.v(*val), &us.shown)));
+                                    }
+                                    if c.metrics.is_empty() {
+                                        for (ch, series) in c.channels.iter().zip(&c.data).take(12) {
+                                            let us = UnitSel::get(&ctx, &ch.unit);
+                                            let peak = series.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+                                            ui.label(format!("{}.{}: peak {}", ch.comp, ch.name, viewkit::fmt_unit(us.v(peak), &us.shown)));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    viewkit::status_banner(ui, viewkit::Severity::Error, e);
+                                }
+                            }
+                        }
+                    });
+            }
+
+            // 3. Modal Assurance Criterion (MAC) matrix when 2+ modal cases exist (no 8x8 cap!)
+            let modal_cases: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.modes.is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            if modal_cases.len() >= 2 {
+                ui.separator();
+                if !modal_cases.contains(&sp.mac_case_a) {
+                    sp.mac_case_a = modal_cases[0];
+                }
+                if !modal_cases.contains(&sp.mac_case_b) {
+                    sp.mac_case_b = modal_cases[1];
+                }
+                egui::CollapsingHeader::new(RichText::new("MAC Matrix (Modal Correlation)").strong())
+                    .id_salt("g1_mac_matrix")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("g1_mac_a")
+                                .selected_text(&results[sp.mac_case_a].case_name)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for &ci in &modal_cases {
+                                        ui.selectable_value(&mut sp.mac_case_a, ci, &results[ci].case_name);
+                                    }
+                                });
+                            ui.label("vs");
+                            egui::ComboBox::from_id_salt("g1_mac_b")
+                                .selected_text(&results[sp.mac_case_b].case_name)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for &ci in &modal_cases {
+                                        ui.selectable_value(&mut sp.mac_case_b, ci, &results[ci].case_name);
+                                    }
+                                });
+                            if ui.button("Compute MAC").clicked() {
                                 let ra = &results[sp.mac_case_a];
                                 let rb = &results[sp.mac_case_b];
                                 let va = extract_mode_vectors(&ra.modes);
@@ -1481,38 +1853,55 @@ impl ResultsView {
                                 let fb: Vec<f64> = rb.modes.iter().map(|m| m.freq).collect();
                                 sp.mac_matrix = Some((ra.case_name.clone(), rb.case_name.clone(), fa, fb, mat));
                             }
-                            if let Some((na, nb, fa, fb, mat)) = &sp.mac_matrix {
-                                ui.label(RichText::new(format!("{na} ({}) × {nb} ({})", fa.len(), fb.len())).small().weak());
-                                let max_show = 8;
-                                egui::ScrollArea::horizontal().id_salt("g1_mac_scroll").show(ui, |ui| {
-                                    egui::Grid::new("g1_mac_grid").spacing([4.0, 2.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("A\\B").small().weak());
-                                        for (j, f) in fb.iter().take(max_show).enumerate() {
-                                            ui.label(RichText::new(format!("M{}", j + 1)).small().weak())
-                                                .on_hover_text(format!("{f:.2} Hz"));
-                                        }
-                                        ui.end_row();
-                                        for (i, row) in mat.iter().take(max_show).enumerate() {
-                                            ui.label(RichText::new(format!("M{}", i + 1)).small().weak())
-                                                .on_hover_text(format!("{:.2} Hz", fa.get(i).copied().unwrap_or(0.0)));
-                                            for &v in row.iter().take(max_show) {
-                                                let col = if v >= 0.85 {
-                                                    Color32::from_rgb(75, 195, 115)
-                                                } else if v >= 0.4 {
-                                                    Color32::from_rgb(230, 175, 70)
-                                                } else {
-                                                    ui.visuals().weak_text_color()
-                                                };
-                                                ui.label(RichText::new(format!("{v:.2}")).small().monospace().color(col));
-                                            }
-                                            ui.end_row();
-                                        }
-                                    });
-                                });
+                            if let Some((_, _, fa, fb, mat)) = &sp.mac_matrix {
+                                let mut csv = String::from("Mode_A\\Mode_B");
+                                for (j, f) in fb.iter().enumerate() {
+                                    csv.push_str(&format!(",M{} ({} {})", j + 1, viewkit::fmt2(freq_u.v(*f)), freq_u.shown));
+                                }
+                                csv.push('\n');
+                                for (i, row) in mat.iter().enumerate() {
+                                    let f = fa.get(i).copied().unwrap_or(0.0);
+                                    csv.push_str(&format!("M{} ({} {})", i + 1, viewkit::fmt2(freq_u.v(f)), freq_u.shown));
+                                    for &v in row {
+                                        csv.push_str(&format!(",{v:.6}"));
+                                    }
+                                    csv.push('\n');
+                                }
+                                save_or_copy(ui, &mut sp.export_status, "mac_matrix.csv", csv);
                             }
                         });
-                }
-            });
+                        if let Some((na, nb, fa, fb, mat)) = &sp.mac_matrix {
+                            ui.label(RichText::new(format!("{na} ({} modes) × {nb} ({} modes)", fa.len(), fb.len())).weak());
+                            egui::ScrollArea::both().id_salt("g1_mac_scroll").max_height(320.0).show(ui, |ui| {
+                                egui::Grid::new("g1_mac_grid").striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
+                                    ui.label(RichText::new("A \\ B").strong().weak());
+                                    for (j, f) in fb.iter().enumerate() {
+                                        ui.label(RichText::new(format!("M{}", j + 1)).strong().weak())
+                                            .on_hover_text(viewkit::fmt_unit(freq_u.v(*f), &freq_u.shown));
+                                    }
+                                    ui.end_row();
+                                    for (i, row) in mat.iter().enumerate() {
+                                        let fi = fa.get(i).copied().unwrap_or(0.0);
+                                        ui.label(RichText::new(format!("M{}", i + 1)).strong().weak())
+                                            .on_hover_text(viewkit::fmt_unit(freq_u.v(fi), &freq_u.shown));
+                                        for &v in row {
+                                            let col = if v >= 0.85 {
+                                                super::theme::success(dark)
+                                            } else if v >= 0.4 {
+                                                super::theme::warn(dark)
+                                            } else {
+                                                ui.visuals().weak_text_color()
+                                            };
+                                            ui.label(RichText::new(format!("{v:.2}")).monospace().color(col));
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+        });
     }
 
     /// Channel selector of the Plots tab (and the other tabs without a tree of their own). Quantities are
@@ -1520,18 +1909,6 @@ impl ResultsView {
     /// shows or hides all of its quantities, its arrow opens the list of single quantities. "by component"
     /// lists the quantities of each component instead. Everything starts hidden.
     fn channel_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Quantities").strong());
-            if ui.small_button("clear").on_hover_text("Hide every quantity").clicked() {
-                self.selected.clear();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("group by").weak());
-            ui.selectable_value(&mut self.by_type, true, "type");
-            ui.selectable_value(&mut self.by_type, false, "component");
-        });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
         let mut all_ch: Vec<(&str, &str, &str)> = vec![];
         let mut seen_ch: BTreeSet<(String, String)> = BTreeSet::new();
         // (any_finite, any_nonzero) across all enabled cases
@@ -1561,6 +1938,37 @@ impl ResultsView {
             }
         }
         let n_all_ch = all_ch.len();
+        let f_now = self.filter.clone();
+        let matching_keys: Vec<(String, String)> = all_ch
+            .iter()
+            .filter(|(comp, name, unit)| matches_filter(&f_now, &[comp, name, unit, quantity_group(name, unit)]))
+            .map(|(comp, name, _)| (comp.to_string(), name.to_string()))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Quantities").strong());
+            if ui
+                .small_button("Select All Matching")
+                .on_hover_text("Show every quantity matching the current filter")
+                .clicked()
+            {
+                self.selected.extend(matching_keys.iter().cloned());
+            }
+            if ui.small_button("Clear").on_hover_text("Hide every quantity").clicked() {
+                self.selected.clear();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Group by").weak());
+            ui.selectable_value(&mut self.by_type, true, "Type");
+            ui.selectable_value(&mut self.by_type, false, "Component");
+        });
+        viewkit::search_box(
+            ui,
+            ui.make_persistent_id("plots_ch_filter"),
+            &mut self.filter,
+            "Filter quantities…",
+            None,
+        );
         let f = self.filter.clone();
         // (group title, hover text, members as (component, name, unit)), groups in a fixed order of quantity types
         type ChGroup<'a> = (String, String, Vec<(&'a str, &'a str, &'a str)>);
@@ -1590,7 +1998,12 @@ impl ResultsView {
         let zero_total: usize = zero_groups.iter().map(|g| g.2.len()).sum();
         let total: usize = nonzero_groups.iter().map(|g| g.2.len()).sum::<usize>() + zero_total;
         let nsel_all = self.selected.len();
-        ui.label(RichText::new(format!("{nsel_all} of {n_all_ch} shown")).small().weak());
+        let ch_count_label = if f.is_empty() {
+            format!("{nsel_all} of {n_all_ch} selected")
+        } else {
+            format!("{nsel_all} selected · {total} of {n_all_ch} matching")
+        };
+        ui.label(RichText::new(ch_count_label).small().weak());
         let by_type = self.by_type;
         let render_group = |ui: &mut egui::Ui, selected: &mut BTreeSet<(String, String)>, id_tag: &'static str, title: &str, members: &[(&str, &str, &str)]| {
             let keys: Vec<(String, String)> = members.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect();
@@ -1627,7 +2040,7 @@ impl ResultsView {
                 }
             });
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("plots_ch_tree").show(ui, |ui| {
             if total == 0 {
                 ui.label(RichText::new("No quantity matches the filter.").weak());
             }
@@ -1694,18 +2107,26 @@ impl ResultsView {
                 }
             }
         }
-        let f = self.filter.to_lowercase();
-        let hit = |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
-        ui.horizontal(|ui| {
+        let f_snap = self.filter_spectra.clone();
+        let hit_snap = |a: &(&str, &str, &str)| matches_filter(&f_snap, &[a.0, a.1, a.2]);
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Spectra").strong());
-            if ui.small_button("all").on_hover_text("Select every spectrum matching the filter").clicked() {
-                self.spec_sel.extend(all.iter().filter(|a| hit(a)).map(|a| (a.0.to_string(), a.1.to_string())));
+            if ui.small_button("All Matching").on_hover_text("Select every spectrum matching the filter").clicked() {
+                self.spec_sel.extend(all.iter().filter(|a| hit_snap(a)).map(|a| (a.0.to_string(), a.1.to_string())));
             }
-            if ui.small_button("clear").clicked() {
+            if ui.small_button("Clear").clicked() {
                 self.spec_sel.clear();
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
+        viewkit::search_box(
+            ui,
+            ui.make_persistent_id("spec_tree_filter"),
+            &mut self.filter_spectra,
+            "Filter spectra…",
+            None,
+        );
+        let f = self.filter_spectra.clone();
+        let hit = |a: &(&str, &str, &str)| matches_filter(&f, &[a.0, a.1, a.2]);
         let mut comps: Vec<&str> = vec![];
         for a in &all {
             if !comps.contains(&a.0) {
@@ -1776,140 +2197,207 @@ impl ResultsView {
         if self.view.field != Field::None && !avail.iter().any(|(f, _)| *f == self.view.field) {
             self.view.field = avail.first().map(|x| x.0).unwrap_or(Field::None);
         }
-        ui.label(RichText::new("Color by").strong());
-        if self.harmonic_mode(r) {
-            let h = &mut self.harm;
-            for (f, n) in harmonic::fields(r) {
-                ui.radio_value(&mut h.field, f, n);
-            }
-            ui.radio_value(&mut h.field, HField::None, "none");
-            if h.field == HField::Displacement {
-                ui.separator();
-                ui.label(RichText::new("Component").strong());
-                ui.horizontal(|ui| {
-                    for (i, n) in harmonic::COMPONENTS.iter().enumerate() {
-                        ui.radio_value(&mut h.comp, i, *n);
+        egui::CollapsingHeader::new(RichText::new("Color by").strong())
+            .id_salt("anim_sec_color_by")
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.harmonic_mode(r) {
+                    let h = &mut self.harm;
+                    for (f, n) in harmonic::fields(r) {
+                        ui.radio_value(&mut h.field, f, n);
                     }
-                });
-            }
-            if h.field != HField::None {
-                ui.separator();
-                ui.label(RichText::new("Quantity").strong());
-                let u = harmonic::unit(h.field, r);
-                let before = h.quantity;
-                for q in harmonic::QUANTITIES {
-                    ui.radio_value(&mut h.quantity, q, q.name(&u));
-                }
-                if before != h.quantity {
-                    h.sync_cmap(&mut self.view.cmap);
-                }
-                if h.quantity == super::fields::Quantity::Magnitude {
-                    ui.checkbox(&mut h.hold_amp, "hold peak |X|")
-                        .on_hover_text("Keep the peak amplitude contour |X| fixed while animating the deformed shape");
-                }
-            }
-            ui.separator();
-            egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", r.harmonics.len())).strong()).id_salt("harm_freqs").default_open(true).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("harm_freq_list").max_height(260.0).show(ui, |ui| {
-                    for (k, hk) in r.harmonics.iter().enumerate() {
-                        ui.selectable_value(&mut self.harm.freq, k, format!("{} Hz", viewkit::fmt2(hk.freq)));
+                    ui.radio_value(&mut h.field, HField::None, "none");
+                    if h.field == HField::Displacement {
+                        ui.separator();
+                        ui.label(RichText::new("Component").strong());
+                        ui.horizontal(|ui| {
+                            for (i, n) in harmonic::COMPONENTS.iter().enumerate() {
+                                ui.radio_value(&mut h.comp, i, *n);
+                            }
+                        });
                     }
-                });
+                    if h.field != HField::None {
+                        ui.separator();
+                        ui.label(RichText::new("Quantity").strong());
+                        let u = harmonic::unit(h.field, r);
+                        let before = h.quantity;
+                        for q in harmonic::QUANTITIES {
+                            ui.radio_value(&mut h.quantity, q, q.name(&u));
+                        }
+                        if before != h.quantity {
+                            h.sync_cmap(&mut self.view.cmap);
+                        }
+                        if h.quantity == super::fields::Quantity::Magnitude {
+                            ui.checkbox(&mut h.hold_amp, "hold peak |X|")
+                                .on_hover_text("Keep the peak amplitude contour |X| fixed while animating the deformed shape");
+                        }
+                    }
+                    ui.separator();
+                    let freq_u = UnitSel::get(ui.ctx(), "Hz");
+                    egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", r.harmonics.len())).strong())
+                        .id_salt("harm_freqs")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            viewkit::search_box(
+                                ui,
+                                ui.make_persistent_id("harm_freq_search"),
+                                &mut self.harm.freq_search,
+                                "Filter frequency…",
+                                None,
+                            );
+                            let fq = self.harm.freq_search.clone();
+                            egui::ScrollArea::vertical().id_salt("harm_freq_list").max_height(260.0).show(ui, |ui| {
+                                let mut shown_any = false;
+                                for (k, hk) in r.harmonics.iter().enumerate() {
+                                    let lbl = viewkit::fmt_unit(freq_u.v(hk.freq), &freq_u.shown);
+                                    if !fq.trim().is_empty() && !matches_filter(&fq, &[&lbl, &format!("{} Hz", viewkit::fmt2(hk.freq))]) {
+                                        continue;
+                                    }
+                                    shown_any = true;
+                                    ui.selectable_value(&mut self.harm.freq, k, lbl);
+                                }
+                                if !shown_any {
+                                    ui.label(RichText::new("No frequency matches the filter.").weak());
+                                }
+                            });
+                        });
+                } else {
+                    for (f, n) in &avail {
+                        ui.radio_value(&mut self.view.field, *f, n);
+                    }
+                    ui.radio_value(&mut self.view.field, Field::None, "none");
+                }
             });
-        } else {
-            for (f, n) in &avail {
-                ui.radio_value(&mut self.view.field, *f, n);
-            }
-            ui.radio_value(&mut self.view.field, Field::None, "none");
-        }
         ui.separator();
-        ui.label(RichText::new("Display").strong());
-        ui.horizontal(|ui| {
-            ui.label("Colormap");
-            let cur = self.view.cmap.map(|c| c.name()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                if ui.selectable_label(self.view.cmap.is_none(), "Default").clicked() {
-                    self.view.cmap = None;
-                    self.harm.auto_cmap = false;
-                }
-                for c in wbm::render::Colormap::ALL {
-                    if ui.selectable_label(self.view.cmap == Some(c), c.name()).clicked() {
-                        self.view.cmap = Some(c);
-                        self.harm.auto_cmap = false;
+        let is_harm = self.harmonic_mode(r);
+        egui::CollapsingHeader::new(RichText::new("Display").strong())
+            .id_salt("anim_sec_display")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Colormap");
+                    let cur = if is_harm && self.harm.auto_cmap {
+                        format!("Auto ({})", self.view.cmap.map(|c| c.name()).unwrap_or("Default"))
+                    } else {
+                        self.view.cmap.map(|c| c.name()).unwrap_or("Default").to_string()
+                    };
+                    egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(120.0).show_ui(ui, |ui| {
+                        if is_harm
+                            && ui
+                                .selectable_label(self.harm.auto_cmap, "Auto (match quantity)")
+                                .clicked()
+                        {
+                            self.harm.auto_cmap = true;
+                            self.harm.sync_cmap(&mut self.view.cmap);
+                        }
+                        if ui.selectable_label(!self.harm.auto_cmap && self.view.cmap.is_none(), "Default").clicked() {
+                            self.view.cmap = None;
+                            self.harm.auto_cmap = false;
+                        }
+                        for c in wbm::render::Colormap::ALL {
+                            if ui.selectable_label(!self.harm.auto_cmap && self.view.cmap == Some(c), c.name()).clicked() {
+                                self.view.cmap = Some(c);
+                                self.harm.auto_cmap = false;
+                            }
+                        }
+                    });
+                });
+                if is_harm {
+                    if ui
+                        .checkbox(&mut self.harm.auto_cmap, "Auto colormap")
+                        .on_hover_text("Automatically switch colormap for signed (Coolwarm), phase (Twilight), and magnitude quantities")
+                        .changed()
+                        && self.harm.auto_cmap
+                    {
+                        self.harm.sync_cmap(&mut self.view.cmap);
+                    }
+                    let h = &mut self.harm;
+                    ui.checkbox(&mut h.auto_range, "Auto range").on_hover_text("Color range from this frequency's values (fixed over the cycle while animating)");
+                    if !h.auto_range {
+                        let step = 0.01 * (h.range.1 - h.range.0).abs().max(1e-6);
+                        super::numfield::bounded_range_pair(
+                            ui,
+                            &mut h.range.0,
+                            &mut h.range.1,
+                            f64::NEG_INFINITY,
+                            f64::INFINITY,
+                            step,
+                        );
+                    }
+                    ui.checkbox(&mut h.auto_scale, "Auto deformation").on_hover_text("The largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
+                    if h.auto_scale {
+                        ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor").max_decimals(2));
+                    } else {
+                        super::numfield::bounded_drag(ui, &mut h.manual, 0.0, 1e9, |dv| dv.speed(0.1).prefix("deformation × ").custom_formatter(|v, _| viewkit::fmt2(v))).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
                     }
                 }
+                ui.checkbox(&mut self.view.show_names, "Labels");
+                ui.checkbox(&mut self.view.show_ground, "Ground").on_hover_text("Show floors and vehicle terrains (deformable soil included)");
+                ui.checkbox(&mut self.view.show_axes, "Joint axes").on_hover_text("Show each joint's axis direction");
+                ui.checkbox(&mut self.view.show_glyphs, "Joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts that turn and slide with the bodies");
             });
-        });
-        if self.harmonic_mode(r) {
-            let h = &mut self.harm;
-            ui.checkbox(&mut h.auto_range, "auto range").on_hover_text("Color range from this frequency's values (fixed over the cycle while animating)");
-            if !h.auto_range {
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut h.range.0).speed(0.01).prefix("min ").custom_formatter(|v, _| viewkit::fmt2(v)));
-                    ui.add(egui::DragValue::new(&mut h.range.1).speed(0.01).prefix("max ").custom_formatter(|v, _| viewkit::fmt2(v)));
-                });
-            }
-            ui.checkbox(&mut h.auto_scale, "auto deformation").on_hover_text("The largest displacement amplitude at this frequency is drawn as 8 % of the model size × the factor");
-            if h.auto_scale {
-                ui.add(egui::Slider::new(&mut h.factor, 0.0..=10.0).text("× factor").max_decimals(2));
-            } else {
-                super::numfield::bounded_drag(ui, &mut h.manual, (0.0) as f64, (1e9) as f64, |dv| dv.speed(0.1).prefix("deformation × ").custom_formatter(|v, _| viewkit::fmt2(v))).on_hover_text("Factor on the true displacement amplitude (1 = true scale)");
-            }
-        }
-        ui.checkbox(&mut self.view.show_names, "labels");
-        ui.checkbox(&mut self.view.show_ground, "ground").on_hover_text("Show floors and vehicle terrains (deformable soil included)");
-        ui.checkbox(&mut self.view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
-        ui.checkbox(&mut self.view.show_glyphs, "joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts that turn and slide with the bodies");
-        if !self.harmonic_mode(r) {
+        if !is_harm {
             self.cfd3.tree(ui, r);
             self.nozzle.anim_tree(ui, r);
             if super::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref()) {
                 ui.separator();
                 self.mag3.tree_with_3d(ui, r.mag.as_ref(), r.mag_3d.as_ref(), &mut self.view.mag3d);
             }
+            if super::sensor_view::has_data(r) {
+                self.sensor.anim_controls(ui, r);
+            }
+            super::robotics_viz::anim_controls(&mut self.robotics_ov, ui, r);
         }
         if !r.arrows.is_empty() || r.frames.iter().any(|f| !f.contacts.is_empty()) {
             ui.separator();
+            let dark = ui.visuals().dark_mode;
+            let fc = force_text_col(dark);
+            let mc = moment_text_col(dark);
+            let cc = contact_text_col(dark);
             let f = &mut self.forces;
-            ui.label(RichText::new("Vectors").strong());
-            ui.checkbox(&mut f.forces, (icons::atom_colored(views::VECTOR, 14.0, FORCE_COL), RichText::new("forces").color(FORCE_COL))).on_hover_text("Joint, motor and spring reaction forces as arrows");
-            ui.checkbox(&mut f.moments, (icons::atom_colored(views::MOMENT, 14.0, MOMENT_COL), RichText::new("moments").color(MOMENT_COL))).on_hover_text("Joint reaction moments as double-headed arrows");
-            ui.checkbox(&mut f.contacts, (icons::atom_colored(views::DOT, 14.0, CONTACT_COL), RichText::new("contacts").color(CONTACT_COL))).on_hover_text("Contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
-            ui.horizontal(|ui| {
-                ui.label("Show");
-                for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
-                    ui.selectable_value(&mut f.component, i, *n);
-                }
-            });
-            ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("The largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
-            if f.auto {
-                ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale").max_decimals(2));
-            } else {
-                ui.horizontal(|ui| {
-                    super::numfield::bounded_drag(ui, &mut f.manual, (1e-12) as f64, (1e6) as f64, |dv| dv.speed(1e-5).custom_formatter(|v, _| viewkit::fmt2(v)));
-                    ui.label("m per N (N·m)");
-                });
-            }
-            egui::CollapsingHeader::new(format!("individual vectors ({})", r.arrows.len())).id_salt("vec_list").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.small_button("all").clicked() {
-                        f.hidden.clear();
-                    }
-                    if ui.small_button("none").clicked() {
-                        f.hidden.extend(r.arrows.iter().map(|a| a.name.clone()));
-                    }
-                });
-                for a in &r.arrows {
-                    let mut on = !f.hidden.contains(&a.name);
-                    if ui.checkbox(&mut on, &a.name).changed() {
-                        if on {
-                            f.hidden.remove(&a.name);
-                        } else {
-                            f.hidden.insert(a.name.clone());
+            egui::CollapsingHeader::new(RichText::new("Vectors").strong())
+                .id_salt("anim_sec_vectors")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.checkbox(&mut f.forces, (icons::atom_colored(views::VECTOR, 14.0, fc), RichText::new("forces").color(fc))).on_hover_text("Joint, motor and spring reaction forces as arrows");
+                    ui.checkbox(&mut f.moments, (icons::atom_colored(views::MOMENT, 14.0, mc), RichText::new("moments").color(mc))).on_hover_text("Joint reaction moments as double-headed arrows");
+                    ui.checkbox(&mut f.contacts, (icons::atom_colored(views::DOT, 14.0, cc), RichText::new("contacts").color(cc))).on_hover_text("Contact forces as arrows at the contact points (the strongest ones of each frame), scaled on their own");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Show");
+                        for (i, n) in ["vector", "x", "y", "z"].iter().enumerate() {
+                            ui.selectable_value(&mut f.component, i, *n);
                         }
+                    });
+                    ui.checkbox(&mut f.auto, "automatic scale").on_hover_text("The largest vector over the whole animation is drawn a quarter of the model size long (reaction forces, moments and contact forces are scaled separately)");
+                    if f.auto {
+                        ui.add(egui::Slider::new(&mut f.factor, 0.05..=20.0).logarithmic(true).text("× scale").max_decimals(2));
+                    } else {
+                        ui.horizontal(|ui| {
+                            super::numfield::bounded_drag(ui, &mut f.manual, (1e-12) as f64, (1e6) as f64, |dv| dv.speed(1e-5).custom_formatter(|v, _| viewkit::fmt2(v)));
+                            ui.label("m per N (N·m)");
+                        });
                     }
-                }
-            });
+                    egui::CollapsingHeader::new(format!("individual vectors ({})", r.arrows.len())).id_salt("vec_list").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("all").clicked() {
+                                f.hidden.clear();
+                            }
+                            if ui.small_button("none").clicked() {
+                                f.hidden.extend(r.arrows.iter().map(|a| a.name.clone()));
+                            }
+                        });
+                        for a in &r.arrows {
+                            let mut on = !f.hidden.contains(&a.name);
+                            if ui.checkbox(&mut on, &a.name).changed() {
+                                if on {
+                                    f.hidden.remove(&a.name);
+                                } else {
+                                    f.hidden.insert(a.name.clone());
+                                }
+                            }
+                        }
+                    });
+                });
         }
     }
 
@@ -1917,7 +2405,22 @@ impl ResultsView {
         results.get(self.anim_case).and_then(|r| r.time.get(self.frame)).copied()
     }
 
+    /// Cached single-sided amplitude spectrum via radix-2 Cooley-Tukey FFT.
+    fn cached_fft(&mut self, ci: usize, ch_idx: usize, t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
+        let key = (ci, ch_idx, t.as_ptr() as usize, y.len());
+        if let Some(hit) = self.fft_cache.get(&key) {
+            return hit.clone();
+        }
+        let spec = amplitude_spectrum(t, y);
+        if self.fft_cache.len() > 256 {
+            self.fft_cache.clear();
+        }
+        self.fft_cache.insert(key, spec.clone());
+        spec
+    }
+
     fn plots(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let dark = ui.visuals().dark_mode;
         let Some(r0) = results
             .iter()
             .enumerate()
@@ -1926,113 +2429,459 @@ impl ResultsView {
             .find(|r| !r.channels.is_empty())
             .or_else(|| results.iter().enumerate().find(|(ci, _)| self.case_on[*ci]).map(|(_, r)| r))
         else {
-            ui.label(RichText::new("No case is enabled in the Cases list on the left.").weak());
+            viewkit::empty_state(ui, views::PLOT, "No case enabled", "Enable at least one case in the Cases list on the left.");
             return;
         };
+        super::robotics_viz::plot_preset_bar(ui, r0, &mut self.selected);
         if self.selected.is_empty() {
-            ui.label(RichText::new("No quantity is shown yet: tick a quantity type (position, velocity, force, ...) or single quantities in the tree on the left.").weak());
+            viewkit::empty_state(
+                ui,
+                views::PLOT,
+                "No quantities selected",
+                "Tick a quantity type (position, velocity, force, …) or individual channels in the tree on the left.",
+            );
             return;
         }
-        let mut units: Vec<String> = vec![];
-        for (c, n) in &self.selected {
-            for (ci, r) in results.iter().enumerate() {
-                if !self.case_on[ci] {
-                    continue;
-                }
-                if let Some(ch) = r.channels.iter().find(|ch| &ch.comp == c && &ch.name == n)
-                    && !units.contains(&ch.unit)
-                {
-                    units.push(ch.unit.clone());
+        let static_x = r0.kind == StudyKind::Static;
+        let allow_xy = !self.fft && !static_x;
+        if !allow_xy {
+            self.xy_mode = false;
+        }
+        let ctx = ui.ctx().clone();
+
+        // Collect all channels available for X-vs-Y selector
+        let mut all_x_ch: Vec<(String, String, String)> = vec![];
+        for (ci, r) in results.iter().enumerate() {
+            if !self.case_on[ci] {
+                continue;
+            }
+            for ch in &r.channels {
+                if !all_x_ch.iter().any(|x| x.0 == ch.comp && x.1 == ch.name) {
+                    all_x_ch.push((ch.comp.clone(), ch.name.clone(), ch.unit.clone()));
                 }
             }
         }
-        let h = ((ui.available_height() - 8.0 * units.len() as f32) / units.len().max(1) as f32).max(140.0);
+        all_x_ch.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if self.xy_mode {
+            let valid = self
+                .xy_x_chan
+                .as_ref()
+                .is_some_and(|(c, n)| all_x_ch.iter().any(|x| &x.0 == c && &x.1 == n));
+            if !valid {
+                self.xy_x_chan = self
+                    .selected
+                    .first()
+                    .cloned()
+                    .or_else(|| all_x_ch.first().map(|x| (x.0.clone(), x.1.clone())));
+            }
+        }
+
+        // Compact plot controls bar: X-vs-Y, Split Subplots, Log Y, Dual A/B Cursors
+        ui.horizontal_wrapped(|ui| {
+            if allow_xy {
+                ui.selectable_value(&mut self.xy_mode, false, "Y vs Time");
+                ui.selectable_value(&mut self.xy_mode, true, "X vs Y")
+                    .on_hover_text("Plot selected channels against another channel instead of time (phase portraits, hysteresis, torque-speed)");
+                if self.xy_mode {
+                    let cur_lbl = self
+                        .xy_x_chan
+                        .as_ref()
+                        .map(|(c, n)| format!("{c}: {n}"))
+                        .unwrap_or_else(|| "Select X channel".into());
+                    egui::ComboBox::from_id_salt("plot_xy_xchan")
+                        .selected_text(cur_lbl)
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for (c, n, u) in &all_x_ch {
+                                let sel = self.xy_x_chan.as_ref().is_some_and(|(sc, sn)| sc == c && sn == n);
+                                let lbl = if u.is_empty() { format!("{c}: {n}") } else { format!("{c}: {n} [{u}]") };
+                                if ui.selectable_label(sel, lbl).clicked() {
+                                    self.xy_x_chan = Some((c.clone(), n.clone()));
+                                }
+                            }
+                        });
+                }
+                ui.separator();
+            }
+            ui.checkbox(&mut self.split_subplots, "Split Subplots")
+                .on_hover_text("Draw each selected channel in its own subplot instead of grouping by unit");
+            ui.checkbox(&mut self.log_y, "Log Y")
+                .on_hover_text("Logarithmic vertical axis (plots positive values on a base-10 log scale)");
+            if !self.xy_mode {
+                ui.checkbox(&mut self.cursors_on, "Cursors A/B")
+                    .on_hover_text("Interactive dual vertical cursors (drag A/B lines on the plot to measure Δx and Δy)");
+                if self.cursors_on && ui.small_button("Reset A/B").clicked() {
+                    self.cursor_a = None;
+                    self.cursor_b = None;
+                }
+            }
+            if static_x && arc_load_factor(r0).is_some() {
+                ui.separator();
+                ui.checkbox(&mut self.arc_lambda_x, "X Axis: Load Factor λ")
+                    .on_hover_text("Arc-length (Riks) study: plot against load factor λ or path point");
+            }
+        });
+
+        // Build subplot groups: either by unique unit, or one subplot per selected channel
+        enum PlotGroup {
+            ByUnit(String),
+            SingleChannel(String, String, String),
+        }
+        let mut groups: Vec<PlotGroup> = vec![];
+        if self.split_subplots {
+            for (c, n) in &self.selected {
+                let unit = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| self.case_on[*ci])
+                    .find_map(|(_, r)| r.channels.iter().find(|ch| &ch.comp == c && &ch.name == n).map(|ch| ch.unit.clone()));
+                if let Some(u) = unit {
+                    groups.push(PlotGroup::SingleChannel(c.clone(), n.clone(), u));
+                }
+            }
+        } else {
+            let mut units: Vec<String> = vec![];
+            for (c, n) in &self.selected {
+                for (ci, r) in results.iter().enumerate() {
+                    if !self.case_on[ci] {
+                        continue;
+                    }
+                    if let Some(ch) = r.channels.iter().find(|ch| &ch.comp == c && &ch.name == n)
+                        && !units.contains(&ch.unit)
+                    {
+                        units.push(ch.unit.clone());
+                    }
+                }
+            }
+            for u in units {
+                groups.push(PlotGroup::ByUnit(u));
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+
+        let h = ((ui.available_height() - 10.0 * groups.len() as f32) / groups.len().max(1) as f32).clamp(150.0, 520.0);
         let reset = std::mem::take(&mut self.reset_plots);
         let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
         let cursor = self.cursor_time(results);
-        let static_x = r0.kind == StudyKind::Static;
-        let ctx = ui.ctx().clone();
-        // x axis: load step (no unit), frequency or time; both can be shown in other units of their family
         let arc_x = static_x && self.arc_lambda_x && arc_load_factor(r0).is_some();
-        let (xn, xnative, xname) = if arc_x {
-            ("λ", "", "load factor λ")
+
+        let (xn, xnative, xname): (String, String, String) = if self.xy_mode {
+            if let Some((xc, xn_ch)) = &self.xy_x_chan {
+                let xu = all_x_ch
+                    .iter()
+                    .find(|x| &x.0 == xc && &x.1 == xn_ch)
+                    .map(|x| x.2.clone())
+                    .unwrap_or_default();
+                (xn_ch.clone(), xu, format!("{xc}: {xn_ch}"))
+            } else {
+                ("x".into(), String::new(), "x".into())
+            }
+        } else if arc_x {
+            ("λ".into(), String::new(), "load factor λ".into())
         } else if static_x && arc_load_factor(r0).is_some() {
-            ("point", "", "path point (converged point of the arc-length path)")
+            ("point".into(), String::new(), "path point (converged point of the arc-length path)".into())
         } else if static_x {
-            ("step", "", "load step (0 = initial, 1 = equilibrium)")
-        } else if self.fft { ("f", "Hz", "frequency") } else { ("t", "s", "time") };
-        let xs = if xnative.is_empty() { UnitSel::none("") } else { UnitSel::get(&ctx, xnative) };
-        let ord = if self.fft && !static_x { Orders::get(&ctx) } else { Orders::default() };
+            ("step".into(), String::new(), "load step (0 = initial, 1 = equilibrium)".into())
+        } else if self.fft {
+            ("f".into(), "Hz".into(), "frequency".into())
+        } else {
+            ("t".into(), "s".into(), "time".into())
+        };
+        let xs = if xnative.is_empty() { UnitSel::none("") } else { UnitSel::get(&ctx, &xnative) };
+        let ord = if self.fft && !static_x && !self.xy_mode { Orders::get(&ctx) } else { Orders::default() };
         let xs = ord.x_sel(&xs);
-        let (xname, xnative) = if ord.on_axis() { ("order", "") } else { (xname, xnative) };
-        if static_x && arc_load_factor(r0).is_some() {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.arc_lambda_x, "x axis: load factor λ").on_hover_text("Arc-length (Riks) study: plot against the load factor λ (a load vs displacement curve with the displacement quantities) or against the path point");
-            });
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for unit in &units {
+        let (xname_eff, xnative_eff) = if ord.on_axis() { ("order", "") } else { (xname.as_str(), xnative.as_str()) };
+
+        let selected_list: Vec<(String, String)> = self.selected.iter().cloned().collect();
+        let log_y = self.log_y;
+        let xy_mode = self.xy_mode;
+        let xy_x_chan = self.xy_x_chan.clone();
+        let cursors_on = self.cursors_on && !xy_mode;
+
+        let mut cursor_traces: Vec<(String, Color32, String, Vec<[f64; 2]>)> = vec![];
+        let mut x_bounds_all: Option<(f64, f64)> = None;
+
+        egui::ScrollArea::vertical().id_salt("plots_main_scroll").show(ui, |ui| {
+            for (gi, grp) in groups.iter().enumerate() {
+                let (unit, title_opt): (&str, Option<String>) = match grp {
+                    PlotGroup::ByUnit(u) => (u.as_str(), None),
+                    PlotGroup::SingleChannel(c, n, u) => (u.as_str(), Some(format!("{c}: {n}"))),
+                };
+                if let Some(t) = &title_opt {
+                    ui.label(RichText::new(t).strong());
+                }
                 let ys = UnitSel::get(&ctx, unit);
-                let mut plot = viewkit::plot(("plot", unit, self.fft, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h).link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false]);
+                let mut plot = viewkit::plot((
+                    "plot",
+                    gi,
+                    unit,
+                    self.fft,
+                    xy_mode,
+                    log_y,
+                    self.split_subplots,
+                    &xs.shown,
+                    &ys.shown,
+                    if ord.on_axis() { ord.f0.to_bits() } else { 0 },
+                ))
+                .height(h);
+                if !xy_mode {
+                    plot = plot.link_axis(egui::Id::unique(("time", self.fft, &xs.shown)), [true, false]);
+                }
+                if log_y {
+                    plot = plot.y_axis_formatter(|m, _| {
+                        let v = 10f64.powf(m.value);
+                        if v.is_finite() { viewkit::fmt2(v) } else { String::new() }
+                    });
+                }
                 if reset {
                     plot = plot.reset();
                 }
-                let resp = viewkit::with_legend(ui, plot).show(ui, |pu| {
-                    let mut hv = Hover::begin(pu, Some(egui::Id::unique(("time_cursor", self.fft, &xs.shown))));
-                    let mut si = 0;
-                    for (c, n) in &self.selected {
-                        let mut any = false;
-                        for (ci, r) in results.iter().enumerate() {
-                            if !self.case_on[ci] {
-                                continue;
-                            }
-                            let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n) else { continue };
-                            if &r.channels[k].unit != unit {
-                                continue;
-                            }
-                            any = true;
-                            let lam = if arc_x { arc_load_factor(r) } else { None };
-                            let pts: Vec<[f64; 2]> = if let Some(l) = lam {
-                                ys.xy(&xs, l.iter().zip(r.data[k].iter()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)))
-                            } else if self.fft { ys.xy(&xs, amplitude_spectrum(&r.time, &r.data[k]).into_iter().map(|p| (p[0], p[1]))) } else { ys.xy(&xs, r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| (*t, *y))) };
-                            let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
-                            let (col, style) = if ncases > 1 {
-                                (
-                                    PAL[ci % PAL.len()],
-                                    match si % 3 {
-                                        0 => LineStyle::Solid,
-                                        1 => LineStyle::dashed_dense(),
-                                        _ => LineStyle::dotted_dense(),
-                                    },
+
+                // Precompute traces outside plot closure so cached_fft can borrow &mut self cleanly
+                let mut prepared: Vec<(String, Color32, LineStyle, Vec<[f64; 2]>)> = vec![];
+                let mut si = 0usize;
+                for (c, n) in &selected_list {
+                    if let PlotGroup::SingleChannel(sc, sn, _) = grp
+                        && (sc != c || sn != n)
+                    {
+                        continue;
+                    }
+                    let mut any = false;
+                    for (ci, r) in results.iter().enumerate() {
+                        if !self.case_on[ci] {
+                            continue;
+                        }
+                        let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n) else { continue };
+                        if r.channels[k].unit != unit {
+                            continue;
+                        }
+                        any = true;
+                        let raw_pts: Vec<[f64; 2]> = if xy_mode {
+                            if let Some((xc, xn_ch)) = &xy_x_chan
+                                && let Some(xk) = r.channels.iter().position(|ch| &ch.comp == xc && &ch.name == xn_ch)
+                            {
+                                ys.xy(
+                                    &xs,
+                                    r.data[xk]
+                                        .iter()
+                                        .zip(r.data[k].iter())
+                                        .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                        .map(|(x, y)| (*x, *y)),
                                 )
                             } else {
-                                (PAL[si % PAL.len()], LineStyle::Solid)
-                            };
-                            hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
+                                vec![]
+                            }
+                        } else if let Some(l) = if arc_x { arc_load_factor(r) } else { None } {
+                            ys.xy(&xs, l.iter().zip(r.data[k].iter()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)))
+                        } else if self.fft {
+                            let spec = self.cached_fft(ci, k, &r.time, &r.data[k]);
+                            ys.xy(&xs, spec.into_iter().map(|p| (p[0], p[1])))
+                        } else {
+                            ys.xy(&xs, r.time.iter().zip(r.data[k].iter()).filter(|(_, y)| y.is_finite()).map(|(t, y)| (*t, *y)))
+                        };
+                        for p in &raw_pts {
+                            if p[0].is_finite() {
+                                x_bounds_all = Some(match x_bounds_all {
+                                    Some((lo, hi)) => (lo.min(p[0]), hi.max(p[0])),
+                                    None => (p[0], p[0]),
+                                });
+                            }
                         }
-                        if any {
-                            si += 1;
+                        let plot_pts: Vec<[f64; 2]> = if log_y {
+                            raw_pts
+                                .iter()
+                                .filter(|p| p[0].is_finite() && p[1].is_finite() && p[1] > 0.0)
+                                .map(|p| [p[0], p[1].log10()])
+                                .collect()
+                        } else {
+                            raw_pts.clone()
+                        };
+                        let label = if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
+                        let (col, style) = if ncases > 1 {
+                            (
+                                viewkit::pal_for(ci, dark),
+                                match si % 3 {
+                                    0 => LineStyle::Solid,
+                                    1 => LineStyle::dashed_dense(),
+                                    _ => LineStyle::dotted_dense(),
+                                },
+                            )
+                        } else {
+                            (viewkit::pal_for(si, dark), LineStyle::Solid)
+                        };
+                        if cursors_on {
+                            cursor_traces.push((label.clone(), col, ys.shown.clone(), raw_pts));
                         }
+                        prepared.push((label, col, style, plot_pts));
+                    }
+                    if any {
+                        si += 1;
+                    }
+                }
+
+                let resp = viewkit::with_legend(ui, plot).show(ui, |pu| {
+                    let group_id = (!xy_mode).then(|| egui::Id::unique(("time_cursor", self.fft, &xs.shown)));
+                    let mut hv = Hover::begin(pu, group_id);
+                    for (label, col, style, pts) in prepared {
+                        hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
                     }
                     hv
                 });
+
                 if let Some(t) = cursor
-                    && self.tab == RTab::Plots && self.frame > 0 && !self.fft && !static_x {
-                        viewkit::now_line(ui, &resp.transform, xs.v(t), Color32::from_rgba_unmultiplied(255, 210, 60, 120));
-                    }
+                    && self.tab == RTab::Plots
+                    && self.frame > 0
+                    && !self.fft
+                    && !static_x
+                    && !xy_mode
+                {
+                    viewkit::now_line_themed(ui, &resp.transform, xs.v(t));
+                }
                 viewkit::order_lines(ui, &resp.transform, &ord, &xs);
-                resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { xn }, if ord.on_axis() { "" } else { &xs.shown });
-                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname, xnative)), Some(("", unit)));
+
+                // Dual A/B cursor interaction & painting
+                if cursors_on {
+                    if let Some((xlo, xhi)) = x_bounds_all
+                        && xhi > xlo
+                    {
+                        if self.cursor_a.is_none() {
+                            self.cursor_a = Some(xlo + 0.25 * (xhi - xlo));
+                        }
+                        if self.cursor_b.is_none() {
+                            self.cursor_b = Some(xlo + 0.75 * (xhi - xlo));
+                        }
+                    }
+                    let frame = *resp.transform.frame();
+                    let ptr_pos = ui.input(|i| i.pointer.interact_pos());
+                    let ptr_down = ui.input(|i| i.pointer.primary_down());
+                    let ptr_pressed = ui.input(|i| i.pointer.primary_pressed());
+                    if !ptr_down {
+                        self.cursor_drag = None;
+                    }
+                    if let Some(pos) = ptr_pos
+                        && frame.contains(pos)
+                    {
+                        let xa_px = self.cursor_a.map(|x| resp.transform.position_from_point_x(x));
+                        let xb_px = self.cursor_b.map(|x| resp.transform.position_from_point_x(x));
+                        if ptr_pressed {
+                            let da = xa_px.map(|px| (pos.x - px).abs()).unwrap_or(f32::INFINITY);
+                            let db = xb_px.map(|px| (pos.x - px).abs()).unwrap_or(f32::INFINITY);
+                            if da <= 10.0 && da <= db {
+                                self.cursor_drag = Some(0);
+                            } else if db <= 10.0 {
+                                self.cursor_drag = Some(1);
+                            }
+                        }
+                        if let Some(which) = self.cursor_drag {
+                            let x_val = resp.transform.value_from_position(pos).x;
+                            if x_val.is_finite() {
+                                if which == 0 {
+                                    self.cursor_a = Some(x_val);
+                                } else {
+                                    self.cursor_b = Some(x_val);
+                                }
+                            }
+                        }
+                    }
+                    let painter = ui.painter_at(frame);
+                    for (tag, x_opt, col) in [
+                        ("A", self.cursor_a, super::theme::accent(dark)),
+                        ("B", self.cursor_b, super::theme::warn(dark)),
+                    ] {
+                        if let Some(x) = x_opt {
+                            let px = resp.transform.position_from_point_x(x);
+                            if px.is_finite() && px >= frame.left() && px <= frame.right() {
+                                painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, col));
+                                let badge = Rect::from_min_size(Pos2::new((px - 8.0).clamp(frame.left() + 2.0, frame.right() - 18.0), frame.top() + 3.0), Vec2::new(16.0, 15.0));
+                                painter.rect_filled(badge, CornerRadius::same(3), col);
+                                painter.text(badge.center(), Align2::CENTER_CENTER, tag, FontId::proportional(super::theme::FONT_MIN), super::theme::on_solid(col));
+                            }
+                        }
+                    }
+                }
+
+                let x_lbl = if ord.on_axis() { "order" } else { xn.as_str() };
+                let x_u_lbl = if ord.on_axis() { "" } else { xs.shown.as_str() };
+                if log_y {
+                    resp.inner.paint_with(ui, &resp.transform, x_lbl, x_u_lbl, &|x| x, &|y| 10f64.powf(y));
+                } else {
+                    resp.inner.paint(ui, &resp.transform, x_lbl, x_u_lbl);
+                }
+                let y_chip_lbl = if log_y { "log₁₀" } else { "" };
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname_eff, xnative_eff)), Some((y_chip_lbl, unit)));
                 ui.add_space(8.0);
             }
+
+            // Dual A/B cursor readout table
+            if cursors_on
+                && let (Some(xa), Some(xb)) = (self.cursor_a, self.cursor_b)
+            {
+                let dx = xb - xa;
+                let x_unit_str = if ord.on_axis() { "" } else { xs.shown.as_str() };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Cursors A/B").strong());
+                    let mut a_val = xa;
+                    if super::numfield::bounded_drag(ui, &mut a_val, f64::NEG_INFINITY, f64::INFINITY, |dv| dv.speed((dx.abs() * 0.005).max(1e-6)).prefix("A = ").custom_formatter(|v, _| viewkit::fmt2(v))).changed() {
+                        self.cursor_a = Some(a_val);
+                    }
+                    let mut b_val = xb;
+                    if super::numfield::bounded_drag(ui, &mut b_val, f64::NEG_INFINITY, f64::INFINITY, |dv| dv.speed((dx.abs() * 0.005).max(1e-6)).prefix("B = ").custom_formatter(|v, _| viewkit::fmt2(v))).changed() {
+                        self.cursor_b = Some(b_val);
+                    }
+                    ui.label(RichText::new(format!("Δx = {}", viewkit::fmt_unit(dx, x_unit_str))).strong());
+                    if dx.abs() > 1e-15 && x_unit_str == "s" {
+                        ui.label(RichText::new(format!("1/|Δx| = {} Hz", viewkit::fmt2(1.0 / dx.abs()))).weak());
+                    }
+                });
+                let interp = |pts: &[[f64; 2]], x: f64| -> Option<f64> {
+                    if pts.is_empty() {
+                        return None;
+                    }
+                    let idx = pts.partition_point(|p| p[0] < x);
+                    if idx == 0 {
+                        Some(pts[0][1])
+                    } else if idx >= pts.len() {
+                        Some(pts[pts.len() - 1][1])
+                    } else {
+                        let p0 = pts[idx - 1];
+                        let p1 = pts[idx];
+                        let span = p1[0] - p0[0];
+                        let t = if span.abs() > 1e-30 { ((x - p0[0]) / span).clamp(0.0, 1.0) } else { 0.0 };
+                        Some(p0[1] + t * (p1[1] - p0[1]))
+                    }
+                };
+                egui::Grid::new("plots_ab_cursors").striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Trace").strong());
+                    ui.label(RichText::new("y(A)").strong());
+                    ui.label(RichText::new("y(B)").strong());
+                    ui.label(RichText::new("Δy = y(B) − y(A)").strong());
+                    ui.end_row();
+                    for (lbl, col, u, pts) in &cursor_traces {
+                        let ya = interp(pts, xa);
+                        let yb = interp(pts, xb);
+                        ui.label(RichText::new(lbl).color(super::theme::adapt_text_for_theme(*col, dark)));
+                        ui.label(ya.map(|v| viewkit::fmt_unit(v, u)).unwrap_or_else(|| "–".into()));
+                        ui.label(yb.map(|v| viewkit::fmt_unit(v, u)).unwrap_or_else(|| "–".into()));
+                        ui.label(match (ya, yb) {
+                            (Some(a), Some(b)) => viewkit::fmt_unit(b - a, u),
+                            _ => "–".into(),
+                        });
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
             if self.ee_on && !static_x && !self.fft {
                 let mut rows = vec![];
-                for (n, (c, name)) in self.selected.iter().enumerate() {
+                for (n, (c, name)) in selected_list.iter().enumerate() {
                     for (ci, r) in results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]) {
                         let Some(k) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == name) else { continue };
                         let st = self.ee.get(&format!("{ci}:{k}:{}", r.time.len()), || viewkit::ee_stats(&r.time, &r.data[k], None));
                         let label = if ncases > 1 { format!("{c}: {name} — {}", r.case_name) } else { format!("{c}: {name}") };
-                        rows.push(viewkit::EeRow { label, unit: r.channels[k].unit.clone(), color: PAL[n % PAL.len()], st });
+                        rows.push(viewkit::EeRow { label, unit: r.channels[k].unit.clone(), color: viewkit::pal_for(n, dark), st });
                     }
                 }
                 ui.label(RichText::new("Read-outs of the selected channels").strong());
@@ -2107,9 +2956,15 @@ impl ResultsView {
     fn contour_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         let z_opts = self.contour_z_options(results);
         self.ensure_contour_z(&z_opts);
-        ui.label(RichText::new("Contour Z quantity").strong());
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
-        let f = self.filter.clone();
+        ui.label(RichText::new("Contour Z Quantity").strong());
+        viewkit::search_box(
+            ui,
+            ui.make_persistent_id("contour_z_filter"),
+            &mut self.filter_contour,
+            "Filter Z quantities…",
+            None,
+        );
+        let f = self.filter_contour.clone();
         egui::ScrollArea::vertical().id_salt("contour_z_tree").show(ui, |ui| {
             let metrics: Vec<&(ContourZ, String, bool)> = z_opts
                 .iter()
@@ -2248,7 +3103,18 @@ impl ResultsView {
                 .selected_text(cur_z_lbl)
                 .width(190.0)
                 .show_ui(ui, |ui| {
+                    viewkit::search_box(
+                        ui,
+                        ui.make_persistent_id("contour_z_combo_search"),
+                        &mut self.contour.z_search,
+                        "Filter…",
+                        None,
+                    );
+                    let fq = self.contour.z_search.clone();
                     for (z, u, _) in &z_opts {
+                        if !fq.trim().is_empty() && !matches_filter(&fq, &[z.comp(), z.name(), u]) {
+                            continue;
+                        }
                         let sel = self.contour.z_sel.as_ref() == Some(z);
                         if ui.selectable_label(sel, z.label(u)).clicked() {
                             self.contour.z_sel = Some(z.clone());
@@ -2279,12 +3145,18 @@ impl ResultsView {
                     }
                 });
 
-            super::numfield::bounded_drag(ui, &mut self.contour.n_levels, (3) as f64, (12) as f64, |dv| dv.speed(0.1).prefix("levels "))
+            super::numfield::bounded_drag(ui, &mut self.contour.n_levels, 3.0, 12.0, |dv| dv.speed(0.1).prefix("levels "))
                 .on_hover_text("Number of evenly spaced iso-contour levels");
-            ui.checkbox(&mut self.contour.show_markers, "cases")
-                .on_hover_text("Show simulated operating-point markers");
-            ui.checkbox(&mut self.contour.show_labels, "labels")
+            ui.checkbox(&mut self.contour.show_markers, "Cases")
+                .on_hover_text("Show simulated operating-point markers (click a marker to select that case)");
+            ui.checkbox(&mut self.contour.show_labels, "Labels")
                 .on_hover_text("Show inline iso-contour level values");
+            if (self.contour.zoom - 1.0).abs() > 1e-3 || self.contour.pan[0].abs() > 1e-4 || self.contour.pan[1].abs() > 1e-4 {
+                if ui.small_button("Fit").on_hover_text("Reset pan and zoom (or double-click map)").clicked() {
+                    self.contour.pan = [0.0, 0.0];
+                    self.contour.zoom = 1.0;
+                }
+            }
         });
         ui.separator();
 
@@ -2371,6 +3243,7 @@ impl ResultsView {
                     x,
                     y,
                     z: zv,
+                    case_idx: ci,
                     case_name: r.case_name.clone(),
                 });
             }
@@ -2477,14 +3350,45 @@ impl ResultsView {
         let weak_tc = ui.visuals().weak_text_color();
 
         let avail = ui.available_size().max(Vec2::new(300.0, 240.0));
-        let (outer, resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let (outer, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, CornerRadius::same(4), bg);
 
-        let left_m = 68.0_f32;
-        let right_m = 108.0_f32;
+        let tick_font = FontId::proportional(super::theme::FONT_MIN);
+        let (zlo, zhi) = cache.z_range;
+        let z_hdr = if cache.z_unit.trim().is_empty() || cache.z_unit.trim() == "-" {
+            if z_sel.is_metric() { z_sel.name().to_string() } else { format!("{} ({})", z_sel.name(), self.contour.stat.name()) }
+        } else if z_sel.is_metric() {
+            format!("[{}]", cache.z_unit)
+        } else {
+            format!("{} [{}]", self.contour.stat.name(), cache.z_unit)
+        };
+
+        // Compute dynamic visible domain from pan/zoom
+        let zoom = self.contour.zoom.clamp(0.5, 16.0);
+        let half = 0.5 / zoom;
+        let u_vis_lo = (0.5 - half + self.contour.pan[0]).clamp(-0.5, 1.5);
+        let _u_vis_hi = u_vis_lo + 2.0 * half;
+        let v_vis_lo = (0.5 - half + self.contour.pan[1]).clamp(-0.5, 1.5);
+        let v_vis_hi = v_vis_lo + 2.0 * half;
+        let y_vis_lo = cache.y_range.0 + v_vis_lo * (cache.y_range.1 - cache.y_range.0);
+        let y_vis_hi = cache.y_range.0 + v_vis_hi * (cache.y_range.1 - cache.y_range.0);
+
+        // Dynamic margins from measured Y-tick and colorbar label widths
+        let (y_ticks, y_step) = contour_nice_ticks(y_vis_lo, y_vis_hi, ((outer.height() / 46.0) as usize).clamp(3, 8));
+        let max_y_w = y_ticks
+            .iter()
+            .map(|&yv| painter.layout_no_wrap(viewkit::fmt_tick(yv, y_step), tick_font.clone(), tc).size().x)
+            .fold(38.0_f32, f32::max);
+        let max_cb_w = [viewkit::fmt2(zhi), viewkit::fmt2(0.5 * (zlo + zhi)), viewkit::fmt2(zlo), z_hdr.clone()]
+            .iter()
+            .map(|s| painter.layout_no_wrap(s.clone(), tick_font.clone(), tc).size().x)
+            .fold(44.0_f32, f32::max);
+
+        let left_m = (max_y_w + 20.0).clamp(54.0, 128.0);
+        let right_m = (max_cb_w + 48.0).clamp(88.0, 168.0);
         let top_m = 28.0_f32;
-        let bot_m = 48.0_f32;
+        let bot_m = 50.0_f32;
         let plot_rect = Rect::from_min_max(
             Pos2::new(outer.left() + left_m, outer.top() + top_m),
             Pos2::new(outer.right() - right_m, outer.bottom() - bot_m),
@@ -2493,18 +3397,41 @@ impl ResultsView {
             return;
         }
 
-        // 1. Color-filled interpolated heatmap
-        painter.image(
-            cache.tex.id(),
-            plot_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        // Interactive pan & zoom on the 2D contour canvas
+        if resp.double_clicked() {
+            self.contour.pan = [0.0, 0.0];
+            self.contour.zoom = 1.0;
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.contour.pan[0] = (self.contour.pan[0] - (d.x as f64 / plot_rect.width() as f64) / zoom).clamp(-0.6, 0.6);
+            self.contour.pan[1] = (self.contour.pan[1] + (d.y as f64 / plot_rect.height() as f64) / zoom).clamp(-0.6, 0.6);
+        }
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.1 {
+                let factor = (1.0 + scroll_y as f64 * 0.0025).clamp(0.75, 1.35);
+                self.contour.zoom = (self.contour.zoom * factor).clamp(0.5, 16.0);
+            }
+        }
+
+        let zoom = self.contour.zoom.clamp(0.5, 16.0);
+        let half = 0.5 / zoom;
+        let u_vis_lo = 0.5 - half + self.contour.pan[0];
+        let u_vis_hi = 0.5 + half + self.contour.pan[0];
+        let v_vis_lo = 0.5 - half + self.contour.pan[1];
+        let v_vis_hi = 0.5 + half + self.contour.pan[1];
+        let x_vis_lo = cache.x_range.0 + u_vis_lo * (cache.x_range.1 - cache.x_range.0);
+        let x_vis_hi = cache.x_range.0 + u_vis_hi * (cache.x_range.1 - cache.x_range.0);
+        let y_vis_lo = cache.y_range.0 + v_vis_lo * (cache.y_range.1 - cache.y_range.0);
+        let y_vis_hi = cache.y_range.0 + v_vis_hi * (cache.y_range.1 - cache.y_range.0);
 
         let uv_to_screen = |u: f32, v: f32| -> Pos2 {
+            let su = ((u as f64 - u_vis_lo) / (u_vis_hi - u_vis_lo)) as f32;
+            let sv = ((v as f64 - v_vis_lo) / (v_vis_hi - v_vis_lo)) as f32;
             Pos2::new(
-                plot_rect.left() + u * plot_rect.width(),
-                plot_rect.bottom() - v * plot_rect.height(),
+                plot_rect.left() + su * plot_rect.width(),
+                plot_rect.bottom() - sv * plot_rect.height(),
             )
         };
         let xy_to_screen = |x: f64, y: f64| -> Pos2 {
@@ -2513,8 +3440,17 @@ impl ResultsView {
             uv_to_screen(u, v)
         };
 
-        // 2. Crisp marching-squares iso-contour lines & inline value labels
+        // 1. Color-filled interpolated heatmap clipped strictly to plot_rect
         let plot_painter = ui.painter_at(plot_rect);
+        let img_rect = Rect::from_min_max(uv_to_screen(0.0, 1.0), uv_to_screen(1.0, 0.0));
+        plot_painter.image(
+            cache.tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // 2. Crisp marching-squares iso-contour lines & inline value labels
         let mut placed_labels: Vec<Pos2> = Vec::new();
         for lv in &cache.levels {
             let rgb = self.contour.cmap.eval(lv.t as f64);
@@ -2543,7 +3479,7 @@ impl ResultsView {
                 let far_enough = placed_labels.iter().all(|p| p.distance(sp) >= 38.0);
                 if far_enough && plot_rect.shrink(18.0).contains(sp) {
                     let txt = viewkit::fmt2(lv.value);
-                    let g = plot_painter.layout_no_wrap(txt, FontId::proportional(10.5), lbl_fg);
+                    let g = plot_painter.layout_no_wrap(txt, FontId::proportional(super::theme::FONT_MIN), lbl_fg);
                     let pad = Vec2::new(4.0, 1.5);
                     let r = Rect::from_center_size(sp, g.size() + pad * 2.0);
                     plot_painter.rect_filled(r, CornerRadius::same(3), lbl_bg);
@@ -2553,7 +3489,7 @@ impl ResultsView {
             }
         }
 
-        // Determine hovered point & nearest simulated case
+        // Determine hovered point, nearest simulated case, and click-to-select case marker
         let hover_pt = resp.hover_pos().filter(|p| plot_rect.contains(*p));
         let nearest_idx = hover_pt.and_then(|hp| {
             cache
@@ -2567,31 +3503,55 @@ impl ResultsView {
                 })
                 .map(|(i, _)| i)
         });
+        let mut clicked_case: Option<Option<usize>> = None;
+        if resp.clicked()
+            && let Some(cp) = resp.interact_pointer_pos().filter(|p| plot_rect.contains(*p))
+        {
+            let hit = cache
+                .samples
+                .iter()
+                .min_by(|a, b| {
+                    let da = (xy_to_screen(a.x, a.y) - cp).length_sq();
+                    let db = (xy_to_screen(b.x, b.y) - cp).length_sq();
+                    da.total_cmp(&db)
+                })
+                .filter(|s| (xy_to_screen(s.x, s.y) - cp).length() <= 14.0)
+                .map(|s| s.case_idx);
+            clicked_case = Some(hit);
+        }
 
         // 3. Simulated case markers
+        let sel_col = super::theme::vp_select(dark);
+        let accent_col = super::theme::accent(dark);
         if self.contour.show_markers {
             let dot_fill = if dark { Color32::WHITE } else { Color32::from_rgb(20, 24, 32) };
             let dot_ring = if dark { Color32::from_gray(21) } else { Color32::WHITE };
             for (i, s) in cache.samples.iter().enumerate() {
                 let sp = xy_to_screen(s.x, s.y);
                 let is_near = nearest_idx == Some(i);
-                if is_near {
-                    plot_painter.circle_stroke(sp, 7.5, Stroke::new(2.0, Color32::from_rgb(255, 220, 70)));
+                let is_sel = self.contour.selected_case == Some(s.case_idx);
+                if is_sel {
+                    plot_painter.circle_stroke(sp, 9.0, Stroke::new(2.5, accent_col));
                 }
-                plot_painter.circle_filled(sp, 3.8, dot_fill);
-                plot_painter.circle_stroke(sp, 3.8, Stroke::new(1.3, dot_ring));
+                if is_near {
+                    plot_painter.circle_stroke(sp, 7.0, Stroke::new(2.0, sel_col));
+                }
+                plot_painter.circle_filled(sp, if is_sel { 4.8 } else { 3.8 }, if is_sel { accent_col } else { dot_fill });
+                plot_painter.circle_stroke(sp, if is_sel { 4.8 } else { 3.8 }, Stroke::new(1.3, dot_ring));
             }
         }
 
         // 4. Plot frame, X/Y ticks, and parameter unit labels
         painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
         let tick_stroke = Stroke::new(1.0, wall);
-        let tick_font = FontId::proportional(11.0);
 
-        let (x_ticks, x_step) = contour_nice_ticks(cache.x_range.0, cache.x_range.1, ((plot_rect.width() / 78.0) as usize).clamp(3, 9));
+        let (x_ticks, x_step) = contour_nice_ticks(x_vis_lo, x_vis_hi, ((plot_rect.width() / 78.0) as usize).clamp(3, 9));
         for xv in x_ticks {
-            let u = ((xv - cache.x_range.0) / (cache.x_range.1 - cache.x_range.0)) as f32;
-            let sx = plot_rect.left() + u * plot_rect.width();
+            let su = ((xv - x_vis_lo) / (x_vis_hi - x_vis_lo)) as f32;
+            if !(-0.001..=1.001).contains(&su) {
+                continue;
+            }
+            let sx = plot_rect.left() + su * plot_rect.width();
             painter.line_segment([Pos2::new(sx, plot_rect.bottom()), Pos2::new(sx, plot_rect.bottom() + 4.5)], tick_stroke);
             painter.text(
                 Pos2::new(sx, plot_rect.bottom() + 7.0),
@@ -2602,10 +3562,13 @@ impl ResultsView {
             );
         }
 
-        let (y_ticks, y_step) = contour_nice_ticks(cache.y_range.0, cache.y_range.1, ((plot_rect.height() / 46.0) as usize).clamp(3, 8));
+        let (y_ticks, y_step) = contour_nice_ticks(y_vis_lo, y_vis_hi, ((plot_rect.height() / 46.0) as usize).clamp(3, 8));
         for yv in y_ticks {
-            let v = ((yv - cache.y_range.0) / (cache.y_range.1 - cache.y_range.0)) as f32;
-            let sy = plot_rect.bottom() - v * plot_rect.height();
+            let sv = ((yv - y_vis_lo) / (y_vis_hi - y_vis_lo)) as f32;
+            if !(-0.001..=1.001).contains(&sv) {
+                continue;
+            }
+            let sy = plot_rect.bottom() - sv * plot_rect.height();
             painter.line_segment([Pos2::new(plot_rect.left() - 4.5, sy), Pos2::new(plot_rect.left(), sy)], tick_stroke);
             painter.text(
                 Pos2::new(plot_rect.left() - 7.0, sy),
@@ -2632,16 +3595,22 @@ impl ResultsView {
             FontId::proportional(12.0),
             tc,
         );
+        let sel_tag = self
+            .contour
+            .selected_case
+            .and_then(|ci| cache.samples.iter().find(|s| s.case_idx == ci))
+            .map(|s| format!(" · selected: {}", s.case_name))
+            .unwrap_or_default();
         let method_tag = if cache.is_tensor_grid {
-            format!("{} cases · bilinear grid", cache.samples.len())
+            format!("{} cases · bilinear grid{sel_tag}", cache.samples.len())
         } else {
-            format!("{} cases · scattered IDW", cache.samples.len())
+            format!("{} cases · scattered IDW{sel_tag}", cache.samples.len())
         };
         painter.text(
             Pos2::new(plot_rect.right(), plot_rect.top() - 7.0),
             Align2::RIGHT_BOTTOM,
             method_tag,
-            FontId::proportional(10.5),
+            FontId::proportional(super::theme::FONT_MIN),
             weak_tc,
         );
 
@@ -2671,27 +3640,21 @@ impl ResultsView {
             painter.line_segment([Pos2::new(bar.left(), sy), Pos2::new(bar.right(), sy)], Stroke::new(1.0, lcol));
         }
         painter.rect_stroke(bar, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
-        let (zlo, zhi) = cache.z_range;
-        let z_hdr = if cache.z_unit.trim().is_empty() || cache.z_unit.trim() == "-" {
-            if z_sel.is_metric() { z_sel.name().to_string() } else { format!("{} ({})", z_sel.name(), self.contour.stat.name()) }
-        } else if z_sel.is_metric() {
-            format!("[{}]", cache.z_unit)
-        } else {
-            format!("{} [{}]", self.contour.stat.name(), cache.z_unit)
-        };
-        painter.text(Pos2::new(bar.left(), bar.top() - 7.0), Align2::LEFT_BOTTOM, z_hdr, FontId::proportional(11.0), tc);
+        painter.text(Pos2::new(bar.left(), bar.top() - 7.0), Align2::LEFT_BOTTOM, z_hdr, FontId::proportional(super::theme::FONT_MIN), tc);
         painter.text(Pos2::new(bar.right() + 5.0, bar.top()), Align2::LEFT_CENTER, viewkit::fmt2(zhi), tick_font.clone(), tc);
         painter.text(Pos2::new(bar.right() + 5.0, bar.center().y), Align2::LEFT_CENTER, viewkit::fmt2(0.5 * (zlo + zhi)), tick_font.clone(), tc);
         painter.text(Pos2::new(bar.right() + 5.0, bar.bottom()), Align2::LEFT_CENTER, viewkit::fmt2(zlo), tick_font, tc);
 
         // 6. Interactive crosshair and hover tooltip (X, Y, Z + nearest case)
         if let Some(hp) = hover_pt {
-            let cross_col = Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 120 } else { 150 });
+            let cross_col = super::theme::contrast_ink(bg).gamma_multiply(0.65);
             plot_painter.line_segment([Pos2::new(hp.x, plot_rect.top()), Pos2::new(hp.x, plot_rect.bottom())], Stroke::new(1.0, cross_col));
             plot_painter.line_segment([Pos2::new(plot_rect.left(), hp.y), Pos2::new(plot_rect.right(), hp.y)], Stroke::new(1.0, cross_col));
 
-            let u = ((hp.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0) as f64;
-            let v = ((plot_rect.bottom() - hp.y) / plot_rect.height()).clamp(0.0, 1.0) as f64;
+            let su = ((hp.x - plot_rect.left()) / plot_rect.width()) as f64;
+            let sv = ((plot_rect.bottom() - hp.y) / plot_rect.height()) as f64;
+            let u = u_vis_lo + su * (u_vis_hi - u_vis_lo);
+            let v = v_vis_lo + sv * (v_vis_hi - v_vis_lo);
             let x_cur = cache.x_range.0 + u * (cache.x_range.1 - cache.x_range.0);
             let y_cur = cache.y_range.0 + v * (cache.y_range.1 - cache.y_range.0);
             let z_cur = sample_bilinear_grid(&cache.grid, cache.gx, cache.gy, u, v);
@@ -2711,30 +3674,42 @@ impl ResultsView {
                 && let Some(ns) = cache.samples.get(ni)
             {
                 tip_txt.push_str(&format!(
-                    "\nNearest case: {} ({})",
+                    "\nNearest case: {} ({}) — click to select",
                     ns.case_name,
                     viewkit::fmt_unit(ns.z, &cache.z_unit)
                 ));
             }
             viewkit::tip(&painter, outer, hp, &tip_txt, dark);
         }
+
+        // Commit case marker click outside immutable borrow of `self.contour.cache`
+        if let Some(hit) = clicked_case {
+            self.contour.selected_case = hit;
+            if let Some(ci) = hit {
+                self.anim_case = ci;
+            }
+        }
     }
 
     /// Camera controls of the 3D views (everything else is in the tree on the left).
     fn anim_controls(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        ui.horizontal(|ui| {
-            if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
-                self.view.follow_menu(ui, "anim_follow", &r.visuals);
-            }
-            if ui.button("Fit").on_hover_text("Fit the camera to the model").clicked() {
-                self.view.fitted = false;
-            }
+        ui.horizontal_wrapped(|ui| {
+            self.anim_controls_inline(ui, results);
         });
+    }
+
+    fn anim_controls_inline(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
+            self.view.follow_menu(ui, "anim_follow", &r.visuals);
+        }
+        if ui.button("Fit").on_hover_text("Fit the camera to the model").clicked() {
+            self.view.fitted = false;
+        }
     }
 
     /// Force / moment / contact arrows of a frame: (point, vector [m], color, moment). The
     /// automatic scale is taken over `frames`.
-    fn arrows(&self, r: &CaseResult, snap: &Snapshot, frames: &[Snapshot]) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
+    fn arrows(&self, r: &CaseResult, snap: &Snapshot, frames: &[Snapshot], dark: bool) -> (Vec<([f64; 3], [f64; 3], Color32, bool)>, String) {
         let f = &self.forces;
         let pick = |v: [f32; 3]| -> [f64; 3] {
             match f.component {
@@ -2784,6 +3759,9 @@ impl ResultsView {
         let len = 0.25 * r.size.max(1e-3) * f.factor as f64;
         let auto = |m: f64| if m > 0.0 { len / m } else { 0.0 };
         let (sf, sm, sc) = if f.auto { (auto(fmax), auto(mmax), auto(cmax)) } else { (f.manual, f.manual, f.manual) };
+        let fc = force_col(dark);
+        let mc = moment_col(dark);
+        let cc = contact_col(dark);
         let mut out = vec![];
         for (a, v) in r.arrows.iter().zip(&snap.arrows) {
             if !shown(a) {
@@ -2795,13 +3773,13 @@ impl ResultsView {
                 let fv = pick([v[0], v[1], v[2]]);
                 let top = if contact { cmax } else { fmax };
                 if norm(fv) > 1e-9 * top.max(1e-30) {
-                    out.push((p, fv.map(|x| x * if contact { sc } else { sf }), if contact { CONTACT_COL } else { FORCE_COL }, false));
+                    out.push((p, fv.map(|x| x * if contact { sc } else { sf }), if contact { cc } else { fc }, false));
                 }
             }
             if f.moments {
                 let mv = pick([v[3], v[4], v[5]]);
                 if norm(mv) > 1e-9 * mmax.max(1e-30) {
-                    out.push((p, mv.map(|x| x * sm), MOMENT_COL, true));
+                    out.push((p, mv.map(|x| x * sm), mc, true));
                 }
             }
         }
@@ -2809,7 +3787,7 @@ impl ResultsView {
             for c in &snap.contacts {
                 let cv = pick([c[3], c[4], c[5]]);
                 if norm(cv) > 1e-9 * cmax.max(1e-30) {
-                    out.push(([c[0] as f64, c[1] as f64, c[2] as f64], cv.map(|x| x * sc), CONTACT_COL, false));
+                    out.push(([c[0] as f64, c[1] as f64, c[2] as f64], cv.map(|x| x * sc), cc, false));
                 }
             }
         }
@@ -2875,7 +3853,6 @@ impl ResultsView {
         }
         self.export.render_ok = true;
         self.export.view_3d = true;
-        self.anim_controls(ui, results);
         let mag_times = if has_m3d || has_mag_ov {
             super::mag_view::times(r)
         } else {
@@ -2890,7 +3867,12 @@ impl ResultsView {
         };
         if times.len() > 1 {
             let short = r.frames.len() <= 1 && (has_m3d || has_mag_ov);
-            self.playback(ui, &times, short);
+            self.playback_with(ui, &times, short, |this, ui| {
+                this.anim_controls_inline(ui, results);
+                ui.separator();
+            });
+        } else {
+            self.anim_controls(ui, results);
         }
         let dummy_snap = Snapshot::default();
         let (snap, ref_snap) = if r.frames.is_empty() {
@@ -2940,7 +3922,8 @@ impl ResultsView {
         } else {
             format!("{} · t = {}", r.case_name, viewkit::fmt_time(t_now))
         };
-        let (mut arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames) };
+        let dark = ui.visuals().dark_mode;
+        let (mut arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames, dark) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         // CFD domains: objects and probes at their poses, box outlines, the flow quantity on the output planes
         self.cfd3.prepare(self.anim_case, r);
@@ -2954,10 +3937,10 @@ impl ResultsView {
                 None => super::view3d::colormap(t),
             }
         };
-        let dark = ui.visuals().dark_mode;
         let ui_time = ui.input(|i| i.time);
         let hide_primary = !self.cfd3.cfg.vis.primary && super::cfd3d::has_data(r);
-        let mut cfd = self.cfd3.frame(r, snap, &cm, dark);
+        let live_on = self.view.live_active();
+        let mut cfd = self.cfd3.frame(r, snap, &cm, dark, live_on);
         let noz = self.nozzle.frame3(self.anim_case, r, snap, &cm);
         let cfd_legend = cfd.legend.is_some();
         let snap = cfd.snap.as_ref().unwrap_or(snap);
@@ -2990,9 +3973,21 @@ impl ResultsView {
             )),
             (a, b) => a.or(b),
         };
+        let rob_ov = super::robotics_viz::anim_overlay(r, self.frame, &self.robotics_ov);
+        let overlay = if rob_ov.hud_lines.is_empty() {
+            overlay
+        } else {
+            format!("{overlay}\n{}", rob_ov.hud_lines.join("\n"))
+        };
+        let sensor_ov = if super::sensor_view::has_data(r) {
+            self.sensor.anim_overlay(r, t_now, &cm)
+        } else {
+            Default::default()
+        };
         let base_legend = cfd.legend.take().or(noz.legend.clone());
         let had_base_legend = base_legend.is_some();
-        let main_legend = base_legend.or(mag_out.legend.clone());
+        let main_legend = base_legend.or(mag_out.legend.clone()).or(sensor_ov.legend.clone());
+        let had_mag_or_base = had_base_legend || mag_out.legend.is_some();
         let o = DrawOpts {
             reference: Some(ref_snap),
             t_range: self.t_range(r),
@@ -3003,21 +3998,23 @@ impl ResultsView {
             field_label: r.field_name.clone(),
             surfaces: std::mem::take(&mut cfd.surfaces).into_iter().chain(noz.surfaces).chain(mag_out.surfaces).collect(),
             lines3d: std::mem::take(&mut cfd.lines).into_iter().chain(noz.lines).chain(mag_out.lines3d).collect(),
-            polylines: mag_out.polylines,
+            polylines: mag_out.polylines.into_iter().chain(rob_ov.polylines).collect(),
             legend: main_legend,
             legends: std::mem::take(&mut cfd.legends)
                 .into_iter()
                 .chain(if cfd_legend { noz.legend.clone() } else { None })
                 .chain(noz.legend_plane)
                 .chain(if had_base_legend { mag_out.legend } else { None })
+                .chain(if had_mag_or_base { sensor_ov.legend } else { None })
                 .collect(),
             meshes: std::mem::take(&mut cfd.meshes).into_iter().chain(mag_out.meshes).collect(),
             liquids: std::mem::take(&mut cfd.liquids),
-            dots: std::mem::take(&mut cfd.dots).into_iter().chain(mag_out.dots).collect(),
+            dots: std::mem::take(&mut cfd.dots).into_iter().chain(mag_out.dots).chain(sensor_ov.dots).chain(rob_ov.dots).collect(),
             spheres: std::mem::take(&mut cfd.spheres),
+            sphere_batches: std::mem::take(&mut cfd.sphere_batches),
             values: if hide_primary { None } else { cfd.values.as_ref() },
             paint: if hide_primary { None } else { cfd.paint.as_ref() },
-            bounds: merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds),
+            bounds: merge_bounds(merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds), sensor_ov.bounds),
             mag_3d: self.mag3.enabled.then_some(r.mag_3d.as_ref()).flatten(),
             mag_3d_frame: self.frame,
             mag_3d_phase,
@@ -3032,6 +4029,9 @@ impl ResultsView {
         }
         let ev = self.view.show(ui, self.cfd3.visuals(r), snap, &o);
         self.view.field = shown_field;
+        if super::sensor_view::has_data(r) {
+            self.sensor.draw_camera_pip(ui, view_rect, r, self.anim_case, t_now);
+        }
         // read-out of the flow or magnetic quantity under the pointer
         if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && view_rect.contains(pos)
@@ -3053,6 +4053,17 @@ impl ResultsView {
     /// carries the "Export…" menu (PNG frames, GIF, MP4) that captures the viewer below it frame by frame,
     /// so every animated viewer that shows this bar can be exported.
     fn playback(&mut self, ui: &mut egui::Ui, times: &[f64], short: bool) {
+        self.playback_with(ui, times, short, |_, _| {});
+    }
+
+    /// Single-row playback bar with optional leading viewer controls (e.g. camera / Fit) placed on the same row.
+    fn playback_with(
+        &mut self,
+        ui: &mut egui::Ui,
+        times: &[f64],
+        short: bool,
+        prefix: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
         let n = times.len();
         if n == 0 {
             return;
@@ -3090,7 +4101,11 @@ impl ResultsView {
         } else {
             1.0
         };
+        let clip_r = ui.clip_rect().right();
+        let row_right = if clip_r.is_finite() { ui.max_rect().right().min(clip_r) } else { ui.max_rect().right() };
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            prefix(self, ui);
             if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).on_hover_text("Play / Pause (Space)").clicked()
                 || (!exporting && viewkit::playback_space_pressed(ui))
             {
@@ -3100,15 +4115,32 @@ impl ResultsView {
                 }
                 self.play_t = idx_time(self.frame);
             }
-            if ui.button(icons::atom(views::SKIP_START)).clicked() {
+            if ui.button(icons::atom(views::SKIP_START)).on_hover_text("Jump to first frame").clicked() {
                 self.frame = 0;
                 self.playing = false;
             }
             viewkit::loop_toggle(ui, &mut self.loop_play);
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("× speed").max_decimals(2)).on_hover_text(if uniform_idx { format!("at 1× playback advances at {} frames/s", viewkit::fmt2(rate)) } else if (rate - 1.0).abs() > 1e-12 { format!("at 1× the run plays at {} × real time", viewkit::fmt2(rate)) } else { "1× = real time".into() });
+            ui.spacing_mut().slider_width = 56.0;
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("×").max_decimals(2))
+                .on_hover_text(if uniform_idx {
+                    format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
+                } else if (rate - 1.0).abs() > 1e-12 {
+                    format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
+                } else {
+                    "Playback speed (1× = real time)".into()
+                });
             let mut f = self.frame;
-            let reserve = if self.export.active() || self.export.is_encoding() { 340.0 } else { 260.0 };
-            ui.spacing_mut().slider_width = (ui.available_width() - reserve).max(80.0);
+            let export_reserve = if self.export.full_quality_active() {
+                240.0
+            } else if self.export.active() || self.export.is_encoding() {
+                185.0
+            } else {
+                84.0
+            };
+            // Measure remaining width on the current line (not full container width) so the slider
+            // never pushes Export… or the 3D viewport's right-side legends/controls off-screen.
+            let rem = row_right - ui.cursor().min.x;
+            ui.spacing_mut().slider_width = (rem - export_reserve - 104.0).max(44.0);
             if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
                 self.frame = f;
                 self.playing = false;
@@ -3124,7 +4156,7 @@ impl ResultsView {
             self.playing = false;
         }
         // the viewer below the bar is what an export captures
-        self.export.rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
+        self.export.set_area(ui);
         if self.playing {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
             self.play_t += dt * self.speed as f64 * rate;
@@ -3152,11 +4184,15 @@ impl ResultsView {
     /// Initial / equilibrium switch of the schematic views of a static study.
     fn state_toggle(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("state");
-            ui.selectable_value(&mut self.frame, 0, "initial");
-            ui.selectable_value(&mut self.frame, 1, "equilibrium");
-            self.playing = false;
+            self.state_toggle_inline(ui);
         });
+    }
+
+    fn state_toggle_inline(&mut self, ui: &mut egui::Ui) {
+        ui.label("state");
+        ui.selectable_value(&mut self.frame, 0, "initial");
+        ui.selectable_value(&mut self.frame, 1, "equilibrium");
+        self.playing = false;
     }
 
     /// Gas network flow view with playback.
@@ -3168,18 +4204,33 @@ impl ResultsView {
             return;
         }
         let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
-        ui.horizontal(|ui| {
-            if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
-                self.flow.fitted = false;
-            }
+        if r.kind == StudyKind::Static && times.len() == 2 {
+            ui.horizontal(|ui| {
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
+                    self.flow.fitted = false;
+                }
+                ui.separator();
+                self.state_toggle_inline(ui);
+            });
+        } else if times.len() > 1 {
+            self.playback_with(ui, &times, true, |this, ui| {
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
+                    this.flow.fitted = false;
+                }
+                ui.separator();
+            });
             if r.kind == StudyKind::Frequency {
                 ui.label(RichText::new("state the acoustic network is linearized about").weak());
             }
-        });
-        if r.kind == StudyKind::Static && times.len() == 2 {
-            self.state_toggle(ui);
-        } else if times.len() > 1 {
-            self.playback(ui, &times, true);
+        } else {
+            ui.horizontal(|ui| {
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
+                    self.flow.fitted = false;
+                }
+                if r.kind == StudyKind::Frequency {
+                    ui.label(RichText::new("state the acoustic network is linearized about").weak());
+                }
+            });
         }
         let k = self.frame.min(times.len() - 1);
         self.flow.show(ui, self.anim_case, r, k);
@@ -3297,23 +4348,55 @@ impl ResultsView {
             ui.label(RichText::new(format!("This case has no {what} with results to show.")).weak());
             return;
         }
-        ui.horizontal(|ui| {
-            if ui.button("Fit").on_hover_text("Fit the view (or double-click it)").clicked() {
-                self.circuit.refit_view();
-                self.motor.refit_view();
-                self.mechanics.refit_view();
-                self.thermal.refit_view();
-            }
-            if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
-                ui.label(RichText::new("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate").weak());
-            } else if self.tab == RTab::Mechanics && r.kind == StudyKind::Frequency && times.len() > 1 {
-                ui.label(RichText::new("frequency response: the frame slider sweeps the frequency (rings: response amplitude of the checked quantities)").weak());
-            }
-        });
+        let fit_label = if self.tab == RTab::Motor { "Reset Plot" } else { "Fit" };
+        let fit_tip = if self.tab == RTab::Motor {
+            "Reset the torque-speed plot bounds"
+        } else {
+            "Fit the view (or double-click it)"
+        };
+        let freq_note = if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
+            Some("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate")
+        } else if self.tab == RTab::Mechanics && r.kind == StudyKind::Frequency && times.len() > 1 {
+            Some("frequency response: the frame slider sweeps the frequency (rings: response amplitude of the checked quantities)")
+        } else {
+            None
+        };
         if r.kind == StudyKind::Static && times.len() == 2 {
-            self.state_toggle(ui);
+            ui.horizontal(|ui| {
+                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
+                    self.circuit.refit_view();
+                    self.motor.refit_view();
+                    self.mechanics.refit_view();
+                    self.thermal.refit_view();
+                }
+                ui.separator();
+                self.state_toggle_inline(ui);
+            });
         } else if times.len() > 1 {
-            self.playback(ui, &times, true);
+            self.playback_with(ui, &times, true, |this, ui| {
+                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
+                    this.circuit.refit_view();
+                    this.motor.refit_view();
+                    this.mechanics.refit_view();
+                    this.thermal.refit_view();
+                }
+                ui.separator();
+            });
+            if let Some(note) = freq_note {
+                ui.label(RichText::new(note).small().weak());
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
+                    self.circuit.refit_view();
+                    self.motor.refit_view();
+                    self.mechanics.refit_view();
+                    self.thermal.refit_view();
+                }
+                if let Some(note) = freq_note {
+                    ui.label(RichText::new(note).weak());
+                }
+            });
         }
         let k = self.frame.min(times.len() - 1);
         match self.tab {
@@ -3379,7 +4462,6 @@ impl ResultsView {
         use super::harmonic::{self, HField};
         let r = &results[self.anim_case];
         self.export.view_3d = true;
-        self.anim_controls(ui, results);
         let nf = r.harmonics.len();
         self.harm.freq = self.harm.freq.min(nf - 1);
         // an export of one cycle steps the phase
@@ -3389,6 +4471,9 @@ impl ResultsView {
         }
         let exporting = self.export.active();
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            self.anim_controls_inline(ui, results);
+            ui.separator();
             harmonic::freq_slider(ui, &mut self.harm, &r.harmonics);
             let h = &mut self.harm;
             if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period (Space): the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked()
@@ -3396,7 +4481,9 @@ impl ResultsView {
             {
                 h.animate = !h.animate;
             }
-            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cycles/s").max_decimals(2));
+            ui.spacing_mut().slider_width = 56.0;
+            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cyc/s").max_decimals(2))
+                .on_hover_text("Harmonic animation speed in cycles per second");
             let mut deg = h.phase.to_degrees();
             if super::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
                 h.phase = deg.to_radians();
@@ -3443,15 +4530,24 @@ impl ResultsView {
                     }
             }
         }
+        let dark = ui.visuals().dark_mode;
         let (arrows, vlegend) = if r.arrows.is_empty() {
             (vec![], String::new())
         } else {
             let amps = harmonic::arrow_amplitudes(hk);
-            self.arrows(r, &snap, std::slice::from_ref(&amps))
+            self.arrows(r, &snap, std::slice::from_ref(&amps), dark)
         };
-        let mut overlay = format!("{} · {} Hz · ωt = {} · deformation ×{}", r.case_name, viewkit::fmt2(hk.freq), viewkit::fmt_deg(h.phase.to_degrees()), viewkit::fmt2(s));
+        let freq_u = UnitSel::get(ui.ctx(), "Hz");
+        let len_u = UnitSel::get(ui.ctx(), "m");
+        let mut overlay = format!(
+            "{} · {} · ωt = {} · deformation ×{}",
+            r.case_name,
+            viewkit::fmt_unit(freq_u.v(hk.freq), &freq_u.shown),
+            viewkit::fmt_deg(h.phase.to_degrees()),
+            viewkit::fmt2(s)
+        );
         if dmax > 0.0 {
-            overlay.push_str(&format!("\nmax displacement amplitude {} m", viewkit::fmt2(dmax)));
+            overlay.push_str(&format!("\nmax displacement amplitude {}", viewkit::fmt_unit(len_u.v(dmax), &len_u.shown)));
         }
         if !vlegend.is_empty() {
             overlay = format!("{overlay}\n{vlegend} (dynamic part)");
@@ -3538,7 +4634,6 @@ impl ResultsView {
             return;
         }
         self.export.view_3d = true;
-        self.anim_controls(ui, results);
         // an export of one cycle steps the phase
         let live_state = Some(self.view.live_export_state());
         if let Some(f) = self.export.cycle_pre(ui.ctx(), live_state) {
@@ -3546,12 +4641,17 @@ impl ResultsView {
         }
         let exporting = self.export.active();
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            self.anim_controls_inline(ui, results);
+            ui.separator();
             if ui.button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY })).on_hover_text("Play / Pause (Space)").clicked()
                 || (!exporting && viewkit::playback_space_pressed(ui))
             {
                 self.playing = !self.playing;
             }
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("speed").max_decimals(2));
+            ui.spacing_mut().slider_width = 72.0;
+            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("×").max_decimals(2))
+                .on_hover_text("Mode animation speed");
             if let Some(f) = self.export.cycle_controls(ui, self.mode_phase) {
                 self.mode_phase = f;
             }
@@ -3575,16 +4675,17 @@ impl ResultsView {
     }
 
     fn spectra(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let dark = ui.visuals().dark_mode;
         let reset = std::mem::take(&mut self.reset_plots);
         let has_pairs = results.iter().any(|r| !freq_groups(r).is_empty());
         if has_pairs {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.spec_mode, SpecMode::Amplitude, "Spectra");
                 ui.selectable_value(&mut self.spec_mode, SpecMode::Bode, "Bode");
                 ui.selectable_value(&mut self.spec_mode, SpecMode::Nyquist, "Nyquist");
                 if self.spec_mode != SpecMode::Amplitude {
                     ui.separator();
-                    ui.label("reference");
+                    ui.label("Reference");
                     let mut groups: Vec<(String, String)> = vec![];
                     for (ci, r) in results.iter().enumerate() {
                         if !self.case_on[ci] {
@@ -3597,12 +4698,23 @@ impl ResultsView {
                             }
                         }
                     }
-                    let cur = self.spec_ref.as_ref().map(|(c, b)| format!("{c}: {b}")).unwrap_or_else(|| "none (absolute)".into());
+                    let cur = self.spec_ref.as_ref().map(|(c, b)| format!("{c}: {b}")).unwrap_or_else(|| "None (absolute)".into());
                     egui::ComboBox::from_id_salt("spec_ref").selected_text(cur).width(220.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(self.spec_ref.is_none(), "none (absolute)").clicked() {
+                        viewkit::search_box(
+                            ui,
+                            ui.make_persistent_id("spec_ref_search"),
+                            &mut self.spec_ref_search,
+                            "Filter reference…",
+                            None,
+                        );
+                        let fq = self.spec_ref_search.clone();
+                        if ui.selectable_label(self.spec_ref.is_none(), "None (absolute)").clicked() {
                             self.spec_ref = None;
                         }
                         for g in &groups {
+                            if !fq.trim().is_empty() && !matches_filter(&fq, &[&g.0, &g.1]) {
+                                continue;
+                            }
                             if ui.selectable_label(self.spec_ref.as_ref() == Some(g), format!("{}: {}", g.0, g.1)).clicked() {
                                 self.spec_ref = Some(g.clone());
                             }
@@ -3616,12 +4728,12 @@ impl ResultsView {
             self.spec_mode = SpecMode::Amplitude;
         }
         if has_pairs && self.spec_mode != SpecMode::Amplitude {
-            self.spectra_complex(ui, results);
+            self.spectra_complex(ui, results, reset);
             return;
         }
         let ncases = results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).count();
         if ncases == 0 {
-            ui.label(RichText::new("No case is enabled in the Cases list on the left.").weak());
+            viewkit::empty_state(ui, views::SPECTRUM, "No case enabled", "Enable at least one case in the Cases list on the left.");
             return;
         }
         let on = |s: &omp::wbm_link::Spectrum| self.spec_sel.contains(&(s.comp.clone(), s.name.clone()));
@@ -3632,7 +4744,7 @@ impl ResultsView {
             .flat_map(|(_, r)| r.spectra.iter())
             .any(on)
         {
-            ui.label(RichText::new("Select spectra in the tree on the left.").weak());
+            viewkit::empty_state(ui, views::SPECTRUM, "No spectra selected", "Select spectra in the tree on the left.");
             return;
         }
         let mut units: Vec<String> = vec![];
@@ -3650,7 +4762,7 @@ impl ResultsView {
         let ctx = ui.ctx().clone();
         let ord = Orders::get(&ctx);
         let xs = ord.x_sel(&UnitSel::get(&ctx, "Hz"));
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("spec_amp_scroll").show(ui, |ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
                 let mut plot = viewkit::plot(("spec", unit, &xs.shown, &ys.shown, if ord.on_axis() { ord.f0.to_bits() } else { 0 })).height(h);
@@ -3674,7 +4786,7 @@ impl ResultsView {
                             let label = if ncases > 1 { format!("{}: {} — {}", s.comp, s.name, r.case_name) } else { format!("{}: {}", s.comp, s.name) };
                             let (col, style) = if ncases > 1 {
                                 (
-                                    PAL[ci % PAL.len()],
+                                    viewkit::pal_for(ci, dark),
                                     match si % 3 {
                                         0 => LineStyle::Solid,
                                         1 => LineStyle::dashed_dense(),
@@ -3682,7 +4794,7 @@ impl ResultsView {
                                     },
                                 )
                             } else {
-                                (PAL[si % PAL.len()], LineStyle::Solid)
+                                (viewkit::pal_for(si, dark), LineStyle::Solid)
                             };
                             hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
                         }
@@ -3698,7 +4810,8 @@ impl ResultsView {
     }
 
     /// Bode / Nyquist plots of the selected spectra that come as amplitude + phase pairs.
-    fn spectra_complex(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+    fn spectra_complex(&mut self, ui: &mut egui::Ui, results: &[CaseResult], reset: bool) {
+        let dark = ui.visuals().dark_mode;
         let mut curves: Vec<viewkit::FreqCurve> = vec![];
         let mut units: Vec<String> = vec![];
         let ncases = results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).count();
@@ -3734,30 +4847,37 @@ impl ResultsView {
                 };
                 let (f, z): (Vec<f64>, Vec<[f64; 2]>) = g.f.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
                 units.push(if is_ratio { String::new() } else { g.unit.clone() });
-                curves.push(viewkit::FreqCurve { label, f, z, color: viewkit::pal(curves.len()) });
+                curves.push(viewkit::FreqCurve { label, f, z, color: viewkit::pal_for(curves.len(), dark) });
             }
         }
         if curves.is_empty() {
-            ui.label(RichText::new("Select spectra in the tree on the left: a response (amplitude, phase or magnitude [dB] spectrum of a quantity) is drawn when its amplitude and phase spectra both exist.").weak());
+            viewkit::empty_state(
+                ui,
+                views::SPECTRUM,
+                "No complex spectra selected",
+                "Select spectra with both amplitude and phase pairs in the tree on the left.",
+            );
             return;
         }
         let h = (ui.available_height() - 6.0).max(240.0);
         if self.spec_mode == SpecMode::Bode {
-            egui::ScrollArea::vertical().show(ui, |ui| viewkit::bode(ui, "spec_bode", &curves, None, h));
+            egui::ScrollArea::vertical()
+                .id_salt("spec_bode_scroll")
+                .show(ui, |ui| viewkit::bode_ex(ui, "spec_bode", &curves, None, h, reset));
         } else {
             let unit = if self.spec_ref.is_none() && units.windows(2).all(|w| w[0] == w[1]) { units.first().cloned().unwrap_or_default() } else { String::new() };
-            viewkit::nyquist(ui, "spec_nyq", &curves, &unit, None, ui.available_width().min(h * 1.5), h);
+            viewkit::nyquist_ex(ui, "spec_nyq", &curves, &unit, None, ui.available_width().min(h * 1.5), h, reset);
         }
     }
 
     fn table(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         let enabled: Vec<&CaseResult> = results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).map(|(_, r)| r).collect();
         if enabled.is_empty() {
-            ui.label(RichText::new("No case is enabled in the Cases list on the left.").weak());
+            viewkit::empty_state(ui, views::TABLE, "No case enabled", "Enable at least one case in the Cases list on the left.");
             return;
         }
         let static_mode = enabled.iter().any(|r| r.kind == StudyKind::Static);
-        let f = self.filter.clone();
+        let f = self.filter_summary.clone();
         let ctx = ui.ctx().clone();
 
         let mut unique_metrics: Vec<(&str, &str, &str)> = vec![];
@@ -3796,38 +4916,137 @@ impl ResultsView {
             }
         }
 
-        let metric_hits: Vec<_> = unique_metrics.iter().copied().filter(|m| matches_filter(&f, &[m.0, m.1, m.2])).collect();
-        let channel_hits: Vec<_> = unique_channels.iter().copied().filter(|c| matches_filter(&f, &[c.0, c.1, c.2])).collect();
+        let mut metric_hits: Vec<_> = unique_metrics.iter().copied().filter(|m| matches_filter(&f, &[m.0, m.1, m.2])).collect();
+        let mut channel_hits: Vec<_> = unique_channels.iter().copied().filter(|c| matches_filter(&f, &[c.0, c.1, c.2])).collect();
         let curve_hits: Vec<_> = unique_curves.iter().copied().filter(|c| matches_filter(&f, &[c.0, c.1, c.2, c.3, c.4])).collect();
         let spec_hits: Vec<_> = unique_spectra.iter().copied().filter(|s| matches_filter(&f, &[s.0, s.1, s.2])).collect();
 
+        // Sort metrics & channels by selected column
+        let sort_col = self.summary_sort_col;
+        let sort_asc = self.summary_sort_asc;
+        let r0 = enabled[0];
+        metric_hits.sort_by(|a, b| {
+            let ord = match sort_col {
+                1 => a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)),
+                2 => a.2.cmp(b.2).then_with(|| a.0.cmp(b.0)),
+                3 => {
+                    let va = r0.metrics.iter().find(|m| m.0 == a.0 && m.1 == a.1).map(|m| m.2).unwrap_or(f64::NAN);
+                    let vb = r0.metrics.iter().find(|m| m.0 == b.0 && m.1 == b.1).map(|m| m.2).unwrap_or(f64::NAN);
+                    va.total_cmp(&vb)
+                }
+                _ => a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)),
+            };
+            if sort_asc { ord } else { ord.reverse() }
+        });
+        channel_hits.sort_by(|a, b| {
+            let ord = match sort_col {
+                1 => a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)),
+                2 => a.2.cmp(b.2).then_with(|| a.0.cmp(b.0)),
+                3 => {
+                    let last_v = |comp: &str, name: &str| -> f64 {
+                        r0.channels
+                            .iter()
+                            .position(|ch| ch.comp == comp && ch.name == name)
+                            .and_then(|k| r0.data.get(k))
+                            .and_then(|d| d.last().copied())
+                            .unwrap_or(f64::NAN)
+                    };
+                    last_v(a.0, a.1).total_cmp(&last_v(b.0, b.1))
+                }
+                _ => a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)),
+            };
+            if sort_asc { ord } else { ord.reverse() }
+        });
+
         let n_all = unique_metrics.len() + unique_channels.len() + unique_curves.len() + unique_spectra.len() + n_modes_all;
         let n_hit = metric_hits.len() + channel_hits.len() + curve_hits.len() + spec_hits.len() + n_modes_hit;
+        let match_lbl = if f.trim().is_empty() {
+            format!("{n_all} quantities")
+        } else {
+            format!("{n_hit} of {n_all} quantities")
+        };
 
-        ui.horizontal(|ui| {
-            ui.label("Search");
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("quantity, component or unit (several words narrow the search)…").desired_width(340.0));
-            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-                resp.request_focus();
+        let mut copy_csv = false;
+        ui.horizontal_wrapped(|ui| {
+            viewkit::search_box(
+                ui,
+                ui.make_persistent_id("summary_search"),
+                &mut self.filter_summary,
+                "Quantity, component or unit…",
+                Some(&match_lbl),
+            );
+            if ui.small_button("Copy CSV").on_hover_text("Copy the filtered summary table as CSV to clipboard").clicked() {
+                copy_csv = true;
             }
-            if !self.filter.is_empty() && ui.small_button("clear").clicked() {
-                self.filter.clear();
-            }
-            ui.label(RichText::new(if f.trim().is_empty() { format!("{n_all} quantities") } else { format!("{n_hit} of {n_all} quantities") }).weak());
         });
+        if copy_csv {
+            let mut csv = String::from("section,component,name,unit");
+            for r in &enabled {
+                csv.push_str(&format!(",{}", r.case_name.replace(',', ";")));
+            }
+            csv.push('\n');
+            for (c, n, u) in &metric_hits {
+                let us = UnitSel::get(&ctx, u);
+                csv.push_str(&format!("metric,{c},{n},{}", us.shown));
+                for r in &enabled {
+                    let v = r.metrics.iter().find(|m| m.0 == *c && m.1 == *n).map(|m| format!("{}", us.v(m.2))).unwrap_or_default();
+                    csv.push_str(&format!(",{v}"));
+                }
+                csv.push('\n');
+            }
+            for (comp, name, unit) in &channel_hits {
+                let us = UnitSel::get(&ctx, unit);
+                csv.push_str(&format!("channel_final,{comp},{name},{}", us.shown));
+                for r in &enabled {
+                    let v = r
+                        .channels
+                        .iter()
+                        .position(|ch| ch.comp == *comp && ch.name == *name)
+                        .and_then(|k| r.data.get(k))
+                        .and_then(|d| d.last().copied())
+                        .map(|val| format!("{}", us.v(val)))
+                        .unwrap_or_default();
+                    csv.push_str(&format!(",{v}"));
+                }
+                csv.push('\n');
+            }
+            ui.ctx().copy_text(csv);
+            self.io_status = Some((true, format!("Copied {n_hit} summary rows to clipboard as CSV.")));
+        }
+
+        let sort_hdr = |ui: &mut egui::Ui, cur_col: &mut usize, cur_asc: &mut bool, col: usize, title: &str| {
+            let arrow = if *cur_col == col { if *cur_asc { " ▲" } else { " ▼" } } else { "" };
+            if ui
+                .selectable_label(*cur_col == col, RichText::new(format!("{title}{arrow}")).strong())
+                .on_hover_text("Click to sort by this column")
+                .clicked()
+            {
+                if *cur_col == col {
+                    *cur_asc = !*cur_asc;
+                } else {
+                    *cur_col = col;
+                    *cur_asc = true;
+                }
+            }
+        };
+
         ui.separator();
-        egui::ScrollArea::both().show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("summary_table_scroll").show(ui, |ui| {
             if n_hit == 0 && !f.trim().is_empty() {
                 ui.label(RichText::new("Nothing matches the search.").weak());
             }
             if !metric_hits.is_empty() {
                 ui.label(RichText::new("Metrics").strong());
                 egui::Grid::new("metrics").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Component").strong());
-                    ui.label(RichText::new("Metric").strong());
-                    ui.label(RichText::new("Unit").strong());
-                    for r in &enabled {
-                        ui.label(RichText::new(&r.case_name).strong());
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Component");
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 1, "Metric");
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
+                    for (ri, r) in enabled.iter().enumerate() {
+                        if ri == 0 {
+                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &r.case_name);
+                        } else {
+                            ui.label(RichText::new(&r.case_name).strong());
+                        }
                     }
                     ui.end_row();
                     for (c, n, u) in &metric_hits {
@@ -3847,15 +5066,23 @@ impl ResultsView {
             if !channel_hits.is_empty() {
                 ui.label(RichText::new("Channels").strong());
                 egui::Grid::new("summary").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Component").strong());
-                    ui.label(RichText::new("Channel").strong());
-                    ui.label(RichText::new("Unit").strong());
-                    for r in &enabled {
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Component");
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 1, "Channel");
+                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
+                    for (ri, r) in enabled.iter().enumerate() {
                         if static_mode {
                             ui.label(RichText::new(format!("{} initial", r.case_name)).strong());
-                            ui.label(RichText::new(format!("{} equilibrium", r.case_name)).strong());
+                            if ri == 0 {
+                                sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &format!("{} equilibrium", r.case_name));
+                            } else {
+                                ui.label(RichText::new(format!("{} equilibrium", r.case_name)).strong());
+                            }
                         } else {
-                            ui.label(RichText::new(format!("{} final", r.case_name)).strong());
+                            if ri == 0 {
+                                sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &format!("{} final", r.case_name));
+                            } else {
+                                ui.label(RichText::new(format!("{} final", r.case_name)).strong());
+                            }
                             ui.label(RichText::new("min").strong());
                             ui.label(RichText::new("max").strong());
                         }
@@ -4088,27 +5315,83 @@ impl ResultsView {
             results.iter().map(|r| (r.case_name.as_str(), r.log.iter().map(|l| l.as_str()).collect(), r.error.as_deref())).collect()
         };
         let dark = ui.visuals().dark_mode;
+
+        // Log search, severity filter & Copy Log toolbar
+        let mut copy_log = false;
+        ui.horizontal_wrapped(|ui| {
+            viewkit::search_box(
+                ui,
+                ui.make_persistent_id("log_search"),
+                &mut self.filter_log,
+                "Search log lines…",
+                None,
+            );
+            ui.selectable_value(&mut self.log_sev_filter, 0, "All");
+            ui.selectable_value(&mut self.log_sev_filter, 1, "Warnings & Errors");
+            ui.selectable_value(&mut self.log_sev_filter, 2, "Errors Only");
+            if ui.small_button("Copy Log").on_hover_text("Copy visible filtered log lines to clipboard").clicked() {
+                copy_log = true;
+            }
+        });
+        let lf = self.filter_log.clone();
+        let sev = self.log_sev_filter;
+        let line_ok = |l: &str| -> bool {
+            let k = log_kind(l);
+            let sev_ok = match sev {
+                1 => k == 1 || k == 2,
+                2 => k == 2,
+                _ => true,
+            };
+            sev_ok && (lf.trim().is_empty() || matches_filter(&lf, &[l]))
+        };
+
         if groups.len() <= 1 {
+            ui.separator();
+            let mut copied: Vec<String> = vec![];
             egui::ScrollArea::vertical().id_salt("log_plain").auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| {
                 if running {
                     for (_, l) in &self.live {
-                        log_label(ui, l);
+                        if line_ok(l) {
+                            if copy_log {
+                                copied.push(l.clone());
+                            }
+                            log_label(ui, l);
+                        }
                     }
                 }
                 for (name, lines, err) in &groups {
                     if !running
                         && let Some(r) = results.first()
                     {
-                        ui.label(RichText::new(format!("{name} — {:?}, {} wall time", r.kind, viewkit::fmt_time(r.wall_time))).strong());
+                        let hdr = format!("{name} — {}, {} wall time", study_kind_label(r.kind), viewkit::fmt_time(r.wall_time));
+                        ui.label(RichText::new(&hdr).strong());
+                        if copy_log {
+                            copied.push(hdr);
+                        }
                         for l in lines {
-                            log_label(ui, l);
+                            if line_ok(l) {
+                                if copy_log {
+                                    copied.push((*l).to_string());
+                                }
+                                log_label(ui, l);
+                            }
                         }
                     }
                     if let Some(e) = err {
-                        ui.colored_label(super::theme::error(dark), format!("error: {e}"));
+                        let em = format!("error: {e}");
+                        if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                            if copy_log {
+                                copied.push(em.clone());
+                            }
+                            ui.colored_label(super::theme::error(dark), em);
+                        }
                     }
                 }
             });
+            if copy_log {
+                ui.ctx().copy_text(copied.join("\n"));
+                self.io_status = Some((true, format!("Copied {} log lines to clipboard.", copied.len())));
+            }
             return;
         }
         // warning / error counts, recounted only when the number of lines changes
@@ -4157,14 +5440,26 @@ impl ResultsView {
             }
         });
         ui.separator();
+        let mut copied: Vec<String> = vec![];
         egui::ScrollArea::vertical().id_salt(("log_tabs", running)).auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| match &pick {
             Some(name) => {
                 if let Some((_, lines, err)) = groups.iter().find(|g| g.0 == name.as_str()) {
                     for l in lines {
-                        log_label(ui, l);
+                        if line_ok(l) {
+                            if copy_log {
+                                copied.push((*l).to_string());
+                            }
+                            log_label(ui, l);
+                        }
                     }
                     if let Some(e) = err {
-                        ui.colored_label(super::theme::error(dark), format!("error: {e}"));
+                        let em = format!("error: {e}");
+                        if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                            if copy_log {
+                                copied.push(em.clone());
+                            }
+                            ui.colored_label(super::theme::error(dark), em);
+                        }
                     }
                 }
             }
@@ -4173,21 +5468,112 @@ impl ResultsView {
                 let mut all: Vec<(&str, &str)> = groups.iter().flat_map(|g| g.1.iter().map(move |l| (g.0, *l))).collect();
                 all.sort_by(|a, b| wall_stamp(a.1).cmp(wall_stamp(b.1)));
                 for (name, l) in all {
-                    log_label(ui, &tag_case(l, name));
+                    let tagged = tag_case(l, name);
+                    if line_ok(&tagged) {
+                        if copy_log {
+                            copied.push(tagged.clone());
+                        }
+                        log_label(ui, &tagged);
+                    }
                 }
                 for (name, _, err) in &groups {
                     if let Some(e) = err {
-                        ui.colored_label(super::theme::error(dark), format!("{name}: error: {e}"));
+                        let em = format!("{name}: error: {e}");
+                        if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                            if copy_log {
+                                copied.push(em.clone());
+                            }
+                            ui.colored_label(super::theme::error(dark), em);
+                        }
                     }
                 }
             }
         });
+        if copy_log {
+            ui.ctx().copy_text(copied.join("\n"));
+            self.io_status = Some((true, format!("Copied {} log lines to clipboard.", copied.len())));
+        }
         self.log_tab = pick;
+    }
+
+    /// Builds a clean single-table CSV (no `#` section headers) of the selected channels across enabled cases.
+    fn build_single_table_csv(&self, ctx: &egui::Context, results: &[CaseResult]) -> Result<String, String> {
+        if self.selected.is_empty() {
+            return Err("No channels selected — select quantities in the channel tree first, or choose Full Multi-Section Export.".into());
+        }
+        let enabled: Vec<&CaseResult> = results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).map(|(_, r)| r).collect();
+        if enabled.is_empty() {
+            return Err("No cases are enabled for export.".into());
+        }
+        let csv_cell = |s: &str| -> String {
+            if s.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        };
+        let sel: Vec<(String, String)> = self.selected.iter().cloned().collect();
+        let ts = UnitSel::get(ctx, "s");
+        let multi = enabled.len() > 1;
+        let is_static = enabled[0].kind == StudyKind::Static;
+        let mut s = String::new();
+        if multi {
+            s.push_str("case,");
+        }
+        let x_hdr = if is_static { "step".to_string() } else { format!("time [{}]", ts.shown) };
+        s.push_str(&csv_cell(&x_hdr));
+        // Resolve displayed units from the first enabled case that has each channel
+        let units: Vec<UnitSel> = sel
+            .iter()
+            .map(|(c, n)| {
+                let u = enabled
+                    .iter()
+                    .find_map(|r| r.channels.iter().find(|ch| &ch.comp == c && &ch.name == n).map(|ch| ch.unit.as_str()))
+                    .unwrap_or("");
+                UnitSel::get(ctx, u)
+            })
+            .collect();
+        for ((c, n), u) in sel.iter().zip(&units) {
+            let hdr = if u.shown.is_empty() { format!("{c}: {n}") } else { format!("{c}: {n} [{}]", u.shown) };
+            s.push_str(&format!(",{}", csv_cell(&hdr)));
+        }
+        s.push('\n');
+        for r in &enabled {
+            let idx: Vec<Option<usize>> = sel.iter().map(|(c, n)| r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n)).collect();
+            for (i, t) in r.time.iter().enumerate() {
+                if multi {
+                    s.push_str(&format!("{},", csv_cell(&r.case_name)));
+                }
+                let xv = if is_static { *t } else { ts.v(*t) };
+                s.push_str(&format!("{xv}"));
+                for (k_opt, u) in idx.iter().zip(&units) {
+                    let v = k_opt.and_then(|k| r.data.get(k)).and_then(|d| d.get(i)).copied().unwrap_or(f64::NAN);
+                    s.push_str(&format!(",{}", u.v(v)));
+                }
+                s.push('\n');
+            }
+        }
+        Ok(s)
     }
 
     /// Writes the selected channels, curves and spectra of the shown cases; values are in the units
     /// currently displayed in the plots (the header of every column states the unit).
-    fn export_csv(&self, ctx: &egui::Context, results: &[CaseResult]) {
+    fn export_csv(&mut self, ctx: &egui::Context, results: &[CaseResult]) {
+        if self.csv_single_table {
+            let csv = match self.build_single_table_csv(ctx, results) {
+                Ok(s) => s,
+                Err(msg) => {
+                    self.io_status = Some((false, msg));
+                    return;
+                }
+            };
+            let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("plot_results.csv").save_file() else { return };
+            match std::fs::write(&path, csv) {
+                Ok(()) => self.io_status = Some((true, format!("Saved CSV to {}", path.display()))),
+                Err(e) => self.io_status = Some((false, format!("Failed to write CSV: {e}"))),
+            }
+            return;
+        }
         let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("results.csv").save_file() else { return };
         let csv_cell = |s: &str| -> String {
             if s.contains([',', '"', '\n', '\r']) {
@@ -4309,7 +5695,10 @@ impl ResultsView {
                 s.push('\n');
             }
         }
-        let _ = std::fs::write(path, s);
+        match std::fs::write(&path, s) {
+            Ok(()) => self.io_status = Some((true, format!("Saved CSV to {}", path.display()))),
+            Err(e) => self.io_status = Some((false, format!("Failed to write CSV: {e}"))),
+        }
     }
 }
 
@@ -4699,6 +6088,7 @@ pub fn tab_available_full(t: RTab, results: &[CaseResult], has_opt_mc: bool) -> 
         RTab::Mechanics => any(&super::mech_view::has_data),
         RTab::Thermal => any(&super::thermal_view::has_data),
         RTab::Vehicle => any(&super::vehicle_view::has_data),
+        RTab::Sensors => any(&super::sensor_view::has_data),
         RTab::Audio => any(&super::audio::has_audio),
     }
 }
@@ -4718,7 +6108,7 @@ fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTab {
     }
     [
         RTab::Chemistry, RTab::Cfd, RTab::Nozzle, RTab::PdeField, RTab::Animation, RTab::Modes, RTab::Engine, RTab::Vehicle, RTab::Circuit, RTab::Motor, RTab::Mechanics, RTab::Thermal, RTab::Spectra,
-        RTab::Curves, RTab::Magnetics, RTab::Timing, RTab::Fields, RTab::Flow, RTab::Audio, RTab::Table, RTab::DesignSpace,
+        RTab::Curves, RTab::Magnetics, RTab::Timing, RTab::Fields, RTab::Flow, RTab::Sensors, RTab::Audio, RTab::Table, RTab::DesignSpace,
     ]
     .into_iter()
     .find(|t| tab_available_full(*t, results, has_opt_mc))
@@ -4726,16 +6116,17 @@ fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTab {
 }
 
 /// Single-sided amplitude spectrum of a (possibly non-uniformly) sampled signal; the mean
-/// is removed. Uses a direct DFT on a uniform resampling (≤ 4096 points).
+/// is removed and a Hann window with coherent-gain amplitude correction is applied.
+/// Uses an in-place O(N log N) radix-2 Cooley-Tukey FFT on a uniform power-of-two resampling (≤ 8192 points).
 pub fn amplitude_spectrum(t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
     let n0 = t.len().min(y.len());
     if n0 < 4 {
         return vec![];
     }
-    let n = n0.min(4096);
+    let n = n0.min(8192).next_power_of_two().min(8192);
     let (t0, t1) = (t[0], t[n0 - 1]);
     let dt = (t1 - t0) / (n - 1) as f64;
-    if dt <= 0.0 {
+    if !(dt > 0.0) || !dt.is_finite() {
         return vec![];
     }
     let mut v = Vec::with_capacity(n);
@@ -4746,21 +6137,68 @@ pub fn amplitude_spectrum(t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
             j += 1;
         }
         let s = if t[j + 1] > t[j] { ((ti - t[j]) / (t[j + 1] - t[j])).clamp(0.0, 1.0) } else { 0.0 };
-        v.push(y[j] + s * (y[j + 1] - y[j]));
+        let val = y[j] + s * (y[j + 1] - y[j]);
+        v.push(if val.is_finite() { val } else { 0.0 });
     }
     let mean = v.iter().sum::<f64>() / n as f64;
+
+    // Hann window with coherent amplitude gain correction so a sine of amplitude A peaks at A
+    let mut buf: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut w_sum = 0.0;
+    let denom = (n - 1).max(1) as f64;
+    for (i, &x) in v.iter().enumerate() {
+        let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / denom).cos());
+        w_sum += w;
+        buf.push(((x - mean) * w, 0.0));
+    }
+    if !(w_sum > 0.0) {
+        return vec![];
+    }
+
+    // Bit-reversal permutation
+    let mut rev = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (rev & bit) != 0 {
+            rev ^= bit;
+            bit >>= 1;
+        }
+        rev ^= bit;
+        if i < rev {
+            buf.swap(i, rev);
+        }
+    }
+
+    // Iterative radix-2 Cooley-Tukey butterflies
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -std::f64::consts::TAU / len as f64;
+        let (wlen_im, wlen_re) = ang.sin_cos();
+        let half = len >> 1;
+        for start in (0..n).step_by(len) {
+            let (mut wre, mut wim) = (1.0, 0.0);
+            for k in 0..half {
+                let u = buf[start + k];
+                let (vr, vi) = buf[start + k + half];
+                let tr = vr * wre - vi * wim;
+                let ti = vr * wim + vi * wre;
+                buf[start + k] = (u.0 + tr, u.1 + ti);
+                buf[start + k + half] = (u.0 - tr, u.1 - ti);
+                let nwre = wre * wlen_re - wim * wlen_im;
+                wim = wre * wlen_im + wim * wlen_re;
+                wre = nwre;
+            }
+        }
+        len <<= 1;
+    }
+
     let nf = n / 2;
+    let df = 1.0 / (n as f64 * dt);
     (0..=nf)
         .map(|k| {
-            let w = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-            let (mut re, mut im) = (0.0, 0.0);
-            for (i, x) in v.iter().enumerate() {
-                let (s, c) = (w * i as f64).sin_cos();
-                re += (x - mean) * c;
-                im += (x - mean) * s;
-            }
-            let a = (re * re + im * im).sqrt() * if k == 0 { 1.0 } else { 2.0 } / n as f64;
-            [k as f64 / (n as f64 * dt), a]
+            let (re, im) = buf[k];
+            let scale = if k == 0 || k == nf { 1.0 } else { 2.0 } / w_sum;
+            [k as f64 * df, (re * re + im * im).sqrt() * scale]
         })
         .collect()
 }
@@ -4769,19 +6207,29 @@ pub fn amplitude_spectrum(t: &[f64], y: &[f64]) -> Vec<[f64; 2]> {
 /// parts, von Mises stress, multiphysics temperature and the scalar node field.
 fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
     let mut v = vec![];
-    if r.frames.iter().any(|f| !f.nodes.is_empty() || !f.mp.is_empty()) {
+    if r.frames.iter().any(|f| !f.nodes.is_empty() || !f.mp.is_empty() || f.particles.iter().any(|p| !p.is_empty())) {
         v.push((Field::Displacement, "displacement |u|".to_string()));
     }
     if r.frames.iter().any(|f| f.stress.iter().any(|s| s.iter().any(|x| *x != 0.0))) {
         v.push((Field::Stress, "von Mises stress".to_string()));
     }
+    let thermal_mp: Vec<usize> = r
+        .visuals
+        .iter()
+        .filter_map(|vis| match vis {
+            omp::assemble::Visual::Mesh { src: omp::assemble::NodeSrc::Mp(m), scalar: false, .. } => Some(*m),
+            _ => None,
+        })
+        .collect();
     let (mut t_lo, mut t_hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for f in &r.frames {
-        for m in &f.mp {
-            for p in m {
-                if p[3].is_finite() {
-                    t_lo = t_lo.min(p[3]);
-                    t_hi = t_hi.max(p[3]);
+        for &mi in &thermal_mp {
+            if let Some(m) = f.mp.get(mi) {
+                for p in m {
+                    if p[3].is_finite() {
+                        t_lo = t_lo.min(p[3]);
+                        t_hi = t_hi.max(p[3]);
+                    }
                 }
             }
         }
@@ -4789,7 +6237,9 @@ fn r_fields(r: &CaseResult) -> Vec<(Field, String)> {
     if t_lo.is_finite() && (t_hi - t_lo) > 1e-5 {
         v.push((Field::Temperature, "temperature".to_string()));
     }
-    if r.frames.iter().any(|f| !f.field.is_empty()) {
+    if r.frames.iter().any(|f| !f.field.is_empty())
+        || r.visuals.iter().any(|vis| matches!(vis, omp::assemble::Visual::Mesh { src: omp::assemble::NodeSrc::Mp(_), scalar: true, .. }))
+    {
         v.push((Field::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
     }
     if r.frames.iter().any(|f| f.plastic.iter().any(|e| e.iter().any(|x| *x > 0.0))) {
@@ -5363,7 +6813,11 @@ pub(super) mod anim_export {
 
         /// Marks the area below the control row as the part to capture.
         pub fn set_area(&mut self, ui: &egui::Ui) {
-            self.rect = Rect::from_min_size(ui.cursor().min, ui.available_size());
+            let mut avail = ui.available_size();
+            if ui.clip_rect().right().is_finite() {
+                avail.x = avail.x.min((ui.clip_rect().right() - ui.cursor().min.x).max(0.0));
+            }
+            self.rect = Rect::from_min_size(ui.cursor().min, avail);
         }
 
         /// Export menu (idle) or progress and Cancel (running) in the playback bar. Returns the frame and

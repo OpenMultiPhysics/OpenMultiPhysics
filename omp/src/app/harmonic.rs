@@ -4,6 +4,7 @@
 //! for acoustic pressure).
 
 use super::fields::Quantity;
+use super::icons;
 use super::view3d::NodeValues;
 use super::viewkit::{self, UnitSel};
 use eframe::egui;
@@ -46,6 +47,8 @@ pub struct HarmonicView {
     pub auto_range: bool,
     pub range: (f64, f64),
     pub auto_cmap: bool,
+    /// filter / jump query for harmonic frequency list
+    pub freq_search: String,
 }
 
 impl Default for HarmonicView {
@@ -65,6 +68,7 @@ impl Default for HarmonicView {
             auto_range: true,
             range: (0.0, 1.0),
             auto_cmap: true,
+            freq_search: String::new(),
         }
     }
 }
@@ -88,7 +92,8 @@ impl HarmonicView {
     }
 }
 
-/// Frequency selector: slider when `harmonics.len() > 1`, plain frequency label when a single frequency.
+/// Frequency selector: prev/next step buttons, slider when `harmonics.len() > 1`, and numeric jump
+/// search; plain frequency label when a single frequency.
 pub fn freq_slider(ui: &mut egui::Ui, h: &mut HarmonicView, harmonics: &[Harmonic]) {
     let nf = harmonics.len();
     if nf == 0 {
@@ -98,13 +103,31 @@ pub fn freq_slider(ui: &mut egui::Ui, h: &mut HarmonicView, harmonics: &[Harmoni
     let hz = UnitSel::get(ui.ctx(), "Hz");
     ui.label("Frequency");
     if nf > 1 {
+        if ui
+            .add_enabled(h.freq > 0, egui::Button::new(icons::atom(icons::ui::CHEVRON_LEFT)))
+            .on_hover_text("Previous frequency step")
+            .clicked()
+        {
+            h.freq = h.freq.saturating_sub(1);
+        }
         let mut k = h.freq;
-        ui.spacing_mut().slider_width = (ui.available_width() - 380.0).clamp(120.0, 600.0);
+        let clip_r = ui.clip_rect().right();
+        let row_right = if clip_r.is_finite() { ui.max_rect().right().min(clip_r) } else { ui.max_rect().right() };
+        let rem = row_right - ui.cursor().min.x;
+        ui.spacing_mut().slider_width = (rem - 390.0).clamp(64.0, 420.0);
         ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| {
             let i = (v as usize).min(nf - 1);
             format!("{} {}", viewkit::fmt2(hz.v(harmonics[i].freq)), hz.shown)
         }));
         h.freq = k;
+        if ui
+            .add_enabled(h.freq + 1 < nf, egui::Button::new(icons::atom(icons::ui::CHEVRON_RIGHT)))
+            .on_hover_text("Next frequency step")
+            .clicked()
+        {
+            h.freq = (h.freq + 1).min(nf - 1);
+        }
+        ui.label(egui::RichText::new(format!("({}/{})", h.freq + 1, nf)).small().weak());
     } else {
         ui.label(egui::RichText::new(format!("{} {}", viewkit::fmt2(hz.v(harmonics[0].freq)), hz.shown)).strong());
     }

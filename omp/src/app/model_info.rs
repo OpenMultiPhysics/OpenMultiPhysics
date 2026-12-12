@@ -1,15 +1,14 @@
-//! Model info panel parts: the rendered / editable model description, the model's own messages and
-//! model check (a section under the model info), and the global messages sidebar that lists the
-//! notices of every open model.
+//! Model info panel parts (rendered / editable model description) and the unified persistent
+//! bottom Diagnostics & Console drawer (Model Check, Run Log, and All Models messages).
 
 use super::doc::Doc;
 use super::icons::{self, ui as ic};
-use super::{BottomTab, Selection, View};
+use super::{BottomTab, Selection, View, theme};
 use eframe::egui::{self, AtomExt as _, RichText};
 
-/// Maximum width (px) of the model name inside a Messages sidebar tab so long names truncate with
-/// an ellipsis while keeping the trailing `(N)` count readable (~150 px total max tab width).
-const MAX_MSG_TAB_NAME_W: f32 = 115.0;
+/// Maximum width (px) of the model name inside an All-Models tab so long names truncate cleanly
+/// while keeping the trailing `(N)` count readable.
+const MAX_MSG_TAB_NAME_W: f32 = 120.0;
 
 /// Description of the model: rendered markdown with an Edit button; editing switches to a monospace
 /// text box with Done / Cancel. Returns true when the description changed (the caller commits it
@@ -17,17 +16,23 @@ const MAX_MSG_TAB_NAME_W: f32 = 115.0;
 pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<&'static str>) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label("Description");
+        ui.label(RichText::new("Description").strong());
         if d.desc_edit.is_none() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Edit").on_hover_text("Edit the description in markdown").clicked() {
+                if ui.small_button("Edit").on_hover_text("Edit the description in Markdown").clicked() {
                     d.desc_edit = Some(d.project.description.clone());
                 }
             });
         }
     });
     if let Some(text) = d.desc_edit.as_mut() {
-        ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(10).desired_width(f32::INFINITY).hint_text("markdown"));
+        ui.add(
+            egui::TextEdit::multiline(text)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .hint_text("Markdown…"),
+        );
         let (mut done, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             done = ui.button("Done").clicked();
@@ -44,7 +49,7 @@ pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<
             d.desc_edit = None;
         }
     } else if d.project.description.trim().is_empty() {
-        ui.label(RichText::new("No description. Use Edit to add one (markdown).").weak());
+        ui.label(RichText::new("No description yet. Use Edit to add one (Markdown).").weak());
     } else {
         let id = format!("model_desc_{}", d.id);
         match super::markdown::show(ui, &id, &d.project.description) {
@@ -66,228 +71,348 @@ pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<
     changed
 }
 
-/// Messages and model check of one model, as a collapsing section under the model info. `open` is
-/// the section state (the title bar's messages button sets it), `tab` the tab shown.
-pub(super) fn messages_section(ui: &mut egui::Ui, d: &mut Doc, tab: &mut BottomTab, open: &mut bool) {
+/// Compact summary row shown inside Model Info with quick links to open the bottom Diagnostics & Console drawer.
+pub(super) fn diagnostics_summary(ui: &mut egui::Ui, d: &Doc, tab: &mut BottomTab, drawer_open: &mut bool) {
+    let dark = ui.visuals().dark_mode;
     let nerr = d.issues.iter().filter(|i| i.error).count();
     let nwarn = d.issues.len() - nerr;
-    let title = format!("Messages and model check ({nerr} errors, {nwarn} warnings)");
-    let r = egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("model_msgs_section").open(Some(*open)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut *tab, BottomTab::Messages, "Messages");
-            ui.selectable_value(&mut *tab, BottomTab::Checks, "Model check");
-            if *tab == BottomTab::Messages {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("clear").clicked() {
-                        d.messages.clear();
-                    }
-                });
-            }
-        });
-        messages_body(ui, d, tab, 280.0);
+    let col = if nerr > 0 {
+        theme::error(dark)
+    } else if nwarn > 0 {
+        theme::warn(dark)
+    } else {
+        theme::success(dark)
+    };
+    let icon = if nerr > 0 {
+        ic::ERROR
+    } else if nwarn > 0 {
+        ic::WARNING
+    } else {
+        ic::CHECK
+    };
+    ui.horizontal_wrapped(|ui| {
+        icons::show(ui, icon, 14.0, col);
+        let status = if nerr == 0 && nwarn == 0 {
+            "No issues — ready to run".to_string()
+        } else {
+            format!("{nerr} error(s), {nwarn} warning(s)")
+        };
+        ui.label(RichText::new(status).color(col));
     });
-    if r.header_response.clicked() {
-        *open = !*open;
-    }
-}
-
-/// Scrolling list of the messages or of the model check issues, depending on `tab`.
-fn messages_body(ui: &mut egui::Ui, d: &mut Doc, tab: &BottomTab, max_height: f32) {
-    let stick = *tab == BottomTab::Messages;
-    egui::ScrollArea::vertical().id_salt("model_msgs").max_height(max_height).stick_to_bottom(stick).auto_shrink([false, true]).show(ui, |ui| match *tab {
-        BottomTab::Messages => {
-            if d.messages.is_empty() {
-                ui.label(RichText::new("no messages").weak());
-            }
-            let dark = ui.visuals().dark_mode;
-            for (err, m) in &d.messages {
-                if *err {
-                    ui.colored_label(super::theme::error(dark), m);
-                } else {
-                    ui.label(RichText::new(m).small());
-                }
-            }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button("Open Model Check")
+            .on_hover_text("Open the Diagnostics drawer on Model Check")
+            .clicked()
+        {
+            *tab = BottomTab::Checks;
+            *drawer_open = true;
         }
-        BottomTab::Checks => checks_list(ui, d),
+        if ui
+            .small_button(format!("Open Run Log ({})", d.messages.len()))
+            .on_hover_text("Open the Diagnostics drawer on Run Log")
+            .clicked()
+        {
+            *tab = BottomTab::Messages;
+            *drawer_open = true;
+        }
     });
 }
 
-/// Messages and model check as a side panel of their own (used where there is no model info, i.e.
-/// outside the model map). Returns true when it should be closed.
-pub(super) fn messages_side_panel(ui: &mut egui::Ui, d: &mut Doc, tab: &mut BottomTab) -> bool {
-    let mut close = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
-            if *tab == BottomTab::Messages && ui.small_button("clear").clicked() {
-                d.messages.clear();
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.selectable_value(&mut *tab, BottomTab::Messages, RichText::new("Messages").strong());
-                let nerr = d.issues.iter().filter(|i| i.error).count();
-                ui.selectable_value(&mut *tab, BottomTab::Checks, RichText::new(format!("Model check ({nerr} errors, {} warnings)", d.issues.len() - nerr)).strong());
-            });
-        });
-    });
-    ui.separator();
-    messages_body(ui, d, tab, f32::INFINITY);
-    close
+/// Selects and focuses the component or connection of `issue` on `doc`, opening Properties and
+/// switching to Model Map while keeping the bottom Diagnostics drawer open.
+fn focus_issue(doc: &mut Doc, comp: Option<u32>, conn: Option<usize>) {
+    let sel = comp.map(Selection::Comp).or(conn.map(Selection::Conn));
+    let focus_id = comp.or_else(|| conn.and_then(|ci| doc.project.connections.get(ci).map(|c| c.a.comp)));
+    if let Some(s) = sel {
+        doc.canvas.selected = Some(s);
+        doc.canvas.multi.clear();
+        doc.canvas.props_open = true;
+        doc.canvas.props_decided = true;
+        doc.view = View::Map;
+    }
+    if let Some(cid) = focus_id {
+        doc.canvas.focus_comp = Some(cid);
+        doc.canvas.focus_if_offscreen = false;
+    }
 }
 
 fn checks_list(ui: &mut egui::Ui, d: &mut Doc) {
     let dark = ui.visuals().dark_mode;
     if d.issues.is_empty() {
         ui.horizontal(|ui| {
-            let ok = super::theme::success(dark);
+            let ok = theme::success(dark);
             icons::show(ui, ic::CHECK, 15.0, ok);
-            ui.label(RichText::new("no issues: the model is ready to run").color(ok));
+            ui.label(RichText::new("No issues — the model is ready to run.").color(ok));
         });
+        return;
     }
-    let mut sel = None;
+    let mut target: Option<(Option<u32>, Option<usize>)> = None;
     for i in &d.issues {
-        let col = if i.error { super::theme::error(dark) } else { super::theme::warn(dark) };
-        let r = ui.selectable_label(false, (icons::atom_colored(if i.error { ic::ERROR } else { ic::WARNING }, 14.0, col), RichText::new(i.text(&d.project)).color(col)));
+        let col = if i.error { theme::error(dark) } else { theme::warn(dark) };
+        let icon = if i.error { ic::ERROR } else { ic::WARNING };
+        let r = ui
+            .selectable_label(false, (icons::atom_colored(icon, 14.0, col), RichText::new(i.text(&d.project)).color(col)))
+            .on_hover_text("Click to select, inspect in Properties, and center on the Model Map");
         if r.clicked() {
-            sel = i.comp.map(Selection::Comp).or(i.conn.map(Selection::Conn));
+            target = Some((i.comp, i.conn));
         }
     }
-    if let Some(s) = sel {
-        // selecting the culprit shows its properties in the side panel
-        d.canvas.selected = Some(s);
-        d.canvas.props_open = true;
-        d.view = View::Map;
+    if let Some((comp, conn)) = target {
+        focus_issue(d, comp, conn);
     }
 }
 
-/// Global messages sidebar: a tab "All" with the messages and model check summary of every open
-/// model, newest last, so notices of models in other tabs are not missed, then one tab per model
-/// that has messages or model check issues. Returns the tab index to switch to and whether the
-/// sidebar should be closed.
-pub(super) fn global_panel(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> (Option<usize>, bool) {
-    let mut goto = None;
-    let mut close = false;
+/// Persistent collapsible bottom Diagnostics & Console drawer consolidating Model Check, Run Log,
+/// and All Models messages. Never competes with the right Properties panel and stays open when
+/// clicking errors to inspect components.
+///
+/// Returns `(tab_to_switch_to, should_close)`.
+pub(super) fn bottom_drawer(
+    ui: &mut egui::Ui,
+    docs: &mut [Doc],
+    active: usize,
+    tab: &mut BottomTab,
+) -> (Option<usize>, bool) {
     let dark = ui.visuals().dark_mode;
-    // models with something to show, alphabetical by name so the order does not change with the tab order
-    let mut order: Vec<usize> = (0..docs.len()).filter(|&i| !docs[i].messages.is_empty() || !docs[i].issues.is_empty()).collect();
-    order.sort_by_key(|&i| docs[i].project.name.to_lowercase());
-    let name_of = |d: &Doc| if d.project.name.trim().is_empty() { "Untitled".to_string() } else { d.project.name.clone() };
-    // selected tab: a model id, or None for "All" (also when that model has nothing to show any more)
-    let tab_id = egui::Id::unique("omp_global_msgs_tab");
-    let mut sel: Option<u64> = ui.ctx().data(|m| m.get_temp::<Option<u64>>(tab_id)).flatten();
-    if sel.is_some_and(|id| !order.iter().any(|&i| docs[i].id == id)) {
-        sel = None;
-    }
-    let sel_idx = sel.and_then(|id| docs.iter().position(|d| d.id == id));
-    ui.horizontal(|ui| {
+    let mut goto: Option<usize> = None;
+    let mut close = false;
+
+    let (nerr, nwarn, nmsg) = {
+        let d = &docs[active];
+        let e = d.issues.iter().filter(|i| i.error).count();
+        (e, d.issues.len() - e, d.messages.len())
+    };
+    let total_all_issues: usize = docs.iter().map(|d| d.issues.iter().filter(|i| i.error).count()).sum();
+    let total_all_msgs: usize = docs.iter().map(|d| d.messages.len()).sum();
+
+    // Header bar (wraps cleanly on narrow windows)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let chk_col = if nerr > 0 {
+            theme::error(dark)
+        } else if nwarn > 0 {
+            theme::warn(dark)
+        } else {
+            ui.visuals().text_color()
+        };
+        let chk_icon = if nerr > 0 { ic::ERROR } else if nwarn > 0 { ic::WARNING } else { ic::CHECK };
+        let chk_lbl = format!("Model Check ({nerr} errors, {nwarn} warnings)");
+        if ui
+            .selectable_label(*tab == BottomTab::Checks, (icons::atom_colored(chk_icon, 14.0, chk_col), RichText::new(chk_lbl).strong().color(chk_col)))
+            .clicked()
+        {
+            *tab = BottomTab::Checks;
+        }
+        let log_lbl = if nmsg > 0 { format!("Run Log ({nmsg})") } else { "Run Log".to_string() };
+        if ui
+            .selectable_label(*tab == BottomTab::Messages, (icons::atom_sized(super::icons::views::LOG, 14.0), RichText::new(log_lbl).strong()))
+            .clicked()
+        {
+            *tab = BottomTab::Messages;
+        }
+        let all_lbl = if total_all_issues > 0 {
+            format!("All Models ({total_all_issues} err · {total_all_msgs})")
+        } else if total_all_msgs > 0 {
+            format!("All Models ({total_all_msgs})")
+        } else {
+            "All Models".to_string()
+        };
+        let all_col = if total_all_issues > 0 { theme::error(dark) } else { ui.visuals().text_color() };
+        if ui
+            .selectable_label(*tab == BottomTab::AllModels, (icons::atom_colored(ic::CASES, 14.0, all_col), RichText::new(all_lbl).strong().color(all_col)))
+            .on_hover_text("Run logs and model checks across every open model tab")
+            .clicked()
+        {
+            *tab = BottomTab::AllModels;
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
-            match sel_idx {
-                Some(i) => {
-                    if ui.small_button("clear").on_hover_text("Clear the messages of this model").clicked() {
-                        docs[i].messages.clear();
+            close = icons::tool_button(ui, ic::CLOSE, 14.0, "Hide Diagnostics & Console drawer").clicked();
+            match *tab {
+                BottomTab::Messages => {
+                    if ui.small_button("Clear").on_hover_text("Clear run log of this model").clicked() {
+                        docs[active].messages.clear();
                     }
                 }
-                None => {
-                    if ui.small_button("clear all").on_hover_text("Clear the messages of every model").clicked() {
+                BottomTab::AllModels => {
+                    if ui.small_button("Clear all").on_hover_text("Clear messages of every open model").clicked() {
                         for d in docs.iter_mut() {
                             d.messages.clear();
                         }
                     }
                 }
+                BottomTab::Checks => {}
             }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new("Messages").strong()).truncate());
+        });
+    });
+    ui.separator();
+
+    match *tab {
+        BottomTab::Checks => {
+            egui::ScrollArea::vertical()
+                .id_salt("drawer_checks_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    checks_list(ui, &mut docs[active]);
+                });
+        }
+        BottomTab::Messages => {
+            let d = &docs[active];
+            egui::ScrollArea::vertical()
+                .id_salt("drawer_msgs_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if d.messages.is_empty() {
+                        ui.label(RichText::new("No messages").weak());
+                    }
+                    for (err, m) in &d.messages {
+                        if *err {
+                            ui.horizontal_top(|ui| {
+                                icons::show(ui, ic::ERROR, 13.0, theme::error(dark));
+                                ui.add(egui::Label::new(RichText::new(m).color(theme::error(dark))).wrap());
+                            });
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(m).small()).wrap());
+                        }
+                    }
+                });
+        }
+        BottomTab::AllModels => {
+            goto = all_models_body(ui, docs, active);
+        }
+    }
+
+    (goto, close)
+}
+
+fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option<usize> {
+    let dark = ui.visuals().dark_mode;
+    let mut goto = None;
+    let mut focus_target: Option<(usize, Option<u32>, Option<usize>)> = None;
+
+    let mut order: Vec<usize> = (0..docs.len())
+        .filter(|&i| !docs[i].messages.is_empty() || !docs[i].issues.is_empty())
+        .collect();
+    order.sort_by_key(|&i| docs[i].project.name.to_lowercase());
+    let name_of = |d: &Doc| if d.project.name.trim().is_empty() { "Untitled".to_string() } else { d.project.name.clone() };
+
+    let tab_id = egui::Id::unique("omp_global_msgs_tab");
+    let mut sel: Option<u64> = ui.ctx().data(|m| m.get_temp::<Option<u64>>(tab_id)).flatten();
+    if sel.is_some_and(|id| !order.iter().any(|&i| docs[i].id == id)) {
+        sel = None;
+    }
+
+    // Per-model filter strip
+    egui::ScrollArea::horizontal()
+        .id_salt("global_msgs_tabs")
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if ui.selectable_label(sel.is_none(), RichText::new("All").strong()).on_hover_text("Diagnostics and logs of every open model").clicked() {
+                    sel = None;
+                }
+                for &i in &order {
+                    let d = &docs[i];
+                    let name = name_of(d);
+                    let nerr = d.messages.iter().filter(|m| m.0).count() + d.issues.iter().filter(|x| x.error).count();
+                    let style = |s: String| {
+                        let mut t = RichText::new(s);
+                        if nerr > 0 {
+                            t = t.color(theme::error(dark));
+                        }
+                        if i == active {
+                            t = t.strong();
+                        }
+                        t
+                    };
+                    let tip = format!(
+                        "Messages and model check of '{name}'{}",
+                        if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() }
+                    );
+                    let label = (style(name).atom_max_width(MAX_MSG_TAB_NAME_W), style(format!("({})", d.messages.len() + d.issues.len())));
+                    if ui.add(egui::Button::selectable(sel == Some(d.id), label).gap(3.0)).on_hover_text(tip).clicked() {
+                        sel = Some(d.id);
+                    }
+                }
             });
         });
-    });
-    // one tab per model producing messages
-    egui::ScrollArea::horizontal().id_salt("global_msgs_tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.selectable_label(sel.is_none(), RichText::new("All").strong()).on_hover_text("Messages of every open model").clicked() {
-                sel = None;
-            }
-            for &i in &order {
-                let d = &docs[i];
-                let name = name_of(d);
-                let nerr = d.messages.iter().filter(|m| m.0).count() + d.issues.iter().filter(|x| x.error).count();
-                let style = |s: String| {
-                    let mut t = RichText::new(s);
-                    if nerr > 0 {
-                        t = t.color(super::theme::error(dark));
-                    }
-                    if i == active {
-                        t = t.strong();
-                    }
-                    t
-                };
-                let tip = format!("Messages and model check of '{name}'{}", if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() });
-                let label = (style(name).atom_max_width(MAX_MSG_TAB_NAME_W), style(format!("({})", d.messages.len())));
-                if ui.add(egui::Button::selectable(sel == Some(d.id), label).gap(3.0)).on_hover_text(tip).clicked() {
-                    sel = Some(d.id);
-                }
-            }
-        });
-    });
     ui.ctx().data_mut(|m| m.insert_temp(tab_id, sel));
-    ui.separator();
+    ui.add_space(2.0);
+
     let sel_idx = sel.and_then(|id| docs.iter().position(|d| d.id == id));
-    egui::ScrollArea::vertical().id_salt(("global_msgs", sel)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        let shown: Vec<usize> = match sel_idx {
-            Some(i) => vec![i],
-            None => order.clone(),
-        };
-        for i in shown {
-            let d = &docs[i];
-            let nerr = d.issues.iter().filter(|x| x.error).count();
-            let nwarn = d.issues.len() - nerr;
-            ui.horizontal(|ui| {
-                if sel_idx.is_some() {
-                    if i != active && ui.small_button("Switch to this model").clicked() {
+    egui::ScrollArea::vertical()
+        .id_salt(("global_msgs", sel))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            let shown: Vec<usize> = match sel_idx {
+                Some(i) => vec![i],
+                None => order.clone(),
+            };
+            for i in shown {
+                let d = &docs[i];
+                let nerr = d.issues.iter().filter(|x| x.error).count();
+                let nwarn = d.issues.len() - nerr;
+                ui.horizontal_wrapped(|ui| {
+                    if sel_idx.is_some() {
+                        if i != active && ui.small_button("Switch to this model").clicked() {
+                            goto = Some(i);
+                        }
+                    } else if ui
+                        .selectable_label(i == active, RichText::new(name_of(d)).strong())
+                        .on_hover_text("Switch to this model")
+                        .clicked()
+                    {
                         goto = Some(i);
                     }
-                } else if ui.selectable_label(i == active, RichText::new(name_of(d)).strong()).on_hover_text("Switch to this model").clicked() {
-                    goto = Some(i);
-                }
-                if nerr + nwarn > 0 {
-                    let col = if nerr > 0 { super::theme::error(dark) } else { super::theme::warn(dark) };
-                    ui.label(RichText::new(format!("{nerr} errors, {nwarn} warnings")).small().color(col));
-                }
-            });
-            // a model's own tab also lists its model check issues
-            if sel_idx.is_some() {
+                    if nerr + nwarn > 0 {
+                        let col = if nerr > 0 { theme::error(dark) } else { theme::warn(dark) };
+                        ui.label(RichText::new(format!("{nerr} error(s), {nwarn} warning(s)")).small().color(col));
+                    }
+                });
+                // Clickable model check issues (work in both "All" and single-model tabs!)
                 for x in &d.issues {
-                    let col = if x.error { super::theme::error(dark) } else { super::theme::warn(dark) };
-                    ui.horizontal_wrapped(|ui| {
-                        icons::show(ui, if x.error { ic::ERROR } else { ic::WARNING }, 13.0, col);
-                        ui.label(RichText::new(x.text(&d.project)).small().color(col));
-                    });
+                    let col = if x.error { theme::error(dark) } else { theme::warn(dark) };
+                    let icon = if x.error { ic::ERROR } else { ic::WARNING };
+                    let r = ui
+                        .selectable_label(false, (icons::atom_colored(icon, 13.0, col), RichText::new(x.text(&d.project)).small().color(col)))
+                        .on_hover_text("Click to switch to this model, select component, open Properties, and center on map");
+                    if r.clicked() {
+                        focus_target = Some((i, x.comp, x.conn));
+                    }
                 }
-                if !d.issues.is_empty() {
+                if !d.issues.is_empty() && !d.messages.is_empty() {
+                    ui.add_space(2.0);
+                }
+                if d.messages.is_empty() && d.issues.is_empty() {
+                    ui.label(RichText::new("No messages").weak());
+                }
+                for (err, m) in &d.messages {
+                    if *err {
+                        ui.add(egui::Label::new(RichText::new(m).color(theme::error(dark))).wrap());
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(m).small()).wrap());
+                    }
+                }
+                if sel_idx.is_none() {
+                    ui.add_space(6.0);
                     ui.separator();
                 }
             }
-            if d.messages.is_empty() {
-                ui.label(RichText::new("no messages").weak());
+            if order.is_empty() {
+                ui.label(RichText::new("No messages or model check issues in any open model.").weak());
             }
-            for (err, m) in &d.messages {
-                if *err {
-                    ui.colored_label(super::theme::error(dark), m);
-                } else {
-                    ui.label(RichText::new(m).small());
-                }
-            }
-            if sel_idx.is_none() {
-                ui.add_space(6.0);
-                ui.separator();
-            }
-        }
-        if order.is_empty() {
-            ui.label(RichText::new("no messages in any open model").weak());
-        }
-    });
-    (goto, close)
+        });
+
+    if let Some((idx, comp, conn)) = focus_target {
+        goto = Some(idx);
+        focus_issue(&mut docs[idx], comp, conn);
+    }
+    goto
 }
 
 /// Opening files dropped from the system file manager.
@@ -315,7 +440,7 @@ impl super::OmpApp {
                     let d = &mut self.docs[self.active];
                     if super::geom_editor::import_geometry_file(&mut d.project, &mut d.geom_editor, &path) {
                         d.touch();
-                        d.messages.push((false, format!("imported geometry '{}'", path.display())));
+                        d.messages.push((false, format!("Imported geometry '{}'", path.display())));
                         self.show_geom_editor = true;
                     }
                 }
@@ -323,7 +448,7 @@ impl super::OmpApp {
                 _ if self.assistant.open => {}
                 _ => {
                     let d = &mut self.docs[self.active];
-                    d.messages.push((true, format!("cannot open '{}': unsupported file type", path.display())));
+                    d.messages.push((true, format!("Cannot open '{}': unsupported file type", path.display())));
                 }
             }
         }

@@ -15,15 +15,17 @@
 //! (shaded, labeled and pickable like the Chrono bodies): their poses are appended to the snapshot.
 
 use super::cfd_view::{self, Lines, Overlay};
+use super::icons::{self, ui as ui_icons};
 use super::render_panel::{self, MediaInput, VolumeUi};
+use super::theme;
 use super::view3d::{BodyPaint, LiquidSurfaceSet, NodeValues};
-use super::viewkit::{fmt2, FieldVis};
+use super::viewkit::{fmt2, FieldVis, Severity, UnitSel};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::{Anchor, Visual};
 use omp::cfd::scene::{box_edges, box_rgba, disk_lines, disk_rgba, disk_rim, disk_rim_rgba, hub_surf, obj_rgb};
-use omp::cfd::viz::{DomainViz, ExtraMeta, FieldFrame, LiquidAppearance, ObjKind, VolFrame};
+use omp::cfd::viz::{DomainViz, ExtraMeta, FieldFrame, LiquidAppearance, ObjKind, QField, VolFrame};
 use omp::render::export::VolumeChoice;
-use omp::render::volume::{self, CfdQuantity, TfShape, VolumeGrid};
+use omp::render::volume::{self, CfdQuantity, TfShape};
 use omp::run::{CaseResult, Snapshot};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -108,8 +110,14 @@ impl VField {
             _ => true,
         }
     }
-    fn label(self, extras: &[ExtraMeta]) -> String {
-        format!("{} [{}]", self.name(extras), self.unit(extras))
+    fn label_ui(self, ctx: &egui::Context, extras: &[ExtraMeta]) -> String {
+        let u = self.unit(extras);
+        if u.is_empty() || u == "-" {
+            self.name(extras)
+        } else {
+            let us = UnitSel::get(ctx, &u);
+            format!("{} [{}]", self.name(extras), us.shown)
+        }
     }
 }
 
@@ -1048,7 +1056,47 @@ type CmProbe = [[u8; 4]; 3];
 type IsoColKey = ((usize, usize, VField, u32), Option<VField>, (u32, u32), CmProbe);
 type LiquidMeshKey = (usize, usize, usize, LiquidAppearance, u32);
 type LiquidColKey = (LiquidMeshKey, VField, (u32, u32), CmProbe);
+type SphSphereKey = (usize, usize, SphVizMode, bool, LiquidAppearance, Option<VField>, (u32, u32), u32, u32, u32, CmProbe);
 type StreamSegKey = ((usize, usize, usize, Seed), Option<VField>, (u32, u32), [u8; 4], CmProbe);
+
+/// Reference-counted liquid mesh buffers shared between raster (`LiquidSurfaceSet`) and path-traced (`SceneMedia`)
+/// paths so frozen frames avoid megabyte deep clones on repaint.
+struct CachedLiquidMesh {
+    verts: Arc<Vec<[f64; 3]>>,
+    tris: Arc<Vec<[u32; 3]>>,
+    normals: Arc<Vec<[f32; 3]>>,
+    foam: Arc<Vec<f32>>,
+    speed: Arc<Vec<f32>>,
+    style: LiquidAppearance,
+    max_tris: usize,
+    rev: u64,
+}
+
+impl CachedLiquidMesh {
+    fn from_mesh(m: volume::LiquidMesh, max_tris: usize, rev: u64) -> Self {
+        Self {
+            verts: Arc::new(m.verts),
+            tris: Arc::new(m.tris),
+            normals: Arc::new(m.normals),
+            foam: Arc::new(m.foam),
+            speed: Arc::new(m.speed),
+            style: m.style,
+            max_tris,
+            rev,
+        }
+    }
+
+    fn to_liquid_mesh(&self) -> volume::LiquidMesh {
+        volume::LiquidMesh {
+            verts: (*self.verts).clone(),
+            normals: (*self.normals).clone(),
+            tris: (*self.tris).clone(),
+            foam: (*self.foam).clone(),
+            speed: (*self.speed).clone(),
+            style: self.style,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Cache {
@@ -1075,9 +1123,17 @@ struct Cache {
     /// isosurface vertex colors by (isosurface key, coloring quantity, its range bits, colormap probe)
     iso_cols: HashMap<IsoColKey, Rc<Vec<Color32>>>,
     /// smooth free-surface liquid meshes by (domain, frame, smooth iters, appearance style, SPH surface res)
-    liquids: HashMap<LiquidMeshKey, Rc<volume::LiquidMesh>>,
+    liquids: HashMap<LiquidMeshKey, Arc<CachedLiquidMesh>>,
     /// field-colored liquid vertex tints by (liquid mesh key, coloring quantity, its range bits, colormap probe)
-    liquid_cols: HashMap<LiquidColKey, Rc<Vec<Color32>>>,
+    liquid_cols: HashMap<LiquidColKey, Arc<Vec<Color32>>>,
+    /// shared empty color buffer so uncolored liquid meshes keep a stable Arc pointer
+    empty_cols: Arc<Vec<Color32>>,
+    /// monotonic revision counter for newly built liquid meshes
+    next_liquid_rev: u64,
+    /// cached SPH droplet sphere batches (zero-clone & zero-rescan on frozen frames)
+    sph_spheres: HashMap<SphSphereKey, Arc<Vec<([f64; 3], f32, Color32)>>>,
+    /// cached per-domain SPH particle scalar ranges by (domain, frame, field)
+    sph_part_ranges: HashMap<(usize, usize, VField), Option<(f32, f32)>>,
     /// colored segments of the 3D streamlines by (streamline key, coloring quantity, its range bits, plain color, colormap probe)
     stream_segs: HashMap<StreamSegKey, Rc<Vec<([f64; 3], [f64; 3], Color32)>>>,
     /// tracer particles by domain
@@ -1092,11 +1148,28 @@ pub struct Cfd3d {
     extras: Vec<ExtraMeta>,
     /// slice row being edited: spread n slices along an axis
     spread: (usize, SliceAxis, VField),
+    /// popped-out resizable 3D CFD Inspector window
+    inspector_open: bool,
+    /// whether the 3D view used Enhanced / Path traced preset on the last frame
+    last_live_on: bool,
+    /// cached user unit selections refreshed from `egui::Context` in `tree()`
+    units: HashMap<String, UnitSel>,
+    /// last computed `(min, max)` per active field (for physical readouts on 0..1 sliders)
+    last_ranges: HashMap<VField, (f32, f32)>,
 }
 
 impl Default for Cfd3d {
     fn default() -> Self {
-        Cfd3d { cfg: Cfg::default(), cache: Cache::default(), extras: vec![], spread: (3, SliceAxis::X, VField::Speed) }
+        Cfd3d {
+            cfg: Cfg::default(),
+            cache: Cache::default(),
+            extras: vec![],
+            spread: (3, SliceAxis::X, VField::Speed),
+            inspector_open: false,
+            last_live_on: false,
+            units: HashMap::new(),
+            last_ranges: HashMap::new(),
+        }
     }
 }
 
@@ -1113,6 +1186,8 @@ pub struct Frame {
     pub dots: Vec<([f64; 3], Color32, f32)>,
     /// spheres of a physical size (Lagrangian particles): center, radius [m], color
     pub spheres: Vec<([f64; 3], f32, Color32)>,
+    /// shared cached batches of physical-size spheres (SPH droplets)
+    pub sphere_batches: Vec<Arc<Vec<([f64; 3], f32, Color32)>>>,
     /// first legend, further legends
     pub legend: Option<(String, f32, f32)>,
     pub legends: Vec<(String, f32, f32)>,
@@ -1234,17 +1309,19 @@ fn tf_shape(q: &CfdQuantity, d: &DomainViz) -> TfShape {
 }
 
 fn combo_live_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz], extras: &[ExtraMeta]) {
-    egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(120.0).show_ui(ui, |ui| {
+    let ctx = ui.ctx().clone();
+    egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(114.0).show_ui(ui, |ui| {
         for f in live_fields(extras) {
             if ds.iter().any(|d| d.dim3 && has_volume(d) && f.available(d, extras)) {
-                ui.selectable_value(v, f, f.label(extras));
+                ui.selectable_value(v, f, f.label_ui(&ctx, extras));
             }
         }
     });
 }
 
 fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz], extras: &[ExtraMeta]) {
-    egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(120.0).show_ui(ui, |ui| {
+    let ctx = ui.ctx().clone();
+    egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(108.0).show_ui(ui, |ui| {
         let mut group = String::new();
         for f in VField::fields(extras) {
             if ds.iter().any(|d| f.available(d, extras)) {
@@ -1254,20 +1331,29 @@ fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v:
                     && m.group != group
                 {
                     group = m.group.clone();
-                    ui.label(RichText::new(&group).small().strong());
+                    ui.label(RichText::new(&group).size(theme::FONT_MIN).strong());
                 }
-                ui.selectable_value(v, f, f.label(extras));
+                ui.selectable_value(v, f, f.label_ui(&ctx, extras));
             }
         }
     });
 }
 
 fn combo_opt_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut Option<VField>, ds: &[DomainViz], extras: &[ExtraMeta], none: &str) {
-    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name(extras)).unwrap_or_else(|| none.to_string())).width(120.0).show_ui(ui, |ui| {
+    let ctx = ui.ctx().clone();
+    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name(extras)).unwrap_or_else(|| none.to_string())).width(114.0).show_ui(ui, |ui| {
         ui.selectable_value(v, None, none);
+        let mut group = String::new();
         for f in VField::fields(extras) {
             if ds.iter().any(|d| f.available(d, extras)) {
-                ui.selectable_value(v, Some(f), f.label(extras));
+                if let VField::Extra(i) = f
+                    && let Some(m) = extras.get(i as usize)
+                    && m.group != group
+                {
+                    group = m.group.clone();
+                    ui.label(RichText::new(&group).size(theme::FONT_MIN).strong());
+                }
+                ui.selectable_value(v, Some(f), f.label_ui(&ctx, extras));
             }
         }
     });
@@ -1277,6 +1363,41 @@ impl Cfd3d {
     pub fn reset(&mut self) {
         self.cache = Cache::default();
         self.extras.clear();
+        self.last_ranges.clear();
+    }
+
+    fn sync_units(&mut self, ctx: &egui::Context) {
+        for &u in &["m", "m/s", "Pa", "1/s", "1/s²", "K"] {
+            self.units.insert(u.into(), UnitSel::get(ctx, u));
+        }
+        for m in &self.extras {
+            if !m.unit.is_empty() && m.unit != "-" && !self.units.contains_key(&m.unit) {
+                self.units.insert(m.unit.clone(), UnitSel::get(ctx, &m.unit));
+            }
+        }
+    }
+
+    fn unit_sel(&self, native: &str) -> UnitSel {
+        self.units.get(native).cloned().unwrap_or_else(|| UnitSel::none(native))
+    }
+
+    fn legend_entry(&self, name: &str, native_unit: &str, lo: f32, hi: f32) -> (String, f32, f32) {
+        if native_unit.is_empty() || native_unit == "-" {
+            return (name.to_string(), lo, hi);
+        }
+        let u = self.unit_sel(native_unit);
+        let lo_u = u.v(lo as f64) as f32;
+        let hi_u = u.v(hi as f64) as f32;
+        let title = if u.shown.is_empty() || u.shown == "-" {
+            name.to_string()
+        } else {
+            format!("{name} [{}]", u.shown)
+        };
+        (title, lo_u, hi_u)
+    }
+
+    fn field_range_hint(&self, f: VField) -> Option<(f32, f32)> {
+        self.last_ranges.get(&f).copied().or_else(|| self.cache.ranges.get(&f).copied())
     }
 
     /// Tree section of the Animation tab.
@@ -1286,43 +1407,122 @@ impl Cfd3d {
         }
         let ds = domains(r);
         self.extras = collect_extras(ds);
-        let extras = &self.extras;
+        self.sync_units(ui.ctx());
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("CFD domains").strong())
+            .id_salt("anim_sec_cfd3d")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    icons::tool_button(
+                        ui,
+                        ui_icons::HELP,
+                        14.0,
+                        "Hover over any flow slice or colored body surface in the 3D view to read local coordinates, velocity, pressure and scalar values.\n\nExpand Slices, Volume, Flow lines or Liquid surface below, or pop out the 3D CFD Inspector for a wider resizable panel.",
+                    );
+                    if !self.inspector_open {
+                        if ui
+                            .add(icons::button(ui_icons::POP_OUT, "Pop out…"))
+                            .on_hover_text("Open 3D CFD Inspector in a resizable floating window")
+                            .clicked()
+                        {
+                            self.inspector_open = true;
+                        }
+                    } else if ui.button("Dock").on_hover_text("Dock the 3D CFD Inspector back into the sidebar").clicked() {
+                        self.inspector_open = false;
+                    }
+                });
+                if self.inspector_open {
+                    ui.label(RichText::new("3D CFD Inspector is open in a floating window.").size(theme::FONT_MIN).weak());
+                } else {
+                    self.inspector_body(ui, r);
+                }
+            });
+        if self.inspector_open {
+            let mut open = self.inspector_open;
+            let ctx = ui.ctx().clone();
+            egui::Window::new("3D CFD Inspector")
+                .id(egui::Id::unique("cfd3d_inspector_win"))
+                .open(&mut open)
+                .resizable(true)
+                .default_size([360.0, 560.0])
+                .min_width(280.0)
+                .min_height(240.0)
+                .show(&ctx, |ui| {
+                    egui::ScrollArea::vertical().id_salt("cfd3d_inspector_scroll").show(ui, |ui| {
+                        self.inspector_body(ui, r);
+                    });
+                });
+            self.inspector_open = open;
+        }
+    }
+
+    fn inspector_body(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        let ds = domains(r);
+        let extras = self.extras.clone();
+        let extras = &extras;
         let any_vol = ds.iter().any(has_volume);
         let any3 = ds.iter().any(|d| d.dim3);
         let any_liquid = ds.iter().any(is_liquid_domain);
         let any_sph = ds.iter().any(is_sph_domain);
+        let all_liquid = !ds.is_empty() && ds.iter().all(is_liquid_domain);
         let any_non_liq_parts = ds.iter().any(|d| {
             d.part_sets.iter().any(|p| !p.is_liquid)
                 || (!is_sph_domain(d) && d.frames.iter().any(|f| !f.particles.is_empty()))
         });
+        let u_m = UnitSel::get(ui.ctx(), "m");
+        let first_3d_box: Option<([f64; 3], [f64; 3])> = ds
+            .iter()
+            .find(|d| d.dim3 && d.size[0] > 0.0 && !d.frames.is_empty())
+            .map(|d| (d.frames[0].lo(d.axes), d.size));
+        let vol_rg = self.field_range_hint(self.cfg.vol_field);
+        let live_on = self.last_live_on;
         let c = &mut self.cfg;
-        ui.separator();
-        ui.label(RichText::new("CFD domains").strong());
+        // ---- top Display section (shared across all 3D CFD visuals)
         ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
         if ds.iter().any(|d| !d.subdomains.is_empty()) {
             ui.checkbox(&mut c.subdomains, "sub-domain partitions").on_hover_text("Wireframe bounding boxes of the multi-GPU / intra-GPU sub-domains");
         }
+        ui.checkbox(&mut c.fixed, "one color scale for the whole run")
+            .on_hover_text("Share one run-wide color scale across Slices, Volume, Flow lines and Body surfaces; off rescales per frame");
         c.vis.controls(ui, "volume field and body surfaces", true);
+        if ds.iter().any(|d| d.shapes.iter().any(|s| s.kind != ObjKind::Disk)) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Body surfaces");
+                combo_opt_field(ui, "cfd3d_surf", &mut c.surf_field, ds, extras, "own colors");
+            })
+            .response
+            .on_hover_text(
+                "Color the immersed bodies, resolved rotors and coupled flexible FE parts by a quantity of the fluid on their \
+                 surface: the flow half a volume-output block off the wall (velocities: the flow next to the wall). Needs the \
+                 volume output of 3D domains ('vol_cells'); the pressure on flexible parts of the detailed coupling is the \
+                 pressure the fluid exerts on them (shells: the difference across them).",
+            );
+            if c.surf_field.is_some() && ds.iter().any(|d| d.dim3 && !has_volume(d)) {
+                ui.label(RichText::new("Bodies in 3D domains without volume output ('vol_cells') keep their colors").size(theme::FONT_MIN).weak());
+            }
+        }
         if any_liquid {
             let auto_style = ds.iter().find(|d| is_liquid_domain(d)).map(|d| d.liquid_style).unwrap_or_default();
-            egui::CollapsingHeader::new(RichText::new("Liquid surface").strong()).id_salt("cfd3d_liquid").default_open(true).show(ui, |ui| {
+            let liq_title = if c.liquid_show { "Liquid surface (on)" } else { "Liquid surface" };
+            egui::CollapsingHeader::new(RichText::new(liq_title).strong()).id_salt("cfd3d_liquid").default_open(all_liquid).show(ui, |ui| {
                 ui.checkbox(&mut c.liquid_show, "show liquid surface")
                     .on_hover_text("Render smooth translucent free-surface liquids (VOF & SPH) with Fresnel reflections, specular highlights and crest foam");
                 if c.liquid_show {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Appearance");
                         let cur_label = match c.liquid_preset {
                             None => format!("Auto ({})", auto_style.label()),
                             Some(s) => s.label().to_string(),
                         };
-                        egui::ComboBox::from_id_salt("cfd3d_liq_style").selected_text(cur_label).width(155.0).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("cfd3d_liq_style").selected_text(cur_label).width(135.0).show_ui(ui, |ui| {
                             ui.selectable_value(&mut c.liquid_preset, None, format!("Auto ({})", auto_style.label()));
                             for &st in &LiquidAppearance::ALL {
                                 ui.selectable_value(&mut c.liquid_preset, Some(st), st.label());
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Color by");
                         combo_opt_field(ui, "cfd3d_liq_col", &mut c.liquid_color_by, ds, extras, "Realistic optical");
                     })
@@ -1333,10 +1533,11 @@ impl Cfd3d {
                         .on_hover_text("Volume-preserving Taubin smoothing iterations on the free-surface mesh");
                     ui.add(egui::Slider::new(&mut c.liquid_foam, 0.0..=1.0).text("crest foam").max_decimals(2))
                         .on_hover_text("Whitewater foam intensity on high-curvature wave crests and fast splash regions");
+                    render_panel::liquid_absorption_ui(ui, &mut c.volume.liquid_absorption);
                     if any_sph {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("SPH display");
-                            egui::ComboBox::from_id_salt("cfd3d_sph_mode").selected_text(c.sph_mode.label()).width(155.0).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("cfd3d_sph_mode").selected_text(c.sph_mode.label()).width(135.0).show_ui(ui, |ui| {
                                 for &m in &SphVizMode::ALL {
                                     ui.selectable_value(&mut c.sph_mode, m, m.label());
                                 }
@@ -1354,9 +1555,9 @@ impl Cfd3d {
                             .find(|&&(v, _)| v == c.sph_surface_res)
                             .map(|&(_, s)| s.to_string())
                             .unwrap_or_else(|| format!("Custom ({})", c.sph_surface_res));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Surface detail");
-                            egui::ComboBox::from_id_salt("cfd3d_sph_surface_res").selected_text(res_label).width(155.0).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("cfd3d_sph_surface_res").selected_text(res_label).width(135.0).show_ui(ui, |ui| {
                                 for &(val, lbl) in &SPH_RES_PRESETS {
                                     ui.selectable_value(&mut c.sph_surface_res, val, lbl);
                                 }
@@ -1377,87 +1578,87 @@ impl Cfd3d {
                 }
             });
         }
-        if ds.iter().any(|d| d.shapes.iter().any(|s| s.kind != ObjKind::Disk)) {
-            ui.horizontal(|ui| {
-                ui.label("Body surfaces");
-                combo_opt_field(ui, "cfd3d_surf", &mut c.surf_field, ds, extras, "own colors");
-            })
-            .response
-            .on_hover_text(
-                "Color the immersed bodies, resolved rotors and coupled flexible FE parts by a quantity of the fluid on their \
-                 surface: the flow half a volume-output block off the wall (velocities: the flow next to the wall). Needs the \
-                 volume output of 3D domains ('vol_cells'); the pressure on flexible parts of the detailed coupling is the \
-                 pressure the fluid exerts on them (shells: the difference across them).",
-            );
-            if c.surf_field.is_some() && ds.iter().any(|d| d.dim3 && !has_volume(d)) {
-                ui.label(RichText::new("Bodies in 3D domains without volume output ('vol_cells') keep their colors").small().weak());
-            }
-        }
         // slices
-        egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", c.slices.iter().filter(|s| s.on).count())).strong()).id_salt("cfd3d_slices").default_open(true).show(ui, |ui| {
-            let mut remove = None;
-            for (i, s) in c.slices.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.on, "");
-                    egui::ComboBox::from_id_salt(("cfd3d_sax", i)).selected_text(s.axis.name()).width(92.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.axis, SliceAxis::Plane, "output plane").on_hover_text("The stored output plane of the domain at full resolution (2D: the lattice)");
-                        if any3 {
+        egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", c.slices.iter().filter(|s| s.on).count())).strong())
+            .id_salt("cfd3d_slices")
+            .default_open(!all_liquid)
+            .show(ui, |ui| {
+                let mut remove = None;
+                for (i, s) in c.slices.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut s.on, "");
+                        egui::ComboBox::from_id_salt(("cfd3d_sax", i)).selected_text(s.axis.name()).width(84.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.axis, SliceAxis::Plane, "output plane").on_hover_text("The stored output plane of the domain at full resolution (2D: the lattice)");
+                            if any3 {
+                                for a in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
+                                    ui.selectable_value(&mut s.axis, a, format!("{} = const", a.name()));
+                                }
+                            }
+                        });
+                        combo_field(ui, ("cfd3d_sf", i), &mut s.field, ds, extras);
+                        if ui.small_button("✕").on_hover_text("Remove the slice").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    if let Some(ax_i) = s.axis.axis() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Slider::new(&mut s.pos, 0.0..=1.0).text("pos").max_decimals(2))
+                                .on_hover_text("Position across the box (0: lower face, 1: upper face)");
+                            if let Some((blo, bsz)) = first_3d_box {
+                                let phys = blo[ax_i] + s.pos.clamp(0.0, 1.0) * bsz[ax_i];
+                                ui.label(RichText::new(format!("{} = {} {}", s.axis.name(), fmt2(u_m.v(phys)), u_m.shown)).size(theme::FONT_MIN).weak())
+                                    .on_hover_text(format!(
+                                        "Domain span: {} … {} {}",
+                                        fmt2(u_m.v(blo[ax_i])),
+                                        fmt2(u_m.v(blo[ax_i] + bsz[ax_i])),
+                                        u_m.shown
+                                    ));
+                            }
+                        });
+                    }
+                }
+                if let Some(i) = remove {
+                    c.slices.remove(i);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ slice").clicked() {
+                        let field = c.slices.last().map(|s| s.field).unwrap_or(VField::Speed);
+                        c.slices.push(SliceCfg { on: true, axis: if any3 { SliceAxis::Z } else { SliceAxis::Plane }, pos: 0.5, field });
+                    }
+                    if ui.button("none").clicked() {
+                        c.slices.clear();
+                    }
+                });
+                if any3 {
+                    let sp = &mut self.spread;
+                    ui.horizontal_wrapped(|ui| {
+                        super::numfield::bounded_drag(ui, &mut sp.0, 1.0, 40.0, |dv| dv).on_hover_text("number of slices");
+                        ui.label("along");
+                        egui::ComboBox::from_id_salt("cfd3d_spread_ax").selected_text(sp.1.name()).width(48.0).show_ui(ui, |ui| {
                             for a in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
-                                ui.selectable_value(&mut s.axis, a, format!("{} = const", a.name()));
+                                ui.selectable_value(&mut sp.1, a, a.name());
+                            }
+                        });
+                        combo_field(ui, "cfd3d_spread_f", &mut sp.2, ds, extras);
+                        if ui.button("set").on_hover_text("Replace the slices along this axis by evenly spaced ones").clicked() {
+                            c.slices.retain(|s| s.axis != sp.1);
+                            for k in 0..sp.0 {
+                                c.slices.push(SliceCfg { on: true, axis: sp.1, pos: (k as f64 + 0.5) / sp.0 as f64, field: sp.2 });
                             }
                         }
                     });
-                    combo_field(ui, ("cfd3d_sf", i), &mut s.field, ds, extras);
-                    if ui.small_button("✕").on_hover_text("Remove the slice").clicked() {
-                        remove = Some(i);
-                    }
+                }
+                ui.add(egui::Slider::new(&mut c.res, 40..=480).text("points per side")).on_hover_text("Grid of every slice along its longer side (smooth-shaded; interpolated between the stored blocks / pixels)");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("On output plane");
+                    ui.selectable_value(&mut c.overlay, Overlay::None, "–");
+                    ui.selectable_value(&mut c.overlay, Overlay::Arrows, "arrows");
+                    ui.selectable_value(&mut c.overlay, Overlay::Streamlines, "streamlines");
                 });
-                if s.axis != SliceAxis::Plane {
-                    ui.add(egui::Slider::new(&mut s.pos, 0.0..=1.0).text("position").max_decimals(2)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
-                }
-            }
-            if let Some(i) = remove {
-                c.slices.remove(i);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("+ slice").clicked() {
-                    let field = c.slices.last().map(|s| s.field).unwrap_or(VField::Speed);
-                    c.slices.push(SliceCfg { on: true, axis: if any3 { SliceAxis::Z } else { SliceAxis::Plane }, pos: 0.5, field });
-                }
-                if ui.button("none").clicked() {
-                    c.slices.clear();
-                }
             });
-            if any3 {
-                let sp = &mut self.spread;
-                ui.horizontal(|ui| {
-                    super::numfield::bounded_drag(ui, &mut sp.0, (1) as f64, (40) as f64, |dv| dv).on_hover_text("number of slices");
-                    ui.label("along");
-                    egui::ComboBox::from_id_salt("cfd3d_spread_ax").selected_text(sp.1.name()).width(48.0).show_ui(ui, |ui| {
-                        for a in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
-                            ui.selectable_value(&mut sp.1, a, a.name());
-                        }
-                    });
-                    combo_field(ui, "cfd3d_spread_f", &mut sp.2, ds, extras);
-                    if ui.button("set").on_hover_text("Replace the slices along this axis by evenly spaced ones").clicked() {
-                        c.slices.retain(|s| s.axis != sp.1);
-                        for k in 0..sp.0 {
-                            c.slices.push(SliceCfg { on: true, axis: sp.1, pos: (k as f64 + 0.5) / sp.0 as f64, field: sp.2 });
-                        }
-                    }
-                });
-            }
-            ui.add(egui::Slider::new(&mut c.res, 40..=480).text("points per side")).on_hover_text("Grid of every slice along its longer side (smooth-shaded; interpolated between the stored blocks / pixels)");
-            ui.checkbox(&mut c.fixed, "one color scale for the whole run");
-            ui.horizontal(|ui| {
-                ui.label("On the output plane");
-                ui.selectable_value(&mut c.overlay, Overlay::None, "–");
-                ui.selectable_value(&mut c.overlay, Overlay::Arrows, "arrows");
-                ui.selectable_value(&mut c.overlay, Overlay::Streamlines, "streamlines");
-            });
-        });
         if any_non_liq_parts {
-            egui::CollapsingHeader::new(RichText::new("Lagrangian particles").strong()).id_salt("cfd3d_lag_parts").default_open(true).show(ui, |ui| {
+            let lp_title = if c.lag_particles { "Lagrangian particles (on)" } else { "Lagrangian particles" };
+            egui::CollapsingHeader::new(RichText::new(lp_title).strong()).id_salt("cfd3d_lag_parts").default_open(false).show(ui, |ui| {
                 ui.checkbox(&mut c.lag_particles, "show particles");
                 if c.lag_particles {
                     ui.checkbox(&mut c.lag_true_size, "physical size").on_hover_text("Draw every particle as a sphere of its diameter [m] (a minimum size keeps tiny particles visible); off: dots of a fixed pixel size");
@@ -1466,7 +1667,7 @@ impl Cfd3d {
                     } else {
                         ui.add(egui::Slider::new(&mut c.lag_part_size, 2.0..=14.0).text("size"));
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Color");
                         ui.selectable_value(&mut c.lag_part_by_speed, true, "by speed");
                         ui.selectable_value(&mut c.lag_part_by_speed, false, "by set");
@@ -1475,12 +1676,22 @@ impl Cfd3d {
             });
         }
         if !any_vol {
-            ui.label(RichText::new("The volume (slices across the box, isosurfaces, flow lines and particles throughout it) needs the domain's 'Volume output' (3D domains; run again).").small().weak());
+            super::viewkit::status_banner(
+                ui,
+                Severity::Info,
+                "Volume slices, isosurfaces, streamlines and tracers need 'Volume output' enabled on 3D domains.",
+            );
             return;
         }
         // the volume
-        egui::CollapsingHeader::new(RichText::new("Volume").strong()).id_salt("cfd3d_volume").default_open(true).show(ui, |ui| {
-            ui.horizontal(|ui| {
+        let vol_title = match (c.vol_mode, live_on && c.volume.on) {
+            (VolMode::Iso, _) => "Volume (isosurface)",
+            (VolMode::Cloud, _) => "Volume (point cloud)",
+            (VolMode::None, true) => "Volume (rendered)",
+            (VolMode::None, false) => "Volume",
+        };
+        egui::CollapsingHeader::new(RichText::new(vol_title).strong()).id_salt("cfd3d_volume").default_open(false).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut c.vol_mode, VolMode::None, "none");
                 if any3 {
                     ui.selectable_value(&mut c.vol_mode, VolMode::Iso, "isosurface");
@@ -1488,21 +1699,52 @@ impl Cfd3d {
                 ui.selectable_value(&mut c.vol_mode, VolMode::Cloud, "point cloud");
             });
             if c.vol_mode != VolMode::None {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Quantity");
                     combo_field(ui, "cfd3d_vf", &mut c.vol_field, ds, extras);
                 });
             }
+            let vf_unit_native = c.vol_field.unit(extras);
+            let vf_unit = UnitSel::get(ui.ctx(), &vf_unit_native);
+            let vf_unit_suffix = if vf_unit.shown.is_empty() || vf_unit.shown == "-" {
+                String::new()
+            } else {
+                format!(" {}", vf_unit.shown)
+            };
             match c.vol_mode {
                 VolMode::Iso => {
-                    ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("level (of the range)").max_decimals(2));
-                    ui.horizontal(|ui| {
+                    let is_phi = matches!(c.vol_field, VField::Extra(i) if extras.get(i as usize).is_some_and(|m| m.name == "fill fraction φ"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("level").max_decimals(2))
+                            .on_hover_text("Isosurface level as a fraction of the quantity's range");
+                        if is_phi {
+                            ui.label(RichText::new(format!("φ = {}", fmt2(c.iso_level as f64))).size(theme::FONT_MIN).weak());
+                        } else if let Some(rg) = vol_rg {
+                            let phys = rg.0 + c.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0);
+                            ui.label(RichText::new(format!("= {}{}", fmt2(vf_unit.v(phys as f64)), vf_unit_suffix)).size(theme::FONT_MIN).weak());
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Color by");
                         combo_opt_field(ui, "cfd3d_ic", &mut c.iso_color, ds, extras, "its level");
                     });
                 }
                 VolMode::Cloud => {
-                    ui.add(egui::Slider::new(&mut c.cloud_min, 0.0..=0.99).text("from (of the range)").max_decimals(2)).on_hover_text("Points where the quantity (its magnitude for signed quantities) exceeds this fraction of its range; more opaque with larger values");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Slider::new(&mut c.cloud_min, 0.0..=0.99).text("from").max_decimals(2))
+                            .on_hover_text("Points where the quantity (its magnitude for signed quantities) exceeds this fraction of its range; more opaque with larger values");
+                        if let Some(rg) = vol_rg {
+                            if c.vol_field.signed(extras) {
+                                let m = rg.0.abs().max(rg.1.abs());
+                                let thresh = c.cloud_min * m;
+                                let shown_mag = (vf_unit.a * thresh as f64).abs();
+                                ui.label(RichText::new(format!("|v| ≥ {}{}", fmt2(shown_mag), vf_unit_suffix)).size(theme::FONT_MIN).weak());
+                            } else {
+                                let thresh = rg.0 + c.cloud_min * (rg.1 - rg.0);
+                                ui.label(RichText::new(format!("≥ {}{}", fmt2(vf_unit.v(thresh as f64)), vf_unit_suffix)).size(theme::FONT_MIN).weak());
+                            }
+                        }
+                    });
                     ui.add(egui::Slider::new(&mut c.cloud_size, 1.0..=12.0).text("point size"));
                     ui.add(egui::Slider::new(&mut c.cloud_alpha, 0.05..=1.0).text("opacity"));
                 }
@@ -1510,27 +1752,40 @@ impl Cfd3d {
             }
             if any3 {
                 ui.separator();
-                ui.label(RichText::new("Rendered volume").strong()).on_hover_text("A translucent volume of one quantity for the Enhanced and Path traced presets (menu at the top right of the 3D view). The Raster preset shows the slices, isosurfaces and point clouds above as before. Free-surface domains also draw their liquid surface.");
-                if !ds.iter().any(|d| d.dim3 && has_volume(d) && c.live_field.available(d, extras)) {
-                    c.live_field = VField::Vorticity;
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Quantity");
-                    combo_live_field(ui, "cfd3d_lf", &mut c.live_field, ds, extras);
-                });
-                let q = cfd_quantity(c.live_field, extras);
-                let dom = ds.iter().find(|d| d.dim3 && has_volume(d) && c.live_field.available(d, extras));
-                if let (Some(q), Some(d)) = (&q, dom) {
-                    let unit = c.live_field.unit(extras);
-                    c.volume.ui(ui, "cfd3d_tf", tf_shape(q, d), &unit);
+                if live_on {
+                    ui.label(RichText::new("Rendered volume").strong()).on_hover_text("A translucent volume of one quantity for the Enhanced and Path traced presets (menu at the top right of the 3D view).");
+                    if !ds.iter().any(|d| d.dim3 && has_volume(d) && c.live_field.available(d, extras)) {
+                        c.live_field = VField::Vorticity;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Quantity");
+                        combo_live_field(ui, "cfd3d_lf", &mut c.live_field, ds, extras);
+                    });
+                    let q = cfd_quantity(c.live_field, extras);
+                    let dom = ds.iter().find(|d| d.dim3 && has_volume(d) && c.live_field.available(d, extras));
+                    if let (Some(q), Some(d)) = (&q, dom) {
+                        let unit = c.live_field.unit(extras);
+                        let us = UnitSel::get(ui.ctx(), &unit);
+                        c.volume.ui_with_liquid(ui, "cfd3d_tf", tf_shape(q, d), &us.shown, false);
+                    }
+                } else {
+                    ui.label(RichText::new("Rendered volume").strong().weak())
+                        .on_hover_text("Rendered volume transfer functions apply only in Enhanced or Path traced presets.");
+                    ui.label(RichText::new("Active only in Enhanced or Path traced presets (switch render preset at the top right of the 3D view).").size(theme::FONT_MIN).weak());
                 }
             }
         });
-        egui::CollapsingHeader::new(RichText::new("Flow lines and particles").strong()).id_salt("cfd3d_flow").default_open(true).show(ui, |ui| {
+        let flow_active = usize::from(c.streams) + usize::from(c.arrows) + usize::from(c.particles);
+        let flow_title = if flow_active > 0 {
+            format!("Flow lines and particles ({flow_active} active)")
+        } else {
+            "Flow lines and particles".into()
+        };
+        egui::CollapsingHeader::new(RichText::new(flow_title).strong()).id_salt("cfd3d_flow").default_open(false).show(ui, |ui| {
             ui.checkbox(&mut c.streams, "streamlines");
             if c.streams {
                 ui.add(egui::Slider::new(&mut c.stream_n, 10..=2000).logarithmic(true).text("lines"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("from");
                     ui.selectable_value(&mut c.stream_seed, Seed::Upstream, "upstream face");
                     ui.selectable_value(&mut c.stream_seed, Seed::Volume, "whole volume");
@@ -1545,14 +1800,14 @@ impl Cfd3d {
             if c.particles {
                 ui.add(egui::Slider::new(&mut c.part_n, 100..=20000).logarithmic(true).text("particles"));
                 ui.add(egui::Slider::new(&mut c.part_size, 1.0..=10.0).text("size"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("released");
                     ui.selectable_value(&mut c.part_seed, Seed::Upstream, "at the upstream face");
                     ui.selectable_value(&mut c.part_seed, Seed::Volume, "in the whole volume");
                 });
             }
             if c.streams || c.arrows || c.particles {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Color by");
                     combo_opt_field(ui, "cfd3d_fc", &mut c.flow_color, ds, extras, "plain");
                 });
@@ -1663,16 +1918,14 @@ impl Cfd3d {
     }
 
     /// Run-wide range of a quantity over the fluid of all domains (the volumes where there are, else the planes).
+    /// Decodes only the quantized field(s) required for `f` and scans frames in parallel with Rayon.
     fn range(&mut self, r: &CaseResult, f: VField, now: &[(usize, usize)]) -> (f32, f32) {
         let ds = domains(r);
         let extras = self.extras.clone();
         let extras = &extras;
+        let signed = f.signed(extras);
         let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
         let mut merge = |x: (f32, f32)| acc = (acc.0.min(x.0), acc.1.max(x.1));
-        let of_grid = |g: &Grid| {
-            let s: Vec<u8> = g.solid.iter().map(|s| (s * 255.0) as u8).collect();
-            cfd_view::range_of(g.values(f, extras), &s, f.signed(extras))
-        };
         if self.cfg.fixed {
             if let Some(rg) = self.cache.ranges.get(&f) {
                 return *rg;
@@ -1680,11 +1933,25 @@ impl Cfd3d {
             for d in ds.iter().filter(|d| f.available(d, extras) && d.size[0] > 0.0) {
                 // skip the start-up frame (impulsive start) when there are enough frames
                 let skip = if d.frames.len() > 4 { 1 } else { 0 };
-                for fr in d.frames.iter().skip(skip) {
-                    match (&fr.vol, d.dim3) {
-                        (Some(v), true) => merge(of_grid(&Grid::from_vol(v, fr.lo(d.axes), d.size, &d.extras))),
-                        _ => merge(cfd_view::range_of(&plane_values(f, fr, d, extras), &fr.solid, f.signed(extras))),
-                    }
+                let dom_mm = d.frames[skip..]
+                    .par_iter()
+                    .filter_map(|fr| match (&fr.vol, d.dim3) {
+                        (Some(v), true) => vol_field_minmax(v, d.size, f, d, extras),
+                        _ => {
+                            let vals = plane_values(f, fr, d, extras);
+                            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for (&x, &s) in vals.iter().zip(&fr.solid) {
+                                if s < 128 && x.is_finite() {
+                                    lo = lo.min(x);
+                                    hi = hi.max(x);
+                                }
+                            }
+                            lo.is_finite().then_some((lo, hi))
+                        }
+                    })
+                    .reduce_with(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                if let Some(mm) = dom_mm {
+                    merge(mm);
                 }
             }
         } else {
@@ -1693,13 +1960,39 @@ impl Cfd3d {
                 if !f.available(d, extras) {
                     continue;
                 }
-                match self.grid(d, *di, *fi) {
-                    Some(g) => merge(of_grid(&g)),
-                    None => merge(cfd_view::range_of(&plane_values(f, &d.frames[*fi], d, extras), &d.frames[*fi].solid, f.signed(extras))),
+                let fr = &d.frames[*fi];
+                match (&fr.vol, d.dim3) {
+                    (Some(v), true) => {
+                        if let Some(mm) = vol_field_minmax(v, d.size, f, d, extras) {
+                            merge(mm);
+                        }
+                    }
+                    _ => {
+                        let vals = plane_values(f, fr, d, extras);
+                        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for (&x, &s) in vals.iter().zip(&fr.solid) {
+                            if s < 128 && x.is_finite() {
+                                lo = lo.min(x);
+                                hi = hi.max(x);
+                            }
+                        }
+                        if lo.is_finite() {
+                            merge((lo, hi));
+                        }
+                    }
                 }
             }
         }
-        let rg = if acc.0.is_finite() && acc.1 > acc.0 { acc } else { (0.0, 1.0) };
+        let rg = if !acc.0.is_finite() {
+            (0.0, 1.0)
+        } else if signed {
+            let m = acc.0.abs().max(acc.1.abs()).max(1e-12);
+            (-m, m)
+        } else if acc.1 - acc.0 < 1e-12 {
+            (acc.0, acc.0 + 1.0)
+        } else {
+            acc
+        };
         if self.cfg.fixed {
             self.cache.ranges.insert(f, rg);
         }
@@ -1722,18 +2015,24 @@ impl Cfd3d {
 
     /// Range of a quantity in the fluid at the walls of the bodies: over the whole run (one color scale for the run) or
     /// the shown frames. None without solid blocks in the volume output.
+    /// Reads only the required quantized field(s) at near-wall cells and parallelizes across frames with Rayon.
     fn wall_range(&mut self, r: &CaseResult, f: VField, now: &[(usize, usize)]) -> Option<(f32, f32)> {
         let ds = domains(r);
         let extras = self.extras.clone();
         let extras = &extras;
         let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
-        let mut merge = |g: &Grid| {
+        let mut merge_mm = |mm: (f32, f32)| acc = (acc.0.min(mm.0), acc.1.max(mm.1));
+        let plane_wall_mm = |fr: &FieldFrame, d: &DomainViz| -> Option<(f32, f32)> {
+            let g = Grid::from_plane(fr, d);
             let v = g.values(f, extras);
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
             for i in g.near_wall() {
                 if v[i].is_finite() {
-                    acc = (acc.0.min(v[i]), acc.1.max(v[i]));
+                    lo = lo.min(v[i]);
+                    hi = hi.max(v[i]);
                 }
             }
+            lo.is_finite().then_some((lo, hi))
         };
         if self.cfg.fixed {
             if let Some(rg) = self.cache.wall_ranges.get(&f) {
@@ -1742,21 +2041,32 @@ impl Cfd3d {
             for d in ds.iter().filter(|d| f.available(d, extras) && d.size[0] > 0.0) {
                 // skip the start-up (the pressure pulse of an impulsive start hits the walls in the first frames)
                 let skip = if d.frames.len() > 4 { (d.frames.len() / 10).max(1) } else { 0 };
-                for fr in d.frames.iter().skip(skip) {
-                    match (&fr.vol, d.dim3) {
-                        (Some(v), true) => merge(&Grid::from_vol(v, fr.lo(d.axes), d.size, &d.extras)),
-                        (_, false) => merge(&Grid::from_plane(fr, d)),
-                        _ => {}
-                    }
+                let dom_mm = d.frames[skip..]
+                    .par_iter()
+                    .filter_map(|fr| match (&fr.vol, d.dim3) {
+                        (Some(v), true) => vol_wall_minmax(v, d.size, f, d, extras),
+                        (_, false) => plane_wall_mm(fr, d),
+                        _ => None,
+                    })
+                    .reduce_with(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                if let Some(mm) = dom_mm {
+                    merge_mm(mm);
                 }
             }
         } else {
             for (di, fi) in now {
                 let d = &ds[*di];
-                if f.available(d, extras)
-                    && let Some(g) = self.grid(d, *di, *fi)
-                {
-                    merge(&g);
+                if !f.available(d, extras) {
+                    continue;
+                }
+                let fr = &d.frames[*fi];
+                let mm = match (&fr.vol, d.dim3) {
+                    (Some(v), true) => vol_wall_minmax(v, d.size, f, d, extras),
+                    (_, false) => plane_wall_mm(fr, d),
+                    _ => None,
+                };
+                if let Some(mm) = mm {
+                    merge_mm(mm);
                 }
             }
         }
@@ -1774,6 +2084,26 @@ impl Cfd3d {
             self.cache.wall_ranges.insert(f, rg);
         }
         rg
+    }
+
+    /// Cached free-surface liquid mesh shared between raster and live path-traced paths.
+    /// Reuses an existing cached mesh whenever it was built with at least `max_tris` budget (or did not hit its cap).
+    fn get_liquid_mesh(&mut self, d: &DomainViz, di: usize, fi: usize, liq_style: LiquidAppearance, max_tris: usize) -> Arc<CachedLiquidMesh> {
+        let sph_res = if is_sph_domain(d) { self.cfg.sph_surface_res } else { 0 };
+        let lkey: LiquidMeshKey = (di, fi, self.cfg.liquid_smooth, liq_style, sph_res);
+        if let Some(existing) = self.cache.liquids.get(&lkey)
+            && (existing.max_tris >= max_tris || existing.tris.len() < existing.max_tris)
+        {
+            return Arc::clone(existing);
+        }
+        let raw = extract_liquid_mesh(d, fi, self.cfg.liquid_smooth, liq_style, max_tris, sph_res).unwrap_or_default();
+        self.cache.next_liquid_rev = self.cache.next_liquid_rev.wrapping_add(1).max(1);
+        let cached = Arc::new(CachedLiquidMesh::from_mesh(raw, max_tris, self.cache.next_liquid_rev));
+        self.cache.liquids.insert(lkey, Arc::clone(&cached));
+        if self.cache.liquids.len() > 12 {
+            self.cache.liquids.retain(|k, _| k.1 == fi);
+        }
+        cached
     }
 
     /// The fields of quantity `f` at the walls of the shown frames (domains without the quantity or without volume
@@ -1895,14 +2225,16 @@ impl Cfd3d {
             });
         }
         if out.values.is_some() || out.paint.is_some() {
-            legends.push((format!("surface {} [{}]", f.name(&self.extras), f.unit(&self.extras)), rg.0, rg.1));
+            legends.push(self.legend_entry(&format!("surface {}", f.name(&self.extras)), &f.unit(&self.extras), rg.0, rg.1));
             out.walls = Some((f, walls));
         }
     }
 
     /// The CFD part of the frame at the snapshot's time: object poses, domain outlines, slices, the volume, flow
-    /// lines and particles.
-    pub fn frame(&mut self, r: &CaseResult, snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, dark: bool) -> Frame {
+    /// lines and particles. When `live_on` is true (Enhanced / Path traced presets), skips raster liquid extraction
+    /// and shares the liquid mesh cache with `volume_media`.
+    pub fn frame(&mut self, r: &CaseResult, snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, dark: bool, live_on: bool) -> Frame {
+        self.last_live_on = live_on;
         let mut out = Frame::default();
         if !has_data(r) {
             return out;
@@ -1922,7 +2254,7 @@ impl Cfd3d {
                 let mut a = fr.lo(d.axes);
                 let mut sz = d.size;
                 if !d.dim3 && is_liquid_domain(d) && self.cfg.liquid_show {
-                    let thick = liquid_slab_thickness(d);
+                    let thick = volume::liquid_slab_thickness(d);
                     let ax = d.axes[2];
                     a[ax] = a[ax] + d.plane_at - 0.5 * thick;
                     sz[ax] = thick;
@@ -1935,6 +2267,11 @@ impl Cfd3d {
         }
         if lo[0].is_finite() {
             out.bounds = Some((lo, hi));
+        }
+        if live_on && (self.cfg.volume.on || (self.cfg.liquid_show && ds.iter().any(is_liquid_domain))) {
+            out.media = self.volume_media(ds, &shown);
+        } else {
+            self.cache.media = None;
         }
         let line_c = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(150) };
         if self.cfg.show {
@@ -1980,6 +2317,7 @@ impl Cfd3d {
             let rg = self.range(r, *f, &shown);
             ranges.insert(*f, rg);
         }
+        self.last_ranges = ranges.clone();
         let solid_c = if dark { [70.0f32, 72.0, 78.0] } else { [150.0, 152.0, 158.0] };
         let shade = |c: Color32, sf: f32| -> Color32 {
             let mix = |a: u8, b: f32| (a as f32 * (1.0 - sf) + b * sf).round() as u8;
@@ -2005,48 +2343,56 @@ impl Cfd3d {
         } else {
             None
         };
-        // Per-particle SPH range fallback when coloring SPH particles by Speed / Pressure / Temperature
+        // Cached per-particle SPH range fallback when coloring SPH particles by Speed / Pressure / Temperature
         let sph_part_range: Option<(VField, f32, f32)> = if self.cfg.liquid_show
             && self.cfg.sph_mode != SphVizMode::SurfaceOnly
             && let Some(cf) = self.cfg.liquid_color_by
             && matches!(cf, VField::Speed | VField::Pressure | VField::Temperature)
         {
             let (mut plo, mut phi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for (di, fi) in &shown {
-                let d = &ds[*di];
-                for pf in &d.frames[*fi].particles {
-                    let is_liq_set = d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
-                    if !is_liq_set {
-                        continue;
+            for &(di, fi) in &shown {
+                let d = &ds[di];
+                let rg_opt = *self.cache.sph_part_ranges.entry((di, fi, cf)).or_insert_with(|| {
+                    let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for pf in &d.frames[fi].particles {
+                        let is_liq_set = d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
+                        if !is_liq_set {
+                            continue;
+                        }
+                        match cf {
+                            VField::Speed => {
+                                for v in &pf.vel {
+                                    let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                    if sp.is_finite() {
+                                        a = a.min(sp);
+                                        b = b.max(sp);
+                                    }
+                                }
+                            }
+                            VField::Pressure => {
+                                for &p in &pf.pressure {
+                                    if p.is_finite() {
+                                        a = a.min(p);
+                                        b = b.max(p);
+                                    }
+                                }
+                            }
+                            VField::Temperature => {
+                                for &tv in &pf.temp {
+                                    if tv.is_finite() {
+                                        a = a.min(tv);
+                                        b = b.max(tv);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    match cf {
-                        VField::Speed => {
-                            for v in &pf.vel {
-                                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                                if sp.is_finite() {
-                                    plo = plo.min(sp);
-                                    phi = phi.max(sp);
-                                }
-                            }
-                        }
-                        VField::Pressure => {
-                            for &p in &pf.pressure {
-                                if p.is_finite() {
-                                    plo = plo.min(p);
-                                    phi = phi.max(p);
-                                }
-                            }
-                        }
-                        VField::Temperature => {
-                            for &tv in &pf.temp {
-                                if tv.is_finite() {
-                                    plo = plo.min(tv);
-                                    phi = phi.max(tv);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    (a.is_finite() && b > a).then_some((a, b))
+                });
+                if let Some((a, b)) = rg_opt {
+                    plo = plo.min(a);
+                    phi = phi.max(b);
                 }
             }
             (plo.is_finite() && phi > plo).then_some((cf, if cf == VField::Speed { 0.0 } else { plo }, phi))
@@ -2064,7 +2410,7 @@ impl Cfd3d {
                     if sz[0] <= 0.0 || sz[1] <= 0.0 || sz[2] <= 0.0 {
                         continue;
                     }
-                    let c = super::viewkit::pal(si);
+                    let c = super::viewkit::pal_for(si, dark);
                     let col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 210);
                     for (a, b) in box_edges(sd.lo, sz) {
                         out.lines.push((a, b, col));
@@ -2081,171 +2427,227 @@ impl Cfd3d {
             if want_liq_surface {
                 let sph_res = if is_sph_domain(d) { self.cfg.sph_surface_res } else { 0 };
                 let lkey: LiquidMeshKey = (di, fi, self.cfg.liquid_smooth, liq_style, sph_res);
-                let mesh = self
-                    .cache
-                    .liquids
-                    .entry(lkey)
-                    .or_insert_with(|| {
-                        Rc::new(extract_liquid_mesh(d, fi, self.cfg.liquid_smooth, liq_style, 400_000, sph_res).unwrap_or_default())
-                    })
-                    .clone();
-                if self.cache.liquids.len() > 12 {
-                    self.cache.liquids.retain(|k, _| k.1 == fi);
-                }
-                if !mesh.tris.is_empty() {
-                    has_liq_mesh = true;
-                    let (field_colors, field_blend) = if let Some(cf) = self.cfg.liquid_color_by.filter(|f| f.available(d, &extras))
-                        && let Some(rg) = ranges
-                            .get(&cf)
-                            .copied()
-                            .or_else(|| sph_part_range.filter(|r| r.0 == cf).map(|r| (r.1, r.2)))
-                        && (!d.dim3 || grid.is_some() || (cf == VField::Speed && mesh.speed.len() == mesh.verts.len()))
-                    {
-                        let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
-                        let ckey: LiquidColKey = (lkey, cf, (rg.0.to_bits(), rg.1.to_bits()), probe);
-                        let cols = self
-                            .cache
-                            .liquid_cols
-                            .entry(ckey)
-                            .or_insert_with(|| {
-                                if d.dim3
-                                    && let Some(g) = grid.as_ref()
-                                {
-                                    let vals = g.fluid(cf, &extras);
-                                    Rc::new(
-                                        mesh.verts
-                                            .iter()
-                                            .map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(&vals, l), rg))).unwrap_or(Color32::from_rgb(70, 150, 220)))
-                                            .collect(),
-                                    )
-                                } else if d.dim3 && cf == VField::Speed && mesh.speed.len() == mesh.verts.len() {
-                                    Rc::new(mesh.speed.iter().map(|&s| cm(norm_in(s, rg))).collect())
-                                } else if !d.dim3 && fr.w >= 2 && fr.h >= 2 {
-                                    let vals = plane_values(cf, fr, d, &extras);
-                                    let solid: Vec<f32> = fr.solid.iter().map(|x| *x as f32 / 255.0).collect();
-                                    let fluid = if solid.len() == vals.len() { fill_solids(&vals, &solid, fr.w, fr.h) } else { vals };
-                                    let lo_p = fr.lo(d.axes);
-                                    let [a0, a1, _] = d.axes;
-                                    let (e0, e1) = (d.extent[0].max(1e-12), d.extent[1].max(1e-12));
-                                    Rc::new(
-                                        mesh.verts
-                                            .iter()
-                                            .map(|p| {
-                                                let x = ((p[a0] - lo_p[a0]) / e0 * fr.w as f64 - 0.5) as f32;
-                                                let y = ((p[a1] - lo_p[a1]) / e1 * fr.h as f64 - 0.5) as f32;
-                                                cm(norm_in(bilinear(&fluid, fr.w, fr.h, x, y), rg))
-                                            })
-                                            .collect(),
-                                    )
-                                } else {
-                                    Rc::new(Vec::new())
-                                }
-                            })
-                            .clone();
-                        if self.cache.liquid_cols.len() > 12 {
-                            self.cache.liquid_cols.retain(|k, _| k.0.1 == fi);
-                        }
-                        if cols.len() == mesh.verts.len() { ((*cols).clone(), 0.78) } else { (Vec::new(), 0.0) }
-                    } else {
-                        (Vec::new(), 0.0)
-                    };
-                    out.liquids.push(LiquidSurfaceSet {
-                        verts: mesh.verts.clone(),
-                        tris: mesh.tris.clone(),
-                        normals: mesh.normals.clone(),
-                        foam: mesh.foam.clone(),
-                        field_colors,
-                        style: liq_style,
-                        opacity: self.cfg.liquid_opacity,
-                        foam_strength: self.cfg.liquid_foam,
-                        field_blend,
-                    });
+                if live_on {
+                    // Live PT path already populated `self.cache.liquids` via `volume_media`; skip raster `out.liquids`.
+                    has_liq_mesh = self.cache.liquids.get(&lkey).is_some_and(|m| !m.tris.is_empty());
+                } else {
+                    let mesh = self.get_liquid_mesh(d, di, fi, liq_style, 400_000);
+                    if !mesh.tris.is_empty() {
+                        has_liq_mesh = true;
+                        let (field_colors, field_blend) = if let Some(cf) = self.cfg.liquid_color_by.filter(|f| f.available(d, &extras))
+                            && let Some(rg) = ranges
+                                .get(&cf)
+                                .copied()
+                                .or_else(|| sph_part_range.filter(|r| r.0 == cf).map(|r| (r.1, r.2)))
+                            && (!d.dim3 || grid.is_some() || (cf == VField::Speed && mesh.speed.len() == mesh.verts.len()))
+                        {
+                            let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
+                            let ckey: LiquidColKey = (lkey, cf, (rg.0.to_bits(), rg.1.to_bits()), probe);
+                            let cols = self
+                                .cache
+                                .liquid_cols
+                                .entry(ckey)
+                                .or_insert_with(|| {
+                                    if d.dim3
+                                        && let Some(g) = grid.as_ref()
+                                    {
+                                        let vals = g.fluid(cf, &extras);
+                                        let fallback_c = theme::info(dark);
+                                        Arc::new(
+                                            mesh.verts
+                                                .iter()
+                                                .map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(&vals, l), rg))).unwrap_or(fallback_c))
+                                                .collect(),
+                                        )
+                                    } else if d.dim3 && cf == VField::Speed && mesh.speed.len() == mesh.verts.len() {
+                                        Arc::new(mesh.speed.iter().map(|&s| cm(norm_in(s, rg))).collect())
+                                    } else if !d.dim3 && fr.w >= 2 && fr.h >= 2 {
+                                        let vals = plane_values(cf, fr, d, &extras);
+                                        let solid: Vec<f32> = fr.solid.iter().map(|x| *x as f32 / 255.0).collect();
+                                        let fluid = if solid.len() == vals.len() { fill_solids(&vals, &solid, fr.w, fr.h) } else { vals };
+                                        let lo_p = fr.lo(d.axes);
+                                        let [a0, a1, _] = d.axes;
+                                        let (e0, e1) = (d.extent[0].max(1e-12), d.extent[1].max(1e-12));
+                                        Arc::new(
+                                            mesh.verts
+                                                .iter()
+                                                .map(|p| {
+                                                    let x = ((p[a0] - lo_p[a0]) / e0 * fr.w as f64 - 0.5) as f32;
+                                                    let y = ((p[a1] - lo_p[a1]) / e1 * fr.h as f64 - 0.5) as f32;
+                                                    cm(norm_in(bilinear(&fluid, fr.w, fr.h, x, y), rg))
+                                                })
+                                                .collect(),
+                                        )
+                                    } else {
+                                        Arc::new(Vec::new())
+                                    }
+                                })
+                                .clone();
+                            if self.cache.liquid_cols.len() > 12 {
+                                self.cache.liquid_cols.retain(|k, _| k.0.1 == fi);
+                            }
+                            if cols.len() == mesh.verts.len() {
+                                (cols, 0.78)
+                            } else {
+                                (Arc::clone(&self.cache.empty_cols), 0.0)
+                            }
+                        } else {
+                            (Arc::clone(&self.cache.empty_cols), 0.0)
+                        };
+                        out.liquids.push(LiquidSurfaceSet {
+                            verts: Arc::clone(&mesh.verts),
+                            tris: Arc::clone(&mesh.tris),
+                            normals: Arc::clone(&mesh.normals),
+                            foam: Arc::clone(&mesh.foam),
+                            field_colors,
+                            style: liq_style,
+                            opacity: self.cfg.liquid_opacity,
+                            foam_strength: self.cfg.liquid_foam,
+                            field_blend,
+                            rev: mesh.rev,
+                        });
+                    }
                 }
             }
             // ---- Lagrangian particles & SPH glossy liquid / splash droplets
             if !fr.particles.is_empty() {
                 let vmax = lag_vmax.unwrap_or(1.0).max(1e-6);
                 let box_max = d.size.iter().cloned().fold(0.0_f64, f64::max).max(d.extent[0].max(d.extent[1])).max(1e-6);
+                // Cached SPH liquid droplet batch: zero particle re-scan & zero clone on frozen frames
+                let has_liq_pf = self.cfg.liquid_show
+                    && self.cfg.sph_mode != SphVizMode::SurfaceOnly
+                    && fr.particles.iter().any(|pf| d.is_sph || d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid));
+                if has_liq_pf {
+                    let draw_mode = matches!(self.cfg.sph_mode, SphVizMode::SurfaceAndSplash if has_liq_mesh);
+                    let cf = self.cfg.liquid_color_by;
+                    let sph_rg = match cf {
+                        Some(VField::Speed) => ranges
+                            .get(&VField::Speed)
+                            .copied()
+                            .or_else(|| sph_part_range.filter(|r| r.0 == VField::Speed).map(|r| (r.1, r.2)))
+                            .unwrap_or((0.0, 1.0)),
+                        Some(VField::Pressure) => sph_part_range
+                            .filter(|r| r.0 == VField::Pressure)
+                            .map(|r| (r.1, r.2))
+                            .or_else(|| ranges.get(&VField::Pressure).copied())
+                            .unwrap_or((-1.0, 1.0)),
+                        Some(VField::Temperature) => sph_part_range
+                            .filter(|r| r.0 == VField::Temperature)
+                            .map(|r| (r.1, r.2))
+                            .or_else(|| ranges.get(&VField::Temperature).copied())
+                            .unwrap_or((290.0, 310.0)),
+                        Some(other) => ranges.get(&other).copied().unwrap_or((0.0, 1.0)),
+                        None => (0.0, 1.0),
+                    };
+                    let probe: CmProbe = if cf.is_some() { [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array()) } else { [[0; 4]; 3] };
+                    let skey: SphSphereKey = (
+                        di,
+                        fi,
+                        self.cfg.sph_mode,
+                        has_liq_mesh,
+                        liq_style,
+                        cf,
+                        (sph_rg.0.to_bits(), sph_rg.1.to_bits()),
+                        if draw_mode { self.cfg.sph_splash_thresh.to_bits() } else { 0 },
+                        self.cfg.lag_size_scale.to_bits(),
+                        self.cfg.liquid_foam.to_bits(),
+                        probe,
+                    );
+                    let batch = self
+                        .cache
+                        .sph_spheres
+                        .entry(skey)
+                        .or_insert_with(|| {
+                            let sh = liq_style.shallow_rgb();
+                            let fm = liq_style.foam_rgb();
+                            let mut sphs: Vec<([f64; 3], f32, Color32)> = Vec::new();
+                            for pf in &fr.particles {
+                                let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+                                let is_liq_set = set_meta.is_some_and(|s| s.is_liquid) || d.is_sph;
+                                if !is_liq_set {
+                                    continue;
+                                }
+                                let base_d = if pf.eff_dx > 0.0 && pf.eff_dx.is_finite() {
+                                    pf.eff_dx as f64
+                                } else {
+                                    set_meta
+                                        .map(|s| s.diameter)
+                                        .filter(|&v| v > 0.0)
+                                        .or_else(|| (d.dx > 0.0).then_some(d.dx))
+                                        .unwrap_or(0.014 * box_max)
+                                };
+                                let rad_scale = if draw_mode { 0.42 } else { 0.50 };
+                                let rad = ((rad_scale * base_d * self.cfg.lag_size_scale as f64).max(0.002 * box_max)) as f32;
+                                if !draw_mode {
+                                    sphs.reserve(pf.pos.len());
+                                }
+                                for (k, pos) in pf.pos.iter().enumerate() {
+                                    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                                        continue;
+                                    }
+                                    let splash = pf.splash.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                                    if draw_mode && splash <= self.cfg.sph_splash_thresh {
+                                        continue;
+                                    }
+                                    let p = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+                                    let col = match cf {
+                                        Some(VField::Speed) => {
+                                            let sp = pf.vel.get(k).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).unwrap_or(0.0);
+                                            cm(norm_in(sp, sph_rg))
+                                        }
+                                        Some(VField::Pressure) if !pf.pressure.is_empty() => {
+                                            let pr = pf.pressure.get(k).copied().unwrap_or(0.0);
+                                            cm(norm_in(pr, sph_rg))
+                                        }
+                                        Some(VField::Temperature) if !pf.temp.is_empty() => {
+                                            let tv = pf.temp.get(k).copied().unwrap_or(300.0);
+                                            cm(norm_in(tv, sph_rg))
+                                        }
+                                        Some(other) => {
+                                            if let (Some(g), Some(&rg)) = (grid.as_ref(), ranges.get(&other))
+                                                && let Some(l) = g.locate(p)
+                                            {
+                                                cm(norm_in(g.at(g.values(other, &extras), l), rg))
+                                            } else {
+                                                let t = (splash * self.cfg.liquid_foam).clamp(0.0, 1.0);
+                                                let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
+                                                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                            }
+                                        }
+                                        None => {
+                                            // Glossy optical liquid droplet tint: bulk shallow tint shifting to frothy whitewater foam on spray crests
+                                            let t = if draw_mode { (0.35 + 0.65 * splash) * self.cfg.liquid_foam } else { splash * self.cfg.liquid_foam }.clamp(0.0, 1.0);
+                                            let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
+                                            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                        }
+                                    };
+                                    sphs.push((p, rad, col));
+                                }
+                            }
+                            Arc::new(sphs)
+                        })
+                        .clone();
+                    if self.cache.sph_spheres.len() > 12 {
+                        self.cache.sph_spheres.retain(|k, _| k.1 == fi);
+                    }
+                    if !batch.is_empty() {
+                        if matches!(cf, Some(VField::Speed | VField::Pressure | VField::Temperature)) {
+                            any_sph_part_colored = true;
+                        }
+                        out.sphere_batches.push(batch);
+                    }
+                }
                 for (idx, pf) in fr.particles.iter().enumerate() {
                     let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
                     let is_liq_set = set_meta.is_some_and(|s| s.is_liquid) || d.is_sph;
-                    if is_liq_set {
-                        if !self.cfg.liquid_show {
-                            continue;
-                        }
-                        let draw_mode = match self.cfg.sph_mode {
-                            SphVizMode::SurfaceOnly => continue,
-                            SphVizMode::SurfaceAndSplash if has_liq_mesh => true, // splash droplets only
-                            _ => false,                                           // all SPH particles
-                        };
-                        let base_d = set_meta
-                            .map(|s| s.diameter)
-                            .filter(|&v| v > 0.0)
-                            .or_else(|| (d.dx > 0.0).then_some(d.dx))
-                            .unwrap_or(0.014 * box_max);
-                        let rad_scale = if draw_mode { 0.42 } else { 0.50 };
-                        let rad = ((rad_scale * base_d * self.cfg.lag_size_scale as f64).max(0.002 * box_max)) as f32;
-                        let sh = liq_style.shallow_rgb();
-                        let fm = liq_style.foam_rgb();
-                        let cf = self.cfg.liquid_color_by;
-                        for (k, pos) in pf.pos.iter().enumerate() {
-                            if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
-                                continue;
-                            }
-                            let splash = pf.splash.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                            if draw_mode && splash <= self.cfg.sph_splash_thresh {
-                                continue;
-                            }
-                            let p = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
-                            let col = match cf {
-                                Some(VField::Speed) => {
-                                    let sp = pf.vel.get(k).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).unwrap_or(0.0);
-                                    let rg = ranges.get(&VField::Speed).copied().or_else(|| sph_part_range.filter(|r| r.0 == VField::Speed).map(|r| (r.1, r.2))).unwrap_or((0.0, 1.0));
-                                    any_sph_part_colored = true;
-                                    cm(norm_in(sp, rg))
-                                }
-                                Some(VField::Pressure) if !pf.pressure.is_empty() => {
-                                    let pr = pf.pressure.get(k).copied().unwrap_or(0.0);
-                                    let rg = sph_part_range.filter(|r| r.0 == VField::Pressure).map(|r| (r.1, r.2)).or_else(|| ranges.get(&VField::Pressure).copied()).unwrap_or((-1.0, 1.0));
-                                    any_sph_part_colored = true;
-                                    cm(norm_in(pr, rg))
-                                }
-                                Some(VField::Temperature) if !pf.temp.is_empty() => {
-                                    let tv = pf.temp.get(k).copied().unwrap_or(300.0);
-                                    let rg = sph_part_range.filter(|r| r.0 == VField::Temperature).map(|r| (r.1, r.2)).or_else(|| ranges.get(&VField::Temperature).copied()).unwrap_or((290.0, 310.0));
-                                    any_sph_part_colored = true;
-                                    cm(norm_in(tv, rg))
-                                }
-                                Some(other) => {
-                                    if let (Some(g), Some(&rg)) = (grid.as_ref(), ranges.get(&other))
-                                        && let Some(l) = g.locate(p)
-                                    {
-                                        cm(norm_in(g.at(g.values(other, &extras), l), rg))
-                                    } else {
-                                        let t = (splash * self.cfg.liquid_foam).clamp(0.0, 1.0);
-                                        let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
-                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-                                    }
-                                }
-                                None => {
-                                    // Glossy optical liquid droplet tint: bulk shallow tint shifting to frothy whitewater foam on spray crests
-                                    let t = if draw_mode { (0.35 + 0.65 * splash) * self.cfg.liquid_foam } else { splash * self.cfg.liquid_foam }.clamp(0.0, 1.0);
-                                    let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
-                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-                                }
-                            };
-                            out.spheres.push((p, rad, col));
-                        }
-                        continue;
-                    }
-                    if !self.cfg.lag_particles {
+                    if is_liq_set || !self.cfg.lag_particles {
                         continue;
                     }
                     let set_col = match set_meta {
                         Some(s) if d.part_sets.len() <= 2 => {
-                            if s.coupled { Color32::from_rgb(245, 195, 65) } else { Color32::from_rgb(105, 225, 175) }
+                            if s.coupled { theme::warn(dark) } else { theme::success(dark) }
                         }
-                        _ => super::viewkit::pal(idx),
+                        _ => super::viewkit::pal_for(idx, dark),
                     };
                     // radius in world units: the physical radius (scaled), at least ~0.15 % of the box so that
                     // particles far smaller than the box stay visible
@@ -2367,8 +2769,13 @@ impl Cfd3d {
                         // vertex colors: cached with the mesh (locating every vertex in the grid is the costly part)
                         let icf = self.cfg.iso_color.filter(|f| f.available(d, &extras));
                         let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
-                        let level_bits = if icf.is_none() && !is_phi { self.cfg.iso_level.to_bits() } else { 0 };
+                        let level_bits = if icf.is_none() {
+                            if is_phi { if dark { 1 } else { 2 } } else { self.cfg.iso_level.to_bits() }
+                        } else {
+                            0
+                        };
                         let ckey: IsoColKey = (key, icf, icf.map_or((level_bits, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())), probe);
+                        let iso_fallback = super::viewkit::theme(dark).2;
                         let cols = self
                             .cache
                             .iso_cols
@@ -2378,10 +2785,10 @@ impl Cfd3d {
                                     Some(cf) => {
                                         let crg = ranges[&cf];
                                         let v = g.values(cf, &extras);
-                                        verts.iter().map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(v, l), crg))).unwrap_or(Color32::GRAY)).collect()
+                                        verts.iter().map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(v, l), crg))).unwrap_or(iso_fallback)).collect()
                                     }
                                     None => {
-                                        let c = if is_phi { Color32::from_rgb(65, 165, 245) } else { cm(self.cfg.iso_level) };
+                                        let c = if is_phi { theme::info(dark) } else { cm(self.cfg.iso_level) };
                                         vec![c; verts.len()]
                                     }
                                 })
@@ -2535,7 +2942,7 @@ impl Cfd3d {
                         let p = [q[0] as f64, q[1] as f64, q[2] as f64];
                         let c = match fcol {
                             Some(_) => color_at(p, 255),
-                            None => if dark { Color32::from_rgb(235, 240, 250) } else { Color32::from_rgb(30, 40, 60) },
+                            None => super::viewkit::theme(dark).1,
                         };
                         out.dots.push((p, c, self.cfg.part_size));
                     }
@@ -2543,15 +2950,19 @@ impl Cfd3d {
             }
         }
         // legends
-        let mut legends: Vec<(String, f32, f32)> = used.iter().filter(|f| ranges.contains_key(f)).map(|f| (f.label(&self.extras), ranges[f].0, ranges[f].1)).collect();
+        let mut legends: Vec<(String, f32, f32)> = used
+            .iter()
+            .filter(|f| ranges.contains_key(f))
+            .map(|f| self.legend_entry(&f.name(&self.extras), &f.unit(&self.extras), ranges[f].0, ranges[f].1))
+            .collect();
         if any_sph_part_colored
             && let Some((cf, plo, phi)) = sph_part_range
             && !used.contains(&cf)
         {
-            legends.push((cf.label(&self.extras), plo, phi));
+            legends.push(self.legend_entry(&cf.name(&self.extras), &cf.unit(&self.extras), plo, phi));
         }
         if any_lag_drawn && let Some(vmax) = lag_vmax {
-            legends.push(("particle speed [m/s]".into(), 0.0, vmax));
+            legends.push(self.legend_entry("particle speed", "m/s", 0.0, vmax));
         }
         if let Some(f) = self.cfg.surf_field.filter(|_| vis.primary) {
             self.surface_colors(r, f, &shown, snap, cm, &mut legends, &mut out);
@@ -2560,21 +2971,20 @@ impl Cfd3d {
             out.legend = Some(legends.remove(0));
             out.legends = legends;
         }
-        if (self.cfg.volume.on || (self.cfg.liquid_show && ds.iter().any(is_liquid_domain))) && render_panel::volume_wanted() {
-            out.media = self.volume_media(ds, &shown);
-        } else {
-            self.cache.media = None;
-        }
         out
     }
 
     /// The scalar volume and the liquid surfaces of the shown frames for the traced presets (rebuilt when the frames, the
-    /// quantity or the transfer function change).
+    /// quantity or the transfer function change). Shares `self.cache.liquids` with the raster path.
     fn volume_media(&mut self, ds: &[DomainViz], shown: &[(usize, usize)]) -> Option<MediaInput> {
         use std::hash::{Hash, Hasher};
         let cands: Vec<(usize, usize)> = shown.iter().copied().filter(|&(di, fi)| ds[di].dim3 && ds[di].frames.get(fi).is_some_and(|f| f.vol.is_some())).collect();
         let liq_cands: Vec<(usize, usize)> = if self.cfg.liquid_show {
-            shown.iter().copied().filter(|&(di, _)| is_liquid_domain(&ds[di])).collect()
+            shown
+                .iter()
+                .copied()
+                .filter(|&(di, _)| is_liquid_domain(&ds[di]) && (!is_sph_domain(&ds[di]) || self.cfg.sph_mode != SphVizMode::GlossyParticles))
+                .collect()
         } else {
             Vec::new()
         };
@@ -2601,6 +3011,7 @@ impl Cfd3d {
                 self.cfg.liquid_show,
                 self.cfg.liquid_preset,
                 self.cfg.liquid_smooth,
+                self.cfg.sph_mode,
                 self.cfg.sph_surface_res,
             )
                 .hash(&mut h);
@@ -2620,18 +3031,20 @@ impl Cfd3d {
                 }
             }
         }
-        // the liquid of free-surface domains (3D VOF/SPH + 2D extruded slab)
+        // the liquid of free-surface domains (3D VOF/SPH + 2D extruded slab), reusing shared `self.cache.liquids`
+        let abs_scale = if setting.liquid_absorption.is_finite() { setting.liquid_absorption.max(0.0) } else { 1.0 };
         for &(di, fi) in &liq_cands {
             let d = &ds[di];
             let style = self.cfg.liquid_preset.unwrap_or(d.liquid_style);
-            let sph_res = if is_sph_domain(d) { self.cfg.sph_surface_res } else { 0 };
-            if let Some(m) = extract_liquid_mesh(d, fi, self.cfg.liquid_smooth, style, 2_000_000, sph_res) {
-                let med = media.get_or_insert_with(render_panel::empty_media);
+            let cached = self.get_liquid_mesh(d, di, fi, style, 2_000_000);
+            if !cached.tris.is_empty() {
+                let med = media.get_or_insert_with(|| render_panel::empty_media(abs_scale));
+                med.liquid_absorption_scale = abs_scale;
                 if med.liquids.is_empty() {
                     med.liquid_ior = style.ior();
-                    med.liquid_absorption = style.absorption();
+                    med.liquid_absorption = style.absorption().map(|a| a * abs_scale);
                 }
-                med.liquids.push(m);
+                med.liquids.push(cached.to_liquid_mesh());
             }
         }
         let out = media.map(|m| MediaInput { media: Arc::new(m), setting, key });
@@ -2668,7 +3081,7 @@ impl Cfd3d {
             let mut box_lo = fr.lo(d.axes);
             let mut box_sz = d.size;
             if !d.dim3 && is_liquid_domain(d) && self.cfg.liquid_show {
-                let thick = liquid_slab_thickness(d);
+                let thick = volume::liquid_slab_thickness(d);
                 let ax = d.axes[2];
                 box_lo[ax] = box_lo[ax] + d.plane_at - 0.5 * thick;
                 box_sz[ax] = thick;
@@ -2743,12 +3156,25 @@ impl Cfd3d {
         let ds = domains(r);
         let extras = &fr3.extras;
         let ax = ["x", "y", "z"];
+        let u_m = self.unit_sel("m");
+        let u_vel = self.unit_sel("m/s");
+        let u_p = self.unit_sel("Pa");
+        let u_t = self.unit_sel("K");
         for s in &fr3.drawn {
             let d = &ds[s.di];
             let fr = &d.frames[s.fi];
             let lo = fr.lo(d.axes);
             let tol = 1e-4 * d.size.iter().cloned().fold(0.0, f64::max).max(1e-9);
-            let pos = format!("{} · x = {} m, y = {} m, z = {} m", d.comp, fmt2(p[0]), fmt2(p[1]), fmt2(p[2]));
+            let pos = format!(
+                "{} · x = {} {}, y = {} {}, z = {} {}",
+                d.comp,
+                fmt2(u_m.v(p[0])),
+                u_m.shown,
+                fmt2(u_m.v(p[1])),
+                u_m.shown,
+                fmt2(u_m.v(p[2])),
+                u_m.shown
+            );
             match s.at {
                 None => {
                     if (p[d.axes[2]] - lo[d.axes[2]] - d.plane_at).abs() > tol && d.dim3 {
@@ -2761,25 +3187,31 @@ impl Cfd3d {
                     let (x, y) = ((xa / d.extent[0] * fr.w as f64 - 0.5) as f32, (xb / d.extent[1] * fr.h as f64 - 0.5) as f32);
                     let v = plane_values(s.field, fr, d, extras);
                     let b = |v: &[f32]| bilinear(v, fr.w, fr.h, x, y) as f64;
+                    let native_u = s.field.unit(extras);
+                    let field_line = if native_u.is_empty() || native_u == "-" {
+                        format!("{} = {}", s.field.name(extras), fmt2(b(&v)))
+                    } else {
+                        let uf = self.unit_sel(&native_u);
+                        format!("{} = {} {}", s.field.name(extras), fmt2(uf.v(b(&v))), uf.shown)
+                    };
                     let un_str = if d.dim3 && fr.un.len() == fr.w * fr.h {
-                        format!(", u_{} = {}", ax[d.axes[2]], fmt2(b(&fr.un)))
+                        format!(", u_{} = {}", ax[d.axes[2]], fmt2(u_vel.v(b(&fr.un))))
                     } else {
                         String::new()
                     };
                     let mut text = format!(
-                        "{pos}\n{} = {} {}\nu_{} = {}, u_{} = {}{} m/s, p = {} Pa",
-                        s.field.name(extras),
-                        fmt2(b(&v)),
-                        s.field.unit(extras),
+                        "{pos}\n{field_line}\nu_{} = {}, u_{} = {}{} {}, p = {} {}",
                         ax[d.axes[0]],
-                        fmt2(b(&fr.ua)),
+                        fmt2(u_vel.v(b(&fr.ua))),
                         ax[d.axes[1]],
-                        fmt2(b(&fr.ub)),
+                        fmt2(u_vel.v(b(&fr.ub))),
                         un_str,
-                        fmt2(b(&fr.p))
+                        u_vel.shown,
+                        fmt2(u_p.v(b(&fr.p))),
+                        u_p.shown
                     );
                     if !fr.temp.is_empty() {
-                        text += &format!(", T = {} K", fmt2(b(&fr.temp)));
+                        text += &format!(", T = {} {}", fmt2(u_t.v(b(&fr.temp))), u_t.shown);
                     }
                     let (i, j) = ((x.round().max(0.0) as usize).min(fr.w - 1), (y.round().max(0.0) as usize).min(fr.h - 1));
                     if fr.solid[j * fr.w + i] > 127 {
@@ -2794,18 +3226,25 @@ impl Cfd3d {
                     let g = self.grid(d, s.di, s.fi)?;
                     let l = g.locate(p)?;
                     let u = g.vel(l);
+                    let val = g.at(g.values(s.field, extras), l) as f64;
+                    let native_u = s.field.unit(extras);
+                    let field_line = if native_u.is_empty() || native_u == "-" {
+                        format!("{} = {}", s.field.name(extras), fmt2(val))
+                    } else {
+                        let uf = self.unit_sel(&native_u);
+                        format!("{} = {} {}", s.field.name(extras), fmt2(uf.v(val)), uf.shown)
+                    };
                     let mut text = format!(
-                        "{pos}\n{} = {} {}\nu = ({}, {}, {}) m/s, p = {} Pa",
-                        s.field.name(extras),
-                        fmt2(g.at(g.values(s.field, extras), l) as f64),
-                        s.field.unit(extras),
-                        fmt2(u[0] as f64),
-                        fmt2(u[1] as f64),
-                        fmt2(u[2] as f64),
-                        fmt2(g.at(&g.p, l) as f64)
+                        "{pos}\n{field_line}\nu = ({}, {}, {}) {}, p = {} {}",
+                        fmt2(u_vel.v(u[0] as f64)),
+                        fmt2(u_vel.v(u[1] as f64)),
+                        fmt2(u_vel.v(u[2] as f64)),
+                        u_vel.shown,
+                        fmt2(u_p.v(g.at(&g.p, l) as f64)),
+                        u_p.shown
                     );
                     if g.t.len() == g.len() {
-                        text += &format!(", T = {} K", fmt2(g.at(&g.t, l) as f64));
+                        text += &format!(", T = {} {}", fmt2(u_t.v(g.at(&g.t, l) as f64)), u_t.shown);
                     }
                     if g.at(&g.solid, l) > 0.5 {
                         text += "\n(solid)";
@@ -2818,7 +3257,22 @@ impl Cfd3d {
         let (f, ws) = fr3.walls.as_ref()?;
         let w = ws.iter().find(|w| w.solid_at(p).is_some_and(|s| s > 0.05))?;
         let v = w.at(p, [0.0; 3])?;
-        Some(format!("x = {} m, y = {} m, z = {} m\n{} on the surface = {} {}", fmt2(p[0]), fmt2(p[1]), fmt2(p[2]), f.name(extras), fmt2(v as f64), f.unit(extras)))
+        let native = f.unit(extras);
+        let surf_line = if native.is_empty() || native == "-" {
+            format!("{} on the surface = {}", f.name(extras), fmt2(v as f64))
+        } else {
+            let uf = self.unit_sel(&native);
+            format!("{} on the surface = {} {}", f.name(extras), fmt2(uf.v(v as f64)), uf.shown)
+        };
+        Some(format!(
+            "x = {} {}, y = {} {}, z = {} {}\n{surf_line}",
+            fmt2(u_m.v(p[0])),
+            u_m.shown,
+            fmt2(u_m.v(p[1])),
+            u_m.shown,
+            fmt2(u_m.v(p[2])),
+            u_m.shown
+        ))
     }
 }
 
@@ -2934,207 +3388,186 @@ fn is_sph_domain(d: &DomainViz) -> bool {
     d.is_sph || d.part_sets.iter().any(|p| p.is_liquid)
 }
 
-/// Visual extrusion thickness [m] of a 2D free-surface domain rendered as a 3D translucent glass-tank liquid slab.
-fn liquid_slab_thickness(d: &DomainViz) -> f64 {
-    let max_ext = d.extent[0].max(d.extent[1]).max(1e-6);
-    (0.15 * max_ext).max(d.size[d.axes[2]]).min(0.35 * max_ext)
+/// Evaluates vorticity magnitude or Q-criterion at grid cell `(i, j, m)` directly from quantized velocity fields
+/// without allocating full decoded volumes.
+#[inline]
+fn vol_vel_invariant_at(v: &VolFrame, h: [f64; 3], i: usize, j: usize, m: usize, want_q: bool) -> f32 {
+    let n = v.n;
+    let id_of = |a: usize, b: usize, c: usize| (c * n[1] + b) * n[0] + a;
+    let u = [&v.ux, &v.uy, &v.uz];
+    let diff = |comp: usize, axis: usize| -> f64 {
+        if n[axis] < 2 {
+            return 0.0;
+        }
+        let mut lo = [i, j, m];
+        let mut hi = [i, j, m];
+        lo[axis] = lo[axis].saturating_sub(1);
+        hi[axis] = (hi[axis] + 1).min(n[axis] - 1);
+        let dist = ((hi[axis] - lo[axis]) as f64 * h[axis]).max(1e-12);
+        (u[comp].get(id_of(hi[0], hi[1], hi[2])) - u[comp].get(id_of(lo[0], lo[1], lo[2]))) as f64 / dist
+    };
+    if want_q {
+        let jm = [
+            [diff(0, 0), diff(0, 1), diff(0, 2)],
+            [diff(1, 0), diff(1, 1), diff(1, 2)],
+            [diff(2, 0), diff(2, 1), diff(2, 2)],
+        ];
+        let (mut s2, mut w2) = (0.0, 0.0);
+        for a in 0..3 {
+            for b in 0..3 {
+                let s = 0.5 * (jm[a][b] + jm[b][a]);
+                let w = 0.5 * (jm[a][b] - jm[b][a]);
+                s2 += s * s;
+                w2 += w * w;
+            }
+        }
+        (0.5 * (w2 - s2)) as f32
+    } else {
+        let wx = diff(2, 1) - diff(1, 2);
+        let wy = diff(0, 2) - diff(2, 0);
+        let wz = diff(1, 0) - diff(0, 1);
+        (wx * wx + wy * wy + wz * wz).sqrt() as f32
+    }
 }
 
-/// Extrudes a 2D free-surface domain's fill fraction `phi` (or splatted 2D SPH particles) and flow speed into a
-/// thin 3D [`VolumeGrid`] pair so `volume::liquid_surface_with` generates a smooth closed 3D translucent slab with
-/// curved meniscus edges and crest foam.
-fn build_2d_liquid_grids(d: &DomainViz, fi: usize, sph_surface_res: u32) -> Option<(VolumeGrid, VolumeGrid)> {
-    let fr = d.frames.get(fi)?;
-    if !(d.extent[0] > 0.0 && d.extent[1] > 0.0) {
+/// Finite `(min, max)` of quantity `f` over non-solid cells of a quantized 3D `VolFrame`, decoding only the field(s)
+/// required by `f` with zero temporary volume allocations.
+fn vol_field_minmax(v: &VolFrame, size: [f64; 3], f: VField, d: &DomainViz, extras: &[ExtraMeta]) -> Option<(f32, f32)> {
+    let n = v.n;
+    let nn = n[0] * n[1] * n[2];
+    if nn == 0 {
         return None;
     }
-    let [a0, a1, a2] = d.axes;
-    let thick = liquid_slab_thickness(d);
-    let n_norm = 4usize;
-
-    let force_sph_particles = is_sph_domain(d)
-        && sph_surface_res > 0
-        && fr.particles.iter().any(|pf| {
-            !pf.pos.is_empty()
-                && (d.is_sph || d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid))
-        });
-
-    // 1. Obtain 2D (phi, speed, solid) at moderate resolution (<= 140 on longer side)
-    let (fw, fh, phi2, spd2, sol2): (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>) = if !force_sph_particles
-        && fr.w >= 2
-        && fr.h >= 2
-        && let Some(phi_k) = volume::cfd_extra_index(d, "phi")
-        && let Some(ep) = fr.extra.get(phi_k)
-        && ep.v.len() == fr.w * fr.h
-    {
-        let (w0, h0) = (fr.w, fr.h);
-        let spd0 = fr.speed();
-        let max_side = 140usize;
-        if w0.max(h0) <= max_side {
-            let sol0: Vec<f32> = if fr.solid.len() == w0 * h0 {
-                fr.solid.iter().map(|&s| s as f32 / 255.0).collect()
-            } else {
-                vec![0.0; w0 * h0]
-            };
-            (w0, h0, ep.v.clone(), spd0, sol0)
-        } else {
-            let scale = max_side as f64 / w0.max(h0) as f64;
-            let fw = ((w0 as f64 * scale).round() as usize).max(2);
-            let fh = ((h0 as f64 * scale).round() as usize).max(2);
-            let mut phi_ds = vec![0.0f32; fw * fh];
-            let mut spd_ds = vec![0.0f32; fw * fh];
-            let mut sol_ds = vec![0.0f32; fw * fh];
-            for j in 0..fh {
-                let y0 = j * h0 / fh;
-                let y1 = ((j + 1) * h0 / fh).max(y0 + 1).min(h0);
-                for i in 0..fw {
-                    let x0 = i * w0 / fw;
-                    let x1 = ((i + 1) * w0 / fw).max(x0 + 1).min(w0);
-                    let (mut ps, mut ss, mut sls, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                    for yy in y0..y1 {
-                        for xx in x0..x1 {
-                            let idx = yy * w0 + xx;
-                            let pv = ep.v[idx];
-                            if pv.is_finite() {
-                                ps += pv;
-                            }
-                            if let Some(&sv) = spd0.get(idx)
-                                && sv.is_finite()
-                            {
-                                ss += sv;
-                            }
-                            if let Some(&sl) = fr.solid.get(idx) {
-                                sls += sl as f32 / 255.0;
-                            }
-                            cnt += 1.0;
-                        }
-                    }
-                    let inv = 1.0 / cnt.max(1.0);
-                    phi_ds[j * fw + i] = ps * inv;
-                    spd_ds[j * fw + i] = ss * inv;
-                    sol_ds[j * fw + i] = sls * inv;
-                }
-            }
-            (fw, fh, phi_ds, spd_ds, sol_ds)
+    let is_fluid = |i: usize| v.solid.get(i).is_none_or(|&s| s < 128);
+    let qf_minmax = |qf: &QField| -> Option<(f32, f32)> {
+        if qf.len() != nn {
+            return None;
         }
-    } else if is_sph_domain(d) && !fr.particles.is_empty() {
-        // Splat 2D SPH liquid particles onto a 2D field grid
-        let max_side = if sph_surface_res > 0 { sph_surface_res as usize } else { 72usize };
-        let (fw, fh) = if d.extent[0] >= d.extent[1] {
-            (max_side, ((max_side as f64 * d.extent[1] / d.extent[0]).round() as usize).clamp(8, max_side))
-        } else {
-            (((max_side as f64 * d.extent[0] / d.extent[1]).round() as usize).clamp(8, max_side), max_side)
-        };
-        let hx = d.extent[0] / fw as f64;
-        let hy = d.extent[1] / fh as f64;
-        let h_max = hx.max(hy);
-        let lo = fr.lo(d.axes);
-        let mut w_acc = vec![0.0f32; fw * fh];
-        let mut s_acc = vec![0.0f32; fw * fh];
-        let mut any = false;
-        for pf in &fr.particles {
-            let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
-            if !(set_meta.is_some_and(|s| s.is_liquid) || d.is_sph) {
-                continue;
-            }
-            let diam = set_meta.map(|s| s.diameter).filter(|&v| v > 0.0).unwrap_or(d.dx.max(h_max));
-            let rad = (1.6 * diam).max(1.75 * h_max);
-            let rx = (rad / hx).ceil() as isize;
-            let ry = (rad / hy).ceil() as isize;
-            for (k, pos) in pf.pos.iter().enumerate() {
-                if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
-                    continue;
+        let s = (qf.hi - qf.lo) / 65535.0;
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (i, &q) in qf.q.iter().enumerate() {
+            if is_fluid(i) {
+                let val = qf.lo + q as f32 * s;
+                if val.is_finite() {
+                    lo = lo.min(val);
+                    hi = hi.max(val);
                 }
-                let u = pos[a0] as f64 - lo[a0];
-                let v = pos[a1] as f64 - lo[a1];
-                let ci = (u / hx - 0.5).round() as isize;
-                let cj = (v / hy - 0.5).round() as isize;
-                let sp = pf.vel.get(k).map(|vv| (vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]).sqrt()).unwrap_or(0.0);
-                for dj in -ry..=ry {
-                    let jj = cj + dj;
-                    if jj < 0 || jj >= fh as isize {
-                        continue;
+            }
+        }
+        lo.is_finite().then_some((lo, hi))
+    };
+    match f {
+        VField::Ux => qf_minmax(&v.ux),
+        VField::Uy => qf_minmax(&v.uy),
+        VField::Uz => qf_minmax(&v.uz),
+        VField::Pressure => qf_minmax(&v.p),
+        VField::Temperature => qf_minmax(&v.temp),
+        VField::Extra(_) => extra_index(f, d, extras).and_then(|k| v.extra.get(k)).and_then(qf_minmax),
+        VField::Speed => {
+            if v.ux.len() != nn || v.uy.len() != nn || v.uz.len() != nn {
+                return None;
+            }
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for i in 0..nn {
+                if is_fluid(i) {
+                    let (ux, uy, uz) = (v.ux.get(i), v.uy.get(i), v.uz.get(i));
+                    let sp = (ux * ux + uy * uy + uz * uz).sqrt();
+                    if sp.is_finite() {
+                        lo = lo.min(sp);
+                        hi = hi.max(sp);
                     }
-                    let dy = (jj as f64 + 0.5) * hy - v;
-                    for di in -rx..=rx {
-                        let ii = ci + di;
-                        if ii < 0 || ii >= fw as isize {
+                }
+            }
+            lo.is_finite().then_some((lo, hi))
+        }
+        VField::Vorticity | VField::QCriterion => {
+            if v.ux.len() != nn || v.uy.len() != nn || v.uz.len() != nn {
+                return None;
+            }
+            let want_q = matches!(f, VField::QCriterion);
+            let h = [0, 1, 2].map(|k| size[k] / n[k].max(1) as f64);
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for m in 0..n[2] {
+                for j in 0..n[1] {
+                    let row = (m * n[1] + j) * n[0];
+                    for i in 0..n[0] {
+                        if !is_fluid(row + i) {
                             continue;
                         }
-                        let dx = (ii as f64 + 0.5) * hx - u;
-                        let r = (dx * dx + dy * dy).sqrt() / rad;
-                        if r < 1.0 {
-                            let w = ((1.0 - r) * (1.0 - r)) as f32;
-                            let idx = jj as usize * fw + ii as usize;
-                            w_acc[idx] += w;
-                            s_acc[idx] += w * sp;
-                            any = true;
+                        let val = vol_vel_invariant_at(v, h, i, j, m, want_q);
+                        if val.is_finite() {
+                            lo = lo.min(val);
+                            hi = hi.max(val);
                         }
                     }
                 }
             }
+            lo.is_finite().then_some((lo, hi))
         }
-        if !any {
-            return None;
-        }
-        let mut nz: Vec<f32> = w_acc.iter().copied().filter(|&w| w > 1e-6).collect();
-        if nz.is_empty() {
-            return None;
-        }
-        let k75 = (nz.len() * 3 / 4).min(nz.len() - 1);
-        let ref_w = (*nz.select_nth_unstable_by(k75, |a, b| a.total_cmp(b)).1 * 0.65).max(1e-6);
-        let phi_s: Vec<f32> = w_acc.iter().map(|&w| (w / ref_w).clamp(0.0, 1.0)).collect();
-        let spd_s: Vec<f32> = w_acc.iter().zip(&s_acc).map(|(&w, &s)| if w > 1e-6 { s / w } else { 0.0 }).collect();
-        (fw, fh, phi_s, spd_s, vec![0.0; fw * fh])
-    } else {
+    }
+}
+
+/// Finite `(min, max)` of quantity `f` at fluid cells adjacent to solid walls in a quantized 3D `VolFrame`.
+fn vol_wall_minmax(v: &VolFrame, size: [f64; 3], f: VField, d: &DomainViz, extras: &[ExtraMeta]) -> Option<(f32, f32)> {
+    let n = v.n;
+    let nn = n[0] * n[1] * n[2];
+    if nn == 0 || v.solid.len() != nn || !v.solid.iter().any(|&s| s >= 128) {
         return None;
-    };
-
-    // 2. Extrude 2D (fw, fh) into world-indexed 3D VolumeGrid along normal axis a2
-    let mut n3 = [1usize; 3];
-    n3[a0] = fw;
-    n3[a1] = fh;
-    n3[a2] = n_norm;
-    let mut lo3 = fr.lo(d.axes);
-    lo3[a2] = lo3[a2] + d.plane_at - 0.5 * thick;
-    let mut h3 = [1.0f64; 3];
-    h3[a0] = d.extent[0] / fw as f64;
-    h3[a1] = d.extent[1] / fh as f64;
-    h3[a2] = thick / n_norm as f64;
-
-    let total = n3[0] * n3[1] * n3[2];
-    let mut phi_vals = vec![0.0f32; total];
-    let mut spd_vals = vec![0.0f32; total];
-    for w_layer in 0..n_norm {
-        let edge_layer = w_layer == 0 || w_layer + 1 == n_norm;
-        for v in 0..fh {
-            for u in 0..fw {
-                let sidx = v * fw + u;
-                let mut idx3 = [0usize; 3];
-                idx3[a0] = u;
-                idx3[a1] = v;
-                idx3[a2] = w_layer;
-                let dst = (idx3[2] * n3[1] + idx3[1]) * n3[0] + idx3[0];
-                if sol2[sidx] > 0.5 {
-                    phi_vals[dst] = f32::NAN;
-                    spd_vals[dst] = f32::NAN;
-                } else {
-                    let mut pv = phi2[sidx].clamp(0.0, 1.0);
-                    // Subtle meniscus rounding on front and back glass-tank walls
-                    if edge_layer && pv > 0.05 && pv < 0.95 {
-                        pv *= 0.94;
+    }
+    let id_of = |i: usize, j: usize, k: usize| (k * n[1] + j) * n[0] + i;
+    let is_solid = |i: usize, j: usize, k: usize| v.solid[id_of(i, j, k)] >= 128;
+    let h = [0, 1, 2].map(|k| size[k] / n[k].max(1) as f64);
+    let extra_qf = extra_index(f, d, extras).and_then(|k| v.extra.get(k));
+    // Verify required quantized buffers exist before scanning.
+    match f {
+        VField::Ux if v.ux.len() != nn => return None,
+        VField::Uy if v.uy.len() != nn => return None,
+        VField::Uz if v.uz.len() != nn => return None,
+        VField::Pressure if v.p.len() != nn => return None,
+        VField::Temperature if v.temp.len() != nn => return None,
+        VField::Extra(_) if extra_qf.is_none_or(|q| q.len() != nn) => return None,
+        VField::Speed | VField::Vorticity | VField::QCriterion if v.ux.len() != nn || v.uy.len() != nn || v.uz.len() != nn => return None,
+        _ => {}
+    }
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for k in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                let id = id_of(i, j, k);
+                if v.solid[id] >= 128 {
+                    continue;
+                }
+                let touches = (i > 0 && is_solid(i - 1, j, k))
+                    || (i + 1 < n[0] && is_solid(i + 1, j, k))
+                    || (j > 0 && is_solid(i, j - 1, k))
+                    || (j + 1 < n[1] && is_solid(i, j + 1, k))
+                    || (k > 0 && is_solid(i, j, k - 1))
+                    || (k + 1 < n[2] && is_solid(i, j, k + 1));
+                if !touches {
+                    continue;
+                }
+                let val = match f {
+                    VField::Ux => v.ux.get(id),
+                    VField::Uy => v.uy.get(id),
+                    VField::Uz => v.uz.get(id),
+                    VField::Pressure => v.p.get(id),
+                    VField::Temperature => v.temp.get(id),
+                    VField::Extra(_) => extra_qf.map_or(0.0, |q| q.get(id)),
+                    VField::Speed => {
+                        let (ux, uy, uz) = (v.ux.get(id), v.uy.get(id), v.uz.get(id));
+                        (ux * ux + uy * uy + uz * uz).sqrt()
                     }
-                    phi_vals[dst] = pv;
-                    spd_vals[dst] = spd2.get(sidx).copied().unwrap_or(0.0);
+                    VField::Vorticity => vol_vel_invariant_at(v, h, i, j, k, false),
+                    VField::QCriterion => vol_vel_invariant_at(v, h, i, j, k, true),
+                };
+                if val.is_finite() {
+                    lo = lo.min(val);
+                    hi = hi.max(val);
                 }
             }
         }
     }
-    let n3_u32 = n3.map(|x| x as u32);
-    Some((
-        VolumeGrid::new("fill fraction φ", n3_u32, lo3, h3, phi_vals),
-        VolumeGrid::new("speed |u| [m/s]", n3_u32, lo3, h3, spd_vals),
-    ))
+    lo.is_finite().then_some((lo, hi))
 }
 
 /// Extracts a smooth closed [`volume::LiquidMesh`] for a 3D or 2D free-surface (VOF or SPH) domain frame.
@@ -3168,7 +3601,7 @@ fn extract_liquid_mesh(
         }
         None
     } else {
-        let (phi, speed) = build_2d_liquid_grids(d, fi, sph_surface_res)?;
+        let (phi, speed) = volume::build_2d_liquid_grids(d, fi, sph_surface_res)?;
         let m = volume::liquid_surface_with(&phi, 0.5, max_tris, smooth, Some(&speed), style);
         (!m.tris.is_empty()).then_some(m)
     }

@@ -5,7 +5,7 @@
 
 use super::canvas::{Canvas, Selection, comp_color_and_tag, comp_matches_search, comp_rect, components_bounds};
 use super::icons::{self, ui as ic};
-use super::theme;
+use super::{theme, viewkit};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::geom::GeomDim;
 use omp::library::{self, Cat};
@@ -106,8 +106,9 @@ fn tree_row(
 
     let painter = ui.painter();
 
-    // Blue selection pill / soft hover pill / subtle leaf card
-    let sel_bg = theme::tree_sel_bg();
+    // Selection pill / soft hover pill / subtle leaf card
+    let sel_bg = theme::tree_sel_bg_for(dark);
+    let sel_fg = theme::tree_sel_fg(dark);
     let pill_bg = if selected {
         Some(sel_bg)
     } else if hovered {
@@ -122,52 +123,52 @@ fn tree_row(
     }
 
     let text_col = if selected {
-        Color32::WHITE
-    } else if dark {
-        Color32::from_gray(225)
+        sel_fg
     } else {
-        Color32::from_gray(35)
+        ui.visuals().text_color()
     };
-    let tri_col = if dark { Color32::from_gray(155) } else { Color32::from_gray(115) };
+    let tri_col = ui.visuals().weak_text_color();
 
     if let Some(open) = expandable {
         paint_disclosure(painter, tri_center, open, tri_col);
     }
 
     let icon_rect = Rect::from_center_size(Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y), Vec2::splat(13.0));
-    let ic_c = if selected { Color32::WHITE } else { icon_col };
+    let ic_c = if selected { sel_fg } else { icon_col };
     icons::paint(painter, icon_rect, icon, ic_c);
 
-    // Reserve space on the right for badge / issue dot / geometry shortcut
+    // Reserve space on the right for badge / issue icon / geometry shortcut
     let mut right_edge = pill_rect.right() - 5.0;
+    let mut g_hov = false;
     if let Some(gr) = geom_btn_rect {
-        let g_hov = resp.hover_pos().is_some_and(|p| gr.contains(p));
+        g_hov = resp.hover_pos().is_some_and(|p| gr.contains(p));
         let gc = if selected {
-            Color32::from_white_alpha(if g_hov { 255 } else { 200 })
+            if g_hov { sel_fg } else { sel_fg.gamma_multiply(0.82) }
         } else if g_hov {
-            theme::tree_accent()
-        } else if dark {
-            Color32::from_gray(145)
+            theme::tree_accent_for(dark)
         } else {
-            Color32::from_gray(120)
+            ui.visuals().weak_text_color()
         };
         icons::paint(painter, gr.shrink(2.0), ic::CUBE, gc);
         right_edge = gr.left() - 3.0;
     }
     if let Some(is_err) = issue {
-        let dot_c = if is_err { theme::error(dark) } else { theme::warn(dark) };
-        painter.circle_filled(Pos2::new(right_edge - 3.0, pill_rect.center().y), 3.0, dot_c);
-        right_edge -= 9.0;
+        let (iss_icon, iss_col) = if is_err {
+            (ic::ERROR, theme::error(dark))
+        } else {
+            (ic::WARNING, theme::warn(dark))
+        };
+        let ir = Rect::from_center_size(Pos2::new(right_edge - 6.0, pill_rect.center().y), Vec2::splat(12.0));
+        icons::paint(painter, ir, iss_icon, iss_col);
+        right_edge -= 14.0;
     }
     if let Some(badge) = right_badge {
         let bcol = if selected {
-            Color32::from_white_alpha(200)
-        } else if dark {
-            Color32::from_gray(145)
+            sel_fg.gamma_multiply(0.85)
         } else {
-            Color32::from_gray(115)
+            ui.visuals().weak_text_color()
         };
-        let bgal = painter.layout_no_wrap(badge.to_string(), FontId::proportional(10.5), bcol);
+        let bgal = painter.layout_no_wrap(badge.to_string(), FontId::proportional(theme::FONT_MIN), bcol);
         let bx = right_edge - bgal.size().x;
         painter.galley(Pos2::new(bx, pill_rect.center().y - bgal.size().y * 0.5), bgal, bcol);
         right_edge = bx - 5.0;
@@ -196,7 +197,9 @@ fn tree_row(
             clicked = true;
         }
     }
-    if let Some(tip) = tooltip {
+    if g_hov {
+        resp.on_hover_text("Open bound geometry in Geometry Editor");
+    } else if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
     }
     RowRes {
@@ -239,15 +242,6 @@ fn toggle_folder(ctx: &egui::Context, id: egui::Id, cur: bool) {
 }
 
 fn floating_panel_frame(dark: bool) -> egui::Frame {
-    let panel_bg = if dark {
-        Color32::from_rgba_unmultiplied(34, 37, 45, 236)
-    } else {
-        Color32::from_rgba_unmultiplied(252, 253, 255, 240)
-    };
-    let panel_stroke = Stroke::new(
-        1.0,
-        if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 24) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 26) },
-    );
     let shadow = egui::Shadow {
         offset: [0, 3],
         blur: 10,
@@ -255,9 +249,9 @@ fn floating_panel_frame(dark: bool) -> egui::Frame {
         color: Color32::from_black_alpha(if dark { 90 } else { 32 }),
     };
     egui::Frame::new()
-        .fill(panel_bg)
-        .stroke(panel_stroke)
-        .corner_radius(CornerRadius::same(7))
+        .fill(theme::popover_fill(dark))
+        .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+        .corner_radius(CornerRadius::same(theme::R_MD))
         .shadow(shadow)
         .inner_margin(egui::Margin::symmetric(7, 6))
 }
@@ -278,7 +272,8 @@ fn show_navigator(
     let searching = !query_lc.is_empty();
     let zoom_pct = format!("{:.0}%", canvas.zoom * 100.0);
     let area = egui::Area::new(egui::Id::unique(("map_navigator_overlay", doc_id)))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
+        .fade_in(false)
         .fixed_pos(anchor)
         .constrain_to(map_rect.shrink(4.0))
         .show(ctx, |ui| {
@@ -343,18 +338,10 @@ fn show_navigator(
                 let (resp, painter) = ui.allocate_painter(Vec2::new(panel_w, mini_h), Sense::click_and_drag());
                 let mini_rect = resp.rect;
 
-                let mini_bg = if dark {
-                    Color32::from_gray(22)
-                } else {
-                    Color32::from_rgb(238, 241, 246)
-                };
-                let mini_border = if dark {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                } else {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 24)
-                };
-                painter.rect_filled(mini_rect, CornerRadius::same(4), mini_bg);
-                painter.rect_stroke(mini_rect, CornerRadius::same(4), Stroke::new(1.0, mini_border), StrokeKind::Inside);
+                let mini_bg = theme::canvas_fill(dark);
+                let mini_border = theme::border_subtle(dark);
+                painter.rect_filled(mini_rect, CornerRadius::same(theme::R_SM), mini_bg);
+                painter.rect_stroke(mini_rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, mini_border), StrokeKind::Inside);
 
                 let view_world = canvas.view_world_rect(map_rect);
                 let world = if let Some(b) = components_bounds(project) {
@@ -388,7 +375,7 @@ fn show_navigator(
                 }
 
                 // Component rectangles
-                let sel_accent = theme::tree_accent();
+                let sel_accent = theme::tree_accent_for(dark);
                 for c in &project.components {
                     let cr = comp_rect(c);
                     let p0 = to_mini(cr.min);
@@ -398,11 +385,11 @@ fn show_navigator(
                     let mr = Rect::from_center_size(raw.center(), sz);
 
                     let mut col = if c.sub.is_some() {
-                        Color32::from_rgb(100, 145, 210)
+                        theme::subassembly(dark)
                     } else if let Some(def) = library::def(&c.kind) {
-                        comp_color_and_tag(canvas.color_mode, c, def, project, issues).0
+                        comp_color_and_tag(canvas.color_mode, c, def, project, issues, dark).0
                     } else {
-                        Color32::from_gray(130)
+                        ui.visuals().weak_text_color()
                     };
                     if searching && !comp_matches_search(c, project, query_lc) {
                         col = col.gamma_multiply(0.28);
@@ -492,10 +479,12 @@ pub fn show(
     let nav_bottom = show_navigator(ctx, doc_id, canvas, project, issues, map_rect, nav_anchor, tree_w, &query_lc);
 
     let anchor = Pos2::new(nav_anchor.x, nav_bottom + 8.0);
-    let max_h = (map_rect.bottom() - anchor.y - 42.0).max(90.0);
+    let bottom_margin = (canvas.last_hint_h + 10.0).max(42.0);
+    let max_h = (map_rect.bottom() - anchor.y - bottom_margin).max(90.0);
 
     egui::Area::new(egui::Id::unique(("model_tree_overlay", doc_id)))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
+        .fade_in(false)
         .fixed_pos(anchor)
         .constrain_to(map_rect.shrink(4.0))
         .show(ctx, |ui| {
@@ -527,7 +516,7 @@ pub fn show(
                                 egui::Label::new(
                                     RichText::new(format!("\"{}\" · {matched_count}/{total_comps}", canvas.search.trim()))
                                         .small()
-                                        .color(theme::tree_accent()),
+                                        .color(theme::tree_accent_for(dark)),
                                 )
                                 .truncate(),
                             );
@@ -589,72 +578,32 @@ pub fn show(
 
                 ui.add_space(3.0);
 
-                // ---- Search box inside the Model Tree (highlights matching components on the map)
+                // ---- Search box inside the Model Tree (highlights matching components and filters connections)
                 let search_id = egui::Id::unique(("model_tree_search", doc_id));
-                let search_frame = egui::Frame::new()
-                    .fill(if dark { Color32::from_gray(26) } else { Color32::from_rgb(240, 242, 247) })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if searching {
-                            theme::tree_accent()
-                        } else if dark {
-                            Color32::from_gray(62)
-                        } else {
-                            Color32::from_gray(208)
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(5, 3));
-
-                search_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let sc = if searching { theme::tree_accent() } else { Color32::GRAY };
-                        icons::show(ui, ic::SEARCH, 12.0, sc);
-                        let clear_w = if searching { 56.0 } else { 0.0 };
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut canvas.search)
-                                .id(search_id)
-                                .hint_text("Search components…")
-                                .frame(egui::Frame::NONE)
-                                .desired_width((ui.available_width() - clear_w).max(60.0)),
-                        );
-                        if focus_search {
-                            r.request_focus();
-                        }
-                        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            canvas.search.clear();
-                        }
-                        if searching {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 11.0)).frame_when_inactive(false))
-                                    .on_hover_text("Clear search (Esc)")
-                                    .clicked()
-                                {
-                                    canvas.search.clear();
-                                }
-                                let cnt_col = if matched_count == 0 {
-                                    theme::error(dark)
-                                } else {
-                                    theme::tree_accent()
-                                };
-                                ui.label(RichText::new(format!("{matched_count}/{total_comps}")).small().color(cnt_col));
-                            });
-                        }
-                    });
-                });
+                if focus_search {
+                    ctx.memory_mut(|m| m.request_focus(search_id));
+                }
+                let match_lbl = searching.then(|| format!("{matched_count}/{total_comps}"));
+                viewkit::search_box(
+                    ui,
+                    search_id,
+                    &mut canvas.search,
+                    "Search components & links…",
+                    match_lbl.as_deref(),
+                );
 
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(2.0);
 
-                // Map component issues: id -> worst severity (true = error, false = warning)
-                let mut comp_issue: HashMap<u32, bool> = HashMap::new();
+                // Map component issues: id -> (worst_is_error, issue_messages)
+                let mut comp_issue: HashMap<u32, (bool, Vec<String>)> = HashMap::new();
                 for is in issues {
                     if let Some(cid) = is.comp {
-                        let e = comp_issue.entry(cid).or_insert(false);
-                        *e |= is.error;
+                        let e = comp_issue.entry(cid).or_insert_with(|| (false, Vec::new()));
+                        e.0 |= is.error;
+                        let tag = if is.error { "Error" } else { "Warning" };
+                        e.1.push(format!("{tag}: {}", is.msg));
                     }
                 }
 
@@ -671,7 +620,7 @@ pub fn show(
                             let n_cases = project.cases.cases.len().max(1);
                             let study_lbl = format!(
                                 "Study: {} · {} {}",
-                                project.study.kind.key(),
+                                project.study.kind.name(),
                                 n_cases,
                                 if n_cases == 1 { "case" } else { "cases" }
                             );
@@ -681,7 +630,7 @@ pub fn show(
                                 0,
                                 None,
                                 ic::SETTINGS,
-                                if dark { Color32::from_gray(165) } else { Color32::from_gray(110) },
+                                ui.visuals().weak_text_color(),
                                 &study_lbl,
                                 None,
                                 info_sel,
@@ -785,7 +734,7 @@ pub fn show(
                                 false,
                                 None,
                                 false,
-                                None,
+                                Some("Placed subassembly instances at this level (double-click an instance to enter)"),
                             );
                             if fr.toggled || fr.clicked {
                                 toggle_folder(ctx, fid, open);
@@ -798,7 +747,12 @@ pub fn show(
                                     let sid = egui::Id::unique(("mt_sub_item", doc_id, c.id));
                                     let sopen = has_children && folder_open_state(ctx, sid, false, false);
                                     let sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
-                                    let tip = format!("Subassembly '{def_name}' — click to select, double-click to enter");
+                                    let mut tip = format!("Subassembly '{def_name}' — click to select, double-click to enter");
+                                    if let Some((_, msgs)) = comp_issue.get(&c.id) {
+                                        for m in msgs {
+                                            tip.push_str(&format!("\n• {m}"));
+                                        }
+                                    }
                                     let sr = tree_row(
                                         ui,
                                         1,
@@ -809,7 +763,7 @@ pub fn show(
                                         None,
                                         sel,
                                         true,
-                                        comp_issue.get(&c.id).copied(),
+                                        comp_issue.get(&c.id).map(|x| x.0),
                                         false,
                                         Some(&tip),
                                     );
@@ -829,8 +783,8 @@ pub fn show(
                                     {
                                         for inner in &sd.components {
                                             let ic_col = library::def(&inner.kind)
-                                                .map(|d| super::canvas::comp_color_and_tag(canvas.color_mode, inner, d, project, issues).0)
-                                                .unwrap_or(Color32::GRAY);
+                                                .map(|d| super::canvas::comp_color_and_tag(canvas.color_mode, inner, d, project, issues, dark).0)
+                                                .unwrap_or_else(|| ui.visuals().weak_text_color());
                                             let inner_r = tree_row(
                                                 ui,
                                                 2,
@@ -872,8 +826,8 @@ pub fn show(
                             let open = folder_open_state(ctx, fid, true, auto_expand);
                             let folder_col = items
                                 .first()
-                                .map(|(c, d)| super::canvas::comp_color_and_tag(canvas.color_mode, c, d, project, issues).0)
-                                .unwrap_or(Color32::GRAY);
+                                .map(|(c, d)| super::canvas::comp_color_and_tag(canvas.color_mode, c, d, project, issues, dark).0)
+                                .unwrap_or_else(|| ui.visuals().weak_text_color());
                             let cnt = format!("{}", items.len());
                             let fr = tree_row(
                                 ui,
@@ -896,23 +850,28 @@ pub fn show(
                                 for (c, def) in items {
                                     let sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
                                     let geom_aid = c.geom.as_ref().map(|g| g.asset_id);
-                                    let tip = if let Some(aid) = geom_aid {
+                                    let mut tip = if let Some(aid) = geom_aid {
                                         let gname = project.geometry(aid).map(|a| a.name.as_str()).unwrap_or("geometry");
                                         format!("{} ({}) · Geometry: {gname}\nClick to select · Double-click to center · Cube icon edits geometry", def.name, def.dim.short())
                                     } else {
                                         format!("{} ({})\nClick to select · Double-click to center on map", def.name, def.dim.short())
                                     };
+                                    if let Some((_, msgs)) = comp_issue.get(&c.id) {
+                                        for m in msgs {
+                                            tip.push_str(&format!("\n• {m}"));
+                                        }
+                                    }
                                     let cr = tree_row(
                                         ui,
                                         1,
                                         None,
                                         icons::kind(def.kind),
-                                        super::canvas::comp_color_and_tag(canvas.color_mode, c, def, project, issues).0,
+                                        super::canvas::comp_color_and_tag(canvas.color_mode, c, def, project, issues, dark).0,
                                         &c.name,
                                         None,
                                         sel,
                                         true,
-                                        comp_issue.get(&c.id).copied(),
+                                        comp_issue.get(&c.id).map(|x| x.0),
                                         geom_aid.is_some(),
                                         Some(&tip),
                                     );
@@ -957,24 +916,24 @@ pub fn show(
                                 }
                             })
                             .collect();
-                        if !matching_conns.is_empty() && (!searching || matched_count == 0) {
+                        if !matching_conns.is_empty() {
                             any_shown = true;
                             let fid = egui::Id::unique(("mt_conns", doc_id));
-                            let open = folder_open_state(ctx, fid, false, searching);
+                            let open = folder_open_state(ctx, fid, false, auto_expand);
                             let cnt = format!("{}", matching_conns.len());
                             let fr = tree_row(
                                 ui,
                                 0,
                                 Some(open),
                                 ic::LINK,
-                                if dark { Color32::from_gray(165) } else { Color32::from_gray(110) },
+                                ui.visuals().weak_text_color(),
                                 "Connections",
                                 Some(&cnt),
                                 false,
                                 false,
                                 None,
                                 false,
-                                None,
+                                Some("Connections wired between components at this level"),
                             );
                             if fr.toggled || fr.clicked {
                                 toggle_folder(ctx, fid, open);
@@ -987,7 +946,7 @@ pub fn show(
                                         1,
                                         None,
                                         ic::LINK,
-                                        if dark { Color32::from_gray(170) } else { Color32::from_gray(100) },
+                                        ui.visuals().weak_text_color(),
                                         &lbl,
                                         None,
                                         sel,
@@ -1006,15 +965,21 @@ pub fn show(
                         }
 
                         // 6. Notes folder (if any)
-                        let matching_notes: Vec<(usize, String)> = project
+                        let matching_notes: Vec<(usize, String, String)> = project
                             .notes
                             .iter()
                             .enumerate()
                             .filter_map(|(ni, n)| {
-                                let first_line = n.text.lines().next().unwrap_or("note").trim();
-                                let lbl = if first_line.is_empty() { "note" } else { first_line };
+                                let first_line = n.text.lines().next().unwrap_or("Note").trim();
+                                let lbl = if first_line.is_empty() { "Note" } else { first_line };
                                 if !searching || n.text.to_lowercase().contains(&query_lc) {
-                                    Some((ni, lbl.to_string()))
+                                    let full = n.text.trim();
+                                    let tip = if full.is_empty() {
+                                        "Empty note — click to select and edit".to_string()
+                                    } else {
+                                        format!("{full}\n\nClick to select and edit")
+                                    };
+                                    Some((ni, lbl.to_string(), tip))
                                 } else {
                                     None
                                 }
@@ -1023,41 +988,41 @@ pub fn show(
                         if !matching_notes.is_empty() {
                             any_shown = true;
                             let fid = egui::Id::unique(("mt_notes", doc_id));
-                            let open = folder_open_state(ctx, fid, false, searching);
+                            let open = folder_open_state(ctx, fid, false, auto_expand);
                             let cnt = format!("{}", matching_notes.len());
                             let fr = tree_row(
                                 ui,
                                 0,
                                 Some(open),
                                 ic::EDIT,
-                                if dark { Color32::from_gray(165) } else { Color32::from_gray(110) },
+                                ui.visuals().weak_text_color(),
                                 "Notes",
                                 Some(&cnt),
                                 false,
                                 false,
                                 None,
                                 false,
-                                None,
+                                Some("Text annotations placed on the Model Map"),
                             );
                             if fr.toggled || fr.clicked {
                                 toggle_folder(ctx, fid, open);
                             }
                             if open {
-                                for (ni, lbl) in matching_notes {
+                                for (ni, lbl, tip) in matching_notes {
                                     let sel = canvas.selected == Some(Selection::Note(ni));
                                     let nr = tree_row(
                                         ui,
                                         1,
                                         None,
                                         ic::EDIT,
-                                        if dark { Color32::from_gray(165) } else { Color32::from_gray(110) },
+                                        ui.visuals().weak_text_color(),
                                         &lbl,
                                         None,
                                         sel,
                                         true,
                                         None,
                                         false,
-                                        None,
+                                        Some(&tip),
                                     );
                                     if nr.clicked || nr.double_clicked {
                                         canvas.selected = Some(Selection::Note(ni));

@@ -4,12 +4,11 @@
 
 use super::canvas::Selection;
 use super::doc::Doc;
-use super::{View, props};
-use eframe::egui::{self, Color32, RichText};
+use super::icons::{self, ui as ic};
+use super::{View, props, theme};
+use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-const PURPLE: Color32 = Color32::from_rgb(150, 110, 215);
 
 /// Breadcrumb of the open levels (the model, then the subassemblies entered): clicking a name goes back to that level.
 /// Returns true when the model changed.
@@ -18,21 +17,23 @@ pub fn breadcrumb(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     if crumbs.len() < 2 {
         return false;
     }
+    let dark = ui.visuals().dark_mode;
+    let sub_col = theme::subassembly(dark);
     let mut goto: Option<usize> = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Editing inside").small().weak());
         for (i, name) in crumbs.iter().enumerate() {
             if i > 0 {
-                ui.label(RichText::new("▸").weak());
+                icons::show(ui, ic::CHEVRON_RIGHT, 11.0, ui.visuals().weak_text_color());
             }
             if i + 1 == crumbs.len() {
-                ui.label(RichText::new(name).strong().color(PURPLE));
+                ui.label(RichText::new(name).strong().color(sub_col));
             } else if ui.link(name).on_hover_text("Go back to this level").clicked() {
                 goto = Some(i);
             }
         }
         ui.separator();
-        if ui.button("◂ Back to the parent").clicked() {
+        if ui.add(icons::button(ic::CHEVRON_LEFT, "Back to parent")).clicked() {
             goto = Some(crumbs.len() - 2);
         }
     });
@@ -68,7 +69,7 @@ pub fn buttons(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     };
     let instance = single.and_then(|(id, is_inst)| is_inst.then_some(id));
     ui.separator();
-    ui.menu_button("Subassembly ▾", |ui| {
+    ui.menu_button((RichText::new("Subassembly"), icons::atom_sized(ic::CHEVRON_DOWN, 11.0)), |ui| {
         ui.set_min_width(185.0);
         if ui
             .add_enabled(!group_ids.is_empty(), egui::Button::new("Create subassembly"))
@@ -187,37 +188,71 @@ fn user_library(ui: &mut egui::Ui) -> Vec<(String, PathBuf)> {
     v
 }
 
-/// "Subassemblies" group of the component library panel: the definitions of this model and the user library.
-pub fn library_section(ui: &mut egui::Ui, d: &mut Doc) {
-    let defs: Vec<(String, String)> = omp::subassembly::rooted(&d.project).subs.iter().map(|s| (s.name.clone(), omp::subassembly::describe(&d.project, s))).collect();
-    if defs.is_empty() && d.canvas.placing_sub.is_none() {
+/// "Subassemblies" group of the component library panel: the definitions of this model, the user
+/// library, and file import. Always visible when not filtered out so saved library subassemblies
+/// and "Insert from a file…" remain accessible even when the model has 0 local subassemblies.
+pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand: bool) {
+    let dark = ui.visuals().dark_mode;
+    let sub_col = theme::subassembly(dark);
+    let q = filter.trim().to_lowercase();
+    let matches_sub = |name: &str, tip: &str| {
+        q.is_empty()
+            || name.to_lowercase().contains(&q)
+            || tip.to_lowercase().contains(&q)
+            || "subassembly subassemblies".contains(&q)
+    };
+    let defs: Vec<(String, String)> = omp::subassembly::rooted(&d.project)
+        .subs
+        .iter()
+        .map(|s| (s.name.clone(), omp::subassembly::describe(&d.project, s)))
+        .filter(|(n, tip)| matches_sub(n, tip))
+        .collect();
+    let lib: Vec<(String, PathBuf)> = user_library(ui)
+        .into_iter()
+        .filter(|(n, _)| matches_sub(n, ""))
+        .collect();
+    if !q.is_empty() && defs.is_empty() && lib.is_empty() && d.canvas.placing_sub.is_none() {
         return;
     }
-    egui::CollapsingHeader::new(RichText::new(format!("Subassemblies ({})", defs.len())).strong().color(PURPLE)).id_salt("lib_subassemblies").default_open(true).show(ui, |ui| {
-        for (name, tip) in &defs {
-            let sel = d.canvas.placing_sub.as_deref() == Some(name.as_str());
-            let r = ui.selectable_label(sel, format!("▣ {name}")).on_hover_text(format!("{tip}\n\nClick, then click on the map to place an instance."));
-            if r.clicked() {
-                d.canvas.placing_sub = if sel { None } else { Some(name.clone()) };
-                d.canvas.placing = None;
-                d.view = View::Map;
-            }
-        }
-        let lib = user_library(ui);
-        if !lib.is_empty() {
-            ui.label(RichText::new("Your library").small().weak());
-            for (name, path) in &lib {
-                if ui.selectable_label(false, format!("▤ {name}")).on_hover_text(format!("{}\n\nClick to add it to this model and place an instance.", path.display())).clicked() {
-                    insert_file(d, path);
+    let total = defs.len() + lib.len();
+    let default_open = !defs.is_empty() || !lib.is_empty() || d.canvas.placing_sub.is_some();
+    egui::CollapsingHeader::new(RichText::new(format!("Subassemblies ({total})")).strong().color(sub_col))
+        .id_salt("lib_subassemblies")
+        .default_open(default_open)
+        .open(auto_expand.then_some(true))
+        .show(ui, |ui| {
+            for (name, tip) in &defs {
+                let sel = d.canvas.placing_sub.as_deref() == Some(name.as_str());
+                let r = ui
+                    .selectable_label(sel, (icons::atom_colored(ic::FOLDER_OPEN, 14.0, sub_col), name.as_str()))
+                    .on_hover_text(format!("{tip}\n\nClick, then click on the map to place an instance."));
+                if r.clicked() {
+                    d.canvas.placing_sub = if sel { None } else { Some(name.clone()) };
+                    d.canvas.placing = None;
+                    d.view = View::Map;
                 }
             }
-        }
-        if ui.small_button("Insert from a file…").clicked()
-            && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).pick_file()
-        {
-            insert_file(d, &path);
-        }
-    });
+            if !lib.is_empty() {
+                ui.label(RichText::new("Your library").small().weak());
+                for (name, path) in &lib {
+                    if ui
+                        .selectable_label(false, (icons::atom_sized(ic::LIBRARY, 14.0), name.as_str()))
+                        .on_hover_text(format!("{}\n\nClick to add it to this model and place an instance.", path.display()))
+                        .clicked()
+                    {
+                        insert_file(d, path);
+                    }
+                }
+            }
+            if defs.is_empty() && lib.is_empty() {
+                ui.label(RichText::new("Group components on the map or insert a saved subassembly file.").small().weak());
+            }
+            if ui.add(icons::button(ic::IMPORT, "Insert from a file…")).clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).pick_file()
+            {
+                insert_file(d, &path);
+            }
+        });
 }
 
 /// Panel text for a multiple selection (nothing selected): the group button of the model info panel. Returns true when the
@@ -260,7 +295,7 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def {
                 match omp::subassembly::save_to_user_library(&d.project, &def) {
-                    Ok(p) => d.canvas.info = Some(format!("saved to the subassembly library: {}", p.display())),
+                    Ok(p) => d.canvas.info = Some(format!("Saved to the subassembly library: {}", p.display())),
                     Err(e) => d.canvas.message = Some(e),
                 }
             }
@@ -272,7 +307,7 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
                 && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).set_file_name(format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT)).save_file()
             {
                 match omp::subassembly::save_def(&d.project, &def, &path) {
-                    Ok(()) => d.canvas.info = Some(format!("saved {}", path.display())),
+                    Ok(()) => d.canvas.info = Some(format!("Saved {}", path.display())),
                     Err(e) => d.canvas.message = Some(e),
                 }
             }

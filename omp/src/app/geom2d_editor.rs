@@ -1,7 +1,8 @@
 //! Shared 2D orthographic canvas helpers (`Canvas2DState`, coordinate transforms,
 //! grid/axes, and sketch Bezier guides) used by the unified Geometry Editor (`geom_editor.rs`).
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, pos2};
+use super::theme;
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2};
 use omp::geom2d::{P, Seg};
 
 #[derive(Clone)]
@@ -81,8 +82,34 @@ pub(super) fn draw_grid_axes(
     sc: f64,
     vis: &egui::Visuals,
 ) {
+    let dark = vis.dark_mode;
     let step = nice_step(40.0 / sc);
-    let gcol = vis.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.5);
+    let major_col = theme::vp_grid_major(dark);
+    // Slightly stronger minor grid contrast in dark mode so fine cells stay legible on dark canvas
+    let minor_col = if dark {
+        Color32::from_gray(44)
+    } else {
+        theme::vp_grid_minor(false)
+    };
+    let scrim = theme::scrim_fill(dark);
+    let tick_col = vis.weak_text_color();
+    let tick_font = FontId::proportional(theme::FONT_MIN);
+
+    let paint_tick = |pos: Pos2, align: Align2, text: String| {
+        let galley = painter.layout_no_wrap(text, tick_font.clone(), tick_col);
+        let pad = Vec2::new(3.0, 1.0);
+        let sz = galley.size() + pad * 2.0;
+        let tl = match align {
+            Align2::LEFT_BOTTOM => pos2(pos.x, pos.y - sz.y),
+            Align2::RIGHT_TOP => pos2(pos.x - sz.x, pos.y),
+            Align2::CENTER_CENTER => pos2(pos.x - sz.x * 0.5, pos.y - sz.y * 0.5),
+            _ => pos,
+        };
+        let r = Rect::from_min_size(tl, sz);
+        painter.rect_filled(r, CornerRadius::same(2), scrim);
+        painter.galley(tl + pad, galley, tick_col);
+    };
+
     let (w0, w1) = (
         s2w(rect, vc, sc, rect.left_bottom()),
         s2w(rect, vc, sc, rect.right_top()),
@@ -93,22 +120,14 @@ pub(super) fn draw_grid_axes(
         let major = ((x / step).round() as i64) % 5 == 0;
         painter.line_segment(
             [pos2(a, rect.top()), pos2(a, rect.bottom())],
-            Stroke::new(
-                if major { 1.0 } else { 0.5 },
-                if major { gcol } else { gcol.gamma_multiply(0.5) },
-            ),
+            Stroke::new(if major { 1.0 } else { 0.75 }, if major { major_col } else { minor_col }),
         );
-        if major {
-            painter.text(
-                pos2(a + 2.0, rect.bottom() - 2.0),
-                Align2::LEFT_BOTTOM,
-                format!("{x:.6}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string(),
-                FontId::proportional(10.0),
-                vis.weak_text_color(),
-            );
+        if major && a >= rect.left() + 36.0 && a <= rect.right() - 28.0 {
+            let lbl = format!("{x:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string();
+            paint_tick(pos2(a + 2.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, lbl);
         }
         x += step;
     }
@@ -118,35 +137,44 @@ pub(super) fn draw_grid_axes(
         let major = ((y / step).round() as i64) % 5 == 0;
         painter.line_segment(
             [pos2(rect.left(), b), pos2(rect.right(), b)],
-            Stroke::new(
-                if major { 1.0 } else { 0.5 },
-                if major { gcol } else { gcol.gamma_multiply(0.5) },
-            ),
+            Stroke::new(if major { 1.0 } else { 0.75 }, if major { major_col } else { minor_col }),
         );
-        if major {
-            painter.text(
-                pos2(rect.left() + 2.0, b - 1.0),
-                Align2::LEFT_BOTTOM,
-                format!("{y:.6}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string(),
-                FontId::proportional(10.0),
-                vis.weak_text_color(),
-            );
+        if major && b >= rect.top() + 22.0 && b <= rect.bottom() - 24.0 {
+            let lbl = format!("{y:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string();
+            paint_tick(pos2(rect.left() + 2.0, b - 1.0), Align2::LEFT_BOTTOM, lbl);
         }
         y += step;
     }
     let o = w2s(rect, vc, sc, [0.0, 0.0]);
-    let acol = vis.widgets.noninteractive.fg_stroke.color.gamma_multiply(0.6);
-    painter.line_segment(
-        [pos2(rect.left(), o.y), pos2(rect.right(), o.y)],
-        Stroke::new(1.0, acol),
-    );
-    painter.line_segment(
-        [pos2(o.x, rect.top()), pos2(o.x, rect.bottom())],
-        Stroke::new(1.0, acol),
-    );
+    let x_col = theme::vp_axis(0, dark);
+    let y_col = theme::vp_axis(1, dark);
+    let x_axis_y = o.y.clamp(rect.top() + 14.0, rect.bottom() - 14.0);
+    let y_axis_x = o.x.clamp(rect.left() + 14.0, rect.right() - 14.0);
+    if o.y >= rect.top() && o.y <= rect.bottom() {
+        painter.line_segment(
+            [pos2(rect.left(), o.y), pos2(rect.right(), o.y)],
+            Stroke::new(1.1, x_col.gamma_multiply(0.7)),
+        );
+    }
+    if o.x >= rect.left() && o.x <= rect.right() {
+        painter.line_segment(
+            [pos2(o.x, rect.top()), pos2(o.x, rect.bottom())],
+            Stroke::new(1.1, y_col.gamma_multiply(0.7)),
+        );
+    }
+    // Axis labels ("X" on right end of horizontal axis, "Y" at top end of vertical axis)
+    let paint_axis_tag = |center: Pos2, label: &str, col: Color32| {
+        let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(theme::FONT_MIN), col);
+        let r = Rect::from_center_size(center, g.size() + Vec2::new(8.0, 4.0));
+        painter.rect_filled(r, CornerRadius::same(theme::R_SM), scrim);
+        painter.rect_stroke(r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.galley(r.min + Vec2::new(4.0, 2.0), g, col);
+    };
+    paint_axis_tag(pos2(rect.right() - 14.0, x_axis_y), "X", x_col);
+    paint_axis_tag(pos2(y_axis_x, rect.top() + 14.0), "Y", y_col);
 }
 
 pub(super) fn draw_sketch_guides(
@@ -158,18 +186,22 @@ pub(super) fn draw_sketch_guides(
     segs: &[Seg],
     accent: Color32,
 ) {
+    let stroke = Stroke::new(1.0, accent.gamma_multiply(0.5));
     let mut cur = start;
     for s in segs {
-        let guide: Vec<(P, P)> = match s {
-            Seg::Quad { c, to } => vec![(cur, *c), (*c, *to)],
-            Seg::Cubic { c1, c2, to } => vec![(cur, *c1), (*c2, *to)],
-            _ => vec![],
-        };
-        for (a, b) in guide {
-            painter.line_segment(
-                [w2s(rect, vc, sc, a), w2s(rect, vc, sc, b)],
-                Stroke::new(1.0, accent.gamma_multiply(0.5)),
-            );
+        match s {
+            Seg::Quad { c, to } => {
+                let p_cur = w2s(rect, vc, sc, cur);
+                let p_c = w2s(rect, vc, sc, *c);
+                let p_to = w2s(rect, vc, sc, *to);
+                painter.line_segment([p_cur, p_c], stroke);
+                painter.line_segment([p_c, p_to], stroke);
+            }
+            Seg::Cubic { c1, c2, to } => {
+                painter.line_segment([w2s(rect, vc, sc, cur), w2s(rect, vc, sc, *c1)], stroke);
+                painter.line_segment([w2s(rect, vc, sc, *c2), w2s(rect, vc, sc, *to)], stroke);
+            }
+            _ => {}
         }
         cur = s.end();
     }

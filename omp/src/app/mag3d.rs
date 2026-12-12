@@ -16,9 +16,11 @@
 //!   lookup for 2D planar & axisymmetric domains.
 
 use super::render_panel::{self, MediaInput, VolumeUi};
-use super::view3d::{Mag3dField, Mag3dOpts, Mag3dOptsUi};
-use super::viewkit::{fmt2, fmt_unit};
+use super::theme;
+use super::view3d::{Mag3dField, Mag3dOpts};
+use super::viewkit::{fmt2, fmt_unit, FieldVis, UnitSel};
 use eframe::egui::{self, Color32, RichText};
+use std::sync::Mutex;
 use omp::assemble::Visual;
 use omp::cfd::viz::QField;
 use omp::mag::viz::{
@@ -307,6 +309,22 @@ struct DomainGeomCache {
     hi: [f32; 2],
 }
 
+/// Cached 3D tetrahedral mesh acceleration structure (domain AABB, per-tet AABBs, 8×8×8 spatial grid).
+struct TetAccel {
+    dlo: [f64; 3],
+    dhi: [f64; 3],
+    diag: f64,
+    tet_aabb: Vec<[f32; 6]>,
+    cells: Vec<Vec<u32>>,
+}
+
+const TET_GRID_N: usize = 8;
+
+struct TetAccelCache {
+    key: (usize, usize),
+    domains: Vec<TetAccel>,
+}
+
 /// Persistent settings and derived caches for the 3D magnetics overlay.
 pub struct MagOverlay3d {
     pub enabled: bool,
@@ -329,6 +347,7 @@ pub struct MagOverlay3d {
     /// quantity of the volume drawn by the Enhanced and Path traced presets, and its transfer function
     pub live_q: MagQuantity,
     pub volume: VolumeUi,
+    field_vis: FieldVis,
 
     media_cache: Option<(u64, Option<MediaInput>)>,
     range_cache: Option<((usize, usize, Mag2dField3d), (f32, f32))>,
@@ -336,6 +355,7 @@ pub struct MagOverlay3d {
     geom_cache: Option<((usize, usize), Vec<DomainGeomCache>)>,
     device_peak_cache: Option<((usize, usize), Vec<(f64, f64, f64)>)>,
     catalog_cache: Option<MagCatalogCache>,
+    tet_accel_cache: Mutex<Option<TetAccelCache>>,
 }
 
 impl Default for MagOverlay3d {
@@ -360,12 +380,14 @@ impl Default for MagOverlay3d {
             show_devices: true,
             live_q: MagQuantity::BMag,
             volume: VolumeUi::default(),
+            field_vis: FieldVis { primary: true, slice_alpha: 0.85 },
             media_cache: None,
             range_cache: None,
             pot_range_cache: None,
             geom_cache: None,
             device_peak_cache: None,
             catalog_cache: None,
+            tet_accel_cache: Mutex::new(None),
         }
     }
 }
@@ -380,6 +402,9 @@ impl MagOverlay3d {
         self.device_peak_cache = None;
         self.catalog_cache = None;
         self.media_cache = None;
+        if let Ok(mut guard) = self.tet_accel_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// True when the case has any magnetics overlay data (2D/axi FE domains, 3D FE domains,
@@ -463,7 +488,21 @@ impl MagOverlay3d {
             return;
         }
         self.sync_catalog(mag, mag_3d, Some(m3d_opts));
-        ui.label(RichText::new("Magnetics").strong());
+        egui::CollapsingHeader::new(RichText::new("Magnetics").strong())
+            .id_salt("anim_sec_mag3d")
+            .default_open(false)
+            .show(ui, |ui| {
+                self.tree_with_3d_body(ui, mag, mag_3d, m3d_opts);
+            });
+    }
+
+    fn tree_with_3d_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        mag: Option<&MagViz>,
+        mag_3d: Option<&Mag3dViz>,
+        m3d_opts: &mut Mag3dOpts,
+    ) {
         ui.checkbox(&mut self.enabled, "show magnetics layer");
         if !self.enabled {
             return;
@@ -482,7 +521,8 @@ impl MagOverlay3d {
                 .map(|s| format!("{} ▾", s.short_label()))
                 .unwrap_or_else(|| "Select quantity ▾".into());
             let mut picked: Option<Mag3dSelection> = None;
-            ui.horizontal(|ui| {
+            let ctx = ui.ctx().clone();
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Quantity");
                 ui.menu_button(btn_text, |ui| {
                     ui.set_min_width(190.0);
@@ -497,7 +537,8 @@ impl MagOverlay3d {
                             ui.set_min_width(185.0);
                             for item in &comp.items {
                                 let active = self.selection.as_ref() == Some(&item.sel);
-                                let tip = format!("peak {}", fmt_unit(item.peak, item.unit));
+                                let us = UnitSel::get(&ctx, item.unit);
+                                let tip = format!("peak {}", fmt_unit(us.v(item.peak), &us.shown));
                                 if ui.selectable_label(active, &item.label).on_hover_text(tip).clicked() {
                                     picked = Some(item.sel.clone());
                                     ui.close();
@@ -525,80 +566,183 @@ impl MagOverlay3d {
         }
 
         let has_3d = mag_3d.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
-        if has_3d {
-            m3d_opts.ui_display_opts(ui, mag_3d);
-            if let Some(m3) = mag_3d {
-                let has_coils = m3.domains.iter().any(|d| !d.coils.is_empty());
-                let has_probes = m3.domains.iter().any(|d| !d.probes.is_empty());
-                if has_coils {
-                    ui.checkbox(&mut self.show_3d_coils, "show 3D coils");
-                }
-                if has_probes {
-                    ui.checkbox(&mut self.show_3d_probes, "show 3D field probes");
-                }
-            }
-            ui.separator();
-            ui.label(RichText::new("Rendered volume").strong()).on_hover_text(
-                "A translucent volume of one quantity for the Enhanced and Path traced presets (menu at the top right of the 3D view). The Raster preset shows the surface heatmap, slice, streamlines and isosurface above as before.",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Quantity");
-                egui::ComboBox::from_id_salt("mag3d_live_q")
-                    .selected_text(self.live_q.label())
-                    .width(130.0)
-                    .show_ui(ui, |ui| {
-                        for q in [MagQuantity::BMag, MagQuantity::HMag, MagQuantity::JMag] {
-                            ui.selectable_value(&mut self.live_q, q, q.label());
-                        }
-                    });
-            });
-            let unit = self.live_q.label().split_once('[').map(|(_, u)| u.trim_end_matches(']').to_string()).unwrap_or_default();
-            self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
-        }
-
         let has_2d = mag.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
-        if has_2d && let Some(m) = mag {
+        let has_devs = mag.is_some_and(|m| m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty()));
+
+        // Shared range & harmonic animation controls (never duplicated between 2D and 3D)
+        if has_3d || has_2d {
+            if ui
+                .checkbox(&mut self.global_range, "global color range")
+                .on_hover_text("Fix the field color scale across all frames instead of auto-ranging per frame")
+                .changed()
+            {
+                m3d_opts.global_range = self.global_range;
+            } else {
+                m3d_opts.global_range = self.global_range;
+            }
+
+            let fr0_3d = mag_3d
+                .and_then(|m| m3d_opts.active_domain.and_then(|i| m.domains.get(i)).or_else(|| m.domains.first()))
+                .and_then(|d| d.frames.first());
+            let has_harm_3d = fr0_3d.is_some_and(|fr| {
+                fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())
+            });
+            let has_harm_2d = mag.is_some_and(has_harmonic_2d);
+            if has_harm_3d || has_harm_2d {
+                if ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)").changed() {
+                    m3d_opts.animate_harmonic = self.animate_harmonic;
+                } else {
+                    m3d_opts.animate_harmonic = self.animate_harmonic;
+                }
+            }
+
+            // Primary field & slice opacity unified via viewkit::FieldVis
+            self.field_vis.primary = if has_3d { m3d_opts.show_surface } else { self.show_plane };
+            self.field_vis.slice_alpha = if has_3d { m3d_opts.slice_alpha } else { self.plane_alpha };
+            let primary_lbl = if has_3d && has_2d {
+                "surface heatmap / 2D plane"
+            } else if has_3d {
+                "surface heatmap"
+            } else {
+                "field slice plane"
+            };
+            let slices_active = (has_3d && m3d_opts.show_slice) || (has_2d && self.show_plane);
+            self.field_vis.controls(ui, primary_lbl, slices_active);
             if has_3d {
-                ui.separator();
-                ui.label(RichText::new("2D / Axi Field Layer").small().weak());
+                m3d_opts.show_surface = self.field_vis.primary;
+                m3d_opts.slice_alpha = self.field_vis.slice_alpha;
             }
-            ui.checkbox(&mut self.global_range, "global color range")
-                .on_hover_text("Fix the field color scale across all frames instead of auto-ranging per frame");
-            ui.checkbox(&mut self.show_plane, "field slice plane");
-            if self.show_plane {
-                ui.indent("mag3d_plane_opts", |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut self.plane_alpha, 0.1..=1.0)
-                            .text("opacity")
-                            .max_decimals(2),
-                    );
-                    ui.checkbox(&mut self.hide_air, "hide air");
-                });
+            if has_2d {
+                self.show_plane = self.field_vis.primary;
+                self.plane_alpha = self.field_vis.slice_alpha;
             }
-            ui.checkbox(&mut self.show_contours, "iso-flux contours");
-            ui.checkbox(&mut self.show_vectors, "B / H vector arrows");
-            if self.show_vectors {
-                ui.indent("mag3d_vec_opts", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.vector_h, false, "B");
-                        ui.selectable_value(&mut self.vector_h, true, "H");
-                    });
-                });
+            if has_3d && m3d_opts.show_surface {
+                ui.checkbox(&mut m3d_opts.skip_air_surface, "hide outer air boundary");
             }
-            ui.checkbox(&mut self.show_3d_geom, "3D region geometry").on_hover_text(
-                "Extrude 2D planar regions along depth, or revolve axisymmetric regions into a 270° cutaway shell",
-            );
-            if has_harmonic_2d(m) {
-                ui.checkbox(&mut self.animate_harmonic, "animate harmonic AC");
+            if has_2d && self.show_plane {
+                ui.checkbox(&mut self.hide_air, "hide air region (2D)");
             }
         }
 
-        let has_devs = mag.is_some_and(|m| m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty()));
-        if has_devs {
-            if has_3d || has_2d {
-                ui.separator();
-            }
-            ui.checkbox(&mut self.show_devices, "show magnetic actuators (coil / flux / force)");
+        // Section 1: Slice, Contours & Geometry
+        if has_3d || has_2d {
+            egui::CollapsingHeader::new("Slice, contours & geometry")
+                .id_salt("mag3d_hdr_slice")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if has_3d {
+                        ui.checkbox(&mut m3d_opts.show_slice, "cut slice plane");
+                        if m3d_opts.show_slice {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Axis");
+                                ui.selectable_value(&mut m3d_opts.slice_axis, 0, "X");
+                                ui.selectable_value(&mut m3d_opts.slice_axis, 1, "Y");
+                                ui.selectable_value(&mut m3d_opts.slice_axis, 2, "Z");
+                            });
+                            ui.add(egui::Slider::new(&mut m3d_opts.slice_pos, 0.02..=0.98).text("slice pos").max_decimals(2));
+                        }
+                    }
+                    if has_2d {
+                        ui.checkbox(&mut self.show_contours, "iso-flux contours");
+                        if self.show_contours {
+                            ui.add(egui::Slider::new(&mut self.n_contours, 4..=40).text("contour levels"));
+                        }
+                        ui.checkbox(&mut self.show_3d_geom, "3D region geometry").on_hover_text(
+                            "Extrude 2D planar regions along depth, or revolve axisymmetric regions into a 270° cutaway shell",
+                        );
+                    }
+                });
+        }
+
+        // Section 2: Vectors, Streamlines & Isosurface (single unified B/H toggle)
+        if has_3d || has_2d {
+            egui::CollapsingHeader::new("Vectors & streamlines")
+                .id_salt("mag3d_hdr_vec")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut show_v = if has_3d { m3d_opts.show_vectors } else { self.show_vectors };
+                    if ui.checkbox(&mut show_v, "B / H vector glyphs").changed() {
+                        self.show_vectors = show_v;
+                        m3d_opts.show_vectors = show_v;
+                    }
+                    if show_v {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Vector");
+                            let mut vh = if has_3d { m3d_opts.vector_h } else { self.vector_h };
+                            let changed = ui.selectable_value(&mut vh, false, "B").changed()
+                                | ui.selectable_value(&mut vh, true, "H").changed();
+                            if changed {
+                                self.vector_h = vh;
+                                m3d_opts.vector_h = vh;
+                            }
+                        });
+                    }
+                    if has_3d {
+                        ui.checkbox(&mut m3d_opts.show_streamlines, "B-field streamlines (RK4)")
+                            .on_hover_text("Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones");
+                        if m3d_opts.show_streamlines {
+                            ui.add(egui::Slider::new(&mut m3d_opts.n_streamlines, 6..=96).text("seeds"));
+                        }
+                        ui.checkbox(&mut m3d_opts.show_isosurface, "|B| isosurface")
+                            .on_hover_text("Marching-tetrahedra constant-|B| contour surface at a fraction of peak |B|");
+                        if m3d_opts.show_isosurface {
+                            ui.add(egui::Slider::new(&mut m3d_opts.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
+                            ui.add(egui::Slider::new(&mut m3d_opts.iso_alpha, 0.1..=1.0).text("iso opacity").max_decimals(2));
+                        }
+                    }
+                });
+        }
+
+        // Section 3: Coils, Probes & Actuators
+        let has_coils = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.coils.is_empty()));
+        let has_probes = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.probes.is_empty()));
+        if has_coils || has_probes || has_devs {
+            egui::CollapsingHeader::new("Coils, probes & actuators")
+                .id_salt("mag3d_hdr_devs")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if has_coils {
+                        ui.checkbox(&mut self.show_3d_coils, "show 3D coils");
+                    }
+                    if has_probes {
+                        ui.checkbox(&mut self.show_3d_probes, "show 3D field probes");
+                    }
+                    if has_devs {
+                        ui.checkbox(&mut self.show_devices, "show magnetic actuators (coil / flux / force)");
+                    }
+                });
+        }
+
+        // Section 4: Rendered Volume (Enhanced / Path-traced presets)
+        if has_3d {
+            egui::CollapsingHeader::new("Rendered volume")
+                .id_salt("mag3d_hdr_vol")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Translucent volume for Enhanced / Path traced presets.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Volume field");
+                        egui::ComboBox::from_id_salt("mag3d_live_q")
+                            .selected_text(self.live_q.label())
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for q in [MagQuantity::BMag, MagQuantity::HMag, MagQuantity::JMag] {
+                                    ui.selectable_value(&mut self.live_q, q, q.label());
+                                }
+                            });
+                    });
+                    let unit = self
+                        .live_q
+                        .label()
+                        .split_once('[')
+                        .map(|(_, u)| u.trim_end_matches(']').to_string())
+                        .unwrap_or_default();
+                    self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
+                });
         }
     }
 
@@ -713,12 +857,8 @@ impl MagOverlay3d {
                 if self.show_3d_probes && !dom.probes.is_empty() {
                     let diag = domain_3d_diag(dom);
                     let s = (0.025 * diag).clamp(1e-3, 0.2);
-                    let gold = Color32::from_rgb(255, 212, 48);
-                    let cross_col = if dark {
-                        Color32::from_rgb(255, 200, 60)
-                    } else {
-                        Color32::from_rgb(200, 140, 10)
-                    };
+                    let gold = theme::vp_select(dark);
+                    let cross_col = theme::iface_active(dark);
                     for pr in &dom.probes {
                         let p = pr.pos;
                         out.dots.push((p, gold, 8.0));
@@ -822,11 +962,20 @@ impl MagOverlay3d {
             return None;
         }
 
-        // 1. 3D tetrahedral FE domains
+        // 1. 3D tetrahedral FE domains (using cached domain AABB + spatial grid to avoid O(N_tet) per hover)
         if let Some(m3) = mag_3d {
-            for dom in &m3.domains {
-                if let Some(text) = readout_3d_domain(dom, frame_idx, world_pt, self.animate_harmonic, ui_time) {
-                    return Some(text);
+            let key = (m3.domains.as_ptr() as usize, m3.domains.len());
+            if let Ok(mut guard) = self.tet_accel_cache.lock() {
+                if guard.as_ref().is_none_or(|c| c.key != key) {
+                    let domains = m3.domains.iter().map(build_tet_accel).collect();
+                    *guard = Some(TetAccelCache { key, domains });
+                }
+                if let Some(cache) = guard.as_ref() {
+                    for (dom, accel) in m3.domains.iter().zip(&cache.domains) {
+                        if let Some(text) = readout_3d_domain(dom, accel, frame_idx, world_pt, self.animate_harmonic, ui_time) {
+                            return Some(text);
+                        }
+                    }
                 }
             }
         }
@@ -1097,7 +1246,7 @@ impl MagOverlay3d {
         }
 
         // 5. Probe markers
-        let probe_dot = Color32::from_rgb(255, 210, 40);
+        let probe_dot = theme::vp_select(dark);
         let ps = (0.018 * ext).clamp(5e-4, 0.05) as f32;
         for pr in &d.probes {
             let p = [pr.pos[0] as f32, pr.pos[1] as f32];
@@ -1312,7 +1461,7 @@ impl MagOverlay3d {
         out.lines3d.push((map_plane(0.0, z_lo, 1.0), map_plane(0.0, z_hi, 1.0), axis_col));
 
         // 5. Probe markers
-        let probe_dot = Color32::from_rgb(255, 210, 40);
+        let probe_dot = theme::vp_select(dark);
         let ps = (0.018 * ext).clamp(5e-4, 0.05);
         for pr in &d.probes {
             let (r, z) = (pr.pos[0], pr.pos[1]);
@@ -1689,7 +1838,7 @@ fn emit_anchored_device(
     } else {
         Color32::from_rgb(168, 96, 40)
     };
-    let copper_hot = Color32::from_rgb(255, 206, 78);
+    let copper_hot = theme::iface_active(dark);
     let ring_col = mix_rgb(copper_idle, copper_hot, 0.65 * ex, (185.0 + 65.0 * ex) as u8);
 
     // 1. Coil rings + subtle translucent cylindrical coil sleeve
@@ -1831,19 +1980,7 @@ fn find_body_pos(body_comp: Option<&str>, visuals: &[Visual], snap: &Snapshot) -
 
 // ---- Hover readouts -----------------------------------------------------------------------------
 
-fn readout_3d_domain(
-    dom: &Mag3dDomainViz,
-    frame_idx: usize,
-    world_pt: [f64; 3],
-    animate_harmonic: bool,
-    ui_time: f64,
-) -> Option<String> {
-    let fr = dom.frames.get(frame_idx).or_else(|| dom.frames.last())?;
-    if dom.verts.is_empty() || dom.tets.is_empty() {
-        return None;
-    }
-
-    // Fast domain AABB pre-check
+fn build_tet_accel(dom: &Mag3dDomainViz) -> TetAccel {
     let (mut dlo, mut dhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in &dom.verts {
         for k in 0..3 {
@@ -1851,38 +1988,110 @@ fn readout_3d_domain(
             dhi[k] = dhi[k].max(p[k] as f64);
         }
     }
+    if !dlo[0].is_finite() {
+        return TetAccel {
+            dlo: [0.0; 3],
+            dhi: [0.0; 3],
+            diag: 0.0,
+            tet_aabb: vec![],
+            cells: vec![],
+        };
+    }
     let diag = len(sub(dhi, dlo)).max(1e-4);
-    let pad = 1e-3 * diag;
+    let span = [
+        (dhi[0] - dlo[0]).max(1e-9),
+        (dhi[1] - dlo[1]).max(1e-9),
+        (dhi[2] - dlo[2]).max(1e-9),
+    ];
+    let n_grid = TET_GRID_N;
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); n_grid * n_grid * n_grid];
+    let mut tet_aabb = Vec::with_capacity(dom.tets.len());
+    for (ti, t) in dom.tets.iter().enumerate() {
+        let idx = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
+        if idx.iter().any(|&i| i >= dom.verts.len()) {
+            tet_aabb.push([f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            continue;
+        }
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        for i in idx {
+            let p = dom.verts[i];
+            for k in 0..3 {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+        tet_aabb.push([mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]]);
+        let cell_of = |v: f64, k: usize| -> usize {
+            (((v - dlo[k]) / span[k]) * n_grid as f64).floor().clamp(0.0, (n_grid - 1) as f64) as usize
+        };
+        let (x0, x1) = (cell_of(mn[0] as f64, 0), cell_of(mx[0] as f64, 0));
+        let (y0, y1) = (cell_of(mn[1] as f64, 1), cell_of(mx[1] as f64, 1));
+        let (z0, z1) = (cell_of(mn[2] as f64, 2), cell_of(mx[2] as f64, 2));
+        for ix in x0..=x1 {
+            for iy in y0..=y1 {
+                for iz in z0..=z1 {
+                    cells[(ix * n_grid + iy) * n_grid + iz].push(ti as u32);
+                }
+            }
+        }
+    }
+    TetAccel { dlo, dhi, diag, tet_aabb, cells }
+}
+
+fn readout_3d_domain(
+    dom: &Mag3dDomainViz,
+    accel: &TetAccel,
+    frame_idx: usize,
+    world_pt: [f64; 3],
+    animate_harmonic: bool,
+    ui_time: f64,
+) -> Option<String> {
+    let fr = dom.frames.get(frame_idx).or_else(|| dom.frames.last())?;
+    if dom.verts.is_empty() || dom.tets.is_empty() || accel.cells.is_empty() {
+        return None;
+    }
+
+    // O(1) cached domain AABB pre-check
+    let pad = 1e-3 * accel.diag;
     for k in 0..3 {
-        if world_pt[k] < dlo[k] - pad || world_pt[k] > dhi[k] + pad {
+        if world_pt[k] < accel.dlo[k] - pad || world_pt[k] > accel.dhi[k] + pad {
             return None;
         }
     }
 
-    // Find containing tetrahedron (with fast per-tet AABB check)
-    let tet_eps = 1e-4 * diag;
+    // Look up spatial grid cell containing world_pt
+    let n_grid = TET_GRID_N;
+    let cell_idx = |k: usize| -> usize {
+        let sp = (accel.dhi[k] - accel.dlo[k]).max(1e-9);
+        (((world_pt[k] - accel.dlo[k]) / sp) * n_grid as f64).floor().clamp(0.0, (n_grid - 1) as f64) as usize
+    };
+    let cid = (cell_idx(0) * n_grid + cell_idx(1)) * n_grid + cell_idx(2);
+    let cand = &accel.cells[cid];
+    if cand.is_empty() {
+        return None;
+    }
+
+    // Find containing tetrahedron among cell candidates using cached per-tet AABBs
+    let tet_eps = 1e-4 * accel.diag;
     let mut best_hit: Option<(usize, f64)> = None;
-    for (ti, t) in dom.tets.iter().enumerate() {
-        let idx = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
-        if idx.iter().any(|&i| i >= dom.verts.len()) {
+    for &ti_u32 in cand {
+        let ti = ti_u32 as usize;
+        let bb = accel.tet_aabb[ti];
+        if world_pt[0] < bb[0] as f64 - tet_eps
+            || world_pt[0] > bb[3] as f64 + tet_eps
+            || world_pt[1] < bb[1] as f64 - tet_eps
+            || world_pt[1] > bb[4] as f64 + tet_eps
+            || world_pt[2] < bb[2] as f64 - tet_eps
+            || world_pt[2] > bb[5] as f64 + tet_eps
+        {
             continue;
         }
-        let v = idx.map(|i| {
+        let t = dom.tets[ti];
+        let v = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize].map(|i| {
             let p = dom.verts[i];
             [p[0] as f64, p[1] as f64, p[2] as f64]
         });
-        let mut out_aabb = false;
-        for k in 0..3 {
-            let mn = v[0][k].min(v[1][k]).min(v[2][k]).min(v[3][k]);
-            let mx = v[0][k].max(v[1][k]).max(v[2][k]).max(v[3][k]);
-            if world_pt[k] < mn - tet_eps || world_pt[k] > mx + tet_eps {
-                out_aabb = true;
-                break;
-            }
-        }
-        if out_aabb {
-            continue;
-        }
         if let Some(w) = tet_barycentric(world_pt, v[0], v[1], v[2], v[3]) {
             let min_w = w[0].min(w[1]).min(w[2]).min(w[3]);
             if min_w >= 0.0 {

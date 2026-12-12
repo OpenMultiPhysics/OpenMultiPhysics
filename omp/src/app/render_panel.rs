@@ -5,8 +5,11 @@
 //! viewport ([`super::view3d::View3D::show`]). The volume section builds the scalar volume the path tracer draws
 //! ([`MediaInput`]); the raster keeps showing slices and isosurfaces as before.
 
+use super::icons;
+use super::numfield;
+use super::theme;
 use super::view3d::colormap;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use omp::render::env::{EnvPreset, EnvSettings, GroundMode, bundled_hdris};
 use omp::render::export::{VolumeChoice, VolumeSetting};
 use omp::render::live::{LivePreset, LiveSettings, LiveStatus};
@@ -124,7 +127,16 @@ pub fn status_line(preset: LivePreset, s: &LiveStatus) -> String {
     parts.join(" · ")
 }
 
-/// The compact controls: the preset dropdown and a gear that opens the settings. True when something changed.
+/// Unified user-facing label for a [`ColorMode`] shared across live render settings and render export.
+pub fn color_mode_label(m: ColorMode) -> &'static str {
+    match m {
+        ColorMode::DataFaithful => "Data-faithful",
+        ColorMode::DataFlat => "Data-flat (unshaded)",
+        ColorMode::Cinematic => "Cinematic (AgX)",
+    }
+}
+
+/// The compact controls: the preset dropdown and a settings button that opens the settings popover. True when something changed.
 pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
     let before = st.clone();
     ui.horizontal(|ui| {
@@ -133,7 +145,8 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
                 ui.selectable_value(&mut st.preset, p, preset_name(p)).on_hover_text(preset_help(p));
             }
         });
-        let menu = egui::containers::menu::MenuButton::new("⚙").config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
+        let menu = egui::containers::menu::MenuButton::new(icons::atom(icons::ui::SETTINGS))
+            .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
         let (btn, _) = menu.ui(ui, |ui| settings(ui, st));
         btn.on_hover_text("Render settings");
     });
@@ -146,53 +159,56 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
 }
 
 fn settings(ui: &mut egui::Ui, st: &mut LiveSettings) {
-    ui.set_min_width(260.0);
-    ui.label(RichText::new("Render settings").strong());
-    if st.preset == LivePreset::Raster {
-        ui.label(RichText::new("The raster path has no settings; choose Enhanced or Path traced.").small().weak());
-    }
-    ui.checkbox(&mut st.adaptive, "adaptive quality").on_hover_text("Hold the target frame time while the camera moves: the resolution and the samples follow, then refine at rest");
-    if st.adaptive {
-        ui.horizontal(|ui| {
-            ui.label("target frame time");
-            ui.add(egui::DragValue::new(&mut st.target_frame_ms).range(4.0..=200.0).speed(0.5).suffix(" ms"));
-        });
-    }
-    ui.add(egui::Slider::new(&mut st.resolution_scale, 0.25..=1.0).text("resolution scale").max_decimals(2)).on_hover_text("Fraction of the window resolution the image is traced at (the adaptive mode lowers it while moving)");
-    ui.add(egui::Slider::new(&mut st.max_spp, 1..=4096).logarithmic(true).text("max samples / px")).on_hover_text("The image stops refining here");
-    ui.checkbox(&mut st.denoise, "denoise");
-    ui.horizontal(|ui| {
-        ui.label("colors");
-        let name = |m: ColorMode| match m {
-            ColorMode::DataFaithful => "data (legend colors, shaded)",
-            ColorMode::DataFlat => "flat (legend colors, unshaded)",
-            ColorMode::Cinematic => "cinematic (AgX)",
-        };
-        egui::ComboBox::from_id_salt("live_color_mode").selected_text(name(st.color_mode)).width(190.0).show_ui(ui, |ui| {
-            for m in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
-                ui.selectable_value(&mut st.color_mode, m, name(m));
+    ui.set_min_width(268.0);
+    let traced = st.preset != LivePreset::Raster;
+    egui::ScrollArea::vertical()
+        .id_salt("live_render_settings_scroll")
+        .max_height(460.0)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Render settings").strong());
+            if !traced {
+                ui.label(RichText::new("Raster uses standard shaded rendering; choose Enhanced or Path traced to enable raytracing controls.").small().weak());
             }
+            ui.add_enabled_ui(traced, |ui| {
+                ui.checkbox(&mut st.adaptive, "adaptive quality").on_hover_text("Hold the target frame time while the camera moves: the resolution and the samples follow, then refine at rest");
+                if st.adaptive {
+                    ui.horizontal(|ui| {
+                        ui.label("target frame time");
+                        numfield::bounded_drag(ui, &mut st.target_frame_ms, 4.0, 200.0, |dv| dv.speed(0.5).suffix(" ms"));
+                    });
+                }
+                ui.add(egui::Slider::new(&mut st.resolution_scale, 0.25..=1.0).text("resolution scale").max_decimals(2)).on_hover_text("Fraction of the window resolution the image is traced at (the adaptive mode lowers it while moving)");
+                ui.add(egui::Slider::new(&mut st.max_spp, 1..=4096).logarithmic(true).text("max samples / px")).on_hover_text("The image stops refining here");
+                ui.checkbox(&mut st.denoise, "denoise");
+                ui.horizontal(|ui| {
+                    ui.label("colors");
+                    egui::ComboBox::from_id_salt("live_color_mode").selected_text(color_mode_label(st.color_mode)).width(175.0).show_ui(ui, |ui| {
+                        for m in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
+                            ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
+                        }
+                    });
+                });
+                if st.color_mode == ColorMode::Cinematic {
+                    ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("exposure (EV)").max_decimals(1));
+                } else {
+                    ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
+                }
+                ui.separator();
+                ui.checkbox(&mut st.shadows, "shadows");
+                ui.checkbox(&mut st.ao, "ambient occlusion");
+                ui.checkbox(&mut st.reflections, "reflections");
+            });
+            ui.separator();
+            if !traced {
+                ui.label(RichText::new("Environment (HDRI, sun, ground) applies to the Enhanced and Path traced presets.").small().weak());
+            } else {
+                egui::CollapsingHeader::new(RichText::new("Environment").strong()).id_salt("live_env").default_open(false).show(ui, |ui| {
+                    env_controls(ui, &mut st.env, "live_env");
+                });
+            }
+            ui.separator();
+            ui.label(RichText::new("Volumes and liquid optical clarity are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
         });
-    });
-    if st.color_mode == ColorMode::Cinematic {
-        ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("exposure (EV)").max_decimals(1));
-    } else {
-        ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
-    }
-    ui.separator();
-    ui.checkbox(&mut st.shadows, "shadows");
-    ui.checkbox(&mut st.ao, "ambient occlusion");
-    ui.checkbox(&mut st.reflections, "reflections");
-    ui.separator();
-    if st.preset == LivePreset::Raster {
-        ui.label(RichText::new("Environment (HDRI, sun, ground) applies to the Enhanced and Path traced presets.").small().weak());
-    } else {
-        egui::CollapsingHeader::new(RichText::new("Environment").strong()).id_salt("live_env").default_open(false).show(ui, |ui| {
-            env_controls(ui, &mut st.env, "live_env");
-        });
-    }
-    ui.separator();
-    ui.label(RichText::new("Volumes and liquid optical clarity are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
 }
 
 fn env_label(p: &EnvPreset) -> String {
@@ -253,17 +269,23 @@ pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> boo
 }
 
 /// The controls drawn at the top right of a 3D viewport: selector and status line.
-pub fn overlay(ui: &mut egui::Ui, st: &mut LiveSettings, info: PanelInfo, salt: &str) -> bool {
-    let changed = selector(ui, st, salt);
-    let text = match (info.note, info.status) {
-        (Some(n), _) => Some(RichText::new(format!("raster: {n}")).small().color(Color32::from_rgb(220, 150, 60))),
-        (None, Some(s)) if st.preset != LivePreset::Raster => Some(RichText::new(status_line(st.preset, s)).small().weak()),
+/// Compact render-controls overlay (preset selector + settings popover only, fixed width).
+/// Performance/status details are rendered separately at the bottom-right via [`status_text`].
+pub fn overlay(ui: &mut egui::Ui, st: &mut LiveSettings, _info: PanelInfo, salt: &str) -> bool {
+    selector(ui, st, salt)
+}
+
+/// Optional rendering performance/status readout (or fallback error note) shown at the bottom-right
+/// of a 3D viewport so it never resizes the render controls box.
+pub fn status_text(st: &LiveSettings, info: PanelInfo, dark: bool) -> Option<(String, Color32)> {
+    match (info.note, info.status) {
+        (Some(n), _) => Some((format!("raster: {n}"), theme::warn(dark))),
+        (None, Some(s)) if st.preset != LivePreset::Raster => {
+            let weak = if dark { Color32::from_gray(176) } else { Color32::from_gray(96) };
+            Some((status_line(st.preset, s), weak))
+        }
         _ => None,
-    };
-    if let Some(t) = text {
-        ui.label(t);
     }
-    changed
 }
 
 // ---- volume ---------------------------------------------------------------------------------------------------------------
@@ -356,8 +378,17 @@ impl VolumeUi {
 
     /// The controls (after the panel's quantity selector). `unit` labels the range. True when something changed.
     pub fn ui(&mut self, ui: &mut egui::Ui, salt: &str, shape: TfShape, unit: &str) -> bool {
+        self.ui_with_liquid(ui, salt, shape, unit, shape == TfShape::Fraction)
+    }
+
+    /// As [`Self::ui`], with explicit control over whether the free-surface liquid absorption slider is shown
+    /// (displayed even when scalar volume rendering is off).
+    pub fn ui_with_liquid(&mut self, ui: &mut egui::Ui, salt: &str, shape: TfShape, unit: &str, show_liquid_abs: bool) -> bool {
         let before = self.clone();
         self.follow(shape);
+        if show_liquid_abs {
+            liquid_absorption_ui(ui, &mut self.liquid_absorption);
+        }
         ui.checkbox(&mut self.on, "volume rendering").on_hover_text("Draw the quantity as a translucent volume with the Enhanced and Path traced presets. The Raster preset shows the slices, isosurfaces and point clouds of this panel as before.");
         if !self.on {
             return *self != before;
@@ -373,12 +404,14 @@ impl VolumeUi {
         });
         ui.checkbox(&mut self.auto_range, "range: auto (percentile)").on_hover_text("From the data: magnitudes from 0 to the 99.5th percentile, signed quantities symmetric about zero, fractions 0 to 1");
         if !self.auto_range {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let speed = 0.01 * (self.range[1] - self.range[0]).abs().max(1e-3) as f64;
                 ui.label("range");
-                ui.add(egui::DragValue::new(&mut self.range[0]).speed(speed));
-                ui.label("to");
-                ui.add(egui::DragValue::new(&mut self.range[1]).speed(speed));
+                let mut lo = self.range[0] as f64;
+                let mut hi = self.range[1] as f64;
+                if numfield::bounded_range_pair(ui, &mut lo, &mut hi, f64::NEG_INFINITY, f64::INFINITY, speed) {
+                    self.range = [lo as f32, hi as f32];
+                }
                 if !unit.is_empty() {
                     ui.label(unit);
                 }
@@ -396,9 +429,6 @@ impl VolumeUi {
             }
         });
         ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("opacity scale")).on_hover_text("Factor on the density of the volume");
-        if salt.starts_with("cfd") || shape == TfShape::Fraction {
-            liquid_absorption_ui(ui, &mut self.liquid_absorption);
-        }
         ui.checkbox(&mut self.shadows, "volume casts shadows");
         *self != before
     }
@@ -426,23 +456,45 @@ pub fn liquid_absorption_ui(ui: &mut egui::Ui, scale: &mut f32) -> bool {
 /// A small plot of the opacity curve with draggable control points over the colormap strip. True when the curve changed.
 fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &dyn Fn(f32) -> Color32) -> bool {
     const TOP: f32 = 1.0;
-    let w = ui.available_width().clamp(170.0, 280.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 104.0), Sense::click());
-    let plot = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 12.0));
-    let strip = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 9.0), rect.max);
+    let w = ui.available_width().clamp(180.0, 290.0);
+    let y_axis_w = 24.0;
+    let x_tick_h = 14.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 120.0), Sense::click());
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + y_axis_w, rect.min.y + 4.0),
+        Pos2::new(rect.max.x - 4.0, rect.max.y - 12.0 - x_tick_h),
+    );
+    let strip = Rect::from_min_max(
+        Pos2::new(plot.left(), plot.bottom() + 3.0),
+        Pos2::new(plot.right(), plot.bottom() + 11.0),
+    );
     let painter = ui.painter_at(rect.expand(4.0));
     let vis = ui.visuals();
+    let dark = vis.dark_mode;
+    let tick_font = FontId::proportional(theme::FONT_MIN);
+    let tick_col = vis.weak_text_color();
+
     painter.rect_filled(plot, 2.0, vis.extreme_bg_color);
     painter.rect_stroke(plot, 2.0, vis.widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
     for k in 1..4 {
         let y = plot.bottom() - plot.height() * k as f32 / 4.0;
         painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.4)));
     }
+    // Y-axis opacity ticks (0, 0.5, 1)
+    for (frac, lbl) in [(0.0, "0"), (0.5, "0.5"), (1.0, "1")] {
+        let y = plot.bottom() - plot.height() * frac;
+        painter.text(Pos2::new(plot.left() - 3.0, y), Align2::RIGHT_CENTER, lbl, tick_font.clone(), tick_col);
+    }
     let n_seg = 48;
     for i in 0..n_seg {
         let (a, b) = (i as f32 / n_seg as f32, (i + 1) as f32 / n_seg as f32);
         painter.rect_filled(Rect::from_min_max(Pos2::new(strip.left() + a * strip.width(), strip.top()), Pos2::new(strip.left() + b * strip.width() + 0.5, strip.bottom())), 0.0, cm((a + b) * 0.5));
     }
+    // X-axis normalized value ticks (0, 0.5, 1)
+    painter.text(Pos2::new(strip.left(), strip.bottom() + 2.0), Align2::LEFT_TOP, "0", tick_font.clone(), tick_col);
+    painter.text(Pos2::new(strip.center().x, strip.bottom() + 2.0), Align2::CENTER_TOP, "0.5", tick_font.clone(), tick_col);
+    painter.text(Pos2::new(strip.right(), strip.bottom() + 2.0), Align2::RIGHT_TOP, "1", tick_font, tick_col);
+
     let to_screen = |p: [f32; 2]| Pos2::new(plot.left() + p[0].clamp(0.0, 1.0) * plot.width(), plot.bottom() - (p[1] / TOP).clamp(0.0, 1.0) * plot.height());
     let mut changed = false;
     if pts.len() < 2 {
@@ -450,7 +502,7 @@ fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &d
         changed = true;
     }
     let line: Vec<Pos2> = std::iter::once(Pos2::new(plot.left(), to_screen(pts[0]).y)).chain(pts.iter().map(|p| to_screen(*p))).chain(std::iter::once(Pos2::new(plot.right(), to_screen(pts[pts.len() - 1]).y))).collect();
-    let accent = vis.selection.bg_fill;
+    let accent = theme::accent(dark);
     // the area under the curve as one convex trapezoid per segment
     for w in line.windows(2) {
         painter.add(egui::Shape::convex_polygon(vec![w[0], w[1], Pos2::new(w[1].x, plot.bottom()), Pos2::new(w[0].x, plot.bottom())], accent.gamma_multiply(0.18), Stroke::NONE));
@@ -470,14 +522,15 @@ fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &d
             pts[i][1] = (pts[i][1] - d.y / plot.height() * TOP).clamp(0.0, 0.999);
             changed = true;
         }
-        if (r.secondary_clicked() || r.double_clicked()) && i != 0 && i != n - 1 {
+        // Only right-click removes interior points (matches hint; double-click adds on empty plot)
+        if r.secondary_clicked() && i != 0 && i != n - 1 {
             remove = Some(i);
         }
         let hot = r.hovered() || r.dragged();
         painter.circle_filled(c, if hot { 5.5 } else { 4.0 }, accent);
         painter.circle_stroke(c, if hot { 5.5 } else { 4.0 }, Stroke::new(1.0, vis.strong_text_color()));
         if hot {
-            r.on_hover_text(format!("u {:.2}, opacity {:.2}", pts[i][0], pts[i][1]));
+            r.on_hover_text(format!("u {:.2}, opacity {:.2} (right-click to remove)", pts[i][0], pts[i][1]));
         }
     }
     if let Some(i) = remove {
@@ -515,12 +568,13 @@ pub fn media_from_grid(grid: VolumeGrid, shape: TfShape, setting: &VolumeSetting
     })
 }
 
-/// Scene media without a volume (the carrier of liquid surfaces).
-pub fn empty_media() -> SceneMedia {
+/// Scene media without a volume (the carrier of liquid surfaces), applying `liquid_absorption` scale.
+pub fn empty_media(liquid_absorption: f32) -> SceneMedia {
+    let scale = if liquid_absorption.is_finite() { liquid_absorption.max(0.0) } else { 1.0 };
     SceneMedia {
         liquid_ior: omp::render::volume::WATER_IOR,
-        liquid_absorption: omp::render::volume::WATER_ABSORPTION,
-        liquid_absorption_scale: 1.0,
+        liquid_absorption: omp::render::volume::WATER_ABSORPTION.map(|a| a * scale),
+        liquid_absorption_scale: scale,
         ..Default::default()
     }
 }

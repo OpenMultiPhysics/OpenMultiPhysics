@@ -31,15 +31,28 @@ pub const RELOAD: Icon = Icon("reload");
 pub const UNDO: Icon = Icon("undo");
 pub const REDO: Icon = Icon("redo");
 pub const SEARCH: Icon = Icon("search");
+pub const CHEVRON_UP: Icon = Icon("chevron_up");
 pub const CHEVRON_DOWN: Icon = Icon("chevron_down");
 pub const CHEVRON_LEFT: Icon = Icon("chevron_left");
 pub const CHEVRON_RIGHT: Icon = Icon("chevron_right");
 pub const POP_OUT: Icon = Icon("pop_out");
 pub const CUBE: Icon = Icon("cube");
+/// Geometry Editor toolbar icon.
+pub const GEOM: Icon = Icon("geom");
 pub const EDIT: Icon = Icon("edit");
 pub const LINK: Icon = Icon("link");
 pub const BUSY: Icon = Icon("busy");
 pub const FIT: Icon = Icon("fit");
+pub const EYE: Icon = Icon("eye");
+pub const EYE_OFF: Icon = Icon("eye_off");
+pub const FILTER: Icon = Icon("filter");
+pub const PIN: Icon = Icon("pin");
+pub const SUN: Icon = Icon("sun");
+pub const MOON: Icon = Icon("moon");
+pub const MAXIMIZE: Icon = Icon("maximize");
+pub const COPY_CHECK: Icon = Icon("copy_check");
+pub const SLIDERS: Icon = Icon("sliders");
+pub const RESET: Icon = Icon("reset");
 
 // Chrome-only icons.
 pub const ASSISTANT: Icon = Icon("assistant");
@@ -59,13 +72,15 @@ pub const PHYS_CHEMISTRY: Icon = Icon("phys_chemistry");
 pub const PHYS_ELECTRIC: Icon = Icon("phys_electric");
 pub const PHYS_FLUIDS: Icon = Icon("phys_fluids");
 pub const PHYS_CFD: Icon = Icon("phys_cfd");
+pub const PHYS_MAGNETIC: Icon = Icon("phys_magnetic");
 pub const PHYS_MECHANICS: Icon = Icon("phys_mechanics");
 pub const PHYS_THERMAL: Icon = Icon("phys_thermal");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, RELOAD, UNDO, REDO, SEARCH, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, POP_OUT,
-    CUBE, EDIT, LINK, BUSY, FIT, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, MENU, DOT, VEHICLE, Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_CFD, PHYS_FLUIDS, PHYS_MECHANICS, PHYS_THERMAL,
+    HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, SLIDERS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, COPY_CHECK, RELOAD, RESET, UNDO, REDO, SEARCH,
+    CHEVRON_UP, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, POP_OUT, CUBE, GEOM, EDIT, LINK, BUSY, FIT, EYE, EYE_OFF, FILTER, PIN, SUN, MOON, MAXIMIZE, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, MENU, DOT, VEHICLE,
+    Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_CFD, PHYS_FLUIDS, PHYS_MAGNETIC, PHYS_MECHANICS, PHYS_THERMAL,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -106,7 +121,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "stop" => p.fill_rect(6.0, 6.0, 18.0, 18.0, 2.0),
         // settings = sliders (the gear is phys_mechanics)
-        "settings" => {
+        "settings" | "sliders" => {
             p.line([4.0, 6.0], [7.0, 6.0]);
             p.line([11.0, 6.0], [20.0, 6.0]);
             p.circle([9.0, 6.0], 2.0);
@@ -176,9 +191,18 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(9.0, 9.0, 20.0, 20.0, 2.5);
             p.poly(&[[9.0, 15.0], [6.0, 15.0], [4.0, 13.0], [4.0, 6.0], [6.0, 4.0], [13.0, 4.0], [15.0, 6.0], [15.0, 9.0]]);
         }
+        "copy_check" => {
+            p.rect(8.5, 8.5, 20.0, 20.0, 2.0);
+            p.poly(&[[8.5, 15.0], [6.0, 15.0], [4.0, 13.0], [4.0, 6.0], [6.0, 4.0], [13.0, 4.0], [15.0, 6.0], [15.0, 8.5]]);
+            p.poly(&[[11.3, 14.5], [13.4, 16.6], [17.3, 12.2]]);
+        }
         "reload" => {
             p.arc([12.0, 12.0], 8.0, -50.0, 250.0);
             p.head([9.3, 4.5], 340.0, 4.2);
+        }
+        "reset" => {
+            p.arc([12.0, 12.0], 8.0, -70.0, 230.0);
+            p.head([14.7, 4.5], 200.0, 4.2);
         }
         "undo" => {
             p.line([5.0, 9.5], [14.0, 9.5]);
@@ -196,6 +220,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.circle([10.5, 10.5], 6.5);
             p.line([15.5, 15.5], [20.5, 20.5]);
         }
+        "chevron_up" => p.poly(&[[6.0, 15.0], [12.0, 9.0], [18.0, 15.0]]),
         "chevron_down" => p.poly(&[[6.0, 9.0], [12.0, 15.0], [18.0, 9.0]]),
         "chevron_left" => p.poly(&[[15.0, 6.0], [9.0, 12.0], [15.0, 18.0]]),
         "chevron_right" => p.poly(&[[9.0, 6.0], [15.0, 12.0], [9.0, 18.0]]),
@@ -208,6 +233,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.closed(&[[12.0, 3.0], [20.0, 7.5], [20.0, 16.5], [12.0, 21.0], [4.0, 16.5], [4.0, 7.5]]);
             p.poly(&[[4.0, 7.5], [12.0, 12.0], [20.0, 7.5]]);
             p.line([12.0, 12.0], [12.0, 21.0]);
+        }
+        "geom" => {
+            // Isometric prism with highlighted top vertex/edges
+            draw("cube", p);
+            p.dot([12.0, 12.0], 1.4);
         }
         "edit" => {
             p.closed(&[[15.5, 4.5], [19.5, 8.5], [9.0, 19.0], [4.5, 19.5], [5.0, 15.0]]);
@@ -236,6 +266,40 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[9.0, 20.0], [4.0, 20.0], [4.0, 15.0]]);
             p.rect(9.5, 9.5, 14.5, 14.5, 0.5);
         }
+        "eye" => {
+            p.bezier([2.5, 12.0], [6.5, 4.5], [17.5, 4.5], [21.5, 12.0]);
+            p.bezier([2.5, 12.0], [6.5, 19.5], [17.5, 19.5], [21.5, 12.0]);
+            p.circle([12.0, 12.0], 2.8);
+        }
+        "eye_off" => {
+            draw("eye", p);
+            p.line([4.0, 4.0], [20.0, 20.0]);
+        }
+        "filter" => {
+            p.closed(&[[3.5, 4.5], [20.5, 4.5], [14.0, 12.5], [14.0, 19.5], [10.0, 17.5], [10.0, 12.5]]);
+        }
+        "pin" => {
+            p.line([8.0, 4.0], [16.0, 4.0]);
+            p.poly(&[[9.5, 4.0], [9.5, 10.0], [6.0, 13.5], [18.0, 13.5], [14.5, 10.0], [14.5, 4.0]]);
+            p.line([12.0, 13.5], [12.0, 20.5]);
+        }
+        "sun" => {
+            p.circle([12.0, 12.0], 4.0);
+            for k in 0..8 {
+                let t = (k as f32 * 45.0).to_radians();
+                p.line([12.0 + 7.0 * t.cos(), 12.0 + 7.0 * t.sin()], [12.0 + 9.5 * t.cos(), 12.0 + 9.5 * t.sin()]);
+            }
+        }
+        "moon" => {
+            p.arc([12.0, 12.0], 8.0, 15.0, 255.0);
+            p.arc([16.24, 7.76], 7.21, 61.1, 208.9);
+        }
+        "maximize" => {
+            p.poly(&[[14.0, 4.0], [20.0, 4.0], [20.0, 10.0]]);
+            p.line([20.0, 4.0], [13.5, 10.5]);
+            p.poly(&[[10.0, 20.0], [4.0, 20.0], [4.0, 14.0]]);
+            p.line([4.0, 20.0], [10.5, 13.5]);
+        }
         "assistant" => {
             p.rect(4.0, 8.0, 20.0, 20.0, 3.0);
             p.line([12.0, 8.0], [12.0, 4.5]);
@@ -245,7 +309,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([9.5, 17.0], [14.5, 17.0]);
         }
         "chat" => {
-            p.poly(&[[6.0, 4.5], [18.0, 4.5], [20.0, 6.5], [20.0, 14.5], [18.0, 16.5], [10.5, 16.5], [6.0, 20.5], [6.0, 16.5], [6.0, 16.5], [4.0, 14.5], [4.0, 6.5], [6.0, 4.5]]);
+            p.closed(&[[6.0, 4.5], [18.0, 4.5], [20.0, 6.5], [20.0, 14.5], [18.0, 16.5], [10.5, 16.5], [6.0, 20.5], [6.0, 16.5], [4.0, 14.5], [4.0, 6.5]]);
             p.thin(|p| {
                 p.line([8.0, 9.0], [16.0, 9.0]);
                 p.line([8.0, 12.0], [13.0, 12.0]);
@@ -283,13 +347,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             }
         }
         "dot" => p.dot([12.0, 12.0], 5.0),
-        "vehicle" => {
-            p.poly(&[[5.3, 16.5], [3.0, 16.5], [3.0, 12.5], [6.0, 11.5], [8.5, 7.5], [15.0, 7.5], [18.0, 11.5], [21.0, 12.5], [21.0, 16.5], [18.7, 16.5]]);
-            p.line([9.8, 16.5], [14.2, 16.5]);
-            p.circle([7.5, 16.5], 2.3);
-            p.circle([16.5, 16.5], 2.3);
-            p.line([6.0, 11.5], [18.0, 11.5]);
-        }
+        "vehicle" => return super::comp_mech::draw("car", p),
         "phys_acoustics" => {
             p.closed(&[[3.5, 9.5], [7.5, 9.5], [12.5, 5.0], [12.5, 19.0], [7.5, 14.5], [3.5, 14.5]]);
             p.arc([12.5, 12.0], 4.5, -48.0, 48.0);
@@ -318,6 +376,20 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arc([12.0, 15.0], 6.5, 0.0, 180.0);
             p.bezier([5.5, 15.0], [5.5, 10.5], [11.0, 8.0], [12.0, 3.0]);
         }
+        "phys_magnetic" => {
+            p.arc([12.0, 11.5], 6.5, 180.0, 360.0);
+            p.line([5.5, 11.5], [5.5, 19.5]);
+            p.line([18.5, 11.5], [18.5, 19.5]);
+            p.line([9.5, 11.5], [9.5, 19.5]);
+            p.line([14.5, 11.5], [14.5, 19.5]);
+            p.arc([12.0, 11.5], 2.5, 180.0, 360.0);
+            p.line([5.5, 19.5], [9.5, 19.5]);
+            p.line([14.5, 19.5], [18.5, 19.5]);
+            p.thin(|p| {
+                p.line([5.5, 16.0], [9.5, 16.0]);
+                p.line([14.5, 16.0], [18.5, 16.0]);
+            });
+        }
         "phys_mechanics" => {
             let mut v = vec![];
             for i in 0..8 {
@@ -331,20 +403,15 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.circle([12.0, 12.0], 2.8);
         }
         "phys_thermal" => {
-            p.line([9.5, 13.0], [9.5, 5.5]);
-            p.arc([12.0, 5.5], 2.5, 180.0, 360.0);
-            p.line([14.5, 5.5], [14.5, 13.0]);
-            p.arc([12.0, 16.8], 4.2, 306.5, 593.5);
-            p.line([12.0, 9.0], [12.0, 16.0]);
-            p.dot([12.0, 16.8], 1.5);
+            super::comp_mech::draw("thermometer_bc", p);
             p.line([17.5, 6.0], [19.5, 6.0]);
             p.line([17.5, 9.5], [19.5, 9.5]);
         }
         // generic component (fallback of an unmapped component kind)
         "component" => {
-            p.rect(4.0, 6.0, 20.0, 18.0, 2.5);
-            p.line([1.5, 12.0], [4.0, 12.0]);
-            p.line([20.0, 12.0], [22.5, 12.0]);
+            p.rect(4.5, 6.0, 19.5, 18.0, 2.5);
+            p.line([2.0, 12.0], [4.5, 12.0]);
+            p.line([19.5, 12.0], [22.0, 12.0]);
         }
         _ => return false,
     }

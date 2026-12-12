@@ -4,8 +4,10 @@
 //! denoising. The job runs on its own thread and reports progress, ETA and the files written; "Cancel" stops it after the image in
 //! progress. The screen-capture export of the playback bar remains the fallback when the renderer reports an error.
 
+use super::render_panel;
+use super::theme;
 use super::view3d::View3D;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Align2, RichText, Stroke};
 use omp::assemble::Visual;
 use omp::render::export::{
     Aovs, CameraKey, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, ExportReport, FrameSel, ImageFormat, MagDisplay, MagSetting, Ortho, Preset,
@@ -80,6 +82,11 @@ const SIZES: [(&str, usize, usize); 3] = [("1080p (1920 × 1080)", 1920, 1080), 
 enum Msg {
     Progress(ExportProgress),
     Done(Result<ExportReport, String>),
+}
+
+enum ExportSrc<'a> {
+    Case(&'a CaseResult),
+    Preview(&'a omp::model::Project),
 }
 
 /// A running export.
@@ -182,11 +189,25 @@ fn preset_label(p: Preset) -> &'static str {
 }
 
 fn color_label(c: ColorMode) -> &'static str {
-    match c {
-        ColorMode::DataFaithful => "Data-faithful",
-        ColorMode::DataFlat => "Data-flat",
-        ColorMode::Cinematic => "Cinematic",
+    render_panel::color_mode_label(c)
+}
+
+/// Shortens long filesystem paths for compact display while preserving the filename.
+fn short_path(p: &Path, max_chars: usize) -> String {
+    let s = p.display().to_string();
+    if s.chars().count() <= max_chars {
+        return s;
     }
+    if let Some(name) = p.file_name().map(|f| f.to_string_lossy()) {
+        let name_len = name.chars().count();
+        if name_len + 4 <= max_chars {
+            let keep = max_chars - name_len - 4;
+            let prefix: String = s.chars().take(keep).collect();
+            return format!("{prefix}…/{name}");
+        }
+    }
+    let tail: String = s.chars().rev().take(max_chars.saturating_sub(1)).collect::<String>().chars().rev().collect();
+    format!("…{tail}")
 }
 
 /// "1 h 02 min", "3 min 05 s" or "12 s".
@@ -253,7 +274,7 @@ impl RenderExport {
         self.job.is_some()
     }
 
-    fn seed(&mut self, view: &View3D, n: usize, frame: usize) {
+    fn seed(&mut self, view: &View3D, n: usize, frame_t: f64) {
         self.seeded = true;
         self.ffmpeg = ffmpeg_path().is_some();
         self.oidn_ok = omp::render::oidn::available();
@@ -268,18 +289,62 @@ impl RenderExport {
         self.env = view.live.env.clone();
         self.last = n.saturating_sub(1);
         self.first = self.first.min(self.last);
-        let _ = frame;
+        if frame_t.is_finite() && frame_t >= 0.0 {
+            self.key_t = frame_t;
+        }
+    }
+
+    /// Compact floating progress badge shown when a background export runs while the dialog is closed.
+    fn show_background_badge(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let p = &job.progress;
+        let f = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
+        let dark = ctx.theme() == egui::Theme::Dark;
+        let mut reopen = false;
+        egui::Area::new(egui::Id::unique("omp_render_export_bg_badge"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme::popover_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+                    .corner_radius(theme::R_MD)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Rendering {}/{}", p.done, p.total.max(1)))
+                                    .small()
+                                    .strong(),
+                            );
+                            if let Some(eta) = p.eta_s {
+                                ui.label(RichText::new(format!("~{}", fmt_dur(eta))).small().weak());
+                            }
+                            ui.add(egui::ProgressBar::new(f).desired_width(72.0));
+                            if ui.small_button("Show").on_hover_text("Reopen the Render Export window").clicked() {
+                                reopen = true;
+                            }
+                        });
+                    });
+            });
+        if reopen {
+            self.open = true;
+        }
     }
 
     /// Draws the dialog (when open) and polls a running job. `case` is the result of the 3D view, `frame` the frame it shows.
     pub fn show(&mut self, ctx: &egui::Context, case: &CaseResult, view: &View3D, frame: usize) -> Action {
         self.poll();
         if !self.open {
+            self.show_background_badge(ctx);
             return Action::None;
         }
         let n = case.frames.len().max(1);
         if !self.seeded {
-            self.seed(view, n, frame);
+            let frame_t = case.frames.get(frame.min(n - 1)).map(|f| f.t).unwrap_or(0.0);
+            self.seed(view, n, frame_t);
         }
         if self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -295,14 +360,44 @@ impl RenderExport {
                 action = self.run_panel(ui, case, view, n, frame);
             });
         });
-        // a running export keeps the dialog open; closing the window only hides it
+        // a running export keeps running in the background; closing the window hides it behind a compact progress badge
         self.open = open;
         action
     }
 
+    /// Draws the render export dialog for a Geometry Editor / model preview scene (single-frame still export).
+    pub fn show_project_preview(&mut self, ctx: &egui::Context, project: &omp::model::Project, preview_visuals: &[Visual], view: &View3D) {
+        self.poll();
+        if !self.open {
+            self.show_background_badge(ctx);
+            return;
+        }
+        if !self.seeded {
+            self.seed(view, 1, 0.0);
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let mut open = self.open;
+        egui::Window::new("Render export").open(&mut open).default_width(430.0).default_height(560.0).resizable(true).show(ctx, |ui| {
+            let busy = self.job.is_some();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| self.form_inner(ui, "Geometry Preview", preview_visuals, view, 1, 0));
+                ui.add_space(6.0);
+                ui.separator();
+                let _ = self.run_panel_inner(ui, ExportSrc::Preview(project), view, 1, 0);
+            });
+        });
+        self.open = open;
+    }
+
     fn form(&mut self, ui: &mut egui::Ui, case: &CaseResult, view: &View3D, n: usize, frame: usize) {
+        self.form_inner(ui, &case.case_name, &case.visuals, view, n, frame);
+    }
+
+    fn form_inner(&mut self, ui: &mut egui::Ui, case_name: &str, visuals: &[Visual], view: &View3D, n: usize, frame: usize) {
         let last = n - 1;
-        ui.label(RichText::new(format!("Case {} - {} frame(s)", case.case_name, n)).small().weak());
+        ui.label(RichText::new(format!("Case {case_name} - {n} frame(s)")).small().weak());
         egui::Grid::new("render_export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Preset");
             egui::ComboBox::from_id_salt("rexp_preset").selected_text(preset_label(self.preset)).show_ui(ui, |ui| {
@@ -313,7 +408,7 @@ impl RenderExport {
             ui.end_row();
 
             ui.label("Size");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let cur = if self.size < SIZES.len() { SIZES[self.size].0.to_string() } else { format!("Custom ({} × {})", self.width, self.height) };
                 egui::ComboBox::from_id_salt("rexp_size").selected_text(cur).show_ui(ui, |ui| {
                     for (i, (name, w, h)) in SIZES.iter().enumerate() {
@@ -335,7 +430,7 @@ impl RenderExport {
 
             if self.preset != Preset::Raster {
                 ui.label("Quality");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.radio_value(&mut self.samples, Samples::Spp, "samples");
                     ui.radio_value(&mut self.samples, Samples::Budget, "time per frame");
                     match self.samples {
@@ -353,14 +448,14 @@ impl RenderExport {
                 ui.end_row();
 
                 ui.label("Color");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("rexp_color").selected_text(color_label(self.color_mode)).show_ui(ui, |ui| {
                         for c in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
                             ui.selectable_value(&mut self.color_mode, c, color_label(c));
                         }
                     });
                     if self.color_mode == ColorMode::Cinematic {
-                        ui.add(egui::DragValue::new(&mut self.exposure_ev).speed(0.05).range(-8.0..=8.0).suffix(" EV"));
+                        super::numfield::bounded_drag(ui, &mut self.exposure_ev, -8.0, 8.0, |d| d.speed(0.05).suffix(" EV"));
                     }
                 });
                 ui.end_row();
@@ -373,7 +468,7 @@ impl RenderExport {
             }
 
             ui.label("Format");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.radio_value(&mut self.format, Fmt::Png8, "PNG");
                 ui.radio_value(&mut self.format, Fmt::Png16, "PNG 16-bit");
                 ui.radio_value(&mut self.format, Fmt::Exr, "EXR");
@@ -394,7 +489,7 @@ impl RenderExport {
             ui.end_row();
 
             ui.label("Frames");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.radio_value(&mut self.frames, Frames::Current, format!("current ({frame})"));
                 ui.add_enabled_ui(n > 1, |ui| {
                     ui.radio_value(&mut self.frames, Frames::All, "all");
@@ -404,7 +499,7 @@ impl RenderExport {
             ui.end_row();
             if self.frames == Frames::Range && n > 1 {
                 ui.label("");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     self.last = self.last.min(last);
                     self.first = self.first.min(self.last);
                     if super::numfield::bounded_drag(ui, &mut self.first, 0.0, last as f64, |d| d.speed(0.5).prefix("from ")).changed() && self.first > self.last {
@@ -431,23 +526,23 @@ impl RenderExport {
         match self.cam {
             Cam::Current => {}
             Cam::Orbit => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("turns");
-                    ui.add(egui::DragValue::new(&mut self.turns).speed(0.05).range(-20.0..=20.0));
+                    super::numfield::bounded_drag(ui, &mut self.turns, -20.0, 20.0, |d| d.speed(0.05));
                     let mut fixed = self.elevation.is_some();
                     if ui.checkbox(&mut fixed, "elevation").changed() {
                         self.elevation = fixed.then_some(view.pitch.to_degrees());
                     }
                     if let Some(e) = &mut self.elevation {
-                        ui.add(egui::DragValue::new(e).speed(0.5).range(-89.0..=89.0).suffix("°"));
+                        super::numfield::bounded_drag(ui, e, -89.0, 89.0, |d| d.speed(0.5).suffix("°"));
                     }
                 });
                 ui.label(RichText::new("One orbit around the model over the exported frames (the elevation of the view when off).").small().weak());
             }
             Cam::Keys => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("time");
-                    ui.add(egui::DragValue::new(&mut self.key_t).speed(0.01).suffix(" s"));
+                    super::numfield::bounded_drag(ui, &mut self.key_t, 0.0, 1.0e9, |d| d.speed(0.01).suffix(" s"));
                     if ui.button("Add current view as key").clicked() {
                         self.keys.retain(|(t, _)| (*t - self.key_t).abs() > 1e-12);
                         self.keys.push((self.key_t, view_camera(view)));
@@ -471,7 +566,7 @@ impl RenderExport {
                 }
             }
             Cam::Follow => {
-                let names = body_names(&case.visuals);
+                let names = body_names(visuals);
                 if !names.iter().any(|x| *x == self.follow_body) {
                     self.follow_body = names.first().cloned().unwrap_or_default();
                 }
@@ -480,10 +575,10 @@ impl RenderExport {
                         ui.selectable_value(&mut self.follow_body, nm.clone(), nm);
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("offset");
                     for (v, l) in self.follow_offset.iter_mut().zip(["x", "y", "z"]) {
-                        ui.add(egui::DragValue::new(v).speed(0.05).prefix(format!("{l} ")).suffix(" m"));
+                        super::numfield::bounded_drag(ui, v, -1.0e5, 1.0e5, |d| d.speed(0.05).prefix(format!("{l} ")).suffix(" m"));
                     }
                 });
             }
@@ -493,7 +588,7 @@ impl RenderExport {
         egui::Grid::new("render_export_grid2").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             let multi = self.frames != Frames::Current && n > 1;
             ui.label("Video");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(multi, |ui| {
                     ui.radio_value(&mut self.video, Vid::None, "none");
                     ui.add_enabled_ui(self.ffmpeg, |ui| ui.radio_value(&mut self.video, Vid::Mp4, "MP4").on_disabled_hover_text("MP4 needs ffmpeg (macOS: brew install ffmpeg, Linux: your package manager, Windows: winget install ffmpeg; release packages bundle it)"));
@@ -510,7 +605,7 @@ impl RenderExport {
             }
             if self.video != Vid::None && multi {
                 ui.label("");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     super::numfield::bounded_drag(ui, &mut self.fps, 1.0, 120.0, |d| d.speed(0.5).suffix(" frames/s"));
                     if self.video == Vid::Mp4 {
                         super::numfield::bounded_drag(ui, &mut self.crf, 0.0, 51.0, |d| d.speed(0.2).prefix("CRF "));
@@ -528,8 +623,7 @@ impl RenderExport {
             ui.end_row();
 
             ui.label("Output");
-            ui.horizontal(|ui| {
-                let label = self.out.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not chosen".into());
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose…").clicked() {
                     let multi_img = multi;
                     let stem = if multi_img { "frame" } else { "render" };
@@ -539,7 +633,15 @@ impl RenderExport {
                         self.out = Some(p);
                     }
                 }
-                ui.label(RichText::new(label).small().weak());
+                match &self.out {
+                    Some(p) => {
+                        ui.label(RichText::new(short_path(p, 38)).small().weak())
+                            .on_hover_text(p.display().to_string());
+                    }
+                    None => {
+                        ui.label(RichText::new("not chosen").small().weak());
+                    }
+                }
             });
             ui.end_row();
         });
@@ -549,6 +651,10 @@ impl RenderExport {
     }
 
     fn run_panel(&mut self, ui: &mut egui::Ui, case: &CaseResult, view: &View3D, n: usize, frame: usize) -> Action {
+        self.run_panel_inner(ui, ExportSrc::Case(case), view, n, frame)
+    }
+
+    fn run_panel_inner(&mut self, ui: &mut egui::Ui, src: ExportSrc<'_>, view: &View3D, n: usize, frame: usize) -> Action {
         let mut action = Action::None;
         if let Some(job) = &self.job {
             let p = &job.progress;
@@ -559,7 +665,7 @@ impl RenderExport {
                     ui.label(RichText::new(&p.stage).small());
                 }
                 if let Some(eta) = p.eta_s {
-                    ui.label(RichText::new(format!("about {} left", fmt_dur(eta))).small().weak());
+                    ui.label(RichText::new(format!("~{} remaining", fmt_dur(eta))).small().weak());
                 }
             });
             if let Some(f) = &p.last_file {
@@ -584,24 +690,27 @@ impl RenderExport {
         let can_start = self.out.is_some() && (self.cam != Cam::Keys || !self.keys.is_empty()) && (self.cam != Cam::Follow || !self.follow_body.is_empty());
         ui.horizontal(|ui| {
             if ui.add_enabled(can_start, egui::Button::new("Start export")).on_disabled_hover_text("Choose the output file first (and add a key or a body for those cameras)").clicked() {
-                self.start(ui.ctx(), case, view, n, frame);
+                self.start(ui.ctx(), src, view, n, frame);
             }
             if ui.button("Close").clicked() {
                 self.open = false;
             }
         });
+        let dark = ui.visuals().dark_mode;
         match &self.report {
             Some(Ok(r)) => {
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Done: {} image(s) in {}", r.files.len(), fmt_dur(r.seconds))).strong());
                 if let Some(v) = &r.video {
-                    ui.label(RichText::new(format!("video {}", v.display())).small());
+                    ui.label(RichText::new(format!("video {}", short_path(v, 48))).small())
+                        .on_hover_text(v.display().to_string());
                 }
                 if let Some(f) = r.files.last() {
-                    ui.label(RichText::new(f.display().to_string()).small().weak());
+                    ui.label(RichText::new(short_path(f, 52)).small().weak())
+                        .on_hover_text(f.display().to_string());
                 }
                 for w in &r.warnings {
-                    ui.label(RichText::new(w).small().color(ui.visuals().warn_fg_color));
+                    ui.label(RichText::new(w).small().color(theme::warn(dark)));
                 }
                 let dir = r.video.as_ref().or(r.files.first()).and_then(|p| p.parent().map(Path::to_path_buf));
                 if let Some(d) = dir
@@ -612,7 +721,7 @@ impl RenderExport {
             }
             Some(Err(e)) => {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("The renderer failed: {e}")).color(ui.visuals().error_fg_color));
+                ui.label(RichText::new(format!("The renderer failed: {e}")).color(theme::error(dark)));
                 if ui.button("Use screen capture instead").on_hover_text("The capture export of the playback bar: it grabs the viewer window frame by frame at the window resolution").clicked() {
                     self.open = false;
                     action = Action::Fallback;
@@ -623,14 +732,22 @@ impl RenderExport {
         action
     }
 
-    fn start(&mut self, ctx: &egui::Context, case: &CaseResult, view: &View3D, n: usize, frame: usize) {
+    fn start(&mut self, ctx: &egui::Context, target: ExportSrc<'_>, view: &View3D, n: usize, frame: usize) {
         self.report = None;
         let Some(out) = self.out.clone() else { return };
-        let src = match StillSource::from_result(&case.case_name, case) {
+        let built = match target {
+            ExportSrc::Case(case) => StillSource::from_result(&case.case_name, case),
+            ExportSrc::Preview(project) => Ok(StillSource::from_preview("geometry", project).with_materials(project, view.model_dir.as_deref())),
+        };
+        let src = match built {
             Ok(mut s) => {
                 // the material appearances of the viewer (transmission, emission, textures)
-                s.appearances = view.comp_appearances.clone();
-                s.base_dir = view.model_dir.clone();
+                if !view.comp_appearances.is_empty() {
+                    s.appearances = view.comp_appearances.clone();
+                }
+                if view.model_dir.is_some() {
+                    s.base_dir = view.model_dir.clone();
+                }
                 s
             }
             Err(e) => {

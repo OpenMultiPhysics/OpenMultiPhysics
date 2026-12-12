@@ -3,18 +3,20 @@
 //! The guided setup maps measured channels to model channels of the same name and fits every case
 //! parameter within a factor `span` around its value (as the MCP tool `calibrate_model` does).
 
-use super::{detach, theme};
+use super::{detach, icons, numfield, viewkit};
 use eframe::egui::{self, RichText};
 use omp::daq::DaqFile;
 use omp::model::Project;
 use omp::opt::calibrate::{self, CalChannel, CalMethod, CalParam, CalResult, CalSetup, MEASURED_TABLE_PREFIX};
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_EVALS: usize = 2000;
 
-type Answer = Arc<Mutex<Option<Result<(CalResult, Vec<String>), String>>>>;
+type Answer = Arc<Mutex<Option<Result<(CalResult, Vec<String>, Vec<String>), String>>>>;
 
 struct St {
     data: Option<DaqFile>,
@@ -28,6 +30,7 @@ struct St {
     max_shift: f64,
     job: Option<(Answer, Arc<AtomicBool>)>,
     result: Option<CalResult>,
+    discovered_channels: Vec<String>,
     log: Vec<String>,
     error: Option<String>,
     status: String,
@@ -47,6 +50,7 @@ impl St {
             max_shift: 0.1,
             job: None,
             result: None,
+            discovered_channels: vec![],
             log: vec![],
             error: None,
             status: String::new(),
@@ -55,7 +59,29 @@ impl St {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
+    static STATE: RefCell<HashMap<String, St>> = RefCell::new(HashMap::new());
+}
+
+fn doc_key(project: &Project) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project.name.hash(&mut h);
+    project.components.len().hash(&mut h);
+    for c in project.components.iter().take(4) {
+        c.id.hash(&mut h);
+        c.kind.hash(&mut h);
+    }
+    format!("{}:{:016x}", project.name, h.finish())
+}
+
+fn cal_method_label(m: CalMethod) -> &'static str {
+    match m {
+        CalMethod::Auto => "Automatic",
+        CalMethod::LbfgsB => "L-BFGS-B (quasi-Newton)",
+        CalMethod::NelderMead => "Nelder-Mead (simplex)",
+        CalMethod::BayesOpt => "Bayesian optimization",
+        CalMethod::Adjoint => "Adjoint gradient",
+        CalMethod::LevenbergMarquardt => "Levenberg-Marquardt (least squares)",
+    }
 }
 
 fn open_id() -> egui::Id {
@@ -77,10 +103,11 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     if !open {
         return false;
     }
+    let key = doc_key(project);
     let mut changed = false;
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let st = s.get_or_insert_with(St::new);
+        let st = s.entry(key).or_insert_with(St::new);
         detach::native_window(ctx, "cal_window", "Calibration", [760.0, 640.0], &mut open, |ui| changed |= body(ui, st, project));
     });
     if !open {
@@ -96,7 +123,10 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
         let done = ans.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(r) = done {
             match r {
-                Ok((res, log)) => {
+                Ok((res, log, chans)) => {
+                    if !chans.is_empty() {
+                        st.discovered_channels = chans;
+                    }
                     st.result = Some(res);
                     st.log = log;
                     st.error = None;
@@ -154,34 +184,36 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
     ui.label(RichText::new("2. Parameters and channels").strong());
     ui.checkbox(&mut st.guided, "Guided setup").on_hover_text("Maps measured channels to model channels of the same name and fits every case parameter within a factor around its value (needs one model run)");
     if st.guided {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Span (factor around the current value)");
-            ui.add(egui::DragValue::new(&mut st.span).range(1.01..=1000.0).speed(0.1));
+            numfield::bounded_drag(ui, &mut st.span, 1.01, 1000.0, |dv| dv.speed(0.1));
         });
         if project.cases.params.is_empty() {
-            ui.label(RichText::new("The model has no case parameters: bind attributes to [name] first.").color(theme::warn(dark)));
+            viewkit::status_banner(ui, viewkit::Severity::Warn, "The model has no case parameters: bind attributes to [name] first.");
         }
     } else {
         manual_setup(ui, st, project);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Method");
-        egui::ComboBox::from_id_salt("cal_method").selected_text(format!("{:?}", st.method)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("cal_method").selected_text(cal_method_label(st.method)).show_ui(ui, |ui| {
             for m in [CalMethod::Auto, CalMethod::LbfgsB, CalMethod::NelderMead, CalMethod::BayesOpt, CalMethod::Adjoint, CalMethod::LevenbergMarquardt] {
-                ui.selectable_value(&mut st.method, m, format!("{m:?}"));
+                ui.selectable_value(&mut st.method, m, cal_method_label(m));
             }
         });
         ui.label("Max evaluations");
-        ui.add(egui::DragValue::new(&mut st.max_evals).range(1..=MAX_EVALS));
+        numfield::bounded_drag(ui, &mut st.max_evals, 1.0, MAX_EVALS as f64, |dv| dv.speed(5.0));
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut st.shift_on, "Fit a time shift within ±");
-        ui.add_enabled(st.shift_on, egui::DragValue::new(&mut st.max_shift).range(1e-6..=1e6).speed(0.01));
+        ui.add_enabled_ui(st.shift_on, |ui| {
+            numfield::bounded_sci(ui, &mut st.max_shift, 1e-6, 1e6, 0.01);
+        });
         ui.label("s");
     });
 
     ui.separator();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let can = st.data.is_some() && !running;
         if ui.add_enabled(can, egui::Button::new(RichText::new("Calibrate").strong())).clicked() {
             start(ui.ctx(), st, project);
@@ -204,11 +236,12 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
         }
     });
     if let Some(e) = &st.error {
-        ui.colored_label(theme::error(dark), e);
+        viewkit::status_banner(ui, viewkit::Severity::Error, e);
     }
     if !st.status.is_empty() {
-        ui.label(RichText::new(&st.status).small().color(theme::success(dark)));
+        viewkit::status_banner(ui, viewkit::Severity::Success, &st.status);
     }
+    let _ = dark;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if let Some(r) = &st.result {
             ui.label(RichText::new("Result").strong());
@@ -229,7 +262,7 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
     let mut rm = None;
     for (i, p) in st.setup.params.iter_mut().enumerate() {
         ui.push_id(("calp", i), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("name").selected_text(&p.name).width(130.0).show_ui(ui, |ui| {
                     let mut names: Vec<&str> = project.cases.params.iter().map(|c| c.name.as_str()).collect();
                     names.sort_unstable();
@@ -237,12 +270,11 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                         ui.selectable_value(&mut p.name, n.to_string(), n);
                     }
                 });
-                ui.label("lo");
-                ui.add(egui::DragValue::new(&mut p.lo).speed(0.01));
-                ui.label("hi");
-                ui.add(egui::DragValue::new(&mut p.hi).speed(0.01));
+                let min_allowed = if p.log_scale { 1e-30 } else { f64::NEG_INFINITY };
+                let spd = ((p.hi - p.lo).abs() * 0.01).max(0.01);
+                numfield::bounded_range_pair(ui, &mut p.lo, &mut p.hi, min_allowed, f64::INFINITY, spd);
                 ui.checkbox(&mut p.log_scale, "log");
-                if ui.small_button("x").clicked() {
+                if icons::tool_button(ui, icons::ui::CLOSE, 13.0, "Remove parameter").clicked() {
                     rm = Some(i);
                 }
             });
@@ -256,20 +288,63 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
         st.setup.params.push(CalParam::new(&n, 0.1, 10.0));
     }
     ui.label(RichText::new("Channels (measured -> model 'Component.channel')").small().strong());
-    let names = st.data.as_ref().map(|d| d.channels().iter().map(|(_, c)| c.name.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    let mut names = st.data.as_ref().map(|d| d.channels().iter().map(|(_, c)| c.name.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    names.sort_unstable();
+    // Candidate model channels: discovered from prior runs, calibration result, Monte Carlo tracked channels, and component prefixes
+    let mut model_choices: BTreeSet<String> = BTreeSet::new();
+    for ch in &st.discovered_channels {
+        model_choices.insert(ch.clone());
+    }
+    if let Some(r) = &st.result {
+        for ch in &r.channels {
+            if !ch.model.is_empty() {
+                model_choices.insert(ch.model.clone());
+            }
+        }
+    }
+    if let Some(mc) = &project.mc {
+        for ch in &mc.settings.tracked_channels {
+            if !ch.is_empty() {
+                model_choices.insert(ch.clone());
+            }
+        }
+    }
+    let mut comp_prefixes: Vec<String> = project.components.iter().map(|c| format!("{}.", c.name)).collect();
+    comp_prefixes.sort_unstable();
+    comp_prefixes.dedup();
     let mut rm = None;
     for (i, c) in st.setup.channels.iter_mut().enumerate() {
         ui.push_id(("calc", i), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("meas").selected_text(&c.measured).width(130.0).show_ui(ui, |ui| {
                     for n in &names {
                         ui.selectable_value(&mut c.measured, n.clone(), n);
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut c.model).hint_text("Component.channel").desired_width(160.0));
+                egui::ComboBox::from_id_salt("model_pick")
+                    .selected_text(if c.model.is_empty() { "Pick…" } else { c.model.as_str() })
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        if !model_choices.is_empty() {
+                            ui.label(RichText::new("Model channels").small().weak());
+                            for ch in &model_choices {
+                                ui.selectable_value(&mut c.model, ch.clone(), ch);
+                            }
+                            ui.separator();
+                        }
+                        if !comp_prefixes.is_empty() {
+                            ui.label(RichText::new("Component prefix").small().weak());
+                            for pfx in &comp_prefixes {
+                                if ui.selectable_label(c.model.starts_with(pfx), pfx).clicked() {
+                                    c.model = pfx.clone();
+                                }
+                            }
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut c.model).hint_text("Component.channel").desired_width(150.0));
                 ui.label("w");
-                ui.add(egui::DragValue::new(&mut c.weight).speed(0.05).range(0.0..=1e6));
-                if ui.small_button("x").clicked() {
+                numfield::bounded_drag(ui, &mut c.weight, 0.0, 1e6, |dv| dv.speed(0.05));
+                if icons::tool_button(ui, icons::ui::CLOSE, 13.0, "Remove channel").clicked() {
                     rm = Some(i);
                 }
             });
@@ -302,13 +377,17 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
     let (method, evals, shift) = (st.method, manual.max_evals, manual.max_time_shift);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let r = (|| -> Result<(CalResult, Vec<String>), String> {
+        let r = (|| -> Result<(CalResult, Vec<String>, Vec<String>), String> {
             let mut log = vec![];
+            let mut chans = vec![];
             let mut setup = if guided {
                 let first = omp::run::run_case(&project, 0, &cancel, &mut |_| {});
                 if let Some(e) = &first.error {
                     return Err(format!("the model does not run: {e}"));
                 }
+                chans = first.channels.iter().map(|c| format!("{}.{}", c.comp, c.name)).collect();
+                chans.sort_unstable();
+                chans.dedup();
                 let (s, l) = calibrate::guide_setup(&project, &data, &first, span)?;
                 log = l;
                 s
@@ -319,7 +398,7 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
             setup.max_evals = evals;
             setup.max_time_shift = shift;
             let res = calibrate::calibrate_project(&project, &data, &setup, &cancel)?;
-            Ok((res, log))
+            Ok((res, log, chans))
         })();
         *ans.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         ctx.request_repaint();

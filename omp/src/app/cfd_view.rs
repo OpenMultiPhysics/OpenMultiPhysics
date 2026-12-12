@@ -8,12 +8,19 @@
 //! scalar fields of a domain (`DomainViz::extras`: chemistry species, heat release, ...) are listed after the flow
 //! fields.
 
-use super::viewkit::{self, fmt2, Cam, FieldVis, QSel, Qty, Trace};
+use super::icons::{self, ui as ui_icons};
+use super::theme;
+use super::viewkit::{self, fmt2, Cam, ColorScaleCfg, FieldVis, QSel, Qty, Trace, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::cfd::viz::{DomainViz, FieldFrame, LiquidAppearance};
 use omp::run::CaseResult;
 use std::borrow::Cow;
 use wbm::render::Colormap;
+
+#[inline]
+fn has_unit(u: &str) -> bool {
+    !u.is_empty() && u != "-"
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CField {
@@ -121,9 +128,26 @@ pub type Lines = Vec<Vec<[f32; 2]>>;
 
 /// The plane shown: 0 for the stored output plane, else 1 + the cut axis, and the bits of the cut position.
 type PlaneKey = (usize, u64);
-type TexKey = ((usize, usize, usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey), (LiquidMode, Option<LiquidAppearance>, bool));
+type TexKey = (
+    (usize, usize, usize, usize, usize, CField, u8, bool, bool, bool, PlaneKey),
+    (LiquidMode, Option<LiquidAppearance>, bool, bool, u32, u32),
+);
 type RangeKey = (usize, usize, usize, usize, CField, bool, PlaneKey, LiquidMode);
 type LinesKey = (usize, usize, usize, usize, usize, PlaneKey, bool);
+type CutKey = (usize, usize, usize, usize, usize, PlaneKey);
+type ValsKey = (usize, usize, usize, usize, usize, CField, PlaneKey);
+type PartStatsKey = (usize, usize, usize, usize, usize, PlaneKey, bool);
+type PartTexKey = ((usize, usize, usize, usize, usize, PlaneKey), (PartColorMode, bool, bool, u8, Option<LiquidAppearance>, bool, usize, usize));
+
+/// Cached per-frame particle scalar bounds & visible count (after 3D slab + splash filtering).
+#[derive(Clone, Copy, Debug)]
+struct PartStats {
+    vis_count: usize,
+    v_max: f32,
+    v_max_2d: f32,
+    p_range: Option<(f32, f32)>,
+    t_range: Option<(f32, f32)>,
+}
 
 pub struct CfdView {
     pub domain: usize,
@@ -158,6 +182,10 @@ pub struct CfdView {
     pub subdomains: bool,
     /// the field map can be hidden (streamlines, arrows, probes and solids stay)
     pub vis: FieldVis,
+    scale: ColorScaleCfg,
+    field_search: String,
+    /// user click-to-pin probes in domain-relative plane coordinates `[a, b]`
+    pinned_probes: Vec<[f64; 2]>,
     cam: Cam,
     qs: QSel,
     sel: Option<usize>,
@@ -168,6 +196,14 @@ pub struct CfdView {
     range: Option<(RangeKey, (f32, f32))>,
     /// (case, domain, frames ptr, frames len, plane) → mean frame over the second half of the run
     avg: Option<((usize, usize, usize, usize, PlaneKey), FieldFrame)>,
+    /// cached 3D cut-plane slice so pan/zoom/hover never re-run `VolFrame::cut_plane`
+    cut_frame: Option<(CutKey, FieldFrame)>,
+    /// cached evaluated field slice so pan/zoom/hover never recompute `values()`
+    cached_vals: Option<(ValsKey, Vec<f32>)>,
+    /// cached per-frame particle velocity/pressure/temperature bounds & visible count
+    part_stats: Option<(PartStatsKey, PartStats)>,
+    /// cached offscreen particle overlay texture when visible particle count exceeds 2,000
+    part_tex: Option<(PartTexKey, egui::TextureHandle)>,
     /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane, mask_air) → streamlines
     lines: Option<(LinesKey, Lines)>,
     /// (case, domain, frames ptr, frames len, frame or usize::MAX for the mean, plane) → φ = 0.5 contour segments
@@ -196,6 +232,9 @@ impl Default for CfdView {
             part_splash_only: false,
             subdomains: false,
             vis: FieldVis::default(),
+            scale: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
+            field_search: String::new(),
+            pinned_probes: vec![],
             cam: Cam::default(),
             qs: QSel::default(),
             sel: None,
@@ -203,6 +242,10 @@ impl Default for CfdView {
             tex: None,
             range: None,
             avg: None,
+            cut_frame: None,
+            cached_vals: None,
+            part_stats: None,
+            part_tex: None,
             lines: None,
             contour: None,
         }
@@ -356,19 +399,25 @@ fn build_realistic_liquid_image(fr: &FieldFrame, d: &DomainViz, phi: &[f32], sty
         }
     }
     if has_air {
+        // Guard both Chamfer passes so air distance never leaks through solid walls/baffles.
         for j in 0..h {
             for i in 0..w {
                 let n = j * w + i;
+                if fr.solid[n] >= 128 {
+                    continue;
+                }
                 let mut dv = dist[n];
-                if i > 0 {
+                if i > 0 && fr.solid[n - 1] < 128 {
                     dv = dv.min(dist[n - 1] + 1.0);
                 }
                 if j > 0 {
-                    dv = dv.min(dist[n - w] + 1.0);
-                    if i > 0 {
+                    if fr.solid[n - w] < 128 {
+                        dv = dv.min(dist[n - w] + 1.0);
+                    }
+                    if i > 0 && fr.solid[n - w - 1] < 128 {
                         dv = dv.min(dist[n - w - 1] + 1.414);
                     }
-                    if i + 1 < w {
+                    if i + 1 < w && fr.solid[n - w + 1] < 128 {
                         dv = dv.min(dist[n - w + 1] + 1.414);
                     }
                 }
@@ -378,16 +427,21 @@ fn build_realistic_liquid_image(fr: &FieldFrame, d: &DomainViz, phi: &[f32], sty
         for j in (0..h).rev() {
             for i in (0..w).rev() {
                 let n = j * w + i;
+                if fr.solid[n] >= 128 {
+                    continue;
+                }
                 let mut dv = dist[n];
-                if i + 1 < w {
+                if i + 1 < w && fr.solid[n + 1] < 128 {
                     dv = dv.min(dist[n + 1] + 1.0);
                 }
                 if j + 1 < h {
-                    dv = dv.min(dist[n + w] + 1.0);
-                    if i + 1 < w {
+                    if fr.solid[n + w] < 128 {
+                        dv = dv.min(dist[n + w] + 1.0);
+                    }
+                    if i + 1 < w && fr.solid[n + w + 1] < 128 {
                         dv = dv.min(dist[n + w + 1] + 1.414);
                     }
-                    if i > 0 {
+                    if i > 0 && fr.solid[n + w - 1] < 128 {
                         dv = dv.min(dist[n + w - 1] + 1.414);
                     }
                 }
@@ -396,19 +450,49 @@ fn build_realistic_liquid_image(fr: &FieldFrame, d: &DomainViz, phi: &[f32], sty
         }
     }
 
-    // Vertical distance below the local free surface (top of liquid column)
+    // Vertical distance below the local free surface (only when the slice plane contains the vertical axis;
+    // horizontal 3D x-y slices do not assume -Y gravity).
+    let has_vertical_j = !d.dim3 || d.axes[1] == 2;
+    let has_vertical_i = d.dim3 && d.axes[0] == 2;
+    let has_vertical = has_vertical_j || has_vertical_i;
     let mut vdepth = vec![0.0f32; np];
-    if has_air {
+    if has_air && has_vertical_j {
         for i in 0..w {
             let mut d_down = 0.0f32;
             let mut seen_air = false;
             for j in (0..h).rev() {
                 let n = j * w + i;
+                if fr.solid[n] >= 128 {
+                    seen_air = false;
+                    d_down = 0.0;
+                    continue;
+                }
                 let p = phi[n];
-                if fr.solid[n] < 128 && (!p.is_finite() || p < 0.5) {
+                if !p.is_finite() || p < 0.5 {
                     seen_air = true;
                     d_down = 0.0;
-                } else if fr.solid[n] < 128 {
+                } else {
+                    d_down = if seen_air { d_down + 1.0 } else { dist[n] };
+                    vdepth[n] = d_down;
+                }
+            }
+        }
+    } else if has_air && has_vertical_i {
+        for j in 0..h {
+            let mut d_down = 0.0f32;
+            let mut seen_air = false;
+            for i in (0..w).rev() {
+                let n = j * w + i;
+                if fr.solid[n] >= 128 {
+                    seen_air = false;
+                    d_down = 0.0;
+                    continue;
+                }
+                let p = phi[n];
+                if !p.is_finite() || p < 0.5 {
+                    seen_air = true;
+                    d_down = 0.0;
+                } else {
                     d_down = if seen_air { d_down + 1.0 } else { dist[n] };
                     vdepth[n] = d_down;
                 }
@@ -458,10 +542,18 @@ fn build_realistic_liquid_image(fr: &FieldFrame, d: &DomainViz, phi: &[f32], sty
             let alpha = smoothstep(0.38, 0.62, p);
             let c = if alpha > 0.0 {
                 let depth_t = if has_air {
-                    let d_eff = 0.60 * dist[n].min(big * 0.5) + 0.40 * vdepth[n].min(big * 0.5);
+                    let d_eff = if has_vertical {
+                        0.60 * dist[n].min(big * 0.5) + 0.40 * vdepth[n].min(big * 0.5)
+                    } else {
+                        dist[n].min(big * 0.5)
+                    };
                     (1.0 - (-2.3 * d_eff / char_depth).exp()).clamp(0.0, 1.0)
-                } else {
+                } else if has_vertical_j {
                     ((h - 1 - j) as f32 / (h.max(1) as f32)).clamp(0.0, 1.0)
+                } else if has_vertical_i {
+                    ((w - 1 - i) as f32 / (w.max(1) as f32)).clamp(0.0, 1.0)
+                } else {
+                    0.55
                 };
                 let mut rgb = [
                     shallow[0] + (deep[0] - shallow[0]) * depth_t,
@@ -824,10 +916,16 @@ impl CfdView {
         self.tex = None;
         self.range = None;
         self.avg = None;
+        self.cut_frame = None;
+        self.cached_vals = None;
+        self.part_stats = None;
+        self.part_tex = None;
         self.lines = None;
         self.contour = None;
         self.qs.reset();
         self.sel = None;
+        self.pinned_probes.clear();
+        self.scale.manual = false;
         self.cam.fitted = false;
     }
 
@@ -888,15 +986,51 @@ impl CfdView {
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(c) = &r.cfd else { return };
-        ui.label(RichText::new("CFD domain").strong());
+        let u_len = UnitSel::get(ui.ctx(), "m");
+        let u_vel = UnitSel::get(ui.ctx(), "m/s");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("CFD domain").strong());
+            icons::tool_button(
+                ui,
+                ui_icons::HELP,
+                14.0,
+                "Solids are shaded grey. Drag to pan, scroll to zoom, double-click to fit.\nHover the field for cell readouts; click the field to pin a probe (right-click a pin or click 'Clear pins' to remove).\nClick the colorbar to configure colormap, Auto/Global/Manual range or log scale.",
+            );
+        });
         for (i, d) in c.domains.iter().enumerate() {
-            if ui.radio(self.domain == i, &d.comp).on_hover_text(format!("{}×{}×{} cells, Δx = {} m, LBM Δt = {}, reference speed {} m/s, {} frames", d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx), viewkit::fmt_time(d.dt), fmt2(d.u_ref), d.frames.len())).clicked() {
+            let dt_str = if d.is_sph {
+                if d.dt > 0.0 { format!("SPH Δt = {}", viewkit::fmt_time(d.dt)) } else { "SPH".into() }
+            } else {
+                format!("LBM Δt = {}", viewkit::fmt_time(d.dt))
+            };
+            if ui
+                .radio(self.domain == i, &d.comp)
+                .on_hover_text(format!(
+                    "{}×{}×{} cells, Δx = {} {}, {}, reference speed {} {}, {} frames",
+                    d.cells[0],
+                    d.cells[1],
+                    d.cells[2],
+                    fmt2(u_len.v(d.dx)),
+                    u_len.shown,
+                    dt_str,
+                    fmt2(u_vel.v(d.u_ref)),
+                    u_vel.shown,
+                    d.frames.len()
+                ))
+                .clicked()
+            {
                 self.domain = i;
                 self.tex = None;
                 self.range = None;
                 self.avg = None;
+                self.cut_frame = None;
+                self.cached_vals = None;
+                self.part_stats = None;
+                self.part_tex = None;
                 self.lines = None;
                 self.contour = None;
+                self.pinned_probes.clear();
+                self.scale.manual = false;
                 self.cam.fitted = false;
                 self.qs.reset();
                 self.sel = None;
@@ -906,31 +1040,90 @@ impl CfdView {
         self.domain = self.domain.min(c.domains.len().saturating_sub(1));
         let Some(d) = c.domains.get(self.domain) else { return };
         let has_phi = d.free_surface || d.extras.iter().any(|m| m.name == "fill fraction φ");
-        ui.label(RichText::new(format!("{} · {}×{}×{} cells, Δx = {} m", d.plane, d.cells[0], d.cells[1], d.cells[2], fmt2(d.dx))).small().weak());
+        ui.label(RichText::new(format!("{} · {}×{}×{} cells, Δx = {} {}", d.plane, d.cells[0], d.cells[1], d.cells[2], fmt2(u_len.v(d.dx)), u_len.shown)).small().weak());
         ui.separator();
         ui.label(RichText::new("Field").strong());
         for f in CField::ALL {
-            if f.available(d) && ui.radio(self.field == f, format!("{} [{}]", f.name(d), f.unit(d))).clicked() {
+            let u = f.unit(d);
+            let us = UnitSel::get(ui.ctx(), &u);
+            let lbl = if has_unit(&us.shown) { format!("{} [{}]", f.name(d), us.shown) } else { f.name(d) };
+            if f.available(d) && ui.radio(self.field == f, lbl).clicked() {
                 self.field = f;
+                self.scale.manual = false;
                 if has_phi && self.liquid_mode == LiquidMode::Realistic {
                     self.liquid_mode = LiquidMode::FieldInLiquid;
                 }
             }
         }
-        // further scalar fields of the domain (chemistry: species fractions, heat release rate, ...), by group
-        let mut group = String::new();
-        for (i, m) in d.extras.iter().enumerate() {
-            if m.group != group {
-                group = m.group.clone();
-                if !group.is_empty() {
-                    ui.label(RichText::new(&group).small().strong());
+        // further scalar fields of the domain (chemistry: species fractions, heat release rate, ...), searchable & grouped
+        if !d.extras.is_empty() {
+            let need_search = d.extras.len() > 6;
+            if need_search {
+                ui.add_space(2.0);
+                let q_low = self.field_search.trim().to_lowercase();
+                let n_match = if q_low.is_empty() {
+                    d.extras.len()
+                } else {
+                    d.extras.iter().filter(|m| m.name.to_lowercase().contains(&q_low) || m.group.to_lowercase().contains(&q_low)).count()
+                };
+                let match_lbl = (!q_low.is_empty()).then(|| format!("{n_match}/{}", d.extras.len()));
+                viewkit::search_box(ui, ui.scope_id().with(("cfd_field_search", self.domain)), &mut self.field_search, "Filter species / fields…", match_lbl.as_deref());
+            } else {
+                self.field_search.clear();
+            }
+            let q_low = self.field_search.trim().to_lowercase();
+            // Preserve group order while collecting indices per group
+            let mut groups: Vec<(String, Vec<usize>)> = vec![];
+            for (i, m) in d.extras.iter().enumerate() {
+                if !q_low.is_empty() && !m.name.to_lowercase().contains(&q_low) && !m.group.to_lowercase().contains(&q_low) {
+                    continue;
+                }
+                let gname = if m.group.is_empty() { "Scalars".to_string() } else { m.group.clone() };
+                if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == gname) {
+                    list.push(i);
+                } else {
+                    groups.push((gname, vec![i]));
                 }
             }
-            let f = CField::Extra(i);
-            if ui.radio(self.field == f, format!("{} [{}]", m.name, m.unit)).clicked() {
-                self.field = f;
-                if has_phi && self.liquid_mode == LiquidMode::Realistic {
-                    self.liquid_mode = if m.name == "fill fraction φ" { LiquidMode::FullField } else { LiquidMode::FieldInLiquid };
+            for (gname, idxs) in groups {
+                let has_sel = idxs.iter().any(|&i| self.field == CField::Extra(i));
+                if need_search || idxs.len() > 4 {
+                    let hdr = format!("{gname} ({})", idxs.len());
+                    egui::CollapsingHeader::new(RichText::new(hdr).small().strong())
+                        .id_salt(("cfd_extra_grp", self.domain, &gname))
+                        .default_open(has_sel || !q_low.is_empty() || idxs.len() <= 4)
+                        .show(ui, |ui| {
+                            for i in idxs {
+                                let m = &d.extras[i];
+                                let f = CField::Extra(i);
+                                let us = UnitSel::get(ui.ctx(), &m.unit);
+                                let lbl = if has_unit(&us.shown) { format!("{} [{}]", m.name, us.shown) } else { m.name.clone() };
+                                if ui.radio(self.field == f, lbl).clicked() {
+                                    self.field = f;
+                                    self.scale.manual = false;
+                                    if has_phi && self.liquid_mode == LiquidMode::Realistic {
+                                        self.liquid_mode = if m.name == "fill fraction φ" { LiquidMode::FullField } else { LiquidMode::FieldInLiquid };
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    if !gname.is_empty() && gname != "Scalars" {
+                        ui.label(RichText::new(&gname).small().strong());
+                    }
+                    for i in idxs {
+                        let m = &d.extras[i];
+                        let f = CField::Extra(i);
+                        let us = UnitSel::get(ui.ctx(), &m.unit);
+                        let lbl = if has_unit(&us.shown) { format!("{} [{}]", m.name, us.shown) } else { m.name.clone() };
+                        if ui.radio(self.field == f, lbl).clicked() {
+                            self.field = f;
+                            self.scale.manual = false;
+                            if has_phi && self.liquid_mode == LiquidMode::Realistic {
+                                self.liquid_mode = if m.name == "fill fraction φ" { LiquidMode::FullField } else { LiquidMode::FieldInLiquid };
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -942,7 +1135,7 @@ impl CfdView {
         if d.dim3 && d.frames.iter().any(|f| f.vol.is_some()) {
             ui.separator();
             ui.label(RichText::new("Plane").strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.selectable_value(&mut self.plane, None, "stored").on_hover_text(format!("The output plane stored at full resolution: {}", d.plane)).changed() {
                     self.cam.fitted = false;
                 }
@@ -955,23 +1148,43 @@ impl CfdView {
             if let Some(a) = self.plane {
                 let size = d.size[a];
                 ui.add(egui::Slider::new(&mut self.plane_pos, 0.0..=1.0).text("position").max_decimals(2)).on_hover_text("Position across the box (0: lower face, 1: upper face)");
-                ui.label(RichText::new(format!("{} = {} m from the lower face (box {} m)", ["x", "y", "z"][a], fmt2(self.plane_pos.clamp(0.0, 1.0) * size), fmt2(size))).small().weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} = {} {} from lower face (box {} {})",
+                        ["x", "y", "z"][a],
+                        fmt2(u_len.v(self.plane_pos.clamp(0.0, 1.0) * size)),
+                        u_len.shown,
+                        fmt2(u_len.v(size)),
+                        u_len.shown,
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
         }
         ui.separator();
         ui.label(RichText::new("Display").strong());
         self.vis.controls(ui, "Field map", false);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Colormap");
             egui::ComboBox::from_id_salt("cfd_cmap").selected_text(self.cmap.map(|c| c.name()).unwrap_or("Automatic")).width(120.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.cmap, None, "Automatic");
+                if ui.selectable_value(&mut self.cmap, None, "Automatic").clicked() {
+                    self.scale.auto_cmap = true;
+                }
                 for c in Colormap::ALL {
-                    ui.selectable_value(&mut self.cmap, Some(c), c.name());
+                    if ui.selectable_value(&mut self.cmap, Some(c), c.name()).clicked() {
+                        self.scale.auto_cmap = false;
+                        self.scale.cmap = c;
+                    }
                 }
             });
         });
-        ui.checkbox(&mut self.fixed, "One color scale for the whole run");
-        ui.horizontal(|ui| {
+        if ui.checkbox(&mut self.fixed, "One color scale for the whole run").changed() {
+            self.scale.global_range = self.fixed;
+            self.scale.manual = false;
+        }
+        ui.checkbox(&mut self.scale.log_scale, "Logarithmic color scale").on_hover_text("Logarithmic mapping for positive field magnitudes (also accessible by clicking the colorbar)");
+        ui.horizontal_wrapped(|ui| {
             ui.label("Flow lines");
             ui.selectable_value(&mut self.overlay, Overlay::None, "none");
             ui.selectable_value(&mut self.overlay, Overlay::Arrows, "arrows");
@@ -981,7 +1194,7 @@ impl CfdView {
         let has_parts = !d.part_sets.is_empty() || d.frames.iter().any(|f| !f.particles.is_empty());
         let has_liq_parts = d.is_sph || d.part_sets.iter().any(|s| s.is_liquid);
         if has_phi {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Liquid display");
                 egui::ComboBox::from_id_salt("cfd_liquid_mode")
                     .selected_text(self.liquid_mode.label())
@@ -995,7 +1208,7 @@ impl CfdView {
             if self.liquid_mode == LiquidMode::Realistic || (has_liq_parts && self.particles && self.part_color == PartColorMode::LiquidTint) {
                 let auto_lbl = format!("Auto ({})", d.liquid_style.label());
                 let cur_lbl = self.liquid_preset.map(|p| p.label().to_string()).unwrap_or_else(|| auto_lbl.clone());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Liquid style");
                     egui::ComboBox::from_id_salt("cfd_liquid_style")
                         .selected_text(cur_lbl)
@@ -1023,7 +1236,7 @@ impl CfdView {
             let part_lbl = if d.is_sph { "SPH fluid particles" } else { "Lagrangian particles" };
             ui.checkbox(&mut self.particles, part_lbl);
             if self.particles {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     ui.label("Color");
                     egui::ComboBox::from_id_salt("cfd_part_color")
@@ -1046,7 +1259,7 @@ impl CfdView {
                 if !has_phi && has_liq_parts && self.part_color == PartColorMode::LiquidTint {
                     let auto_lbl = format!("Auto ({})", d.liquid_style.label());
                     let cur_lbl = self.liquid_preset.map(|p| p.label().to_string()).unwrap_or_else(|| auto_lbl.clone());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space(12.0);
                         ui.label("Style");
                         egui::ComboBox::from_id_salt("cfd_part_liquid_style")
@@ -1060,13 +1273,13 @@ impl CfdView {
                             });
                     });
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     ui.checkbox(&mut self.part_trails, "Velocity tails")
                         .on_hover_text("Draw subtle velocity-direction streaks behind moving particles");
                 });
                 if has_part_splash {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space(12.0);
                         ui.checkbox(&mut self.part_splash_only, "Splash droplets only")
                             .on_hover_text("Show only free-surface crest and spray particles (splash > 0.35)");
@@ -1100,12 +1313,6 @@ impl CfdView {
         if let Some(ci) = self.qs.zero_section(ui) {
             self.sel = if self.sel == Some(ci) { None } else { Some(ci) };
         }
-        ui.separator();
-        ui.label(
-            RichText::new("Solids are grey. Drag to pan, scroll to zoom, double-click to fit. Hover the field for values; tick quantities of the domain, bodies, rotors and probes to plot them.")
-                .small()
-                .weak(),
-        );
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
@@ -1114,7 +1321,7 @@ impl CfdView {
         let Some(c) = &r.cfd else { return };
         let Some(d0) = c.domains.get(self.domain.min(c.domains.len().saturating_sub(1))) else { return };
         if d0.frames.is_empty() {
-            ui.label(RichText::new("This domain has no field frames.").weak());
+            viewkit::empty_state(ui, ui_icons::PHYS_CFD, "No CFD field frames", "This domain has no recorded flow-field frames to display.");
             return;
         }
         let fptr = d0.frames.as_ptr() as usize;
@@ -1133,22 +1340,46 @@ impl CfdView {
         }
         let mean = self.mean && self.avg.is_some();
         let fi = if mean { usize::MAX } else { frame_at(d0, t) };
-        let avg_frame = self.avg.as_ref().map(|(_, f)| f);
-        let shown: Cow<FieldFrame> = match (mean, avg_frame) {
-            (true, Some(f)) => Cow::Borrowed(f),
-            _ => match frame_view(d0, fi, cut) {
-                Some(f) => f,
+        if !mean && let Some((a, pos)) = cut {
+            let ckey: CutKey = (case, self.domain, fptr, flen, fi, pkey);
+            if self.cut_frame.as_ref().is_none_or(|(k2, _)| *k2 != ckey) {
+                self.cut_frame = d0.frames.get(fi).and_then(|f| f.cut_plane(d0.size, d0.axes, a, pos)).map(|f| (ckey, f));
+            }
+        }
+        let fr: &FieldFrame = if mean {
+            &self.avg.as_ref().unwrap().1
+        } else if cut.is_some() {
+            match &self.cut_frame {
+                Some((_, f)) => f,
                 None => {
-                    ui.label(RichText::new("The frames of this domain have no volume output to cut planes from.").weak());
+                    viewkit::empty_state(ui, ui_icons::PHYS_CFD, "No 3D volume output", "The frames of this domain have no volume output to cut arbitrary planes from. Select 'stored' plane in the sidebar.");
                     return;
                 }
-            },
+            }
+        } else {
+            match d0.frames.get(fi) {
+                Some(f) => f,
+                None => return,
+            }
         };
-        let fr: &FieldFrame = &shown;
         let field = if self.field.available(d) { self.field } else { CField::Speed };
         let signed = field.signed(d);
         let unit = field.unit(d);
-        let cmap = self.cmap.unwrap_or(if signed { Colormap::Diverging } else { Colormap::Turbo });
+        let u_field = UnitSel::get(ui.ctx(), &unit);
+        let u_len = UnitSel::get(ui.ctx(), "m");
+        let u_vel = UnitSel::get(ui.ctx(), "m/s");
+        let u_p = UnitSel::get(ui.ctx(), "Pa");
+        let u_t = UnitSel::get(ui.ctx(), "K");
+        self.scale.global_range = self.fixed;
+        self.scale.auto_cmap = self.cmap.is_none();
+        if let Some(cm) = self.cmap {
+            self.scale.cmap = cm;
+        }
+        let cmap = if self.scale.auto_cmap {
+            if signed { Colormap::Diverging } else { Colormap::Turbo }
+        } else {
+            self.scale.cmap
+        };
         let phi_idx = d.extras.iter().position(|m| m.name == "fill fraction φ");
         let phi_slice: Option<&[f32]> = phi_idx
             .and_then(|idx| fr.extra.get(idx))
@@ -1158,11 +1389,15 @@ impl CfdView {
         let eff_liquid_mode = if has_free_surface && phi_slice.is_some() { Some(self.liquid_mode) } else { None };
         let cache_liquid_mode = eff_liquid_mode.unwrap_or(LiquidMode::FullField);
         let style = self.liquid_preset.unwrap_or(d0.liquid_style);
-        let vals = values(field, fr, d);
+        let vkey: ValsKey = (case, self.domain, fptr, flen, fi, field, pkey);
+        if self.cached_vals.as_ref().is_none_or(|(k2, _)| *k2 != vkey) {
+            self.cached_vals = Some((vkey, values(field, fr, d)));
+        }
+        let vals: &[f32] = &self.cached_vals.as_ref().unwrap().1;
         let mask_range_phi = if eff_liquid_mode == Some(LiquidMode::FieldInLiquid) { phi_slice } else { None };
-        let (lo, hi) = if mean {
-            finalize_range(minmax_masked(&vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(&vals, &fr.solid, None)), signed)
-        } else if self.fixed {
+        let (auto_lo, auto_hi) = if mean {
+            finalize_range(minmax_masked(vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(vals, &fr.solid, None)), signed)
+        } else if self.scale.global_range {
             let key: RangeKey = (case, self.domain, fptr, flen, field, false, pkey, cache_liquid_mode);
             match &self.range {
                 Some((k2, rg)) if *k2 == key => *rg,
@@ -1187,18 +1422,39 @@ impl CfdView {
                             b = b.max(y);
                         }
                     }
-                    let rg = if a.is_finite() { finalize_range(Some((a, b)), signed) } else { range_of(&vals, &fr.solid, signed) };
+                    let rg = if a.is_finite() { finalize_range(Some((a, b)), signed) } else { range_of(vals, &fr.solid, signed) };
                     self.range = Some((key, rg));
                     rg
                 }
             }
         } else {
-            finalize_range(minmax_masked(&vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(&vals, &fr.solid, None)), signed)
+            finalize_range(minmax_masked(vals, &fr.solid, mask_range_phi).or_else(|| minmax_masked(vals, &fr.solid, None)), signed)
+        };
+        let (disp_auto_lo, disp_auto_hi) = {
+            let a = u_field.v(auto_lo as f64) as f32;
+            let b = u_field.v(auto_hi as f64) as f32;
+            if a <= b { (a, b) } else { (b, a) }
+        };
+        let (lo_d, hi_d) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+            (self.scale.min as f32, self.scale.max as f32)
+        } else {
+            (disp_auto_lo, disp_auto_hi)
+        };
+        let log_scale = self.scale.log_scale && !signed && hi_d > 0.0;
+        let (c_lo, c_hi) = if log_scale {
+            let lhi = hi_d.max(1e-30).log10();
+            let llo = lo_d.max(hi_d * 1e-6).max(1e-30).log10().min(lhi - 0.1);
+            (llo, lhi)
+        } else {
+            (lo_d, hi_d)
         };
         let dark = ui.visuals().dark_mode;
         let primary = self.vis.primary;
         // texture
-        let key: TexKey = ((case, self.domain, fptr, flen, fi, field, cmap as u8, self.fixed, mean, primary, pkey), (cache_liquid_mode, self.liquid_preset, dark));
+        let key: TexKey = (
+            (case, self.domain, fptr, flen, fi, field, cmap as u8, self.scale.global_range, mean, primary, pkey),
+            (cache_liquid_mode, self.liquid_preset, dark, log_scale, c_lo.to_bits(), c_hi.to_bits()),
+        );
         if self.tex.as_ref().is_none_or(|(k2, _)| *k2 != key) {
             let img = if primary
                 && eff_liquid_mode == Some(LiquidMode::Realistic)
@@ -1221,7 +1477,9 @@ impl CfdView {
                 for j in 0..fr.h {
                     for i in 0..fr.w {
                         let n = j * fr.w + i;
-                        let tv = ((vals[n] - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
+                        let vd = u_field.v(vals[n] as f64) as f32;
+                        let mv = if log_scale { vd.max(1e-30).log10() } else { vd };
+                        let tv = ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0);
                         let raw = if primary { cmap.eval(tv as f64) } else { ground };
                         let c = if let Some(phi) = field_mask_phi {
                             let p = if phi[n].is_finite() { phi[n] } else { 0.0 };
@@ -1245,26 +1503,40 @@ impl CfdView {
             if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
                 self.cam.fitted = false;
             }
+            if !self.pinned_probes.is_empty()
+                && ui
+                    .small_button(format!("Clear pins ({})", self.pinned_probes.len()))
+                    .on_hover_text("Remove all click-pinned field probes (or right-click a pin)")
+                    .clicked()
+            {
+                self.pinned_probes.clear();
+            }
             let title = if primary && eff_liquid_mode == Some(LiquidMode::Realistic) {
                 format!("{} — {} ({}), {} ({})", d.comp, style.label(), if d0.is_sph { "SPH liquid" } else { "free surface" }, when, d.plane)
             } else {
-                format!("{} — {} [{}]{}, {} ({})", d.comp, field.name(d), unit, if primary { "" } else { " (field map hidden)" }, when, d.plane)
+                let u_str = if has_unit(&u_field.shown) { format!(" [{}]", u_field.shown) } else { String::new() };
+                format!("{} — {}{}{}, {} ({})", d.comp, field.name(d), u_str, if primary { "" } else { " (field map hidden)" }, when, d.plane)
             };
             ui.label(RichText::new(title).strong());
         });
         let bpf_rows = collect_bpf_bars(r, d, t);
-        let bpf_h = if !bpf_rows.is_empty() && self.plot { 72.0 } else { 0.0 };
+        let bpf_h = if !bpf_rows.is_empty() && self.plot {
+            let per_row = ((ui.available_width() - 24.0) / 96.0).floor().max(1.0) as usize;
+            let n_rows = bpf_rows.len().div_ceil(per_row);
+            (32.0 + n_rows as f32 * 48.0).min(170.0)
+        } else {
+            0.0
+        };
         let plot_h = if self.plot { (ui.available_height() * 0.32).clamp(140.0, 280.0) } else { 0.0 };
         let avail = Vec2::new(ui.available_width(), (ui.available_height() - plot_h - bpf_h - 8.0).max(120.0));
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
         let rect = resp.rect;
-        let bg = if dark { Color32::from_gray(25) } else { Color32::from_rgb(246, 247, 249) };
-        let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
+        let (bg, tc, _) = viewkit::theme(dark);
         painter.rect_filled(rect, 0.0, bg);
         let aspect = (d.extent[0] / d.extent[1].max(1e-12)) as f32;
         let cw = 560.0_f32;
         let ch = (cw / aspect.max(1e-4)).clamp(80.0, 900.0);
-        self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 105.0);
+        self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 115.0);
         let img_r = Rect::from_min_size(rect.min + self.cam.pan, Vec2::new(cw, ch) * self.cam.zoom);
         let cp = painter.with_clip_rect(rect);
         if let Some((_, tex)) = &self.tex {
@@ -1274,18 +1546,21 @@ impl CfdView {
         let ax = ["x", "y", "z"];
         let to_screen = |p: [f64; 2]| Pos2::new(img_r.left() + (p[0] / d.extent[0]) as f32 * img_r.width(), img_r.bottom() - (p[1] / d.extent[1]) as f32 * img_r.height());
         let px = |p: [f32; 2]| Pos2::new(img_r.left() + (p[0] + 0.5) / fr.w as f32 * img_r.width(), img_r.bottom() - (p[1] + 0.5) / fr.h as f32 * img_r.height());
-        cp.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} m", ax[d.axes[0]], fmt2(fr.origin[0])), FontId::proportional(11.0), tc);
-        cp.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[0] + d.extent[0])), FontId::proportional(11.0), tc);
-        cp.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} m", ax[d.axes[1]], fmt2(fr.origin[1])), FontId::proportional(11.0), tc);
-        cp.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} m", fmt2(fr.origin[1] + d.extent[1])), FontId::proportional(11.0), tc);
+        cp.text(img_r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("{} = {} {}", ax[d.axes[0]], fmt2(u_len.v(fr.origin[0])), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
+        cp.text(img_r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} {}", fmt2(u_len.v(fr.origin[0] + d.extent[0])), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
+        cp.text(img_r.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("{} = {} {}", ax[d.axes[1]], fmt2(u_len.v(fr.origin[1])), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
+        cp.text(img_r.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("{} {}", fmt2(u_len.v(fr.origin[1] + d.extent[1])), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
         let mask_air = matches!(eff_liquid_mode, Some(LiquidMode::Realistic | LiquidMode::FieldInLiquid)) && phi_slice.is_some();
         let line_c = if eff_liquid_mode == Some(LiquidMode::Realistic) {
-            Color32::from_white_alpha(185)
+            Color32::from_white_alpha(205)
         } else if dark {
-            Color32::from_white_alpha(170)
+            Color32::from_white_alpha(190)
+        } else if !primary {
+            Color32::from_black_alpha(185)
         } else {
-            Color32::from_black_alpha(150)
+            Color32::from_black_alpha(175)
         };
+        let line_halo = if dark { Color32::from_black_alpha(95) } else { Color32::from_white_alpha(115) };
         match self.overlay {
             Overlay::Arrows if fr.w > 4 && fr.h > 4 && fr.ua.len() == fr.w * fr.h && fr.ub.len() == fr.w * fr.h && fr.solid.len() == fr.w * fr.h => {
                 let step = ((fr.w.max(fr.h)) / 28).max(2);
@@ -1328,9 +1603,11 @@ impl CfdView {
                     self.lines = Some((lk, streamlines_masked(fr, if mask_air { phi_slice } else { None })));
                 }
                 if let Some((_, ls)) = &self.lines {
+                    let halo = Stroke::new(2.2, line_halo);
                     let stroke = Stroke::new(1.1, line_c);
                     for l in ls {
                         let pts: Vec<Pos2> = l.iter().map(|p| px(*p)).collect();
+                        cp.add(egui::Shape::line(pts.clone(), halo));
                         cp.add(egui::Shape::line(pts.clone(), stroke));
                         // direction mark in the middle of the line
                         if pts.len() > 12 {
@@ -1357,20 +1634,29 @@ impl CfdView {
                 let foam = style.foam_rgb();
                 let deep = style.deep_rgb();
                 let under_c = Color32::from_rgba_unmultiplied(
-                    (deep[0] * 105.0).round() as u8,
-                    (deep[1] * 105.0).round() as u8,
-                    (deep[2] * 105.0).round() as u8,
-                    if dark { 155 } else { 135 },
+                    (deep[0] * if dark { 105.0 } else { 72.0 }).round() as u8,
+                    (deep[1] * if dark { 105.0 } else { 72.0 }).round() as u8,
+                    (deep[2] * if dark { 105.0 } else { 72.0 }).round() as u8,
+                    if dark { 165 } else { 205 },
                 );
-                let rim_c = Color32::from_rgba_unmultiplied(
-                    (foam[0] * 255.0).round() as u8,
-                    (foam[1] * 255.0).round() as u8,
-                    (foam[2] * 255.0).round() as u8,
-                    235,
-                );
-                let under_stroke = Stroke::new(3.2, under_c);
+                let rim_c = if dark {
+                    Color32::from_rgba_unmultiplied(
+                        (foam[0] * 255.0).round() as u8,
+                        (foam[1] * 255.0).round() as u8,
+                        (foam[2] * 255.0).round() as u8,
+                        235,
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        (foam[0] * 230.0).round() as u8,
+                        (foam[1] * 238.0).round() as u8,
+                        (foam[2] * 245.0).round() as u8,
+                        235,
+                    )
+                };
+                let under_stroke = Stroke::new(3.4, under_c);
                 let rim_stroke = Stroke::new(1.7, rim_c);
-                let spec_stroke = Stroke::new(0.8, Color32::from_white_alpha(190));
+                let spec_stroke = Stroke::new(0.8, if dark { Color32::from_white_alpha(190) } else { Color32::from_white_alpha(140) });
                 for &(a, b) in segs {
                     cp.line_segment([px(a), px(b)], under_stroke);
                 }
@@ -1385,7 +1671,7 @@ impl CfdView {
         if self.subdomains && !d.subdomains.is_empty() {
             let na = d.axes[2];
             let plane_w = fr.lo(d.axes)[na] + d.plane_at;
-            let pill_bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 215) };
+            let pill_bg = theme::scrim_fill(dark);
             for (si, sd) in d.subdomains.iter().enumerate() {
                 if d0.dim3 && (plane_w < sd.lo[na] - 1e-6 || plane_w > sd.hi[na] + 1e-6) {
                     continue;
@@ -1398,181 +1684,280 @@ impl CfdView {
                     continue;
                 }
                 let sr = Rect::from_two_pos(to_screen([a0, b0]), to_screen([a1, b1]));
-                let col = viewkit::pal(si);
-                cp.rect_stroke(sr, 0.0, Stroke::new(1.4, col.gamma_multiply(0.85)), StrokeKind::Inside);
+                let stroke_col = viewkit::pal_for(si, dark);
+                let text_col = viewkit::pal_text(si, dark);
+                cp.rect_stroke(sr, 0.0, Stroke::new(1.4, stroke_col.gamma_multiply(0.85)), StrokeKind::Inside);
                 let lbl = if sd.device_id >= 0 {
                     format!("S{} · GPU {}", sd.sid, sd.device_id)
                 } else {
                     format!("S{}", sd.sid)
                 };
-                let gl = cp.layout_no_wrap(lbl, FontId::proportional(10.5), col);
+                let gl = cp.layout_no_wrap(lbl, FontId::proportional(theme::FONT_MIN), text_col);
                 let rr = Align2::LEFT_TOP.anchor_size(sr.left_top() + Vec2::new(5.0, 4.0), gl.size());
                 if img_r.expand(4.0).intersects(rr) {
-                    cp.rect_filled(rr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(3), pill_bg);
-                    cp.galley(rr.min, gl, col);
+                    cp.rect_filled(rr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(theme::R_SM), pill_bg);
+                    cp.rect_stroke(rr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+                    cp.galley(rr.min, gl, text_col);
                 }
             }
         }
         if self.particles && !fr.particles.is_empty() {
-            let part_cmap = self.cmap.unwrap_or(Colormap::Turbo);
-            let need_vel = self.part_trails || matches!(self.part_color, PartColorMode::Speed | PartColorMode::LiquidTint);
-            let v_max = if need_vel {
-                fr.particles
-                    .iter()
-                    .flat_map(|pf| pf.vel.iter())
-                    .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-                    .filter(|s| s.is_finite())
-                    .fold(0.0_f32, f32::max)
-                    .max(1e-6)
-            } else {
-                1.0
-            };
-            let (p_lo, p_hi, p_cmap) = if self.part_color == PartColorMode::Pressure {
-                let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
-                for pv in fr.particles.iter().flat_map(|pf| pf.pressure.iter()).copied().filter(|x| x.is_finite()) {
-                    a = a.min(pv);
-                    b = b.max(pv);
+            let slab_filter = d0.dim3.then(|| {
+                let na = d.axes[2];
+                let plane_w = fr.lo(d.axes)[na] + d.plane_at;
+                let slab_half = (1.5 * d0.dx.max(d0.size[na] / 32.0)).max(1e-6);
+                (na, plane_w, slab_half)
+            });
+            let ps_key: PartStatsKey = (case, self.domain, fptr, flen, fi, pkey, self.part_splash_only);
+            let stats = match &self.part_stats {
+                Some((k2, st)) if *k2 == ps_key => *st,
+                _ => {
+                    let st = compute_part_stats(fr, d, slab_filter, self.part_splash_only);
+                    self.part_stats = Some((ps_key, st));
+                    st
                 }
-                if !a.is_finite() {
-                    (0.0, 1.0, part_cmap)
-                } else if a < 0.0 && b > 0.0 {
+            };
+            let part_cmap = self.cmap.unwrap_or(Colormap::Turbo);
+            let v_max = stats.v_max;
+            let v_max_2d = stats.v_max_2d;
+            let (p_lo, p_hi, p_cmap) = match stats.p_range {
+                Some((a, b)) if a < 0.0 && b > 0.0 => {
                     let m = a.abs().max(b.abs()).max(1e-6);
                     (-m, m, self.cmap.unwrap_or(Colormap::Diverging))
-                } else {
-                    (a, if b - a < 1e-6 { a + 1.0 } else { b }, part_cmap)
+                }
+                Some((a, b)) => (a, if b - a < 1e-6 { a + 1.0 } else { b }, part_cmap),
+                None => (0.0, 1.0, part_cmap),
+            };
+            let (t_lo, t_hi) = match stats.t_range {
+                Some((a, b)) => (a, if b - a < 1e-6 { a + 1.0 } else { b }),
+                None => (0.0, 1.0),
+            };
+            if stats.vis_count > 2_000 {
+                // High-N particle path: rasterize once into a cached offscreen texture instead of issuing
+                // hundreds of thousands of egui::Painter vector shapes per frame.
+                let mut tex_w = (((img_r.width().clamp(256.0, 2048.0) / 128.0).round() as usize) * 128).clamp(256, 2048);
+                let tex_h = ((tex_w as f32 / aspect.max(1e-4)).round() as usize).clamp(128, 2048);
+                if tex_h == 2048 {
+                    tex_w = ((tex_h as f32 * aspect).round() as usize).clamp(128, 2048);
+                }
+                let pt_key: PartTexKey = (
+                    (case, self.domain, fptr, flen, fi, pkey),
+                    (self.part_color, self.part_trails, self.part_splash_only, self.cmap.map_or(255u8, |c| c as u8), self.liquid_preset, dark, tex_w, tex_h),
+                );
+                if self.part_tex.as_ref().is_none_or(|(k2, _)| *k2 != pt_key) {
+                    let img = build_particles_image(
+                        fr,
+                        d,
+                        d0.is_sph,
+                        slab_filter,
+                        self.part_color,
+                        self.part_trails,
+                        self.part_splash_only,
+                        part_cmap,
+                        p_cmap,
+                        style,
+                        v_max,
+                        v_max_2d,
+                        (p_lo, p_hi),
+                        (t_lo, t_hi),
+                        dark,
+                        tex_w,
+                        tex_h,
+                    );
+                    if let Some((k2, tex)) = &mut self.part_tex {
+                        *k2 = pt_key;
+                        tex.set(img, egui::TextureOptions::LINEAR);
+                    } else {
+                        let tex = ui.ctx().load_texture("cfd_particles", img, egui::TextureOptions::LINEAR);
+                        self.part_tex = Some((pt_key, tex));
+                    }
+                }
+                if let Some((_, tex)) = &self.part_tex {
+                    cp.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
             } else {
-                (0.0, 1.0, part_cmap)
-            };
-            let (t_lo, t_hi) = if self.part_color == PartColorMode::Temperature {
-                let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
-                for tv in fr.particles.iter().flat_map(|pf| pf.temp.iter()).copied().filter(|x| x.is_finite()) {
-                    a = a.min(tv);
-                    b = b.max(tv);
-                }
-                if !a.is_finite() { (0.0, 1.0) } else { (a, if b - a < 1e-6 { a + 1.0 } else { b }) }
-            } else {
-                (0.0, 1.0)
-            };
-            let shallow = style.shallow_rgb();
-            let deep = style.deep_rgb();
-            let foam = style.foam_rgb();
-            let solid_outline = Stroke::new(0.8, Color32::from_black_alpha(180));
-            let liq_tint_outline = Stroke::new(
-                0.7,
-                Color32::from_rgba_unmultiplied(
-                    (deep[0] * 140.0).round() as u8,
-                    (deep[1] * 140.0).round() as u8,
-                    (deep[2] * 140.0).round() as u8,
-                    145,
-                ),
-            );
-            let liq_scalar_outline = Stroke::new(0.7, Color32::from_black_alpha(120));
-            let px_per_m = (to_screen([1.0, 0.0]).x - to_screen([0.0, 0.0]).x).abs();
-            for (idx, pf) in fr.particles.iter().enumerate() {
-                let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
-                let is_liq_set = d0.is_sph || set_meta.is_some_and(|s| s.is_liquid);
-                let set_col = match set_meta {
-                    Some(s) if d.part_sets.len() <= 2 => {
-                        if s.coupled { Color32::from_rgb(245, 195, 65) } else { Color32::from_rgb(80, 210, 175) }
-                    }
-                    _ => viewkit::pal(idx),
-                };
-                // physical radius on screen (at least 2 px so that tiny particles stay visible)
-                let rad_px = set_meta.filter(|s| s.diameter > 0.0).map_or(3.0, |s| (0.5 * s.diameter as f32 * px_per_m).clamp(2.0, 60.0));
-                let outline = if !is_liq_set {
-                    solid_outline
-                } else if self.part_color == PartColorMode::LiquidTint {
-                    liq_tint_outline
-                } else {
-                    liq_scalar_outline
-                };
-                for (k, pos) in pf.pos.iter().enumerate() {
-                    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
-                        continue;
-                    }
-                    let splash_v = pf.splash.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
-                    if self.part_splash_only && !pf.splash.is_empty() && splash_v <= 0.35 {
-                        continue;
-                    }
-                    let pa = pos[d.axes[0]] as f64 - fr.origin[0];
-                    let pb = pos[d.axes[1]] as f64 - fr.origin[1];
-                    let s = to_screen([pa, pb]);
-                    if !img_r.expand(4.0).contains(s) {
-                        continue;
-                    }
-                    let col = match self.part_color {
-                        PartColorMode::Speed => {
-                            if let Some(v) = pf.vel.get(k) {
-                                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                                let tv = if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 };
-                                let c = part_cmap.eval(tv as f64);
-                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
-                            } else {
-                                set_col
-                            }
+                let shallow = style.shallow_rgb();
+                let deep = style.deep_rgb();
+                let foam = style.foam_rgb();
+                let solid_outline = Stroke::new(0.8, Color32::from_black_alpha(180));
+                let liq_tint_outline = Stroke::new(
+                    0.7,
+                    Color32::from_rgba_unmultiplied(
+                        (deep[0] * 140.0).round() as u8,
+                        (deep[1] * 140.0).round() as u8,
+                        (deep[2] * 140.0).round() as u8,
+                        145,
+                    ),
+                );
+                let liq_scalar_outline = Stroke::new(0.7, Color32::from_black_alpha(120));
+                let px_per_m = (to_screen([1.0, 0.0]).x - to_screen([0.0, 0.0]).x).abs();
+                for (idx, pf) in fr.particles.iter().enumerate() {
+                    let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+                    let is_liq_set = d0.is_sph || set_meta.is_some_and(|s| s.is_liquid);
+                    let set_col = match set_meta {
+                        Some(s) if d.part_sets.len() <= 2 => {
+                            if s.coupled { theme::iface_active(dark) } else { viewkit::pal_for(2, dark) }
                         }
-                        PartColorMode::Pressure => {
-                            if let Some(&pv) = pf.pressure.get(k).filter(|x| x.is_finite()) {
-                                let tv = ((pv - p_lo) / (p_hi - p_lo).max(1e-12)).clamp(0.0, 1.0);
-                                let c = p_cmap.eval(tv as f64);
-                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
-                            } else {
-                                set_col
-                            }
-                        }
-                        PartColorMode::Temperature => {
-                            if let Some(&tv_k) = pf.temp.get(k).filter(|x| x.is_finite()) {
-                                let tv = ((tv_k - t_lo) / (t_hi - t_lo).max(1e-12)).clamp(0.0, 1.0);
-                                let c = part_cmap.eval(tv as f64);
-                                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
-                            } else {
-                                set_col
-                            }
-                        }
-                        PartColorMode::LiquidTint => {
-                            let sp_frac = pf.vel.get(k).map_or(0.0, |v| {
-                                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                                if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 }
-                            });
-                            let shallow_w = (0.45 + 0.55 * splash_v).clamp(0.0, 1.0);
-                            let foam_t = (splash_v * 0.65 + sp_frac * 0.25 * splash_v).clamp(0.0, 0.90);
-                            let base = [
-                                deep[0] * (1.0 - shallow_w) + shallow[0] * shallow_w,
-                                deep[1] * (1.0 - shallow_w) + shallow[1] * shallow_w,
-                                deep[2] * (1.0 - shallow_w) + shallow[2] * shallow_w,
-                            ];
-                            let r = ((base[0] * (1.0 - foam_t) + foam[0] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                            let g = ((base[1] * (1.0 - foam_t) + foam[1] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                            let b = ((base[2] * (1.0 - foam_t) + foam[2] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                            let a = ((0.64 + 0.30 * style.base_alpha().max(foam_t)) * 255.0).round().clamp(145.0, 240.0) as u8;
-                            Color32::from_rgba_unmultiplied(r, g, b, a)
-                        }
-                        PartColorMode::BySet => set_col,
+                        _ => viewkit::pal_for(idx, dark),
                     };
-                    if self.part_trails
-                        && let Some(v) = pf.vel.get(k)
-                    {
-                        let va = v[d.axes[0]];
-                        let vb = v[d.axes[1]];
-                        let sp2 = va.hypot(vb);
-                        if sp2.is_finite() && sp2 > 0.08 * v_max {
-                            let dir = Vec2::new(va / sp2, -vb / sp2);
-                            let tail_len = (rad_px * 3.8 * (sp2 / v_max).min(1.0)).clamp(3.0, 24.0);
-                            let tail_w = (rad_px * 0.72).clamp(1.0, 3.0);
-                            cp.line_segment([s - dir * tail_len, s], Stroke::new(tail_w, col.gamma_multiply(0.45)));
+                    let eff_diam = if pf.eff_dx > 0.0 && pf.eff_dx.is_finite() {
+                        Some(pf.eff_dx as f64)
+                    } else {
+                        set_meta.filter(|s| s.diameter > 0.0).map(|s| s.diameter)
+                    };
+                    // physical radius on screen (at least 2 px so that tiny particles stay visible)
+                    let rad_px = eff_diam.map_or(3.0, |diam| (0.5 * diam as f32 * px_per_m).clamp(2.0, 60.0));
+                    let outline = if !is_liq_set {
+                        solid_outline
+                    } else if self.part_color == PartColorMode::LiquidTint {
+                        liq_tint_outline
+                    } else {
+                        liq_scalar_outline
+                    };
+                    for (k, pos) in pf.pos.iter().enumerate() {
+                        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                            continue;
                         }
-                    }
-                    cp.circle_filled(s, rad_px, col);
-                    cp.circle_stroke(s, rad_px, outline);
-                    if is_liq_set && rad_px >= 2.6 {
-                        let spec_pos = s + Vec2::new(-0.30 * rad_px, -0.32 * rad_px);
-                        let spec_r = (rad_px * 0.28).clamp(0.75, 3.5);
-                        cp.circle_filled(spec_pos, spec_r, Color32::from_white_alpha(185));
+                        if let Some((na, plane_w, slab_half)) = slab_filter
+                            && (pos[na] as f64 - plane_w).abs() > slab_half
+                        {
+                            continue;
+                        }
+                        let splash_v = pf.splash.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+                        if self.part_splash_only && !pf.splash.is_empty() && splash_v <= 0.35 {
+                            continue;
+                        }
+                        let pa = pos[d.axes[0]] as f64 - fr.origin[0];
+                        let pb = pos[d.axes[1]] as f64 - fr.origin[1];
+                        let s = to_screen([pa, pb]);
+                        if !img_r.expand(4.0).contains(s) {
+                            continue;
+                        }
+                        let col = particle_color(
+                            self.part_color,
+                            pf,
+                            k,
+                            is_liq_set,
+                            set_col,
+                            part_cmap,
+                            p_cmap,
+                            v_max,
+                            (p_lo, p_hi),
+                            (t_lo, t_hi),
+                            splash_v,
+                            shallow,
+                            deep,
+                            foam,
+                            style.base_alpha(),
+                        );
+                        if self.part_trails
+                            && let Some(v) = pf.vel.get(k)
+                        {
+                            let va = v[d.axes[0]];
+                            let vb = v[d.axes[1]];
+                            let sp2 = va.hypot(vb);
+                            if sp2.is_finite() && sp2 > 0.05 * v_max_2d {
+                                let dir = Vec2::new(va / sp2, -vb / sp2);
+                                let tail_len = (rad_px * (1.2 + 2.8 * (sp2 / v_max_2d).min(1.0))).max(rad_px * 1.15).clamp(3.0, (rad_px * 4.5).max(24.0));
+                                let tail_w = (rad_px * 0.65).clamp(1.0, (rad_px * 0.72).max(3.0));
+                                cp.line_segment([s - dir * tail_len, s], Stroke::new(tail_w, col.gamma_multiply(0.45)));
+                            }
+                        }
+                        cp.circle_filled(s, rad_px, col);
+                        cp.circle_stroke(s, rad_px, outline);
+                        if is_liq_set && self.part_color == PartColorMode::LiquidTint && rad_px >= 2.6 {
+                            let spec_pos = s + Vec2::new(-0.30 * rad_px, -0.32 * rad_px);
+                            let spec_r = (rad_px * 0.28).clamp(0.75, 3.5);
+                            cp.circle_filled(spec_pos, spec_r, Color32::from_white_alpha(185));
+                        }
                     }
                 }
             }
         }
+        // Click-to-pin probes on the field image; right-click near a pin removes it
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+            && img_r.contains(p)
+        {
+            let pa = ((p.x - img_r.left()) / img_r.width()) as f64 * d.extent[0];
+            let pb = ((img_r.bottom() - p.y) / img_r.height()) as f64 * d.extent[1];
+            if pa.is_finite() && pb.is_finite() {
+                // Toggle off if clicking right on top of an existing pin
+                if let Some(rm) = self.pinned_probes.iter().position(|pp| to_screen(*pp).distance(p) < 10.0) {
+                    self.pinned_probes.remove(rm);
+                } else {
+                    if self.pinned_probes.len() >= 16 {
+                        self.pinned_probes.remove(0);
+                    }
+                    self.pinned_probes.push([pa, pb]);
+                }
+            }
+        }
+        if resp.secondary_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+            && let Some(rm) = self.pinned_probes.iter().position(|pp| to_screen(*pp).distance(p) < 16.0)
+        {
+            self.pinned_probes.remove(rm);
+        }
+
+        // Render model probes & user-pinned probes with bounding-box de-overlap
+        let mut placed_pills: Vec<Rect> = vec![];
+        let pill_bg = theme::scrim_fill(dark);
+        let pill_stroke = theme::popover_stroke(dark);
+        let mut draw_probe = |label_base: &str, p: [f64; 2], pinned: bool| {
+            let s = to_screen(p);
+            if !img_r.expand(2.0).contains(s) {
+                return;
+            }
+            if pinned {
+                let pc = theme::iface_active(dark);
+                cp.circle(s, 4.5, pc, Stroke::new(1.5, theme::contrast_ink(pc)));
+            } else {
+                cp.circle(s, 4.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
+            }
+            let mut label = label_base.to_string();
+            let i = ((p[0] / d.extent[0]) * fr.w as f64).floor().clamp(0.0, fr.w as f64 - 1.0) as usize;
+            let j = ((p[1] / d.extent[1]) * fr.h as f64).floor().clamp(0.0, fr.h as f64 - 1.0) as usize;
+            if let Some(v) = vals.get(j * fr.w + i) {
+                let vd = u_field.v(*v as f64);
+                if has_unit(&u_field.shown) {
+                    label += &format!(": {} {}", fmt2(vd), u_field.shown);
+                } else {
+                    label += &format!(": {}", fmt2(vd));
+                }
+            }
+            let gl = cp.layout_no_wrap(label, FontId::proportional(theme::FONT_MIN), tc);
+            let mut rr = Align2::LEFT_BOTTOM.anchor_size(s + Vec2::new(6.0, -6.0), gl.size());
+            // Keep inside viewport rect and nudge away from already placed probe pills
+            if rr.right() > rect.right() - 8.0 {
+                rr = Align2::RIGHT_BOTTOM.anchor_size(s + Vec2::new(-6.0, -6.0), gl.size());
+            }
+            let mut pill = rr.expand2(Vec2::new(4.0, 2.0));
+            let mut shifted = false;
+            for _ in 0..8 {
+                if let Some(hit) = placed_pills.iter().find(|r| r.intersects(pill)) {
+                    let dy = (hit.bottom() - pill.top() + 3.0).max(pill.height() + 3.0);
+                    let up_dy = pill.bottom() - hit.top() + 3.0;
+                    if pill.top() - up_dy > rect.top() + 4.0 {
+                        pill = pill.translate(Vec2::new(0.0, -up_dy));
+                        rr = rr.translate(Vec2::new(0.0, -up_dy));
+                    } else {
+                        pill = pill.translate(Vec2::new(0.0, dy));
+                        rr = rr.translate(Vec2::new(0.0, dy));
+                    }
+                    shifted = true;
+                } else {
+                    break;
+                }
+            }
+            if shifted {
+                cp.line_segment([s, pill.center()], Stroke::new(1.0, pill_stroke));
+            }
+            cp.rect_filled(pill, CornerRadius::same(theme::R_SM), pill_bg);
+            cp.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, if pinned { theme::iface_active(dark) } else { pill_stroke }), StrokeKind::Inside);
+            cp.galley(rr.min, gl, tc);
+            placed_pills.push(pill);
+        };
         if self.probes {
             let visible_probes: Vec<(String, [f64; 2])> = if d0.dim3 && !d0.probes3.is_empty() {
                 let (normal, plane_at) = match cut {
@@ -1589,55 +1974,85 @@ impl CfdView {
             } else {
                 d.probes.clone()
             };
-            let pill_bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 215) };
             for (name, p) in &visible_probes {
-                let s = to_screen(*p);
-                if img_r.expand(2.0).contains(s) {
-                    cp.circle(s, 4.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
-                    let mut label = name.clone();
-                    // probe value of the shown field at its pixel
-                    let i = ((p[0] / d.extent[0]) * fr.w as f64).floor().clamp(0.0, fr.w as f64 - 1.0) as usize;
-                    let j = ((p[1] / d.extent[1]) * fr.h as f64).floor().clamp(0.0, fr.h as f64 - 1.0) as usize;
-                    if let Some(v) = vals.get(j * fr.w + i) {
-                        label += &format!(": {} {}", fmt2(*v as f64), unit);
-                    }
-                    let gl = cp.layout_no_wrap(label, FontId::proportional(11.0), tc);
-                    let rr = Align2::LEFT_BOTTOM.anchor_size(s + Vec2::new(6.0, -6.0), gl.size());
-                    cp.rect_filled(rr.expand2(Vec2::new(4.0, 2.0)), CornerRadius::same(4), pill_bg);
-                    cp.galley(rr.min, gl, tc);
-                }
+                draw_probe(name, *p, false);
             }
         }
-        // color bar pinned to the right edge of `rect` so it never clips or pans off-screen
+        for (pi, p) in self.pinned_probes.iter().enumerate() {
+            draw_probe(&format!("P{}", pi + 1), *p, true);
+        }
+        // Interactive plated color bar with click-to-configure popover
         if primary && eff_liquid_mode != Some(LiquidMode::Realistic) {
-            let bar_h = (rect.height() - 60.0).clamp(60.0, 200.0);
-            let bar = Rect::from_min_size(Pos2::new(rect.right() - 82.0, rect.top() + 26.0), Vec2::new(14.0, bar_h));
-            let bg_bar = if dark { Color32::from_rgba_unmultiplied(20, 22, 26, 200) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 210) };
-            painter.rect_filled(Rect::from_min_max(bar.min - Vec2::new(6.0, 8.0), Pos2::new(rect.right() - 4.0, bar.bottom() + 22.0)), CornerRadius::same(4), bg_bar);
-            let nseg = 64;
-            for s in 0..nseg {
-                let t0 = s as f32 / nseg as f32;
-                let c = cmap.eval(t0 as f64 + 0.5 / nseg as f64);
-                let y1 = bar.bottom() - t0 * bar.height();
-                let y0 = bar.bottom() - (t0 + 1.0 / nseg as f32) * bar.height();
-                painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1 + 0.5)), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
+            let legend_title = if has_unit(&u_field.shown) {
+                if log_scale { format!("{} (log)", u_field.shown) } else { u_field.shown.clone() }
+            } else if log_scale {
+                format!("{} (log)", field.name(d))
+            } else {
+                field.name(d)
+            };
+            let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
+            let col_disp = |vd: f32| {
+                let mv = if log_scale { vd.max(1e-30).log10() } else { vd };
+                let tv = ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0);
+                let c = cmap.eval(tv as f64);
+                Color32::from_rgb(c[0], c[1], c[2])
+            };
+            if viewkit::legend_interactive(
+                ui,
+                &painter,
+                rect,
+                ui.scope_id().with(("cfd_legend", self.domain)),
+                &legend_title,
+                leg_lo,
+                leg_hi,
+                &mut self.scale,
+                &col_disp,
+            ) {
+                self.fixed = self.scale.global_range;
+                self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap) };
             }
-            painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-            for (y, v) in [(bar.top(), hi), (bar.center().y, 0.5 * (lo + hi)), (bar.bottom(), lo)] {
-                painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, fmt2(v as f64), FontId::proportional(10.5), tc);
-            }
-            painter.text(Pos2::new(bar.center().x, bar.bottom() + 4.0), Align2::CENTER_TOP, &unit, FontId::proportional(10.5), tc);
         }
-        // read-out
+        // read-out (honoring UnitSel)
         if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p) && img_r.contains(*p)) {
             let i = (((p.x - img_r.left()) / img_r.width()) * fr.w as f32).floor().clamp(0.0, fr.w as f32 - 1.0) as usize;
             let j = (((img_r.bottom() - p.y) / img_r.height()) * fr.h as f32).floor().clamp(0.0, fr.h as f32 - 1.0) as usize;
             let n = j * fr.w + i;
             let xa = fr.origin[0] + (i as f64 + 0.5) / fr.w as f64 * d.extent[0];
             let xb = fr.origin[1] + (j as f64 + 0.5) / fr.h as f64 * d.extent[1];
-            let mut text = format!("{} = {} m, {} = {} m\n{} = {} {}\nu = ({}, {}) m/s, p = {} Pa", ax[d.axes[0]], fmt2(xa), ax[d.axes[1]], fmt2(xb), field.name(d), fmt2(vals[n] as f64), unit, fmt2(fr.ua[n] as f64), fmt2(fr.ub[n] as f64), fmt2(fr.p[n] as f64));
+            let val_str = if has_unit(&u_field.shown) {
+                format!("{} = {} {}", field.name(d), fmt2(u_field.v(vals[n] as f64)), u_field.shown)
+            } else {
+                format!("{} = {}", field.name(d), fmt2(u_field.v(vals[n] as f64)))
+            };
+            let vel_str = if d.dim3 && fr.un.len() == fr.w * fr.h {
+                format!(
+                    "u_{} = {}, u_{} = {}, u_{} = {} {}",
+                    ax[d.axes[0]],
+                    fmt2(u_vel.v(fr.ua[n] as f64)),
+                    ax[d.axes[1]],
+                    fmt2(u_vel.v(fr.ub[n] as f64)),
+                    ax[d.axes[2]],
+                    fmt2(u_vel.v(fr.un[n] as f64)),
+                    u_vel.shown,
+                )
+            } else {
+                format!("u = ({}, {}) {}", fmt2(u_vel.v(fr.ua[n] as f64)), fmt2(u_vel.v(fr.ub[n] as f64)), u_vel.shown)
+            };
+            let mut text = format!(
+                "{} = {} {}, {} = {} {}\n{}\n{}, p = {} {}",
+                ax[d.axes[0]],
+                fmt2(u_len.v(xa)),
+                u_len.shown,
+                ax[d.axes[1]],
+                fmt2(u_len.v(xb)),
+                u_len.shown,
+                val_str,
+                vel_str,
+                fmt2(u_p.v(fr.p[n] as f64)),
+                u_p.shown,
+            );
             if !fr.temp.is_empty() {
-                text += &format!(", T = {} K", fmt2(fr.temp[n] as f64));
+                text += &format!(", T = {} {}", fmt2(u_t.v(fr.temp[n] as f64)), u_t.shown);
             }
             if fr.solid[n] > 127 {
                 text += "\n(solid)";
@@ -1659,7 +2074,9 @@ impl CfdView {
         }
         if !bpf_rows.is_empty() && self.plot {
             ui.add_space(4.0);
-            draw_bpf_bars(ui, &bpf_rows, dark);
+            egui::ScrollArea::vertical().id_salt("cfd_bpf_scroll").max_height(bpf_h).auto_shrink([false, true]).show(ui, |ui| {
+                draw_bpf_bars(ui, &bpf_rows, dark);
+            });
         }
         // graphs of the checked quantities
         if self.plot {
@@ -1671,12 +2088,350 @@ impl CfdView {
                 .map(|(n, (ci, key))| {
                     let comp = if *ci == dom_ci { &d.comp } else { &d.objects[*ci] };
                     let unit = r.channels.iter().find(|c| c.comp == *comp && c.name == *key).map(|c| c.unit.clone()).unwrap_or_default();
-                    Trace { label: format!("{comp}: {key}"), unit, pts: series(r, comp, key), color: viewkit::pal(n) }
+                    Trace { label: format!("{comp}: {key}"), unit, pts: series(r, comp, key), color: viewkit::pal_for(n, dark) }
                 })
                 .collect();
             viewkit::trace_plots(ui, &format!("cfd_trace_{case}_{}", self.domain), &traces, ("time", "s"), Some(if mean { t } else { fr.t }), plot_h - 6.0);
         }
     }
+}
+
+/// Computes cached visible particle count and scalar ranges (3D speed, in-plane 2D speed, pressure, temperature)
+/// over particles passing the 3D slice slab and splash filters.
+fn compute_part_stats(fr: &FieldFrame, d: &DomainViz, slab_filter: Option<(usize, f64, f64)>, splash_only: bool) -> PartStats {
+    let mut vis_count = 0usize;
+    let mut v_max = 0.0_f32;
+    let mut v_max_2d = 0.0_f32;
+    let (mut p_lo, mut p_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut t_lo, mut t_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (a0, a1) = (d.axes[0], d.axes[1]);
+    for pf in &fr.particles {
+        for (k, pos) in pf.pos.iter().enumerate() {
+            if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                continue;
+            }
+            if let Some((na, plane_w, slab_half)) = slab_filter
+                && (pos[na] as f64 - plane_w).abs() > slab_half
+            {
+                continue;
+            }
+            if splash_only && !pf.splash.is_empty() {
+                let sv = pf.splash.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+                if sv <= 0.35 {
+                    continue;
+                }
+            }
+            let pa = pos[a0] as f64 - fr.origin[0];
+            let pb = pos[a1] as f64 - fr.origin[1];
+            if pa < -0.02 * d.extent[0] || pa > 1.02 * d.extent[0] || pb < -0.02 * d.extent[1] || pb > 1.02 * d.extent[1] {
+                continue;
+            }
+            vis_count += 1;
+            if let Some(v) = pf.vel.get(k) {
+                let sp3 = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if sp3.is_finite() {
+                    v_max = v_max.max(sp3);
+                }
+                let sp2 = v[a0].hypot(v[a1]);
+                if sp2.is_finite() {
+                    v_max_2d = v_max_2d.max(sp2);
+                }
+            }
+            if let Some(&pv) = pf.pressure.get(k)
+                && pv.is_finite()
+            {
+                p_lo = p_lo.min(pv);
+                p_hi = p_hi.max(pv);
+            }
+            if let Some(&tv) = pf.temp.get(k)
+                && tv.is_finite()
+            {
+                t_lo = t_lo.min(tv);
+                t_hi = t_hi.max(tv);
+            }
+        }
+    }
+    PartStats {
+        vis_count,
+        v_max: v_max.max(1e-6),
+        v_max_2d: v_max_2d.max(1e-6),
+        p_range: p_lo.is_finite().then_some((p_lo, p_hi)),
+        t_range: t_lo.is_finite().then_some((t_lo, t_hi)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn particle_color(
+    mode: PartColorMode,
+    pf: &omp::cfd::viz::PartFrame,
+    k: usize,
+    is_liq_set: bool,
+    set_col: Color32,
+    part_cmap: Colormap,
+    p_cmap: Colormap,
+    v_max: f32,
+    p_rg: (f32, f32),
+    t_rg: (f32, f32),
+    splash_v: f32,
+    shallow: [f32; 3],
+    deep: [f32; 3],
+    foam: [f32; 3],
+    base_alpha: f32,
+) -> Color32 {
+    match mode {
+        PartColorMode::Speed => {
+            if let Some(v) = pf.vel.get(k) {
+                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let tv = if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 };
+                let c = part_cmap.eval(tv as f64);
+                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+            } else {
+                set_col
+            }
+        }
+        PartColorMode::Pressure => {
+            if let Some(&pv) = pf.pressure.get(k).filter(|x| x.is_finite()) {
+                let tv = ((pv - p_rg.0) / (p_rg.1 - p_rg.0).max(1e-12)).clamp(0.0, 1.0);
+                let c = p_cmap.eval(tv as f64);
+                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+            } else {
+                set_col
+            }
+        }
+        PartColorMode::Temperature => {
+            if let Some(&tv_k) = pf.temp.get(k).filter(|x| x.is_finite()) {
+                let tv = ((tv_k - t_rg.0) / (t_rg.1 - t_rg.0).max(1e-12)).clamp(0.0, 1.0);
+                let c = part_cmap.eval(tv as f64);
+                if is_liq_set { Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 215) } else { Color32::from_rgb(c[0], c[1], c[2]) }
+            } else {
+                set_col
+            }
+        }
+        PartColorMode::LiquidTint => {
+            let sp_frac = pf.vel.get(k).map_or(0.0, |v| {
+                let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if sp.is_finite() { (sp / v_max).clamp(0.0, 1.0) } else { 0.0 }
+            });
+            let shallow_w = (0.45 + 0.55 * splash_v).clamp(0.0, 1.0);
+            let foam_t = (splash_v * 0.65 + sp_frac * 0.25 * splash_v).clamp(0.0, 0.90);
+            let base = [
+                deep[0] * (1.0 - shallow_w) + shallow[0] * shallow_w,
+                deep[1] * (1.0 - shallow_w) + shallow[1] * shallow_w,
+                deep[2] * (1.0 - shallow_w) + shallow[2] * shallow_w,
+            ];
+            let r = ((base[0] * (1.0 - foam_t) + foam[0] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let g = ((base[1] * (1.0 - foam_t) + foam[1] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let b = ((base[2] * (1.0 - foam_t) + foam[2] * foam_t) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let a = ((0.64 + 0.30 * base_alpha.max(foam_t)) * 255.0).round().clamp(145.0, 240.0) as u8;
+            Color32::from_rgba_unmultiplied(r, g, b, a)
+        }
+        PartColorMode::BySet => set_col,
+    }
+}
+
+#[inline]
+fn scale_premul_alpha(c: Color32, cov: f32) -> Color32 {
+    let k = (cov.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if k == 0 {
+        return Color32::TRANSPARENT;
+    }
+    if k >= 255 {
+        return c;
+    }
+    let a = c.to_array();
+    Color32::from_rgba_premultiplied(
+        ((a[0] as u32 * k + 127) / 255) as u8,
+        ((a[1] as u32 * k + 127) / 255) as u8,
+        ((a[2] as u32 * k + 127) / 255) as u8,
+        ((a[3] as u32 * k + 127) / 255) as u8,
+    )
+}
+
+#[inline]
+fn blend_premul(dst: &mut Color32, src: Color32) {
+    let sa = src.a() as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        *dst = src;
+        return;
+    }
+    let s = src.to_array();
+    let d = dst.to_array();
+    let inv = 255 - sa;
+    *dst = Color32::from_rgba_premultiplied(
+        (s[0] as u32 + ((d[0] as u32 * inv + 127) / 255)).min(255) as u8,
+        (s[1] as u32 + ((d[1] as u32 * inv + 127) / 255)).min(255) as u8,
+        (s[2] as u32 + ((d[2] as u32 * inv + 127) / 255)).min(255) as u8,
+        (s[3] as u32 + ((d[3] as u32 * inv + 127) / 255)).min(255) as u8,
+    );
+}
+
+#[inline]
+fn splat_disk(pixels: &mut [Color32], w: usize, h: usize, cx: f32, cy: f32, rad: f32, col: Color32, outline: Option<Color32>) {
+    let r_out = rad + 0.6;
+    let x0 = ((cx - r_out).floor() as isize).max(0) as usize;
+    let x1 = ((cx + r_out).ceil() as isize).min(w as isize - 1);
+    let y0 = ((cy - r_out).floor() as isize).max(0) as usize;
+    let y1 = ((cy + r_out).ceil() as isize).min(h as isize - 1);
+    if x1 < x0 as isize || y1 < y0 as isize {
+        return;
+    }
+    let (x1, y1) = (x1 as usize, y1 as usize);
+    let rim_inner = (rad - 0.75).max(0.0);
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row = py * w;
+        for px in x0..=x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = dx.hypot(dy);
+            let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let c = if let Some(oc) = outline
+                && rad >= 1.6
+                && dist > rim_inner
+            {
+                let rim_t = ((dist - rim_inner) / (rad - rim_inner).max(0.25)).clamp(0.0, 1.0);
+                let fill_c = scale_premul_alpha(col, cov);
+                let mut tmp = fill_c;
+                blend_premul(&mut tmp, scale_premul_alpha(oc, cov * rim_t));
+                tmp
+            } else {
+                scale_premul_alpha(col, cov)
+            };
+            blend_premul(&mut pixels[row + px], c);
+        }
+    }
+}
+
+/// Composites a high-count (> 2,000) visible particle set into a cached offscreen RGBA `ColorImage` overlay.
+#[allow(clippy::too_many_arguments)]
+fn build_particles_image(
+    fr: &FieldFrame,
+    d: &DomainViz,
+    is_sph_dom: bool,
+    slab_filter: Option<(usize, f64, f64)>,
+    part_color: PartColorMode,
+    part_trails: bool,
+    part_splash_only: bool,
+    part_cmap: Colormap,
+    p_cmap: Colormap,
+    style: LiquidAppearance,
+    v_max: f32,
+    v_max_2d: f32,
+    p_rg: (f32, f32),
+    t_rg: (f32, f32),
+    dark: bool,
+    tex_w: usize,
+    tex_h: usize,
+) -> egui::ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; tex_w * tex_h];
+    let ext0 = d.extent[0].max(1e-12);
+    let ext1 = d.extent[1].max(1e-12);
+    let px_per_m = tex_w as f32 / ext0 as f32;
+    let shallow = style.shallow_rgb();
+    let deep = style.deep_rgb();
+    let foam = style.foam_rgb();
+    let solid_outline = Color32::from_black_alpha(170);
+    let liq_tint_outline = Color32::from_rgba_unmultiplied(
+        (deep[0] * 140.0).round() as u8,
+        (deep[1] * 140.0).round() as u8,
+        (deep[2] * 140.0).round() as u8,
+        135,
+    );
+    let liq_scalar_outline = Color32::from_black_alpha(110);
+    let spec_col = Color32::from_white_alpha(185);
+    for (idx, pf) in fr.particles.iter().enumerate() {
+        let set_meta = d.part_sets.iter().find(|s| s.id == pf.set_id);
+        let is_liq_set = is_sph_dom || set_meta.is_some_and(|s| s.is_liquid);
+        let set_col = match set_meta {
+            Some(s) if d.part_sets.len() <= 2 => {
+                if s.coupled { theme::warn(dark) } else { theme::success(dark) }
+            }
+            _ => viewkit::pal_for(idx, dark),
+        };
+        let eff_diam = if pf.eff_dx > 0.0 && pf.eff_dx.is_finite() {
+            Some(pf.eff_dx as f64)
+        } else {
+            set_meta.filter(|s| s.diameter > 0.0).map(|s| s.diameter)
+        };
+        let rad_px = eff_diam.map_or(2.2, |diam| (0.5 * diam as f32 * px_per_m).clamp(1.2, 48.0));
+        let outline = if !is_liq_set {
+            Some(solid_outline)
+        } else if part_color == PartColorMode::LiquidTint {
+            Some(liq_tint_outline)
+        } else {
+            Some(liq_scalar_outline)
+        };
+        let draw_spec = is_liq_set && part_color == PartColorMode::LiquidTint && rad_px >= 2.6;
+        for (k, pos) in pf.pos.iter().enumerate() {
+            if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                continue;
+            }
+            if let Some((na, plane_w, slab_half)) = slab_filter
+                && (pos[na] as f64 - plane_w).abs() > slab_half
+            {
+                continue;
+            }
+            let splash_v = pf.splash.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+            if part_splash_only && !pf.splash.is_empty() && splash_v <= 0.35 {
+                continue;
+            }
+            let pa = pos[d.axes[0]] as f64 - fr.origin[0];
+            let pb = pos[d.axes[1]] as f64 - fr.origin[1];
+            let cx = (pa / ext0) as f32 * tex_w as f32;
+            let cy = (1.0 - (pb / ext1) as f32) * tex_h as f32;
+            if cx < -rad_px - 2.0 || cx > tex_w as f32 + rad_px + 2.0 || cy < -rad_px - 2.0 || cy > tex_h as f32 + rad_px + 2.0 {
+                continue;
+            }
+            let col = particle_color(
+                part_color,
+                pf,
+                k,
+                is_liq_set,
+                set_col,
+                part_cmap,
+                p_cmap,
+                v_max,
+                p_rg,
+                t_rg,
+                splash_v,
+                shallow,
+                deep,
+                foam,
+                style.base_alpha(),
+            );
+            if part_trails
+                && let Some(v) = pf.vel.get(k)
+            {
+                let va = v[d.axes[0]];
+                let vb = v[d.axes[1]];
+                let sp2 = va.hypot(vb);
+                if sp2.is_finite() && sp2 > 0.05 * v_max_2d {
+                    let dx = va / sp2;
+                    let dy = -vb / sp2;
+                    let tail_len = (rad_px * (1.2 + 2.8 * (sp2 / v_max_2d).min(1.0))).max(rad_px * 1.15).clamp(2.5, (rad_px * 4.5).max(24.0));
+                    let tail_r = (rad_px * 0.34).clamp(0.6, (rad_px * 0.40).max(1.8));
+                    let tail_c = col.gamma_multiply(0.42);
+                    let steps = (tail_len / (tail_r.max(0.75))).ceil().clamp(2.0, 32.0) as usize;
+                    for s_i in 1..=steps {
+                        let f = s_i as f32 / steps as f32;
+                        splat_disk(&mut pixels, tex_w, tex_h, cx - dx * tail_len * f, cy - dy * tail_len * f, tail_r, scale_premul_alpha(tail_c, 1.0 - 0.65 * f), None);
+                    }
+                }
+            }
+            splat_disk(&mut pixels, tex_w, tex_h, cx, cy, rad_px, col, outline);
+            if draw_spec {
+                let spec_r = (rad_px * 0.28).clamp(0.75, 3.5);
+                splat_disk(&mut pixels, tex_w, tex_h, cx - 0.30 * rad_px, cy - 0.32 * rad_px, spec_r, spec_col, None);
+            }
+        }
+    }
+    egui::ColorImage { size: [tex_w, tex_h], pixels, source_size: Vec2::new(tex_w as f32, tex_h as f32) }
 }
 
 /// Collects latest/time-t rotor BPF harmonic SPL and OASPL values for the summary bar strip.
@@ -1709,16 +2464,17 @@ fn draw_bpf_bars(ui: &mut egui::Ui, rows: &[(String, f64)], dark: bool) {
         ui.horizontal_wrapped(|ui| {
             for (i, (label, v)) in rows.iter().enumerate() {
                 let frac = ((*v - vmin) / (vmax - vmin).max(1e-6)).clamp(0.05, 1.0) as f32;
-                let col = if label.contains("OASPL") { Color32::from_rgb(236, 128, 72) } else { viewkit::pal(i) };
+                let col = if label.contains("OASPL") { viewkit::pal_for(1, dark) } else { viewkit::pal_for(i, dark) };
                 ui.vertical(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::hover());
                     let p = ui.painter_at(rect);
                     let bg = if dark { Color32::from_gray(42) } else { Color32::from_gray(225) };
-                    p.rect_filled(rect, CornerRadius::same(3), bg);
+                    p.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
+                    let bar_col = col.gamma_multiply(0.85);
                     let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
-                    p.rect_filled(bar, CornerRadius::same(3), col.gamma_multiply(0.8));
-                    let tc = if dark { Color32::from_gray(235) } else { Color32::from_gray(20) };
-                    p.text(rect.center(), Align2::CENTER_CENTER, format!("{} dB", fmt2(*v)), FontId::proportional(11.0), tc);
+                    p.rect_filled(bar, CornerRadius::same(theme::R_SM), bar_col);
+                    let tc = theme::contrast_ink(if frac > 0.55 { bar_col } else { bg });
+                    p.text(rect.center(), Align2::CENTER_CENTER, format!("{} dB", fmt2(*v)), FontId::proportional(theme::FONT_MIN), tc);
                     ui.label(RichText::new(label).small());
                 });
             }

@@ -50,8 +50,10 @@ mod reliability_window;
 mod solidcraft_ui;
 mod subasm;
 mod results;
+mod robotics_viz;
 mod rom_explorer;
 mod scene_baseline;
+mod sensor_view;
 mod tables_window;
 mod theme;
 mod timing_view;
@@ -88,6 +90,22 @@ enum View {
 pub(crate) enum BottomTab {
     Messages,
     Checks,
+    AllModels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefsTab {
+    Appearance,
+    Canvas,
+    Shortcuts,
+    RemoteWorkers,
+}
+
+struct RobotImportDialog {
+    path: PathBuf,
+    controller: omp::robotics::RobotControllerKind,
+    add_contact_sensors: bool,
+    model_name: String,
 }
 
 /// Navigation action triggered from the "Examples using this component" section of component docs.
@@ -148,8 +166,9 @@ fn sketch_of(p: &Project) -> Sketch {
 }
 
 fn draw_sketch(ui: &egui::Ui, sk: &Sketch, rect: egui::Rect) {
+    let dark = ui.visuals().dark_mode;
     let pnt = ui.painter().with_clip_rect(rect);
-    pnt.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    pnt.rect_filled(rect, 4.0, theme::canvas_fill(dark));
     if sk.boxes.is_empty() {
         return;
     }
@@ -164,12 +183,14 @@ fn draw_sketch(ui: &egui::Ui, sk: &Sketch, rect: egui::Rect) {
     let off = rect.center() - egui::vec2((lo[0] + hi[0]) * 0.5 * s, (lo[1] + hi[1]) * 0.5 * s);
     let m = |p: [f32; 2]| off + egui::vec2(p[0] * s, p[1] * s);
     for (a, b, c) in &sk.lines {
-        pnt.line_segment([m(*a), m(*b)], egui::Stroke::new((s * 2.5).clamp(0.6, 2.0), Color32::from_rgb(c[0], c[1], c[2])));
+        let col = theme::adapt_for_theme(Color32::from_rgb(c[0], c[1], c[2]), dark);
+        pnt.line_segment([m(*a), m(*b)], egui::Stroke::new((s * 2.5).clamp(0.6, 2.0), col));
     }
     for (p, c) in &sk.boxes {
         let r = egui::Rect::from_center_size(m(*p), egui::vec2(76.0, 60.0) * s);
+        let col = theme::adapt_for_theme(Color32::from_rgb(c[0], c[1], c[2]), dark);
         pnt.rect_filled(r, 2.0, ui.visuals().widgets.inactive.bg_fill);
-        pnt.rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::from_rgb(c[0], c[1], c[2])), egui::StrokeKind::Inside);
+        pnt.rect_stroke(r, 2.0, egui::Stroke::new(1.0, col), egui::StrokeKind::Inside);
     }
 }
 
@@ -202,7 +223,7 @@ fn spawn_thumbs(dark: bool, ctx: egui::Context) -> Receiver<(usize, Option<egui:
                 serde_json::to_string(&p).unwrap_or_default().hash(&mut h);
                 dark.hash(&mut h);
                 // bump when the renderer or the visuals change
-                "thumbs-v4".hash(&mut h);
+                "thumbs-v5".hash(&mut h);
                 let file = dir.join(format!("{}-{:016x}.png", d.id, h.finish()));
                 let none = dir.join(format!("{}-{:016x}.none", d.id, h.finish()));
                 let img = if none.exists() {
@@ -311,13 +332,18 @@ pub struct OmpApp {
     show_script_window: bool,
     script_cli_mode: bool,
     script_status: String,
-    /// side panel with messages and model check: shown (instead of the properties) when open
+    show_prefs: bool,
+    prefs_tab: PrefsTab,
+    /// Cmd/Ctrl+K Command Palette & Quick Insert modal state
+    cmd_palette_open: bool,
+    cmd_palette_query: String,
+    cmd_palette_idx: usize,
+    /// Pending robot import options modal
+    robot_import: Option<RobotImportDialog>,
+    /// Persistent collapsible bottom Diagnostics & Console drawer (Model Check, Run Log, All Models)
     msgs_open: bool,
-    /// global messages sidebar (messages of every open model): open
-    global_msgs_open: bool,
     bottom: BottomTab,
-    /// tab and selection seen last frame (a new selection closes the messages), and the
-    /// number of error messages already announced
+    /// tab and selection seen last frame, and the number of error messages already announced
     msgs_seen: (u64, usize, Option<Selection>),
     examples: ExampleBrowser,
     /// component documentation dialog
@@ -386,6 +412,9 @@ impl OmpApp {
         doc.fresh = demo_env.is_none() && std::env::var("OMP_OPEN").is_err();
         if let Ok(n) = std::env::var("OMP_SELECT") {
             doc.canvas.selected = doc.project.components.iter().find(|c| c.name == n).map(|c| Selection::Comp(c.id));
+            if doc.canvas.selected.is_some() {
+                doc.canvas.props_open = true;
+            }
         }
         // OMP_VIEW=run|cases|results: start in that view (scripted checks)
         doc.view = match std::env::var("OMP_VIEW").as_deref() {
@@ -424,8 +453,13 @@ impl OmpApp {
             show_script_window: false,
             script_cli_mode: false,
             script_status: String::new(),
+            show_prefs: false,
+            prefs_tab: PrefsTab::Appearance,
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_idx: 0,
+            robot_import: None,
             msgs_open: false,
-            global_msgs_open: false,
             bottom: BottomTab::Messages,
             msgs_seen: (0, 0, None),
             examples: ExampleBrowser {
@@ -492,6 +526,20 @@ impl OmpApp {
             }
             d.geom_editor.fit_requested = true;
         }
+        // OMP_OPEN_PANEL=prefs|export|materials|tables|diagnostics|cmd_palette|library|manual (scripted checks)
+        if let Ok(panel) = std::env::var("OMP_OPEN_PANEL") {
+            match panel.to_ascii_lowercase().as_str() {
+                "prefs" | "preferences" => app.show_prefs = true,
+                "export" => export_menu::open(&cc.egui_ctx, export_menu::ExportKind::Vtu),
+                "materials" => materials_editor::set_open(&cc.egui_ctx, true),
+                "tables" => tables_window::set_open(&cc.egui_ctx, true),
+                "diagnostics" | "messages" => app.msgs_open = true,
+                "cmd_palette" | "palette" => app.cmd_palette_open = true,
+                "library" => app.lib_open = true,
+                "manual" | "docs" => app.manual = Some((0, None)),
+                _ => {}
+            }
+        }
         app
     }
 
@@ -520,8 +568,15 @@ impl OmpApp {
         }
     }
 
-    /// An empty model in a new tab.
+    /// Opens the centralized Preferences window on `tab`.
+    pub(super) fn open_prefs(&mut self, tab: PrefsTab) {
+        self.prefs_tab = tab;
+        self.show_prefs = true;
+    }
+
+    /// An empty model in a new tab (auto-opens the Component Library so building can start immediately).
     fn new_tab(&mut self) {
+        self.lib_open = true;
         let cur = &self.docs[self.active];
         if cur.pristine() && cur.project == Project::default() {
             self.home = false;
@@ -529,7 +584,7 @@ impl OmpApp {
         }
         let mut d = Doc::new(Project::default(), None);
         d.fresh = true;
-        d.messages.push((false, "new model".into()));
+        d.messages.push((false, "New model".into()));
         self.add_doc(d, false);
     }
 
@@ -549,30 +604,121 @@ impl OmpApp {
             .add_filter("Robot models (MJCF, URDF, UsdPhysics)", &["xml", "mjcf", "urdf", "usda"])
             .pick_file()
         {
-            let opts = omp::robotics::RobotImportOptions {
+            let default_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported Robot")
+                .to_string();
+            self.robot_import = Some(RobotImportDialog {
+                path,
                 controller: omp::robotics::RobotControllerKind::None,
                 add_contact_sensors: true,
-                model_name: None,
+                model_name: default_name,
+            });
+        }
+    }
+
+    fn robot_import_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.robot_import.take() else { return };
+        let mut action: Option<bool> = None;
+        egui::Modal::new(egui::Id::unique("robot_import_modal")).show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            ui.set_width(450.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, ic::IMPORT, 18.0, theme::accent(dark));
+                ui.heading("Import Robot Model");
+            });
+            let fname = dlg.path.file_name().and_then(|s| s.to_str()).unwrap_or("robot");
+            let ext = dlg.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let fmt_lbl = match ext.as_str() {
+                "urdf" => "URDF",
+                "usda" | "usd" => "UsdPhysics",
+                "mjcf" => "MJCF",
+                "xml" => "MJCF / URDF XML",
+                _ => "Auto-detect",
             };
-            match omp::robotics::import_robot_from_path(&path, &opts) {
-                Ok((p, rep)) => {
-                    let mut d = Doc::new(p, None);
-                    d.messages.push((
-                        false,
-                        format!(
-                            "imported {} [{}]: {} bodies, {} joints, {} motors, {} contact sensor(s)",
-                            path.display(),
-                            rep.format,
-                            rep.bodies,
-                            rep.joints,
-                            rep.motors,
-                            rep.contact_sensors.len()
-                        ),
-                    ));
-                    self.add_doc(d, true);
+            ui.label(RichText::new(format!("File: {fname} ({fmt_lbl})")).small().weak());
+            ui.add_space(theme::SP_SM);
+
+            egui::Grid::new("robot_import_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Model name");
+                ui.add(egui::TextEdit::singleline(&mut dlg.model_name).hint_text("Leave blank to use file name").desired_width(260.0));
+                ui.end_row();
+
+                ui.label("Controller scaffold");
+                egui::ComboBox::from_id_salt("robot_ctrl_kind")
+                    .selected_text(match dlg.controller {
+                        omp::robotics::RobotControllerKind::None => "None (mechanism only)",
+                        omp::robotics::RobotControllerKind::Ik => "Inverse Kinematics (ctl_ik + servos)",
+                        omp::robotics::RobotControllerKind::Onnx => "ONNX Policy Placeholder (ctl_onnx)",
+                    })
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::None, "None (mechanism only)")
+                            .on_hover_text("Import bodies, joints, actuators, and tendons without adding a control loop");
+                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::Ik, "Inverse Kinematics (ctl_ik + servos)")
+                            .on_hover_text("Auto-wire a serial-chain IK solver and joint velocity servos (up to 8 DOF)");
+                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::Onnx, "ONNX Policy Placeholder (ctl_onnx)")
+                            .on_hover_text("Auto-wire joint sensors and a placeholder MLP policy block driving joint actuators");
+                    });
+                ui.end_row();
+            });
+
+            ui.add_space(theme::SP_XS);
+            ui.checkbox(&mut dlg.add_contact_sensors, "Attach contact sensors to leaf links (end-effectors / feet)")
+                .on_hover_text("Enables collision on discovered end-effector/foot rigid bodies and wires sensor_contact blocks");
+            ui.add_space(theme::SP_MD);
+
+            ui.horizontal(|ui| {
+                let bg = theme::solid_accent_bg(dark);
+                let ink = theme::on_solid(bg);
+                if ui.add(egui::Button::new(RichText::new("Import Robot").color(ink).strong()).fill(bg)).clicked()
+                    || (!ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    action = Some(true);
                 }
-                Err(e) => self.docs[self.active].messages.push((true, format!("robot import failed: {e}"))),
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    action = Some(false);
+                }
+            });
+        });
+
+        match action {
+            Some(true) => {
+                let model_name = {
+                    let t = dlg.model_name.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                let opts = omp::robotics::RobotImportOptions {
+                    controller: dlg.controller,
+                    add_contact_sensors: dlg.add_contact_sensors,
+                    model_name,
+                };
+                match omp::robotics::import_robot_from_path(&dlg.path, &opts) {
+                    Ok((p, rep)) => {
+                        let mut d = Doc::new(p, None);
+                        d.messages.push((
+                            false,
+                            format!(
+                                "Imported {} [{}]: {} bodies, {} joints, {} motors, {} contact sensor(s)",
+                                dlg.path.display(),
+                                rep.format,
+                                rep.bodies,
+                                rep.joints,
+                                rep.motors,
+                                rep.contact_sensors.len()
+                            ),
+                        ));
+                        self.add_doc(d, true);
+                    }
+                    Err(e) => {
+                        self.docs[self.active].messages.push((true, format!("Robot import failed: {e}")));
+                        self.open_msgs(BottomTab::Messages);
+                    }
+                }
             }
+            Some(false) => {}
+            None => self.robot_import = Some(dlg),
         }
     }
 
@@ -800,37 +946,45 @@ impl OmpApp {
         }
     }
 
-    /// Shows the messages / model check tab in the side panel.
+    /// Shows the persistent bottom Diagnostics & Console drawer on `tab` without disturbing Properties.
     pub(super) fn open_msgs(&mut self, tab: BottomTab) {
         self.bottom = tab;
         self.msgs_open = true;
-        // on the model map the messages sit under the model info: show that instead of the properties
-        if let Some(d) = self.docs.get_mut(self.active)
-            && d.view == View::Map
-        {
-            d.canvas.props_open = false;
-            d.canvas.show_info = true;
-        }
     }
 
-    /// Shortcuts: new / close / open tab, next / previous tab, run, save, undo / redo.
+    /// Global & workspace keyboard shortcuts.
     fn handle_keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut as K, Modifiers as M};
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.robot_import.is_some() {
             return;
         }
-        let (new, close, open, next, prev, run, save) = ctx.input_mut(|i| {
+        // Cmd/Ctrl+K toggles the Command Palette & Quick Insert modal
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::K))) {
+            self.cmd_palette_open = !self.cmd_palette_open;
+            if self.cmd_palette_open {
+                self.cmd_palette_query.clear();
+                self.cmd_palette_idx = 0;
+            }
+            return;
+        }
+        if self.cmd_palette_open {
+            return;
+        }
+
+        let kb_busy = ctx.egui_wants_keyboard_input();
+        let (new, close, open, next, prev, save_as, save) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::W)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
                 i.consume_key(M::CTRL, Key::Tab),
                 i.consume_key(M::CTRL | M::SHIFT, Key::Tab),
-                i.key_pressed(Key::F5),
-                i.modifiers.command && i.key_pressed(Key::S),
+                // Check Cmd+Shift+S BEFORE Cmd+S so Save As is never swallowed by Save
+                i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::S)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::S)),
             )
         });
-        if self.home && self.doc_kind.is_none() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
+        if self.home && self.doc_kind.is_none() && !kb_busy && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
             self.home = false;
         }
         if new {
@@ -849,22 +1003,82 @@ impl OmpApp {
         if prev && n > 1 {
             self.activate((self.active + n - 1) % n);
         }
+        if save_as {
+            self.save_active(true, false);
+        } else if save {
+            self.save_active(false, false);
+        }
+
+        // Model-specific shortcuts are disabled on Home or while typing in a text field
+        if self.home || kb_busy {
+            return;
+        }
+        let run = ctx.input_mut(|i| i.consume_key(M::NONE, Key::F5));
         if run {
             self.run_clicked();
         }
-        if save {
-            self.save_active(false, false);
+        // View switching: Cmd/Ctrl+1..4
+        let (v1, v2, v3, v4) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num1)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num2)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num3)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num4)),
+            )
+        });
+        if v1 {
+            self.docs[self.active].view = View::Map;
+        } else if v2 {
+            self.docs[self.active].view = View::Cases;
+        } else if v3 {
+            self.docs[self.active].view = View::RunSetup;
+        } else if v4 {
+            self.docs[self.active].view = View::Results;
         }
-        // undo / redo (text fields keep their own undo while they have focus)
-        if !ctx.egui_wants_keyboard_input() && !self.docs[self.active].geom_editor.interacting {
+
+        // Undo / redo (text fields keep their own undo while they have focus)
+        if !self.docs[self.active].geom_editor.interacting {
             let (r1, r2, u) = ctx.input_mut(|i| {
-                (i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)), i.consume_shortcut(&K::new(M::COMMAND, Key::Y)), i.consume_shortcut(&K::new(M::COMMAND, Key::Z)))
+                (
+                    i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::Y)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::Z)),
+                )
             });
             let d = &mut self.docs[self.active];
             if r1 || r2 {
                 d.redo();
             } else if u {
                 d.undo();
+            }
+        }
+
+        // Model Map canvas shortcuts (F = Fit, Cmd+D = Duplicate, Cmd+G = Group, Cmd+A = Select All)
+        if self.docs[self.active].view == View::Map
+            && self.doc_kind.is_none()
+            && !self.docs[self.active].geom_editor.interacting
+            && !egui::Popup::is_any_open(ctx)
+        {
+            let (fit, dup, grp, sel_all) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(M::NONE, Key::F),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::D)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::G)),
+                    i.consume_shortcut(&K::new(M::COMMAND, Key::A)),
+                )
+            });
+            let d = &mut self.docs[self.active];
+            if fit {
+                d.canvas.fit_request = true;
+            }
+            if dup && d.canvas.duplicate_selected(&mut d.project) {
+                d.touch();
+            }
+            if grp && d.canvas.group_selected(&mut d.project) {
+                d.touch();
+            }
+            if sel_all {
+                d.canvas.select_all(&d.project);
             }
         }
     }
@@ -1027,7 +1241,9 @@ impl OmpApp {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Launch Anyway").color(Color32::WHITE).strong()).fill(Color32::from_rgb(45, 115, 185))).clicked() {
+                        let bg = theme::solid_accent_bg(dark);
+                        let ink = theme::on_solid(bg);
+                        if ui.add(egui::Button::new(RichText::new("Launch Anyway").color(ink).strong()).fill(bg)).clicked() {
                             choice = Some(true);
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1062,11 +1278,16 @@ impl OmpApp {
         }
     }
 
-    /// Picks a grid-snapped, non-overlapping map position near the current viewport center.
+    /// Picks a grid-snapped, non-overlapping map position near the current viewport center (`last_rect.center()`).
     fn stdcell_place_pos(doc: &Doc) -> [f32; 2] {
         let z = doc.canvas.zoom.max(0.1);
-        let raw_x = (360.0 - doc.canvas.pan.x) / z;
-        let raw_y = (220.0 - doc.canvas.pan.y) / z;
+        let half = if doc.canvas.last_rect.is_positive() {
+            doc.canvas.last_rect.size() * 0.5
+        } else {
+            egui::vec2(360.0, 220.0)
+        };
+        let raw_x = (half.x - doc.canvas.pan.x) / z;
+        let raw_y = (half.y - doc.canvas.pan.y) / z;
         let ax = if raw_x.is_finite() { (raw_x / 10.0).round() * 10.0 } else { 200.0 };
         let ay = if raw_y.is_finite() { (raw_y / 10.0).round() * 10.0 } else { 200.0 };
         let step_x = ((canvas::BOX_W + 40.0) / 10.0).ceil() * 10.0;
@@ -1117,15 +1338,14 @@ impl OmpApp {
     }
 
     fn props_panel(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<&'static str>, show_geom_editor: &mut bool, bottom: &mut BottomTab, msgs_open: &mut bool) {
+        let dark = ui.visuals().dark_mode;
         let resolved = d.preview.as_ref().map(|p| p.resolved.clone()).unwrap_or_default();
         let issues = d.issues.clone();
         let mut open_geom = None;
         let mut sub_action: Option<(u32, props::SubAct)> = None;
         let mut changed = false;
-        // a component's panel is titled with its component type and dimensionality; its documentation button sits left of the close button
-        // a selection made with a plain click on the map does not open its properties: the model info shows instead
         let sel = if d.canvas.props_open { d.canvas.selected.clone() } else { None };
-        let (title, dim_tag, doc_of): (String, Option<(&'static str, [u8; 3])>, Option<&'static str>) = match sel {
+        let (title, dim_tag, doc_of): (String, Option<(&'static str, Color32)>, Option<&'static str>) = match sel {
             Some(Selection::Comp(id)) => match d.project.comp(id) {
                 Some(c) if c.sub.is_some() => {
                     let sub_def = c.sub.as_ref().map(|s| s.def.as_str()).unwrap_or("");
@@ -1133,7 +1353,7 @@ impl OmpApp {
                     (title, None, None)
                 }
                 Some(c) => match library::def(&c.kind) {
-                    Some(def) => (def.name.to_string(), Some((def.dim.short(), def.dim.color())), Some(def.kind)),
+                    Some(def) => (def.name.to_string(), Some((def.dim.short(), theme::dim_color(def.dim, dark))), Some(def.kind)),
                     None => ("Component".to_string(), None, None),
                 },
                 None => ("Component".to_string(), None, None),
@@ -1145,7 +1365,17 @@ impl OmpApp {
         let mut close = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Close the panel").clicked();
+                close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Dismiss panel (click a component to reopen)").clicked();
+                if sel.is_some() {
+                    let pin_tip = if d.canvas.props_pinned {
+                        "Pinned: panel stays open when clicking empty canvas (click to unpin)"
+                    } else {
+                        "Pin panel open when clicking empty canvas"
+                    };
+                    if ui.add(egui::Button::selectable(d.canvas.props_pinned, icons::atom_sized(ic::PIN, 14.0)).frame_when_inactive(false)).on_hover_text(pin_tip).clicked() {
+                        d.canvas.props_pinned = !d.canvas.props_pinned;
+                    }
+                }
                 if let Some(kind) = doc_of
                     && ui.add(egui::Button::new(icons::atom(ic::BOOK)).frame_when_inactive(false)).on_hover_text("Component documentation: interfaces, attributes and modelling notes").clicked()
                 {
@@ -1154,7 +1384,7 @@ impl OmpApp {
                 // the title takes the space left of the buttons
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if let Some((dim_short, col)) = dim_tag {
-                        ui.label(RichText::new(dim_short).strong().color(Color32::from_rgb(col[0], col[1], col[2])));
+                        ui.label(RichText::new(dim_short).strong().color(col));
                     }
                     ui.add(egui::Label::new(RichText::new(&title).strong()).truncate()).on_hover_text(&title);
                 });
@@ -1162,8 +1392,8 @@ impl OmpApp {
         });
         ui.separator();
         if close {
-            d.canvas.selected = None;
             d.canvas.props_open = false;
+            d.canvas.props_pinned = false;
             d.canvas.show_info = false;
             // the panel was laid out for this frame: draw it away on the next one
             ui.ctx().request_repaint();
@@ -1213,7 +1443,7 @@ impl OmpApp {
                 ui.label(RichText::new("Supports, imposed motions, loads, temperatures and heat loads are boundary-condition components wired to the parts they act on. Wiring several owners (bodies, beam ends, faces, connection areas) to one node welds them together.").small().weak());
                 ui.add_space(8.0);
                 ui.separator();
-                model_info::messages_section(ui, d, bottom, msgs_open);
+                model_info::diagnostics_summary(ui, d, bottom, msgs_open);
             }
         });
         if let Some((id, act)) = sub_action {
@@ -1232,7 +1462,7 @@ impl OmpApp {
     }
 
     fn preview_window(ctx: &egui::Context, d: &mut Doc, open: &mut bool) {
-        if !*open || d.view != View::Map {
+        if !*open {
             return;
         }
         detach::native_window(ctx, "model_preview", "3D model preview", [640.0, 520.0], open, |ui| {
@@ -1244,14 +1474,14 @@ impl OmpApp {
     }
 
     fn preview_panel(ui: &mut egui::Ui, d: &mut Doc) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if d.preview_rx.is_some() {
                 ui.spinner();
             }
-            ui.checkbox(&mut d.preview_view.show_names, "labels");
-            ui.checkbox(&mut d.preview_view.show_ground, "ground");
-            ui.checkbox(&mut d.preview_view.show_axes, "joint axes").on_hover_text("Show each joint's axis direction");
-            ui.checkbox(&mut d.preview_view.show_glyphs, "joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
+            ui.checkbox(&mut d.preview_view.show_names, "Labels");
+            ui.checkbox(&mut d.preview_view.show_ground, "Ground");
+            ui.checkbox(&mut d.preview_view.show_axes, "Joint axes").on_hover_text("Show each joint's axis direction");
+            ui.checkbox(&mut d.preview_view.show_glyphs, "Joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
             if let Some(p) = &d.preview {
                 d.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
             }
@@ -1260,11 +1490,11 @@ impl OmpApp {
             }
         });
         let Some(p) = &d.preview else {
-            ui.label(RichText::new("building…").weak());
+            ui.label(RichText::new("Building preview…").weak());
             return;
         };
         if let Some(e) = &p.error {
-            ui.colored_label(Color32::from_rgb(235, 110, 90), format!("cannot assemble the model: {e}"));
+            viewkit::status_banner(ui, viewkit::Severity::Error, &format!("Cannot assemble model: {e}"));
         }
         // highlight the selected component and the parts it connects
         let mut hl = vec![];
@@ -1315,7 +1545,7 @@ impl OmpApp {
         ui.label(RichText::new(format!("{} · {}", d.dim.name(), d.cat.name())).weak());
         ui.horizontal_wrapped(|ui| {
             let phys: Vec<&str> = d.physics().iter().map(|p| p.name()).collect();
-            ui.label(RichText::new(doc.physics.clone()).color(Color32::from_rgb(120, 200, 255)));
+            ui.label(RichText::new(doc.physics.clone()).color(theme::info(ui.visuals().dark_mode)));
             if !phys.is_empty() {
                 ui.label(RichText::new(format!("· {}", phys.join(", "))).weak());
             }
@@ -1607,10 +1837,13 @@ impl OmpApp {
         // the Materials and Tables buttons are in the title bar's view bar
         let n_act = d.recorder.actions.len();
         if d.recorder.recording {
-            let stop_btn = egui::Button::new(
-                RichText::new(format!("■ Stop ({n_act})")).color(Color32::WHITE).strong(),
-            )
-            .fill(theme::error(dark));
+            let err_bg = theme::solid_error_bg(dark);
+            let err_ink = theme::on_solid(err_bg);
+            let stop_btn = egui::Button::new((
+                icons::atom_colored(ic::STOP, 13.0, err_ink),
+                RichText::new(format!("Stop ({n_act})")).color(err_ink).strong(),
+            ))
+            .fill(err_bg);
             if ui
                 .add(stop_btn)
                 .on_hover_text("Stop recording GUI actions to pyomp script")
@@ -1619,7 +1852,7 @@ impl OmpApp {
                 d.recorder.stop();
             }
         } else if ui
-            .button("● Record pyomp")
+            .button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record pyomp"))
             .on_hover_text("Record subsequent model edits, runs, and exports into a reproducible pyomp Python script")
             .clicked()
         {
@@ -1704,85 +1937,478 @@ impl OmpApp {
         }
     }
 
-    /// Modal/floating window displaying the recorded `pyomp` Python script.
+    /// Detached native window displaying the recorded `pyomp` Python / `omp-cli` script.
     fn script_recorder_window(&mut self, ctx: &egui::Context) {
         if !self.show_script_window {
             return;
         }
         let mut open = self.show_script_window;
         let d = &mut self.docs[self.active];
-        let dark = ctx.global_style().visuals.dark_mode;
 
-        egui::Window::new("Action Recorder — pyomp Script")
-            .id(egui::Id::unique("m3_script_recorder_win"))
-            .open(&mut open)
-            .default_size([700.0, 480.0])
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if d.recorder.recording {
-                        if ui
-                            .add(egui::Button::new(RichText::new("■ Stop").color(Color32::WHITE).strong()).fill(theme::error(dark)))
-                            .clicked()
-                        {
-                            d.recorder.stop();
-                        }
-                    } else if ui.button("● Record").clicked() {
-                        d.recorder.start();
-                    }
-                    ui.label(RichText::new(format!("{} action(s)", d.recorder.actions.len())).small().weak());
-                    if ui.button("Clear").clicked() {
-                        d.recorder.clear();
-                        self.script_status = "Cleared recorded actions".into();
-                    }
-                    ui.separator();
-                    ui.selectable_value(&mut self.script_cli_mode, false, "pyomp Python");
-                    ui.selectable_value(&mut self.script_cli_mode, true, "omp-cli Commands");
-                });
-                ui.separator();
-
-                let script = if self.script_cli_mode {
-                    d.recorder.to_cli_commands()
-                } else {
-                    d.recorder.to_pyomp_script()
-                };
-
-                ui.horizontal(|ui| {
-                    if ui.button("Copy").on_hover_text("Copy script to clipboard").clicked() {
-                        ctx.copy_text(script.clone());
-                        self.script_status = "Copied to clipboard".into();
-                    }
-                    let ext = if self.script_cli_mode { "sh" } else { "py" };
+        detach::native_window(ctx, "script_recorder", "Action Recorder — pyomp Script", [700.0, 480.0], &mut open, |ui| {
+            let dark = ui.visuals().dark_mode;
+            ui.horizontal_wrapped(|ui| {
+                if d.recorder.recording {
+                    let err_bg = theme::solid_error_bg(dark);
+                    let err_ink = theme::on_solid(err_bg);
                     if ui
-                        .add(icons::button(ic::SAVE, format!("Save .{ext}…")))
+                        .add(egui::Button::new((icons::atom_colored(ic::STOP, 13.0, err_ink), RichText::new("Stop").color(err_ink).strong())).fill(err_bg))
                         .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext])
-                            .set_file_name(format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
-                            .save_file()
                     {
-                        match std::fs::write(&path, script.as_bytes()) {
-                            Ok(()) => self.script_status = format!("Saved {}", path.display()),
-                            Err(e) => self.script_status = format!("Save failed: {e}"),
-                        }
+                        d.recorder.stop();
                     }
-                    if !self.script_status.is_empty() {
-                        ui.label(RichText::new(&self.script_status).small().weak());
-                    }
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("m3_script_scroll").show(ui, |ui| {
-                    let mut buf = script;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut buf)
-                            .code_editor()
-                            .desired_rows(20)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                } else if ui.button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record")).clicked() {
+                    d.recorder.start();
+                }
+                ui.label(RichText::new(format!("{} action(s)", d.recorder.actions.len())).small().weak());
+                if ui.button("Clear").clicked() {
+                    d.recorder.clear();
+                    self.script_status = "Cleared recorded actions".into();
+                }
+                ui.separator();
+                ui.selectable_value(&mut self.script_cli_mode, false, "pyomp Python");
+                ui.selectable_value(&mut self.script_cli_mode, true, "omp-cli Commands");
             });
+            ui.separator();
+
+            let script = if self.script_cli_mode {
+                d.recorder.to_cli_commands()
+            } else {
+                d.recorder.to_pyomp_script()
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(icons::button(ic::COPY, "Copy")).on_hover_text("Copy script to clipboard").clicked() {
+                    ui.ctx().copy_text(script.clone());
+                    self.script_status = "Copied to clipboard".into();
+                }
+                let ext = if self.script_cli_mode { "sh" } else { "py" };
+                if ui
+                    .add(icons::button(ic::SAVE, format!("Save .{ext}…")))
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext])
+                        .set_file_name(format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
+                        .save_file()
+                {
+                    match std::fs::write(&path, script.as_bytes()) {
+                        Ok(()) => self.script_status = format!("Saved {}", path.display()),
+                        Err(e) => self.script_status = format!("Save failed: {e}"),
+                    }
+                }
+                if !self.script_status.is_empty() {
+                    ui.label(RichText::new(&self.script_status).small().weak());
+                }
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("m3_script_scroll").show(ui, |ui| {
+                let mut buf = script;
+                ui.add(
+                    egui::TextEdit::multiline(&mut buf)
+                        .code_editor()
+                        .desired_rows(20)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
 
         self.show_script_window = open;
+    }
+
+    /// Centralized detached Preferences window: Appearance & Zoom, Canvas defaults, Keyboard shortcuts,
+    /// and editable Remote Workers configuration.
+    fn prefs_window(&mut self, ctx: &egui::Context) {
+        if !self.show_prefs {
+            return;
+        }
+        let mut open = self.show_prefs;
+        detach::native_window(ctx, "preferences", "Preferences", [680.0, 500.0], &mut open, |ui| {
+            let m = if titlebar::MAC { "⌘" } else { "Ctrl+" };
+            egui::Panel::left("prefs_nav")
+                .exact_size(164.0)
+                .resizable(false)
+                .show(ui, |ui| {
+                    ui.add_space(theme::SP_XS);
+                    for (tab, icon, label) in [
+                        (PrefsTab::Appearance, ic::SUN, "Appearance"),
+                        (PrefsTab::Canvas, ic::MAP, "Canvas"),
+                        (PrefsTab::Shortcuts, ic::HELP, "Shortcuts"),
+                        (PrefsTab::RemoteWorkers, ic::SLIDERS, "Remote workers"),
+                    ] {
+                        if ui
+                            .add(icons::selectable(self.prefs_tab == tab, icon, label).min_size(egui::vec2(ui.available_width(), 28.0)))
+                            .clicked()
+                        {
+                            self.prefs_tab = tab;
+                        }
+                    }
+                });
+
+            egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| match self.prefs_tab {
+                PrefsTab::Appearance => {
+                    egui::ScrollArea::vertical().id_salt("prefs_appearance").show(ui, |ui| {
+                        ui.heading("Appearance & Zoom");
+                        ui.add_space(theme::SP_SM);
+                        ui.label(RichText::new("Theme").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            theme::picker(ui);
+                        });
+                        ui.add_space(theme::SP_MD);
+                        ui.separator();
+                        ui.add_space(theme::SP_SM);
+                        ui.label(RichText::new("Interface scale").strong());
+                        ui.label(RichText::new(format!("Current zoom: {:.0}%", ui.ctx().zoom_factor() * 100.0)).small().weak());
+                        ui.add_space(theme::SP_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            egui::gui_zoom::zoom_menu_buttons(ui);
+                        });
+                    });
+                }
+                PrefsTab::Canvas => {
+                    egui::ScrollArea::vertical().id_salt("prefs_canvas").show(ui, |ui| {
+                        ui.heading("Model Map & Canvas");
+                        ui.add_space(theme::SP_SM);
+                        let d = &mut self.docs[self.active];
+                        let mut tidy = d.canvas.tidy_lines;
+                        if ui
+                            .checkbox(&mut tidy, "Tidy lines (automatically attach wires to facing box sides)")
+                            .changed()
+                            && d.canvas.set_tidy_lines(&mut d.project, tidy)
+                        {
+                            d.touch();
+                        }
+                        ui.checkbox(&mut d.canvas.snap, "Snap component edges and centers to alignment guides");
+                        ui.checkbox(&mut d.canvas.props_pinned, "Pin Properties panel open when clicking empty canvas");
+                        ui.checkbox(&mut self.show_preview, "Show 3D model preview window");
+                        ui.add_space(theme::SP_SM);
+                        ui.horizontal(|ui| {
+                            ui.label("Component color mode:");
+                            egui::ComboBox::from_id_salt("prefs_color_mode")
+                                .selected_text(d.canvas.color_mode.name())
+                                .show_ui(ui, |ui| {
+                                    for mode in canvas::MapColorMode::ALL {
+                                        ui.selectable_value(&mut d.canvas.color_mode, mode, mode.name()).on_hover_text(mode.tip());
+                                    }
+                                });
+                        });
+                        ui.add_space(theme::SP_SM);
+                        if ui.add(icons::button(ic::FIT, "Fit model map to view")).clicked() {
+                            d.canvas.fit_request = true;
+                        }
+                    });
+                }
+                PrefsTab::Shortcuts => {
+                    egui::ScrollArea::vertical().id_salt("prefs_shortcuts").show(ui, |ui| {
+                        ui.heading("Keyboard Shortcuts");
+                        ui.add_space(theme::SP_SM);
+                        let rows: [(&str, String); 18] = [
+                            ("Command Palette / Quick Insert", format!("{m}K")),
+                            ("New model tab", format!("{m}N")),
+                            ("Open model…", format!("{m}O")),
+                            ("Save", format!("{m}S")),
+                            ("Save as…", format!("{m}⇧S")),
+                            ("Close tab", format!("{m}W")),
+                            ("Next / Previous tab", "Ctrl+Tab / Ctrl+⇧Tab".into()),
+                            ("Undo / Redo", format!("{m}Z / {m}⇧Z or {m}Y")),
+                            ("Run active study", "F5".into()),
+                            ("Switch view (Map / Cases / Run / Results)", format!("{m}1 … {m}4")),
+                            ("Search Model Tree", format!("{m}F")),
+                            ("Fit Model Map to view", "F".into()),
+                            ("Duplicate selected component(s)", format!("{m}D")),
+                            ("Group selection into subassembly", format!("{m}G")),
+                            ("Select all components on map", format!("{m}A")),
+                            ("Delete selected item(s)", "Delete / Backspace".into()),
+                            ("Cancel placement / clear selection", "Esc".into()),
+                            ("Bypass snap while dragging", "Hold Alt".into()),
+                        ];
+                        egui::Grid::new("prefs_shortcuts_grid").num_columns(2).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Action").strong());
+                            ui.label(RichText::new("Shortcut").strong());
+                            ui.end_row();
+                            for (act, key) in rows {
+                                ui.label(act);
+                                ui.label(RichText::new(key).monospace());
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+                PrefsTab::RemoteWorkers => {
+                    worker_status::show_contents(ui);
+                }
+            });
+        });
+        self.show_prefs = open;
+    }
+
+    /// `Cmd/Ctrl+K` Command Palette & Quick Insert modal: launch views/tools, jump to placed
+    /// components in the active model, or search and place components / CMOS standard cells.
+    fn command_palette_modal(&mut self, ctx: &egui::Context) {
+        if !self.cmd_palette_open {
+            return;
+        }
+        #[derive(Clone)]
+        enum Cmd {
+            View(View),
+            RunStudy,
+            FitMap,
+            ToggleLib,
+            TogglePreview,
+            ToggleGeom,
+            ToggleMaterials,
+            ToggleTables,
+            OpenExport,
+            OpenRecorder,
+            ToggleDiagnostics(BottomTab),
+            OpenPrefs(PrefsTab),
+            ToggleAssistant,
+            OpenManual,
+            NewModel,
+            OpenFile,
+            Save,
+            SaveAs,
+            JumpComp(u32),
+            InsertKind(&'static str),
+            InsertStdCell(&'static str),
+        }
+        struct Entry {
+            group: &'static str,
+            icon: icons::Icon,
+            label: String,
+            detail: String,
+            cmd: Cmd,
+        }
+
+        let m = if titlebar::MAC { "⌘" } else { "Ctrl+" };
+        let q = self.cmd_palette_query.trim().to_lowercase();
+        let mut entries: Vec<Entry> = Vec::new();
+
+        // 1. Views, actions & tools
+        let builtin: &[(&str, icons::Icon, &str, String, Cmd)] = &[
+            ("View", ic::MAP, "Model Map", format!("{m}1"), Cmd::View(View::Map)),
+            ("View", ic::CASES, "Case Setup", format!("{m}2"), Cmd::View(View::Cases)),
+            ("View", ic::SETTINGS, "Run Setup", format!("{m}3"), Cmd::View(View::RunSetup)),
+            ("View", ic::CHART, "Results", format!("{m}4"), Cmd::View(View::Results)),
+            ("Action", ic::PLAY, "Run Study", "F5".into(), Cmd::RunStudy),
+            ("Action", ic::FIT, "Fit Model Map", "F".into(), Cmd::FitMap),
+            ("Action", ic::LIBRARY, "Toggle Component Library", "Sidebar".into(), Cmd::ToggleLib),
+            ("Action", ic::CUBE, "Toggle 3D Model Preview", "Window".into(), Cmd::TogglePreview),
+            ("Action", icons::GEOM, "Toggle Geometry Editor", "Window".into(), Cmd::ToggleGeom),
+            ("Tool", ic::SLIDERS, "Materials Editor", "Window".into(), Cmd::ToggleMaterials),
+            ("Tool", ic::CASES, "Tables Window", "Window".into(), Cmd::ToggleTables),
+            ("Tool", ic::EXPORT, "Export Center (VTU / Touchstone / SPICE / FMU / glTF / HTML 3D)", "Window".into(), Cmd::OpenExport),
+            ("Tool", ic::DOT, "Action Recorder (pyomp / CLI Script)", "Window".into(), Cmd::OpenRecorder),
+            ("Tool", ic::ERROR, "Diagnostics: Model Check", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::Checks)),
+            ("Tool", icons::views::LOG, "Diagnostics: Run Log", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::Messages)),
+            ("Tool", ic::CASES, "Diagnostics: All Models", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::AllModels)),
+            ("Tool", ic::SETTINGS, "Preferences & Keyboard Shortcuts", "Window".into(), Cmd::OpenPrefs(PrefsTab::Appearance)),
+            ("Tool", ic::SLIDERS, "Remote Workers Configuration", "Preferences".into(), Cmd::OpenPrefs(PrefsTab::RemoteWorkers)),
+            ("Tool", ic::ASSISTANT, "Toggle AI Assistant", "Window".into(), Cmd::ToggleAssistant),
+            ("Tool", ic::BOOK, "Open Documentation", "Window".into(), Cmd::OpenManual),
+            ("File", ic::PLUS, "New Model", format!("{m}N"), Cmd::NewModel),
+            ("File", ic::FOLDER_OPEN, "Open Model…", format!("{m}O"), Cmd::OpenFile),
+            ("File", ic::SAVE, "Save", format!("{m}S"), Cmd::Save),
+            ("File", ic::SAVE, "Save As…", format!("{m}⇧S"), Cmd::SaveAs),
+        ];
+        for (grp, icon, lbl, det, cmd) in builtin {
+            if q.is_empty() || lbl.to_lowercase().contains(&q) || grp.to_lowercase().contains(&q) || det.to_lowercase().contains(&q) {
+                entries.push(Entry { group: grp, icon: *icon, label: (*lbl).into(), detail: det.clone(), cmd: cmd.clone() });
+            }
+        }
+
+        // 2. Placed components in active model
+        if !self.home {
+            let d = &self.docs[self.active];
+            let mut placed: Vec<_> = d
+                .project
+                .components
+                .iter()
+                .filter(|c| !q.is_empty() && (c.name.to_lowercase().contains(&q) || c.kind.to_lowercase().contains(&q)))
+                .collect();
+            placed.sort_by_key(|c| c.name.to_lowercase());
+            for c in placed.into_iter().take(12) {
+                let kind_lbl = library::def(&c.kind).map(|def| def.name).unwrap_or(c.kind.as_str());
+                entries.push(Entry {
+                    group: "Jump",
+                    icon: icons::kind(&c.kind),
+                    label: c.name.clone(),
+                    detail: kind_lbl.to_string(),
+                    cmd: Cmd::JumpComp(c.id),
+                });
+            }
+        }
+
+        // 3. Quick Insert components from library + CMOS standard cells
+        if !q.is_empty() {
+            for e in comp_library::index() {
+                if e.hay.contains(&q) {
+                    entries.push(Entry {
+                        group: "Insert",
+                        icon: icons::kind(e.def.kind),
+                        label: e.def.name.to_string(),
+                        detail: format!("{} · {}", e.def.dim.short(), e.def.cat.name()),
+                        cmd: Cmd::InsertKind(e.def.kind),
+                    });
+                    if entries.len() >= 48 {
+                        break;
+                    }
+                }
+            }
+            for &name in omp::circuit::stdcells::STDCELL_NAMES {
+                let (lbl, summary) = Self::stdcell_meta(name);
+                if name.contains(&q) || lbl.to_lowercase().contains(&q) || summary.to_lowercase().contains(&q) {
+                    entries.push(Entry {
+                        group: "Insert",
+                        icon: icons::physics(omp::library::Physics::Electric),
+                        label: lbl.to_string(),
+                        detail: "CMOS standard cell".into(),
+                        cmd: Cmd::InsertStdCell(name),
+                    });
+                }
+            }
+        }
+
+        if !entries.is_empty() {
+            self.cmd_palette_idx = self.cmd_palette_idx.min(entries.len() - 1);
+        } else {
+            self.cmd_palette_idx = 0;
+        }
+
+        let mut close = false;
+        let mut chosen: Option<Cmd> = None;
+
+        egui::Modal::new(egui::Id::unique("cmd_palette_modal")).show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            ui.set_width(520.0);
+            let input_id = egui::Id::unique("cmd_palette_input");
+            let mut input_changed = false;
+            ui.horizontal(|ui| {
+                icons::show(ui, ic::SEARCH, 16.0, theme::accent(dark));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.cmd_palette_query)
+                        .id(input_id)
+                        .hint_text("Type a command, view, placed component, or component to insert…")
+                        .desired_width(ui.available_width()),
+                );
+                resp.request_focus();
+                input_changed = resp.changed();
+            });
+            if input_changed {
+                self.cmd_palette_idx = 0;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            if !entries.is_empty() {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    self.cmd_palette_idx = (self.cmd_palette_idx + 1) % entries.len();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    self.cmd_palette_idx = (self.cmd_palette_idx + entries.len() - 1) % entries.len();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen = Some(entries[self.cmd_palette_idx].cmd.clone());
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("cmd_palette_list").max_height(340.0).show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.label(RichText::new("No matching commands or components.").weak());
+                }
+                for (i, e) in entries.iter().enumerate() {
+                    let sel = i == self.cmd_palette_idx;
+                    let row = ui.horizontal(|ui| {
+                        let bg = if sel { Some(theme::tree_sel_bg_for(dark)) } else { None };
+                        let fg = if sel { theme::tree_sel_fg(dark) } else { ui.visuals().text_color() };
+                        let r = ui.add(
+                            egui::Button::selectable(sel, (icons::atom_colored(e.icon, 15.0, fg), RichText::new(&e.label).color(fg)))
+                                .fill(bg.unwrap_or(Color32::TRANSPARENT)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(&e.detail).small().weak());
+                            ui.label(RichText::new(e.group).small().color(theme::accent(dark)));
+                        });
+                        r
+                    });
+                    if row.inner.clicked() {
+                        chosen = Some(e.cmd.clone());
+                    }
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("↑↓ navigate · Enter run/place · Esc close").small().weak());
+        });
+
+        if close || chosen.is_some() {
+            self.cmd_palette_open = false;
+        }
+        if let Some(cmd) = chosen {
+            match cmd {
+                Cmd::View(v) => {
+                    self.home = false;
+                    self.docs[self.active].view = v;
+                }
+                Cmd::RunStudy => {
+                    self.home = false;
+                    self.run_clicked();
+                }
+                Cmd::FitMap => {
+                    self.home = false;
+                    self.docs[self.active].view = View::Map;
+                    self.docs[self.active].canvas.fit_request = true;
+                }
+                Cmd::ToggleLib => {
+                    self.home = false;
+                    self.docs[self.active].view = View::Map;
+                    self.lib_open = !self.lib_open;
+                }
+                Cmd::TogglePreview => self.show_preview = !self.show_preview,
+                Cmd::ToggleGeom => self.show_geom_editor = !self.show_geom_editor,
+                Cmd::ToggleMaterials => {
+                    let on = materials_editor::is_open(ctx);
+                    materials_editor::set_open(ctx, !on);
+                }
+                Cmd::ToggleTables => {
+                    let on = tables_window::is_open(ctx);
+                    tables_window::set_open(ctx, !on);
+                }
+                Cmd::OpenExport => export_menu::open(ctx, export_menu::ExportKind::Vtu),
+                Cmd::OpenRecorder => self.show_script_window = true,
+                Cmd::ToggleDiagnostics(t) => {
+                    self.home = false;
+                    self.open_msgs(t);
+                }
+                Cmd::OpenPrefs(t) => self.open_prefs(t),
+                Cmd::ToggleAssistant => self.assistant.open = !self.assistant.open,
+                Cmd::OpenManual => self.manual = Some((0, None)),
+                Cmd::NewModel => self.new_tab(),
+                Cmd::OpenFile => self.open_dialog(),
+                Cmd::Save => self.save_active(false, false),
+                Cmd::SaveAs => self.save_active(true, false),
+                Cmd::JumpComp(id) => {
+                    self.home = false;
+                    let d = &mut self.docs[self.active];
+                    d.view = View::Map;
+                    d.canvas.selected = Some(Selection::Comp(id));
+                    d.canvas.multi.clear();
+                    d.canvas.props_open = true;
+                    d.canvas.props_decided = true;
+                    d.canvas.focus_comp = Some(id);
+                    d.canvas.focus_if_offscreen = false;
+                }
+                Cmd::InsertKind(kind) => {
+                    self.home = false;
+                    let d = &mut self.docs[self.active];
+                    d.view = View::Map;
+                    d.canvas.placing = Some(kind);
+                    d.canvas.placing_sub = None;
+                }
+                Cmd::InsertStdCell(name) => {
+                    self.home = false;
+                    Self::place_stdcell(&mut self.docs[self.active], name);
+                }
+            }
+        }
     }
 
     /// Component reference grouped by primary physics (the first physics of a component, which lists
@@ -1925,20 +2551,17 @@ impl OmpApp {
             let mut matching_pages: Vec<ManualPage> = Vec::new();
             let mut q = String::new();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.manual_filter)
                         .id(search_id)
                         .hint_text("Search manual sections and component docs…")
-                        .desired_width(280.0),
+                        .desired_width(280.0_f32.min((ui.available_width() - 40.0).max(140.0))),
                 );
                 if !self.manual_filter.is_empty() {
                     let esc_clear = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if esc_clear
-                        || ui
-                            .add(egui::Button::new("✕").frame_when_inactive(false))
-                            .on_hover_text("Clear search")
-                            .clicked()
+                        || icons::tool_button(ui, ic::CLOSE, 13.0, "Clear search (Esc)").clicked()
                     {
                         self.manual_filter.clear();
                         self.manual_match = 0;
@@ -2013,14 +2636,14 @@ impl OmpApp {
                     }
                     let has_any = !matching_pages.is_empty();
                     if ui
-                        .add_enabled(has_any, egui::Button::new("◀").frame_when_inactive(false))
+                        .add_enabled(has_any, egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false))
                         .on_hover_text("Previous match (Shift+Enter)")
                         .clicked()
                     {
                         step_prev = true;
                     }
                     if ui
-                        .add_enabled(has_any, egui::Button::new("▶").frame_when_inactive(false))
+                        .add_enabled(has_any, egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false))
                         .on_hover_text("Next match (Enter)")
                         .clicked()
                     {
@@ -2327,153 +2950,79 @@ impl eframe::App for OmpApp {
             self.pending = Some(Pending::Quit);
         }
         self.screenshot_step(&ctx);
-        // windows of their own (native OS windows where the backend allows) and dialogs
-        if !self.home {
-            if !self.show_geom_editor
-                && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active])
-            {
-                self.docs[self.active].commit();
-            }
-            geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
-            Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
-            // texture paths of material appearances are stored relative to the folder of the active model
-            materials_editor::set_model_dir(&ctx, self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
-            let (mat_changed, tbl_changed) = {
-                let project = &mut self.docs[self.active].project;
-                (materials_editor::show(&ctx, project), tables_window::show(&ctx, project))
-            };
-            if mat_changed || tbl_changed {
-                self.docs[self.active].touch();
-            }
-            {
-                let d = &mut self.docs[self.active];
-                export_menu::show(&ctx, &d.project, &d.results);
-                fatigue_window::show(&ctx, &d.results);
-                reliability_window::show(&ctx, &d.project);
-                if cal_window::show(&ctx, &mut d.project) {
-                    d.touch();
-                }
-            }
-            self.script_recorder_window(&ctx);
-        }
-        // the explorer shows the active model's own state and optimization run
-        match self.docs.get(self.active).filter(|_| !self.home) {
-            Some(d) => rom_explorer::set_active(Some((d.id, d.project.name.clone())), d.opt_result.clone()),
-            None => rom_explorer::set_active(None, None),
-        }
-        let open_ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
-        rom_explorer::retain_models(&open_ids);
-        rom_explorer::show(&ctx);
-        worker_status::show(&ctx);
-        self.manual_window(&ctx);
-        let active_doc = if self.home {
-            None
-        } else {
-            self.docs.get(self.active).map(|d| assistant::ActiveModelCtx {
-                doc_id: d.id,
-                geom_rev: d.geom_rev,
-                project: &d.project,
-                path: d.path.as_deref(),
-                design_log: d.design_log.as_slice(),
-            })
-        };
-        self.assistant.show(&ctx, active_doc);
-        self.doc_dialog(&ctx);
-        self.confirm_dialog(&ctx);
         // title bar, view bar, panels
-        let prev_global_msgs = self.global_msgs_open;
-        let prev_msgs = self.msgs_open;
-        let prev_bottom = self.bottom;
-        let prev_show_info = self.docs.get(self.active).is_some_and(|d| d.canvas.show_info);
         self.title_bar(ui);
         if self.home {
             self.home_page(ui);
         } else {
             self.view_bar(ui);
-            let modal_open = self.pending.is_some() || self.doc_kind.is_some();
-            let outside_click = (!modal_open)
-                .then(|| ui.input(|i| (i.pointer.primary_pressed() || i.pointer.secondary_pressed()).then(|| i.pointer.interact_pos()).flatten()))
-                .flatten();
-            let mut msg_panel_rects: Vec<egui::Rect> = Vec::new();
+            let modal_open = self.pending.is_some() || self.doc_kind.is_some() || self.cmd_palette_open || self.robot_import.is_some();
             let mut rt_launch = false;
-            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, global_msgs_open, msgs_seen, show_geom_editor, show_script_window, .. } = self;
-            let d = &mut docs[*active];
-            // a selection made outside the map (model tree, model check list, 3D view) opens its properties;
-            // the map decides for its own clicks (`props_decided`). A new error message (failed run, save
-            // error) opens the messages section of the model info.
-            let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
-            if msgs_seen.0 == d.id {
-                if d.canvas.selected.is_some() && d.canvas.selected != msgs_seen.2 && !d.canvas.props_decided {
-                    d.canvas.props_open = true;
+            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, msgs_seen, show_geom_editor, show_script_window, .. } = self;
+            {
+                let d = &mut docs[*active];
+                let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
+                if msgs_seen.0 == d.id {
+                    if d.canvas.selected.is_some() && d.canvas.selected != msgs_seen.2 && !d.canvas.props_decided {
+                        d.canvas.props_open = true;
+                    }
+                    if nerr_msgs > msgs_seen.1 {
+                        *bottom = BottomTab::Messages;
+                        *msgs_open = true;
+                    }
                 }
-                if nerr_msgs > msgs_seen.1 {
-                    *bottom = BottomTab::Messages;
-                    *msgs_open = true;
-                    d.canvas.props_open = false;
-                    d.canvas.show_info = true;
-                }
+                d.canvas.props_decided = false;
+                *msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             }
-            d.canvas.props_decided = false;
-            *msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
-            // outside the model map the messages have no model info to sit under: a side panel of their own
-            let mut had_non_map_msgs = false;
-            if *msgs_open && d.view != View::Map {
-                had_non_map_msgs = true;
-                let mut close = false;
-                let resp = egui::Panel::right("props").default_size(380.0).resizable(true).show(ui, |ui| close = model_info::messages_side_panel(ui, d, bottom));
-                msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
-                if close {
-                    *msgs_open = false;
-                }
-            }
-            if *global_msgs_open {
+            // Persistent collapsible bottom Diagnostics & Console drawer (spans bottom cleanly, never competes with Properties)
+            if *msgs_open {
+                let max_h = (ctx.content_rect().height() * 0.45).max(160.0);
                 let mut close = false;
                 let mut goto = None;
-                let resp = egui::Panel::right("global_msgs").default_size(340.0).resizable(true).show(ui, |ui| {
-                    (goto, close) = model_info::global_panel(ui, docs, *active);
-                });
-                msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
+                egui::Panel::bottom("diagnostics_drawer")
+                    .default_size(195.0_f32.min(max_h))
+                    .min_size(110.0)
+                    .max_size(max_h)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        (goto, close) = model_info::bottom_drawer(ui, docs, *active, bottom);
+                    });
                 if let Some(i) = goto {
                     *active = i;
                 }
                 if close {
-                    *global_msgs_open = false;
+                    *msgs_open = false;
                 }
             }
             let d = &mut docs[*active];
-            let mut map_msgs_info_open = false;
             match d.view {
                 View::Map => {
                     if *lib_open {
-                        egui::Panel::left("library").default_size(270.0).resizable(true).show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics, lib_open));
+                        let lib_max = (ctx.content_rect().width() * 0.40).max(260.0);
+                        egui::Panel::left("library")
+                            .default_size(270.0_f32.min(lib_max))
+                            .min_size(210.0)
+                            .max_size(lib_max)
+                            .resizable(true)
+                            .show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics, lib_open));
                     }
-                    // opened properties take over the panel; dismissing them does not bring the model info back
+                    // opened properties take over the right panel; dismissing them does not bring model info back
                     if d.canvas.props_showing() {
                         d.canvas.show_info = false;
                     }
                     if d.canvas.props_showing() || d.canvas.show_info {
-                        let showing_msgs_info = !d.canvas.props_showing() && d.canvas.show_info && *msgs_open;
-                        let sel = if d.canvas.props_open { d.canvas.selected.clone() } else { None };
-                        let (panel_key, target_w) = match &sel {
-                            Some(Selection::Comp(id)) => ((1u8, *id), props::preferred_panel_width(&d.project, *id)),
-                            Some(Selection::Conn(i)) => ((2u8, *i as u32), 270.0),
-                            Some(Selection::Note(i)) => ((3u8, *i as u32), 270.0),
-                            None => ((0u8, 0u32), 340.0),
-                        };
                         let max_w = (ctx.content_rect().width() * 0.48).max(260.0);
-                        let resp = egui::Panel::right(egui::Id::unique(("props", panel_key)))
-                            .default_size(target_w.min(max_w))
-                            .min_size(220.0)
+                        // Stable panel ID so user-resized width persists across component selections
+                        egui::Panel::right(egui::Id::unique("props_side_panel"))
+                            .default_size(320.0_f32.min(max_w))
+                            .min_size(240.0)
                             .max_size(max_w)
                             .resizable(true)
                             .show(ui, |ui| Self::props_panel(ui, d, doc_kind, show_geom_editor, bottom, msgs_open));
-                        if showing_msgs_info {
-                            map_msgs_info_open = true;
-                            msg_panel_rects.push(resp.response.rect.expand2(egui::Vec2::new(8.0, 0.0)));
-                        }
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.toggle_value(lib_open, (icons::atom(ic::LIBRARY), "Component library"))
                                 .on_hover_text("Show or hide the Component Library panel");
                             ui.separator();
@@ -2484,7 +3033,7 @@ impl eframe::App for OmpApp {
                                 d.canvas.pick = None;
                             }
                             ui.separator();
-                            if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit the model map in the window").clicked() {
+                            if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit the model map in the window (F)").clicked() {
                                 d.canvas.fit_request = true;
                             }
                             let mut tidy = d.canvas.tidy_lines;
@@ -2572,7 +3121,6 @@ impl eframe::App for OmpApp {
                             *bottom = b;
                             *msgs_open = true;
                         } else if opt_start && d.opt_rx.is_some() {
-                            // the run log (one line per evaluation) next to the live Design Space view
                             *bottom = BottomTab::Messages;
                             *msgs_open = true;
                         }
@@ -2580,7 +3128,7 @@ impl eframe::App for OmpApp {
                 }
                 View::RunSetup => {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        ui.set_max_width(700.0);
+                        ui.set_max_width(ui.available_width().min(1040.0));
                         if props::run_setup(ui, &mut d.project) {
                             d.touch();
                         }
@@ -2638,34 +3186,69 @@ impl eframe::App for OmpApp {
                     }
                 }
             }
-            if let Some(pos) = outside_click
-                && !msg_panel_rects.is_empty()
-                && !msg_panel_rects.iter().any(|r| r.contains(pos))
-            {
-                let mut closed_any = false;
-                if prev_global_msgs && *global_msgs_open {
-                    *global_msgs_open = false;
-                    closed_any = true;
-                }
-                if prev_msgs && *msgs_open && *bottom == prev_bottom {
-                    if had_non_map_msgs {
-                        *msgs_open = false;
-                        closed_any = true;
-                    } else if map_msgs_info_open && prev_show_info && !d.canvas.props_showing() && d.canvas.show_info {
-                        *msgs_open = false;
-                        d.canvas.show_info = false;
-                        closed_any = true;
-                    }
-                }
-                if closed_any {
-                    ui.ctx().request_repaint();
-                }
-            }
             d.track_history(&ctx);
             if rt_launch {
                 self.realtime_clicked(&ctx);
             }
         }
+        // Windows of their own (native OS windows where the backend allows, or embedded windows)
+        // and modals: called after main panels + map overlays so embedded windows open cleanly on top.
+        if !self.home {
+            if !self.show_geom_editor
+                && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active])
+            {
+                self.docs[self.active].commit();
+            }
+            geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
+            Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
+            materials_editor::set_model_dir(&ctx, self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+            let (mat_changed, tbl_changed) = {
+                let project = &mut self.docs[self.active].project;
+                (materials_editor::show(&ctx, project), tables_window::show(&ctx, project))
+            };
+            if mat_changed || tbl_changed {
+                self.docs[self.active].touch();
+            }
+            {
+                let d = &mut self.docs[self.active];
+                let open_rec = export_menu::show(&ctx, &d.project, &d.results, d.path.as_deref(), d.recorder.actions.len());
+                if open_rec {
+                    self.show_script_window = true;
+                }
+                fatigue_window::show(&ctx, &d.results);
+                reliability_window::show(&ctx, &d.project);
+                if cal_window::show(&ctx, &mut d.project) {
+                    d.touch();
+                }
+            }
+            self.script_recorder_window(&ctx);
+        }
+        match self.docs.get(self.active).filter(|_| !self.home) {
+            Some(d) => rom_explorer::set_active(Some((d.id, d.project.name.clone())), d.opt_result.clone()),
+            None => rom_explorer::set_active(None, None),
+        }
+        let open_ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
+        rom_explorer::retain_models(&open_ids);
+        rom_explorer::show(&ctx);
+        worker_status::show(&ctx);
+        self.prefs_window(&ctx);
+        self.manual_window(&ctx);
+        let active_doc = if self.home {
+            None
+        } else {
+            self.docs.get(self.active).map(|d| assistant::ActiveModelCtx {
+                doc_id: d.id,
+                geom_rev: d.geom_rev,
+                project: &d.project,
+                path: d.path.as_deref(),
+                design_log: d.design_log.as_slice(),
+            })
+        };
+        self.assistant.show(&ctx, active_doc);
+        self.doc_dialog(&ctx);
+        self.robot_import_modal(&ctx);
+        self.command_palette_modal(&ctx);
+        self.confirm_dialog(&ctx);
         // window title: "OpenMultiPhysics - <model>" ("untitled" for a new model), "*" = unsaved
         let d = &self.docs[self.active];
         let title = format!("OpenMultiPhysics - {}{}", d.title(), if d.dirty_flag { "*" } else { "" });
@@ -2733,9 +3316,9 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
         }
         if let Some(ends) = cn.ends.as_mut() {
             for (k, e) in ends.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(if k == 0 { "Side at A" } else { "Side at B" });
-                    for (sd, lbl) in [(Side::Left, "left"), (Side::Right, "right"), (Side::Top, "top"), (Side::Bottom, "bottom")] {
+                    for (sd, lbl) in [(Side::Left, "Left"), (Side::Right, "Right"), (Side::Top, "Top"), (Side::Bottom, "Bottom")] {
                         if ui.selectable_label(e.side == sd, lbl).clicked() {
                             e.side = sd;
                             e.order = 0.5;
@@ -2753,7 +3336,7 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
     };
     ui.label(RichText::new(format!("{} bend point(s){free_note} — drag H/V segments in default mode, or use Edit connections to add/move points and toggle free angles", cn.pts.len())).small().weak());
     let mut delete = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if (!cn.pts.is_empty() || !cn.free_segs.is_empty()) && ui.button("Reset to right-angle").clicked() {
             cn.pts.clear();
             cn.free_segs.clear();

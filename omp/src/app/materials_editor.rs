@@ -9,19 +9,28 @@
 //! component is recognized again by comparing those attributes with every known material.
 //! Other code reaches the window through [`request_open`] / [`request_new`] (egui memory).
 
-use super::{detach, numfield, tables_window, theme};
+use super::{detach, icons, numfield, props, tables_window, theme, viewkit};
 use eframe::egui::{self, RichText};
-use omp::materials::{self, MaterialAppearance, UvMode, MaterialCategory, MaterialDef, MaterialLibraryFile, MaterialState, PhysicsDomain, PropLaw, TableInterp};
+use omp::library::Domain;
+use omp::materials::{self, MaterialAppearance, MaterialCategory, MaterialDef, MaterialLibraryFile, MaterialState, PhysicsDomain, PropLaw, TableInterp, UvMode};
 use omp::model::{Component, Project, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn open_id() -> egui::Id {
     egui::Id::unique("omp_materials_editor_open")
 }
 
-fn state_id() -> egui::Id {
-    egui::Id::unique("omp_materials_editor_state")
+fn state_id(project: &Project) -> egui::Id {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project.name.hash(&mut h);
+    project.components.len().hash(&mut h);
+    for c in project.components.iter().take(4) {
+        c.id.hash(&mut h);
+        c.kind.hash(&mut h);
+    }
+    egui::Id::unique(("omp_materials_editor_state", h.finish()))
 }
 
 fn req_id() -> egui::Id {
@@ -117,9 +126,10 @@ struct MatUi {
     source: Source,
     sel: Sel,
     temp_k: f64,
-    status: String,
+    status: Option<(viewkit::Severity, String)>,
     overwrite: bool,
     pending_restore: Option<MaterialLibraryFile>,
+    confirm_delete: Option<usize>,
     asg_sel: Vec<u32>,
     asg_pick: Option<String>,
     asg_filter: String,
@@ -136,14 +146,27 @@ impl Default for MatUi {
             source: Source::All,
             sel: Sel::None,
             temp_k: materials::T_REF_K,
-            status: String::new(),
+            status: None,
             overwrite: false,
             pending_restore: None,
+            confirm_delete: None,
             asg_sel: Vec::new(),
             asg_pick: None,
             asg_filter: String::new(),
             asg_inspect: None,
         }
+    }
+}
+
+impl MatUi {
+    fn set_ok(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Success, msg.into()));
+    }
+    fn set_info(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Info, msg.into()));
+    }
+    fn set_err(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Error, msg.into()));
     }
 }
 
@@ -157,9 +180,11 @@ fn user_library_path() -> std::path::PathBuf {
 pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     let mut changed = false;
     let req = ctx.data_mut(|d| d.remove_temp::<Req>(req_id()));
-    let mut st = ctx.data_mut(|d| d.remove_temp::<MatUi>(state_id())).unwrap_or_default();
+    let sid = state_id(project);
+    let mut st = ctx.data_mut(|d| d.remove_temp::<MatUi>(sid)).unwrap_or_default();
     if let Some(r) = req {
         st.tab = Tab::Library;
+        st.confirm_delete = None;
         if r.create {
             let m = materials::new_user_material(&project.materials);
             project.materials.push(m);
@@ -183,7 +208,7 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
             ctx.data_mut(|d| d.insert_temp(open_id(), open));
         }
     }
-    ctx.data_mut(|d| d.insert_temp(state_id(), st));
+    ctx.data_mut(|d| d.insert_temp(sid, st));
     changed
 }
 
@@ -215,10 +240,10 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             match read_library(&path) {
                 Ok(file) => {
                     let (added, replaced) = materials::merge_library(&mut project.materials, &mut project.tables, file, st.overwrite);
-                    st.status = format!("Imported {added} new, {replaced} replaced from {}", path.display());
+                    st.set_ok(format!("Imported {added} new, {replaced} replaced from {}", path.display()));
                     changed = true;
                 }
-                Err(e) => st.status = format!("Import failed: {e}"),
+                Err(e) => st.set_err(format!("Import failed: {e}")),
             }
         }
         ui.checkbox(&mut st.overwrite, "overwrite same id").on_hover_text("Import and restore replace materials and tables that already exist instead of adding copies");
@@ -226,19 +251,19 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             && let Some(path) = json_dialog().set_file_name("materials.json").save_file()
         {
             let text = materials::export_library_json(&project.materials, &project.tables, false);
-            st.status = match write_file(&path, &text) {
-                Ok(()) => format!("Exported {} materials to {}", project.materials.len(), path.display()),
-                Err(e) => format!("Export failed: {e}"),
-            };
+            match write_file(&path, &text) {
+                Ok(()) => st.set_ok(format!("Exported {} materials to {}", project.materials.len(), path.display())),
+                Err(e) => st.set_err(format!("Export failed: {e}")),
+            }
         }
         ui.menu_button("Backup / restore", |ui| {
             if ui.button("Back up user library…").on_hover_text("All materials and all tables of this model in one file").clicked() {
                 if let Some(path) = json_dialog().set_file_name("omp_materials_backup.json").save_file() {
                     let text = materials::export_library_json(&project.materials, &project.tables, true);
-                    st.status = match write_file(&path, &text) {
-                        Ok(()) => format!("Backup written to {}", path.display()),
-                        Err(e) => format!("Backup failed: {e}"),
-                    };
+                    match write_file(&path, &text) {
+                        Ok(()) => st.set_ok(format!("Backup written to {}", path.display())),
+                        Err(e) => st.set_err(format!("Backup failed: {e}")),
+                    }
                 }
                 ui.close();
             }
@@ -247,10 +272,10 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
                     match read_library(&path) {
                         Ok(file) => {
                             let (added, replaced) = materials::merge_library(&mut project.materials, &mut project.tables, file, st.overwrite);
-                            st.status = format!("Restored {added} new, {replaced} replaced from {}", path.display());
+                            st.set_ok(format!("Restored {added} new, {replaced} replaced from {}", path.display()));
                             changed = true;
                         }
-                        Err(e) => st.status = format!("Restore failed: {e}"),
+                        Err(e) => st.set_err(format!("Restore failed: {e}")),
                     }
                 }
                 ui.close();
@@ -259,7 +284,7 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
                 if let Some(path) = json_dialog().pick_file() {
                     match read_library(&path) {
                         Ok(file) => st.pending_restore = Some(file),
-                        Err(e) => st.status = format!("Restore failed: {e}"),
+                        Err(e) => st.set_err(format!("Restore failed: {e}")),
                     }
                 }
                 ui.close();
@@ -268,20 +293,20 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             let p = user_library_path();
             if ui.button("Save my materials to the user library").on_hover_text(format!("{}", p.display())).clicked() {
                 let text = materials::export_library_json(&project.materials, &project.tables, false);
-                st.status = match write_file(&p, &text) {
-                    Ok(()) => format!("Saved {} materials to {}", project.materials.len(), p.display()),
-                    Err(e) => format!("Save failed: {e}"),
-                };
+                match write_file(&p, &text) {
+                    Ok(()) => st.set_ok(format!("Saved {} materials to {}", project.materials.len(), p.display())),
+                    Err(e) => st.set_err(format!("Save failed: {e}")),
+                }
                 ui.close();
             }
             if ui.add_enabled(p.exists(), egui::Button::new("Load the user library into this model")).on_hover_text("Adds the materials saved in the user library to this model").clicked() {
                 match read_library(&p) {
                     Ok(file) => {
                         let (added, replaced) = materials::merge_library(&mut project.materials, &mut project.tables, file, st.overwrite);
-                        st.status = format!("Loaded {added} new, {replaced} replaced from the user library");
+                        st.set_ok(format!("Loaded {added} new, {replaced} replaced from the user library"));
                         changed = true;
                     }
-                    Err(e) => st.status = format!("Load failed: {e}"),
+                    Err(e) => st.set_err(format!("Load failed: {e}")),
                 }
                 ui.close();
             }
@@ -289,14 +314,26 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
     });
     if let Some(file) = st.pending_restore.clone() {
         let dark = ui.visuals().dark_mode;
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            &format!(
+                "Replace all {} materials and {} tables of this model by {} materials and {} tables from the backup?",
+                project.materials.len(),
+                project.tables.len(),
+                file.materials.len(),
+                file.tables.len()
+            ),
+        );
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(theme::error(dark), format!("Replace all {} materials and {} tables of this model by {} materials and {} tables from the backup?", project.materials.len(), project.tables.len(), file.materials.len(), file.tables.len()));
-            if ui.button("Replace").clicked() {
+            let err_bg = theme::solid_error_bg(dark);
+            if ui.add(egui::Button::new(RichText::new("Replace all").color(theme::on_solid(err_bg))).fill(err_bg)).clicked() {
                 project.materials = file.materials.clone();
                 project.tables = file.tables.clone();
                 st.sel = Sel::None;
+                st.confirm_delete = None;
                 st.pending_restore = None;
-                st.status = "Model materials and tables replaced from the backup".into();
+                st.set_ok("Model materials and tables replaced from the backup");
                 changed = true;
             }
             if ui.button("Cancel").clicked() {
@@ -304,8 +341,8 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             }
         });
     }
-    if !st.status.is_empty() {
-        ui.label(RichText::new(&st.status).small().weak());
+    if let Some((sev, msg)) = &st.status {
+        viewkit::status_banner(ui, *sev, msg);
     }
     ui.separator();
     match st.tab {
@@ -349,25 +386,18 @@ fn physics_short(d: PhysicsDomain) -> &'static str {
     }
 }
 
-/// Distinct domain color for physics tags, tuned for readability in both dark and light modes
-/// and aligned with the app's `Domain::color` palette.
+/// Distinct domain color for physics tags from the shared theme palette (WCAG AA text contrast).
 fn physics_color(d: PhysicsDomain, dark: bool) -> egui::Color32 {
-    match (d, dark) {
-        (PhysicsDomain::Mechanical, true) => egui::Color32::from_rgb(120, 170, 255),
-        (PhysicsDomain::Mechanical, false) => egui::Color32::from_rgb(30, 95, 205),
-        (PhysicsDomain::Thermal, true) => egui::Color32::from_rgb(255, 140, 65),
-        (PhysicsDomain::Thermal, false) => egui::Color32::from_rgb(190, 75, 10),
-        (PhysicsDomain::Electrical, true) => egui::Color32::from_rgb(245, 105, 105),
-        (PhysicsDomain::Electrical, false) => egui::Color32::from_rgb(190, 35, 35),
-        (PhysicsDomain::Magnetic, true) => egui::Color32::from_rgb(75, 200, 185),
-        (PhysicsDomain::Magnetic, false) => egui::Color32::from_rgb(15, 130, 120),
-        (PhysicsDomain::Fluid, true) => egui::Color32::from_rgb(100, 210, 125),
-        (PhysicsDomain::Fluid, false) => egui::Color32::from_rgb(25, 135, 60),
-        (PhysicsDomain::Acoustic, true) => egui::Color32::from_rgb(200, 135, 255),
-        (PhysicsDomain::Acoustic, false) => egui::Color32::from_rgb(125, 55, 190),
-        (PhysicsDomain::Optical, true) => egui::Color32::from_rgb(235, 195, 70),
-        (PhysicsDomain::Optical, false) => egui::Color32::from_rgb(150, 105, 0),
-    }
+    let base = match d {
+        PhysicsDomain::Mechanical => theme::domain_color(Domain::Mech, dark),
+        PhysicsDomain::Thermal => theme::domain_color(Domain::Heat, dark),
+        PhysicsDomain::Electrical => theme::domain_color(Domain::Electric, dark),
+        PhysicsDomain::Magnetic => theme::domain_color(Domain::Magnetic, dark),
+        PhysicsDomain::Fluid => theme::domain_color(Domain::Fluid, dark),
+        PhysicsDomain::Acoustic => theme::domain_color(Domain::Acoustic, dark),
+        PhysicsDomain::Optical => return theme::series_text(4, dark),
+    };
+    theme::adapt_text_for_theme(base, dark)
 }
 
 /// Render color-coded short physics tags (`M`, `T`, `E`, `Mg`, `F`, `A`, `O`) next to a material.
@@ -568,7 +598,8 @@ fn uv_label(m: UvMode) -> &'static str {
 /// One texture-map row: file name with a warning when the file cannot be found, a pick and a clear button. True when changed.
 fn texture_row(ui: &mut egui::Ui, label: &str, slot: &mut Option<String>, base: Option<&std::path::Path>) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(label).small());
         if ui.small_button("Choose…").clicked()
             && let Some(p) = rfd::FileDialog::new().set_title(format!("{label} texture")).add_filter("Images", &["png", "jpg", "jpeg", "hdr", "exr"]).pick_file()
@@ -584,9 +615,9 @@ fn texture_row(ui: &mut egui::Ui, label: &str, slot: &mut Option<String>, base: 
             let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |f| f.to_string_lossy().into_owned());
             ui.label(RichText::new(name).small().monospace()).on_hover_text(&path);
             if materials::resolve_texture(&path, base).is_none() {
-                ui.label(RichText::new("⚠").color(egui::Color32::from_rgb(220, 150, 60))).on_hover_text("File not found");
+                ui.label(RichText::new("⚠").color(theme::warn(dark))).on_hover_text("File not found");
             }
-            if ui.small_button("✕").on_hover_text("Clear").clicked() {
+            if icons::tool_button(ui, icons::ui::CLOSE, 12.0, "Clear").clicked() {
                 *slot = None;
                 changed = true;
             }
@@ -601,9 +632,9 @@ fn texture_row(ui: &mut egui::Ui, label: &str, slot: &mut Option<String>, base: 
 fn pbr_controls(ui: &mut egui::Ui, app: &mut MaterialAppearance, base: Option<&std::path::Path>) -> bool {
     let mut ed = false;
     ed |= ui.add(egui::Slider::new(&mut app.transmission, 0.0..=1.0).text("Transmission").max_decimals(2)).on_hover_text("Fraction of light passing through (glass, water, plastics)").changed();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("IOR");
-        ed |= ui.add(egui::DragValue::new(&mut app.ior).range(1.0..=3.0).speed(0.005).max_decimals(3)).changed();
+        ed |= numfield::bounded_drag(ui, &mut app.ior, 1.0, 3.0, |dv| dv.speed(0.005).max_decimals(3)).changed();
         egui::ComboBox::from_id_salt("mat_ed_ior_presets").selected_text("preset").width(90.0).show_ui(ui, |ui| {
             for (n, v) in [("Glass 1.5", 1.5f32), ("Water 1.333", 1.333), ("PMMA 1.49", 1.49), ("PC 1.585", 1.585), ("Diamond 2.42", 2.42)] {
                 if ui.selectable_label((app.ior - v).abs() < 1e-4, n).clicked() {
@@ -613,17 +644,17 @@ fn pbr_controls(ui: &mut egui::Ui, app: &mut MaterialAppearance, base: Option<&s
             }
         });
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Emissive");
         ed |= ui.color_edit_button_srgb(&mut app.emissive).changed();
-        ed |= ui.add(egui::DragValue::new(&mut app.emissive_strength).range(0.0..=1000.0).speed(0.05).prefix("strength ")).changed();
+        ed |= numfield::bounded_drag(ui, &mut app.emissive_strength, 0.0, 1000.0, |dv| dv.speed(0.05).prefix("strength ")).changed();
     });
     ui.label(RichText::new("Texture maps").small().strong());
     ed |= texture_row(ui, "Base color", &mut app.maps.base_color, base);
     ed |= texture_row(ui, "Normal", &mut app.maps.normal, base);
     ed |= texture_row(ui, "Roughness / metallic", &mut app.maps.roughness_metallic, base);
     ed |= texture_row(ui, "Opacity", &mut app.maps.opacity, base);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("UV mapping");
         egui::ComboBox::from_id_salt("mat_ed_uv_mode").selected_text(uv_label(app.uv_mode)).show_ui(ui, |ui| {
             for m in [UvMode::Auto, UvMode::Triplanar, UvMode::Uv] {
@@ -631,7 +662,9 @@ fn pbr_controls(ui: &mut egui::Ui, app: &mut MaterialAppearance, base: Option<&s
             }
         });
         ui.add_enabled_ui(app.uv_mode != UvMode::Uv, |ui| {
-            ed |= ui.add(egui::DragValue::new(&mut app.uv_scale).range(0.001..=1000.0).speed(0.01).suffix(" m")).on_hover_text("Size of one texture tile in meters (triplanar mapping)").changed();
+            ed |= numfield::bounded_drag(ui, &mut app.uv_scale, 0.001, 1000.0, |dv| dv.speed(0.01).suffix(" m"))
+                .on_hover_text("Size of one texture tile in meters (triplanar mapping)")
+                .changed();
         });
     });
     ed
@@ -749,7 +782,7 @@ fn list_group(ui: &mut egui::Ui, st: &MatUi, scope: &str, items: &[(Sel, &Materi
             .default_open(true)
             .show(ui, |ui| {
                 for (sel, m, pkg) in v {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         paint_swatch_dot(ui, &m.effective_appearance());
                         let label = match pkg {
                             Some(p) => format!("{} [{p}]", m.name),
@@ -768,7 +801,7 @@ fn list_group(ui: &mut egui::Ui, st: &MatUi, scope: &str, items: &[(Sel, &Materi
 fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
     let mut changed = false;
     egui::Panel::left("mat_ed_list").default_size(300.0).resizable(true).show(ui, |ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("search name, id, type…").desired_width(f32::INFINITY));
+        viewkit::search_box(ui, ui.scope_id().with("mat_ed_search"), &mut st.search, "Search name, id, type…", None);
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("mat_ed_cat").selected_text(st.cat.map(|c| c.label()).unwrap_or("All types")).show_ui(ui, |ui| {
                 ui.selectable_value(&mut st.cat, None, "All types");
@@ -821,6 +854,7 @@ fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
         });
         if let Some(s) = clicked {
             st.sel = s;
+            st.confirm_delete = None;
         }
     });
     egui::ScrollArea::vertical().id_salt("mat_ed_detail").show(ui, |ui| {
@@ -831,32 +865,56 @@ fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
 
 fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
     let mut changed = false;
+    let dark = ui.visuals().dark_mode;
     match st.sel.clone() {
         Sel::User(i) if i < project.materials.len() => {
             let (mut dup, mut del, mut exp) = (false, false, false);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 dup = ui.button("Duplicate").clicked();
                 exp = ui.button("Export…").clicked();
-                del = ui.button("Delete").on_hover_text("Remove this material from the model (components keep the values they were given)").clicked();
+                if ui.button("Delete").on_hover_text("Remove this material from the model (components keep the values they were given)").clicked() {
+                    st.confirm_delete = Some(i);
+                }
             });
+            if st.confirm_delete == Some(i) {
+                viewkit::status_banner(
+                    ui,
+                    viewkit::Severity::Warn,
+                    &format!("Delete material '{}'? Components using it keep their current parameter values.", project.materials[i].name),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let err_bg = theme::solid_error_bg(dark);
+                    if ui.add(egui::Button::new(RichText::new("Confirm delete").color(theme::on_solid(err_bg))).fill(err_bg)).clicked() {
+                        del = true;
+                        st.confirm_delete = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        st.confirm_delete = None;
+                    }
+                });
+            }
             let tables = &project.tables;
             let m = &mut project.materials[i];
             changed |= material_form(ui, st, m, tables, true);
             if exp && let Some(path) = json_dialog().set_file_name(format!("{}.json", project.materials[i].id)).save_file() {
                 let text = materials::export_library_json(std::slice::from_ref(&project.materials[i]), &project.tables, false);
-                st.status = match write_file(&path, &text) {
-                    Ok(()) => format!("Exported to {}", path.display()),
-                    Err(e) => format!("Export failed: {e}"),
-                };
+                match write_file(&path, &text) {
+                    Ok(()) => st.set_ok(format!("Exported to {}", path.display())),
+                    Err(e) => st.set_err(format!("Export failed: {e}")),
+                }
             }
             if dup {
                 let d = project.materials[i].duplicate(&project.materials);
                 project.materials.push(d);
                 st.sel = Sel::User(project.materials.len() - 1);
+                st.confirm_delete = None;
                 changed = true;
             } else if del {
+                let name = project.materials[i].name.clone();
                 project.materials.remove(i);
                 st.sel = Sel::None;
+                st.confirm_delete = None;
+                st.set_info(format!("Deleted material '{name}'"));
                 changed = true;
             }
         }
@@ -865,7 +923,7 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
             if let Some(entry) = lib.entries.iter().find(|e| e.material.id == id) {
                 let base = &entry.material;
                 let (mut dup, mut add, mut exp) = (false, false, false);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     dup = ui.button("Duplicate to my materials").on_hover_text("Creates an editable user material from this library material (with the tables it refers to)").clicked();
                     if entry.package.is_some() {
                         add = ui.button("Add to my materials").on_hover_text("Adds the material under its own id, with the tables it refers to (nothing happens when the model has that id)").clicked();
@@ -883,17 +941,17 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
                 }
                 if exp && let Some(path) = json_dialog().set_file_name(format!("{}.json", base.id)).save_file() {
                     let text = materials::export_library_json(std::slice::from_ref(base), &entry.tables, false);
-                    st.status = match write_file(&path, &text) {
-                        Ok(()) => format!("Exported to {}", path.display()),
-                        Err(e) => format!("Export failed: {e}"),
-                    };
+                    match write_file(&path, &text) {
+                        Ok(()) => st.set_ok(format!("Exported to {}", path.display())),
+                        Err(e) => st.set_err(format!("Export failed: {e}")),
+                    }
                 }
                 if add {
                     if materials::adopt_library_material(&mut project.materials, &mut project.tables, base) {
                         st.sel = Sel::User(project.materials.iter().position(|m| m.id.eq_ignore_ascii_case(&base.id)).unwrap_or(0));
                         changed = true;
                     } else {
-                        st.status = format!("The model already has a material '{}'", base.id);
+                        st.set_info(format!("The model already has a material '{}'", base.id));
                     }
                 }
                 if dup {
@@ -920,7 +978,7 @@ fn material_form(ui: &mut egui::Ui, st: &mut MatUi, m: &mut MaterialDef, tables:
     let mut changed = false;
     let state = MaterialState::at_temp_k(st.temp_k);
     ui.add_enabled_ui(editable, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Name");
             changed |= ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(220.0)).changed();
             ui.label(RichText::new(format!("id: {}", m.id)).small().monospace().weak());
@@ -933,9 +991,10 @@ fn material_form(ui: &mut egui::Ui, st: &mut MatUi, m: &mut MaterialDef, tables:
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Description");
-            changed |= ui.add(egui::TextEdit::singleline(&mut m.description).desired_width(380.0)).changed();
+            let w = (ui.available_width() - 8.0).clamp(120.0, 380.0);
+            changed |= ui.add(egui::TextEdit::singleline(&mut m.description).desired_width(w)).changed();
         });
     });
     egui::CollapsingHeader::new(RichText::new("Appearance (CAD & Animations)").strong())
@@ -1040,9 +1099,9 @@ fn material_form(ui: &mut egui::Ui, st: &mut MatUi, m: &mut MaterialDef, tables:
         });
     let ph = m.physics();
     ui.label(RichText::new(format!("Defines properties for: {}", if ph.is_empty() { "nothing".to_string() } else { ph.iter().map(|d| d.label()).collect::<Vec<_>>().join(", ") })).small().weak());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Evaluate at T =");
-        ui.add(egui::DragValue::new(&mut st.temp_k).speed(1.0).suffix(" K").range(1.0..=5000.0));
+        numfield::bounded_drag(ui, &mut st.temp_k, 1.0, 5000.0, |dv| dv.speed(1.0).suffix(" K"));
         ui.label(RichText::new(format!("({:.1} °C)", st.temp_k - 273.15)).small().weak());
         if ui.small_button("20 °C").clicked() {
             st.temp_k = materials::T_REF_K;
@@ -1200,7 +1259,7 @@ fn law_edit(ui: &mut egui::Ui, id: &str, law: &mut PropLaw, unit: &str, state: &
     let cur = law.eval(state, tables);
     let cur = if cur.is_finite() { cur } else { 0.0 };
     let idx = law_index(law);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut sel = idx;
         egui::ComboBox::from_id_salt(format!("{id}_kind")).selected_text(LAW_KINDS[idx]).width(130.0).show_ui(ui, |ui| {
             for (i, k) in LAW_KINDS.iter().enumerate() {
@@ -1310,18 +1369,45 @@ fn law_edit(ui: &mut egui::Ui, id: &str, law: &mut PropLaw, unit: &str, state: &
             });
         }
         PropLaw::UserCode { module, params } => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("module").small().weak());
                 changed |= ui.text_edit_singleline(module).changed();
             });
-            let mut txt = params.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
-            ui.horizontal(|ui| {
+            // Keep a focus-aware text buffer so partial edits (e.g. "1, ") are not erased mid-typing.
+            let buf_id = ui.scope_id().with((id, "omp_init_buf"));
+            let err_id = ui.scope_id().with((id, "omp_init_err"));
+            let canonical = params.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
+            let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| canonical.clone());
+            let mut parse_err = ui.data(|d| d.get_temp::<Option<String>>(err_id)).flatten();
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("omp_init").small().weak());
-                if ui.text_edit_singleline(&mut txt).changed() && let Ok(v) = omp::usercode::parse_params(&txt) {
-                    *params = v;
-                    changed = true;
+                let resp = ui.add(egui::TextEdit::singleline(&mut txt).hint_text("comma-separated numbers"));
+                if resp.changed() {
+                    match omp::usercode::parse_params(&txt) {
+                        Ok(v) => {
+                            *params = v;
+                            parse_err = None;
+                            changed = true;
+                        }
+                        Err(e) => {
+                            parse_err = Some(e);
+                        }
+                    }
+                    ui.data_mut(|d| {
+                        d.insert_temp(buf_id, txt.clone());
+                        d.insert_temp(err_id, parse_err.clone());
+                    });
+                } else if !resp.has_focus() && parse_err.is_none() {
+                    if txt != canonical {
+                        ui.data_mut(|d| d.remove_temp::<String>(buf_id));
+                    }
+                } else if resp.lost_focus() && parse_err.is_none() {
+                    ui.data_mut(|d| d.remove_temp::<String>(buf_id));
                 }
             });
+            if let Some(e) = &parse_err {
+                ui.label(RichText::new(e).small().color(theme::error(dark)));
+            }
         }
     }
     changed
@@ -1376,14 +1462,72 @@ fn params_match(m: &MaterialDef, kind: &str, params: &BTreeMap<String, Value>, p
     !applied.is_empty() && applied.iter().all(|(k, v)| params.get(k).is_some_and(|c| value_eq(v, c)))
 }
 
-/// Name of the material of a component. An assignment stored in `Component::material` counts while the attributes
-/// still match it (edited by hand: no material); without a stored assignment (older models) the first known material
-/// (the model's own, then presets) whose properties the component carries is taken.
-fn current_material_name(kind: &str, params: &BTreeMap<String, Value>, material: &Option<String>, project: &Project) -> Option<String> {
-    if let Some(id) = material {
-        return materials::find_material(&project.materials, id).filter(|m| params_match(m, kind, params, project)).map(|m| m.name);
+fn mat_match_fingerprint(kind: &str, params: &BTreeMap<String, Value>, material: &Option<String>, project: &Project) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut h);
+    material.hash(&mut h);
+    for &k in material_param_keys(kind) {
+        if let Some(v) = params.get(k) {
+            k.hash(&mut h);
+            match v {
+                Value::Num(x) => {
+                    0u8.hash(&mut h);
+                    x.to_bits().hash(&mut h);
+                }
+                Value::Int(i) => {
+                    1u8.hash(&mut h);
+                    i.hash(&mut h);
+                }
+                Value::Bool(b) => {
+                    2u8.hash(&mut h);
+                    b.hash(&mut h);
+                }
+                Value::Choice(s) | Value::Text(s) | Value::Param(s) => {
+                    3u8.hash(&mut h);
+                    s.hash(&mut h);
+                }
+                _ => {
+                    4u8.hash(&mut h);
+                }
+            }
+        }
     }
-    project.materials.iter().chain(library().iter()).find(|m| params_match(m, kind, params, project)).map(|m| m.name.clone())
+    project.materials.len().hash(&mut h);
+    for m in &project.materials {
+        m.id.hash(&mut h);
+        m.name.hash(&mut h);
+        m.rho.eval(&MaterialState::default(), &project.tables).to_bits().hash(&mut h);
+        m.youngs.eval(&MaterialState::default(), &project.tables).to_bits().hash(&mut h);
+        m.k_th.eval(&MaterialState::default(), &project.tables).to_bits().hash(&mut h);
+        m.cp.eval(&MaterialState::default(), &project.tables).to_bits().hash(&mut h);
+        m.sigma_el.eval(&MaterialState::default(), &project.tables).to_bits().hash(&mut h);
+    }
+    project.tables.len().hash(&mut h);
+    h.finish()
+}
+
+/// Name of the material of a component (cached across frames by parameter/library fingerprint).
+fn current_material_name(kind: &str, params: &BTreeMap<String, Value>, material: &Option<String>, project: &Project) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Option<String>>>> = OnceLock::new();
+    let fp = mat_match_fingerprint(kind, params, material, project);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&fp)
+    {
+        return hit.clone();
+    }
+    let res = if let Some(id) = material {
+        materials::find_material(&project.materials, id).filter(|m| params_match(m, kind, params, project)).map(|m| m.name)
+    } else {
+        project.materials.iter().chain(library().iter()).find(|m| params_match(m, kind, params, project)).map(|m| m.name.clone())
+    };
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 2048 {
+            map.clear();
+        }
+        map.insert(fp, res.clone());
+    }
+    res
 }
 
 /// Material dropdown of the attribute editor for components with material fields: lists the model's materials and
@@ -1395,11 +1539,12 @@ pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut 
     }
     let mut changed = false;
     let cur = current_material_name(&comp.kind, &comp.params, &comp.material, project);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Material").small().strong()).on_hover_text("Fills the physical attributes of this component from a material of the model or a built-in preset (at 293.15 K). The material is recognized again while the attributes still match it.");
         let mut chosen: Option<MaterialDef> = None;
         let mut new_mat = false;
-        egui::ComboBox::from_id_salt(("e1_mat_combo", id)).selected_text(cur.clone().unwrap_or_else(|| "Select material…".into())).width(190.0).show_ui(ui, |ui| {
+        let w = (ui.available_width() - 56.0).clamp(90.0, 190.0);
+        egui::ComboBox::from_id_salt(("e1_mat_combo", id)).selected_text(cur.clone().unwrap_or_else(|| "Select material…".into())).width(w).show_ui(ui, |ui| {
             chosen = material_menu(ui, &project.materials);
             ui.separator();
             if ui.button("New material…").on_hover_text("Create a user material and open the Materials editor").clicked() {
@@ -1566,6 +1711,17 @@ fn material_from_component(comp: &Component, project: &Project) -> MaterialDef {
     m
 }
 
+/// Physical bounds `(lo, hi)` for material-related parameters edited in the Assignments tab.
+fn material_param_bounds(key: &str) -> (f64, f64) {
+    match key {
+        "density" | "rho" | "E" | "young" | "Ex" | "Ey" | "Gxy" | "Gxz" | "Gyz" | "cp" | "kappa" | "mu_rec" => (1e-12, f64::INFINITY),
+        "nu" | "nuxy" => (-0.999, 0.4999),
+        "emissivity" | "restitution" => (0.0, 1.0),
+        "k" | "eps" | "sigma" | "yield" | "sy" | "sigma_inf" | "hardening_slope" | "h_iso" | "h_kin" | "damping" | "beta" | "ray_alpha" | "friction" | "rolling_friction" | "spinning_friction" | "ks" | "Br" | "max_stretch" | "viscosity" => (0.0, f64::INFINITY),
+        _ => (f64::NEG_INFINITY, f64::INFINITY),
+    }
+}
+
 /// Renders one editable material parameter row on a component assignment. Returns true when modified.
 fn edit_assignment_param(
     ui: &mut egui::Ui,
@@ -1593,6 +1749,10 @@ fn edit_assignment_param(
     let cur = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
     match &p.kind {
         ParamKind::Num(unit) => {
+            let (lo, hi) = material_param_bounds(p.key);
+            let mut disp_unit = comp.units.get(p.key).cloned().unwrap_or_default();
+            let (a, b) = props::display_affine(unit, &disp_unit);
+            let shown_u = props::shown_unit(unit, &disp_unit);
             ui.horizontal(|ui| match cur {
                 Value::Param(mut expr) => {
                     if ui.add(egui::TextEdit::singleline(&mut expr).desired_width(130.0).hint_text("parameter name")).changed() {
@@ -1609,7 +1769,7 @@ fn edit_assignment_param(
                     }
                 }
                 Value::Num(mut v) => {
-                    if sci(ui, &mut v) {
+                    if numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u).changed() {
                         comp.params.insert(p.key.to_string(), Value::Num(v));
                         changed = true;
                     }
@@ -1623,7 +1783,7 @@ fn edit_assignment_param(
                         Value::Num(d) => *d,
                         _ => 0.0,
                     };
-                    if sci(ui, &mut v) {
+                    if numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u).changed() {
                         comp.params.insert(p.key.to_string(), Value::Num(v));
                         changed = true;
                     }
@@ -1631,7 +1791,14 @@ fn edit_assignment_param(
             });
             ui.horizontal(|ui| {
                 if !unit.is_empty() && *unit != "-" {
-                    ui.label(RichText::new(*unit).small().weak());
+                    if props::unit_selector(ui, ("mat_asg_u", comp_id, p.key), unit, &mut disp_unit) {
+                        if disp_unit.is_empty() {
+                            comp.units.remove(p.key);
+                        } else {
+                            comp.units.insert(p.key.to_string(), disp_unit);
+                        }
+                        changed = true;
+                    }
                 }
                 if let Some(note) = inactive_note {
                     ui.label(RichText::new("(inactive)").small().weak()).on_hover_text(note);
@@ -1646,7 +1813,7 @@ fn edit_assignment_param(
                     _ => 0,
                 },
             };
-            if ui.add(egui::DragValue::new(&mut v).speed(1.0)).changed() {
+            if numfield::bounded_drag(ui, &mut v, i64::MIN as f64, i64::MAX as f64, |dv| dv.speed(1.0)).changed() {
                 comp.params.insert(p.key.to_string(), Value::Int(v));
                 changed = true;
             }
@@ -1843,7 +2010,7 @@ fn assignment_detail(
             project.materials.push(m);
             project.components[idx].material = Some(new_id);
             st.sel = Sel::User(project.materials.len() - 1);
-            st.status = format!("Saved '{new_name}' to My materials from '{comp_name}'");
+            st.set_ok(format!("Saved '{new_name}' to My materials from '{comp_name}'"));
             changed = true;
         }
         let other_sel: Vec<u32> = st.asg_sel.iter().copied().filter(|&id| id != comp_id).collect();
@@ -1877,7 +2044,7 @@ fn assignment_detail(
                 }
             }
             if n_updated > 0 {
-                st.status = format!("Copied custom material properties to {n_updated} component(s)");
+                st.set_ok(format!("Copied custom material properties to {n_updated} component(s)"));
                 changed = true;
             }
         }
@@ -1954,10 +2121,10 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
     let mut apply: Option<MaterialDef> = None;
     let mut row_apply: Option<(u32, MaterialDef)> = None;
 
-    egui::Panel::left("mat_ed_asg_list").default_size(510.0).resizable(true).show(ui, |ui| {
+    egui::Panel::left("mat_ed_asg_list").default_size(450.0).min_size(240.0).resizable(true).show(ui, |ui| {
         ui.label(RichText::new("Components with material fields. Select a component to edit its properties directly, or assign a library material.").small().weak());
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.asg_filter).hint_text("filter components…").desired_width(170.0));
+            viewkit::search_box(ui, ui.scope_id().with("mat_ed_asg_filter"), &mut st.asg_filter, "Filter components…", None);
             if ui.button("Select all shown").clicked() {
                 for r in &shown {
                     if !st.asg_sel.contains(&r.id) {
@@ -1986,7 +2153,7 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().id_salt("mat_ed_asg_scroll").show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("mat_ed_asg_scroll").show(ui, |ui| {
             if shown.is_empty() {
                 ui.label(RichText::new("No component with material fields on the map (solid bodies, FE parts, thermal masses and conductions, magnetic cores and magnets, dielectric regions …).").small().weak());
             }
@@ -2055,7 +2222,7 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
                 c.material = Some(m.id.clone());
             }
         }
-        st.status = format!("Assigned material to {n} component(s)");
+        st.set_ok(format!("Assigned material to {n} component(s)"));
         changed = true;
     }
     changed

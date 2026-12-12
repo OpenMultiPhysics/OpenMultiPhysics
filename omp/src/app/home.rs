@@ -2,11 +2,12 @@
 //! pages: Start (new / open, the latest models, featured examples), Recent (every recent model)
 //! and Examples (the example library: physics and problem type filters, list and details).
 
+use super::comp_library::{CompType, Entry as CompEntry, index as comp_index};
 use super::icons::{self, Icon, ui as ic};
 use super::titlebar::paint_logo;
-use super::{ExampleBrowser, OmpApp, draw_sketch, spawn_thumbs, theme};
+use super::{ExampleBrowser, OmpApp, draw_sketch, spawn_thumbs, theme, viewkit};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use omp::library::{self, Cat, CompDef, Dim, Physics};
+use omp::library::{self, Cat, Dim, Domain, Physics};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -194,9 +195,9 @@ impl OmpApp {
         // new / open
         section(ui, "New", None);
         let cards: [(Icon, &str, String, Go); 4] = [
-            (ic::PLUS, "New model", "Empty model · opens on the model map".into(), Go::New),
+            (ic::PLUS, "New model", "Empty model on the model map".into(), Go::New),
             (ic::FOLDER_OPEN, "Open…", ".json model or .ompr with results".into(), Go::Open),
-            (ic::LIBRARY, "Example library", format!("{} examples by physics and problem type", demos.len()), Go::Tab(HomeTab::Examples)),
+            (ic::LIBRARY, "Example library", format!("{} examples by physics & domain", demos.len()), Go::Tab(HomeTab::Examples)),
             (ic::ASSISTANT, "Assistant", "Build and run a model by chatting".into(), Go::Assistant),
         ];
         let gap = 14.0;
@@ -264,16 +265,13 @@ impl OmpApp {
         ui.set_max_width(w);
         page_title(ui, "Recent", "Models you opened or saved, newest first. Models open in a tab are marked “Open now”.");
         let missing = self.recent.iter().filter(|p| !p.exists()).count();
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.recent_filter).hint_text("filter by name or folder…").desired_width(280.0));
-            if !self.recent_filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the filter").clicked() {
-                self.recent_filter.clear();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if missing > 0 && ui.button(format!("Forget {missing} missing")).on_hover_text("Remove the models whose files no longer exist from the list").clicked() {
-                    *go = Some(Go::ForgetMissing);
-                }
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), 24.0), |ui| {
+                viewkit::search_box(ui, egui::Id::unique("recent_search"), &mut self.recent_filter, "Filter by name or folder…", None);
             });
+            if missing > 0 && ui.button(format!("Forget {missing} missing")).on_hover_text("Remove the models whose files no longer exist from the list").clicked() {
+                *go = Some(Go::ForgetMissing);
+            }
         });
         ui.add_space(12.0);
         let f = self.recent_filter.trim().to_lowercase();
@@ -334,22 +332,34 @@ impl OmpApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut load = None;
-        let accent = theme::accent(ui.visuals().dark_mode);
-        // title and search
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
-                ui.label(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0));
+        let dark = ui.visuals().dark_mode;
+        let accent = theme::accent(dark);
+        // title and search (responsive: stacks below on narrow windows so subtitle and search never collide)
+        let narrow_hdr = ui.available_width() < 780.0;
+        if narrow_hdr {
+            ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
+            ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0)).wrap());
+            ui.add_space(theme::SP_SM);
+            ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), 24.0), |ui| {
+                viewkit::search_box(ui, egui::Id::unique("examples_search"), &mut self.examples.filter, "Search examples…", None);
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.examples.filter.is_empty() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Clear the search").clicked() {
-                    self.examples.filter.clear();
-                }
-                // fixed id: the clear button before it appears once there is text, which would shift an automatic id and drop the focus
-                ui.add(egui::TextEdit::singleline(&mut self.examples.filter).id(egui::Id::unique("examples_search")).hint_text("search examples…").desired_width(260.0));
-                icons::show(ui, ic::SEARCH, 16.0, ui.visuals().weak_text_color());
+        } else {
+            ui.horizontal(|ui| {
+                let search_w = 280.0;
+                let title_w = (ui.available_width() - search_w - 16.0).max(200.0);
+                ui.allocate_ui(vec2(title_w, 56.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
+                        ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0)).wrap());
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui(vec2(search_w, 24.0), |ui| {
+                        viewkit::search_box(ui, egui::Id::unique("examples_search"), &mut self.examples.filter, "Search examples…", None);
+                    });
+                });
             });
-        });
+        }
         ui.add_space(14.0);
         let searching = !self.examples.filter.trim().is_empty();
         // tier 1: physics groups (an example belongs to every physics it simulates)
@@ -572,13 +582,23 @@ impl OmpApp {
                         });
                     }
                     ui.add_space(10.0);
-                    let b = egui::Button::new((icons::atom_colored(ic::FOLDER_OPEN, 16.0, Color32::WHITE), RichText::new("Open example").strong().color(Color32::WHITE))).fill(accent).min_size(vec2(160.0, 34.0)).corner_radius(6);
-                    if ui.add(b).on_hover_text("Open the example in a new tab").clicked() {
+                    let open_bg = theme::solid_accent_bg(dark);
+                    let open_ink = theme::on_solid(open_bg);
+                    let open_clicked = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = vec2(16.0, 8.0);
+                            let b = egui::Button::new((icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink), RichText::new("Open example").strong().color(open_ink)))
+                                .fill(open_bg)
+                                .corner_radius(6);
+                            ui.add(b).on_hover_text("Open the example in a new tab").clicked()
+                        })
+                        .inner;
+                    if open_clicked {
                         load = Some(sel);
                     }
                     ui.add_space(10.0);
                     if !d.chrono.is_empty() {
-                        ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(Color32::from_rgb(120, 200, 255)));
+                        ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(theme::info(dark)));
                         ui.add_space(4.0);
                     }
                     // description: markdown, links go to the documentation (picked up by the app each frame)
@@ -647,40 +667,30 @@ impl OmpApp {
         let (btn, _) = menu.ui(ui, |ui| {
             ui.set_min_width(370.0);
             ui.set_max_width(440.0);
-            // row 1: search input + clear selection
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                icons::show(ui, ic::SEARCH, 14.0, ui.visuals().weak_text_color());
-                ui.add(
-                    egui::TextEdit::singleline(comp_search)
-                        .id(egui::Id::unique("ex_comp_search"))
-                        .hint_text("Search components…")
-                        .desired_width(210.0),
-                );
-                if !comp_search.is_empty()
-                    && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).small()).on_hover_text("Clear search").clicked()
-                {
-                    comp_search.clear();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!selected.is_empty(), egui::Button::new("Clear").small())
-                        .on_hover_text("Clear all selected components")
-                        .clicked()
-                    {
-                        selected.clear();
-                    }
-                });
-            });
-            // row 2: tree arrangement toggle (exact mirror of model builder) + Match: Any | All
+            // row 1: standardized search input + clear selection
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let sw = (ui.available_width() - 56.0).max(160.0);
+                ui.allocate_ui(vec2(sw, 24.0), |ui| {
+                    viewkit::search_box(ui, egui::Id::unique("ex_comp_search"), comp_search, "Search components…", None);
+                });
+                if ui
+                    .add_enabled(!selected.is_empty(), egui::Button::new("Clear").small())
+                    .on_hover_text("Clear all selected components")
+                    .clicked()
+                {
+                    selected.clear();
+                }
+            });
+            // row 2: tree arrangement toggle (exact mirror of model builder) + Match: Any | All
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (tree_lbl, tree_tip) = if *by_dim_tree {
-                    ("⇄ Tree: dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
+                    ("Tree: Dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
                 } else {
-                    ("⇄ Tree: physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
+                    ("Tree: Physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
                 };
-                if ui.small_button(tree_lbl).on_hover_text(tree_tip).clicked() {
+                if ui.add(icons::button(ic::FILTER, tree_lbl)).on_hover_text(tree_tip).clicked() {
                     *by_dim_tree = !*by_dim_tree;
                 }
                 ui.separator();
@@ -721,9 +731,9 @@ impl OmpApp {
                         let bit = 1u8 << i;
                         let on = *comp_dims & bit != 0;
                         let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
-                        let c = dim.color();
+                        let col = theme::dim_color(dim, dark);
                         if ui
-                            .selectable_label(on, RichText::new(dim.short()).color(Color32::from_rgb(c[0], c[1], c[2])).strong())
+                            .selectable_label(on, RichText::new(dim.short()).color(col).strong())
                             .on_hover_text(format!("{}: {n} components; click to toggle", dim.name()))
                             .clicked()
                         {
@@ -816,8 +826,7 @@ impl OmpApp {
                         }
                         any_shown = true;
                         let desc_keys: Vec<String> = of_dim.iter().map(|e| e.def.kind.to_string()).collect();
-                        let c = dim.color();
-                        let col = Color32::from_rgb(c[0], c[1], c[2]);
+                        let col = theme::dim_color(dim, dark);
                         comp_tree_branch(
                             ui,
                             egui::Id::unique(("ex_comp_branch_dim", dim)),
@@ -862,7 +871,7 @@ impl OmpApp {
                 let veh: Vec<&CompEntry> = idx.iter().filter(|e| e.def.cat == Cat::Vehicle && matches_entry(e)).collect();
                 if !veh.is_empty() {
                     any_shown = true;
-                    let vcol = Color32::from_rgb(110, 200, 140);
+                    let vcol = theme::domain_color(Domain::Vehicle, dark);
                     let desc_keys: Vec<String> = veh.iter().map(|e| e.def.kind.to_string()).collect();
                     comp_tree_branch(
                         ui,
@@ -1224,97 +1233,6 @@ pub(super) fn demo_component_index_prefetch() {
     });
 }
 
-/// Role of a component in a model (third level of the component selector tree; mirrors `comp_library.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CompType {
-    Body,
-    Device,
-    Connection,
-    Source,
-    Boundary,
-    Control,
-    Sensor,
-    Analysis,
-}
-
-impl CompType {
-    const ALL: [CompType; 8] = [
-        CompType::Body,
-        CompType::Device,
-        CompType::Connection,
-        CompType::Source,
-        CompType::Boundary,
-        CompType::Control,
-        CompType::Sensor,
-        CompType::Analysis,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            CompType::Body => "Bodies",
-            CompType::Device => "Elements & devices",
-            CompType::Connection => "Connections",
-            CompType::Source => "Sources",
-            CompType::Boundary => "Boundary conditions & loads",
-            CompType::Control => "Controllers",
-            CompType::Sensor => "Probes & sensors",
-            CompType::Analysis => "Analysis & setup",
-        }
-    }
-}
-
-fn comp_type(d: &CompDef) -> CompType {
-    let k = d.kind;
-    if omp::control::is_control(k) {
-        return CompType::Control;
-    }
-    if k.contains("probe") || k.ends_with("_mic") || k.contains("sensor") || k.contains("meter") || k.contains("scope") || k.ends_with("_metrics") {
-        return CompType::Sensor;
-    }
-    match d.cat {
-        Cat::Analysis => return CompType::Analysis,
-        Cat::Boundary => return CompType::Boundary,
-        Cat::Connection => return CompType::Connection,
-        Cat::Rigid | Cat::Flexible => return CompType::Body,
-        _ => {}
-    }
-    if k.ends_with("_bc") || k.contains("ambient") || k.contains("inlet") || k.contains("outlet") || k.ends_with("ground") || k.contains("support") {
-        CompType::Boundary
-    } else if k.contains("source") || k.contains("supply") {
-        CompType::Source
-    } else if k.contains("setup") || k.contains("study") || k.ends_with("_domain") {
-        CompType::Analysis
-    } else if k.contains("joint") || k.ends_with("_link") || k.contains("coupl") {
-        CompType::Connection
-    } else {
-        CompType::Device
-    }
-}
-
-struct CompEntry {
-    def: &'static CompDef,
-    phys: Vec<Physics>,
-    ty: CompType,
-    hay: String,
-}
-
-fn comp_index() -> &'static [CompEntry] {
-    static IDX: OnceLock<Vec<CompEntry>> = OnceLock::new();
-    IDX.get_or_init(|| {
-        let mut v: Vec<CompEntry> = library::library()
-            .iter()
-            .map(|d| CompEntry {
-                def: d,
-                phys: d.physics(),
-                ty: comp_type(d),
-                hay: format!("{} {} {} {}", d.name, d.kind, d.physics_ref(), d.description).to_lowercase(),
-            })
-            .collect();
-        v.sort_by_key(|e| e.def.name.to_lowercase());
-        v
-    })
-}
-
 /// Tri-state checkbox status of a parent node in the component filter tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckState {
@@ -1624,15 +1542,19 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
     let pnt = ui.painter();
     pnt.rect(tile, 7.0, theme::card_fill(dark, true), Stroke::new(1.0, theme::card_stroke(dark)), StrokeKind::Inside);
     icons::paint(pnt, tile.shrink(9.0), if ompr { ic::CHART } else { ic::MAP }, if exists { accent } else { weak });
-    // columns: name | folder | modified | kind
+    // columns: name | folder (when wide enough) | modified | kind (truncated cleanly so columns never overlap)
     let right = rect.right() - if forget { 40.0 } else { 12.0 };
-    let kind_w = 150.0;
-    let date_w = 120.0;
     let x_name = tile.right() + 14.0;
-    let avail = (right - x_name - kind_w - date_w).max(120.0);
-    let name_w = (avail * 0.36).clamp(120.0, 300.0);
+    let total_avail = (right - x_name).max(120.0);
+    let show_kind = total_avail >= 360.0;
+    let show_date = total_avail >= 250.0;
+    let kind_w = if show_kind { 132.0 } else { 0.0 };
+    let date_w = if show_date { 104.0 } else { 0.0 };
+    let left_avail = (total_avail - kind_w - date_w).max(90.0);
+    let show_dir = left_avail >= 240.0;
+    let name_w = if show_dir { (left_avail * 0.42).clamp(110.0, 280.0) } else { (left_avail - 8.0).max(80.0) };
     let x_dir = x_name + name_w + 12.0;
-    let dir_w = (right - kind_w - date_w - x_dir - 12.0).max(0.0);
+    let dir_w = if show_dir { (right - kind_w - date_w - x_dir - 12.0).max(0.0) } else { 0.0 };
     let x_date = right - kind_w - date_w;
     let x_kind = right - kind_w;
     let cy = rect.center().y;
@@ -1644,17 +1566,23 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
         let g = one_line(ui, &dir, FontId::monospace(12.5), weak, dir_w);
         pnt.galley(pos2(x_dir, cy - g.size().y * 0.5), g, Color32::PLACEHOLDER);
     }
-    let (date, dcol) = if !exists {
-        ("file not found".to_string(), theme::warn(dark))
-    } else if open_now {
-        ("Open now".to_string(), accent)
-    } else {
-        (std::fs::metadata(p).and_then(|m| m.modified()).map(when).unwrap_or_default(), v.text_color())
-    };
-    pnt.text(pos2(x_date, cy), Align2::LEFT_CENTER, date, FontId::proportional(13.0), dcol);
-    let (kind, kcol) = if ompr { ("Model + results", Color32::from_rgb(110, 190, 130)) } else { ("Model", accent) };
-    pnt.circle_filled(pos2(x_kind + 4.0, cy), 3.5, kcol);
-    pnt.text(pos2(x_kind + 14.0, cy), Align2::LEFT_CENTER, kind, FontId::proportional(13.0), v.text_color());
+    if show_date {
+        let (date, dcol) = if !exists {
+            ("File not found".to_string(), theme::warn(dark))
+        } else if open_now {
+            ("Open now".to_string(), accent)
+        } else {
+            (std::fs::metadata(p).and_then(|m| m.modified()).map(when).unwrap_or_default(), v.text_color())
+        };
+        let dg = one_line(ui, &date, FontId::proportional(13.0), dcol, (date_w - 8.0).max(40.0));
+        pnt.galley(pos2(x_date, cy - dg.size().y * 0.5), dg, Color32::PLACEHOLDER);
+    }
+    if show_kind {
+        let (kind, kcol) = if ompr { ("Model + results", theme::success(dark)) } else { ("Model", accent) };
+        pnt.circle_filled(pos2(x_kind + 4.0, cy), 3.5, kcol);
+        let kg = one_line(ui, kind, FontId::proportional(13.0), v.text_color(), (kind_w - 18.0).max(40.0));
+        pnt.galley(pos2(x_kind + 14.0, cy - kg.size().y * 0.5), kg, Color32::PLACEHOLDER);
+    }
     let clicked = resp.clicked() && !forgot;
     if exists {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(p.display().to_string());

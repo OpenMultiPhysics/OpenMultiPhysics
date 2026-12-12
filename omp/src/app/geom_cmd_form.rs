@@ -7,7 +7,9 @@
 //! length number lists (one drag value per component). Anything it does not understand is edited
 //! as a JSON snippet. Optional parameters are included only when their box is ticked.
 
-use eframe::egui::{self, RichText};
+use super::numfield;
+use super::theme;
+use eframe::egui::{self, RichText, Stroke};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,6 +165,91 @@ fn unit_suffix(key: &str, desc: &str) -> &'static str {
     }
 }
 
+fn num_bounds(prop: &Value, int: bool) -> (f64, f64) {
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    if let Some(m) = prop.get("minimum").and_then(|v| v.as_f64()) {
+        lo = lo.max(m);
+    }
+    if let Some(m) = prop.get("exclusiveMinimum").and_then(|v| v.as_f64()) {
+        let eps = if int { 1.0 } else { (m.abs() * 1e-9).max(1e-9) };
+        lo = lo.max(if int { m.floor() + eps } else { m + eps });
+    }
+    if let Some(m) = prop.get("maximum").and_then(|v| v.as_f64()) {
+        hi = hi.min(m);
+    }
+    if let Some(m) = prop.get("exclusiveMaximum").and_then(|v| v.as_f64()) {
+        let eps = if int { 1.0 } else { (m.abs() * 1e-9).max(1e-9) };
+        hi = hi.min(if int { m.ceil() - eps } else { m - eps });
+    }
+    if lo > hi {
+        (lo, lo)
+    } else {
+        (lo, hi)
+    }
+}
+
+fn flatten_definition(prefix: &str, obj: &Map<String, Value>, props: &mut Map<String, Value>, vals: &mut Map<String, Value>, req: &mut Vec<Value>) {
+    for (k, v) in obj {
+        let full = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        match v {
+            Value::Object(sub) if !sub.is_empty() && sub.values().all(|sv| !sv.is_object() || sv.as_object().is_some_and(|m| m.len() <= 6)) => {
+                // Flatten simple nested parameter objects into dotted keys (`extent.distance`) for `timeline.edit`.
+                flatten_definition(&full, sub, props, vals, req);
+            }
+            Value::Bool(_) => {
+                props.insert(full.clone(), serde_json::json!({ "type": "boolean" }));
+                vals.insert(full.clone(), v.clone());
+                req.push(Value::String(full));
+            }
+            Value::Number(n) => {
+                let is_int = n.is_i64() || n.is_u64();
+                let mut p = Map::new();
+                p.insert("type".into(), Value::String(if is_int { "integer" } else { "number" }.into()));
+                let low = full.to_ascii_lowercase();
+                if low.contains("radius") || low.contains("diameter") || low.contains("thickness") || low.contains("length") || low.contains("width") || low.contains("height") || low.contains("distance") {
+                    p.insert("description".into(), Value::String("Value in mm".into()));
+                } else if low.contains("angle") || low.contains("taper") || low.contains("draft") {
+                    p.insert("description".into(), Value::String("Angle in degrees".into()));
+                }
+                props.insert(full.clone(), Value::Object(p));
+                vals.insert(full.clone(), v.clone());
+                req.push(Value::String(full));
+            }
+            Value::String(_) => {
+                props.insert(full.clone(), serde_json::json!({ "type": "string" }));
+                vals.insert(full.clone(), v.clone());
+                req.push(Value::String(full));
+            }
+            Value::Array(arr) => {
+                if !arr.is_empty() && arr.len() <= 4 && arr.iter().all(|x| x.is_number()) {
+                    props.insert(
+                        full.clone(),
+                        serde_json::json!({
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": arr.len(),
+                            "maxItems": arr.len(),
+                        }),
+                    );
+                } else if arr.iter().all(|x| x.is_string()) {
+                    props.insert(full.clone(), serde_json::json!({ "type": "array", "items": { "type": "string" } }));
+                } else {
+                    props.insert(full.clone(), serde_json::json!({}));
+                }
+                vals.insert(full.clone(), v.clone());
+                req.push(Value::String(full));
+            }
+            Value::Null => {}
+            Value::Object(_) => {
+                props.insert(full.clone(), serde_json::json!({}));
+                vals.insert(full.clone(), v.clone());
+                req.push(Value::String(full));
+            }
+        }
+    }
+}
+
 impl CmdForm {
     /// Rebuilds the form for `cmd`: required parameters start included with defaults, and `seed`
     /// (the selection's parameters) pre-fills what it names.
@@ -190,6 +277,28 @@ impl CmdForm {
             }
         }
         self.schema = schema;
+    }
+
+    /// Rebuilds the form from a feature's inspected `definition` JSON object (flattening nested
+    /// fields into dotted keys compatible with `timeline.edit`'s `set` map).
+    pub fn reset_from_definition(&mut self, cmd: &str, def: &Value) {
+        self.cmd = cmd.to_string();
+        self.vals = Map::new();
+        self.raw.clear();
+        let Some(obj) = def.as_object() else {
+            self.schema = None;
+            return;
+        };
+        let mut props = Map::new();
+        let mut vals = Map::new();
+        let mut req = Vec::new();
+        flatten_definition("", obj, &mut props, &mut vals, &mut req);
+        self.vals = vals;
+        self.schema = Some(serde_json::json!({
+            "type": "object",
+            "properties": Value::Object(props),
+            "required": Value::Array(req),
+        }));
     }
 
     /// The parameters to run the command with.
@@ -241,31 +350,33 @@ impl CmdForm {
                     l.on_hover_text(desc);
                 }
                 if on {
-                    changed |= self.editor(ui, key, &kind, prop, desc, ctx);
+                    changed |= self.editor(ui, root, key, &kind, prop, desc, ctx);
                 }
             });
         }
         changed
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui, key: &str, kind: &Kind, prop: &Value, desc: &str, ctx: &FormCtx) -> bool {
+    fn editor(&mut self, ui: &mut egui::Ui, root: &Value, key: &str, kind: &Kind, prop: &Value, desc: &str, ctx: &FormCtx) -> bool {
         let mut changed = false;
         let suffix = unit_suffix(key, desc);
         match kind {
             Kind::Num { int } => {
                 let mut x = self.vals.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let mut dv = egui::DragValue::new(&mut x).speed(if *int { 0.1 } else { 0.5 });
-                if !suffix.is_empty() {
-                    dv = dv.suffix(suffix);
-                }
-                if let Some(min) = prop.get("minimum").and_then(|m| m.as_f64()) {
-                    dv = dv.range(min..=f64::MAX);
-                }
-                if *int {
-                    dv = dv.max_decimals(0);
-                }
-                if ui.add(dv).changed() {
-                    let v = if *int { Value::from(x.round() as i64) } else { Value::from(x) };
+                let (lo, hi) = num_bounds(prop, *int);
+                let is_int = *int;
+                let resp = numfield::bounded_drag(ui, &mut x, lo, hi, |mut dv| {
+                    dv = dv.speed(if is_int { 0.1 } else { 0.5 });
+                    if !suffix.is_empty() {
+                        dv = dv.suffix(suffix);
+                    }
+                    if is_int {
+                        dv = dv.max_decimals(0);
+                    }
+                    dv
+                });
+                if resp.changed() {
+                    let v = if is_int { Value::from(x.round() as i64) } else { Value::from(x) };
                     self.vals.insert(key.to_string(), v);
                     changed = true;
                 }
@@ -279,7 +390,7 @@ impl CmdForm {
             }
             Kind::Enum(names) => {
                 let cur = self.vals.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt(("cmd_form_enum", key)).selected_text(cur.clone()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("cmd_form_enum", self.cmd.as_str(), key)).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for n in names {
                         if ui.selectable_label(*n == cur, n).clicked() {
                             self.vals.insert(key.to_string(), Value::String(n.clone()));
@@ -291,13 +402,22 @@ impl CmdForm {
             Kind::NumList(n) => {
                 let mut arr: Vec<f64> = self.vals.get(key).and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
                 arr.resize(*n, 0.0);
+                let item_prop = prop.get("items").map(|i| deref(root, i));
+                let item_int = item_prop.and_then(|i| i.get("type")).and_then(|t| t.as_str()) == Some("integer");
+                let (lo, hi) = item_prop.map(|ip| num_bounds(ip, item_int)).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
                 let mut any = false;
                 for x in arr.iter_mut() {
-                    let mut dv = egui::DragValue::new(x).speed(0.5);
-                    if !suffix.is_empty() {
-                        dv = dv.suffix(suffix);
-                    }
-                    any |= ui.add(dv).changed();
+                    let resp = numfield::bounded_drag(ui, x, lo, hi, |mut dv| {
+                        dv = dv.speed(0.5);
+                        if !suffix.is_empty() {
+                            dv = dv.suffix(suffix);
+                        }
+                        if item_int {
+                            dv = dv.max_decimals(0);
+                        }
+                        dv
+                    });
+                    any |= resp.changed();
                 }
                 if any {
                     self.vals.insert(key.to_string(), Value::Array(arr.into_iter().map(Value::from).collect()));
@@ -328,7 +448,7 @@ impl CmdForm {
                         }
                     } else {
                         let cur = self.vals.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        egui::ComboBox::from_id_salt(("cmd_form_pick", key)).selected_text(cur.clone()).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("cmd_form_pick", self.cmd.as_str(), key)).selected_text(cur.clone()).show_ui(ui, |ui| {
                             for o in opts {
                                 if ui.selectable_label(*o == cur, o).clicked() {
                                     self.vals.insert(key.to_string(), Value::String(o.clone()));
@@ -356,11 +476,21 @@ impl CmdForm {
     fn json_editor(&mut self, ui: &mut egui::Ui, key: &str) -> bool {
         let initial = self.vals.get(key).map(|v| v.to_string()).unwrap_or_default();
         let buf = self.raw.entry(key.to_string()).or_insert(initial);
+        let dark = ui.visuals().dark_mode;
         let r = ui.add(egui::TextEdit::singleline(buf).hint_text("JSON").desired_width(140.0));
-        if r.changed() {
-            if let Ok(v) = serde_json::from_str::<Value>(buf) {
-                self.vals.insert(key.to_string(), v);
-                return true;
+        match serde_json::from_str::<Value>(buf) {
+            Ok(v) => {
+                if r.changed() {
+                    self.vals.insert(key.to_string(), v);
+                    return true;
+                }
+            }
+            Err(e) => {
+                let err_col = theme::error(dark);
+                ui.painter().rect_stroke(r.rect.expand(1.0), 3.0, Stroke::new(1.5, err_col), egui::StrokeKind::Outside);
+                let msg = format!("Invalid JSON: {e}");
+                r.on_hover_text(&msg);
+                ui.label(RichText::new("!").strong().color(err_col)).on_hover_text(msg);
             }
         }
         false

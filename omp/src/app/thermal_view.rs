@@ -12,8 +12,9 @@
 //! value table and bars, and the base state of modal / frequency studies the same. Hovering a graph or a
 //! part lists the values at the pointer.
 
-use super::icons::{self, views};
-use super::viewkit::{self, along, arrow, fmt2, fmt_unit, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, QSel, Qty, StatRow, Trace, UnitSel};
+use super::icons::{self, ui as ui_icons, views};
+use super::theme as app_theme;
+use super::viewkit::{self, along, arrow, fmt2, fmt_unit, mix, poly_dist, poly_len, rot, theme, tip, Cam, ColorScaleCfg, QSel, Qty, StatRow, Trace, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use egui_plot::{Line, LineStyle, PlotPoints, Points};
 use omp::run::{CaseResult, Curve, CurveDomain};
@@ -55,6 +56,7 @@ pub struct ThermView {
     pub tab: ThermTab,
     ring_idx: usize,
     cycle_idx: usize,
+    scale: ColorScaleCfg,
     cam: Cam,
     cache: Option<Cache>,
     /// moving dots of every component: phase [gaps]
@@ -74,6 +76,7 @@ impl Default for ThermView {
             tab: ThermTab::Schematic,
             ring_idx: 0,
             cycle_idx: 0,
+            scale: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
             cam: Cam::default(),
             cache: None,
             phase: vec![],
@@ -168,8 +171,11 @@ fn cm(t: f32) -> Color32 {
 }
 
 fn ink(bg: Color32) -> Color32 {
-    let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
-    if l > 135.0 { Color32::from_gray(20) } else { Color32::from_gray(245) }
+    app_theme::contrast_ink(bg)
+}
+
+fn heat_arrow_col(dark: bool) -> Color32 {
+    app_theme::domain_color(omp::library::Domain::Heat, dark)
 }
 
 impl ThermView {
@@ -283,13 +289,6 @@ impl ThermView {
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let has_therm = r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && !t.temp.is_empty());
         let refrig = has_refrig(r);
-        if refrig && has_therm {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ThermTab::Schematic, "Schematic");
-                ui.selectable_value(&mut self.tab, ThermTab::Cycle, "Refrigeration Cycle");
-            });
-            ui.separator();
-        }
         if refrig && (!has_therm || self.tab == ThermTab::Cycle) {
             let loops = refrig_loop_names(r);
             if !loops.is_empty() {
@@ -311,9 +310,17 @@ impl ThermView {
         }
         let Some(tv) = &r.therm else { return };
         if !refrig || self.tab == ThermTab::Schematic {
-            ui.label(RichText::new("Display").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Display").strong());
+                icons::tool_button(
+                    ui,
+                    ui_icons::HELP,
+                    14.0,
+                    "Colors show temperature (click the colorbar to change colormap, per-frame/run-wide range, manual bounds or log scale).\nDots move along coolant pipes in the flow direction; arrows show heat flow (width ∝ √|Q|).\nClick a component and tick quantities to plot; drag to pan, scroll to zoom.",
+                );
+            });
             ui.checkbox(&mut self.flows, "coolant flow animation").on_hover_text("Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
-            ui.checkbox(&mut self.heat, "heat flow arrows").on_hover_text("Orange arrows on heat transfer paths, width ∝ √|Q|");
+            ui.checkbox(&mut self.heat, "heat flow arrows").on_hover_text("Arrows on heat transfer paths, width ∝ √|Q|");
             ui.checkbox(&mut self.labels, "labels");
             ui.checkbox(&mut self.values, "values").on_hover_text("Temperature, flow rate and heat flow next to the parts");
             ui.checkbox(&mut self.panel, "graphs").on_hover_text("Temperature profile around the coolant ring and the plots of the checked quantities");
@@ -350,25 +357,22 @@ impl ThermView {
         if let Some(ci) = self.qs.zero_section(ui) {
             self.sel = Some(ci);
         }
-        ui.separator();
-        ui.label(
-            RichText::new(
-                "Colors show the temperature (one scale for the whole run). Dots move along the coolant pipes in the direction of the flow, faster for a higher flow rate; orange arrows show the heat flowing through thermal paths. Click a part (or open its node) and tick quantities to plot them, hover the schematic and the graphs for values, drag to pan, scroll to zoom.",
-            )
-            .small()
-            .weak(),
-        );
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let has_therm = r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && !t.temp.is_empty());
         let refrig = has_refrig(r);
         if !has_therm && !refrig {
-            ui.label(RichText::new("No thermal states were stored for this run.").weak());
+            viewkit::empty_state(
+                ui,
+                ui_icons::PHYS_THERMAL,
+                "No thermal states recorded",
+                "Add thermal masses, heat transfer paths, coolant loops or refrigerant components and run the study to inspect temperatures and heat flows.",
+            );
             return;
         }
         if refrig && has_therm {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, ThermTab::Schematic, "Schematic");
                 ui.selectable_value(&mut self.tab, ThermTab::Cycle, "Refrigeration Cycle");
             });
@@ -415,6 +419,51 @@ impl ThermView {
         let ws = UnitSel::get(ui.ctx(), "W");
         let ps = UnitSel::get(ui.ctx(), "Pa");
 
+        // Color scale range in displayed temperature units (global, per-frame, or manual)
+        let (frame_lo_c, frame_hi_c) = if !self.scale.global_range && !self.scale.manual {
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for g in &lay.comps {
+                for p in &g.pins {
+                    if let Some(t) = net_c(tv, k, p.net) {
+                        lo = lo.min(t);
+                        hi = hi.max(t);
+                    }
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                let lo = lo.floor();
+                let hi = hi.ceil().max(lo + 5.0);
+                (lo, hi)
+            } else {
+                (cache.lo, cache.hi)
+            }
+        } else {
+            (cache.lo, cache.hi)
+        };
+        let (auto_lo_u, auto_hi_u) = (ts.v(frame_lo_c as f64) as f32, ts.v(frame_hi_c as f64) as f32);
+        let (lo_u, hi_u) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+            (self.scale.min as f32, self.scale.max as f32)
+        } else {
+            (auto_lo_u, auto_hi_u)
+        };
+        let log_scale = self.scale.log_scale && lo_u > 0.0 && hi_u > 0.0;
+        let scale_cfg = self.scale;
+        let eval_color_u = move |vu: f32| -> Color32 {
+            let t01 = if log_scale {
+                let l0 = lo_u.max(1e-30).log10();
+                let l1 = hi_u.max(lo_u * 1.01).max(1e-30).log10();
+                ((vu.max(1e-30).log10() - l0) / (l1 - l0).max(1e-9)).clamp(0.0, 1.0)
+            } else {
+                ((vu - lo_u) / (hi_u - lo_u).max(1e-9)).clamp(0.0, 1.0)
+            };
+            if scale_cfg.auto_cmap {
+                cm(t01)
+            } else {
+                let c = scale_cfg.cmap.eval(t01 as f64);
+                Color32::from_rgb(c[0], c[1], c[2])
+            }
+        };
+
         let panel_h = if self.panel { (ui.available_height() * 0.36).clamp(170.0, 300.0) } else { 0.0 };
         let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
@@ -422,15 +471,15 @@ impl ThermView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = theme(dark);
         painter.rect_filled(rect, 0.0, bg);
-        self.cam.handle(ui, &resp, lay.lo, lay.hi, 70.0);
+        self.cam.handle(ui, &resp, lay.lo, lay.hi, 100.0);
         let (zoom, pan, origin) = (self.cam.zoom, self.cam.pan, rect.min);
         let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
         let painter = painter.with_clip_rect(rect);
         let pointer = resp.hover_pos();
         let zs = zoom.sqrt();
-        let small = FontId::proportional((9.5 * zs).clamp(8.0, 12.0));
-        let font = FontId::proportional((11.0 * zs).clamp(9.0, 14.0));
-        let col_of = |t: Option<f32>| t.map(|t| cm((t - cache.lo) / (cache.hi - cache.lo))).unwrap_or(wall.gamma_multiply(0.6));
+        let small = FontId::proportional((10.5 * zs).clamp(10.5, 13.0));
+        let font = FontId::proportional((11.5 * zs).clamp(11.0, 15.0));
+        let col_of = |t_c: Option<f32>| t_c.map(|tc_val| eval_color_u(ts.v(tc_val as f64) as f32)).unwrap_or(wall.gamma_multiply(0.6));
         let flow_q = |ci: usize| ch(r, &lay.comps[ci], "flow rate", k).unwrap_or(0.0).max(0.0);
         let mut tips: Vec<(f32, String)> = vec![];
 
@@ -471,7 +520,7 @@ impl ThermView {
             let c = to(g.pos);
             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
             if self.sel == Some(ci) {
-                painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, Color32::from_rgb(255, 210, 60)), StrokeKind::Outside);
+                painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.8, app_theme::iface_active(dark)), StrokeKind::Outside);
             }
             if let Some(p) = pointer
                 && box_.contains(p) {
@@ -492,7 +541,7 @@ impl ThermView {
                 if !t.is_empty() {
                     let gl = painter.layout_no_wrap(t, small.clone(), tc);
                     let rr = Align2::CENTER_BOTTOM.anchor_size(Pos2::new(c.x, box_.top() - 2.0), gl.size());
-                    painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(27, 27, 27, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
+                    painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), app_theme::scrim_fill(dark));
                     painter.galley(rr.min, gl, tc);
                 }
             }
@@ -540,19 +589,49 @@ impl ThermView {
             self.sel = None;
         }
 
-        // ------------------------------------------------------------ header, legends, summary
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, state_title(r, k), FontId::proportional(13.0), tc);
-        painter.text(rect.left_top() + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, summary(r, tv, k, &ts, &qs_u, &ws), FontId::proportional(11.5), tc.gamma_multiply(0.85));
-        let (lo_u, hi_u) = (ts.v(cache.lo as f64) as f32, ts.v(cache.hi as f64) as f32);
-        legend(&painter, rect, &ts.shown, lo_u, hi_u, tc, &move |v| cm(((v - lo_u) / (hi_u - lo_u).max(1e-9)).clamp(0.0, 1.0)));
-        if !rings.is_empty() {
-            let ly = rect.bottom() - 40.0;
-            painter.circle_filled(Pos2::new(rect.left() + 18.0, ly), 3.0, tc);
-            painter.text(Pos2::new(rect.left() + 28.0, ly), Align2::LEFT_CENTER, "coolant flow (speed ∝ flow rate)", FontId::proportional(11.0), tc);
+        // ------------------------------------------------------------ header, interactive legend, summary (with scrim pills)
+        let title_str = state_title(r, k);
+        let sum_str = summary(r, tv, k, &ts, &qs_u, &ws);
+        let max_hdr_w = (rect.width() - 135.0).max(120.0);
+        let g_title = painter.layout(title_str, FontId::proportional(13.0), tc, max_hdr_w);
+        let g_sum = painter.layout(sum_str, FontId::proportional(11.5), tc.gamma_multiply(0.85), max_hdr_w);
+        let hdr_w = g_title.size().x.max(g_sum.size().x);
+        let hdr_h = g_title.size().y + 2.0 + g_sum.size().y;
+        let hdr_pill = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), Vec2::new(hdr_w + 14.0, hdr_h + 10.0));
+        painter.rect_filled(hdr_pill, CornerRadius::same(app_theme::R_MD), app_theme::scrim_fill(dark));
+        painter.rect_stroke(hdr_pill, CornerRadius::same(app_theme::R_MD), Stroke::new(1.0, app_theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0), g_title.clone(), tc);
+        painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0 + g_title.size().y + 2.0), g_sum, tc.gamma_multiply(0.85));
+
+        let leg_title = if log_scale { format!("{} (log)", ts.shown) } else { ts.shown.clone() };
+        viewkit::legend_interactive(
+            ui,
+            &painter,
+            rect,
+            ui.scope_id().with("therm_temp_legend"),
+            &leg_title,
+            lo_u,
+            hi_u,
+            &mut self.scale,
+            &eval_color_u,
+        );
+
+        let g_heat = painter.layout_no_wrap("heat flow (width ∝ √|Q|)".into(), FontId::proportional(app_theme::FONT_MIN), tc);
+        let g_cool = (!rings.is_empty()).then(|| painter.layout_no_wrap("coolant flow (speed ∝ flow rate)".into(), FontId::proportional(app_theme::FONT_MIN), tc));
+        let leg_w = g_heat.size().x.max(g_cool.as_ref().map_or(0.0, |g| g.size().x)) + 34.0;
+        let leg_h = if g_cool.is_some() { 38.0 } else { 22.0 };
+        let leg_pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - leg_h - 8.0), Vec2::new(leg_w, leg_h));
+        painter.rect_filled(leg_pill, CornerRadius::same(app_theme::R_SM), app_theme::scrim_fill(dark));
+        painter.rect_stroke(leg_pill, CornerRadius::same(app_theme::R_SM), Stroke::new(1.0, app_theme::popover_stroke(dark)), StrokeKind::Inside);
+        if let Some(gc) = g_cool {
+            let ly = leg_pill.top() + 10.0;
+            painter.circle_filled(Pos2::new(leg_pill.left() + 14.0, ly), 3.0, tc);
+            painter.galley(Pos2::new(leg_pill.left() + 26.0, ly - gc.size().y * 0.5), gc, tc);
         }
-        let hy = rect.bottom() - 24.0;
-        arrow(&painter, Pos2::new(rect.left() + 11.0, hy), Pos2::new(rect.left() + 25.0, hy), Color32::from_rgb(255, 150, 50), 2.0, 7.0);
-        painter.text(Pos2::new(rect.left() + 30.0, hy), Align2::LEFT_CENTER, "heat flow (width ∝ √|Q|)", FontId::proportional(11.0), tc);
+        let hy = leg_pill.bottom() - 10.0;
+        arrow(&painter, Pos2::new(leg_pill.left() + 7.0, hy), Pos2::new(leg_pill.left() + 21.0, hy), heat_arrow_col(dark), 2.0, 7.0);
+        painter.galley(Pos2::new(leg_pill.left() + 26.0, hy - g_heat.size().y * 0.5), g_heat, tc);
+
         if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
             tip(&painter, rect, p, t, dark);
         }
@@ -567,6 +646,7 @@ impl ThermView {
     fn graph_panel(&mut self, ui: &mut egui::Ui, r: &CaseResult, tv: &ThermViz, k: usize, h: f32) {
         let lay = &tv.layout;
         let cache = self.cache.as_ref().unwrap();
+        let dark = ui.visuals().dark_mode;
         let rings = all_rings(lay);
         if !rings.is_empty() && self.ring_idx >= rings.len() {
             self.ring_idx = 0;
@@ -574,73 +654,92 @@ impl ThermView {
         let cur_ring = rings.get(self.ring_idx).copied().unwrap_or(&[]);
         let ring_nets = ring_nets_for(tv, cur_ring);
         let gap = ui.spacing().item_spacing.x;
-        let w_prof = if ring_nets.len() > 1 { (ui.available_width() * 0.34).clamp(220.0, 520.0) } else { 0.0 };
-        let wd = (ui.available_width() - w_prof - gap * 2.0).max(150.0);
-        let ph = (h - 34.0).max(80.0);
+        let avail_w = ui.available_width();
+        let has_prof = ring_nets.len() > 1;
+        let stacked = has_prof && avail_w < 420.0;
+        let w_prof = if !has_prof {
+            0.0
+        } else if stacked {
+            avail_w.max(180.0)
+        } else {
+            (avail_w * 0.34).clamp(200.0, 520.0)
+        };
+        let wd = if stacked {
+            avail_w.max(180.0)
+        } else {
+            (avail_w - w_prof - if has_prof { gap * 2.0 } else { 0.0 }).max(150.0)
+        };
+        let ph = if stacked { ((h - 10.0) * 0.45 - 26.0).max(80.0) } else { (h - 34.0).max(80.0) };
+        let trace_h = if stacked { ((h - 10.0) * 0.55).max(110.0) } else { h - 6.0 };
         let t = &r.time;
-        ui.horizontal_top(|ui| {
-            if w_prof > 0.0 {
-                ui.vertical(|ui| {
-                    ui.set_width(w_prof);
-                    let q = cur_ring.first().and_then(|c| ch(r, &lay.comps[*c], "flow rate", k)).unwrap_or(0.0);
-                    let temps: Vec<f32> = ring_nets.iter().map(|n| net_c(tv, k, Some(*n)).unwrap_or(0.0)).collect();
-                    let dtl = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - temps.iter().cloned().fold(f32::INFINITY, f32::min);
-                    let ys = viewkit::UnitSel::get(ui.ctx(), "°C");
-                    let qs_u = viewkit::UnitSel::get(ui.ctx(), "L/min");
-                    let (dt_val, dt_unit) = if ys.shown == "°F" { (dtl as f64 * 1.8, "°F") } else { (dtl as f64, "K") };
-                    ui.horizontal(|ui| {
-                        if rings.len() > 1 {
-                            for ri in 0..rings.len() {
-                                if ui.selectable_label(self.ring_idx == ri, format!("L{}", ri + 1)).clicked() {
-                                    self.ring_idx = ri;
-                                }
+
+        let draw_prof = |ui: &mut egui::Ui, ring_idx: &mut usize| {
+            ui.vertical(|ui| {
+                ui.set_width(w_prof);
+                let q = cur_ring.first().and_then(|c| ch(r, &lay.comps[*c], "flow rate", k)).unwrap_or(0.0);
+                let temps: Vec<f32> = ring_nets.iter().map(|n| net_c(tv, k, Some(*n)).unwrap_or(0.0)).collect();
+                let dtl = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - temps.iter().cloned().fold(f32::INFINITY, f32::min);
+                let ys = viewkit::UnitSel::get(ui.ctx(), "°C");
+                let qs_u = viewkit::UnitSel::get(ui.ctx(), "L/min");
+                let (dt_val, dt_unit) = if ys.shown == "°F" { (dtl as f64 * 1.8, "°F") } else { (dtl as f64, "K") };
+                ui.horizontal_wrapped(|ui| {
+                    if rings.len() > 1 {
+                        for ri in 0..rings.len() {
+                            if ui.selectable_label(*ring_idx == ri, format!("L{}", ri + 1)).clicked() {
+                                *ring_idx = ri;
                             }
                         }
-                        ui.label(RichText::new(format!("Coolant loop: {} {}, ΔT {} {}", fmt2(qs_u.v(q as f64)), qs_u.shown, fmt2(dt_val), dt_unit)).small().strong());
-                    });
-                    let names: Vec<String> = ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
-                    // axis labels must not overlap: long names are cut (the tooltip has the full name)
-                    let nm: Vec<String> = names.iter().map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n.clone() }).collect();
-                    let now: Vec<[f64; 2]> = temps.iter().enumerate().map(|(i, v)| [i as f64, ys.v(*v as f64)]).collect();
-                    let peak: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(cache.peak.get(*n).copied().unwrap_or(0.0) as f64)]).collect();
-                    let t0: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64)]).collect();
-                    let n_pts = names.len() as f64;
-                    let n_nodes = names.len();
-                    let resp = viewkit::with_legend(ui, viewkit::plot(("therm_profile", self.ring_idx, &ys.shown)).width(w_prof).height(ph))
-                        .default_x_bounds(-0.5, n_pts - 0.5)
-                        .x_axis_formatter(|_, _| String::new())
-                        .x_grid_spacer(move |_| (0..n_nodes).map(|i| egui_plot::GridMark { value: i as f64, step_size: 1.0 }).collect())
-                        .show(ui, |pu| {
-                            pu.line(Line::new("start of the run", PlotPoints::from(t0)).color(Color32::from_gray(130)).style(LineStyle::dashed_dense()).allow_hover(false));
-                            pu.line(Line::new("peak over the run", PlotPoints::from(peak.clone())).color(Color32::from_rgb(236, 128, 72)).style(LineStyle::dashed_loose()).allow_hover(false));
-                            pu.line(Line::new(format!("t = {}", viewkit::fmt_time(t.get(k).copied().unwrap_or(0.0))), PlotPoints::from(now.clone())).color(Color32::from_rgb(86, 156, 236)).width(2.2).allow_hover(false));
-                            pu.points(Points::new("", PlotPoints::from(now.clone())).color(Color32::from_rgb(86, 156, 236)).radius(3.5).filled(true).allow_hover(false));
-                            for (i, nme) in nm.iter().enumerate() {
-                                pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(i as f64, now[i][1]), RichText::new(nme.clone()).small()).anchor(Align2::CENTER_BOTTOM).allow_hover(false));
-                            }
-                        });
-                    // tooltip: node under the pointer with its temperature now, at the start and at its peak
-                    let frame = *resp.transform.frame();
-                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| frame.contains(*p)) {
-                        let x = resp.transform.value_from_position(p).x;
-                        let i = (x.round().max(0.0) as usize).min(names.len() - 1);
-                        let painter = ui.painter_at(frame);
-                        let px = resp.transform.position_from_point_x(i as f64);
-                        let xhair = if ui.visuals().dark_mode { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
-                        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, xhair));
-                        let un = &ys.shown;
-                        let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt2(now[i][1]), fmt2(peak[i][1]), fmt2(ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0))));
-                        tip(&painter, frame, p, &s, ui.visuals().dark_mode);
                     }
-                    viewkit::axis_chips(ui, &resp.response, &resp.transform, None, Some(("", "°C")));
+                    ui.label(RichText::new(format!("Coolant loop: {} {}, ΔT {} {}", fmt2(qs_u.v(q as f64)), qs_u.shown, fmt2(dt_val), dt_unit)).small().strong());
                 });
-            }
-            let nc = lay.comps.len();
-            let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
-            let info = |ci: usize, key: &str| -> (String, Qty) {
-                let q = qtys(r, tv, ci).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
-                (format!("{}: {}", lay.comps[ci].name, q.name), q)
-            };
+                let names: Vec<String> = ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
+                // axis labels must not overlap: long names are cut (the tooltip has the full name)
+                let nm: Vec<String> = names.iter().map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n.clone() }).collect();
+                let now: Vec<[f64; 2]> = temps.iter().enumerate().map(|(i, v)| [i as f64, ys.v(*v as f64)]).collect();
+                let peak: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(cache.peak.get(*n).copied().unwrap_or(0.0) as f64)]).collect();
+                let t0: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64)]).collect();
+                let n_pts = names.len() as f64;
+                let n_nodes = names.len();
+                let start_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(105) };
+                let peak_col = viewkit::pal_for(1, dark);
+                let now_col = viewkit::pal_for(0, dark);
+                let resp = viewkit::with_legend(ui, viewkit::plot(("therm_profile", *ring_idx, &ys.shown)).width(w_prof).height(ph))
+                    .default_x_bounds(-0.5, n_pts - 0.5)
+                    .x_axis_formatter(|_, _| String::new())
+                    .x_grid_spacer(move |_| (0..n_nodes).map(|i| egui_plot::GridMark { value: i as f64, step_size: 1.0 }).collect())
+                    .show(ui, |pu| {
+                        pu.line(Line::new("start of the run", PlotPoints::from(t0)).color(start_col).style(LineStyle::dashed_dense()).allow_hover(false));
+                        pu.line(Line::new("peak over the run", PlotPoints::from(peak.clone())).color(peak_col).style(LineStyle::dashed_loose()).allow_hover(false));
+                        pu.line(Line::new(format!("t = {}", viewkit::fmt_time(t.get(k).copied().unwrap_or(0.0))), PlotPoints::from(now.clone())).color(now_col).width(2.2).allow_hover(false));
+                        pu.points(Points::new("", PlotPoints::from(now.clone())).color(now_col).radius(3.5).filled(true).allow_hover(false));
+                        for (i, nme) in nm.iter().enumerate() {
+                            pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(i as f64, now[i][1]), RichText::new(nme.clone()).small()).anchor(Align2::CENTER_BOTTOM).allow_hover(false));
+                        }
+                    });
+                // tooltip: node under the pointer with its temperature now, at the start and at its peak
+                let frame = *resp.transform.frame();
+                if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| frame.contains(*p)) {
+                    let x = resp.transform.value_from_position(p).x;
+                    let i = (x.round().max(0.0) as usize).min(names.len() - 1);
+                    let painter = ui.painter_at(frame);
+                    let px = resp.transform.position_from_point_x(i as f64);
+                    let xhair = if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
+                    painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, xhair));
+                    let un = &ys.shown;
+                    let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt2(now[i][1]), fmt2(peak[i][1]), fmt2(ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0))));
+                    tip(&painter, frame, p, &s, dark);
+                }
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, None, Some(("", "°C")));
+            });
+        };
+
+        let nc = lay.comps.len();
+        let items: Vec<(usize, String)> = self.qs.items_for(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
+        let info = |ci: usize, key: &str| -> (String, Qty) {
+            let q = qtys(r, tv, ci).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
+            (format!("{}: {}", lay.comps[ci].name, q.name), q)
+        };
+        let draw_traces = |ui: &mut egui::Ui| {
             ui.vertical(|ui| {
                 ui.set_width(wd);
                 if r.kind != omp::model::StudyKind::Transient || tv.temp.len() < 2 {
@@ -653,43 +752,77 @@ impl ThermView {
                         .enumerate()
                         .map(|(n, (ci, key))| {
                             let (l, q) = info(*ci, key);
-                            StatRow { label: l, unit: q.unit, vals: series(r, tv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) }
+                            StatRow { label: l, unit: q.unit, vals: series(r, tv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal_for(n, dark) }
                         })
                         .collect();
-                    viewkit::static_panel(ui, "therm_static", cols, &rows, h - 6.0);
+                    viewkit::static_panel(ui, "therm_static", cols, &rows, trace_h);
                 } else {
                     let traces: Vec<Trace> = items
                         .iter()
                         .enumerate()
                         .map(|(n, (ci, key))| {
                             let (l, q) = info(*ci, key);
-                            Trace { label: l, unit: q.unit, pts: series(r, tv, *ci, key), color: viewkit::pal(n) }
+                            Trace { label: l, unit: q.unit, pts: series(r, tv, *ci, key), color: viewkit::pal_for(n, dark) }
                         })
                         .collect();
-                    viewkit::trace_plots(ui, "therm_trace", &traces, ("time", "s"), t.get(k).copied(), h - 6.0);
+                    viewkit::trace_plots(ui, "therm_trace", &traces, ("time", "s"), t.get(k).copied(), trace_h);
                 }
             });
-        });
+        };
+
+        if stacked {
+            let mut ridx = self.ring_idx;
+            egui::ScrollArea::vertical().id_salt("therm_graph_stack").max_height(h).show(ui, |ui| {
+                draw_prof(ui, &mut ridx);
+                ui.add_space(6.0);
+                draw_traces(ui);
+            });
+            self.ring_idx = ridx;
+        } else {
+            let mut ridx = self.ring_idx;
+            ui.horizontal_top(|ui| {
+                if has_prof {
+                    draw_prof(ui, &mut ridx);
+                }
+                draw_traces(ui);
+            });
+            self.ring_idx = ridx;
+        }
     }
 
     fn refrig_panel(&mut self, ui: &mut egui::Ui, r: &CaseResult, k: usize) {
+        let dark = ui.visuals().dark_mode;
         let loops = refrig_loop_names(r);
         if self.cycle_idx >= loops.len() {
             self.cycle_idx = 0;
         }
         let sel_label = loops.get(self.cycle_idx).cloned().unwrap_or_default();
         let comp_name = sel_label.split(" (").next().unwrap_or(&sel_label);
-        if loops.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if loops.len() > 1 {
                 ui.label(RichText::new("Loop:").strong());
                 for (i, nm) in loops.iter().enumerate() {
                     if ui.selectable_label(self.cycle_idx == i, nm).clicked() {
                         self.cycle_idx = i;
                     }
                 }
-            });
-            ui.add_space(4.0);
-        }
+                ui.separator();
+            }
+            if r.time.len() > 1 {
+                let tk = r.time.get(k).copied().unwrap_or_else(|| r.time.last().copied().unwrap_or(0.0));
+                let tf = r.time.last().copied().unwrap_or(tk);
+                ui.label(
+                    RichText::new(format!(
+                        "KPIs at playback t = {} · p–h / T–s cycle curve recorded at final state t = {}",
+                        viewkit::fmt_time(tk),
+                        viewkit::fmt_time(tf),
+                    ))
+                    .small()
+                    .color(app_theme::info(dark)),
+                );
+            }
+        });
+        ui.add_space(4.0);
 
         let ts = UnitSel::get(ui.ctx(), "°C");
         let ps = UnitSel::get(ui.ctx(), "Pa");
@@ -720,7 +853,12 @@ impl ThermView {
         // ------------------------------------------------------------ p-h and T-s curves
         let curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Refrig && (sel_label.is_empty() || c.comp == sel_label)).collect();
         if curves.is_empty() {
-            ui.label(RichText::new("No p–h / T–s cycle curves were recorded for this run.").weak());
+            viewkit::empty_state(
+                ui,
+                ui_icons::CHART,
+                "No p–h / T–s cycle curves",
+                "No refrigeration cycle curves were recorded for this run.",
+            );
             return;
         }
         let find_c = |pat: &str| curves.iter().copied().find(|c| c.name.contains(pat));
@@ -741,7 +879,7 @@ impl ThermView {
                 ui.label(RichText::new(format!("p–h diagram ({})", sel_label)).strong());
                 let dark = ui.visuals().dark_mode;
                 let dome_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(120) };
-                let cyc_col = viewkit::pal(0);
+                let cyc_col = viewkit::pal_for(0, dark);
                 let to_y = |p: f64| ps.v(p).max(1e-6).log10();
                 let mut pts_raw: Vec<(usize, f64, f64)> = vec![];
                 let resp = viewkit::with_legend(ui, viewkit::plot(("refrig_ph", self.cycle_idx, &hs.shown, &ps.shown)).width(w).height((h - 22.0).max(120.0)))
@@ -794,7 +932,7 @@ impl ThermView {
                 ui.label(RichText::new(format!("T–s diagram ({})", sel_label)).strong());
                 let dark = ui.visuals().dark_mode;
                 let dome_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(120) };
-                let cyc_col = viewkit::pal(1);
+                let cyc_col = viewkit::pal_for(1, dark);
                 let to_t = |tk: f64| ts.v(tk - K0 as f64);
                 let mut pts_raw: Vec<(usize, f64, f64)> = vec![];
                 let resp = viewkit::with_legend(ui, viewkit::plot(("refrig_ts", self.cycle_idx, &ss.shown, &ts.shown)).width(w).height((h - 22.0).max(120.0))).show(ui, |pu| {
@@ -1187,7 +1325,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 let u = (b - a) / (b - a).length().max(1.0);
                 let nvec = rot(u) * 9.0 * zs;
                 let (s, e) = if q >= 0.0 { (a, b) } else { (b, a) };
-                arrow(p, s + nvec + (e - s) * 0.14, e + nvec - (e - s) * 0.14, Color32::from_rgb(255, 150, 50), 1.5 + 4.0 * qa, 8.5 * zs.min(1.5) + 3.5 * qa);
+                arrow(p, s + nvec + (e - s) * 0.14, e + nvec - (e - s) * 0.14, heat_arrow_col(ctx.dark), 1.5 + 4.0 * qa, 8.5 * zs.min(1.5) + 3.5 * qa);
             }
         }
         "peltier" => {
@@ -1199,15 +1337,18 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             // top half colored by cold/hot side, bottom half opposite
             let top = Rect::from_min_max(rr.min, Pos2::new(rr.right(), rr.center().y));
             let bot = Rect::from_min_max(Pos2::new(rr.left(), rr.center().y), rr.max);
-            p.rect_filled(top, CornerRadius::same(2), col_of(th));
-            p.rect_filled(bot, CornerRadius::same(2), col_of(tc_));
+            let ch_col = col_of(th);
+            let cc_col = col_of(tc_);
+            p.rect_filled(top, CornerRadius::same(2), ch_col);
+            p.rect_filled(bot, CornerRadius::same(2), cc_col);
             p.rect_stroke(rr, CornerRadius::same(4), stroke, StrokeKind::Inside);
+            let tec_ink = app_theme::contrast_ink(mix(ch_col, cc_col, 0.5));
             // semiconductor leg bars
             for dx in [-6.0, 6.0] {
                 let x = c.x + dx * z.clamp(0.75, 2.0);
-                p.line_segment([Pos2::new(x, rr.top() + 3.0), Pos2::new(x, rr.bottom() - 3.0)], Stroke::new(2.0 * zs, ctx.tc));
+                p.line_segment([Pos2::new(x, rr.top() + 3.0), Pos2::new(x, rr.bottom() - 3.0)], Stroke::new(2.0 * zs, tec_ink));
             }
-            p.text(c, Align2::CENTER_CENTER, "TEC", ctx.small.clone(), ctx.tc);
+            p.text(c, Align2::CENTER_CENTER, "TEC", ctx.small.clone(), tec_ink);
         }
         "ref_comp" => {
             let (Some(a), Some(b)) = (pin_pos("in").or_else(|| g.pins.first().map(|pn| to(pn.pos))), pin_pos("out").or_else(|| g.pins.get(1).map(|pn| to(pn.pos)))) else {
@@ -1247,7 +1388,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 && let Some(hp) = pin_pos("heat")
             {
                 let (s, e) = if g.role == "ref_cond" { (c, hp) } else { (hp, c) };
-                arrow(p, s + (e - s) * 0.18, e - (e - s) * 0.18, Color32::from_rgb(255, 150, 50), 1.5 + 3.5 * qa, 8.0 * zs.min(1.5));
+                arrow(p, s + (e - s) * 0.18, e - (e - s) * 0.18, heat_arrow_col(ctx.dark), 1.5 + 3.5 * qa, 8.0 * zs.min(1.5));
             }
         }
         "ref_valve" => {
@@ -1310,7 +1451,7 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 let u = (b - a) / (b - a).length().max(1.0);
                 let n = rot(u) * 9.0 * zs;
                 let (s, e) = if q >= 0.0 { (a, b) } else { (b, a) };
-                arrow(p, s + n + (e - s) * 0.12, e + n - (e - s) * 0.12, Color32::from_rgb(255, 150, 50), 1.5 + 4.5 * qa, 9.0 * zs.min(1.5) + 4.0 * qa);
+                arrow(p, s + n + (e - s) * 0.12, e + n - (e - s) * 0.12, heat_arrow_col(ctx.dark), 1.5 + 4.5 * qa, 9.0 * zs.min(1.5) + 4.0 * qa);
             }
             // open pins: fluid / environment temperature as a tag
             for pn in &g.pins {
@@ -1340,7 +1481,8 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
         _ => {
             // heat source or electrical component with a heat interface: colored by its temperature, glow ∝ dissipation
             let t = g.pins.first().and_then(|pn| net_c(tv, k, pn.net));
-            let col = if g.role == "device" { col_of(t) } else { mix(fill, Color32::from_rgb(255, 150, 50), 0.4) };
+            let hcol = heat_arrow_col(ctx.dark);
+            let col = if g.role == "device" { col_of(t) } else { mix(fill, hcol, 0.4) };
             let pw = if g.role == "device" { ch(r, g, "power", k) } else { ch(r, g, "heat flow", k) }.unwrap_or(0.0);
             let a = (pw.max(0.0) / cache.p_max).sqrt().min(1.0);
             for pn in &g.pins {
@@ -1348,7 +1490,8 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             }
             let rr = Rect::from_center_size(c, half * 1.3);
             if a > 0.02 {
-                p.rect_filled(rr.expand((3.0 + 8.0 * a) * zs), CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 120, 40, (40.0 + 90.0 * a) as u8));
+                let glow_a = if ctx.dark { (40.0 + 90.0 * a) as u8 } else { (55.0 + 100.0 * a) as u8 };
+                p.rect_filled(rr.expand((3.0 + 8.0 * a) * zs), CornerRadius::same(8), Color32::from_rgba_unmultiplied(hcol.r(), hcol.g(), hcol.b(), glow_a));
             }
             p.rect(rr, CornerRadius::same(4), col, stroke, StrokeKind::Inside);
             if g.role == "device" {

@@ -3,6 +3,8 @@
 //! node. One frame per time step (Transient), mode (Modal), frequency (Frequency) or a single
 //! frame (Static). Reads stored results only; nothing is recomputed.
 
+use super::icons;
+use super::theme;
 use super::viewkit::{self, fmt2, Cam};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::pde::field2d::PdeFieldViz;
@@ -41,6 +43,8 @@ pub struct PdeView {
     bounds: Option<(usize, usize, [f32; 2], [f32; 2])>,
     /// (case, field) -> value range over all frames
     ranges: HashMap<(usize, usize), (f32, f32)>,
+    /// sidebar filter query for PDE fields
+    search: String,
 }
 
 impl PdeView {
@@ -62,19 +66,40 @@ impl PdeView {
     }
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        ui.label(RichText::new("PDE field").strong());
+        ui.label(RichText::new("PDE Field").strong());
         let mut names: Vec<(usize, String)> = r.pde_fields.iter().enumerate().filter(|(_, f)| usable(f)).map(|(i, f)| (i, format!("{} — {} [{}]", f.comp, f.field, f.unit))).collect();
         names.sort_by(|a, b| a.1.cmp(&b.1));
+        let total = names.len();
+        if total > 1 {
+            let q = self.search.trim().to_ascii_lowercase();
+            let matched = if q.is_empty() {
+                total
+            } else {
+                names.iter().filter(|(_, n)| n.to_ascii_lowercase().contains(&q)).count()
+            };
+            let badge = (!q.is_empty()).then(|| format!("{matched}/{total}"));
+            viewkit::search_box(ui, ui.make_persistent_id("pde_field_search"), &mut self.search, "Filter fields…", badge.as_deref());
+            ui.add_space(theme::SP_XS);
+        }
+        let q = self.search.trim().to_ascii_lowercase();
+        let mut shown = 0usize;
         for (i, n) in names {
+            if !q.is_empty() && !n.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            shown += 1;
             if ui.selectable_label(self.comp == i, n).clicked() {
                 self.comp = i;
                 self.bounds = None;
                 self.cam.fitted = false;
             }
         }
+        if shown == 0 && !q.is_empty() {
+            ui.label(RichText::new("No matching fields.").small().weak());
+        }
         ui.separator();
         ui.label(RichText::new("Display").strong());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Colormap");
             let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
             egui::ComboBox::from_id_salt("pde_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
@@ -84,7 +109,7 @@ impl PdeView {
                 }
             });
         });
-        ui.checkbox(&mut self.fixed, "one color scale for the whole run");
+        ui.checkbox(&mut self.fixed, "One color scale for the whole run");
     }
 
     fn range(&mut self, case: usize, f: &PdeFieldViz, fi: usize) -> (f32, f32) {
@@ -108,7 +133,15 @@ impl PdeView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, frame: usize) {
-        let Some(f) = self.dom(r) else { return };
+        let Some(f) = self.dom(r) else {
+            viewkit::empty_state(
+                ui,
+                icons::ui::CHART,
+                "No 2D PDE Field Data",
+                "Run a model with a 2D PDE field component to inspect nodal contours here.",
+            );
+            return;
+        };
         // keep the selection index in step with the field actually shown
         if let Some(i) = r.pde_fields.iter().position(|g| std::ptr::eq(g, f)) {
             self.comp = i;
@@ -155,10 +188,10 @@ impl PdeView {
             ui.label(RichText::new(format!("{} — {} [{}], {} ({} {} of {}), {} nodes", f.comp, f.field, f.unit, caption, axis_name(&f.axis), fi + 1, f.frames.len(), f.nodes.len())).small().weak());
         });
         let dark = ui.visuals().dark_mode;
-        let tc = if dark { Color32::from_gray(215) } else { Color32::from_gray(40) };
+        let (bg, tc, border) = viewkit::theme(dark);
         let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), ui.available_height().max(200.0)), Sense::click_and_drag());
         let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, if dark { Color32::from_gray(31) } else { Color32::from_rgb(238, 239, 242) });
+        painter.rect_filled(rect, 0.0, bg);
         let (w, h) = ((b_hi[0] - b_lo[0]).max(1e-12), (b_hi[1] - b_lo[1]).max(1e-12));
         let k = 560.0 / w.max(h);
         let (cw, ch) = (w * k, h * k);
@@ -178,14 +211,42 @@ impl PdeView {
         }
         cp.add(egui::Shape::mesh(mesh));
         let plane = Rect::from_min_size(org, Vec2::new(cw, ch) * z);
-        cp.rect_stroke(plane, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.3)), StrokeKind::Outside);
+        cp.rect_stroke(plane, 0.0, Stroke::new(1.0, border), StrokeKind::Outside);
         let edge = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
         for s in &f.outline {
             cp.line_segment([to_screen(s[0]), to_screen(s[1])], Stroke::new(1.6, edge));
         }
-        cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(b_lo[0] as f64)), FontId::proportional(11.0), tc);
-        cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(b_hi[0] as f64)), FontId::proportional(11.0), tc);
-        cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("y = {} m", fmt2(b_hi[1] as f64)), FontId::proportional(11.0), tc);
+        let lbl_font = FontId::proportional(theme::FONT_MIN);
+        cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(b_lo[0] as f64)), lbl_font.clone(), tc);
+        cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(b_hi[0] as f64)), lbl_font.clone(), tc);
+        cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("y = {} m", fmt2(b_hi[1] as f64)), lbl_font.clone(), tc);
+        cp.text(plane.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("y = {} m", fmt2(b_lo[1] as f64)), lbl_font.clone(), tc);
+        // Scale bar at bottom-left of viewport
+        let px_per_m = (k * z) as f64;
+        if px_per_m.is_finite() && px_per_m > 1e-9 {
+            let target_m = 90.0 / px_per_m;
+            let bar_m = viewkit::nice_length(target_m);
+            let bar_px = (bar_m * px_per_m) as f32;
+            if bar_px.is_finite() && bar_px >= 18.0 && bar_px <= (rect.width() * 0.45).max(20.0) {
+                let lbl = viewkit::fmt_length(bar_m);
+                let g = painter.layout_no_wrap(lbl, lbl_font, tc);
+                let pad_x = 8.0;
+                let pad_y = 5.0;
+                let pill_w = bar_px.max(g.size().x) + 2.0 * pad_x;
+                let pill_h = g.size().y + 10.0 + 2.0 * pad_y;
+                let pill = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0 - pill_h), Vec2::new(pill_w, pill_h));
+                painter.rect_filled(pill, egui::CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+                painter.rect_stroke(pill, egui::CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+                let bx0 = pill.left() + pad_x;
+                let bx1 = bx0 + bar_px;
+                let by = pill.bottom() - pad_y - 3.0;
+                let st = Stroke::new(2.0, tc);
+                painter.line_segment([Pos2::new(bx0, by), Pos2::new(bx1, by)], st);
+                painter.line_segment([Pos2::new(bx0, by - 3.5), Pos2::new(bx0, by + 3.5)], st);
+                painter.line_segment([Pos2::new(bx1, by - 3.5), Pos2::new(bx1, by + 3.5)], st);
+                painter.galley(Pos2::new(bx0, pill.top() + pad_y), g, tc);
+            }
+        }
         viewkit::legend(&painter, rect, &format!("{} [{}]", f.field, f.unit), lo, hi, tc, &col);
         if let Some(p) = resp.hover_pos().filter(|p| plane.contains(*p)) {
             let wx = b_lo[0] + (p.x - org.x) / (k * z);

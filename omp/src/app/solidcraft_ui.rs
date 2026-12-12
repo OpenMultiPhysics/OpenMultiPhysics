@@ -15,9 +15,12 @@ use super::doc::Doc;
 use super::geom_cmd_form::{CmdForm, FormCtx};
 use super::geom_editor::{EditorOut, GeomEditorStage};
 use super::geom_nav::{self, Bounds, NavState};
+use super::icons::{self, ui as ic};
+use super::numfield;
 use super::theme;
 use super::view3d::{CadPreview, DrawOpts, PickEntityKind, View3D};
-use eframe::egui::{self, Color32, RichText, Stroke, pos2, vec2};
+use super::viewkit;
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, StrokeKind, pos2, vec2};
 use omp::geom::cad_bridge::{self, ConvertOptions};
 use omp::geom::solidcraft_bridge;
 use omp::materials::{self, MaterialAppearance, MaterialState};
@@ -32,6 +35,81 @@ use solidcraft_embed::{
     sync_theme,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+/// Mode selected in the unified "Convert to OMP Model" modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConvertMode {
+    #[default]
+    Replace,
+    Append,
+}
+
+/// Cached resolved material entry for searchable Stage 1 & Stage 2 material pickers.
+#[derive(Clone)]
+pub struct CachedMaterialRow {
+    pub id: String,
+    pub name: String,
+    pub is_project: bool,
+    pub package: Option<String>,
+    pub swatch: Color32,
+    pub rho: f64,
+}
+
+/// Builds (or reuses cached) sorted, resolved material list combining project materials and global library.
+pub fn cached_material_rows<'a>(
+    project: &Project,
+    cache_key: &mut u64,
+    cache: &'a mut Vec<CachedMaterialRow>,
+) -> &'a [CachedMaterialRow] {
+    let library = materials::library_materials();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project.materials.len().hash(&mut h);
+    for m in &project.materials {
+        m.id.hash(&mut h);
+        m.name.hash(&mut h);
+        m.color.hash(&mut h);
+    }
+    library.entries.len().hash(&mut h);
+    let key = h.finish();
+    if *cache_key != key || cache.is_empty() {
+        let state = MaterialState::default();
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::with_capacity(project.materials.len() + library.entries.len());
+        for m in &project.materials {
+            seen.insert(m.id.clone());
+            let app = m.effective_appearance();
+            let res = m.resolve(&state, &project.tables);
+            rows.push(CachedMaterialRow {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                is_project: true,
+                package: None,
+                swatch: Color32::from_rgb(app.color[0], app.color[1], app.color[2]),
+                rho: res.rho,
+            });
+        }
+        for e in &library.entries {
+            if !seen.contains(&e.material.id) {
+                let m = &e.material;
+                let app = m.effective_appearance();
+                let res = m.resolve(&state, &[]);
+                rows.push(CachedMaterialRow {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    is_project: false,
+                    package: e.package.clone(),
+                    swatch: Color32::from_rgb(app.color[0], app.color[1], app.color[2]),
+                    rho: res.rho,
+                });
+            }
+        }
+        rows.sort_by(|a, b| b.is_project.cmp(&a.is_project).then_with(|| a.name.cmp(&b.name)));
+        *cache = rows;
+        *cache_key = key;
+    }
+    cache.as_slice()
+}
 
 /// A user-saved camera viewpoint in the CAD viewport (`VIEW / VIEWS`).
 #[derive(Clone, Debug)]
@@ -76,6 +154,7 @@ pub struct SolidCraftWorkspace {
     pub cyl_h_m: f64,
     pub cyl_center_m: [f64; 3],
     pub sphere_r_m: f64,
+    pub sphere_center_m: [f64; 3],
     pub extrude_dist_m: f64,
     pub revolve_deg: f64,
     pub fillet_r_m: f64,
@@ -101,6 +180,8 @@ pub struct SolidCraftWorkspace {
     pub joint_kind: String,
     pub joint_occ_a: usize,
     pub joint_occ_b: usize,
+    pub joint_origin_m: [f64; 3],
+    pub joint_axis: [f64; 3],
     // Power-user command console
     pub raw_cmd: String,
     pub raw_json: String,
@@ -125,6 +206,10 @@ pub struct SolidCraftWorkspace {
     pub edit_key: String,
     pub edit_val: String,
     pub edit_info: String,
+    /// Schema-driven parameter form for Edit Feature (`timeline.inspect` definition -> `timeline.edit`).
+    pub edit_form: CmdForm,
+    /// Active tab in the docked right CAD inspector when both a tool and feature edit are open (0 = Tool, 1 = Edit).
+    pub inspector_tab: u8,
     /// The timeline menu was drawn once (its opening click must not close it).
     pub menu_seen: bool,
     /// Step and position the timeline menu was opened for (a new target restarts `menu_seen`).
@@ -142,6 +227,10 @@ pub struct SolidCraftWorkspace {
     pub focus_material: bool,
     /// "Convert to OMP Model" waits for confirmation.
     pub confirm_convert: bool,
+    pub convert_mode: ConvertMode,
+    /// Cached sorted/resolved OMP material rows for searchable pickers.
+    pub mat_cache_key: u64,
+    pub mat_cache: Vec<CachedMaterialRow>,
     /// All-tools tree: `(revision, sketch in progress)` it was built for, then `(tab, panel, id, label, enabled)`.
     pub tools_key: (u64, bool),
     pub tools_cache: Vec<(&'static str, &'static str, &'static str, &'static str, bool)>,
@@ -202,6 +291,7 @@ impl Default for SolidCraftWorkspace {
             cyl_h_m: 0.06,
             cyl_center_m: [0.0, 0.0, 0.0],
             sphere_r_m: 0.03,
+            sphere_center_m: [0.0, 0.0, 0.0],
             extrude_dist_m: 0.03,
             revolve_deg: 360.0,
             fillet_r_m: 0.003,
@@ -224,6 +314,8 @@ impl Default for SolidCraftWorkspace {
             joint_kind: "revolute".to_string(),
             joint_occ_a: 0,
             joint_occ_b: 1,
+            joint_origin_m: [0.0, 0.0, 0.0],
+            joint_axis: [0.0, 0.0, 1.0],
             raw_cmd: "solid.box".to_string(),
             raw_json: r#"{"length": 40, "width": 40, "height": 20, "operation": "new"}"#.to_string(),
             tool_json: "{}".to_string(),
@@ -239,6 +331,8 @@ impl Default for SolidCraftWorkspace {
             edit_key: String::new(),
             edit_val: String::new(),
             edit_info: String::new(),
+            edit_form: CmdForm::default(),
+            inspector_tab: 0,
             menu_seen: false,
             menu_target: None,
             loaded_json: BTreeMap::new(),
@@ -248,6 +342,9 @@ impl Default for SolidCraftWorkspace {
             starter_pending: true,
             focus_material: false,
             confirm_convert: false,
+            convert_mode: ConvertMode::Replace,
+            mat_cache_key: 0,
+            mat_cache: Vec::new(),
             tools_key: (u64::MAX, false),
             tools_cache: Vec::new(),
             prep_log: String::new(),
@@ -633,6 +730,7 @@ impl SolidCraftWorkspace {
     /// Opens the edit card of a timeline feature.
     pub fn begin_edit(&mut self, id: u64) {
         self.edit_feature = Some(id);
+        self.inspector_tab = 1;
         self.ribbon.selected_feature = Some(id);
         self.edit_rename = self.host.features().iter().find(|f| f.id == id).map(|f| f.name.clone()).unwrap_or_default();
         self.refresh_edit_info();
@@ -640,10 +738,20 @@ impl SolidCraftWorkspace {
 
     fn refresh_edit_info(&mut self) {
         let Some(id) = self.edit_feature else { return };
-        self.edit_info = match self.host.execute("timeline.inspect", json!({ "feature": id })) {
-            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
-            Err(e) => e,
-        };
+        match self.host.execute("timeline.inspect", json!({ "feature": id })) {
+            Ok(v) => {
+                if let Some(def) = v.get("definition") {
+                    self.edit_form.reset_from_definition(&format!("timeline.edit.{id}"), def);
+                } else {
+                    self.edit_form.schema = None;
+                }
+                self.edit_info = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
+            }
+            Err(e) => {
+                self.edit_form.schema = None;
+                self.edit_info = e;
+            }
+        }
     }
 
     /// Runs a CAD command and reports the outcome in the status line.
@@ -912,7 +1020,73 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
 
     sc.refresh_cache();
 
-    // 4. Full-width 3D viewport with OMP MaterialAppearance tinting + floating overlays
+    // 3b. Right-hand docked CAD Inspector panel (Tool form & Edit Feature form; never overlaps 3D HUD/gizmo)
+    let has_tool = sc.ribbon.active_tool.is_some();
+    let has_edit = sc.edit_feature.is_some();
+    if has_tool || has_edit {
+        if has_tool && !has_edit {
+            sc.inspector_tab = 0;
+        } else if !has_tool && has_edit {
+            sc.inspector_tab = 1;
+        }
+        let max_insp_w = (ui.ctx().content_rect().width() * 0.42).clamp(260.0, 420.0);
+        egui::Panel::right("omp_solidcraft_inspector")
+            .default_size(316.0)
+            .min_size(250.0)
+            .max_size(max_insp_w)
+            .resizable(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if has_tool && has_edit {
+                        if ui.selectable_label(sc.inspector_tab == 0, RichText::new("Tool").strong()).clicked() {
+                            sc.inspector_tab = 0;
+                        }
+                        if ui.selectable_label(sc.inspector_tab == 1, RichText::new("Edit Feature").strong()).clicked() {
+                            sc.inspector_tab = 1;
+                        }
+                    } else if let Some(tid) = &sc.ribbon.active_tool {
+                        ui.label(RichText::new(format!("Tool · {tid}")).strong());
+                    } else if let Some(eid) = sc.edit_feature {
+                        let title = sc
+                            .host
+                            .features()
+                            .into_iter()
+                            .find(|f| f.id == eid)
+                            .map(|f| format!("Edit · {} ({})", f.name, f.kind))
+                            .unwrap_or_else(|| "Edit Feature".into());
+                        ui.label(RichText::new(title).strong());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::tool_button(ui, ic::CLOSE, 13.0, "Close inspector").clicked() {
+                            if sc.inspector_tab == 0 && has_tool {
+                                sc.ribbon.active_tool = None;
+                            } else {
+                                sc.edit_feature = None;
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("omp_sc_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if sc.inspector_tab == 0
+                            && let Some(tool_id) = sc.ribbon.active_tool.clone()
+                        {
+                            draw_active_tool_form(ui, &tool_id, sc, project, view3d, out, dark);
+                        } else if let Some(id) = sc.edit_feature {
+                            if let Some(f) = sc.host.features().into_iter().find(|f| f.id == id) {
+                                draw_edit_feature_contents(ui, sc, &f, dark);
+                            } else {
+                                sc.edit_feature = None;
+                            }
+                        }
+                    });
+            });
+    }
+
+    // 4. Full-width 3D viewport with OMP MaterialAppearance tinting + floating Part Tree
     let mut viewport_rect = ui.available_rect_before_wrap();
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
@@ -992,6 +1166,10 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                 });
                 let mut lines3d = Vec::new();
                 let mut surfaces = Vec::new();
+                let mut points = Vec::new();
+                if sc.origin_visible {
+                    append_origin_guides(sc, nav_bounds, dark, &mut lines3d, &mut points);
+                }
                 if let Some(p) = active_preview {
                     super::geom_editor::append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
                 }
@@ -1005,6 +1183,7 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                     cad_preview: cad_prev.as_ref(),
                     lines3d,
                     surfaces,
+                    points,
                     bounds: extra_bounds,
                     hint: Some(String::new()),
                     ..Default::default()
@@ -1039,30 +1218,41 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                 );
             }
 
-            // Status line over the viewport bottom
+            // Bottom status & shortcut hint pills with translucent scrims and collision avoidance
             let col = if sc.status_is_err { theme::error(dark) } else { theme::success(dark) };
+            let scrim = theme::scrim_fill(dark);
+            let scrim_stroke = Stroke::new(1.0, theme::popover_stroke(dark));
             let p = ui.painter().with_clip_rect(rect);
-            p.text(
-                rect.left_bottom() + egui::vec2(10.0, -8.0),
-                egui::Align2::LEFT_BOTTOM,
-                &sc.status_msg,
-                egui::FontId::proportional(11.5),
-                col,
-            );
-            let hint = match &sc.ribbon.last_shortcut {
-                Some(last) => format!("Key: {last}"),
-                None => "drag orbit · shift+drag pan · wheel zoom · S sketch · E extrude · Shift+K commands".to_string(),
-            };
-            p.text(
-                rect.right_bottom() + egui::vec2(-10.0, -8.0),
-                egui::Align2::RIGHT_BOTTOM,
-                hint,
-                egui::FontId::proportional(10.5),
-                egui::Color32::GRAY,
-            );
+            let pad = vec2(7.0, 3.0);
+
+            let mut right_edge_for_status = rect.right() - 10.0;
+            if rect.width() >= 420.0 {
+                let hint = match &sc.ribbon.last_shortcut {
+                    Some(last) => format!("Key: {last}"),
+                    None if rect.width() < 780.0 => "S sketch · E extrude · Shift+K".to_string(),
+                    None => "drag orbit · shift+drag pan · wheel zoom · S sketch · E extrude · Shift+K".to_string(),
+                };
+                let hint_col = ui.visuals().weak_text_color();
+                let hg = p.layout_no_wrap(hint, egui::FontId::proportional(theme::FONT_MIN), hint_col);
+                let hsz = hg.size() + pad * 2.0;
+                let h_rect = egui::Rect::from_min_size(pos2(rect.right() - 8.0 - hsz.x, rect.bottom() - 8.0 - hsz.y), hsz);
+                p.rect_filled(h_rect, CornerRadius::same(theme::R_SM), scrim);
+                p.rect_stroke(h_rect, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+                p.galley(h_rect.min + pad, hg, hint_col);
+                right_edge_for_status = h_rect.left() - 8.0;
+            }
+            if !sc.status_msg.is_empty() {
+                let max_sw = (right_edge_for_status - (rect.left() + 8.0) - pad.x * 2.0).max(80.0);
+                let sg = p.layout(sc.status_msg.clone(), egui::FontId::proportional(theme::FONT_MIN), col, max_sw);
+                let ssz = sg.size() + pad * 2.0;
+                let s_rect = egui::Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - ssz.y), ssz);
+                p.rect_filled(s_rect, CornerRadius::same(theme::R_SM), scrim);
+                p.rect_stroke(s_rect, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+                p.galley(s_rect.min + pad, sg, col);
+            }
         });
 
-    // 5. CAD-style Floating Part Tree overlay card (top-left of 3D viewport)
+    // 5. CAD-style Floating Part Tree overlay card (strictly below `geom_nav`'s top-left view bar)
     let mut tree_tool_clicks: Vec<String> = Vec::new();
     draw_floating_part_tree(
         ui.ctx(),
@@ -1080,14 +1270,71 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
         dispatch_action(SolidCraftAction::Command(id), sc, project, view3d, out, &mut jump_to_stage);
     }
 
-    // 6. CAD-style Floating Command Dialog & Edit-Feature Dialog (top-right, draggable)
-    draw_floating_tool_dialog(ui.ctx(), viewport_rect, sc, project, view3d, out, dark);
-    draw_floating_edit_feature_dialog(ui.ctx(), viewport_rect, sc, dark);
-
     show_convert_dialog(ui.ctx(), sc, project, &mut geom_editor.selected_asset, out);
 
     if let Some(st) = jump_to_stage {
         geom_editor.stage = st;
+    }
+}
+
+/// Emits 3D wireframe construction planes (`XY`, `YZ`, `XZ`), coordinate axes (`X`, `Y`, `Z`),
+/// and origin point according to `sc.origin_vis[0..7]` so the Origin tree eye icons work live.
+fn append_origin_guides(
+    sc: &SolidCraftWorkspace,
+    bounds: Option<Bounds>,
+    dark: bool,
+    lines3d: &mut Vec<([f64; 3], [f64; 3], Color32)>,
+    points: &mut Vec<([f64; 3], Color32, f32)>,
+) {
+    let diag = bounds
+        .map(|(lo, hi)| {
+            let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .filter(|d| d.is_finite() && *d > 1e-4)
+        .unwrap_or(0.2);
+    let hs = (diag * 0.42).clamp(0.03, 5.0);
+    let ax_len = hs * 1.15;
+
+    let mut add_plane = |u: [f64; 3], v: [f64; 3], active: bool, col: Color32| {
+        let c = if active { col } else { col.gamma_multiply(0.42) };
+        let pt = |a: f64, b: f64| [u[0] * a + v[0] * b, u[1] * a + v[1] * b, u[2] * a + v[2] * b];
+        let p00 = pt(-hs, -hs);
+        let p10 = pt(hs, -hs);
+        let p11 = pt(hs, hs);
+        let p01 = pt(-hs, hs);
+        lines3d.push((p00, p10, c));
+        lines3d.push((p10, p11, c));
+        lines3d.push((p11, p01, c));
+        lines3d.push((p01, p00, c));
+        let sub_c = c.gamma_multiply(0.5);
+        lines3d.push((pt(-hs, 0.0), pt(hs, 0.0), sub_c));
+        lines3d.push((pt(0.0, -hs), pt(0.0, hs), sub_c));
+    };
+
+    // 0: XY, 1: YZ, 2: XZ
+    if sc.origin_vis[0] {
+        add_plane([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], sc.sketch_plane == "xy", theme::vp_axis(2, dark));
+    }
+    if sc.origin_vis[1] {
+        add_plane([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], sc.sketch_plane == "yz", theme::vp_axis(0, dark));
+    }
+    if sc.origin_vis[2] {
+        add_plane([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], sc.sketch_plane == "xz", theme::vp_axis(1, dark));
+    }
+    // 3: X, 4: Y, 5: Z
+    if sc.origin_vis[3] {
+        lines3d.push(([0.0, 0.0, 0.0], [ax_len, 0.0, 0.0], theme::vp_axis(0, dark)));
+    }
+    if sc.origin_vis[4] {
+        lines3d.push(([0.0, 0.0, 0.0], [0.0, ax_len, 0.0], theme::vp_axis(1, dark)));
+    }
+    if sc.origin_vis[5] {
+        lines3d.push(([0.0, 0.0, 0.0], [0.0, 0.0, ax_len], theme::vp_axis(2, dark)));
+    }
+    // 6: Origin point
+    if sc.origin_vis[6] {
+        points.push(([0.0, 0.0, 0.0], theme::accent(dark), 4.5));
     }
 }
 
@@ -1123,8 +1370,9 @@ fn draw_floating_part_tree(
 ) {
     let t = ScTokens::get();
     let card_w = sc.browser_width.clamp(220.0, (viewport_rect.width() * 0.42).max(220.0));
-    let max_h = (viewport_rect.height() - 68.0).max(120.0);
-    let anchor_pos = viewport_rect.left_top() + vec2(10.0, 10.0);
+    let top_offset = 42.0; // strictly below `geom_nav`'s top-left Fit / Zoom sel / View / Persp bar
+    let max_h = (viewport_rect.height() - top_offset - 58.0).max(120.0);
+    let anchor_pos = viewport_rect.left_top() + vec2(10.0, top_offset);
 
     egui::Area::new(egui::Id::unique("omp_solidcraft_floating_browser"))
         .order(egui::Order::Middle)
@@ -1354,16 +1602,32 @@ fn draw_floating_part_tree(
                                     && let Some(pl) = plane_opt
                                 {
                                     sc.sketch_plane = (*pl).to_string();
+                                    sc.set_status(format!("Selected {lbl} (double-click or click 'New sketch' to sketch)"), false);
+                                }
+                                if r.double
+                                    && let Some(pl) = plane_opt
+                                {
+                                    sc.sketch_plane = (*pl).to_string();
                                     match sc.host.execute("sketch.create", json!({ "plane": pl })) {
                                         Ok(_) => {
                                             sc.ribbon.active_tab = "SKETCH".to_string();
                                             sc.ribbon.active_tool = Some("sketch.rect".to_string());
+                                            sc.inspector_tab = 0;
                                             sc.set_status(format!("Created sketch on {lbl}"), false);
                                         }
                                         Err(e) => sc.set_status(e, true),
                                     }
                                 }
                             }
+                            ui.indent("sc_origin_sketch_btn", |ui| {
+                                if ui
+                                    .small_button(format!("New sketch on {}", sc.sketch_plane.to_uppercase()))
+                                    .on_hover_text("Start a 2D sketch on the selected construction plane")
+                                    .clicked()
+                                {
+                                    tool_clicks.push("sketch.create".into());
+                                }
+                            });
                         }
 
                         // ---- 4. Bodies ----
@@ -1528,13 +1792,29 @@ fn draw_floating_part_tree(
                                         .small()
                                         .color(t.text_dim),
                                     );
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.checkbox(&mut sc.gizmo_on, RichText::new("Gizmo").small());
                                         if ui.small_button("Sync Asm").on_hover_text("Replace project assembly from CAD").clicked() {
                                             store_assembly(sc, project, true);
                                             out.changed = true;
                                             out.discrete_commit = true;
                                             sc.set_status("Replaced project assembly with the design file", false);
+                                        }
+                                        if ui
+                                            .small_button("Push to Meshing →")
+                                            .on_hover_text("Send selected CAD body to Stage 3 GeometryAsset for FE meshing and interfaces")
+                                            .clicked()
+                                            && let Some(b) = sc.cached_bodies.get(sc.selected_body).cloned()
+                                        {
+                                            let bname = b.name.clone();
+                                            let asset = solidcraft_bridge::body_to_geometry_asset(&b, Some(&sc.material_id));
+                                            let next_id = project.add_geometry(asset);
+                                            *selected_asset = Some(next_id);
+                                            sc.bound_seen = Some(next_id);
+                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                            out.changed = true;
+                                            out.discrete_commit = true;
+                                            sc.set_status(format!("Pushed '{bname}' to GeometryAsset #{next_id}"), false);
                                         }
                                     });
                                 });
@@ -1806,81 +2086,8 @@ fn draw_floating_part_tree(
         });
 }
 
-/// CAD-style floating command dialog card (draggable, anchored near top-right of viewport).
-fn draw_floating_tool_dialog(
-    ctx: &egui::Context,
-    viewport_rect: egui::Rect,
-    sc: &mut SolidCraftWorkspace,
-    project: &mut Project,
-    view3d: &mut View3D,
-    out: &mut EditorOut,
-    dark: bool,
-) {
-    let Some(tool_id) = sc.ribbon.active_tool.clone() else { return };
-    let t = ScTokens::get();
-    let dlg_w = 320.0_f32.min((viewport_rect.width() - 40.0).max(240.0));
-    let default_pos = pos2(
-        (viewport_rect.right() - dlg_w - 14.0).max(viewport_rect.left() + 14.0),
-        viewport_rect.top() + 10.0,
-    );
-    let mut open = true;
-    egui::Window::new(format!("Tool · {tool_id}"))
-        .id(egui::Id::unique("omp_solidcraft_tool_dialog"))
-        .open(&mut open)
-        .collapsible(true)
-        .resizable(true)
-        .default_pos(default_pos)
-        .default_width(dlg_w)
-        .frame(floating_card_frame(&t))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height((viewport_rect.height() - 120.0).max(160.0))
-                .id_salt("omp_sc_tool_dlg_scroll")
-                .show(ui, |ui| {
-                    draw_active_tool_form(ui, &tool_id, sc, project, view3d, out, dark);
-                });
-        });
-    if !open {
-        sc.ribbon.active_tool = None;
-    }
-}
-
-/// CAD-style floating Edit-Feature dialog card.
-fn draw_floating_edit_feature_dialog(
-    ctx: &egui::Context,
-    viewport_rect: egui::Rect,
-    sc: &mut SolidCraftWorkspace,
-    dark: bool,
-) {
-    let Some(id) = sc.edit_feature else { return };
-    let Some(f) = sc.host.features().into_iter().find(|f| f.id == id) else {
-        sc.edit_feature = None;
-        return;
-    };
-    let t = ScTokens::get();
-    let dlg_w = 320.0_f32.min((viewport_rect.width() - 40.0).max(240.0));
-    let default_pos = pos2(
-        (viewport_rect.right() - dlg_w - 14.0).max(viewport_rect.left() + 14.0),
-        viewport_rect.top() + 60.0,
-    );
-    let mut open = true;
-    egui::Window::new(format!("Edit · {} ({})", f.name, f.kind))
-        .id(egui::Id::unique("omp_solidcraft_edit_feature_dialog"))
-        .open(&mut open)
-        .collapsible(true)
-        .resizable(true)
-        .default_pos(default_pos)
-        .default_width(dlg_w)
-        .frame(floating_card_frame(&t))
-        .show(ctx, |ui| {
-            draw_edit_feature_contents(ui, sc, &f, dark);
-        });
-    if !open {
-        sc.edit_feature = None;
-    }
-}
-
-/// The right-click menu of a timeline step (or model-tree feature row).
+/// The right-click menu of a timeline step (or model-tree feature row), clamped inside viewport bounds
+/// and anchored above the 36 px bottom timeline bar when opened near the bottom.
 fn show_timeline_menu(ctx: &egui::Context, sc: &mut SolidCraftWorkspace) {
     let Some((id, pos)) = sc.ribbon.timeline_menu else {
         sc.menu_seen = false;
@@ -1896,10 +2103,18 @@ fn show_timeline_menu(ctx: &egui::Context, sc: &mut SolidCraftWorkspace) {
         sc.ribbon.timeline_menu = None;
         return;
     };
+    let screen = ctx.content_rect();
+    let est_w = 172.0;
+    let est_h = 152.0;
+    let max_y = (screen.bottom() - 40.0 - est_h).max(screen.top() + 8.0);
+    let clamped_pos = pos2(
+        pos.x.clamp(screen.left() + 8.0, (screen.right() - est_w - 8.0).max(screen.left() + 8.0)),
+        pos.y.clamp(screen.top() + 8.0, max_y),
+    );
     let mut close = false;
     let area = egui::Area::new(egui::Id::unique("sc_timeline_menu"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos)
+        .fixed_pos(clamped_pos)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_min_width(150.0);
@@ -1944,7 +2159,8 @@ fn show_timeline_menu(ctx: &egui::Context, sc: &mut SolidCraftWorkspace) {
     }
 }
 
-/// Edit contents of the selected timeline feature: rename, inspect its stored parameters, change one.
+/// Edit contents of the selected timeline feature: rename, edit parameters via schema-driven [`CmdForm`],
+/// plus an optional collapsible raw key/value + JSON inspector.
 fn draw_edit_feature_contents(
     ui: &mut egui::Ui,
     sc: &mut SolidCraftWorkspace,
@@ -1962,21 +2178,35 @@ fn draw_edit_feature_contents(
             }
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Set");
-        ui.add(egui::TextEdit::singleline(&mut sc.edit_key).hint_text("key e.g. extent.distance").desired_width(120.0));
-        ui.add(egui::TextEdit::singleline(&mut sc.edit_val).hint_text("value").desired_width(60.0));
-        if ui.small_button("Apply").clicked() && !sc.edit_key.trim().is_empty() {
-            let v: Value = serde_json::from_str(sc.edit_val.trim()).unwrap_or_else(|_| Value::String(sc.edit_val.trim().to_string()));
-            let key = sc.edit_key.trim().to_string();
-            let mut set = serde_json::Map::new();
-            set.insert(key.clone(), v);
-            if sc.run("timeline.edit", json!({ "feature": id, "set": Value::Object(set) }), format!("Set {key} on '{}'", f.name)) {
+    ui.add_space(4.0);
+
+    // Schema-driven parameter form derived from `timeline.inspect`'s `definition`
+    let bodies: Vec<String> = sc.cached_bodies.iter().map(|b| b.name.clone()).collect();
+    let feats = sc.host.features();
+    let features: Vec<String> = feats.iter().map(|x| x.name.clone()).collect();
+    let sketches: Vec<String> = feats.iter().filter(|x| x.kind.contains("Sketch")).map(|x| x.name.clone()).collect();
+    let selected = sc.cached_bodies.get(sc.selected_body).map(|b| b.name.clone());
+    let ctx = FormCtx { bodies: &bodies, features: &features, sketches: &sketches, selected_body: selected.as_deref() };
+
+    if sc.edit_form.schema.is_some() {
+        sc.edit_form.show(ui, &ctx);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Apply Changes").clicked() {
+                let set = sc.edit_form.params();
+                if sc.run("timeline.edit", json!({ "feature": id, "set": set }), format!("Updated '{}'", f.name)) {
+                    sc.refresh_edit_info();
+                }
+            }
+            if ui.small_button("Reload").clicked() {
                 sc.refresh_edit_info();
             }
-        }
-    });
-    ui.horizontal(|ui| {
+        });
+    } else {
+        ui.label(RichText::new("No editable schema fields reported for this feature.").small().weak());
+    }
+
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
         let label = if f.suppressed { "Unsuppress" } else { "Suppress" };
         if ui.small_button(label).clicked() {
             sc.run("timeline.suppress", json!({ "feature": id, "suppressed": !f.suppressed }), format!("{label}ed '{}'", f.name));
@@ -1985,16 +2215,28 @@ fn draw_edit_feature_contents(
             sc.edit_feature = None;
             sc.ribbon.selected_feature = None;
         }
-        if ui.small_button("Refresh").clicked() {
-            sc.refresh_edit_info();
-        }
     });
-    egui::CollapsingHeader::new(RichText::new("Stored parameters").small())
+
+    egui::CollapsingHeader::new(RichText::new("Advanced (raw field / JSON)").small())
         .id_salt("sc_edit_info")
         .default_open(false)
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Set");
+                ui.add(egui::TextEdit::singleline(&mut sc.edit_key).hint_text("extent.distance").desired_width(110.0));
+                ui.add(egui::TextEdit::singleline(&mut sc.edit_val).hint_text("value").desired_width(60.0));
+                if ui.small_button("Apply").clicked() && !sc.edit_key.trim().is_empty() {
+                    let v: Value = serde_json::from_str(sc.edit_val.trim()).unwrap_or_else(|_| Value::String(sc.edit_val.trim().to_string()));
+                    let key = sc.edit_key.trim().to_string();
+                    let mut set = serde_json::Map::new();
+                    set.insert(key.clone(), v);
+                    if sc.run("timeline.edit", json!({ "feature": id, "set": Value::Object(set) }), format!("Set {key} on '{}'", f.name)) {
+                        sc.refresh_edit_info();
+                    }
+                }
+            });
             egui::ScrollArea::vertical()
-                .max_height(180.0)
+                .max_height(160.0)
                 .id_salt("sc_edit_info_scroll")
                 .show(ui, |ui| {
                     ui.label(RichText::new(&sc.edit_info).monospace().small());
@@ -2104,21 +2346,25 @@ fn dispatch_action(
             // MANAGE / MATERIALS (strictly OMP materials library)
             "material.assign" | "omp.assign_material" => {
                 sc.ribbon.active_tool = Some("material.assign".to_string());
+                sc.inspector_tab = 0;
                 sc.set_status("Select an OMP material to assign to the CAD part", false);
             }
             "appearance.assign" => {
                 sc.ribbon.active_tool = Some("appearance.assign".to_string());
+                sc.inspector_tab = 0;
                 sc.set_status("Edit OMP material visual appearance (color, metallic, roughness, opacity)", false);
             }
             "material.properties.validate" => {
                 let report = validate_omp_material(project, &sc.material_id);
-                let ok = !report.contains("FAIL");
+                let ok = !report.starts_with("Issue");
                 sc.material_validation_log = report.clone();
                 sc.ribbon.active_tool = Some("material.properties.validate".to_string());
+                sc.inspector_tab = 0;
                 sc.set_status(report, !ok);
             }
             "library.inspect" => {
                 sc.ribbon.active_tool = Some("library.inspect".to_string());
+                sc.inspector_tab = 0;
                 sc.set_status("Inspecting OMP materials library", false);
             }
             "library.export" => {
@@ -2462,8 +2708,9 @@ fn dispatch_action(
                     "sketch.circle.center" => "sketch.circle",
                     _ => other,
                 };
-                // Open the floating CAD command dialog card
+                // Open the docked CAD inspector tool form
                 sc.ribbon.active_tool = Some(mapped.to_string());
+                sc.inspector_tab = 0;
             }
         },
     }
@@ -2475,7 +2722,7 @@ fn validate_omp_material(project: &Project, mat_id: &str) -> String {
         .material(mat_id)
         .or_else(|| materials::find_builtin_material(mat_id));
     let Some(m) = mat else {
-        return format!("FAIL: OMP material '{mat_id}' not found in project or material library");
+        return format!("Issue: OMP material '{mat_id}' not found in project or material library");
     };
     // tables of a package material come from the library when the project does not have them yet
     let mut tables = project.tables.clone();
@@ -2503,11 +2750,11 @@ fn validate_omp_material(project: &Project, mat_id: &str) -> String {
     }
     if issues.is_empty() {
         format!(
-            "PASS '{}': ρ={:.1} kg/m³, E={:.3e} Pa, ν={:.3}, k={:.2} W/(m·K), cp={:.1} J/(kg·K)",
+            "Valid '{}': ρ={:.1} kg/m³, E={:.3e} Pa, ν={:.3}, k={:.2} W/(m·K), cp={:.1} J/(kg·K)",
             m.name, res.rho, res.youngs, res.poisson, res.k_th, res.cp
         )
     } else {
-        format!("FAIL '{}': {}", m.name, issues.join("; "))
+        format!("Issue '{}': {}", m.name, issues.join("; "))
     }
 }
 
@@ -2531,60 +2778,50 @@ fn draw_active_tool_form(
                 })
                 .strong(),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut sc.material_filter)
-                    .hint_text("Search OMP materials…")
-                    .desired_width(f32::INFINITY),
+            viewkit::search_box(
+                ui,
+                egui::Id::unique("sc_omp_mat_search"),
+                &mut sc.material_filter,
+                "Search OMP materials…",
+                None,
             );
             let q = sc.material_filter.trim().to_ascii_lowercase();
-            // project materials, then the global library (built-in presets and installed material packages)
-            let library = materials::library_materials();
-            let mut all_mats: Vec<(bool, materials::MaterialDef, Option<String>)> = Vec::new();
-            let mut seen = BTreeSet::new();
-            for m in &project.materials {
-                seen.insert(m.id.clone());
-                all_mats.push((true, m.clone(), None));
-            }
-            for e in &library.entries {
-                if !seen.contains(&e.material.id) {
-                    all_mats.push((false, e.material.clone(), e.package.clone()));
-                }
-            }
-            all_mats.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            let rows = cached_material_rows(project, &mut sc.mat_cache_key, &mut sc.mat_cache);
+            let mut picked: Option<(String, String)> = None;
+            let border_col = theme::border_default(dark);
 
-            let state = MaterialState::default();
             egui::ScrollArea::vertical()
-                .max_height(240.0)
+                .max_height(260.0)
                 .id_salt("sc_omp_mat_list")
                 .show(ui, |ui| {
-                    for (is_proj, m, pkg) in &all_mats {
+                    for row in rows {
                         if !q.is_empty()
-                            && !m.name.to_ascii_lowercase().contains(&q)
-                            && !m.id.to_ascii_lowercase().contains(&q)
+                            && !row.name.to_ascii_lowercase().contains(&q)
+                            && !row.id.to_ascii_lowercase().contains(&q)
                         {
                             continue;
                         }
-                        let app = m.effective_appearance();
-                        let sw = Color32::from_rgb(app.color[0], app.color[1], app.color[2]);
-                        let res = m.resolve(&state, &[]);
-                        let selected = sc.material_id == m.id;
+                        let selected = sc.material_id == row.id;
                         ui.horizontal(|ui| {
                             let (sr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                            ui.painter().rect_filled(sr, 2.0, sw);
-                            ui.painter().rect_stroke(sr, 2.0, Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
-                            let tag = if *is_proj {
+                            ui.painter().rect_filled(sr, 2.0, row.swatch);
+                            ui.painter().rect_stroke(sr, 2.0, Stroke::new(1.0, border_col), egui::StrokeKind::Inside);
+                            let tag = if row.is_project {
                                 " [Project]".to_string()
                             } else {
-                                pkg.as_ref().map(|p| format!(" [{p}]")).unwrap_or_default()
+                                row.package.as_ref().map(|p| format!(" [{p}]")).unwrap_or_default()
                             };
-                            let lbl = format!("{}{tag} · {:.0} kg/m³", m.name, res.rho);
+                            let lbl = format!("{}{tag} · {:.0} kg/m³", row.name, row.rho);
                             if ui.selectable_label(selected, lbl).clicked() && !is_inspect {
-                                sc.material_id = m.id.clone();
-                                sc.set_status(format!("Assigned OMP material '{}'", m.name), false);
+                                picked = Some((row.id.clone(), row.name.clone()));
                             }
                         });
                     }
                 });
+            if let Some((mid, mname)) = picked {
+                sc.material_id = mid;
+                sc.set_status(format!("Assigned OMP material '{mname}'"), false);
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.small_button("Edit Appearance…").clicked() {
@@ -2624,7 +2861,7 @@ fn draw_active_tool_form(
                 let sw = Color32::from_rgba_unmultiplied(app.color[0], app.color[1], app.color[2], (app.opacity * 255.0) as u8);
                 let (pr, _) = ui.allocate_exact_size(vec2(36.0, 18.0), egui::Sense::hover());
                 ui.painter().rect_filled(pr, 4.0, sw);
-                ui.painter().rect_stroke(pr, 4.0, Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(pr, 4.0, Stroke::new(1.0, theme::border_default(dark)), egui::StrokeKind::Inside);
             });
             changed |= ui.add(egui::Slider::new(&mut app.metallic, 0.0..=1.0).text("Metallic")).changed();
             changed |= ui.add(egui::Slider::new(&mut app.roughness, 0.0..=1.0).text("Roughness")).changed();
@@ -2663,11 +2900,11 @@ fn draw_active_tool_form(
         }
         "material.properties.validate" => {
             ui.label(RichText::new(format!("OMP Material Validation · {}", sc.material_id)).strong());
-            let ok = !sc.material_validation_log.contains("FAIL");
-            ui.label(
-                RichText::new(&sc.material_validation_log)
-                    .small()
-                    .color(if ok { theme::success(dark) } else { theme::error(dark) }),
+            let ok = !sc.material_validation_log.starts_with("Issue");
+            viewkit::status_banner(
+                ui,
+                if ok { viewkit::Severity::Success } else { viewkit::Severity::Error },
+                &sc.material_validation_log,
             );
             if ui.small_button("Re-validate").clicked() {
                 sc.material_validation_log = validate_omp_material(project, &sc.material_id);
@@ -2679,10 +2916,16 @@ fn draw_active_tool_form(
             let mut to_update: Option<(String, String)> = None;
             for p in &params {
                 let buf = sc.param_edits.entry(p.name.clone()).or_insert_with(|| p.expression.clone());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&p.name).monospace().strong());
-                    let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(100.0));
-                    ui.label(RichText::new(format!("= {:.4} m", p.value_si)).small().weak());
+                    let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(96.0));
+                    let si_text = match p.unit.as_str() {
+                        "mm" | "cm" | "m" | "in" => format!("= {:.4} m", p.value_si),
+                        "deg" | "rad" => format!("= {:.4} rad ({:.2}°)", p.value_si, p.value_si.to_degrees()),
+                        "" | "1" | "-" => format!("= {:.4}", p.value_si),
+                        u => format!("= {:.4} {u}", p.value_si),
+                    };
+                    ui.label(RichText::new(si_text).small().weak());
                     if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         || ui.small_button("Set").clicked()
                     {
@@ -2890,17 +3133,17 @@ fn draw_active_tool_form(
             }
         }
         "solid.box" => {
-            ui.horizontal(|ui| {
-                ui.label("Size (m):");
-                super::numfield::bounded_drag(ui, &mut sc.box_dims_m[0], (1e-4) as f64, (50.0) as f64, |dv| dv.speed(0.002).prefix("L "));
-                super::numfield::bounded_drag(ui, &mut sc.box_dims_m[1], (1e-4) as f64, (50.0) as f64, |dv| dv.speed(0.002).prefix("W "));
-                super::numfield::bounded_drag(ui, &mut sc.box_dims_m[2], (1e-4) as f64, (50.0) as f64, |dv| dv.speed(0.002).prefix("H "));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Size:");
+                numfield::bounded_drag(ui, &mut sc.box_dims_m[0], 1e-4, 50.0, |dv| dv.speed(0.002).prefix("L ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.box_dims_m[1], 1e-4, 50.0, |dv| dv.speed(0.002).prefix("W ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.box_dims_m[2], 1e-4, 50.0, |dv| dv.speed(0.002).prefix("H ").suffix(" m"));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Center:");
-                ui.add(egui::DragValue::new(&mut sc.box_center_m[0]).speed(0.002).prefix("x "));
-                ui.add(egui::DragValue::new(&mut sc.box_center_m[1]).speed(0.002).prefix("y "));
-                ui.add(egui::DragValue::new(&mut sc.box_center_m[2]).speed(0.002).prefix("z "));
+                numfield::bounded_drag(ui, &mut sc.box_center_m[0], -1e3, 1e3, |dv| dv.speed(0.002).prefix("x ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.box_center_m[1], -1e3, 1e3, |dv| dv.speed(0.002).prefix("y ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.box_center_m[2], -1e3, 1e3, |dv| dv.speed(0.002).prefix("z ").suffix(" m"));
             });
             operation_picker(ui, &mut sc.bool_op);
             if ui.button("Apply Box").clicked() {
@@ -2919,15 +3162,16 @@ fn draw_active_tool_form(
             if is_hole {
                 sc.bool_op = "cut".to_string();
             }
-            ui.horizontal(|ui| {
-                super::numfield::bounded_drag(ui, &mut sc.cyl_r_m, (1e-4) as f64, (20.0) as f64, |dv| dv.speed(0.001).prefix("R "));
-                super::numfield::bounded_drag(ui, &mut sc.cyl_h_m, (1e-4) as f64, (50.0) as f64, |dv| dv.speed(0.002).prefix("H "));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Size:");
+                numfield::bounded_drag(ui, &mut sc.cyl_r_m, 1e-4, 20.0, |dv| dv.speed(0.001).prefix("R ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.cyl_h_m, 1e-4, 50.0, |dv| dv.speed(0.002).prefix("H ").suffix(" m"));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Center:");
-                ui.add(egui::DragValue::new(&mut sc.cyl_center_m[0]).speed(0.002).prefix("x "));
-                ui.add(egui::DragValue::new(&mut sc.cyl_center_m[1]).speed(0.002).prefix("y "));
-                ui.add(egui::DragValue::new(&mut sc.cyl_center_m[2]).speed(0.002).prefix("z "));
+                numfield::bounded_drag(ui, &mut sc.cyl_center_m[0], -1e3, 1e3, |dv| dv.speed(0.002).prefix("x ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.cyl_center_m[1], -1e3, 1e3, |dv| dv.speed(0.002).prefix("y ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.cyl_center_m[2], -1e3, 1e3, |dv| dv.speed(0.002).prefix("z ").suffix(" m"));
             });
             if !is_hole {
                 operation_picker(ui, &mut sc.bool_op);
@@ -2944,10 +3188,16 @@ fn draw_active_tool_form(
             }
         }
         "solid.sphere" => {
-            super::numfield::bounded_drag(ui, &mut sc.sphere_r_m, (1e-4) as f64, (20.0) as f64, |dv| dv.speed(0.001).prefix("Radius (m) "));
+            numfield::bounded_drag(ui, &mut sc.sphere_r_m, 1e-4, 20.0, |dv| dv.speed(0.001).prefix("Radius ").suffix(" m"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Center:");
+                numfield::bounded_drag(ui, &mut sc.sphere_center_m[0], -1e3, 1e3, |dv| dv.speed(0.002).prefix("x ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.sphere_center_m[1], -1e3, 1e3, |dv| dv.speed(0.002).prefix("y ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.sphere_center_m[2], -1e3, 1e3, |dv| dv.speed(0.002).prefix("z ").suffix(" m"));
+            });
             operation_picker(ui, &mut sc.bool_op);
             if ui.button("Apply Sphere").clicked() {
-                match sc.host.add_sphere_si(sc.sphere_r_m, [0.0; 3], &sc.bool_op) {
+                match sc.host.add_sphere_si(sc.sphere_r_m, sc.sphere_center_m, &sc.bool_op) {
                     Ok(_) => {
                         sc.refresh_cache();
                         sc.ribbon.active_tool = None;
@@ -2958,7 +3208,7 @@ fn draw_active_tool_form(
             }
         }
         "solid.extrude" => {
-            super::numfield::bounded_drag(ui, &mut sc.extrude_dist_m, (1e-4) as f64, (50.0) as f64, |dv| dv.speed(0.002).prefix("Distance (m) "));
+            numfield::bounded_drag(ui, &mut sc.extrude_dist_m, 1e-4, 50.0, |dv| dv.speed(0.002).prefix("Distance ").suffix(" m"));
             operation_picker(ui, &mut sc.bool_op);
             if ui.button("Apply Extrude (E)").clicked() {
                 let res = sc.host.execute(
@@ -2976,7 +3226,7 @@ fn draw_active_tool_form(
             }
         }
         "solid.fillet" => {
-            super::numfield::bounded_drag(ui, &mut sc.fillet_r_m, (1e-4) as f64, (5.0) as f64, |dv| dv.speed(0.0005).prefix("Radius (m) "));
+            numfield::bounded_drag(ui, &mut sc.fillet_r_m, 1e-4, 5.0, |dv| dv.speed(0.0005).prefix("Radius ").suffix(" m"));
             if ui.button("Fillet All Edges of Selected Body").clicked() {
                 let body_name = sc.cached_bodies.get(sc.selected_body).map(|b| b.name.clone()).unwrap_or_else(|| "Body1".into());
                 let res = sc.host.execute(
@@ -2994,7 +3244,7 @@ fn draw_active_tool_form(
             }
         }
         "solid.chamfer" => {
-            super::numfield::bounded_drag(ui, &mut sc.chamfer_d_m, (1e-4) as f64, (5.0) as f64, |dv| dv.speed(0.0005).prefix("Distance (m) "));
+            numfield::bounded_drag(ui, &mut sc.chamfer_d_m, 1e-4, 5.0, |dv| dv.speed(0.0005).prefix("Distance ").suffix(" m"));
             if ui.button("Chamfer Selected Body").clicked() {
                 let body_name = sc.cached_bodies.get(sc.selected_body).map(|b| b.name.clone()).unwrap_or_else(|| "Body1".into());
                 let res = sc.host.execute(
@@ -3012,7 +3262,7 @@ fn draw_active_tool_form(
             }
         }
         "solid.shell" => {
-            super::numfield::bounded_drag(ui, &mut sc.shell_t_m, (1e-4) as f64, (5.0) as f64, |dv| dv.speed(0.0005).prefix("Wall thickness (m) "));
+            numfield::bounded_drag(ui, &mut sc.shell_t_m, 1e-4, 5.0, |dv| dv.speed(0.0005).prefix("Wall thickness ").suffix(" m"));
             if ui.button("Apply Shell").clicked() {
                 let body_name = sc.cached_bodies.get(sc.selected_body).map(|b| b.name.clone()).unwrap_or_else(|| "Body1".into());
                 let res = sc.host.execute(
@@ -3030,11 +3280,11 @@ fn draw_active_tool_form(
             }
         }
         "sketch.rect" => {
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut sc.sk_rect[0]).speed(1.0).prefix("x1 "));
-                ui.add(egui::DragValue::new(&mut sc.sk_rect[1]).speed(1.0).prefix("y1 "));
-                ui.add(egui::DragValue::new(&mut sc.sk_rect[2]).speed(1.0).prefix("w "));
-                ui.add(egui::DragValue::new(&mut sc.sk_rect[3]).speed(1.0).prefix("h "));
+            ui.horizontal_wrapped(|ui| {
+                numfield::bounded_drag(ui, &mut sc.sk_rect[0], -1e5, 1e5, |dv| dv.speed(1.0).prefix("x1 ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_rect[1], -1e5, 1e5, |dv| dv.speed(1.0).prefix("y1 ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_rect[2], 0.1, 1e5, |dv| dv.speed(1.0).prefix("w ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_rect[3], 0.1, 1e5, |dv| dv.speed(1.0).prefix("h ").suffix(" mm"));
             });
             if ui.button("Draw Rectangle (mm)").clicked() {
                 let p1 = [sc.sk_rect[0], sc.sk_rect[1]];
@@ -3046,10 +3296,10 @@ fn draw_active_tool_form(
             }
         }
         "sketch.circle" => {
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut sc.sk_circle[0]).speed(1.0).prefix("cx "));
-                ui.add(egui::DragValue::new(&mut sc.sk_circle[1]).speed(1.0).prefix("cy "));
-                super::numfield::bounded_drag(ui, &mut sc.sk_circle[2], (0.1) as f64, (5000.0) as f64, |dv| dv.speed(1.0).prefix("r "));
+            ui.horizontal_wrapped(|ui| {
+                numfield::bounded_drag(ui, &mut sc.sk_circle[0], -1e5, 1e5, |dv| dv.speed(1.0).prefix("cx ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_circle[1], -1e5, 1e5, |dv| dv.speed(1.0).prefix("cy ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_circle[2], 0.1, 5000.0, |dv| dv.speed(1.0).prefix("r ").suffix(" mm"));
             });
             if ui.button("Draw Circle (mm)").clicked() {
                 match sc.host.execute("sketch.circle", json!({ "center": [sc.sk_circle[0], sc.sk_circle[1]], "radius": sc.sk_circle[2] })) {
@@ -3059,11 +3309,11 @@ fn draw_active_tool_form(
             }
         }
         "sketch.line" => {
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut sc.sk_line[0]).speed(1.0).prefix("x1 "));
-                ui.add(egui::DragValue::new(&mut sc.sk_line[1]).speed(1.0).prefix("y1 "));
-                ui.add(egui::DragValue::new(&mut sc.sk_line[2]).speed(1.0).prefix("x2 "));
-                ui.add(egui::DragValue::new(&mut sc.sk_line[3]).speed(1.0).prefix("y2 "));
+            ui.horizontal_wrapped(|ui| {
+                numfield::bounded_drag(ui, &mut sc.sk_line[0], -1e5, 1e5, |dv| dv.speed(1.0).prefix("x1 ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_line[1], -1e5, 1e5, |dv| dv.speed(1.0).prefix("y1 ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_line[2], -1e5, 1e5, |dv| dv.speed(1.0).prefix("x2 ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.sk_line[3], -1e5, 1e5, |dv| dv.speed(1.0).prefix("y2 ").suffix(" mm"));
             });
             if ui.button("Draw Line (mm)").clicked() {
                 match sc.host.execute("sketch.line", json!({ "p1": [sc.sk_line[0], sc.sk_line[1]], "p2": [sc.sk_line[2], sc.sk_line[3]] })) {
@@ -3074,6 +3324,10 @@ fn draw_active_tool_form(
         }
         "joint.create" | "joint.as_built" => {
             ui.horizontal(|ui| {
+                ui.label("Name:");
+                ui.add(egui::TextEdit::singleline(&mut sc.joint_name).desired_width(140.0));
+            });
+            ui.horizontal(|ui| {
                 ui.label("Kind:");
                 egui::ComboBox::from_id_salt("sc_joint_kind")
                     .selected_text(&sc.joint_kind)
@@ -3082,6 +3336,53 @@ fn draw_active_tool_form(
                             ui.selectable_value(&mut sc.joint_kind, k.to_string(), k);
                         }
                     });
+            });
+            let body_names: Vec<String> = sc.cached_bodies.iter().map(|b| b.name.clone()).collect();
+            let max_a = body_names.len(); // 0 = Ground, 1..=len = body index + 1
+            sc.joint_occ_a = sc.joint_occ_a.min(max_a);
+            if !body_names.is_empty() {
+                sc.joint_occ_b = sc.joint_occ_b.min(body_names.len() - 1);
+            } else {
+                sc.joint_occ_b = 0;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Part A:");
+                let a_lbl = if sc.joint_occ_a == 0 {
+                    "Ground"
+                } else {
+                    body_names.get(sc.joint_occ_a - 1).map(String::as_str).unwrap_or("Ground")
+                };
+                egui::ComboBox::from_id_salt("sc_joint_occ_a")
+                    .selected_text(a_lbl)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut sc.joint_occ_a, 0, "Ground");
+                        for (bi, bn) in body_names.iter().enumerate() {
+                            ui.selectable_value(&mut sc.joint_occ_a, bi + 1, bn);
+                        }
+                    });
+                ui.label("Part B:");
+                let b_lbl = body_names.get(sc.joint_occ_b).map(String::as_str).unwrap_or("(none)");
+                egui::ComboBox::from_id_salt("sc_joint_occ_b")
+                    .selected_text(b_lbl)
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for (bi, bn) in body_names.iter().enumerate() {
+                            ui.selectable_value(&mut sc.joint_occ_b, bi, bn);
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Origin:");
+                numfield::bounded_drag(ui, &mut sc.joint_origin_m[0], -1e3, 1e3, |dv| dv.speed(0.002).prefix("x ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.joint_origin_m[1], -1e3, 1e3, |dv| dv.speed(0.002).prefix("y ").suffix(" m"));
+                numfield::bounded_drag(ui, &mut sc.joint_origin_m[2], -1e3, 1e3, |dv| dv.speed(0.002).prefix("z ").suffix(" m"));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Axis:");
+                numfield::bounded_drag(ui, &mut sc.joint_axis[0], -1.0, 1.0, |dv| dv.speed(0.05).prefix("ax "));
+                numfield::bounded_drag(ui, &mut sc.joint_axis[1], -1.0, 1.0, |dv| dv.speed(0.05).prefix("ay "));
+                numfield::bounded_drag(ui, &mut sc.joint_axis[2], -1.0, 1.0, |dv| dv.speed(0.05).prefix("az "));
             });
             if ui.button("Define Assembly Joint & Sync OMP Constraint").clicked() {
                 let doc_name = sc.part_name.clone();
@@ -3093,21 +3394,32 @@ fn draw_active_tool_form(
                     .chain(project.assemblies.iter().filter(|a| a.name == doc_name).flat_map(|a| a.joints.iter().map(|j| j.id.clone())))
                     .collect();
                 let joint_id = (asm.joints.len() + 1..).map(|n| format!("joint_{n}")).find(|id| !taken.contains(id)).unwrap_or_default();
-                let a = asm.instances.get(sc.joint_occ_a).map(|i| i.id.clone());
+                let a = if sc.joint_occ_a == 0 {
+                    None
+                } else {
+                    asm.instances.get(sc.joint_occ_a - 1).map(|i| i.id.clone())
+                };
                 let b = asm
                     .instances
                     .get(sc.joint_occ_b)
                     .or_else(|| asm.instances.first())
                     .map(|i| i.id.clone())
                     .unwrap_or_else(|| "body_1".into());
+                let ax_len = (sc.joint_axis[0].powi(2) + sc.joint_axis[1].powi(2) + sc.joint_axis[2].powi(2)).sqrt();
+                let axis = if ax_len > 1e-9 {
+                    [sc.joint_axis[0] / ax_len, sc.joint_axis[1] / ax_len, sc.joint_axis[2] / ax_len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let jname = if sc.joint_name.trim().is_empty() { joint_id.clone() } else { sc.joint_name.trim().to_string() };
                 asm.joints.push(omp_cad::AssemblyJoint {
                     id: joint_id,
-                    name: sc.joint_name.clone(),
+                    name: jname,
                     kind: solidcraft_bridge::map_solidcraft_joint_kind(&sc.joint_kind),
                     part_a: a,
                     part_b: b,
-                    frame_origin: [0.0; 3],
-                    axis: [0.0, 0.0, 1.0],
+                    frame_origin: sc.joint_origin_m,
+                    axis,
                     axis_b: None,
                     limits: None,
                     motor: None,
@@ -3129,11 +3441,11 @@ fn draw_active_tool_form(
         "solid.move" => {
             let name = sc.cached_bodies.get(sc.selected_body).map(|b| b.name.clone());
             ui.label(RichText::new(format!("Body: {}", name.as_deref().unwrap_or("(none)"))).small());
-            ui.horizontal(|ui| {
-                ui.label("Translate (mm):");
-                ui.add(egui::DragValue::new(&mut sc.move_mm[0]).speed(0.5).prefix("x "));
-                ui.add(egui::DragValue::new(&mut sc.move_mm[1]).speed(0.5).prefix("y "));
-                ui.add(egui::DragValue::new(&mut sc.move_mm[2]).speed(0.5).prefix("z "));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Translate:");
+                numfield::bounded_drag(ui, &mut sc.move_mm[0], -1e5, 1e5, |dv| dv.speed(0.5).prefix("x ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.move_mm[1], -1e5, 1e5, |dv| dv.speed(0.5).prefix("y ").suffix(" mm"));
+                numfield::bounded_drag(ui, &mut sc.move_mm[2], -1e5, 1e5, |dv| dv.speed(0.5).prefix("z ").suffix(" mm"));
             });
             ui.horizontal(|ui| {
                 ui.label("Nudge:");
@@ -3423,72 +3735,210 @@ fn import_assembly_file(sc: &mut SolidCraftWorkspace, project: &mut Project, out
     }
 }
 
-/// Builds the OMP model of the part and replaces the project's components, connections, geometries,
-/// materials and cases with it. The assembly is merged, so its placements and joints are used.
-fn convert_to_model(sc: &mut SolidCraftWorkspace, project: &mut Project, geom_editor_asset: &mut Option<u32>, out: &mut EditorOut) {
-    let idx = store_assembly(sc, project, false);
-    let asm = project.assemblies[idx].clone();
+/// Shared confirmation modal for "Convert to OMP Model" across Stage 1 (CAD) and Stage 2 (Assembly),
+/// offering explicit **Replace project** vs **Append to project** radio options and a clear summary
+/// of bodies, joints, and motors to be created.
+///
+/// Returns `Some(Some(mode))` when confirmed, `Some(None)` when cancelled, or `None` while still open.
+#[allow(clippy::too_many_arguments)]
+pub fn show_unified_convert_modal(
+    ctx: &egui::Context,
+    id_salt: &str,
+    source_name: &str,
+    n_bodies: usize,
+    n_joints: usize,
+    n_motors: usize,
+    project: &Project,
+    mode: &mut ConvertMode,
+) -> Option<Option<ConvertMode>> {
+    let mut decision: Option<Option<ConvertMode>> = None;
+    let dark = ctx.theme() == egui::Theme::Dark;
+    let accent_bg = theme::solid_accent_bg(dark);
+    let accent_fg = theme::on_solid(accent_bg);
+    egui::Modal::new(egui::Id::unique(("omp_unified_convert_modal", id_salt))).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading("Convert to OMP Model");
+        ui.add_space(4.0);
+        ui.label(format!(
+            "Source: '{}' → {n_bodies} body(s), {n_joints} joint(s), {n_motors} motor(s).",
+            source_name
+        ));
+        ui.add_space(6.0);
+        ui.label(RichText::new("Target action:").strong().small());
+        ui.radio_value(mode, ConvertMode::Replace, "Replace current project contents");
+        ui.label(
+            RichText::new(format!(
+                "Replaces the existing {} component(s), {} connection(s), {} geometry asset(s) and cases.",
+                project.components.len(),
+                project.connections.len(),
+                project.geometries.len()
+            ))
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        ui.radio_value(mode, ConvertMode::Append, "Append to current project");
+        ui.label(
+            RichText::new("Keeps existing model components and places converted bodies/joints cleanly below them on the Model Map.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Edit > Undo restores the previous model.").small().weak());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let btn_lbl = match *mode {
+                ConvertMode::Replace => "Replace & Convert",
+                ConvertMode::Append => "Append to Model",
+            };
+            if ui
+                .add(egui::Button::new(RichText::new(btn_lbl).strong().color(accent_fg)).fill(accent_bg))
+                .clicked()
+            {
+                decision = Some(Some(*mode));
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(None);
+            }
+        });
+    });
+    decision
+}
+
+/// Applies `ConvertMode::Replace` or `ConvertMode::Append` for an `omp_cad::AssemblyAsset` onto `project`.
+pub fn apply_assembly_conversion(
+    asm: &omp_cad::AssemblyAsset,
+    project: &mut Project,
+    mode: ConvertMode,
+    geom_editor_asset: &mut Option<u32>,
+) -> Result<String, String> {
     let mats = project.materials.clone();
-    match cad_bridge::convert_assembly_to_project(&asm, &mats, &ConvertOptions::default()) {
-        Ok(rep) => {
+    match mode {
+        ConvertMode::Replace => {
+            let rep = cad_bridge::convert_assembly_to_project(asm, &mats, &ConvertOptions::default())?;
             project.components = rep.project.components;
             project.connections = rep.project.connections;
             project.geometries = rep.project.geometries;
             project.materials = rep.project.materials;
             project.cases = rep.project.cases;
-            // the geometry assets are new: the editor follows the first one without changing the part
             *geom_editor_asset = project.geometries.first().map(|g| g.id);
+            Ok(format!(
+                "Replaced model with '{}': {} bodies, {} joints, {} motors (Grübler DOF M = {}). Undo restores the previous model.",
+                asm.name, rep.bodies_created, rep.joints_created, rep.motors_created, rep.migration.grubler_dof
+            ))
+        }
+        ConvertMode::Append => {
+            let rep = cad_bridge::convert_assembly_to_project(asm, &mats, &ConvertOptions::default())?;
+            let base_y = project
+                .components
+                .iter()
+                .map(|c| c.pos[1])
+                .fold(80.0f32, f32::max)
+                + if project.components.is_empty() { 0.0 } else { 140.0 };
+            let min_new_y = rep.project.components.iter().map(|c| c.pos[1]).fold(f32::INFINITY, f32::min);
+            let dy = if min_new_y.is_finite() { base_y - min_new_y } else { 0.0 };
+
+            // Merge materials without overwriting existing project materials
+            for m in rep.project.materials {
+                if project.material(&m.id).is_none() {
+                    project.materials.push(m);
+                }
+            }
+            // Remap geometry asset IDs
+            let mut geom_map: BTreeMap<u32, u32> = BTreeMap::new();
+            for mut g in rep.project.geometries {
+                let old_id = g.id;
+                g.name = project.unique_geometry_name(&g.name);
+                let new_id = project.add_geometry(g);
+                geom_map.insert(old_id, new_id);
+            }
+            // Remap component IDs & offset Y position cleanly below existing map components
+            let mut comp_map: BTreeMap<u32, u32> = BTreeMap::new();
+            for c in rep.project.components {
+                let old_id = c.id;
+                let new_id = project.add(&c.kind, [c.pos[0], c.pos[1] + dy]);
+                if let Some(dst) = project.comp_mut(new_id) {
+                    dst.name = c.name;
+                    dst.params = c.params;
+                    dst.material = c.material;
+                    dst.geom = c.geom.map(|mut gr| {
+                        if let Some(&mapped) = geom_map.get(&gr.asset_id) {
+                            gr.asset_id = mapped;
+                        }
+                        gr
+                    });
+                }
+                comp_map.insert(old_id, new_id);
+            }
+            for cn in rep.project.connections {
+                if let (Some(&a), Some(&b)) = (comp_map.get(&cn.a.comp), comp_map.get(&cn.b.comp)) {
+                    let _ = project.connect_auto((a, &cn.a.interface), (b, &cn.b.interface));
+                }
+            }
+            if geom_editor_asset.is_none() {
+                *geom_editor_asset = geom_map.values().next().copied();
+            }
+            Ok(format!(
+                "Appended '{}' to model: +{} bodies, +{} joints, +{} motors (Grübler DOF M = {}).",
+                asm.name, rep.bodies_created, rep.joints_created, rep.motors_created, rep.migration.grubler_dof
+            ))
+        }
+    }
+}
+
+/// Builds the OMP model of the part using the chosen `ConvertMode` (Replace or Append).
+fn convert_to_model(
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    geom_editor_asset: &mut Option<u32>,
+    out: &mut EditorOut,
+    mode: ConvertMode,
+) {
+    let idx = store_assembly(sc, project, false);
+    let asm = project.assemblies[idx].clone();
+    match apply_assembly_conversion(&asm, project, mode, geom_editor_asset) {
+        Ok(msg) => {
             sc.bound_seen = *geom_editor_asset;
             out.changed = true;
             out.discrete_commit = true;
-            sc.set_status(
-                format!(
-                    "Converted CAD model → OMP: {} bodies, {} joints, {} motors (Grübler DOF M = {}). Undo restores the previous model.",
-                    rep.bodies_created, rep.joints_created, rep.motors_created, rep.migration.grubler_dof
-                ),
-                false,
-            );
+            sc.set_status(msg, false);
         }
         Err(e) => sc.set_status(format!("Convert to OMP Model failed: {e}"), true),
     }
 }
 
-/// Asks before "Convert to OMP Model" replaces the model.
-fn show_convert_dialog(ctx: &egui::Context, sc: &mut SolidCraftWorkspace, project: &mut Project, geom_editor_asset: &mut Option<u32>, out: &mut EditorOut) {
+/// Unified modal confirmation before "Convert to OMP Model" runs from Stage 1.
+fn show_convert_dialog(
+    ctx: &egui::Context,
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    geom_editor_asset: &mut Option<u32>,
+    out: &mut EditorOut,
+) {
     if !sc.confirm_convert {
         return;
     }
-    let mut decision: Option<bool> = None;
-    egui::Window::new("Convert to OMP Model")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.label(format!(
-                "This replaces the model's {} component(s), {} connection(s), {} geometry asset(s), {} material(s) and its cases with the model built from '{}'.",
-                project.components.len(),
-                project.connections.len(),
-                project.geometries.len(),
-                project.materials.len(),
-                sc.part_name
-            ));
-            ui.label(RichText::new("Edit > Undo restores the previous model.").small().weak());
-            ui.horizontal(|ui| {
-                if ui.button("Convert").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
-    match decision {
-        Some(true) => {
-            sc.confirm_convert = false;
-            convert_to_model(sc, project, geom_editor_asset, out);
+    let n_bodies = sc.cached_bodies.len();
+    let existing_asm = project.assemblies.iter().find(|a| a.name == sc.part_name);
+    let n_joints = existing_asm.map(|a| a.joints.len()).unwrap_or_else(|| sc.host.joints_si().len());
+    let n_motors = existing_asm
+        .map(|a| a.joints.iter().filter(|j| j.motor.is_some()).count())
+        .unwrap_or(0);
+
+    if let Some(choice) = show_unified_convert_modal(
+        ctx,
+        "stage1",
+        &sc.part_name,
+        n_bodies,
+        n_joints,
+        n_motors,
+        project,
+        &mut sc.convert_mode,
+    ) {
+        sc.confirm_convert = false;
+        if let Some(mode) = choice {
+            convert_to_model(sc, project, geom_editor_asset, out, mode);
         }
-        Some(false) => sc.confirm_convert = false,
-        None => {}
     }
 }
 

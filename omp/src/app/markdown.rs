@@ -10,7 +10,12 @@
 //! Math is a LaTeX subset converted to Unicode text (Greek letters, super- and subscripts, fractions, roots, accents,
 //! common operators). Parsed blocks are cached per text hash, so showing a page costs little per frame.
 
-use eframe::egui::{self, Align, Color32, FontId, RichText, Sense, text::{LayoutJob, TextFormat}, vec2};
+use super::{icons, theme};
+use eframe::egui::{
+    self, Align, Color32, FontId, RichText, Sense, Stroke,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -32,12 +37,19 @@ impl Default for DocLink {
     }
 }
 
-/// Math text runs: (text, vertical position: 0 normal, 1 raised, -1 lowered).
-type Runs = Vec<(String, i8)>;
+/// One run of math text: text, vertical position (`0` normal, `1` raised, `-1` lowered), and upright flag.
+#[derive(Clone)]
+struct MathRun {
+    text: String,
+    pos: i8,
+    upright: bool,
+}
+
+type Runs = Vec<MathRun>;
 
 #[derive(Clone)]
 enum Span {
-    Text { t: String, bold: bool, italic: bool, code: bool },
+    Text { t: String, bold: bool, italic: bool, code: bool, strike: bool },
     Math(Runs),
     Link { label: String, link: DocLink },
     EqRef(String),
@@ -48,9 +60,10 @@ enum Block {
     Heading(u8, Vec<Span>),
     Para(Vec<Span>),
     Item { depth: usize, marker: String, spans: Vec<Span> },
+    Quote(Vec<Block>),
     Table { head: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
     Eq { num: usize, runs: Runs },
-    Code(String),
+    Code { lang: String, code: String },
     Rule,
 }
 
@@ -208,6 +221,7 @@ fn parse(text: &str) -> Vec<Block> {
         }
         if t.starts_with("```") {
             flush(&mut para, &mut blocks);
+            let lang = t[3..].trim().to_string();
             let mut code = String::new();
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with("```") {
@@ -218,7 +232,23 @@ fn parse(text: &str) -> Vec<Block> {
                 i += 1;
             }
             i += 1;
-            blocks.push(Block::Code(code));
+            blocks.push(Block::Code { lang, code });
+            continue;
+        }
+        if t.starts_with('>') {
+            flush(&mut para, &mut blocks);
+            let mut q_lines = Vec::new();
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if let Some(rest) = lt.strip_prefix('>') {
+                    q_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let inner = parse(&q_lines.join("\n"));
+            blocks.push(Block::Quote(inner));
             continue;
         }
         if t.starts_with("$$") {
@@ -252,7 +282,7 @@ fn parse(text: &str) -> Vec<Block> {
             continue;
         }
         let hn = t.chars().take_while(|c| *c == '#').count();
-        if (1..=3).contains(&hn) && t[hn..].starts_with(' ') {
+        if (1..=4).contains(&hn) && t[hn..].starts_with(' ') {
             flush(&mut para, &mut blocks);
             blocks.push(Block::Heading(hn as u8, inline(t[hn..].trim())));
             i += 1;
@@ -285,7 +315,7 @@ fn parse(text: &str) -> Vec<Block> {
                 let n = lines[i];
                 let nt = n.trim();
                 let ni = n.len() - n.trim_start().len();
-                if nt.is_empty() || ni <= indent || list_marker(nt).is_some() || nt.starts_with('#') || nt.starts_with('|') || nt.starts_with("$$") {
+                if nt.is_empty() || ni <= indent || list_marker(nt).is_some() || nt.starts_with('#') || nt.starts_with('|') || nt.starts_with("$$") || nt.starts_with('>') || nt.starts_with("```") {
                     break;
                 }
                 text.push(' ');
@@ -331,13 +361,14 @@ fn resolve_eq_refs(blocks: &mut [Block], labels: &[(String, usize)]) {
                     Some((_, k)) => format!("({k})"),
                     None => "(?)".to_string(),
                 };
-                *s = Span::Text { t, bold: false, italic: false, code: false };
+                *s = Span::Text { t, bold: false, italic: false, code: false, strike: false };
             }
         }
     };
     for b in blocks.iter_mut() {
         match b {
             Block::Heading(_, s) | Block::Para(s) | Block::Item { spans: s, .. } => fix(s),
+            Block::Quote(inner) => resolve_eq_refs(inner, labels),
             Block::Table { head, rows } => {
                 head.iter_mut().for_each(&fix);
                 rows.iter_mut().flatten().for_each(&fix);
@@ -354,14 +385,18 @@ fn resolve_eq_refs(blocks: &mut [Block], labels: &[(String, usize)]) {
 fn inline(s: &str) -> Vec<Span> {
     let c: Vec<char> = s.chars().collect();
     let mut out = vec![];
-    inline_into(&c, false, false, &mut out);
+    inline_into(&c, false, false, false, &mut out);
     // merge adjacent plain runs of equal style
     let mut merged: Vec<Span> = vec![];
     for sp in out {
-        if let (Some(Span::Text { t: pt, bold: pb, italic: pi, code: pc }), Span::Text { t, bold, italic, code }) = (merged.last_mut(), &sp)
+        if let (
+            Some(Span::Text { t: pt, bold: pb, italic: pi, code: pc, strike: ps }),
+            Span::Text { t, bold, italic, code, strike },
+        ) = (merged.last_mut(), &sp)
             && pb == bold
             && pi == italic
             && pc == code
+            && ps == strike
         {
             pt.push_str(t);
             continue;
@@ -378,29 +413,38 @@ fn find_seq(c: &[char], from: usize, pat: &[char]) -> Option<usize> {
     (from..=c.len() - pat.len()).find(|&k| c[k..k + pat.len()] == *pat)
 }
 
-fn push_text(out: &mut Vec<Span>, buf: &mut String, bold: bool, italic: bool) {
+fn push_text(out: &mut Vec<Span>, buf: &mut String, bold: bool, italic: bool, strike: bool) {
     if !buf.is_empty() {
-        out.push(Span::Text { t: std::mem::take(buf), bold, italic, code: false });
+        out.push(Span::Text { t: std::mem::take(buf), bold, italic, code: false, strike });
     }
 }
 
-fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
+fn inline_into(c: &[char], bold: bool, italic: bool, strike: bool, out: &mut Vec<Span>) {
     let mut buf = String::new();
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
         let prev_alnum = i > 0 && c[i - 1].is_alphanumeric();
         // escapes
-        if ch == '\\' && i + 1 < c.len() && matches!(c[i + 1], '*' | '$' | '`' | '[' | ']' | '\\' | '_' | '#' | '|') {
+        if ch == '\\' && i + 1 < c.len() && matches!(c[i + 1], '*' | '$' | '`' | '[' | ']' | '\\' | '_' | '#' | '|' | '~') {
             buf.push(c[i + 1]);
             i += 2;
             continue;
         }
+        // strikethrough ~~text~~
+        if ch == '~' && c.get(i + 1) == Some(&'~') && c.get(i + 2).is_some_and(|x| !x.is_whitespace()) {
+            if let Some(e) = find_seq(c, i + 2, &['~', '~']) {
+                push_text(out, &mut buf, bold, italic, strike);
+                inline_into(&c[i + 2..e], bold, italic, true, out);
+                i = e + 2;
+                continue;
+            }
+        }
         // bold
         if ch == '*' && c.get(i + 1) == Some(&'*') && c.get(i + 2).is_some_and(|x| !x.is_whitespace()) {
             if let Some(e) = find_seq(c, i + 2, &['*', '*']) {
-                push_text(out, &mut buf, bold, italic);
-                inline_into(&c[i + 2..e], true, italic, out);
+                push_text(out, &mut buf, bold, italic, strike);
+                inline_into(&c[i + 2..e], true, italic, strike, out);
                 i = e + 2;
                 continue;
             }
@@ -409,8 +453,8 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
         if ch == '*' && !prev_alnum && !(i > 0 && c[i - 1] == '_') && c.get(i + 1).is_some_and(|x| x.is_alphanumeric()) {
             let close = (i + 2..c.len()).find(|&k| c[k] == '*' && !c[k - 1].is_whitespace() && c.get(k + 1) != Some(&'*') && !c.get(k + 1).is_some_and(|x| x.is_alphanumeric()));
             if let Some(e) = close {
-                push_text(out, &mut buf, bold, italic);
-                inline_into(&c[i + 1..e], bold, true, out);
+                push_text(out, &mut buf, bold, italic, strike);
+                inline_into(&c[i + 1..e], bold, true, strike, out);
                 i = e + 1;
                 continue;
             }
@@ -418,12 +462,12 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
         // code, auto-linking component kinds
         if ch == '`' {
             if let Some(e) = (i + 1..c.len()).find(|&k| c[k] == '`') {
-                push_text(out, &mut buf, bold, italic);
+                push_text(out, &mut buf, bold, italic, strike);
                 let code: String = c[i + 1..e].iter().collect();
                 if omp::library::def(&code).is_some() {
                     out.push(Span::Link { label: code.clone(), link: DocLink::Component(code) });
                 } else {
-                    out.push(Span::Text { t: code, bold, italic, code: true });
+                    out.push(Span::Text { t: code, bold, italic, code: true, strike });
                 }
                 i = e + 1;
                 continue;
@@ -433,7 +477,7 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
         if ch == '$' && c.get(i + 1).is_some_and(|x| !x.is_whitespace() && *x != '$') {
             let close = (i + 1..c.len()).find(|&k| c[k] == '$' && c[k - 1] != '\\' && !c[k - 1].is_whitespace());
             if let Some(e) = close {
-                push_text(out, &mut buf, bold, italic);
+                push_text(out, &mut buf, bold, italic, strike);
                 let tex: String = c[i + 1..e].iter().collect();
                 out.push(Span::Math(tex_runs(&tex)));
                 i = e + 1;
@@ -445,7 +489,7 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
             if let Some(e) = find_seq(c, i + 2, &[']', ']']) {
                 let body: String = c[i + 2..e].iter().collect();
                 if let Some(sp) = cross_ref(&body) {
-                    push_text(out, &mut buf, bold, italic);
+                    push_text(out, &mut buf, bold, italic, strike);
                     out.push(sp);
                     i = e + 2;
                     continue;
@@ -457,7 +501,7 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
             if let Some(m) = (i + 1..c.len()).find(|&k| c[k] == ']') {
                 if c.get(m + 1) == Some(&'(') {
                     if let Some(e) = (m + 2..c.len()).find(|&k| c[k] == ')') {
-                        push_text(out, &mut buf, bold, italic);
+                        push_text(out, &mut buf, bold, italic, strike);
                         let label: String = c[i + 1..m].iter().collect();
                         let url: String = c[m + 2..e].iter().collect();
                         out.push(Span::Link { label, link: DocLink::Url(url.trim().to_string()) });
@@ -472,7 +516,7 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
             if let Some(e) = (i + 2..c.len()).find(|&k| c[k] == ')') {
                 let name: String = c[i + 2..e].iter().collect();
                 if !name.is_empty() && !name.contains(' ') {
-                    push_text(out, &mut buf, bold, italic);
+                    push_text(out, &mut buf, bold, italic, strike);
                     out.push(Span::EqRef(name));
                     i = e + 1;
                     continue;
@@ -482,7 +526,7 @@ fn inline_into(c: &[char], bold: bool, italic: bool, out: &mut Vec<Span>) {
         buf.push(ch);
         i += 1;
     }
-    push_text(out, &mut buf, bold, italic);
+    push_text(out, &mut buf, bold, italic, strike);
 }
 
 fn cross_ref(body: &str) -> Option<Span> {
@@ -505,7 +549,7 @@ fn cross_ref(body: &str) -> Option<Span> {
     match omp::library::def(target) {
         Some(d) => Some(Span::Link { label: text.unwrap_or_else(|| d.name.to_string()), link: DocLink::Component(target.to_string()) }),
         // unknown kind: show the text without a dead link
-        None => Some(Span::Text { t: text.unwrap_or_else(|| target.to_string()), bold: false, italic: false, code: false }),
+        None => Some(Span::Text { t: text.unwrap_or_else(|| target.to_string()), bold: false, italic: false, code: false, strike: false }),
     }
 }
 
@@ -516,25 +560,51 @@ fn cross_ref(body: &str) -> Option<Span> {
 fn tex_runs(s: &str) -> Runs {
     let c: Vec<char> = s.chars().collect();
     let mut out = Runs::new();
-    conv(&c, &mut out, 0);
+    conv(&c, &mut out, 0, false);
     out
 }
 
-fn emit(out: &mut Runs, t: &str, pos: i8) {
+fn emit(out: &mut Runs, t: &str, pos: i8, upright: bool) {
     if t.is_empty() {
         return;
     }
     if let Some(l) = out.last_mut()
-        && l.1 == pos
+        && l.pos == pos
+        && l.upright == upright
     {
-        l.0.push_str(t);
+        l.text.push_str(t);
         return;
     }
-    out.push((t.to_string(), pos));
+    out.push(MathRun { text: t.to_string(), pos, upright });
+}
+
+fn is_upright_math_char(ch: char) -> bool {
+    // Digits, operators, punctuation, spaces, Unicode superscripts and math symbols stay upright;
+    // Latin / lowercase Greek letters are italic variables unless forced upright.
+    !ch.is_ascii_alphabetic() && !('\u{03B1}'..='\u{03C9}').contains(&ch)
+}
+
+fn emit_auto(out: &mut Runs, t: &str, pos: i8, force_upright: bool) {
+    if force_upright {
+        emit(out, t, pos, true);
+        return;
+    }
+    for ch in t.chars() {
+        let up = is_upright_math_char(ch);
+        let mut buf = [0u8; 4];
+        emit(out, ch.encode_utf8(&mut buf), pos, up);
+    }
+}
+
+fn is_std_func(name: &str) -> bool {
+    matches!(
+        name,
+        "sin" | "cos" | "tan" | "exp" | "ln" | "log" | "min" | "max" | "det" | "sinh" | "cosh" | "tanh" | "arcsin" | "arccos" | "arctan" | "lim" | "sup" | "inf" | "arg" | "Re" | "Im"
+    )
 }
 
 fn plain(r: &Runs) -> String {
-    r.iter().map(|(t, _)| t.as_str()).collect()
+    r.iter().map(|m| m.text.as_str()).collect()
 }
 
 /// Only glyphs that the default egui fonts contain (Latin-1 superscripts and the signs); the rest is drawn as
@@ -675,28 +745,34 @@ fn take_arg(c: &[char], mut i: usize) -> (Vec<char>, usize) {
     }
 }
 
-fn arg_runs(a: &[char]) -> Runs {
+fn arg_runs(a: &[char], force_upright: bool) -> Runs {
     let mut r = Runs::new();
-    conv(a, &mut r, 0);
+    conv(a, &mut r, 0, force_upright);
     r
 }
 
 /// Argument text, in parentheses when it is more than one simple character.
-fn grouped(a: &[char]) -> String {
-    let p = plain(&arg_runs(a));
+fn grouped(a: &[char], force_upright: bool) -> String {
+    let p = plain(&arg_runs(a, force_upright));
     if p.chars().count() > 1 && !p.chars().all(|ch| ch.is_alphanumeric()) { format!("({p})") } else { p }
 }
 
-fn script(arg: &[char], up: bool, out: &mut Runs, pos: i8) {
-    let p = plain(&arg_runs(arg));
+fn script(arg: &[char], up: bool, out: &mut Runs, pos: i8, force_upright: bool) {
+    let runs = arg_runs(arg, force_upright);
+    let p = plain(&runs);
     let mapped: Option<String> = p.chars().map(|ch| if up { sup_char(ch) } else { sub_char(ch) }).collect();
     match mapped {
-        Some(m) if !p.is_empty() => emit(out, &m, pos),
-        _ => emit(out, &p, if pos != 0 { pos } else if up { 1 } else { -1 }),
+        Some(m) if !p.is_empty() => emit(out, &m, pos, true),
+        _ => {
+            let target_pos = if pos != 0 { pos } else if up { 1 } else { -1 };
+            for r in runs {
+                emit(out, &r.text, target_pos, r.upright);
+            }
+        }
     }
 }
 
-fn conv(c: &[char], out: &mut Runs, pos: i8) {
+fn conv(c: &[char], out: &mut Runs, pos: i8, force_upright: bool) {
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
@@ -706,10 +782,10 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
             '^' | '_' => {
                 let (a, ni) = take_arg(c, i);
                 i = ni;
-                script(&a, ch == '^', out, pos);
+                script(&a, ch == '^', out, pos, force_upright);
             }
-            '*' => emit(out, "·", pos),
-            '-' => emit(out, "−", pos),
+            '*' => emit(out, "·", pos, true),
+            '-' => emit(out, "−", pos, true),
             '\\' => {
                 if i >= c.len() {
                     break;
@@ -718,8 +794,8 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
                 if !n.is_ascii_alphabetic() {
                     i += 1;
                     match n {
-                        ',' | ';' | ':' | ' ' | '\\' => emit(out, " ", pos),
-                        '{' | '}' | '%' | '_' | '$' | '&' | '#' => emit(out, &n.to_string(), pos),
+                        ',' | ';' | ':' | ' ' | '\\' => emit(out, " ", pos, true),
+                        '{' | '}' | '%' | '_' | '$' | '&' | '#' => emit(out, &n.to_string(), pos, true),
                         _ => {}
                     }
                     continue;
@@ -734,7 +810,9 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
                         let (a, n1) = take_arg(c, i);
                         let (b, n2) = take_arg(c, n1);
                         i = n2;
-                        emit(out, &format!("{}/{}", grouped(&a), grouped(&b)), pos);
+                        emit_auto(out, &grouped(&a, force_upright), pos, force_upright);
+                        emit(out, "/", pos, true);
+                        emit_auto(out, &grouped(&b, force_upright), pos, force_upright);
                     }
                     "sqrt" => {
                         // optional index [n] is dropped
@@ -746,9 +824,15 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
                         }
                         let (a, n1) = take_arg(c, i);
                         i = n1;
-                        let p = plain(&arg_runs(&a));
-                        let t = if p.chars().count() == 1 { format!("√{p}") } else { format!("√({p})") };
-                        emit(out, &t, pos);
+                        let p = plain(&arg_runs(&a, force_upright));
+                        emit(out, "√", pos, true);
+                        if p.chars().count() == 1 {
+                            emit_auto(out, &p, pos, force_upright);
+                        } else {
+                            emit(out, "(", pos, true);
+                            emit_auto(out, &p, pos, force_upright);
+                            emit(out, ")", pos, true);
+                        }
                     }
                     "dot" | "ddot" | "hat" | "bar" | "vec" | "tilde" => {
                         let (a, n1) = take_arg(c, i);
@@ -761,7 +845,7 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
                             "vec" => '\u{20D7}',
                             _ => '\u{303}',
                         };
-                        let p = plain(&arg_runs(&a));
+                        let p = plain(&arg_runs(&a, force_upright));
                         let mut chars = p.chars();
                         let mut t = String::new();
                         if let Some(f) = chars.next() {
@@ -769,26 +853,35 @@ fn conv(c: &[char], out: &mut Runs, pos: i8) {
                             t.push(mark);
                         }
                         t.extend(chars);
-                        emit(out, &t, pos);
+                        emit(out, &t, pos, force_upright);
                     }
-                    "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" | "boldsymbol" | "mathcal" | "mathbb" => {
+                    "text" | "mathrm" | "mathbf" | "operatorname" | "mathbb" => {
                         let (a, n1) = take_arg(c, i);
                         i = n1;
                         let mut r = Runs::new();
-                        conv(&a, &mut r, pos);
-                        for (t, p) in r {
-                            emit(out, &t, p);
+                        conv(&a, &mut r, pos, true);
+                        for m in r {
+                            emit(out, &m.text, m.pos, true);
+                        }
+                    }
+                    "mathit" | "boldsymbol" | "mathcal" => {
+                        let (a, n1) = take_arg(c, i);
+                        i = n1;
+                        let mut r = Runs::new();
+                        conv(&a, &mut r, pos, false);
+                        for m in r {
+                            emit(out, &m.text, m.pos, m.upright);
                         }
                     }
                     "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "displaystyle" => {}
                     n => match symbol(n) {
-                        Some(s) => emit(out, s, pos),
-                        // function names and unknown commands: the name itself
-                        None => emit(out, n, pos),
+                        Some(s) => emit_auto(out, s, pos, force_upright),
+                        // standard functions stay upright; unknown commands keep their name upright
+                        None => emit(out, n, pos, force_upright || is_std_func(n)),
                     },
                 }
             }
-            _ => emit(out, &ch.to_string(), pos),
+            _ => emit(out, &ch.to_string(), pos, force_upright || is_upright_math_char(ch)),
         }
     }
 }
@@ -802,19 +895,20 @@ fn body_size(ui: &egui::Ui) -> f32 {
 }
 
 fn append_runs(job: &mut LayoutJob, ui: &egui::Ui, runs: &Runs, size: f32, color: Color32) {
-    for (t, pos) in runs {
+    let sub_size = (size * 0.78).max(10.5);
+    for r in runs {
         let fmt = TextFormat {
-            font_id: FontId::proportional(if *pos == 0 { size } else { size * 0.72 }),
+            font_id: FontId::proportional(if r.pos == 0 { size } else { sub_size }),
             color,
-            italics: true,
-            valign: match pos {
+            italics: !r.upright,
+            valign: match r.pos {
                 1 => Align::TOP,
                 -1 => Align::BOTTOM,
                 _ => Align::Center,
             },
             ..Default::default()
         };
-        job.append(t, 0.0, fmt);
+        job.append(&r.text, 0.0, fmt);
     }
     let _ = ui;
 }
@@ -824,16 +918,12 @@ fn math_color(ui: &egui::Ui) -> Color32 {
 }
 
 fn highlight_colors(ui: &egui::Ui, is_active: bool) -> (Color32, Color32) {
-    if ui.visuals().dark_mode {
-        if is_active {
-            (Color32::from_rgb(220, 130, 24), Color32::from_rgb(18, 18, 18))
-        } else {
-            (Color32::from_rgb(130, 100, 18), Color32::from_rgb(255, 250, 224))
-        }
-    } else if is_active {
-        (Color32::from_rgb(255, 168, 52), Color32::from_rgb(15, 15, 15))
+    let dark = ui.visuals().dark_mode;
+    if is_active {
+        let bg = theme::warn(dark);
+        (bg, theme::contrast_ink(bg))
     } else {
-        (Color32::from_rgb(255, 232, 128), Color32::from_rgb(24, 24, 24))
+        (theme::warn_bg(dark), theme::warn(dark))
     }
 }
 
@@ -876,82 +966,154 @@ fn append_highlighted(
     }
 }
 
-/// Lays out spans: runs of plain text become single wrapped labels, links separate clickable widgets.
+/// Splits `s` into word tokens preserving trailing spaces so `horizontal_wrapped` wraps inline
+/// text smoothly around clickable links without jumping to a new line.
+fn split_inline_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_ws = false;
+    for (i, ch) in s.char_indices() {
+        let ws = ch.is_whitespace();
+        if !ws && in_ws && i > start {
+            out.push(&s[start..i]);
+            start = i;
+        }
+        in_ws = ws;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Splits a span slice on explicit newline characters (`'\n'`) inside text spans into logical lines.
+fn split_spans_lines(spans: &[Span]) -> Vec<Vec<Span>> {
+    let mut lines: Vec<Vec<Span>> = vec![vec![]];
+    for sp in spans {
+        if let Span::Text { t, bold, italic, code, strike } = sp
+            && t.contains('\n')
+        {
+            for (li, part) in t.split('\n').enumerate() {
+                if li > 0 {
+                    lines.push(vec![]);
+                }
+                if !part.is_empty() {
+                    lines.last_mut().unwrap().push(Span::Text {
+                        t: part.to_string(),
+                        bold: *bold,
+                        italic: *italic,
+                        code: *code,
+                        strike: *strike,
+                    });
+                }
+            }
+        } else {
+            lines.last_mut().unwrap().push(sp.clone());
+        }
+    }
+    lines
+}
+
+/// Lays out spans: runs of plain text become single wrapped labels, links flow inline with word-level wrapping.
 fn show_spans(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, clicked: &mut Option<DocLink>, search: &mut SearchHighlight<'_>) {
     let has_link = spans.iter().any(|s| matches!(s, Span::Link { .. }));
     let text_col = if strong { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
     let strong_col = ui.visuals().strong_text_color();
     let code_bg = ui.visuals().code_bg_color;
-    let build = |ui: &mut egui::Ui, clicked: &mut Option<DocLink>, search: &mut SearchHighlight<'_>| {
+    let make_fmt = |bold: bool, italic: bool, code: bool, strike: bool| -> TextFormat {
+        let col = if bold || strong { strong_col } else { text_col };
+        TextFormat {
+            font_id: if code { FontId::monospace((size * 0.92).max(theme::FONT_MIN)) } else { FontId::proportional(size) },
+            color: col,
+            italics: italic,
+            strikethrough: if strike { Stroke::new(1.0, col) } else { Stroke::NONE },
+            background: if code { code_bg } else { Color32::TRANSPARENT },
+            ..Default::default()
+        }
+    };
+    if has_link {
+        for line in split_spans_lines(spans) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for sp in &line {
+                    match sp {
+                        Span::Text { t, bold, italic, code, strike } => {
+                            let fmt = make_fmt(*bold, *italic, *code, *strike);
+                            for tok in split_inline_tokens(t) {
+                                let mut job = LayoutJob::default();
+                                let mut hit_active = false;
+                                append_highlighted(&mut job, tok, fmt.clone(), ui, search, &mut hit_active);
+                                let r = ui.add(egui::Label::new(job));
+                                if hit_active && search.scroll_to_active {
+                                    r.scroll_to_me(Some(Align::Center));
+                                }
+                            }
+                        }
+                        Span::Math(runs) => {
+                            let mut job = LayoutJob::default();
+                            append_runs(&mut job, ui, runs, size, math_color(ui));
+                            ui.add(egui::Label::new(job));
+                        }
+                        Span::EqRef(n) => {
+                            ui.label(RichText::new(format!("({n})")).size(size).color(text_col));
+                        }
+                        Span::Link { label, link } => {
+                            let mut link_active = false;
+                            let r = if search.query_lower.is_empty() {
+                                ui.link(RichText::new(label).size(size))
+                            } else {
+                                let mut ljob = LayoutJob::default();
+                                let lfmt = TextFormat {
+                                    font_id: FontId::proportional(size),
+                                    color: ui.visuals().hyperlink_color,
+                                    ..Default::default()
+                                };
+                                append_highlighted(&mut ljob, label, lfmt, ui, search, &mut link_active);
+                                ui.link(ljob)
+                            };
+                            if link_active && search.scroll_to_active {
+                                r.scroll_to_me(Some(Align::Center));
+                            }
+                            let r = match link {
+                                DocLink::Component(k) => r.on_hover_text(format!("Component reference: {k}")),
+                                DocLink::Manual(s) => r.on_hover_text(format!("Manual: {s}")),
+                                DocLink::Example(e) => r.on_hover_text(format!("Example: {e}")),
+                                DocLink::Url(u) => r.on_hover_text(u.as_str()),
+                            };
+                            if r.clicked() {
+                                *clicked = Some(link.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    } else {
         let mut job = LayoutJob::default();
         let mut hit_active = false;
-        let flush = |ui: &mut egui::Ui, job: &mut LayoutJob, hit_active: &mut bool, scroll: bool| {
-            if !job.is_empty() {
-                let r = ui.add(egui::Label::new(std::mem::take(job)));
-                if *hit_active && scroll {
-                    r.scroll_to_me(Some(Align::Center));
-                }
-                *hit_active = false;
-            }
-        };
         for sp in spans {
             match sp {
-                Span::Text { t, bold, italic, code } => {
-                    let fmt = TextFormat {
-                        font_id: if *code { FontId::monospace(size * 0.92) } else { FontId::proportional(size) },
-                        color: if *bold || strong { strong_col } else { text_col },
-                        italics: *italic,
-                        background: if *code { code_bg } else { Color32::TRANSPARENT },
-                        ..Default::default()
-                    };
+                Span::Text { t, bold, italic, code, strike } => {
+                    let fmt = make_fmt(*bold, *italic, *code, *strike);
                     append_highlighted(&mut job, t, fmt, ui, search, &mut hit_active);
                 }
                 Span::Math(runs) => append_runs(&mut job, ui, runs, size, math_color(ui)),
                 Span::EqRef(n) => job.append(&format!("({n})"), 0.0, TextFormat { font_id: FontId::proportional(size), color: text_col, ..Default::default() }),
-                Span::Link { label, link } => {
-                    flush(ui, &mut job, &mut hit_active, search.scroll_to_active);
-                    let mut link_active = false;
-                    let r = if search.query_lower.is_empty() {
-                        ui.link(RichText::new(label).size(size))
-                    } else {
-                        let mut ljob = LayoutJob::default();
-                        let lfmt = TextFormat {
-                            font_id: FontId::proportional(size),
-                            color: ui.visuals().hyperlink_color,
-                            ..Default::default()
-                        };
-                        append_highlighted(&mut ljob, label, lfmt, ui, search, &mut link_active);
-                        ui.link(ljob)
-                    };
-                    if link_active && search.scroll_to_active {
-                        r.scroll_to_me(Some(Align::Center));
-                    }
-                    let r = match link {
-                        DocLink::Component(k) => r.on_hover_text(format!("Component reference: {k}")),
-                        DocLink::Manual(s) => r.on_hover_text(format!("Manual: {s}")),
-                        DocLink::Example(e) => r.on_hover_text(format!("Example: {e}")),
-                        DocLink::Url(u) => r.on_hover_text(u.as_str()),
-                    };
-                    if r.clicked() {
-                        *clicked = Some(link.clone());
-                    }
-                }
+                Span::Link { .. } => {}
             }
         }
-        flush(ui, &mut job, &mut hit_active, search.scroll_to_active);
-    };
-    if has_link {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            build(ui, clicked, search);
-        });
-    } else {
-        build(ui, clicked, search);
+        if !job.is_empty() {
+            let r = ui.add(egui::Label::new(job).wrap());
+            if hit_active && search.scroll_to_active {
+                r.scroll_to_me(Some(Align::Center));
+            }
+        }
     }
 }
 
 fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<DocLink>, first: bool, search: &mut SearchHighlight<'_>) {
     let size = body_size(ui);
+    let dark = ui.visuals().dark_mode;
     match b {
         Block::Heading(level, spans) => {
             if !first {
@@ -960,7 +1122,8 @@ fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<Do
             let s = match level {
                 1 => size * 1.55,
                 2 => size * 1.3,
-                _ => size * 1.12,
+                3 => size * 1.12,
+                _ => size * 1.04,
             };
             show_spans(ui, spans, s, true, clicked, search);
             if *level <= 2 {
@@ -981,54 +1144,107 @@ fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<Do
             });
             ui.add_space(2.0);
         }
-        Block::Table { head, rows } => {
-            egui::Grid::new(("md_table", bi)).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                for h in head {
-                    show_spans(ui, h, size, true, clicked, search);
-                }
-                if !head.is_empty() {
-                    ui.end_row();
-                }
-                for r in rows {
-                    for cell in r {
-                        show_spans(ui, cell, size, false, clicked, search);
+        Block::Quote(inner) => {
+            let resp = egui::Frame::NONE
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(theme::R_SM)
+                .inner_margin(egui::Margin { left: 12, right: 10, top: 6, bottom: 6 })
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                    for (qi, qb) in inner.iter().enumerate() {
+                        render_block(ui, bi.wrapping_mul(31).wrapping_add(qi), qb, clicked, qi == 0, search);
                     }
-                    ui.end_row();
-                }
+                });
+            let r = resp.response.rect;
+            let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 3.0, r.max.y));
+            ui.painter().rect_filled(bar, theme::R_SM, theme::accent(dark));
+            ui.add_space(6.0);
+        }
+        Block::Table { head, rows } => {
+            egui::ScrollArea::horizontal().id_salt(("md_table_scroll", bi)).show(ui, |ui| {
+                egui::Grid::new(("md_table", bi)).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for h in head {
+                        show_spans(ui, h, size, true, clicked, search);
+                    }
+                    if !head.is_empty() {
+                        ui.end_row();
+                    }
+                    for r in rows {
+                        for cell in r {
+                            show_spans(ui, cell, size, false, clicked, search);
+                        }
+                        ui.end_row();
+                    }
+                });
             });
             ui.add_space(6.0);
         }
         Block::Eq { num, runs } => {
             let w = ui.available_width();
+            let num_txt = format!("({num})");
+            let num_galley = ui.painter().layout_no_wrap(num_txt.clone(), FontId::proportional(size), ui.visuals().weak_text_color());
+            let num_reserve = num_galley.size().x + 14.0;
             let mut job = LayoutJob::default();
             append_runs(&mut job, ui, runs, size * 1.15, math_color(ui));
-            job.wrap.max_width = (w - 80.0).max(60.0);
+            job.wrap.max_width = (w - num_reserve - 8.0).max(48.0);
             let galley = ui.painter().layout_job(job);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 8.0), Sense::hover());
-            let pos = rect.center() - galley.size() / 2.0;
-            ui.painter().galley(pos, galley, math_color(ui));
-            ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, format!("({num})"), FontId::proportional(size), ui.visuals().weak_text_color());
+            let h = galley.size().y.max(num_galley.size().y) + 8.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let usable_w = (w - num_reserve).max(48.0);
+            let eq_x = (rect.left() + 0.5 * (usable_w - galley.size().x)).clamp(rect.left(), (rect.right() - num_reserve - galley.size().x).max(rect.left()));
+            let eq_y = rect.center().y - 0.5 * galley.size().y;
+            ui.painter().galley(egui::pos2(eq_x, eq_y), galley, math_color(ui));
+            ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, num_txt, FontId::proportional(size), ui.visuals().weak_text_color());
             ui.add_space(4.0);
         }
-        Block::Code(code) => {
-            egui::Frame::new().fill(ui.visuals().code_bg_color).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
-                if search.query_lower.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(code).monospace().size(size * 0.92)));
-                } else {
-                    let mut job = LayoutJob::default();
-                    let mut hit_active = false;
-                    let fmt = TextFormat {
-                        font_id: FontId::monospace(size * 0.92),
-                        color: ui.visuals().text_color(),
-                        ..Default::default()
-                    };
-                    append_highlighted(&mut job, code, fmt, ui, search, &mut hit_active);
-                    let r = ui.add(egui::Label::new(job));
-                    if hit_active && search.scroll_to_active {
-                        r.scroll_to_me(Some(Align::Center));
-                    }
-                }
-            });
+        Block::Code { lang, code } => {
+            let copy_id = ui.scope_id().with(("md_code_copied", bi));
+            let now = ui.ctx().input(|i| i.time);
+            let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copy_id));
+            let copied = copied_at.is_some_and(|t| now - t < 1.5);
+            egui::Frame::NONE
+                .fill(ui.visuals().code_bg_color)
+                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                .corner_radius(theme::R_SM)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                    ui.horizontal(|ui| {
+                        let lang_lbl = if lang.is_empty() { "code" } else { lang.as_str() };
+                        ui.label(RichText::new(lang_lbl).small().monospace().weak());
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let ic = if copied { icons::ui::COPY_CHECK } else { icons::ui::COPY };
+                            let tip = if copied { "Copied" } else { "Copy code" };
+                            if icons::tool_button(ui, ic, 13.0, tip).clicked() {
+                                ui.ctx().copy_text(code.clone());
+                                ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
+                            }
+                            if copied {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                            }
+                        });
+                    });
+                    ui.separator();
+                    let code_size = (size * 0.92).max(theme::FONT_MIN);
+                    egui::ScrollArea::horizontal().id_salt(("md_code_scroll", bi)).show(ui, |ui| {
+                        if search.query_lower.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(code).monospace().size(code_size)).extend());
+                        } else {
+                            let mut job = LayoutJob::default();
+                            let mut hit_active = false;
+                            let fmt = TextFormat {
+                                font_id: FontId::monospace(code_size),
+                                color: ui.visuals().text_color(),
+                                ..Default::default()
+                            };
+                            append_highlighted(&mut job, code, fmt, ui, search, &mut hit_active);
+                            let r = ui.add(egui::Label::new(job).extend());
+                            if hit_active && search.scroll_to_active {
+                                r.scroll_to_me(Some(Align::Center));
+                            }
+                        }
+                    });
+                });
             ui.add_space(6.0);
         }
         Block::Rule => {
@@ -1061,7 +1277,7 @@ mod tests {
         spans
             .iter()
             .filter_map(|s| match s {
-                Span::Text { t, bold, italic, code } => Some((t.clone(), *bold, *italic, *code)),
+                Span::Text { t, bold, italic, code, .. } => Some((t.clone(), *bold, *italic, *code)),
                 _ => None,
             })
             .collect()
@@ -1084,9 +1300,10 @@ mod tests {
                 Block::Heading(..) => "heading",
                 Block::Para(_) => "para",
                 Block::Item { .. } => "item",
+                Block::Quote(_) => "quote",
                 Block::Table { .. } => "table",
                 Block::Eq { .. } => "eq",
-                Block::Code(_) => "code",
+                Block::Code { .. } => "code",
                 Block::Rule => "rule",
             })
             .collect()
@@ -1098,6 +1315,7 @@ mod tests {
         for b in blocks {
             match b {
                 Block::Heading(_, s) | Block::Para(s) | Block::Item { spans: s, .. } => v.extend(s.iter()),
+                Block::Quote(inner) => v.extend(all_spans(inner)),
                 Block::Table { head, rows } => {
                     v.extend(head.iter().flatten());
                     v.extend(rows.iter().flatten().flatten());
@@ -1116,19 +1334,39 @@ mod tests {
     }
 
     fn runs(tex: &str) -> Vec<(String, i8)> {
-        tex_runs(tex)
+        let mut out: Vec<(String, i8)> = Vec::new();
+        for r in tex_runs(tex) {
+            if let Some(last) = out.last_mut()
+                && last.1 == r.pos
+            {
+                last.0.push_str(&r.text);
+            } else {
+                out.push((r.text, r.pos));
+            }
+        }
+        out
     }
 
     // ---- block parser ----
 
     #[test]
-    fn headings_levels_one_to_three_only() {
-        let b = parse("# One\n## Two\n### Three\n#### Four\n#NoSpace");
-        assert_eq!(kinds(&b), ["heading", "heading", "heading", "para"]);
+    fn headings_levels_one_to_four() {
+        let b = parse("# One\n## Two\n### Three\n#### Four\n##### Five\n#NoSpace");
+        assert_eq!(kinds(&b), ["heading", "heading", "heading", "heading", "para"]);
         let levels: Vec<u8> = b.iter().filter_map(|x| if let Block::Heading(l, _) = x { Some(*l) } else { None }).collect();
-        assert_eq!(levels, [1, 2, 3]);
-        // four hashes and a missing space are text; single newlines inside a paragraph stay line breaks
-        assert_eq!(flat(match &b[3] { Block::Para(s) => s, _ => unreachable!() }), "#### Four\n#NoSpace");
+        assert_eq!(levels, [1, 2, 3, 4]);
+        // five hashes and a missing space are text; single newlines inside a paragraph stay line breaks
+        assert_eq!(flat(match &b[4] { Block::Para(s) => s, _ => unreachable!() }), "##### Five\n#NoSpace");
+    }
+
+    #[test]
+    fn blockquote_and_strikethrough() {
+        let b = parse("> Quoted ~~old~~ **new**");
+        assert_eq!(kinds(&b), ["quote"]);
+        let Block::Quote(inner) = &b[0] else { unreachable!() };
+        assert_eq!(kinds(inner), ["para"]);
+        let Block::Para(spans) = &inner[0] else { unreachable!() };
+        assert!(spans.iter().any(|s| matches!(s, Span::Text { t, strike: true, .. } if t == "old")));
     }
 
     #[test]
@@ -1205,7 +1443,10 @@ mod tests {
         let b = parse("before\n```rust\nlet x = 1;\n  **not bold**\n```\nafter");
         assert_eq!(kinds(&b), ["para", "code", "para"]);
         match &b[1] {
-            Block::Code(c) => assert_eq!(c, "let x = 1;\n  **not bold**"),
+            Block::Code { lang, code } => {
+                assert_eq!(lang, "rust");
+                assert_eq!(code, "let x = 1;\n  **not bold**");
+            }
             _ => unreachable!(),
         }
     }

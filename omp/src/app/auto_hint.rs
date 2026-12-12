@@ -398,9 +398,138 @@ pub fn resolve(
     }
 
     // ------------------------------------------------------------------ 5b. SPH (per-component particle detail)
-    let sph_dom_resolved = |dom: &Component| -> (bool, [f64; 3], f64, f64) {
-        let dim3 = choice_str(dom, "dim").contains("3D");
-        let size = eval_vec3(dom, "size", ex, [1.0, 0.8, 0.6]).map(|v| v.abs().max(1e-4));
+    let sph_asset_bounds = |asset_id: u32| -> Option<([f64; 3], [f64; 3], bool)> {
+        let asset = project.geometry(asset_id)?;
+        let env = omp::geom::eval::case_env(ex.cases, ex.case);
+        if let Ok(Some(prim)) = asset.single_primitive(&env) {
+            match prim {
+                omp::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg } => {
+                    let q = omp::assemble::euler_quat(rot_deg);
+                    let h = [0.5 * size[0].abs(), 0.5 * size[1].abs(), 0.5 * size[2].abs()];
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for sx in [-1.0, 1.0] {
+                        for sy in [-1.0, 1.0] {
+                            for sz in [-1.0, 1.0] {
+                                let r = omp::assemble::qrot(q, [sx * h[0], sy * h[1], sz * h[2]]);
+                                for k in 0..3 {
+                                    let v = center[k] + r[k];
+                                    lo[k] = lo[k].min(v);
+                                    hi[k] = hi[k].max(v);
+                                }
+                            }
+                        }
+                    }
+                    return Some((lo, hi, false));
+                }
+                omp::geom::eval::EvaluatedPrimitive::Sphere { center, radius } => {
+                    let r = radius.abs();
+                    return Some(([center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + r], false));
+                }
+                omp::geom::eval::EvaluatedPrimitive::Cylinder { a, b, radius } => {
+                    let r = radius.abs();
+                    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                    let mut lo = [0.0; 3];
+                    let mut hi = [0.0; 3];
+                    for k in 0..3 {
+                        let ak = d[k] / len;
+                        let ext = r * (1.0 - ak * ak).max(0.0).sqrt();
+                        lo[k] = a[k].min(b[k]) - ext;
+                        hi[k] = a[k].max(b[k]) + ext;
+                    }
+                    return Some((lo, hi, false));
+                }
+                omp::geom::eval::EvaluatedPrimitive::Ellipsoid { center, semi, .. } => {
+                    let s = [semi[0].abs(), semi[1].abs(), semi[2].abs()];
+                    return Some(([center[0] - s[0], center[1] - s[1], center[2] - s[2]], [center[0] + s[0], center[1] + s[1], center[2] + s[2]], false));
+                }
+                omp::geom::eval::EvaluatedPrimitive::Rect { center, size, angle_deg } => {
+                    let rad = angle_deg.to_radians();
+                    let (ca, sa) = (rad.cos(), rad.sin());
+                    let (hx, hy) = (0.5 * size[0].abs(), 0.5 * size[1].abs());
+                    let mut lo = [f64::INFINITY, f64::INFINITY, 0.0];
+                    let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0];
+                    for [lx, ly] in [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]] {
+                        let x = center[0] + ca * lx - sa * ly;
+                        let y = center[1] + sa * lx + ca * ly;
+                        lo[0] = lo[0].min(x);
+                        lo[1] = lo[1].min(y);
+                        hi[0] = hi[0].max(x);
+                        hi[1] = hi[1].max(y);
+                    }
+                    return Some((lo, hi, true));
+                }
+                omp::geom::eval::EvaluatedPrimitive::Circle { center, radius } => {
+                    let r = radius.abs();
+                    return Some(([center[0] - r, center[1] - r, 0.0], [center[0] + r, center[1] + r, 0.0], true));
+                }
+                _ => {}
+            }
+        }
+        let out = omp::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries)).ok()?;
+        if !out.preview.verts.is_empty() {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for v in &out.preview.verts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            if lo[0].is_finite() {
+                return Some((lo, hi, false));
+            }
+        }
+        if let Some(g2) = out.geom2d.as_ref() {
+            let rings = g2.region(g2.auto_tol());
+            let mut lo = [f64::INFINITY, f64::INFINITY, 0.0];
+            let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0];
+            for ring in &rings {
+                for v in ring {
+                    lo[0] = lo[0].min(v[0]);
+                    lo[1] = lo[1].min(v[1]);
+                    hi[0] = hi[0].max(v[0]);
+                    hi[1] = hi[1].max(v[1]);
+                }
+            }
+            if lo[0].is_finite() {
+                return Some((lo, hi, true));
+            }
+        }
+        None
+    };
+
+    let sph_dom_axes = |dom: &Component| -> [usize; 3] {
+        let plane = choice_str(dom, "plane");
+        let normal_axis = if plane.starts_with("x–z") {
+            1
+        } else if plane.starts_with("y–z") {
+            0
+        } else {
+            2
+        };
+        let (ax0, ax1) = omp::cfd::viz::plane_axes(normal_axis);
+        [ax0, ax1, normal_axis]
+    };
+
+    let sph_dom_base = |dom: &Component| -> (bool, [usize; 3], [f64; 3], f64, f64) {
+        let dim3 = choice_str(dom, "dim").starts_with("3D");
+        let axes = sph_dom_axes(dom);
+        let mut size = eval_vec3(dom, "size", ex, [1.0, 0.8, 0.6]).map(|v| v.abs().max(1e-4));
+        if choice_str(dom, "wall_mode").starts_with("Geometry")
+            && let Some(gref) = dom.geom.as_ref()
+            && let Some((lo, hi, is_2d)) = sph_asset_bounds(gref.asset_id)
+        {
+            if !dim3 && is_2d {
+                size[axes[0]] = (hi[0] - lo[0]).abs().max(1e-4);
+                size[axes[1]] = (hi[1] - lo[1]).abs().max(1e-4);
+            } else {
+                for k in 0..3 {
+                    size[k] = (hi[k] - lo[k]).abs().max(1e-4);
+                }
+            }
+        }
         let explicit_dx = eval_num(dom, "dx", ex, 0.025).max(1e-5);
         let particles_across = match dom.params.get("particles_across") {
             Some(Value::Int(i)) => *i,
@@ -411,26 +540,124 @@ pub fn resolve(
         } else {
             choice_str(dom, "detail")
         };
-        let dx = omp::sph::defs::resolve_dx(detail, dim3, size, particles_across, explicit_dx);
+        let size_plane = if dim3 {
+            size
+        } else {
+            [size[axes[0]], size[axes[1]], size[axes[2]]]
+        };
+        let dx_dom = omp::sph::defs::resolve_dx(detail, dim3, size_plane, particles_across, explicit_dx);
         let h_ratio = eval_num(dom, "h_ratio", ex, 1.3).clamp(1.05, 2.0);
-        (dim3, size, dx, h_ratio)
+        (dim3, axes, size, dx_dom, h_ratio)
     };
+
+    let sph_liquid_raw_dx = |lc: &Component, dim3: bool, axes: [usize; 3], dx_dom: f64| -> f64 {
+        let src = choice_str(lc, "source");
+        let sz = eval_vec3(lc, "size", ex, [0.35, 0.55, 0.55]).map(|v| v.abs());
+        let rad = eval_num(lc, "radius", ex, 0.15).abs();
+        let h_cyl = eval_num(lc, "height", ex, 0.30).abs();
+        let span = if src.starts_with("Geometry")
+            && let Some(gref) = lc.geom.as_ref()
+            && let Some((lo, hi, is_2d)) = sph_asset_bounds(gref.asset_id)
+        {
+            if dim3 {
+                (hi[0] - lo[0]).abs().max((hi[1] - lo[1]).abs()).max((hi[2] - lo[2]).abs())
+            } else if is_2d {
+                (hi[0] - lo[0]).abs().max((hi[1] - lo[1]).abs())
+            } else {
+                (hi[axes[0]] - lo[axes[0]]).abs().max((hi[axes[1]] - lo[axes[1]]).abs())
+            }
+        } else if src.starts_with("Sphere") {
+            2.0 * rad
+        } else if src.starts_with("Cylinder") {
+            (2.0 * rad).max(h_cyl)
+        } else if dim3 {
+            sz[0].max(sz[1]).max(sz[2])
+        } else {
+            sz[axes[0]].max(sz[axes[1]])
+        }
+        .max(1e-4);
+        let detail = if !lc.params.contains_key("detail") && lc.params.contains_key("dx") {
+            omp::sph::defs::REGION_DETAIL_LEVELS[6]
+        } else {
+            choice_str(lc, "detail")
+        };
+        let pa = match lc.params.get("particles_across") {
+            Some(Value::Int(i)) => *i,
+            _ => 24,
+        };
+        let edx = eval_num(lc, "dx", ex, dx_dom).max(1e-5);
+        omp::sph::defs::resolve_region_dx(detail, dx_dom, dim3, span, pa, edx)
+    };
+
+    let sph_inlet_raw_dx = |ec: &Component, dim3: bool, dx_dom: f64| -> f64 {
+        let opening = choice_str(ec, "opening");
+        let (sa, sb, r) = (
+            eval_num(ec, "size_a", ex, 0.06).abs(),
+            eval_num(ec, "size_b", ex, 0.06).abs(),
+            eval_num(ec, "radius", ex, 0.04).abs(),
+        );
+        let span = if opening.starts_with("Circle") {
+            2.0 * r
+        } else if dim3 {
+            sa.max(sb)
+        } else {
+            sa
+        }
+        .max(1e-4);
+        let detail = if !ec.params.contains_key("detail") && ec.params.contains_key("dx") {
+            omp::sph::defs::REGION_DETAIL_LEVELS[6]
+        } else {
+            choice_str(ec, "detail")
+        };
+        let pa = match ec.params.get("particles_across") {
+            Some(Value::Int(i)) => *i,
+            _ => 8,
+        };
+        let edx = eval_num(ec, "dx", ex, dx_dom).max(1e-5);
+        omp::sph::defs::resolve_region_dx(detail, dx_dom, dim3, span, pa, edx)
+    };
+
+    // Match `sph/link.rs`: effective kernel & wall spacing is the coarsest active liquid/inlet spacing.
+    let sph_dom_resolved = |dom: &Component| -> (bool, [usize; 3], [f64; 3], f64, f64, f64) {
+        let (dim3, axes, size, dx_dom, h_ratio) = sph_dom_base(dom);
+        let mut dx_eff_opt: Option<f64> = None;
+        for oc in connected_comps(project, dom.id, Some("objects")) {
+            let child_dx = if oc.kind == "sph_liquid" {
+                Some(sph_liquid_raw_dx(oc, dim3, axes, dx_dom))
+            } else if oc.kind == "sph_inlet" {
+                Some(sph_inlet_raw_dx(oc, dim3, dx_dom))
+            } else {
+                None
+            };
+            if let Some(cdx) = child_dx {
+                dx_eff_opt = Some(dx_eff_opt.map_or(cdx, |cur| cur.max(cdx)));
+            }
+        }
+        let dx_eff = dx_eff_opt.unwrap_or(dx_dom);
+        (dim3, axes, size, dx_dom, dx_eff, h_ratio)
+    };
+
     let sph_parent_dom = |c: &Component| -> Option<&Component> {
         connected_comps(project, c.id, Some("domain")).into_iter().find(|oc| oc.kind == "sph_domain")
             .or_else(|| connected_comps(project, c.id, None).into_iter().find(|oc| oc.kind == "sph_domain"))
     };
 
     if kind == "sph_domain" {
-        let (dim3, size, dx, h_ratio) = sph_dom_resolved(comp);
-        let h = h_ratio * dx;
+        let (dim3, axes, size, dx_dom, dx_eff, h_ratio) = sph_dom_resolved(comp);
+        let h = h_ratio * dx_eff;
         match key {
             "detail" | "particles_across" | "dx" => {
-                let s_dx = fmt_val(dx, "m", if key == "dx" { disp_unit } else { "" });
+                let s_dx = fmt_val(dx_eff, "m", if key == "dx" { disp_unit } else { "" });
                 let s_h = fmt_val(h, "m", "");
                 let s_r = fmt_val(2.0 * h, "m", "");
+                let extra = if (dx_eff - dx_dom).abs() > 1e-9 * dx_eff.max(1.0) {
+                    format!(" (coarsest active region/emitter spacing; domain base Δx = {})", fmt_val(dx_dom, "m", ""))
+                } else {
+                    String::new()
+                };
                 return Some((
                     format!("Δx = {s_dx}"),
-                    format!("Resolved base domain particle spacing Δx = {s_dx} (smoothing length h = {s_h}, kernel support 2h = {s_r}). Child regions/emitters set to 'Inherit from domain' use this spacing."),
+                    format!("Resolved effective domain spacing Δx = {s_dx}{extra} (smoothing length h = {s_h}, kernel support 2h = {s_r}). Child regions/emitters set to 'Inherit from domain' use base Δx."),
                 ));
             }
             "h_ratio" => {
@@ -438,19 +665,12 @@ pub fn resolve(
                 let s_r = fmt_val(2.0 * h, "m", "");
                 return Some((
                     format!("h = {s_h}"),
-                    format!("Smoothing length h = {s_h} and compact kernel support radius 2h = {s_r} for base spacing Δx = {}.", fmt_val(dx, "m", "")),
+                    format!("Smoothing length h = {s_h} and compact kernel support radius 2h = {s_r} for effective spacing Δx = {}.", fmt_val(dx_eff, "m", "")),
                 ));
             }
             "output_detail" if choice_str(comp, "output_detail").starts_with("Auto") => {
-                let plane = choice_str(comp, "plane");
-                let ext = if !dim3 || plane.starts_with("x–y") {
-                    [size[0], size[1]]
-                } else if plane.starts_with("x–z") {
-                    [size[0], size[2]]
-                } else {
-                    [size[1], size[2]]
-                };
-                let (fpx, vc) = omp::sph::defs::resolve_output_grid("Auto (match particles)", dim3, ext, size, dx, 120, 48);
+                let ext = [size[axes[0]], size[axes[1]]];
+                let (fpx, vc) = omp::sph::defs::resolve_output_grid("Auto (match particles)", dim3, ext, size, dx_eff, 120, 48);
                 if dim3 {
                     return Some((
                         format!("{fpx} px · {vc}³"),
@@ -463,10 +683,19 @@ pub fn resolve(
                 ));
             }
             "c0" if num_v.is_some_and(|v| v <= 0.0) => {
-                let g = project.study.gravity;
-                let g_mag = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-                let l_max = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
-                let c0 = (15.0 * (g_mag * l_max.max(dx)).sqrt()).clamp(10.0, 1500.0);
+                let use_grav = bool_val(comp, "gravity", true);
+                let g = if use_grav { project.study.gravity } else { [0.0; 3] };
+                let g_mag = if dim3 {
+                    (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
+                } else {
+                    g[axes[0]].hypot(g[axes[1]])
+                };
+                let l_max = if dim3 {
+                    size[0].max(size[1]).max(size[2])
+                } else {
+                    size[axes[0]].max(size[axes[1]])
+                };
+                let c0 = (15.0 * (g_mag * l_max.max(dx_eff)).sqrt()).clamp(10.0, 1500.0);
                 let s = fmt_val(c0, "m/s", disp_unit);
                 return Some((s.clone(), format!("Automatic artificial sound speed 15·√(g·L) clamped to [10, 1500] m/s: {s}.")));
             }
@@ -475,34 +704,21 @@ pub fn resolve(
     }
 
     if kind == "sph_liquid" && matches!(key, "detail" | "particles_across" | "dx") {
-        let (dim3, dx_dom) = sph_parent_dom(comp).map(|d| {
-            let (d3, _, dx, _) = sph_dom_resolved(d);
-            (d3, dx)
-        }).unwrap_or((false, 0.025));
+        let (dim3, axes, dx_dom, dx_eff) = sph_parent_dom(comp).map(|d| {
+            let (d3, ax, _, d_dom, d_eff, _) = sph_dom_resolved(d);
+            (d3, ax, d_dom, d_eff)
+        }).unwrap_or((false, [0, 1, 2], 0.025, 0.025));
         let src = choice_str(comp, "source");
         let sz = eval_vec3(comp, "size", ex, [0.35, 0.55, 0.55]).map(|v| v.abs());
         let rad = eval_num(comp, "radius", ex, 0.15).abs();
         let h_cyl = eval_num(comp, "height", ex, 0.30).abs();
-        let span = if src.starts_with("Sphere") {
-            2.0 * rad
-        } else if src.starts_with("Cylinder") {
-            (2.0 * rad).max(h_cyl)
-        } else if dim3 {
-            sz[0].max(sz[1]).max(sz[2])
-        } else {
-            sz[0].max(sz[1])
-        }
-        .max(1e-4);
-        let pa = match comp.params.get("particles_across") {
-            Some(Value::Int(i)) => *i,
-            _ => 24,
-        };
-        let edx = eval_num(comp, "dx", ex, dx_dom).max(1e-5);
-        let dx_l = omp::sph::defs::resolve_region_dx(choice_str(comp, "detail"), dx_dom, dim3, span, pa, edx);
+        let raw_dx_l = sph_liquid_raw_dx(comp, dim3, axes, dx_dom);
+        let min_mixed_dx = (0.4 * dx_eff).max(1e-5);
+        let dx_l = raw_dx_l.clamp(min_mixed_dx, dx_eff);
         let est_n: Option<usize> = if src.starts_with("Box") {
-            let nx = (sz[0] / dx_l).round().max(1.0) as usize;
-            let ny = (sz[1] / dx_l).round().max(1.0) as usize;
-            let nz = if dim3 { (sz[2] / dx_l).round().max(1.0) as usize } else { 1 };
+            let nx = (sz[axes[0]] / dx_l).round().max(1.0) as usize;
+            let ny = (sz[axes[1]] / dx_l).round().max(1.0) as usize;
+            let nz = if dim3 { (sz[axes[2]] / dx_l).round().max(1.0) as usize } else { 1 };
             Some(nx.saturating_mul(ny).saturating_mul(nz))
         } else if src.starts_with("Sphere") {
             let vol = if dim3 { (4.0 / 3.0) * std::f64::consts::PI * rad.powi(3) } else { std::f64::consts::PI * rad.powi(2) };
@@ -523,41 +739,44 @@ pub fn resolve(
         return Some((
             short,
             format!(
-                "This liquid region seeds particles at Δx = {s_dx}{} (bounded to [0.25, 2.0]× domain Δx = {}).",
+                "This liquid region seeds particles at Δx = {s_dx}{} (clamped to [0.4, 1.0]× effective domain Δx = {}).",
                 est_n.map_or(String::new(), |n| format!(" (~{n} initial fluid particles)")),
-                fmt_val(dx_dom, "m", "")
+                fmt_val(dx_eff, "m", "")
             ),
         ));
     }
 
     if kind == "sph_body" && matches!(key, "detail" | "surface_detail" | "dx") {
-        let dx_dom = sph_parent_dom(comp).map(|d| sph_dom_resolved(d).2).unwrap_or(0.025);
+        let dx_eff = sph_parent_dom(comp).map(|d| sph_dom_resolved(d).4).unwrap_or(0.025);
+        let b_detail = if !comp.params.contains_key("detail") && comp.params.contains_key("surface_detail") {
+            omp::sph::defs::BODY_DETAIL_LEVELS[4]
+        } else if !comp.params.contains_key("detail") && comp.params.contains_key("dx") {
+            omp::sph::defs::BODY_DETAIL_LEVELS[5]
+        } else {
+            choice_str(comp, "detail")
+        };
         let factor = eval_num(comp, "surface_detail", ex, 1.5);
-        let edx = eval_num(comp, "dx", ex, 0.015);
-        let dx_b = omp::sph::defs::resolve_body_dx(choice_str(comp, "detail"), dx_dom, factor, edx);
+        let edx = eval_num(comp, "dx", ex, dx_eff);
+        let dx_b = omp::sph::defs::resolve_body_dx(b_detail, dx_eff, factor, edx);
         let s_dx = fmt_val(dx_b, "m", if key == "dx" { disp_unit } else { "" });
-        let ratio = dx_dom / dx_b.max(1e-9);
+        let ratio = dx_eff / dx_b.max(1e-9);
         return Some((
             format!("Δx_b = {s_dx}"),
-            format!("Immersed body boundary particle spacing Δx_b = {s_dx} ({ratio:.2}× domain resolution; Akinci boundary volume normalization applied automatically when ≠ 1×)."),
+            format!("Immersed body boundary particle spacing Δx_b = {s_dx} ({ratio:.2}× effective domain resolution; multi-layer shells use exact geometric volume mass, single-layer shells apply Akinci normalization)."),
         ));
     }
 
     if kind == "sph_inlet" && matches!(key, "detail" | "particles_across" | "dx") {
-        let (dim3, dx_dom) = sph_parent_dom(comp).map(|d| {
-            let (d3, _, dx, _) = sph_dom_resolved(d);
-            (d3, dx)
-        }).unwrap_or((false, 0.025));
+        let (dim3, dx_dom, dx_eff) = sph_parent_dom(comp).map(|d| {
+            let (d3, _, _, d_dom, d_eff, _) = sph_dom_resolved(d);
+            (d3, d_dom, d_eff)
+        }).unwrap_or((false, 0.025, 0.025));
         let opening = choice_str(comp, "opening");
         let (sa, sb, r) = (eval_num(comp, "size_a", ex, 0.06).abs(), eval_num(comp, "size_b", ex, 0.06).abs(), eval_num(comp, "radius", ex, 0.04).abs());
-        let span = if opening == "Circle" { 2.0 * r } else if dim3 { sa.max(sb) } else { sa }.max(1e-4);
-        let pa = match comp.params.get("particles_across") {
-            Some(Value::Int(i)) => *i,
-            _ => 8,
-        };
-        let edx = eval_num(comp, "dx", ex, dx_dom).max(1e-5);
-        let dx_e = omp::sph::defs::resolve_region_dx(choice_str(comp, "detail"), dx_dom, dim3, span, pa, edx);
-        let per_layer = if opening == "Circle" {
+        let raw_dx_e = sph_inlet_raw_dx(comp, dim3, dx_dom);
+        let min_mixed_dx = (0.4 * dx_eff).max(1e-5);
+        let dx_e = raw_dx_e.clamp(min_mixed_dx, dx_eff);
+        let per_layer = if opening.starts_with("Circle") {
             if dim3 { (std::f64::consts::PI * r * r / (dx_e * dx_e)).round().max(1.0) as usize } else { (2.0 * r / dx_e).round().max(1.0) as usize }
         } else {
             let na = (sa / dx_e).floor().max(1.0) as usize;
@@ -567,18 +786,18 @@ pub fn resolve(
         let s_dx = fmt_val(dx_e, "m", if key == "dx" { disp_unit } else { "" });
         return Some((
             format!("Δx = {s_dx} · ~{per_layer}/layer"),
-            format!("Nozzle emits particles at spacing Δx = {s_dx} (~{per_layer} particles per emitted layer, bounded to [0.25, 2.0]× domain Δx)."),
+            format!("Nozzle emits particles at spacing Δx = {s_dx} (~{per_layer} particles per emitted layer, clamped to [0.4, 1.0]× effective domain Δx = {}).", fmt_val(dx_eff, "m", "")),
         ));
     }
 
     if kind == "sph_probe" && key == "radius_scale" {
-        let (_, _, dx_dom, h_ratio) = sph_parent_dom(comp).map(sph_dom_resolved).unwrap_or((false, [1.0; 3], 0.025, 1.3));
+        let (_, _, _, _, dx_eff, h_ratio) = sph_parent_dom(comp).map(sph_dom_resolved).unwrap_or((false, [0, 1, 2], [1.0; 3], 0.025, 0.025, 1.3));
         let scale = eval_num(comp, "radius_scale", ex, 1.0).clamp(0.5, 3.0);
-        let r_sup = 2.0 * h_ratio * dx_dom * scale;
+        let r_sup = 2.0 * h_ratio * dx_eff * scale;
         let s_r = fmt_val(r_sup, "m", "");
         return Some((
             format!("R = {s_r}"),
-            format!("Shepard interpolation support radius R = 2·h·scale = {s_r} (domain h = {}).", fmt_val(h_ratio * dx_dom, "m", "")),
+            format!("Shepard interpolation support radius R = 2·h·scale = {s_r} (effective domain h = {}).", fmt_val(h_ratio * dx_eff, "m", "")),
         ));
     }
 

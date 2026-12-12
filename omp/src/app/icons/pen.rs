@@ -25,7 +25,7 @@ pub enum Op {
     Path { pts: Vec<P>, closed: bool, w: f32 },
     /// Stroked circle.
     Circle { c: P, r: f32, w: f32 },
-    /// Filled polygon (convex or star-shaped around its first point).
+    /// Filled convex polygon (rendered via `egui::Shape::convex_polygon`).
     Fill { pts: Vec<P> },
     /// Filled circle.
     Dot { c: P, r: f32 },
@@ -58,10 +58,22 @@ fn rrect_pts(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<P> {
     if r <= 0.0 {
         return vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     }
-    let mut v = arc_pts([x1 - r, y0 + r], r, r, -90.0, 0.0);
-    v.extend(arc_pts([x1 - r, y1 - r], r, r, 0.0, 90.0));
-    v.extend(arc_pts([x0 + r, y1 - r], r, r, 90.0, 180.0));
-    v.extend(arc_pts([x0 + r, y0 + r], r, r, 180.0, 270.0));
+    let mut v = Vec::new();
+    for seg in [
+        arc_pts([x1 - r, y0 + r], r, r, -90.0, 0.0),
+        arc_pts([x1 - r, y1 - r], r, r, 0.0, 90.0),
+        arc_pts([x0 + r, y1 - r], r, r, 90.0, 180.0),
+        arc_pts([x0 + r, y0 + r], r, r, 180.0, 270.0),
+    ] {
+        for pt in seg {
+            if v.last().is_none_or(|p: &P| (p[0] - pt[0]).hypot(p[1] - pt[1]) > 1e-4) {
+                v.push(pt);
+            }
+        }
+    }
+    if v.len() > 1 && (v[0][0] - v.last().unwrap()[0]).hypot(v[0][1] - v.last().unwrap()[1]) <= 1e-4 {
+        v.pop();
+    }
     v
 }
 
@@ -121,7 +133,9 @@ impl Pen {
 
     /// Ellipse outline.
     pub fn ellipse(&mut self, c: P, rx: f32, ry: f32) {
-        self.ops.push(Op::Path { pts: arc_pts(c, rx, ry, 0.0, 360.0), closed: true, w: self.w });
+        let mut pts = arc_pts(c, rx, ry, 0.0, 360.0);
+        pts.pop();
+        self.ops.push(Op::Path { pts, closed: true, w: self.w });
     }
 
     /// Open circular arc. Angles in degrees: 0 points right (+x), 90 points down (+y), so

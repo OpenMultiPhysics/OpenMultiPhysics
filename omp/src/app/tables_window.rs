@@ -10,13 +10,21 @@ use egui_plot::{Line, PlotPoints, Points};
 use omp::library::ParamKind;
 use omp::materials::{TableAsset, TableAxis, TableExtrap, TableInterp};
 use omp::model::{Project, Value};
+use std::hash::{Hash, Hasher};
 
 fn open_id() -> egui::Id {
     egui::Id::unique("omp_tables_window_open")
 }
 
-fn state_id() -> egui::Id {
-    egui::Id::unique("omp_tables_window_state")
+fn state_id(project: &Project) -> egui::Id {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project.name.hash(&mut h);
+    project.components.len().hash(&mut h);
+    for c in project.components.iter().take(4) {
+        c.id.hash(&mut h);
+        c.kind.hash(&mut h);
+    }
+    egui::Id::unique(("omp_tables_window_state", h.finish()))
 }
 
 fn req_id() -> egui::Id {
@@ -66,7 +74,8 @@ pub fn request_new(ctx: &egui::Context, name: &str, ndim: usize) {
 struct TablesUi {
     selected: Option<usize>,
     filter: String,
-    status: String,
+    status: Option<(viewkit::Severity, String)>,
+    confirm_delete: Option<usize>,
     paste_text: String,
     paste_open: bool,
     /// dimension of a table created by the CSV import button
@@ -75,6 +84,8 @@ struct TablesUi {
     query: [f64; 3],
     name_buf: String,
     name_for: Option<usize>,
+    usage_cache: Option<(u64, Vec<String>)>,
+    preview_cache: Option<(u64, Vec<[f64; 2]>, Vec<[f64; 2]>)>,
 }
 
 impl Default for TablesUi {
@@ -82,7 +93,8 @@ impl Default for TablesUi {
         TablesUi {
             selected: None,
             filter: String::new(),
-            status: String::new(),
+            status: None,
+            confirm_delete: None,
             paste_text: String::new(),
             paste_open: false,
             import_dim: 1,
@@ -90,8 +102,64 @@ impl Default for TablesUi {
             query: [0.0; 3],
             name_buf: String::new(),
             name_for: None,
+            usage_cache: None,
+            preview_cache: None,
         }
     }
+}
+
+impl TablesUi {
+    fn set_ok(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Success, msg.into()));
+    }
+    fn set_info(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Info, msg.into()));
+    }
+    fn set_err(&mut self, msg: impl Into<String>) {
+        self.status = Some((viewkit::Severity::Error, msg.into()));
+    }
+}
+
+fn usage_fingerprint(project: &Project, table: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    table.hash(&mut h);
+    project.materials.len().hash(&mut h);
+    for m in &project.materials {
+        m.name.hash(&mut h);
+        m.bh_table.hash(&mut h);
+    }
+    project.components.len().hash(&mut h);
+    for c in &project.components {
+        c.id.hash(&mut h);
+        c.name.hash(&mut h);
+        for (k, v) in &c.params {
+            if k == "table" || k.ends_with("_table") {
+                k.hash(&mut h);
+                if let Value::Text(s) = v {
+                    s.hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn preview_fingerprint(t: &TableAsset) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.name.hash(&mut h);
+    t.interp.label().hash(&mut h);
+    t.extrap.label().hash(&mut h);
+    if let Some(ax) = t.axes.first() {
+        ax.coords.len().hash(&mut h);
+        for &x in &ax.coords {
+            x.to_bits().hash(&mut h);
+        }
+    }
+    t.values.len().hash(&mut h);
+    for &y in &t.values {
+        y.to_bits().hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A new table with a small default content.
@@ -274,7 +342,8 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     let mut changed = false;
     // requests from the attribute editor
     let req = ctx.data_mut(|d| d.remove_temp::<Req>(req_id()));
-    let mut st = ctx.data_mut(|d| d.remove_temp::<TablesUi>(state_id())).unwrap_or_default();
+    let sid = state_id(project);
+    let mut st = ctx.data_mut(|d| d.remove_temp::<TablesUi>(sid)).unwrap_or_default();
     if let Some(r) = req {
         for (name, ndim) in r.create {
             if omp::materials::find_table(&project.tables, &name).is_none() {
@@ -287,6 +356,7 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
         {
             st.selected = Some(i);
             st.name_for = None;
+            st.confirm_delete = None;
         }
     }
     let mut open = is_open(ctx);
@@ -298,7 +368,7 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
             ctx.data_mut(|d| d.insert_temp(open_id(), open));
         }
     }
-    ctx.data_mut(|d| d.insert_temp(state_id(), st));
+    ctx.data_mut(|d| d.insert_temp(sid, st));
     changed
 }
 
@@ -320,8 +390,9 @@ fn window_body(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> b
 
 fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bool {
     let mut changed = false;
+    let dark = ui.visuals().dark_mode;
     ui.label(RichText::new(format!("Tables ({})", project.tables.len())).strong());
-    ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("filter by name…").desired_width(f32::INFINITY));
+    viewkit::search_box(ui, ui.scope_id().with("tables_filter"), &mut st.filter, "Filter by name…", None);
     ui.horizontal_wrapped(|ui| {
         for (n, label) in [(1usize, "+ 1D"), (2, "+ 2D"), (3, "+ 3D")] {
             if ui.button(label).on_hover_text(format!("New {n}D table")).clicked() {
@@ -329,6 +400,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
                 project.tables.push(default_table(&name, n));
                 st.selected = Some(project.tables.len() - 1);
                 st.name_for = None;
+                st.confirm_delete = None;
                 changed = true;
             }
         }
@@ -343,16 +415,17 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
                     let name = omp::materials::unique_table_name(&project.tables, &stem);
                     match parse_by_dim(&name, &text, st.import_dim, TableInterp::Linear) {
                         Ok(t) => {
-                            st.status = format!("Imported {}D table '{}' ({})", t.ndim(), t.name, dims_text(&t));
+                            st.set_ok(format!("Imported {}D table '{}' ({})", t.ndim(), t.name, dims_text(&t)));
                             project.tables.push(t);
                             st.selected = Some(project.tables.len() - 1);
                             st.name_for = None;
+                            st.confirm_delete = None;
                             changed = true;
                         }
-                        Err(e) => st.status = format!("CSV import error: {e}"),
+                        Err(e) => st.set_err(format!("CSV import error: {e}")),
                     }
                 }
-                Err(e) => st.status = format!("Cannot read file: {e}"),
+                Err(e) => st.set_err(format!("Cannot read file: {e}")),
             }
         }
         ui.label(RichText::new("as").small().weak());
@@ -361,14 +434,15 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
         }
     });
     ui.label(RichText::new("1D: x,y columns · 2D: matrix, column axis in row 1 · 3D: x,y,z,value columns").small().weak());
-    if !st.status.is_empty() {
-        ui.label(RichText::new(&st.status).small().weak());
+    if let Some((sev, msg)) = &st.status {
+        viewkit::status_banner(ui, *sev, msg);
     }
     ui.separator();
     let q = st.filter.trim().to_lowercase();
     let mut remove: Option<usize> = None;
     let mut dup: Option<usize> = None;
-    egui::ScrollArea::vertical().id_salt("tables_win_list_scroll").max_height((ui.available_height() - 34.0).max(60.0)).show(ui, |ui| {
+    let footer_h = if st.confirm_delete.is_some() { 86.0 } else { 34.0 };
+    egui::ScrollArea::vertical().id_salt("tables_win_list_scroll").max_height((ui.available_height() - footer_h).max(60.0)).show(ui, |ui| {
         if project.tables.is_empty() {
             ui.label(RichText::new("No tables yet. Create one with + 1D / 2D / 3D, import a CSV, or pick \"New table…\" in an attribute.").small().weak());
         }
@@ -381,16 +455,50 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
             if ui.selectable_label(sel, format!("{}  [{}D {}]", t.name, t.ndim(), dims_text(t))).clicked() {
                 st.selected = Some(i);
                 st.name_for = None;
+                st.confirm_delete = None;
             }
         }
     });
-    ui.horizontal(|ui| {
+    if let Some(ci) = st.confirm_delete {
+        if ci < project.tables.len() {
+            let refs = usage(project, &project.tables[ci].name);
+            viewkit::status_banner(
+                ui,
+                viewkit::Severity::Warn,
+                &format!("'{}' is referenced by {}. Delete anyway?", project.tables[ci].name, refs.join(", ")),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let err_bg = theme::solid_error_bg(dark);
+                if ui
+                    .add(egui::Button::new(RichText::new("Confirm delete").color(theme::on_solid(err_bg))).fill(err_bg))
+                    .clicked()
+                {
+                    remove = Some(ci);
+                    st.confirm_delete = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    st.confirm_delete = None;
+                }
+            });
+        } else {
+            st.confirm_delete = None;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
         let has = st.selected.is_some();
         if ui.add_enabled(has, egui::Button::new("Duplicate")).clicked() {
             dup = st.selected;
+            st.confirm_delete = None;
         }
-        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the selected table").clicked() {
-            remove = st.selected;
+        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the selected table").clicked()
+            && let Some(i) = st.selected
+            && i < project.tables.len()
+        {
+            if usage(project, &project.tables[i].name).is_empty() {
+                remove = Some(i);
+            } else {
+                st.confirm_delete = Some(i);
+            }
         }
     });
     if let Some(i) = dup {
@@ -399,12 +507,17 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
         project.tables.push(t);
         st.selected = Some(project.tables.len() - 1);
         st.name_for = None;
+        st.usage_cache = None;
         changed = true;
     }
     if let Some(i) = remove {
+        let name = project.tables[i].name.clone();
         project.tables.remove(i);
         st.selected = None;
         st.name_for = None;
+        st.usage_cache = None;
+        st.preview_cache = None;
+        st.set_info(format!("Deleted table '{name}'"));
         changed = true;
     }
     changed
@@ -417,7 +530,15 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
         return false;
     };
     let dark = ui.visuals().dark_mode;
-    let used_by = usage(project, &project.tables[ti].name);
+    let u_fp = usage_fingerprint(project, &project.tables[ti].name);
+    let used_by = match &st.usage_cache {
+        Some((fp, list)) if *fp == u_fp => list.clone(),
+        _ => {
+            let list = usage(project, &project.tables[ti].name);
+            st.usage_cache = Some((u_fp, list.clone()));
+            list
+        }
+    };
     let mut rename: Option<(String, String)> = None;
     if st.name_for != Some(ti) {
         st.name_buf = project.tables[ti].name.clone();
@@ -432,14 +553,14 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     }
     {
         let others_taken = |name: &str| project.tables.iter().enumerate().any(|(i, t)| i != ti && t.name.eq_ignore_ascii_case(name));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Name");
             let r = ui.add(egui::TextEdit::singleline(&mut st.name_buf).desired_width(200.0));
             let cur = project.tables[ti].name.clone();
             let nb = st.name_buf.trim().to_string();
             if r.lost_focus() && nb != cur {
                 if nb.is_empty() || others_taken(&nb) {
-                    st.status = format!("Name '{nb}' is empty or already used");
+                    st.set_err(format!("Name '{nb}' is empty or already used"));
                     st.name_buf = cur;
                 } else {
                     rename = Some((cur, nb));
@@ -456,12 +577,14 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     if let Some((old, new)) = rename {
         rename_table(project, &old, &new);
         st.name_buf = new;
+        st.usage_cache = None;
         changed = true;
     }
     let t = &mut project.tables[ti];
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Description");
-        changed |= ui.add(egui::TextEdit::singleline(&mut t.description).desired_width(360.0)).changed();
+        let w = (ui.available_width() - 8.0).clamp(120.0, 380.0);
+        changed |= ui.add(egui::TextEdit::singleline(&mut t.description).desired_width(w)).changed();
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Interpolation");
@@ -512,25 +635,25 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
                 Ok(text) => match parse_by_dim(&t.name, &text, t.ndim(), t.interp) {
                     Ok(new) => {
                         replace_data(t, new);
-                        st.status = format!("Imported {}", path.display());
+                        st.set_ok(format!("Imported {}", path.display()));
                         changed = true;
                     }
-                    Err(e) => st.status = format!("CSV import error: {e}"),
+                    Err(e) => st.set_err(format!("CSV import error: {e}")),
                 },
-                Err(e) => st.status = format!("Cannot read file: {e}"),
+                Err(e) => st.set_err(format!("Cannot read file: {e}")),
             }
         }
         if ui.button("Export CSV…").clicked()
             && let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("{}.csv", t.name)).save_file()
         {
             match std::fs::write(&path, t.to_csv()) {
-                Ok(()) => st.status = format!("Saved {}", path.display()),
-                Err(e) => st.status = format!("Save failed: {e}"),
+                Ok(()) => st.set_ok(format!("Saved {}", path.display())),
+                Err(e) => st.set_err(format!("Save failed: {e}")),
             }
         }
         if ui.button("Copy CSV").on_hover_text("Copy the table as CSV text to the clipboard").clicked() {
             ui.ctx().copy_text(t.to_csv());
-            st.status = "Copied to clipboard".into();
+            st.set_info("Copied to clipboard");
         }
     });
     if st.paste_open {
@@ -543,19 +666,16 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
                         replace_data(t, new);
                         st.paste_open = false;
                         st.paste_text.clear();
-                        st.status = "Data replaced from pasted text".into();
+                        st.set_ok("Data replaced from pasted text");
                         changed = true;
                     }
-                    Err(e) => st.status = format!("Paste error: {e}"),
+                    Err(e) => st.set_err(format!("Paste error: {e}")),
                 }
             }
             if ui.button("Cancel").clicked() {
                 st.paste_open = false;
             }
         });
-    }
-    if !st.status.is_empty() {
-        ui.label(RichText::new(&st.status).small().weak());
     }
     ui.separator();
 
@@ -570,7 +690,7 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
         _ => {
             let (n0, n1, n2) = (t.axes[0].coords.len(), t.axes[1].coords.len(), t.axes[2].coords.len());
             st.slice = st.slice.min(n0.saturating_sub(1));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Slice along {} (axis 1):", t.axes[0].name));
                 ui.add(egui::Slider::new(&mut st.slice, 0..=n0.saturating_sub(1)));
                 ui.label(format!("{} = ", t.axes[0].name));
@@ -596,7 +716,7 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     // preview
     ui.label(RichText::new("Preview").strong());
     match t.ndim() {
-        1 => preview_1d(ui, t),
+        1 => preview_1d(ui, st, t),
         2 => heat_map(ui, t, 1, 2, 0, t.axes[1].coords.len(), 1, 0),
         _ => {
             let (n1, n2) = (t.axes[1].coords.len(), t.axes[2].coords.len());
@@ -612,9 +732,9 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     for k in 0..nd {
         let ax = &t.axes[k];
         let span = (ax.coords.last().copied().unwrap_or(1.0) - ax.coords.first().copied().unwrap_or(0.0)).abs().max(1e-6);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} [{}]", ax.name, ax.unit));
-            ui.add(egui::DragValue::new(&mut st.query[k]).speed(span * 0.01).max_decimals(5));
+            numfield::bounded_sci(ui, &mut st.query[k], f64::NEG_INFINITY, f64::INFINITY, span * 0.01);
         });
     }
     match t.eval(&st.query[..nd]) {
@@ -640,7 +760,8 @@ fn grid_1d(ui: &mut egui::Ui, t: &mut TableAsset) -> bool {
     let mut del: Option<usize> = None;
     let hx = format!("{} [{}]", t.axes[0].name, t.axes[0].unit);
     let hy = format!("value [{}]", t.value_unit);
-    egui::ScrollArea::vertical().id_salt("tables_win_grid1d").max_height(260.0).show(ui, |ui| {
+    // Horizontal-only ScrollArea avoids trapping vertical wheel scroll inside the outer editor ScrollArea.
+    egui::ScrollArea::horizontal().id_salt("tables_win_grid1d").show(ui, |ui| {
         egui::Grid::new("tables_win_grid1d_g").num_columns(4).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
             ui.label(RichText::new("#").small().weak());
             ui.label(RichText::new(hx).small().strong());
@@ -685,7 +806,8 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
     let mut ins_c: Option<usize> = None;
     let mut del_c: Option<usize> = None;
     let corner = format!("{} ↓ / {} →", t.axes[ra].name, t.axes[ca].name);
-    egui::ScrollArea::both().id_salt(("tables_win_grid2d", ra)).max_height(300.0).show(ui, |ui| {
+    // Horizontal-only ScrollArea prevents nested vertical wheel-scroll trap inside the editor ScrollArea.
+    egui::ScrollArea::horizontal().id_salt(("tables_win_grid2d", ra)).show(ui, |ui| {
         egui::Grid::new(("tables_win_grid2d_g", ra)).striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
             // column controls
             ui.label("");
@@ -749,26 +871,35 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
     changed
 }
 
-/// Curve of a 1D table with its grid points.
-fn preview_1d(ui: &mut egui::Ui, t: &TableAsset) {
+/// Curve of a 1D table with its grid points (sampled points cached by table fingerprint).
+fn preview_1d(ui: &mut egui::Ui, st: &mut TablesUi, t: &TableAsset) {
     let xs = &t.axes[0].coords;
     let (Some(&lo), Some(&hi)) = (xs.first(), xs.last()) else { return };
     if t.validate().is_err() {
-        ui.label(RichText::new("fix the data errors to see the preview").small().weak());
+        ui.label(RichText::new("Fix the data errors to see the preview.").small().weak());
         return;
     }
-    let n = 160;
-    let curve: Vec<[f64; 2]> = (0..=n)
-        .filter_map(|k| {
-            let x = lo + (hi - lo) * k as f64 / n as f64;
-            t.eval_1d(x).ok().map(|y| [x, y])
-        })
-        .collect();
-    let pts: Vec<[f64; 2]> = xs.iter().zip(&t.values).map(|(&x, &y)| [x, y]).collect();
+    let fp = preview_fingerprint(t);
+    let (curve, pts) = match &st.preview_cache {
+        Some((k, c, p)) if *k == fp => (c.clone(), p.clone()),
+        _ => {
+            let n = 160;
+            let curve: Vec<[f64; 2]> = (0..=n)
+                .filter_map(|k| {
+                    let x = lo + (hi - lo) * k as f64 / n as f64;
+                    t.eval_1d(x).ok().map(|y| [x, y])
+                })
+                .collect();
+            let pts: Vec<[f64; 2]> = xs.iter().zip(&t.values).map(|(&x, &y)| [x, y]).collect();
+            st.preview_cache = Some((fp, curve.clone(), pts.clone()));
+            (curve, pts)
+        }
+    };
+    let dark = ui.visuals().dark_mode;
     let name = t.name.clone();
     viewkit::plot(("tables_win_plot", t.name.as_str())).height(220.0).show(ui, |pu| {
-        pu.line(Line::new(name.clone(), PlotPoints::from(curve)).width(1.8));
-        pu.points(Points::new(format!("{name} (grid)"), PlotPoints::from(pts)).radius(3.0));
+        pu.line(Line::new(name.clone(), PlotPoints::from(curve)).color(theme::series_line(0, dark)).width(1.8));
+        pu.points(Points::new(format!("{name} (grid)"), PlotPoints::from(pts)).color(theme::series_line(1, dark)).radius(3.0));
     });
     ui.label(RichText::new(format!("x: {} [{}]   y: [{}]", t.axes[0].name, t.axes[0].unit, t.value_unit)).small().weak());
 }
@@ -922,8 +1053,9 @@ pub fn table_picker(ui: &mut egui::Ui, id: &str, tables: &[TableAsset], ndim: us
     };
     let mut open_edit = false;
     let mut new_table = false;
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(format!("{id}_tbl")).selected_text(shown).width(200.0).show_ui(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        let w = (ui.available_width() - 56.0).clamp(90.0, 200.0);
+        egui::ComboBox::from_id_salt(format!("{id}_tbl")).selected_text(shown).width(w).show_ui(ui, |ui| {
             if allow_none && ui.selectable_label(cur.is_empty(), none_label).clicked() {
                 name.clear();
                 changed = true;
@@ -968,14 +1100,15 @@ fn func_picker(ui: &mut egui::Ui, id: &str, project: &Project, key: &str, val: &
     let mut open_edit: Option<String> = None;
     let linked = links.get(key).cloned();
     let found = linked.as_ref().is_some_and(|n| omp::materials::find_table(&project.tables, n).is_some());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("table").small().weak());
         let shown = match &linked {
             Some(n) if found => format!("linked: {n}"),
             Some(n) => format!("linked: {n} (missing)"),
             None => "inline curve".to_string(),
         };
-        egui::ComboBox::from_id_salt(format!("{id}_fromtbl")).selected_text(shown).width(170.0).show_ui(ui, |ui| {
+        let w = (ui.available_width() - 62.0).clamp(90.0, 170.0);
+        egui::ComboBox::from_id_salt(format!("{id}_fromtbl")).selected_text(shown).width(w).show_ui(ui, |ui| {
             if ui.selectable_label(linked.is_none(), "inline curve").on_hover_text("Keep the current points as an editable curve of this component").clicked() && linked.is_some() {
                 links.remove(key);
                 changed = true;

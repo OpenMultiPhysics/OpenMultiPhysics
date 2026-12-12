@@ -170,6 +170,7 @@ pub fn comp_color_and_tag(
     d: &library::CompDef,
     project: &Project,
     issues: &[Issue],
+    dark: bool,
 ) -> (Color32, &'static str, &'static str) {
     use library::{Cat, Physics};
     match mode {
@@ -180,7 +181,7 @@ pub fn comp_color_and_tag(
                 library::Dim::D2 => "2D",
                 library::Dim::D3 => "3D",
             };
-            (rgb(d.dim.color()), d.dim.short(), label)
+            (super::theme::dim_color(d.dim, dark), d.dim.short(), label)
         }
         MapColorMode::Physics => {
             // Control blocks get their own distinct color so they stand out in coupled models
@@ -341,20 +342,20 @@ pub fn comp_color_and_tag(
                 }
             }
             if has_err {
-                return (Color32::from_rgb(220, 72, 68), "ERROR", "Error");
+                return (super::theme::error(dark), "ERROR", "Error");
             }
             if has_warn {
-                return (Color32::from_rgb(222, 156, 44), "WARN", "Warning");
+                return (super::theme::warn(dark), "WARN", "Warning");
             }
             let has_param = c.params.values().any(|v| matches!(v, omp::model::Value::Param(_))) || !c.fn_exprs.is_empty();
             if has_param {
-                return (Color32::from_rgb(62, 162, 206), "PARAM", "Parameterized");
+                return (super::theme::info(dark), "PARAM", "Parameterized");
             }
             let wired = project.connections.iter().any(|cn| cn.a.comp == c.id || cn.b.comp == c.id);
             if !wired && !d.interfaces.is_empty() {
-                return (Color32::from_rgb(128, 134, 146), "UNWIRED", "Unwired");
+                return (if dark { Color32::from_gray(136) } else { Color32::from_gray(104) }, "UNWIRED", "Unwired");
             }
-            (Color32::from_rgb(64, 166, 102), "OK", "Valid")
+            (super::theme::success(dark), "OK", "Valid")
         }
     }
 }
@@ -555,11 +556,15 @@ pub struct Canvas {
     pub selected: Option<Selection>,
     /// the "Model info" side panel is wanted (shown while nothing is selected)
     pub show_info: bool,
-    /// the selected item's properties are shown in the side panel (opened by a double-click, a right-click, or
-    /// a selection made outside the map; a plain left-click on the map only selects)
+    /// the selected item's properties are shown in the side panel (opened on click, double-click,
+    /// right-click, or a selection made outside the map)
     pub props_open: bool,
+    /// when pinned, clicking empty canvas background keeps the right Properties / Model Info panel open
+    pub props_pinned: bool,
     /// the map decided `props_open` for the selection it made this frame (read and cleared by the app)
     pub props_decided: bool,
+    /// height (px) occupied by the bottom hint/error pill on the last frame (used by Model Tree bottom margin)
+    pub last_hint_h: f32,
     /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected (edit-connections mode)
     bend: Option<(usize, usize)>,
     /// segment right-clicked for the context menu: (connection, segment, projected canvas pos)
@@ -632,7 +637,9 @@ impl Default for Canvas {
             selected: None,
             show_info: true,
             props_open: false,
+            props_pinned: false,
             props_decided: false,
+            last_hint_h: 44.0,
             bend: None,
             ctx_seg: None,
             placing: None,
@@ -1009,10 +1016,6 @@ impl Canvas {
             }
         }
     }
-}
-
-fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 /// Interface positions (canvas units) of a component placed at `pos` (box center). Interfaces keep their
@@ -2167,44 +2170,134 @@ impl Canvas {
         false
     }
 
-    /// Interface-choice popup of a pending connection. Returns true if the project changed.
+    /// Interface-choice modal of a pending connection. Returns true if the project changed.
     fn pending_window(&mut self, ctx: &egui::Context, project: &mut Project) -> bool {
         let Some(pc) = self.pending.as_mut() else { return false };
         let name = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let (na, nb) = (name(pc.a), name(pc.b));
+        let ifaces_a = project.comp(pc.a).map(library::interfaces_of).unwrap_or_default();
+        let ifaces_b = project.comp(pc.b).map(library::interfaces_of).unwrap_or_default();
+        let info_of = |list: &[library::InterfaceDef], ifname: &str| -> (Domain, bool) {
+            list.iter()
+                .find(|x| x.name == ifname)
+                .map(|x| (x.domain, x.owner))
+                .unwrap_or((Domain::Mech, false))
+        };
+        let paint_port_glyph = |ui: &mut egui::Ui, dom: Domain, owner: bool, dark: bool| {
+            let col = super::theme::domain_color(dom, dark);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+            let p = ui.painter();
+            if owner {
+                p.rect_filled(Rect::from_center_size(rect.center(), Vec2::splat(8.5)), 1.5, col);
+            } else {
+                p.circle_filled(rect.center(), 4.5, col);
+            }
+        };
         let mut done: Option<bool> = None;
-        egui::Window::new("Choose the interfaces to connect").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.label(format!("Several interfaces of {na} and {nb} can be connected. Choose the pair:"));
-            ui.add_space(4.0);
+        egui::Modal::new(egui::Id::unique("pending_conn_modal")).show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            ui.set_width(420.0);
+            ui.horizontal(|ui| {
+                super::icons::show(ui, super::icons::ui::LINK, 18.0, super::theme::accent(dark));
+                ui.heading("Connect interfaces");
+            });
+            ui.label(
+                egui::RichText::new(format!("Multiple compatible interfaces exist between {na} and {nb}. Choose the pair to wire:"))
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(super::theme::SP_SM);
+
             let mut a_interfaces: Vec<String> = vec![];
             for (x, _) in &pc.pairs {
                 if !a_interfaces.contains(x) {
                     a_interfaces.push(x.clone());
                 }
             }
-            egui::Grid::new("pending_interfaces").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label(format!("{na} interface"));
-                egui::ComboBox::from_id_salt("pa").selected_text(pc.pa.clone()).show_ui(ui, |ui| {
-                    for x in &a_interfaces {
-                        ui.selectable_value(&mut pc.pa, x.clone(), x);
-                    }
+            egui::Grid::new("pending_interfaces").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                let (dom_a, own_a) = info_of(&ifaces_a, &pc.pa);
+                let col_a = super::theme::domain_color(dom_a, dark);
+                ui.label(egui::RichText::new(format!("{na} interface")).strong());
+                ui.horizontal(|ui| {
+                    paint_port_glyph(ui, dom_a, own_a, dark);
+                    egui::ComboBox::from_id_salt("pa")
+                        .selected_text(format!("{} · {}", pc.pa, dom_a.name()))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for x in &a_interfaces {
+                                let (dx, ox) = info_of(&ifaces_a, x);
+                                let dc = super::theme::domain_color(dx, dark);
+                                let role = if ox { "owner" } else { "connector" };
+                                ui.horizontal(|ui| {
+                                    paint_port_glyph(ui, dx, ox, dark);
+                                    if ui
+                                        .selectable_label(pc.pa == *x, egui::RichText::new(x))
+                                        .on_hover_text(format!("{} ({role})", dx.name()))
+                                        .clicked()
+                                    {
+                                        pc.pa = x.clone();
+                                    }
+                                    ui.label(egui::RichText::new(dx.name()).small().color(dc));
+                                });
+                            }
+                        });
                 });
                 ui.end_row();
+
                 let b_interfaces: Vec<String> = pc.pairs.iter().filter(|(x, _)| *x == pc.pa).map(|(_, y)| y.clone()).collect();
                 if !b_interfaces.contains(&pc.pb) {
                     pc.pb = b_interfaces.first().cloned().unwrap_or_default();
                 }
-                ui.label(format!("{nb} interface"));
-                egui::ComboBox::from_id_salt("pb").selected_text(pc.pb.clone()).show_ui(ui, |ui| {
-                    for y in &b_interfaces {
-                        ui.selectable_value(&mut pc.pb, y.clone(), y);
-                    }
+                let (dom_b, own_b) = info_of(&ifaces_b, &pc.pb);
+                let col_b = super::theme::domain_color(dom_b, dark);
+                ui.label(egui::RichText::new(format!("{nb} interface")).strong());
+                ui.horizontal(|ui| {
+                    paint_port_glyph(ui, dom_b, own_b, dark);
+                    egui::ComboBox::from_id_salt("pb")
+                        .selected_text(format!("{} · {}", pc.pb, dom_b.name()))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for y in &b_interfaces {
+                                let (dy, oy) = info_of(&ifaces_b, y);
+                                let dc = super::theme::domain_color(dy, dark);
+                                let role = if oy { "owner" } else { "connector" };
+                                ui.horizontal(|ui| {
+                                    paint_port_glyph(ui, dy, oy, dark);
+                                    if ui
+                                        .selectable_label(pc.pb == *y, egui::RichText::new(y))
+                                        .on_hover_text(format!("{} ({role})", dy.name()))
+                                        .clicked()
+                                    {
+                                        pc.pb = y.clone();
+                                    }
+                                    ui.label(egui::RichText::new(dy.name()).small().color(dc));
+                                });
+                            }
+                        });
+                });
+                ui.end_row();
+
+                // Domain description summary row
+                ui.label("");
+                ui.horizontal_wrapped(|ui| {
+                    let role_a = if own_a { "owner" } else { "connector" };
+                    let role_b = if own_b { "owner" } else { "connector" };
+                    ui.label(egui::RichText::new(format!("{} ({role_a})", dom_a.name())).small().color(col_a));
+                    ui.label(egui::RichText::new("↔").small().weak());
+                    ui.label(egui::RichText::new(format!("{} ({role_b})", dom_b.name())).small().color(col_b));
                 });
                 ui.end_row();
             });
-            ui.add_space(6.0);
+
+            ui.add_space(super::theme::SP_MD);
             ui.horizontal(|ui| {
-                if ui.button("Connect").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let accent_bg = super::theme::solid_accent_bg(dark);
+                let ink = super::theme::on_solid(accent_bg);
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Connect").color(ink).strong()).fill(accent_bg))
+                    .clicked()
+                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
                     done = Some(true);
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2327,7 +2420,7 @@ impl Canvas {
         }
         self.clamp_pan(project, rect);
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(246, 247, 250) };
+        let bg = super::theme::canvas_fill(dark);
         let text_col = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
         painter.rect_filled(rect, 0.0, bg);
         let painter = painter.with_clip_rect(rect);
@@ -2486,7 +2579,7 @@ impl Canvas {
             })
         };
         // notes wrap at a fixed width of the map (the example layouts reserve room for the wrapped text)
-        let note_font = FontId::proportional((13.0 * self.zoom).clamp(8.0, 20.0));
+        let note_font = FontId::proportional((13.0 * self.zoom).clamp(10.0, 20.0));
         let note_wrap = omp::demos::layout::NOTE_WRAP * self.zoom;
         let note_rects: Vec<Rect> = project
             .notes
@@ -3018,8 +3111,8 @@ impl Canvas {
                 Err(e) => self.message = Some(e),
             }
         }
-        // a plain left-click only selects; a double-click or right-click also opens the properties
-        let open_props = resp.secondary_clicked() || resp.double_clicked();
+        // single-clicking a component, connection, or note opens its Properties panel immediately
+        let open_props = resp.clicked() || resp.secondary_clicked() || resp.double_clicked();
         if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos() {
                 self.bend = None;
@@ -3113,7 +3206,10 @@ impl Canvas {
                 } else if resp.clicked() {
                     self.selected = None;
                     self.multi.clear();
-                    self.show_info = false;
+                    if !self.props_pinned {
+                        self.props_open = false;
+                        self.show_info = false;
+                    }
                     self.pick = None;
                 }
             }
@@ -3132,27 +3228,34 @@ impl Canvas {
                 self.pan += scroll;
                 self.clamp_pan(project, rect);
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.pending.is_none() {
-                if self.pick.is_some() {
-                    self.pick = None;
-                } else if self.edit_conn {
-                    self.edit_conn = false;
-                    self.bend = None;
-                    self.ctx_seg = None;
-                } else {
-                    self.placing = None;
-                    self.placing_sub = None;
-                    self.selected = None;
-                    self.multi.clear();
-                }
+        }
+        let kb_free = !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) && self.pending.is_none();
+        let has_sel_or_mode = self.selected.is_some()
+            || !self.multi.is_empty()
+            || self.placing.is_some()
+            || self.placing_sub.is_some()
+            || self.edit_conn
+            || self.pick.is_some();
+        if kb_free && (resp.hovered() || has_sel_or_mode) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.pick.is_some() {
+                self.pick = None;
+            } else if self.edit_conn {
+                self.edit_conn = false;
+                self.bend = None;
+                self.ctx_seg = None;
+            } else {
+                self.placing = None;
+                self.placing_sub = None;
+                self.selected = None;
+                self.multi.clear();
             }
         }
-        let del = ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) && !ui.ctx().egui_wants_keyboard_input();
+        let del = kb_free && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
         // removals shift the connection indices used by the geometry above: applied after drawing
         let mut delete_bend = None;
         let mut delete = false;
         let mut disconnect = None;
-        if del && resp.hovered() {
+        if del && (resp.hovered() || self.selected.is_some() || !self.multi.is_empty()) {
             delete_bend = self.selected_bend_in(project, &paths);
             delete = delete_bend.is_none();
         }
@@ -3409,7 +3512,8 @@ impl Canvas {
         let hover_ctrl = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_ctrl(p) } else { None });
         let hover_seg = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() && hover_ctrl.is_none() { hit_conn(p) } else { None });
         let hover_conn = hover_ctrl.map(|x| x.0).or_else(|| hover_seg.map(|x| x.0));
-        // cursor hints for active drags or segment/handle hover
+        // cursor hints for active drags or segment/handle/wiring-border hover
+        let mut hover_wire_edge: Option<u32> = None;
         match &self.drag {
             Drag::Seg { horizontal, .. } => {
                 ui.ctx().set_cursor_icon(if *horizontal {
@@ -3421,25 +3525,37 @@ impl Canvas {
             Drag::Ctrl { .. } | Drag::InsertCtrl { .. } => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
+            Drag::Wire(_, _) | Drag::WireComp(_, _) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
             Drag::None => {
-                if self.edit_conn {
-                    if hover_ctrl.is_some() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    } else if hover_seg.is_some() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if let Some(p) = pointer {
+                    if hit_interface(p).is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if !self.edit_conn && hit_corner(p).is_none() && let Some(eid) = hit_edge(p) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        hover_wire_edge = Some(eid);
+                    } else if self.edit_conn {
+                        if hover_ctrl.is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        } else if hover_seg.is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        } else if hit_comp(p).is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        }
+                    } else if let Some((ci, seg, _)) = hover_seg
+                        && project.connections.get(ci).is_some_and(|c| !c.is_seg_free(seg))
+                        && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                        && seg + 1 < cp.canvas.len()
+                    {
+                        let fallback = if seg == 0 { cp.sa } else { cp.sb };
+                        let horiz = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
+                        ui.ctx().set_cursor_icon(if horiz {
+                            egui::CursorIcon::ResizeVertical
+                        } else {
+                            egui::CursorIcon::ResizeHorizontal
+                        });
                     }
-                } else if let Some((ci, seg, _)) = hover_seg
-                    && project.connections.get(ci).is_some_and(|c| !c.is_seg_free(seg))
-                    && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
-                    && seg + 1 < cp.canvas.len()
-                {
-                    let fallback = if seg == 0 { cp.sa } else { cp.sb };
-                    let horiz = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
-                    ui.ctx().set_cursor_icon(if horiz {
-                        egui::CursorIcon::ResizeVertical
-                    } else {
-                        egui::CursorIcon::ResizeHorizontal
-                    });
                 }
             }
             _ => {}
@@ -3466,11 +3582,11 @@ impl Canvas {
             };
             let w = if sel { 3.5 } else { 2.2 * width_scale } * self.zoom.sqrt();
             let base_col = if bad_conn.contains(&i) {
-                Color32::from_rgb(235, 80, 70)
+                super::theme::error(dark)
             } else if sel {
-                Color32::from_rgb(255, 230, 90)
+                super::theme::iface_active(dark)
             } else {
-                rgb(dom.color())
+                super::theme::domain_color(dom, dark)
             };
             let col = if conn_dim_t > 0.0 { dim_color(base_col, bg, conn_dim_t) } else { base_col };
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
@@ -3573,11 +3689,11 @@ impl Canvas {
         if let Drag::Wire(from, start) = &self.drag {
             if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1)
                 && pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_interface(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
-                    painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(1.5, Color32::from_rgb(120, 200, 255)), StrokeKind::Outside);
+                    painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(1.5, super::theme::accent(dark)), StrokeKind::Outside);
                 }
             if let Some(p) = pointer {
                 let dom = interfaces.iter().find(|x| x.0 == *from).map(|x| x.2).unwrap_or(Domain::Mech);
-                painter.line_segment([*start, p], Stroke::new(2.0, rgb(dom.color()).gamma_multiply(0.7)));
+                painter.line_segment([*start, p], Stroke::new(2.0, super::theme::domain_color(dom, dark).gamma_multiply(0.75)));
             }
         }
         let wiring_from = match &self.drag {
@@ -3587,21 +3703,21 @@ impl Canvas {
         };
         if let Drag::WireComp(_, start) = &self.drag
             && let Some(p) = pointer {
-                painter.line_segment([*start, p], Stroke::new(2.0, Color32::from_rgb(120, 200, 255)));
+                painter.line_segment([*start, p], Stroke::new(2.0, super::theme::accent(dark)));
             }
         // target box of a connection being drawn
         if let (Some(from), Some(p)) = (wiring_from, pointer)
             && let Some(r) = hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
-                painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, Color32::from_rgb(110, 220, 140)), StrokeKind::Outside);
+                painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, super::theme::success(dark)), StrokeKind::Outside);
             }
         // component picked in edit-connections mode
         if let Some(r) = self.pick.and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
-            painter.rect_stroke(r.expand(4.0), 9.0, Stroke::new(2.5, Color32::from_rgb(110, 220, 140)), StrokeKind::Outside);
+            painter.rect_stroke(r.expand(4.0), 9.0, Stroke::new(2.5, super::theme::success(dark)), StrokeKind::Outside);
             if let Some(p) = pointer.filter(|p| !r.contains(*p)) {
-                painter.line_segment([r.center(), p], Stroke::new(1.5, Color32::from_rgb(110, 220, 140).gamma_multiply(0.6)));
+                painter.line_segment([r.center(), p], Stroke::new(1.5, super::theme::success(dark).gamma_multiply(0.6)));
             }
         }
-        let fs = (12.0 * self.zoom).clamp(7.0, 18.0);
+        let fs = (12.0 * self.zoom).clamp(10.0, 18.0);
         let mut issue_tip: Option<(Rect, Vec<(bool, String)>, bool)> = None;
         let mut legend_items: Vec<(&'static str, Color32)> = Vec::new();
         // component name labels are collected here and painted AFTER all connection lines and interface dots
@@ -3643,8 +3759,8 @@ impl Canvas {
             let def = library::def(&c.kind);
             // a subassembly block has its own colour and band text
             let (base_dc, tag, legend_lbl) = match (&c.sub, def) {
-                (Some(_), _) => (Color32::from_rgb(150, 110, 215), "SUBASSEMBLY", "Subassembly"),
-                (None, Some(d)) => comp_color_and_tag(self.color_mode, c, d, project, issues),
+                (Some(_), _) => (super::theme::subassembly(dark), "SUBASSEMBLY", "Subassembly"),
+                (None, Some(d)) => comp_color_and_tag(self.color_mode, c, d, project, issues, dark),
                 (None, None) => continue,
             };
             if !legend_items.iter().any(|(l, _)| *l == legend_lbl) {
@@ -3678,15 +3794,13 @@ impl Canvas {
             };
             let fill = if dimmed { dim_color(tinted_fill, bg, 0.74) } else { tinted_fill };
             let dc = if dimmed { dim_color(base_dc, bg, 0.76) } else { base_dc };
-            let band_text_col = if dimmed { dim_color(Color32::WHITE, bg, 0.72) } else { Color32::WHITE };
+            let raw_band_ink = super::theme::contrast_ink(base_dc);
+            let band_text_col = if dimmed { dim_color(raw_band_ink, bg, 0.72) } else { raw_band_ink };
             let label_col = if dimmed { dim_color(text_col, bg, 0.76) } else { text_col };
 
             if search_hl {
-                let glow = if dark {
-                    Color32::from_rgba_unmultiplied(64, 165, 255, 62)
-                } else {
-                    Color32::from_rgba_unmultiplied(35, 132, 245, 48)
-                };
+                let acc = super::theme::accent(dark);
+                let glow = Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), if dark { 62 } else { 44 });
                 painter.rect_filled(r.expand(5.5), CornerRadius::same(12), glow);
             }
             if c.sub.is_some() {
@@ -3698,9 +3812,14 @@ impl Canvas {
             }
             painter.rect_filled(r.translate(Vec2::new(2.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(if dimmed { 10 } else { 40 }));
             painter.rect_filled(r, CornerRadius::same(8), fill);
-            let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + 13.0 * self.zoom));
+            let band_max = (r.height() * 0.45).max(6.0);
+            let band_h = (15.0 * self.zoom).max(14.0).min(band_max);
+            let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + band_h));
             painter.rect_filled(band, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, dc);
-            painter.text(band.center(), Align2::CENTER_CENTER, tag, FontId::proportional(9.0 * self.zoom.max(0.8)), band_text_col);
+            if band.height() >= 11.5 && band.width() >= 20.0 {
+                let band_font = FontId::proportional((10.0 * self.zoom).clamp(10.0, 13.0));
+                painter.with_clip_rect(band.shrink2(Vec2::new(3.0, 0.0))).text(band.center(), Align2::CENTER_CENTER, tag, band_font, band_text_col);
+            }
             let body = Rect::from_min_max(Pos2::new(r.left() + 3.0, band.bottom() + 2.0), Pos2::new(r.right() - 3.0, r.bottom() - 3.0));
             match self.texture(ui.ctx(), c) {
                 Some(tex) => {
@@ -3713,10 +3832,21 @@ impl Canvas {
                 }
                 None => {
                     if let Some(s) = &c.sub {
-                        // definition name and size of the block; the ports are labelled at the sides
-                        painter.text(body.center() + Vec2::new(0.0, -5.0 * self.zoom), Align2::CENTER_CENTER, s.def.clone(), FontId::proportional((12.5 * self.zoom).clamp(8.0, 20.0)), dc);
-                        let sub = format!("{} port(s){}", s.ports.len(), if c.params.is_empty() { String::new() } else { format!(" · {} parameter(s)", c.params.len()) });
-                        painter.text(body.center() + Vec2::new(0.0, 9.0 * self.zoom), Align2::CENTER_CENTER, sub, FontId::proportional((9.5 * self.zoom).clamp(7.0, 13.0)), label_col.gamma_multiply(0.6));
+                        // definition name and size of the block, truncated cleanly inside `body`
+                        let max_bw = (body.width() - 6.0).max(16.0);
+                        let mut title_job = egui::text::LayoutJob::simple_singleline(s.def.clone(), FontId::proportional((12.5 * self.zoom).clamp(10.5, 20.0)), dc);
+                        title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
+                        let tg = painter.layout_job(title_job);
+                        let sub = format!("{} port(s){}", s.ports.len(), if c.params.is_empty() { String::new() } else { format!(" · {} param(s)", c.params.len()) });
+                        let sub_col = label_col.gamma_multiply(0.75);
+                        let mut sub_job = egui::text::LayoutJob::simple_singleline(sub, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), sub_col);
+                        sub_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
+                        let sg = painter.layout_job(sub_job);
+                        let bp = painter.with_clip_rect(body);
+                        let tc = body.center() + Vec2::new(0.0, -5.0 * self.zoom);
+                        bp.galley(Pos2::new(tc.x - tg.size().x * 0.5, tc.y - tg.size().y * 0.5), tg, dc);
+                        let sc = body.center() + Vec2::new(0.0, 9.0 * self.zoom);
+                        bp.galley(Pos2::new(sc.x - sg.size().x * 0.5, sc.y - sg.size().y * 0.5), sg, sub_col);
                     } else if let Some(def) = def {
                         let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
                         super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
@@ -3724,9 +3854,11 @@ impl Canvas {
                 }
             }
             let (stroke_w, stroke_col) = if sel {
-                (2.5, Color32::from_rgb(255, 210, 60))
+                (2.5, super::theme::iface_active(dark))
+            } else if hover_wire_edge == Some(c.id) {
+                (2.2, super::theme::accent(dark))
             } else if search_hl {
-                (2.4, Color32::from_rgb(56, 152, 255))
+                (2.4, super::theme::accent(dark))
             } else if let Some((_, _, _, rcol)) = &rlt_hit {
                 let rc = if dimmed { dim_color(*rcol, bg, 0.72) } else { *rcol };
                 (2.2, rc)
@@ -3761,11 +3893,12 @@ impl Canvas {
             }
             if has_issue_badge {
                 let err = mine.iter().any(|i| i.error);
-                let base_col = if err { Color32::from_rgb(235, 80, 70) } else { Color32::from_rgb(240, 170, 50) };
+                let base_col = if err { super::theme::error(dark) } else { super::theme::warn(dark) };
                 let col = if dimmed { dim_color(base_col, bg, 0.74) } else { base_col };
+                let badge_ink = if dimmed { dim_color(super::theme::contrast_ink(base_col), bg, 0.72) } else { super::theme::contrast_ink(base_col) };
                 let bc = Pos2::new(r.right() - 2.0, r.top() + 2.0);
                 painter.circle_filled(bc, 8.0, col);
-                painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), band_text_col);
+                painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), badge_ink);
                 if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
                     // painted last (over every box, line and interface) once all boxes are drawn
                     let t = mine.iter().map(|i| (i.error, i.msg.clone())).collect::<Vec<_>>();
@@ -3775,8 +3908,8 @@ impl Canvas {
         }
         if let (Drag::Band(s0), Some(p)) = (&self.drag, pointer) {
             let band = Rect::from_two_pos(*s0, p);
-            painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 30));
-            painter.rect_stroke(band, 0.0, Stroke::new(1.0, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
+            painter.rect_filled(band, 0.0, super::theme::sel_box_fill_for(dark));
+            painter.rect_stroke(band, 0.0, Stroke::new(1.0, super::theme::sel_box_stroke_for(dark)), StrokeKind::Inside);
         }
         // interface labels for side-attached lines on multi-interface boxes
         for (at, dir, center, label, end_dim) in &end_labels {
@@ -3787,7 +3920,7 @@ impl Canvas {
             let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
             let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
             let lcol = if *end_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.75) };
-            painter.text(lp, Align2::CENTER_CENTER, label, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), lcol);
+            painter.text(lp, Align2::CENTER_CENTER, label, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), lcol);
         }
         // interfaces
         let connected: std::collections::HashSet<&InterfaceRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
@@ -3795,7 +3928,8 @@ impl Canvas {
         let block_ids: std::collections::HashSet<u32> = project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
         for (pr, p, dom, owner, dir) in &interfaces {
             let iface_dim = search_active && !matched_ids.contains(&pr.comp);
-            let col = if iface_dim { dim_color(rgb(dom.color()), bg, 0.78) } else { rgb(dom.color()) };
+            let dom_col = super::theme::domain_color(*dom, dark);
+            let col = if iface_dim { dim_color(dom_col, bg, 0.78) } else { dom_col };
             let is_con = connected.contains(pr);
             if block_ids.contains(&pr.comp) && self.zoom > 0.55 {
                 // port name inside the block, next to the port
@@ -3809,7 +3943,7 @@ impl Canvas {
                     (Align2::CENTER_BOTTOM, Vec2::new(0.0, -interface_r - 3.0))
                 };
                 let pcol = if iface_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.8) };
-                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((9.5 * self.zoom).clamp(7.0, 12.0)), pcol);
+                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), pcol);
             }
             let iface_stroke = (1.5 * self.zoom).max(0.6);
             if *owner {
@@ -3844,7 +3978,7 @@ impl Canvas {
         // RLT overlay value pills painted cleanly over boxes/wires
         let mut rlt_hover_tip: Option<(Pos2, String)> = None;
         if !rlt_badges.is_empty() {
-            let bfont = FontId::proportional((10.5 * self.zoom.sqrt()).clamp(8.5, 13.0));
+            let bfont = FontId::proportional((11.0 * self.zoom.sqrt()).clamp(10.0, 13.0));
             for (anchor, text, rcol, bdim, tip_txt) in rlt_badges {
                 let col = if bdim { dim_color(rcol, bg, 0.72) } else { rcol };
                 let tcol = if bdim { dim_color(rlt_contrast_text(rcol), bg, 0.65) } else { rlt_contrast_text(rcol) };
@@ -3867,7 +4001,7 @@ impl Canvas {
             let sel = self.selected == Some(Selection::Note(i));
             let note_dim = search_active && !sel && !n.text.to_lowercase().contains(&query_lc);
             let ncol = if sel {
-                Color32::from_rgb(255, 210, 60)
+                super::theme::iface_active(dark)
             } else if note_dim {
                 dim_color(text_col, bg, 0.80)
             } else {
@@ -3877,12 +4011,10 @@ impl Canvas {
             painter.galley(s, galley, ncol);
         }
         if let Some(t) = hovered_interface
-            && let Some(p) = pointer {
-                let galley = painter.layout_no_wrap(t, FontId::proportional(12.0), text_col);
-                let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::splat(8.0));
-                painter.rect_filled(r, 4.0, if dark { Color32::from_gray(60) } else { Color32::from_rgb(255, 255, 230) });
-                painter.galley(r.min + Vec2::splat(4.0), galley, text_col);
-            }
+            && let Some(p) = pointer
+        {
+            super::viewkit::tip(&painter, rect, p, &t, dark);
+        }
         let mut placement_guides: Vec<SnapGuide> = Vec::new();
         if let Some(k) = dnd_hover
             && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
@@ -3897,9 +4029,10 @@ impl Canvas {
                     p
                 };
                 let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
-                painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
-                painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
-                super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::kind(k), Color32::from_rgb(120, 170, 255));
+                let dnd_stroke = super::theme::sel_box_stroke_for(dark);
+                painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
+                painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
+                super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::kind(k), dnd_stroke);
             }
         if dnd_stdcell_hover.is_some()
             && dnd_hover.is_none()
@@ -3916,9 +4049,10 @@ impl Canvas {
                 p
             };
             let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
-            painter.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(120, 170, 255, 40));
-            painter.rect_stroke(r, 8.0, Stroke::new(1.5, Color32::from_rgb(120, 170, 255)), StrokeKind::Inside);
-            super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::physics(omp::library::Physics::Electric), Color32::from_rgb(120, 170, 255));
+            let dnd_stroke = super::theme::sel_box_stroke_for(dark);
+            painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
+            painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
+            super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::physics(omp::library::Physics::Electric), dnd_stroke);
         }
         if (self.placing.is_some() || self.placing_sub.is_some())
             && dnd_hover.is_none()
@@ -3935,7 +4069,7 @@ impl Canvas {
             } else {
                 p
             };
-            painter.rect_stroke(Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+            painter.rect_stroke(Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, super::theme::border_strong(dark)), StrokeKind::Inside);
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         // Smart alignment guides (snap lines for moving, resizing, or placing components)
@@ -3971,11 +4105,10 @@ impl Canvas {
             min.x = min.x.clamp(rect.left() + 4.0, (rect.right() - size.x - 4.0).max(rect.left() + 4.0));
             min.y = min.y.clamp(rect.top() + 4.0, (rect.bottom() - size.y - 4.0).max(rect.top() + 4.0));
             let tr = Rect::from_min_size(min, size);
-            let (fill, edge) = match (err, dark) {
-                (true, true) => (Color32::from_rgb(78, 38, 38), Color32::from_rgb(235, 80, 70)),
-                (true, false) => (Color32::from_rgb(255, 235, 230), Color32::from_rgb(235, 80, 70)),
-                (false, true) => (Color32::from_rgb(70, 58, 30), Color32::from_rgb(240, 170, 50)),
-                (false, false) => (Color32::from_rgb(255, 246, 220), Color32::from_rgb(240, 170, 50)),
+            let (fill, edge) = if err {
+                (super::theme::error_bg(dark), super::theme::error(dark))
+            } else {
+                (super::theme::warn_bg(dark), super::theme::warn(dark))
             };
             painter.rect_filled(tr.translate(Vec2::new(2.0, 3.0)), 4.0, Color32::from_black_alpha(50));
             painter.rect_filled(tr, 4.0, fill);
@@ -4011,21 +4144,25 @@ impl Canvas {
             "drag: move / pan · drag a connection line up/down or left/right: adjust orthogonal route · shift+drag: box select · shift or ⌘/ctrl+click: add to selection · drag interface/border to box: connect · drag box corner: resize · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
         };
         changed |= self.pending_window(ui.ctx(), project);
-        let hc = if self.message.is_some() && self.placing.is_none() { Color32::from_rgb(235, 110, 90) } else { Color32::GRAY };
+        let warn = self.message.is_some() && self.placing.is_none();
+        let hc = if warn { super::theme::error(dark) } else { ui.visuals().weak_text_color() };
         // on a backing pill so it stays readable when components lie underneath
         let hg = painter.layout(hint, FontId::proportional(12.0), hc, (rect.width() - 28.0).max(100.0));
         let hr = Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
-        let warn = self.message.is_some() && self.placing.is_none();
-        painter.rect_filled(hr, 4.0, if dark { Color32::from_rgba_unmultiplied(33, 33, 33, 235) } else { Color32::from_rgba_unmultiplied(250, 250, 250, 235) });
-        if warn {
-            painter.rect_stroke(hr, 4.0, Stroke::new(1.0, hc), StrokeKind::Inside);
-        }
+        self.last_hint_h = hr.height() + 14.0;
+        painter.rect_filled(hr, CornerRadius::same(super::theme::R_SM), if warn { super::theme::error_bg(dark) } else { super::theme::popover_fill(dark) });
+        painter.rect_stroke(
+            hr,
+            CornerRadius::same(super::theme::R_SM),
+            Stroke::new(1.0, if warn { hc } else { super::theme::popover_stroke(dark) }),
+            StrokeKind::Inside,
+        );
         painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
 
-        // Compact color legend pill in top-right corner of the map (shows categories present in the model)
+        // Compact color legend pill in top-right corner of the map, offset clear of Navigator / Model Tree
         if !legend_items.is_empty() && rect.width() > 360.0 {
-            let lfont = FontId::proportional(11.0);
-            let ltc = if dark { Color32::from_gray(205) } else { Color32::from_gray(65) };
+            let lfont = FontId::proportional(super::theme::FONT_MIN);
+            let ltc = ui.visuals().text_color();
             let swatches: Vec<(Color32, std::sync::Arc<egui::Galley>)> = legend_items
                 .iter()
                 .map(|(lbl, col)| (*col, painter.layout_no_wrap((*lbl).to_string(), lfont.clone(), ltc)))
@@ -4034,13 +4171,13 @@ impl Canvas {
             for (_, g) in &swatches {
                 total_w += 10.0 + 4.0 + g.size().x + 10.0;
             }
-            if total_w < rect.width() - 40.0 {
-                let lh = 22.0;
-                let lr = Rect::from_min_size(Pos2::new(rect.right() - total_w - 8.0, rect.top() + 8.0), Vec2::new(total_w, lh));
-                let lbg = if dark { Color32::from_rgba_unmultiplied(33, 33, 33, 225) } else { Color32::from_rgba_unmultiplied(250, 250, 252, 230) };
-                let lstroke = if dark { Color32::from_gray(62) } else { Color32::from_gray(205) };
-                painter.rect_filled(lr, CornerRadius::same(6), lbg);
-                painter.rect_stroke(lr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+            let nav_blocked = if self.nav_open || self.tree_open { 268.0 } else { 156.0 };
+            if total_w < rect.width() - nav_blocked - 16.0 {
+                let lh = 24.0;
+                let left = (rect.right() - total_w - 8.0).max(rect.left() + nav_blocked + 8.0);
+                let lr = Rect::from_min_size(Pos2::new(left, rect.top() + 8.0), Vec2::new(total_w, lh));
+                painter.rect_filled(lr, CornerRadius::same(super::theme::R_MD), super::theme::scrim_fill(dark));
+                painter.rect_stroke(lr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
                 let mut x = lr.left() + 8.0;
                 let cy = lr.center().y;
                 for (col, g) in swatches {
@@ -4054,10 +4191,10 @@ impl Canvas {
         }
         // Floating RLT colorbar legend in bottom-right corner of the canvas
         if rlt_active && rect.width() > 260.0 && rect.height() > 120.0 {
-            let lbg = if dark { Color32::from_rgba_unmultiplied(31, 31, 31, 236) } else { Color32::from_rgba_unmultiplied(250, 251, 253, 240) };
-            let lstroke = if dark { Color32::from_gray(66) } else { Color32::from_gray(198) };
-            let ltc = if dark { Color32::from_gray(225) } else { Color32::from_gray(36) };
-            let lweak = if dark { Color32::from_gray(155) } else { Color32::from_gray(105) };
+            let lbg = super::theme::scrim_fill(dark);
+            let lstroke = super::theme::popover_stroke(dark);
+            let ltc = ui.visuals().text_color();
+            let lweak = ui.visuals().weak_text_color();
             let q_lbl = RLT_QUANTITY_PRESETS
                 .iter()
                 .find(|(k, _)| *k == self.rlt_quantity.as_str())
@@ -4070,21 +4207,27 @@ impl Canvas {
             };
             if let Some((lo, hi)) = rlt_scale && rlt_matched_count > 0 {
                 let unit_str = if rlt_vis_unit_mixed { "" } else { rlt_vis_unit.as_deref().unwrap_or("") };
-                let bar_w = 188.0_f32.min((rect.width() - 40.0).max(110.0));
-                let card_w = (bar_w + 20.0).max(208.0);
-                let card_h = 56.0;
+                let bar_w = 200.0_f32.min((rect.width() - 40.0).max(120.0));
+                let card_w = (bar_w + 20.0).max(220.0);
+                let card_h = 60.0;
                 let mut y_bot = rect.bottom() - 10.0;
                 // lift above bottom-left hint pill if narrow canvas causes horizontal overlap
                 if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
                     y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
                 }
                 let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
-                painter.rect_filled(cr, CornerRadius::same(6), lbg);
-                painter.rect_stroke(cr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
-                painter.text(Pos2::new(cr.left() + 10.0, cr.top() + 7.0), Align2::LEFT_TOP, hdr, FontId::proportional(11.0), ltc);
+                painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                let tick_font = FontId::proportional(super::theme::FONT_MIN);
                 let count_txt = format!("{rlt_matched_count}/{}", project.components.len());
-                painter.text(Pos2::new(cr.right() - 10.0, cr.top() + 7.0), Align2::RIGHT_TOP, count_txt, FontId::proportional(10.0), lweak);
-                let bar = Rect::from_min_size(Pos2::new(cr.left() + 10.0, cr.top() + 24.0), Vec2::new(cr.width() - 20.0, 11.0));
+                let count_g = painter.layout_no_wrap(count_txt, tick_font.clone(), lweak);
+                let hdr_max_w = (cr.width() - 20.0 - count_g.size().x - 8.0).max(40.0);
+                let mut hdr_job = egui::text::LayoutJob::simple_singleline(hdr, tick_font.clone(), ltc);
+                hdr_job.wrap = egui::text::TextWrapping::truncate_at_width(hdr_max_w);
+                let hdr_g = painter.layout_job(hdr_job);
+                painter.galley(Pos2::new(cr.left() + 10.0, cr.top() + 7.0), hdr_g, ltc);
+                painter.galley(Pos2::new(cr.right() - 10.0 - count_g.size().x, cr.top() + 7.0), count_g, lweak);
+                let bar = Rect::from_min_size(Pos2::new(cr.left() + 10.0, cr.top() + 26.0), Vec2::new(cr.width() - 20.0, 11.0));
                 let n_seg = 48usize;
                 for i in 0..n_seg {
                     let t0 = i as f32 / n_seg as f32;
@@ -4102,14 +4245,14 @@ impl Canvas {
                 let hi_s = fmt_rlt_value(hi, unit_str);
                 let mid_s = fmt_rlt_value(0.5 * (lo + hi), unit_str);
                 let tick_y = bar.bottom() + 3.0;
-                painter.text(Pos2::new(bar.left(), tick_y), Align2::LEFT_TOP, lo_s, FontId::proportional(10.5), ltc);
-                if bar.width() >= 150.0 {
-                    painter.text(Pos2::new(bar.center().x, tick_y), Align2::CENTER_TOP, mid_s, FontId::proportional(10.0), lweak);
+                painter.text(Pos2::new(bar.left(), tick_y), Align2::LEFT_TOP, lo_s, tick_font.clone(), ltc);
+                if bar.width() >= 165.0 {
+                    painter.text(Pos2::new(bar.center().x, tick_y), Align2::CENTER_TOP, mid_s, tick_font.clone(), lweak);
                 }
-                painter.text(Pos2::new(bar.right(), tick_y), Align2::RIGHT_TOP, hi_s, FontId::proportional(10.5), ltc);
+                painter.text(Pos2::new(bar.right(), tick_y), Align2::RIGHT_TOP, hi_s, tick_font, ltc);
             } else {
                 let msg = format!("{hdr} — no matching component channels");
-                let mg = painter.layout_no_wrap(msg, FontId::proportional(11.0), lweak);
+                let mg = painter.layout_no_wrap(msg, FontId::proportional(super::theme::FONT_MIN), lweak);
                 let card_w = mg.size().x + 18.0;
                 let card_h = mg.size().y + 12.0;
                 let mut y_bot = rect.bottom() - 10.0;
@@ -4117,8 +4260,8 @@ impl Canvas {
                     y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
                 }
                 let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
-                painter.rect_filled(cr, CornerRadius::same(6), lbg);
-                painter.rect_stroke(cr, CornerRadius::same(6), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, lstroke), StrokeKind::Inside);
                 painter.galley(cr.min + Vec2::new(9.0, 6.0), mg, lweak);
             }
         }
@@ -4217,6 +4360,106 @@ impl Canvas {
             }
             _ => false,
         }
+    }
+
+    /// Selects every component on the current map level (Cmd/Ctrl+A).
+    pub fn select_all(&mut self, project: &Project) {
+        let ids: Vec<u32> = project.components.iter().map(|c| c.id).collect();
+        match ids.len() {
+            0 => {
+                self.selected = None;
+                self.multi.clear();
+            }
+            1 => {
+                self.multi.clear();
+                self.selected = Some(Selection::Comp(ids[0]));
+            }
+            _ => {
+                self.selected = None;
+                self.multi = ids;
+            }
+        }
+        self.props_decided = true;
+    }
+
+    /// Groups the current component selection into a subassembly (Cmd/Ctrl+G).
+    pub fn group_selected(&mut self, project: &mut Project) -> bool {
+        let ids: Vec<u32> = if self.multi.len() >= 2 {
+            self.multi.clone()
+        } else if let Some(Selection::Comp(id)) = self.selected
+            && project.comp(id).is_some_and(|c| c.sub.is_none())
+        {
+            vec![id]
+        } else {
+            return false;
+        };
+        let ok = self.group(project, &ids);
+        if ok {
+            self.multi.retain(|id| project.comp(*id).is_some());
+        }
+        ok
+    }
+
+    /// Duplicates the currently selected component(s) offset by (+30, +30) (Cmd/Ctrl+D).
+    pub fn duplicate_selected(&mut self, project: &mut Project) -> bool {
+        let src_ids: Vec<u32> = if self.multi.len() >= 2 {
+            self.multi.clone()
+        } else if let Some(Selection::Comp(id)) = self.selected {
+            vec![id]
+        } else {
+            return false;
+        };
+        let mut new_ids: Vec<u32> = Vec::with_capacity(src_ids.len());
+        for id in src_ids {
+            let Some(c) = project.comp(id).cloned() else { continue };
+            let nid = project.add(&c.kind, [c.pos[0] + 30.0, c.pos[1] + 30.0]);
+            let auto_aid = project.comp(nid).and_then(|n| n.geom.as_ref().map(|g| g.asset_id));
+            let cloned_geom = c.geom.as_ref().map(|gr| {
+                if let Some(mut asset_copy) = project.geometry(gr.asset_id).cloned() {
+                    asset_copy.name = project.unique_geometry_name(&format!("{} Copy", asset_copy.name));
+                    let new_aid = project.add_geometry(asset_copy);
+                    omp::geom::GeomRef {
+                        asset_id: new_aid,
+                        region: gr.region.clone(),
+                        profile: gr.profile.clone(),
+                        interfaces: Vec::new(),
+                    }
+                } else {
+                    gr.clone()
+                }
+            });
+            if let Some(n) = project.comp_mut(nid) {
+                n.params = c.params.clone();
+                n.units = c.units.clone();
+                n.fn_exprs = c.fn_exprs.clone();
+                n.geom = cloned_geom;
+                if c.sub.is_some() {
+                    n.sub = c.sub.clone();
+                    n.size = c.size;
+                }
+            }
+            if let Some(aid) = auto_aid
+                && project.comp(nid).is_none_or(|n| n.geom.as_ref().is_none_or(|g| g.asset_id != aid))
+                && !project.components.iter().any(|x| x.geom.as_ref().is_some_and(|g| g.asset_id == aid))
+            {
+                project.geometries.retain(|g| g.id != aid);
+            }
+            new_ids.push(nid);
+        }
+        if new_ids.is_empty() {
+            return false;
+        }
+        omp::geom::sync::sync_geometries(project);
+        if new_ids.len() == 1 {
+            self.multi.clear();
+            self.selected = Some(Selection::Comp(new_ids[0]));
+            self.props_open = true;
+        } else {
+            self.selected = None;
+            self.multi = new_ids;
+        }
+        self.props_decided = true;
+        true
     }
 }
 

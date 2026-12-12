@@ -15,8 +15,10 @@
 //! efficiency the work over the heat released (the integral of the heat release rate), so the accuracy of
 //! all of them follows the output interval of the run (a hint appears when a cycle has few samples).
 
-use super::viewkit::{self, Hover, UnitSel};
-use eframe::egui::{self, Color32, Id, RichText, Stroke};
+use super::icons::{self, ui as ui_icons};
+use super::theme;
+use super::viewkit::{self, Hover, Severity, UnitSel};
+use eframe::egui::{self, Color32, FontId, Id, Pos2, RichText, Stroke, Vec2};
 use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, Points};
 use super::viewkit::fmt2;
 use omp::model::StudyKind;
@@ -505,8 +507,10 @@ struct PlotSpec {
     log: (bool, bool),
     group: Option<Id>,
     lines: Vec<PLine>,
-    /// markers at the playback frame (native units)
-    marks: Vec<([f64; 2], Color32)>,
+    /// markers at the playback frame or burn milestones (native units, color, optional short label)
+    marks: Vec<([f64; 2], Color32, Option<&'static str>)>,
+    /// subtle vertical reference lines (x in native unit, short label) e.g. TDC / BDC / IVC / EVO
+    vrefs: Vec<(f64, &'static str)>,
     now_x: Option<f64>,
     /// closed loops: the tooltip names the nearest point instead of a value at the pointer's x
     loop_tip: bool,
@@ -518,6 +522,8 @@ fn log_label(v: f64) -> String {
 
 fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
+    let (bg_col, text_col, _) = viewkit::theme(dark);
     let (xs, ys) = (UnitSel::get(&ctx, s.x.1), UnitSel::get(&ctx, s.y.1));
     let (lx, ly) = s.log;
     let mut plot = viewkit::plot((s.salt, &xs.shown, &ys.shown, lx, ly)).width(w).height(h);
@@ -555,23 +561,58 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     });
     let tr = resp.transform;
     let frame = *tr.frame();
+    let painter = ui.painter_at(frame);
+    // Subtle vertical crank-angle / timing reference lines (TDC, BDC, IVC, EVO)
+    if !s.vrefs.is_empty() {
+        let ref_col = if dark { Color32::from_white_alpha(64) } else { Color32::from_black_alpha(64) };
+        let lbl_col = text_col.gamma_multiply(0.8);
+        let mut last_lbl_x = f32::NEG_INFINITY;
+        let mut refs = s.vrefs.clone();
+        refs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (rx, label) in refs {
+            let x_disp = tx(xs.v(rx));
+            if !x_disp.is_finite() {
+                continue;
+            }
+            let px = tr.position_from_point_x(x_disp);
+            if px >= frame.left() + 2.0 && px <= frame.right() - 2.0 {
+                painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, ref_col));
+                if px - last_lbl_x >= 34.0 {
+                    let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(theme::FONT_MIN), lbl_col);
+                    let gx = (px + 2.0).min(frame.right() - g.size().x - 2.0).max(frame.left() + 2.0);
+                    let pill = egui::Rect::from_min_size(Pos2::new(gx - 2.0, frame.top() + 2.0), g.size() + Vec2::new(4.0, 2.0));
+                    painter.rect_filled(pill, 2.0, theme::scrim_fill(dark));
+                    painter.galley(Pos2::new(gx, frame.top() + 3.0), g, lbl_col);
+                    last_lbl_x = px;
+                }
+            }
+        }
+    }
     if !s.loop_tip {
         resp.inner.paint_with(ui, &tr, s.x.0, &xs.shown, &move |x| if lx { 10f64.powf(x) } else { x }, &move |y| if ly { 10f64.powf(y) } else { y });
     }
-    let painter = ui.painter_at(frame);
     if let Some(x) = s.now_x {
-        viewkit::now_line(ui, &tr, tx(xs.v(x)), Color32::from_rgba_unmultiplied(255, 210, 60, 140));
+        viewkit::now_line(ui, &tr, tx(xs.v(x)), theme::cursor_now(dark));
     }
-    for (p, col) in &s.marks {
+    let ring_col = if dark { Color32::WHITE } else { Color32::from_gray(28) };
+    for (p, col, tag) in &s.marks {
         let m = map(p);
         if !(m[0].is_finite() && m[1].is_finite()) {
             continue;
         }
         let c = tr.position_from_point(&PlotPoint::new(m[0], m[1]));
         if frame.contains(c) {
-            painter.circle_filled(c, 6.0, Color32::from_black_alpha(200));
+            painter.circle_filled(c, 6.0, bg_col);
             painter.circle_filled(c, 4.2, *col);
-            painter.circle_stroke(c, 4.2, Stroke::new(1.0, Color32::WHITE));
+            painter.circle_stroke(c, 4.2, Stroke::new(1.2, ring_col));
+            if let Some(lbl) = tag {
+                let g = painter.layout_no_wrap((*lbl).to_string(), FontId::proportional(theme::FONT_MIN), text_col);
+                let lx_pos = (c.x + 6.0).min(frame.right() - g.size().x - 3.0).max(frame.left() + 3.0);
+                let ly_pos = (c.y - g.size().y * 0.5).clamp(frame.top() + 2.0, (frame.bottom() - g.size().y - 2.0).max(frame.top() + 2.0));
+                let pill = egui::Rect::from_min_size(Pos2::new(lx_pos - 2.0, ly_pos - 1.0), g.size() + Vec2::new(4.0, 2.0));
+                painter.rect_filled(pill, 2.0, theme::scrim_fill(dark));
+                painter.galley(Pos2::new(lx_pos, ly_pos), g, text_col);
+            }
         }
     }
     // loops: the sample nearest to the pointer
@@ -591,8 +632,8 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
         if let Some((_, ln, p)) = best.filter(|b| b.0 < 40.0) {
             let c = tr.position_from_point(&PlotPoint::new(tx(xs.v(p[0])), ty(ys.v(p[1]))));
             painter.circle_filled(c, 4.5, ln.color);
-            painter.circle_stroke(c, 4.5, Stroke::new(1.0, Color32::WHITE));
-            viewkit::tip(&painter, frame, ptr, &format!("{}\n{} = {} {}\n{} = {} {}", ln.name, s.x.0, fmt2(xs.v(p[0])), xs.shown, s.y.0, fmt2(ys.v(p[1])), ys.shown), ui.visuals().dark_mode);
+            painter.circle_stroke(c, 4.5, Stroke::new(1.2, ring_col));
+            viewkit::tip(&painter, frame, ptr, &format!("{}\n{} = {} {}\n{} = {} {}", ln.name, s.x.0, fmt2(xs.v(p[0])), xs.shown, s.y.0, fmt2(ys.v(p[1])), ys.shown), dark);
         }
     }
     viewkit::axis_chips(ui, &resp.response, &tr, Some((s.x.0, s.x.1)), Some((s.y.0, s.y.1)));
@@ -644,11 +685,12 @@ impl EngineView {
     /// Settings in the tree on the left.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         self.ensure(r.case, r);
+        let dark = ui.visuals().dark_mode;
         let names = Self::names(r);
         if self.sel.len() != names.len() {
             self.sel = (0..names.len()).map(|i| i == 0).collect();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Cylinders").strong());
             if ui.small_button("all").clicked() {
                 self.sel.iter_mut().for_each(|s| *s = true);
@@ -656,25 +698,33 @@ impl EngineView {
             if ui.small_button("none").clicked() {
                 self.sel.iter_mut().for_each(|s| *s = false);
             }
+            icons::tool_button(
+                ui,
+                ui_icons::HELP,
+                14.0,
+                "Derived from recorded cylinder states (cycle angle, pressure, temperature, piston position, burned fraction, heat release rate, valve lifts) and indicated torque channels.\nIMEP = ∮p dV / V_d; efficiency = work / heat released.\nClick cylinder names in the summary table to toggle traces.",
+            );
         });
         for (i, n) in names.iter().enumerate() {
-            ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal(i)));
+            ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal_text(i, dark)));
         }
         ui.separator();
         ui.label(RichText::new("Cycle").strong());
         ui.radio_value(&mut self.cycle, CycleSel::Last, "last complete cycle");
-        ui.radio_value(&mut self.cycle, CycleSel::Follow, "cycle under the playback frame").on_hover_text("Follows the frame slider and the play button");
-        ui.horizontal(|ui| {
+        ui.radio_value(&mut self.cycle, CycleSel::Follow, "cycle under playback frame")
+            .on_hover_text("Automatically switches to the cycle containing the current playback frame");
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.cycle, CycleSel::Number, "cycle no.");
             let max = self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
-            if super::numfield::bounded_drag(ui, &mut self.number, (1) as f64, (max) as f64, |dv| dv).changed() {
+            if super::numfield::bounded_drag(ui, &mut self.number, 1.0, max as f64, |dv| dv).changed() {
                 self.cycle = CycleSel::Number;
             }
         });
-        ui.checkbox(&mut self.others, "other cycles faded behind").on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
+        ui.checkbox(&mut self.others, "other cycles faded behind")
+            .on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
         ui.separator();
         let zero_flags: [bool; 9] = std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Plots").strong());
             if ui.small_button("primary").clicked() {
                 for (i, p) in PLOTS.iter().enumerate() {
@@ -708,10 +758,10 @@ impl EngineView {
         }
         ui.separator();
         ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.loglog, "log–log p–V diagram").on_hover_text("Logarithmic volume and pressure axes: the compression and expansion strokes become straight lines of slope −n (polytropic exponent)");
-        ui.checkbox(&mut self.marks, "markers at the playback frame");
-        ui.separator();
-        ui.label(RichText::new("Derived from the recorded cylinder states (cycle angle, pressure, temperature, piston position, burned fraction, heat release rate, valve lifts) and the indicated torque channels. IMEP = ∮p dV over the displacement; efficiency = work over the heat released.").small().weak());
+        ui.checkbox(&mut self.loglog, "log–log p–V diagram")
+            .on_hover_text("Logarithmic volume and pressure axes: the compression and expansion strokes become straight lines of slope −n (polytropic exponent)");
+        ui.checkbox(&mut self.marks, "markers at playback frame & CA10/50/90")
+            .on_hover_text("Shows live playback-frame dots on crank-angle & p–V plots, plus CA10/CA50/CA90 combustion milestones");
     }
 
     /// Index of the cycle of cylinder `c` to show.
@@ -727,7 +777,12 @@ impl EngineView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         self.ensure(case, r);
         let Some(cache) = self.cache.take() else {
-            ui.label(RichText::new("No cylinder states were stored for this run.").weak());
+            viewkit::empty_state(
+                ui,
+                ui_icons::CHART,
+                "No engine cylinder states",
+                "Run a transient study with Engine Cylinder components to inspect p–V diagrams, combustion metrics and cycle indicators.",
+            );
             return;
         };
         self.body(ui, r, k.min(cache.t.len().saturating_sub(1)), &cache);
@@ -735,36 +790,71 @@ impl EngineView {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, r: &CaseResult, k: usize, c: &Cache) {
+        let dark = ui.visuals().dark_mode;
         let sel: Vec<usize> = (0..c.cyls.len()).filter(|i| self.sel.get(*i).copied().unwrap_or(false)).collect();
         let cycles: Vec<Option<usize>> = (0..c.cyls.len()).map(|i| self.resolve(&c.cyls[i], k)).collect();
         // header: what is shown and hints
         let ncyc = c.cyls.iter().map(|x| x.cycles.iter().filter(|y| y.st.is_some()).count()).max().unwrap_or(0);
+        let mut coarse_msg: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} · {} cylinder(s) · {} complete cycle(s) · mean speed {} rpm", r.case_name, c.cyls.len(), ncyc, fmt2(c.rpm_mean))).weak());
-            if let Some(&i) = sel.first() {
-                if let Some(j) = cycles[i] {
-                    let cy = &c.cyls[i].cycles[j];
-                    let n = cy.e - cy.s;
-                    ui.label(RichText::new(format!("· shown: cycle {}{} of {}", j + 1, if cy.st.is_none() { " (incomplete)" } else { "" }, c.cyls[i].name)).weak());
-                    if n < COARSE {
-                        ui.label(RichText::new(format!("· only {n} samples in the cycle: reduce the output interval of the study for smooth diagrams and accurate IMEP")).color(Color32::from_rgb(230, 160, 60)));
-                    }
+            if let Some(&i) = sel.first()
+                && let Some(j) = cycles[i]
+            {
+                let cy = &c.cyls[i].cycles[j];
+                let n = cy.e - cy.s;
+                let total_cyc = c.cyls[i].cycles.len();
+                let sync_tag = match self.cycle {
+                    CycleSel::Follow => "synced to playback",
+                    CycleSel::Last => "last complete",
+                    CycleSel::Number => "fixed cycle",
+                };
+                egui::Frame::NONE
+                    .fill(theme::card_fill(dark, false))
+                    .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                    .corner_radius(theme::R_SM)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!(
+                            "Cycle {}/{}{} · {} · {} · t = {}",
+                            j + 1,
+                            total_cyc,
+                            if cy.st.is_none() { " (incomplete)" } else { "" },
+                            c.cyls[i].name,
+                            sync_tag,
+                            viewkit::fmt_time(c.t[k]),
+                        )).small());
+                    });
+                if self.cycle != CycleSel::Follow && !(k >= cy.s && k < cy.e) && self.marks {
+                    let play_cyc = c.cyls[i].cycles.iter().rposition(|y| y.s <= k).map(|idx| idx + 1).unwrap_or(1);
+                    ui.label(RichText::new(format!("(playback frame in cycle {play_cyc})")).small().color(theme::info(dark)))
+                        .on_hover_text("Switch Cycle mode to \"cycle under playback frame\" in the sidebar to follow playback automatically");
+                }
+                if n < COARSE {
+                    coarse_msg = Some(format!("Only {n} samples in shown cycle: reduce the output interval of the study for smooth diagrams and accurate IMEP."));
                 }
             }
         });
+        if let Some(msg) = coarse_msg {
+            viewkit::status_banner(ui, Severity::Warn, &msg);
+        }
         if ncyc == 0 {
-            ui.label(RichText::new("No complete engine cycle in this run (a cycle ends where the crank passes its starting angle again): the table is empty, the diagrams show the partial cycle.").color(Color32::from_rgb(230, 160, 60)));
+            viewkit::status_banner(
+                ui,
+                Severity::Warn,
+                "No complete engine cycle in this run (a cycle ends where the crank passes its starting angle again): the table is empty, and diagrams show the partial cycle.",
+            );
         }
         egui::ScrollArea::vertical().id_salt("engine_scroll").auto_shrink([false, false]).show(ui, |ui| {
             self.table(ui, c, &cycles);
             ui.add_space(8.0);
             let on: Vec<Pl> = PLOTS.iter().zip(self.plots).filter(|(_, on)| *on).map(|(p, _)| *p).collect();
             if on.is_empty() {
-                ui.label(RichText::new("Tick plots in the tree on the left.").weak());
+                viewkit::empty_state(ui, ui_icons::CHART, "No plots selected", "Tick one or more plots in the sidebar on the left.");
                 return;
             }
             if sel.is_empty() {
-                ui.label(RichText::new("Tick one or more cylinders in the tree on the left.").weak());
+                viewkit::empty_state(ui, ui_icons::CHART, "No cylinders selected", "Tick one or more cylinders in the sidebar or click a cylinder name in the table above.");
                 return;
             }
             let gap = ui.spacing().item_spacing.x;
@@ -785,14 +875,14 @@ impl EngineView {
                             });
                             if *pl == Pl::PerCycle {
                                 let group = Id::unique("engine_cycles_x");
-                                let imep_spec = self.spec_per_cycle(c, &sel, &cycles, true, group);
-                                let pmax_spec = self.spec_per_cycle(c, &sel, &cycles, false, group);
-                                let half_h = ((h - 6.0_f32) * 0.5).max(100.0);
-                                draw_plot(ui, imep_spec, w, half_h);
-                                ui.add_space(4.0);
-                                draw_plot(ui, pmax_spec, w, half_h);
+                                let imep_spec = self.spec_per_cycle(c, &sel, &cycles, true, group, dark);
+                                let pmax_spec = self.spec_per_cycle(c, &sel, &cycles, false, group, dark);
+                                let sub_h = 155.0_f32;
+                                draw_plot(ui, imep_spec, w, sub_h);
+                                ui.add_space(6.0);
+                                draw_plot(ui, pmax_spec, w, sub_h);
                             } else {
-                                let spec = self.spec(*pl, c, &sel, &cycles, k);
+                                let spec = self.spec(*pl, c, &sel, &cycles, k, dark);
                                 draw_plot(ui, spec, w, h);
                             }
                         });
@@ -806,6 +896,7 @@ impl EngineView {
     /// Table of the indicators of the shown cycle of every cylinder.
     fn table(&mut self, ui: &mut egui::Ui, c: &Cache, cycles: &[Option<usize>]) {
         let ctx = ui.ctx();
+        let dark = ui.visuals().dark_mode;
         let u_bar = UnitSel::get(ctx, "bar");
         let u_j = UnitSel::get(ctx, "J");
         let u_kw = UnitSel::get(ctx, "kW");
@@ -856,7 +947,18 @@ impl EngineView {
                 let mut n_fric = 0usize;
                 for (i, cd) in c.cyls.iter().enumerate() {
                     let on = self.sel.get(i).copied().unwrap_or(false);
-                    if ui.selectable_label(on, RichText::new(&cd.name).color(viewkit::pal(i))).on_hover_text("Show / hide this cylinder in the plots").clicked() {
+                    let eye = if on { ui_icons::EYE } else { ui_icons::EYE_OFF };
+                    let txt = if on {
+                        RichText::new(&cd.name).color(viewkit::pal_text(i, dark)).strong()
+                    } else {
+                        RichText::new(&cd.name).weak()
+                    };
+                    if ui
+                        .add(egui::Button::selectable(on, (icons::atom(eye), txt)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to show / hide this cylinder in the plots")
+                        .clicked()
+                    {
                         self.sel[i] = !on;
                     }
                     let cy = cycles[i].map(|j| (j, &cd.cycles[j]));
@@ -951,13 +1053,79 @@ impl EngineView {
         });
     }
 
+    /// Crank-angle reference markers (TDC, BDC, IVC, EVO) for the first selected cylinder's shown cycle.
+    fn crank_refs(c: &Cache, sel: &[usize], cycles: &[Option<usize>]) -> Vec<(f64, &'static str)> {
+        let Some(&ci) = sel.first() else { return vec![] };
+        let Some(j) = cycles[ci] else { return vec![] };
+        let cd = &c.cyls[ci];
+        let y = &cd.cycles[j];
+        if y.e <= y.s {
+            return vec![];
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for q in y.s..y.e {
+            let a = cd.cyc[q] as f64;
+            if a.is_finite() {
+                lo = lo.min(a);
+                hi = hi.max(a);
+            }
+        }
+        if !lo.is_finite() || !(hi > lo) {
+            return vec![];
+        }
+        let mut refs: Vec<(f64, &'static str)> = vec![];
+        // TDC / BDC every 180 deg within the plotted cycle angle span
+        let k0 = (lo / 180.0).ceil() as i32;
+        let k1 = (hi / 180.0).floor() as i32;
+        for m in k0..=k1 {
+            let deg = m as f64 * 180.0;
+            let lbl = if m == 0 {
+                "TDC"
+            } else if m % 2 == 0 {
+                "TDC"
+            } else {
+                "BDC"
+            };
+            refs.push((deg, lbl));
+        }
+        // Detect IVC (intake falling below 0.1 mm) and EVO (exhaust rising above 0.1 mm)
+        let mut ivc = None;
+        let mut evo = None;
+        for q in (y.s + 1)..y.e {
+            if ivc.is_none() && cd.li[q - 1] >= 0.1 && cd.li[q] < 0.1 {
+                ivc = Some(cd.cyc[q] as f64);
+            }
+            if evo.is_none() && cd.le[q - 1] < 0.1 && cd.le[q] >= 0.1 {
+                evo = Some(cd.cyc[q] as f64);
+            }
+        }
+        if let Some(a) = ivc {
+            refs.push((a, "IVC"));
+        }
+        if let Some(a) = evo {
+            refs.push((a, "EVO"));
+        }
+        refs
+    }
+
     /// The curves of plot `pl` for the shown cylinders and cycles.
-    fn spec(&self, pl: Pl, c: &Cache, sel: &[usize], cycles: &[Option<usize>], k: usize) -> PlotSpec {
+    fn spec(&self, pl: Pl, c: &Cache, sel: &[usize], cycles: &[Option<usize>], k: usize, dark: bool) -> PlotSpec {
         let many = sel.len() > 1;
         let ca_axis = Id::unique("engine_crank_axis");
         let time_axis = Id::unique("engine_time_axis");
-        let mut s = PlotSpec { salt: "engine_plot", x: ("crank angle (0 = firing TDC)", "deg"), y: ("", ""), log: (false, false), group: Some(ca_axis), lines: vec![], marks: vec![], now_x: None, loop_tip: false };
-        let faded = |col: Color32| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
+        let mut s = PlotSpec {
+            salt: "engine_plot",
+            x: ("crank angle (0 = firing TDC)", "deg"),
+            y: ("", ""),
+            log: (false, false),
+            group: Some(ca_axis),
+            lines: vec![],
+            marks: vec![],
+            vrefs: vec![],
+            now_x: None,
+            loop_tip: false,
+        };
+        let faded = |col: Color32| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if dark { 55 } else { 70 });
         // curve `f(i) -> [x, y]` of the shown cycle of cylinder `i`, and the faded other complete cycles
         let cycle_lines = |s: &mut PlotSpec, f: &dyn Fn(&CylData, usize) -> [f64; 2], suffix: &str, color: &dyn Fn(usize) -> Color32, dashed: bool, track: bool, closed: bool| {
             for &i in sel {
@@ -975,11 +1143,11 @@ impl EngineView {
                 s.lines.push(PLine { name: format!("{}{}", cd.name, suffix), color: color(i), width: 2.0, dashed, pts: (y.s..end).map(|q| f(cd, q)).collect(), track });
             }
         };
-        let own = |i: usize| viewkit::pal(i);
+        let own = |i: usize| viewkit::pal_for(i, dark);
         let mark = |s: &mut PlotSpec, f: &dyn Fn(&CylData) -> [f64; 2]| {
             if self.marks {
                 for &i in sel {
-                    s.marks.push((f(&c.cyls[i]), viewkit::pal(i)));
+                    s.marks.push((f(&c.cyls[i]), viewkit::pal_for(i, dark), None));
                 }
             }
         };
@@ -997,32 +1165,38 @@ impl EngineView {
             Pl::Pressure => {
                 s.salt = "engine_p";
                 s.y = ("pressure", "bar");
+                s.vrefs = Self::crank_refs(c, sel, cycles);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.p[q] as f64], "", &own, false, true, false);
                 mark(&mut s, &|d| [d.cyc[k] as f64, d.p[k] as f64]);
             }
             Pl::Temperature => {
                 s.salt = "engine_t";
                 s.y = ("temperature", "K");
+                s.vrefs = Self::crank_refs(c, sel, cycles);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.t[q] as f64], "", &own, false, true, false);
                 mark(&mut s, &|d| [d.cyc[k] as f64, d.t[k] as f64]);
             }
             Pl::Heat => {
                 s.salt = "engine_hr";
                 s.y = ("heat release rate", "J/deg");
+                s.vrefs = Self::crank_refs(c, sel, cycles);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.hr[q] as f64], "", &own, false, true, false);
                 mark(&mut s, &|d| [d.cyc[k] as f64, d.hr[k] as f64]);
             }
             Pl::Burn => {
                 s.salt = "engine_xb";
                 s.y = ("burned fraction", "");
+                s.vrefs = Self::crank_refs(c, sel, cycles);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.xb[q] as f64], "", &own, false, true, false);
                 mark(&mut s, &|d| [d.cyc[k] as f64, d.xb[k] as f64]);
-                // burn angles of the shown cycles
-                for &i in sel {
+                // burn angles of the shown cycles (labeled CA10 / CA50 / CA90 for the first selected cylinder)
+                let burn_col = theme::iface_active(dark);
+                let ca_tags = ["CA10", "CA50", "CA90"];
+                for (si, &i) in sel.iter().enumerate() {
                     if let Some(st) = cycles[i].and_then(|j| c.cyls[i].cycles[j].st.as_ref()) {
-                        for (a, frac) in st.ca.iter().zip([0.1, 0.5, 0.9]) {
+                        for ((a, frac), tag) in st.ca.iter().zip([0.1, 0.5, 0.9]).zip(ca_tags) {
                             if a.is_finite() && self.marks {
-                                s.marks.push(([*a, frac], Color32::from_gray(200)));
+                                s.marks.push(([*a, frac], burn_col, (si == 0).then_some(tag)));
                             }
                         }
                     }
@@ -1031,16 +1205,17 @@ impl EngineView {
             Pl::Valves => {
                 s.salt = "engine_lift";
                 s.y = ("valve lift", "mm");
-                let (cin, cex) = (Color32::from_rgb(90, 150, 240), Color32::from_rgb(235, 110, 80));
+                s.vrefs = Self::crank_refs(c, sel, cycles);
+                let (cin, cex) = (viewkit::pal_for(0, dark), viewkit::pal_for(1, dark));
                 // one cylinder: the colors of the flow view (intake blue, exhaust orange); several: the cylinder colors, exhaust dashed
-                let col = |i: usize, ex: bool| if many { viewkit::pal(i) } else if ex { cex } else { cin };
+                let col = |i: usize, ex: bool| if many { viewkit::pal_for(i, dark) } else if ex { cex } else { cin };
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.li[q] as f64], " intake", &|i| col(i, false), false, true, false);
                 cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.le[q] as f64], " exhaust", &|i| col(i, true), many, true, false);
                 if self.marks {
                     for &i in sel {
                         let d = &c.cyls[i];
-                        s.marks.push(([d.cyc[k] as f64, d.li[k] as f64], col(i, false)));
-                        s.marks.push(([d.cyc[k] as f64, d.le[k] as f64], col(i, true)));
+                        s.marks.push(([d.cyc[k] as f64, d.li[k] as f64], col(i, false), None));
+                        s.marks.push(([d.cyc[k] as f64, d.le[k] as f64], col(i, true), None));
                     }
                 }
             }
@@ -1053,11 +1228,12 @@ impl EngineView {
                 for &i in sel {
                     let cd = &c.cyls[i];
                     if !cd.torque.is_empty() {
-                        s.lines.push(PLine { name: cd.name.clone(), color: viewkit::pal(i), width: 1.6, dashed: false, pts: cd.torque.clone(), track: true });
+                        s.lines.push(PLine { name: cd.name.clone(), color: viewkit::pal_for(i, dark), width: 1.6, dashed: false, pts: cd.torque.clone(), track: true });
                     }
                 }
                 if !c.torque_sum.is_empty() {
-                    s.lines.push(PLine { name: "all cylinders".into(), color: Color32::from_gray(170), width: 1.6, dashed: true, pts: c.torque_sum.clone(), track: true });
+                    let sum_col = if dark { Color32::from_gray(205) } else { Color32::from_gray(64) };
+                    s.lines.push(PLine { name: "all cylinders".into(), color: sum_col, width: 1.8, dashed: true, pts: c.torque_sum.clone(), track: true });
                 }
             }
             Pl::Speed => {
@@ -1066,7 +1242,7 @@ impl EngineView {
                 s.y = ("engine speed", "rpm");
                 s.group = Some(time_axis);
                 s.now_x = Some(c.t[k]);
-                s.lines.push(PLine { name: "engine speed".into(), color: viewkit::pal(0), width: 1.8, dashed: false, pts: c.rpm.clone(), track: true });
+                s.lines.push(PLine { name: "engine speed".into(), color: viewkit::pal_for(0, dark), width: 1.8, dashed: false, pts: c.rpm.clone(), track: true });
             }
             Pl::PerCycle => {
                 s.salt = "engine_cycles";
@@ -1076,8 +1252,8 @@ impl EngineView {
                 for &i in sel {
                     let cd = &c.cyls[i];
                     let done: Vec<(usize, &Stats)> = cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
-                    s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal(i), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
-                    s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal(i), width: 1.6, dashed: true, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
+                    s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
+                    s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal_for(i, dark), width: 1.6, dashed: true, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
                 }
                 // the shown cycle of the first cylinder
                 if self.marks {
@@ -1088,7 +1264,7 @@ impl EngineView {
         s
     }
 
-    fn spec_per_cycle(&self, c: &Cache, sel: &[usize], cycles: &[Option<usize>], imep: bool, group: Id) -> PlotSpec {
+    fn spec_per_cycle(&self, c: &Cache, sel: &[usize], cycles: &[Option<usize>], imep: bool, group: Id, dark: bool) -> PlotSpec {
         let mut s = PlotSpec {
             salt: if imep { "engine_cycles_imep" } else { "engine_cycles_pmax" },
             x: ("cycle", ""),
@@ -1097,6 +1273,7 @@ impl EngineView {
             group: Some(group),
             lines: vec![],
             marks: vec![],
+            vrefs: vec![],
             now_x: if self.marks { sel.first().and_then(|i| cycles[*i]).map(|j| (j + 1) as f64) } else { None },
             loop_tip: false,
         };
@@ -1104,12 +1281,12 @@ impl EngineView {
             let cd = &c.cyls[i];
             let done: Vec<(usize, &Stats)> = cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
             if imep {
-                s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal(i), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
+                s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
                 if cd.has_fric {
-                    s.lines.push(PLine { name: format!("{} BMEP", cd.name), color: viewkit::pal(i), width: 1.6, dashed: true, pts: done.iter().filter(|(_, st)| st.bmep.is_finite()).map(|(j, st)| [*j as f64, st.bmep]).collect(), track: true });
+                    s.lines.push(PLine { name: format!("{} BMEP", cd.name), color: viewkit::pal_for(i, dark), width: 1.6, dashed: true, pts: done.iter().filter(|(_, st)| st.bmep.is_finite()).map(|(j, st)| [*j as f64, st.bmep]).collect(), track: true });
                 }
             } else {
-                s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal(i), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
+                s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
             }
         }
         s

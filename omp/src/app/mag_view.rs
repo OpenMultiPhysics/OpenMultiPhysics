@@ -20,12 +20,17 @@
 //!   metrics), `B-H & ψ-i` (core hysteresis loop with area + `ψ(i)` and `L_diff(i)`), and
 //!   `Profile / Air-Gap`.
 
-use super::viewkit::{self, fmt2, legend, theme, tip, Cam, Hover, QSel, Qty, StatRow, Trace, UnitSel};
+use super::icons;
+use super::theme as app_theme;
+use super::viewkit::{
+    self, fmt2, legend_interactive, theme, tip, Cam, ColorScaleCfg, Hover, QSel, Qty, StatRow,
+    Trace, UnitSel,
+};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape,
     Stroke, StrokeKind, Vec2,
 };
-use egui_plot::{Bar, BarChart, Line, LineStyle, PlotPoints, Points};
+use egui_plot::{Bar, BarChart, LineStyle, PlotPoints, Points};
 use omp::cfd::viz::QField;
 use omp::mag::link::{summarize_case_result, MagCaseFieldSummary};
 use omp::mag::viz::{
@@ -388,6 +393,7 @@ pub struct MagView {
     pub cmap: Option<Colormap>,
     pub fixed_range: bool,
     log_scale: bool,
+    scale_2d: ColorScaleCfg,
     pub contours: bool,
     pub n_contours: usize,
     pub vectors: bool,
@@ -409,12 +415,14 @@ pub struct MagView {
     slice_probes: bool,
     slice_fixed_range: bool,
     slice_log_scale: bool,
+    scale_3d: ColorScaleCfg,
 
     // 0D schematic controls
     net_color_by: NetColorBy,
     net_dots: bool,
     net_labels: bool,
     net_values: bool,
+    scale_0d: ColorScaleCfg,
     cam_0d: Cam,
 
     // Interactive line profile cut (shared 2D / 3D)
@@ -429,9 +437,14 @@ pub struct MagView {
     profile_qty: ProfileQty,
     cut3d_horiz: bool,
     cut3d_frac: f32,
+    cut3d_custom: bool,
+    cut3d_start: [f32; 2],
+    cut3d_end: [f32; 2],
+    cut3d_dragging: Option<u8>,
 
-    // Bottom sub-panels
+    // Bottom sub-panels & pop-out window
     sub_panel: SubPanel,
+    quantities_popout: bool,
     pub core_idx: usize,
     psi_idx: usize,
     bh_view_mode: BhViewMode,
@@ -470,6 +483,7 @@ impl Default for MagView {
             cmap: None,
             fixed_range: true,
             log_scale: false,
+            scale_2d: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
             contours: true,
             n_contours: 16,
             vectors: true,
@@ -489,10 +503,12 @@ impl Default for MagView {
             slice_probes: true,
             slice_fixed_range: true,
             slice_log_scale: false,
+            scale_3d: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
             net_color_by: NetColorBy::BField,
             net_dots: true,
             net_labels: true,
             net_values: true,
+            scale_0d: ColorScaleCfg::default(),
             cam_0d: Cam::default(),
             cut_on: false,
             cut_orient: CutOrientation::Horizontal,
@@ -505,7 +521,12 @@ impl Default for MagView {
             profile_qty: ProfileQty::BComp,
             cut3d_horiz: false, // Vertical on X-Z plane = Z-axis centerline
             cut3d_frac: 0.5,
+            cut3d_custom: false,
+            cut3d_start: [-0.02, 0.0],
+            cut3d_end: [0.02, 0.0],
+            cut3d_dragging: None,
             sub_panel: SubPanel::Traces,
+            quantities_popout: false,
             core_idx: 0,
             psi_idx: 0,
             bh_view_mode: BhViewMode::Both,
@@ -862,44 +883,58 @@ fn map_color(cmap: Colormap, val: f32, lo: f32, hi: f32, log_scale: bool, signed
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-fn paint_legend(
-    painter: &egui::Painter,
-    rect: Rect,
-    label: &str,
-    lo: f32,
-    hi: f32,
-    tc: Color32,
-    cmap: Colormap,
-    log_scale: bool,
-    signed: bool,
-) {
-    if !log_scale || signed || hi <= 0.0 {
-        let cm = |val: f32| map_color(cmap, val, lo, hi, false, signed);
-        legend(painter, rect, label, lo, hi, tc, &cm);
-        return;
+/// Place a label rectangle inside `bounds`, nudging vertically if it overlaps any already-placed label.
+fn place_label_rect(desired: Rect, bounds: Rect, placed: &mut Vec<Rect>) -> Rect {
+    let mut r = desired;
+    let pad = 4.0;
+    if r.right() > bounds.right() - pad {
+        r = r.translate(Vec2::new((bounds.right() - pad) - r.right(), 0.0));
     }
-    let floor = (hi * 1e-4).max(lo.max(1e-12));
-    let hi_c = hi.max(floor * 1.01);
-    let mid = (floor * hi_c).sqrt();
-    let h = 160.0_f32.min(rect.height() - 70.0).max(40.0);
-    let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, rect.top() + 34.0), Vec2::new(14.0, h));
-    let n = 40;
-    for i in 0..n {
-        let t0 = i as f32 / n as f32;
-        let y1 = bar.bottom() - t0 * h;
-        let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * h;
-        let rgb = cmap.eval((t0 + 0.5 / n as f32) as f64);
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
-            0.0,
-            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-        );
+    if r.left() < bounds.left() + pad {
+        r = r.translate(Vec2::new((bounds.left() + pad) - r.left(), 0.0));
     }
-    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-    painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, fmt2(hi_c as f64), FontId::proportional(11.0), tc);
-    painter.text(bar.left_center() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, fmt2(mid as f64), FontId::proportional(11.0), tc);
-    painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, fmt2(floor as f64), FontId::proportional(11.0), tc);
-    painter.text(bar.right_top() + Vec2::new(0.0, -8.0), Align2::RIGHT_BOTTOM, format!("{label} (log)"), FontId::proportional(11.0), tc);
+    if r.bottom() > bounds.bottom() - pad {
+        r = r.translate(Vec2::new(0.0, (bounds.bottom() - pad) - r.bottom()));
+    }
+    if r.top() < bounds.top() + pad {
+        r = r.translate(Vec2::new(0.0, (bounds.top() + pad) - r.top()));
+    }
+    let step = (r.height() + 4.0).max(15.0);
+    for attempt in 0..8 {
+        if !placed.iter().any(|p| p.expand(2.0).intersects(r)) {
+            break;
+        }
+        let dir = if attempt % 2 == 0 { 1.0 } else { -1.0 };
+        let mag = ((attempt / 2) + 1) as f32 * step;
+        let cand = desired.translate(Vec2::new(0.0, dir * mag));
+        let mut clamped = cand;
+        if clamped.right() > bounds.right() - pad {
+            clamped = clamped.translate(Vec2::new((bounds.right() - pad) - clamped.right(), 0.0));
+        }
+        if clamped.left() < bounds.left() + pad {
+            clamped = clamped.translate(Vec2::new((bounds.left() + pad) - clamped.left(), 0.0));
+        }
+        if clamped.top() >= bounds.top() + pad && clamped.bottom() <= bounds.bottom() - pad {
+            r = clamped;
+        }
+    }
+    placed.push(r);
+    r
+}
+
+/// Apply manual `[min, max]` override from `ColorScaleCfg` (in native units) if enabled.
+fn apply_scale_bounds(cfg: &ColorScaleCfg, auto_lo: f32, auto_hi: f32, unit_sel: &UnitSel) -> (f32, f32) {
+    if cfg.manual && cfg.min.is_finite() && cfg.max.is_finite() && cfg.max > cfg.min {
+        // `ColorScaleCfg::min/max` are stored in display (`unit_sel`) units; convert back to native.
+        let s = unit_sel.v(1.0);
+        let inv = if s.is_finite() && s.abs() > 1e-30 { 1.0 / s } else { 1.0 };
+        let lo = (cfg.min * inv) as f32;
+        let hi = (cfg.max * inv) as f32;
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            return (lo, hi);
+        }
+    }
+    (auto_lo, auto_hi)
 }
 
 fn dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
@@ -1833,21 +1868,20 @@ fn compute_kpi(
 }
 
 fn kpi_chip(ui: &mut egui::Ui, label: &str, value: &str, accent: Option<Color32>, dark: bool) {
+    let (_, tc, _) = theme(dark);
     let (bg, border, val_col) = if let Some(c) = accent {
         (
-            c.gamma_multiply(if dark { 0.22 } else { 0.14 }),
-            c.gamma_multiply(if dark { 0.75 } else { 0.65 }),
+            c.gamma_multiply(if dark { 0.20 } else { 0.12 }),
+            c.gamma_multiply(if dark { 0.72 } else { 0.60 }),
             c,
         )
-    } else if dark {
-        (Color32::from_gray(38), Color32::from_gray(65), Color32::from_gray(235))
     } else {
-        (Color32::from_rgb(240, 242, 246), Color32::from_rgb(206, 212, 222), Color32::from_gray(25))
+        (app_theme::card_fill(dark, false), app_theme::card_stroke(dark), tc)
     };
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(4)
+        .corner_radius(app_theme::R_SM)
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1861,52 +1895,55 @@ fn kpi_chip(ui: &mut egui::Ui, label: &str, value: &str, accent: Option<Color32>
 }
 
 fn paint_kpi_strip(ui: &mut egui::Ui, kpi: &KpiData, dark: bool) {
+    let ctx = ui.ctx().clone();
+    let u_b = UnitSel::get(&ctx, "T");
+    let u_e = UnitSel::get(&ctx, "J");
+    let u_w = UnitSel::get(&ctx, "W");
+    let u_f = UnitSel::get(&ctx, "N");
+    let u_t = UnitSel::get(&ctx, "N·m");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        let stamp_col = if dark { Color32::from_rgb(130, 195, 255) } else { Color32::from_rgb(25, 105, 195) };
-        kpi_chip(ui, "", &kpi.stamp, Some(stamp_col), dark);
+        kpi_chip(ui, "", &kpi.stamp, Some(app_theme::accent(dark)), dark);
         if kpi.peak_b_t > 0.0 || kpi.peak_b_t.is_finite() {
-            kpi_chip(ui, "Peak |B|", &viewkit::fmt_unit(kpi.peak_b_t, "T"), None, dark);
+            kpi_chip(ui, "Peak |B|", &viewkit::fmt_unit(u_b.v(kpi.peak_b_t), &u_b.shown), None, dark);
         }
         if kpi.stored_energy_j > 0.0 {
-            kpi_chip(ui, "W_m", &viewkit::fmt_unit(kpi.stored_energy_j, "J"), None, dark);
+            kpi_chip(ui, "W_m", &viewkit::fmt_unit(u_e.v(kpi.stored_energy_j), &u_e.shown), None, dark);
         }
         let tot_loss = kpi.core_loss_w + kpi.eddy_loss_w + kpi.copper_loss_w;
         if tot_loss > 0.0 {
             let mut parts = Vec::new();
             if kpi.core_loss_w > 0.0 {
-                parts.push(format!("core {}", viewkit::fmt_unit(kpi.core_loss_w, "W")));
+                parts.push(format!("core {}", viewkit::fmt_unit(u_w.v(kpi.core_loss_w), &u_w.shown)));
             }
             if kpi.eddy_loss_w > 0.0 {
-                parts.push(format!("eddy {}", viewkit::fmt_unit(kpi.eddy_loss_w, "W")));
+                parts.push(format!("eddy {}", viewkit::fmt_unit(u_w.v(kpi.eddy_loss_w), &u_w.shown)));
             }
             if kpi.copper_loss_w > 0.0 {
-                parts.push(format!("Cu {}", viewkit::fmt_unit(kpi.copper_loss_w, "W")));
+                parts.push(format!("Cu {}", viewkit::fmt_unit(u_w.v(kpi.copper_loss_w), &u_w.shown)));
             }
             kpi_chip(ui, "Loss", &parts.join(" · "), None, dark);
         }
         if kpi.peak_force_n > 1e-12 {
-            kpi_chip(ui, "|F|", &viewkit::fmt_unit(kpi.peak_force_n, "N"), None, dark);
+            kpi_chip(ui, "|F|", &viewkit::fmt_unit(u_f.v(kpi.peak_force_n), &u_f.shown), None, dark);
         }
         if kpi.peak_torque_nm > 1e-12 {
-            kpi_chip(ui, "|T|", &viewkit::fmt_unit(kpi.peak_torque_nm, "N·m"), None, dark);
+            kpi_chip(ui, "|T|", &viewkit::fmt_unit(u_t.v(kpi.peak_torque_nm), &u_t.shown), None, dark);
         }
         if kpi.demagnetized {
             let txt = match kpi.min_demag_margin_pct {
                 Some(m) if m.is_finite() => format!("DEMAGNETIZED ({}%)", fmt2(m)),
                 _ => "DEMAGNETIZED".into(),
             };
-            kpi_chip(ui, "", &txt, Some(Color32::from_rgb(235, 70, 70)), dark);
+            kpi_chip(ui, "", &txt, Some(app_theme::error(dark)), dark);
         } else if let Some(m) = kpi.min_demag_margin_pct
             && m.is_finite()
             && m < 1000.0
         {
             let col = if m < 20.0 {
-                Color32::from_rgb(235, 165, 50)
-            } else if dark {
-                Color32::from_rgb(95, 205, 125)
+                app_theme::warn(dark)
             } else {
-                Color32::from_rgb(28, 138, 66)
+                app_theme::success(dark)
             };
             kpi_chip(ui, "Demag", &viewkit::fmt_pct(m), Some(col), dark);
         }
@@ -1931,6 +1968,8 @@ impl MagView {
         self.summary_cache = None;
         self.gap_radius_init = None;
         self.cut_init = None;
+        self.cut3d_custom = false;
+        self.cut3d_dragging = None;
         self.selected_comp = None;
         self.qs.reset();
     }
@@ -2019,6 +2058,8 @@ impl MagView {
         self.slice3d_cache = None;
         self.summary_cache = None;
         self.cut_init = None;
+        self.cut3d_custom = false;
+        self.cut3d_dragging = None;
         self.qs.reset();
 
         let (has_2d, has_3d, has_0d, has_dev) = Self::available_modes(r);
@@ -2279,33 +2320,10 @@ impl MagView {
             return;
         }
         self.validate_mode_and_panel(r);
-        let (has_2d, has_3d, has_0d, has_dev) = Self::available_modes(r);
-        let n_modes = (has_2d as usize) + (has_3d as usize) + (has_0d as usize) + (has_dev as usize);
 
-        if n_modes > 1 {
-            ui.label(RichText::new("View Tier").strong());
-            ui.horizontal_wrapped(|ui| {
-                if has_2d && ui.selectable_label(self.mode == CanvasMode::Field2d, "2D Field").clicked() {
-                    self.mode = CanvasMode::Field2d;
-                    self.validate_mode_and_panel(r);
-                }
-                if has_3d && ui.selectable_label(self.mode == CanvasMode::Slice3d, "3D Slice").clicked() {
-                    self.mode = CanvasMode::Slice3d;
-                    self.validate_mode_and_panel(r);
-                }
-                if has_0d && ui.selectable_label(self.mode == CanvasMode::Net0d, "0D Schematic").clicked() {
-                    self.mode = CanvasMode::Net0d;
-                    self.validate_mode_and_panel(r);
-                }
-                if has_dev && ui.selectable_label(self.mode == CanvasMode::Devices, "Devices").clicked() {
-                    self.mode = CanvasMode::Devices;
-                    self.validate_mode_and_panel(r);
-                }
-            });
-            ui.separator();
-        }
-
-        // Active-mode display controls
+        // Active-mode display controls (Tier switcher & 3D Slice axis/pos live in the canvas toolbar;
+        // colormap/range/log live in the interactive colorbar legend; cut & density params live in
+        // the "Overlays & Cut…" toolbar popover.)
         match self.mode {
             CanvasMode::Field2d => {
                 if let Some(mag) = &r.mag {
@@ -2331,79 +2349,34 @@ impl MagView {
                     if let Some(g) = groups.get(self.domain)
                         && let Some(fr0) = g.members.first().and_then(|d| d.frames.first())
                     {
-                        ui.label(RichText::new("Field").strong());
-                        for f in MagField::ALL {
-                            if f.available(fr0) {
-                                ui.radio_value(&mut self.field, f, f.name(g.axisymmetric));
-                            }
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Field").strong());
+                            egui::ComboBox::from_id_salt("mag_field_2d")
+                                .selected_text(self.field.name(g.axisymmetric))
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for f in MagField::ALL {
+                                        if f.available(fr0) {
+                                            if ui.selectable_value(&mut self.field, f, f.name(g.axisymmetric)).changed() {
+                                                self.range_cache = None;
+                                            }
+                                        }
+                                    }
+                                });
+                        });
                         ui.separator();
 
-                        ui.label(RichText::new("Display").strong());
-                        self.cmap_combo(ui, "mag_cmap_2d");
-                        ui.checkbox(&mut self.fixed_range, "one color scale for whole run");
-                        if !self.field.signed() {
-                            ui.checkbox(&mut self.log_scale, "log color scale")
-                                .on_hover_text("Logarithmic color mapping (helpful for |J| and loss density)");
-                        }
+                        ui.label(RichText::new("Overlays").strong());
                         if fr0.freq.is_some()
                             && (!fr0.potential_im.is_empty() || !fr0.bx_im.is_empty() || !fr0.by_im.is_empty())
                         {
                             ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)");
                         }
                         ui.checkbox(&mut self.contours, "iso-potential flux lines");
-                        if self.contours {
-                            ui.horizontal(|ui| {
-                                ui.label("Levels");
-                                super::numfield::bounded_drag(ui, &mut self.n_contours, (4) as f64, (48) as f64, |dv| dv);
-                            });
-                        }
                         ui.checkbox(&mut self.vectors, "field vector arrows");
-                        if self.vectors {
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut self.vector_h, false, "B");
-                                ui.radio_value(&mut self.vector_h, true, "H");
-                                ui.label("Grid");
-                                super::numfield::bounded_drag(ui, &mut self.vector_density, (6) as f64, (40) as f64, |dv| dv);
-                            });
-                        }
                         ui.checkbox(&mut self.boundaries, "region outlines");
                         ui.checkbox(&mut self.wireframe, "triangle mesh");
                         ui.checkbox(&mut self.probes, "field probes");
-
-                        ui.separator();
-                        ui.label(RichText::new("Line Profile Cut").strong());
-                        if ui.checkbox(&mut self.cut_on, "show cut line").changed() && self.cut_on {
-                            self.profile_mode = ProfileSubMode::LineCut;
-                        }
-                        if self.cut_on {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(&mut self.cut_orient, CutOrientation::Horizontal, if g.axisymmetric { "Radial" } else { "Horiz" });
-                                ui.selectable_value(&mut self.cut_orient, CutOrientation::Vertical, if g.axisymmetric { "Axial" } else { "Vert" });
-                                if !g.axisymmetric {
-                                    ui.selectable_value(&mut self.cut_orient, CutOrientation::Radial, "Radial");
-                                }
-                                ui.selectable_value(&mut self.cut_orient, CutOrientation::Custom, "Custom");
-                            });
-                            if self.cut_orient != CutOrientation::Custom {
-                                let lbl = match self.cut_orient {
-                                    CutOrientation::Radial if !g.axisymmetric => "Angle",
-                                    _ => "Position",
-                                };
-                                ui.add(egui::Slider::new(&mut self.cut_frac, 0.02..=0.98).text(lbl).max_decimals(2));
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label("A");
-                                    ui.add(egui::DragValue::new(&mut self.cut_start[0]).speed(0.001));
-                                    ui.add(egui::DragValue::new(&mut self.cut_start[1]).speed(0.001));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("B");
-                                    ui.add(egui::DragValue::new(&mut self.cut_end[0]).speed(0.001));
-                                    ui.add(egui::DragValue::new(&mut self.cut_end[1]).speed(0.001));
-                                });
-                            }
-                        }
                     }
                 }
             }
@@ -2417,6 +2390,7 @@ impl MagView {
                                 self.fitted_3d = false;
                                 self.slice3d_cache = None;
                                 self.range3d_cache = None;
+                                self.cut3d_custom = false;
                             }
                         }
                         ui.separator();
@@ -2425,86 +2399,43 @@ impl MagView {
                     }
                     self.domain_3d = self.domain_3d.min(m3d.domains.len() - 1);
                     let dom = &m3d.domains[self.domain_3d];
-                    ui.label(RichText::new("Cut Plane").strong());
-                    ui.horizontal(|ui| {
-                        for (ax, lbl) in [(0usize, "X (Y–Z)"), (1, "Y (X–Z)"), (2, "Z (X–Y)")] {
-                            if ui.selectable_label(self.slice_axis == ax, lbl).clicked() {
-                                self.slice_axis = ax;
-                                self.fitted_3d = false;
-                                self.slice3d_cache = None;
-                            }
-                        }
-                    });
-                    if ui.add(egui::Slider::new(&mut self.slice_pos, 0.02..=0.98).text("Slice pos").max_decimals(2)).changed() {
-                        self.slice3d_cache = None;
-                    }
-                    if let Some(sc) = &self.slice3d_cache {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} = {} ({} tris)",
-                                axis_name(self.slice_axis),
-                                viewkit::fmt_length(sc.plane_val as f64),
-                                sc.tris.len()
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    }
-                    ui.separator();
                     if let Some(fr0) = dom.frames.first() {
-                        ui.label(RichText::new("3D Field").strong());
-                        for f in Mag3dSliceField::ALL {
-                            if f.available(fr0) {
-                                if ui.radio(self.slice_field == f, f.name()).clicked() {
-                                    self.slice_field = f;
-                                    self.slice3d_cache = None;
-                                }
-                            }
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("3D Field").strong());
+                            egui::ComboBox::from_id_salt("mag_field_3d")
+                                .selected_text(self.slice_field.name())
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for f in Mag3dSliceField::ALL {
+                                        if f.available(fr0)
+                                            && ui.selectable_label(self.slice_field == f, f.name()).clicked()
+                                        {
+                                            self.slice_field = f;
+                                            self.slice3d_cache = None;
+                                            self.range3d_cache = None;
+                                        }
+                                    }
+                                });
+                        });
                         ui.separator();
                     }
-                    ui.label(RichText::new("Display").strong());
-                    self.cmap_combo(ui, "mag_cmap_3d");
-                    ui.checkbox(&mut self.slice_fixed_range, "one color scale for whole run");
-                    if !self.slice_field.signed() {
-                        ui.checkbox(&mut self.slice_log_scale, "log color scale");
-                    }
+                    ui.label(RichText::new("Overlays").strong());
                     ui.checkbox(&mut self.slice_vectors, "in-plane vector arrows");
-                    if self.slice_vectors {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.slice_vector_h, false, "B");
-                            ui.radio_value(&mut self.slice_vector_h, true, "H");
-                            ui.label("Grid");
-                            super::numfield::bounded_drag(ui, &mut self.slice_vector_density, (6) as f64, (36) as f64, |dv| dv);
-                        });
-                    }
                     if !dom.coils.is_empty() {
                         ui.checkbox(&mut self.slice_coils, "3D coils projection");
                     }
                     if !dom.probes.is_empty() {
                         ui.checkbox(&mut self.slice_probes, "3D probes projection");
                     }
-                    ui.separator();
-                    ui.label(RichText::new("Line Profile Cut").strong());
-                    ui.checkbox(&mut self.cut_on, "show cut line");
-                    if self.cut_on {
-                        let (ua, va) = slice_plane_axes(self.slice_axis);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.cut3d_horiz, true, format!("Along {}", axis_name(ua).to_uppercase()));
-                            ui.selectable_value(&mut self.cut3d_horiz, false, format!("Along {}", axis_name(va).to_uppercase()));
-                        });
-                        ui.add(egui::Slider::new(&mut self.cut3d_frac, 0.05..=0.95).text("Offset").max_decimals(2));
-                    }
                 }
             }
             CanvasMode::Net0d => {
                 ui.label(RichText::new("0D Schematic Display").strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Color by");
                     ui.selectable_value(&mut self.net_color_by, NetColorBy::BField, "|B|");
                     ui.selectable_value(&mut self.net_color_by, NetColorBy::Flux, "|Φ|");
                 });
-                self.cmap_combo(ui, "mag_cmap_0d");
                 ui.checkbox(&mut self.net_dots, "animate flux dots");
                 ui.checkbox(&mut self.net_labels, "component names");
                 ui.checkbox(&mut self.net_values, "live value readouts");
@@ -2542,7 +2473,14 @@ impl MagView {
             } else {
                 "Quantities by Component"
             };
-            ui.label(RichText::new(hdr).strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(hdr).strong());
+                if !self.qs.items().is_empty()
+                    && ui.small_button("Clear").on_hover_text("Clear all selected traces").clicked()
+                {
+                    self.qs.clear_all();
+                }
+            });
             let n_samples = r
                 .time
                 .len()
@@ -2586,33 +2524,18 @@ impl MagView {
         }
     }
 
-    fn cmap_combo(&mut self, ui: &mut egui::Ui, id: &str) {
-        ui.horizontal(|ui| {
-            ui.label("Colormap");
-            let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt(id)
-                .selected_text(cur)
-                .width(110.0)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(self.cmap.is_none(), "Default").clicked() {
-                        self.cmap = None;
-                    }
-                    for c in Colormap::ALL {
-                        if ui.selectable_label(self.cmap == Some(c), c.name()).clicked() {
-                            self.cmap = Some(c);
-                        }
-                    }
-                });
-        });
-    }
-
     // =============================================================================================
     // Main View (`show`)
     // =============================================================================================
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         if !has_data(r) {
-            ui.label(RichText::new("No magnetics visualization data stored for this case.").weak());
+            viewkit::empty_state(
+                ui,
+                icons::ui::PHYS_MAGNETIC,
+                "No magnetics data",
+                "Run a case with 0D reluctance, 2D/3D FE magnetics, or circuit-native magnetic devices.",
+            );
             return;
         }
         self.ensure_init(r.case, r);
@@ -2642,7 +2565,7 @@ impl MagView {
         paint_kpi_strip(ui, &kpi, dark);
         ui.add_space(3.0);
 
-        // 2. Top Toolbar (Mode switcher + Fit + Sub-panel tabs)
+        // 2. Top Toolbar (Tier switcher + Fit + Slice controls + Overlays & Cut popover + Sub-panel tabs + Pop-out)
         let has_bh_tab = has_bh_or_psi(r, mag);
         ui.horizontal_wrapped(|ui| {
             if n_modes > 1 {
@@ -2684,10 +2607,16 @@ impl MagView {
                         self.slice_axis = ax;
                         self.fitted_3d = false;
                         self.slice3d_cache = None;
+                        self.cut3d_custom = false;
                     }
                 }
-                ui.add(egui::Slider::new(&mut self.slice_pos, 0.02..=0.98).max_decimals(2).show_value(false))
-                    .on_hover_text("3D cut-plane position");
+                if ui
+                    .add(egui::Slider::new(&mut self.slice_pos, 0.02..=0.98).max_decimals(2).show_value(false))
+                    .on_hover_text("3D cut-plane position")
+                    .changed()
+                {
+                    self.slice3d_cache = None;
+                }
                 if let Some(sc) = &self.slice3d_cache {
                     ui.label(
                         RichText::new(format!("{}={}", axis_name(self.slice_axis), viewkit::fmt_length(sc.plane_val as f64)))
@@ -2710,6 +2639,138 @@ impl MagView {
                         self.sub_panel = SubPanel::Profile;
                     }
                 }
+
+                let pop_btn = ui
+                    .add(icons::button(icons::ui::SLIDERS, "Overlays & Cut…"))
+                    .on_hover_text("Configure contour levels, vector density, air-gap radius, and cut-line coordinates");
+                egui::Popup::from_toggle_button_response(&pop_btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(250.0);
+                        match self.mode {
+                            CanvasMode::Field2d => {
+                                let axi = groups.get(self.domain).is_some_and(|g| g.axisymmetric);
+                                ui.label(RichText::new("2D Overlays").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.contours, "Contours");
+                                    if self.contours {
+                                        ui.label("Levels");
+                                        super::numfield::bounded_drag(ui, &mut self.n_contours, 4.0, 48.0, |dv| dv);
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.vectors, "Vectors");
+                                    if self.vectors {
+                                        ui.radio_value(&mut self.vector_h, false, "B");
+                                        ui.radio_value(&mut self.vector_h, true, "H");
+                                        ui.label("Grid");
+                                        super::numfield::bounded_drag(ui, &mut self.vector_density, 6.0, 40.0, |dv| dv);
+                                    }
+                                });
+                                if !axi {
+                                    let max_r = self
+                                        .geom_cache
+                                        .as_ref()
+                                        .map(|gc| (gc.hi[0].abs().max(gc.lo[0].abs())).hypot(gc.hi[1].abs().max(gc.lo[1].abs())) as f64)
+                                        .unwrap_or(0.2)
+                                        .max(1e-3);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Air-gap r_gap [m]");
+                                        super::numfield::bounded_drag(ui, &mut self.gap_radius, 1e-5, max_r, |dv| dv.speed(max_r * 0.005));
+                                        if let Some(gc) = &self.geom_cache && ui.small_button("auto").clicked() {
+                                            self.gap_radius = gc.default_gap_r;
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                ui.label(RichText::new("Line Profile Cut").strong());
+                                ui.checkbox(&mut self.cut_on, "Show cut line on canvas");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut self.cut_orient, CutOrientation::Horizontal, if axi { "Radial (r)" } else { "Horizontal" });
+                                    ui.selectable_value(&mut self.cut_orient, CutOrientation::Vertical, if axi { "Axial (z)" } else { "Vertical" });
+                                    if !axi {
+                                        ui.selectable_value(&mut self.cut_orient, CutOrientation::Radial, "Radial");
+                                    }
+                                    ui.selectable_value(&mut self.cut_orient, CutOrientation::Custom, "Custom");
+                                });
+                                if self.cut_orient != CutOrientation::Custom {
+                                    let lbl = match self.cut_orient {
+                                        CutOrientation::Radial if !axi => "Angle",
+                                        _ => "Position",
+                                    };
+                                    ui.add(egui::Slider::new(&mut self.cut_frac, 0.02..=0.98).text(lbl).max_decimals(2));
+                                } else {
+                                    let (wlo, whi) = self.geom_cache.as_ref().map(|g| (g.lo, g.hi)).unwrap_or(([-1.0, -1.0], [1.0, 1.0]));
+                                    let pad_x = ((whi[0] - wlo[0]).abs() * 0.5).max(0.1) as f64;
+                                    let pad_y = ((whi[1] - wlo[1]).abs() * 0.5).max(0.1) as f64;
+                                    let spd = ((whi[0] - wlo[0]).abs().max((whi[1] - wlo[1]).abs()) * 0.005).max(1e-5) as f64;
+                                    ui.horizontal(|ui| {
+                                        ui.label("A [m]");
+                                        super::numfield::bounded_drag(ui, &mut self.cut_start[0], wlo[0] as f64 - pad_x, whi[0] as f64 + pad_x, |dv| dv.speed(spd));
+                                        super::numfield::bounded_drag(ui, &mut self.cut_start[1], wlo[1] as f64 - pad_y, whi[1] as f64 + pad_y, |dv| dv.speed(spd));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("B [m]");
+                                        super::numfield::bounded_drag(ui, &mut self.cut_end[0], wlo[0] as f64 - pad_x, whi[0] as f64 + pad_x, |dv| dv.speed(spd));
+                                        super::numfield::bounded_drag(ui, &mut self.cut_end[1], wlo[1] as f64 - pad_y, whi[1] as f64 + pad_y, |dv| dv.speed(spd));
+                                    });
+                                }
+                            }
+                            CanvasMode::Slice3d => {
+                                let (ua, va) = slice_plane_axes(self.slice_axis);
+                                ui.label(RichText::new("3D Slice Overlays").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.slice_vectors, "Vectors");
+                                    if self.slice_vectors {
+                                        ui.radio_value(&mut self.slice_vector_h, false, "B");
+                                        ui.radio_value(&mut self.slice_vector_h, true, "H");
+                                        ui.label("Grid");
+                                        super::numfield::bounded_drag(ui, &mut self.slice_vector_density, 6.0, 36.0, |dv| dv);
+                                    }
+                                });
+                                ui.separator();
+                                ui.label(RichText::new("3D Line Profile Cut").strong());
+                                ui.checkbox(&mut self.cut_on, "Show cut line on canvas");
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.selectable_label(!self.cut3d_custom && self.cut3d_horiz, format!("Along {}", axis_name(ua).to_uppercase())).clicked() {
+                                        self.cut3d_custom = false;
+                                        self.cut3d_horiz = true;
+                                    }
+                                    if ui.selectable_label(!self.cut3d_custom && !self.cut3d_horiz, format!("Along {}", axis_name(va).to_uppercase())).clicked() {
+                                        self.cut3d_custom = false;
+                                        self.cut3d_horiz = false;
+                                    }
+                                    if ui.selectable_label(self.cut3d_custom, "Custom").clicked() {
+                                        if !self.cut3d_custom && let Some(sc) = &self.slice3d_cache {
+                                            let (a, b) = self.active_3d_cut_endpoints(sc.lo_2d, sc.hi_2d);
+                                            self.cut3d_start = a;
+                                            self.cut3d_end = b;
+                                        }
+                                        self.cut3d_custom = true;
+                                    }
+                                });
+                                if !self.cut3d_custom {
+                                    ui.add(egui::Slider::new(&mut self.cut3d_frac, 0.05..=0.95).text("Offset").max_decimals(2));
+                                } else if let Some(sc) = &self.slice3d_cache {
+                                    let (wlo, whi) = (sc.lo_2d, sc.hi_2d);
+                                    let pad_u = ((whi[0] - wlo[0]).abs() * 0.5).max(0.1) as f64;
+                                    let pad_v = ((whi[1] - wlo[1]).abs() * 0.5).max(0.1) as f64;
+                                    let spd = ((whi[0] - wlo[0]).abs().max((whi[1] - wlo[1]).abs()) * 0.005).max(1e-5) as f64;
+                                    ui.horizontal(|ui| {
+                                        ui.label("A [m]");
+                                        super::numfield::bounded_drag(ui, &mut self.cut3d_start[0], wlo[0] as f64 - pad_u, whi[0] as f64 + pad_u, |dv| dv.speed(spd));
+                                        super::numfield::bounded_drag(ui, &mut self.cut3d_start[1], wlo[1] as f64 - pad_v, whi[1] as f64 + pad_v, |dv| dv.speed(spd));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("B [m]");
+                                        super::numfield::bounded_drag(ui, &mut self.cut3d_end[0], wlo[0] as f64 - pad_u, whi[0] as f64 + pad_u, |dv| dv.speed(spd));
+                                        super::numfield::bounded_drag(ui, &mut self.cut3d_end[1], wlo[1] as f64 - pad_v, whi[1] as f64 + pad_v, |dv| dv.speed(spd));
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
             }
 
             ui.separator();
@@ -2720,6 +2781,15 @@ impl MagView {
             }
             if has_2d || has_3d {
                 ui.selectable_value(&mut self.sub_panel, SubPanel::Profile, "Profile / Air-Gap");
+            }
+
+            ui.separator();
+            if ui
+                .add(icons::button(icons::ui::POP_OUT, "Pop out Quantities…"))
+                .on_hover_text("Open all magnetics tables (energy, windings, regions, forces, magnets, probes, devices) in a detached window")
+                .clicked()
+            {
+                self.quantities_popout = true;
             }
         });
 
@@ -2762,6 +2832,32 @@ impl MagView {
             SubPanel::Quantities => self.show_quantities(ui, r, mag, k, bottom_h),
             SubPanel::BhPsi => self.show_bh_psi(ui, r, mag, k, cur_t, bottom_h),
             SubPanel::Profile => self.show_profile_airgap(ui, r, mag, k, bottom_h),
+        }
+
+        // 5. Detached Quantities Window
+        if self.quantities_popout {
+            let mut open = self.quantities_popout;
+            let title = format!("Magnetics Quantities · {} · {}", r.case_name, kpi.stamp);
+            super::detach::native_window(ui.ctx(), "mag_quantities_popout", &title, [920.0, 620.0], &mut open, |ui| {
+                egui::ScrollArea::both().id_salt("mag_quantities_popout_scroll").show(ui, |ui| {
+                    self.show_quantities_contents(ui, r, mag, k, "pop");
+                });
+            });
+            self.quantities_popout = open;
+        }
+    }
+
+    fn active_3d_cut_endpoints(&self, wlo: [f32; 2], whi: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        if self.cut3d_custom {
+            return (self.cut3d_start, self.cut3d_end);
+        }
+        let f = self.cut3d_frac.clamp(0.05, 0.95);
+        if self.cut3d_horiz {
+            let v = wlo[1] + f * (whi[1] - wlo[1]);
+            ([wlo[0], v], [whi[0], v])
+        } else {
+            let u = wlo[0] + f * (whi[0] - wlo[0]);
+            ([u, wlo[1]], [u, whi[1]])
         }
     }
 
@@ -2816,11 +2912,7 @@ impl MagView {
     fn show_2d_canvas(&mut self, ui: &mut egui::Ui, r: &CaseResult, groups: &[DomainGroup<'_>], k: usize, canvas_h: f32) {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _wall) = theme(dark);
-        let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(23, 23, 23, 210)
-        } else {
-            Color32::from_rgba_unmultiplied(250, 251, 253, 220)
-        };
+        let pill_bg = app_theme::scrim_fill(dark);
 
         self.domain = self.domain.min(groups.len() - 1);
         let group_label = groups[self.domain].label.clone();
@@ -2845,12 +2937,29 @@ impl MagView {
             }
         }
         self.ensure_geom_cache(r.case, self.domain, &members);
-        let (lo_v, hi_v) = self.group_range(r.case, self.domain, &members, k);
-        let cmap = self.cmap.unwrap_or_else(|| {
-            if self.field.signed() { Colormap::Diverging } else { Colormap::Turbo }
-        });
-        let log_on = self.log_scale && !self.field.signed();
+
+        // Sync ColorScaleCfg with public fields
+        self.scale_2d.global_range = self.fixed_range;
+        self.scale_2d.log_scale = self.log_scale;
+        if let Some(c) = self.cmap {
+            self.scale_2d.auto_cmap = false;
+            self.scale_2d.cmap = c;
+        } else {
+            self.scale_2d.auto_cmap = true;
+        }
+
+        let ctx = ui.ctx().clone();
+        let unit = self.field.unit(axi);
+        let u_field = UnitSel::get(&ctx, unit);
+        let (auto_lo, auto_hi) = self.group_range(r.case, self.domain, &members, k);
+        let (lo_v, hi_v) = apply_scale_bounds(&self.scale_2d, auto_lo, auto_hi, &u_field);
         let signed = self.field.signed();
+        let cmap = if self.scale_2d.auto_cmap {
+            if signed { Colormap::Diverging } else { Colormap::Turbo }
+        } else {
+            self.scale_2d.cmap
+        };
+        let log_on = self.scale_2d.log_scale && !signed;
         let cm = |val: f32| -> Color32 { map_color(cmap, val, lo_v, hi_v, log_on, signed) };
 
         let canvas_sz = Vec2::new(ui.available_width(), canvas_h);
@@ -2865,23 +2974,39 @@ impl MagView {
             .map(|g| (g.lo, g.hi))
             .unwrap_or(([-0.05, -0.05], [0.05, 0.05]));
 
-        // Handle interactive endpoint dragging on Custom cut line before panning camera
+        // Handle interactive endpoint dragging & cursor feedback on cut line before panning camera
         let mut dragged_cut = false;
-        if self.cut_on && self.cut_orient == CutOrientation::Custom && self.fitted {
+        if self.cut_on && self.fitted {
             let to_scr = |w: [f32; 2]| -> Pos2 {
                 Pos2::new(rect.left() + self.pan.x + w[0] * self.zoom, rect.top() + self.pan.y - w[1] * self.zoom)
             };
             let to_wld = |s: Pos2| -> [f32; 2] {
                 [(s.x - rect.left() - self.pan.x) / self.zoom, -(s.y - rect.top() - self.pan.y) / self.zoom]
             };
-            let sa = to_scr(self.cut_start);
-            let sb = to_scr(self.cut_end);
+            let (ca, cb) = self.active_cut_endpoints(wlo, whi, axi);
+            let sa = to_scr(ca);
+            let sb = to_scr(cb);
+            if let Some(hp) = resp.hover_pos()
+                && (hp.distance(sa) < 14.0 || hp.distance(sb) < 14.0)
+            {
+                ui.ctx().set_cursor_icon(if self.cut_dragging.is_some() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
             if resp.drag_started()
                 && let Some(p) = resp.interact_pointer_pos()
             {
                 if p.distance(sa) < 14.0 {
+                    self.cut_start = ca;
+                    self.cut_end = cb;
+                    self.cut_orient = CutOrientation::Custom;
                     self.cut_dragging = Some(0);
                 } else if p.distance(sb) < 14.0 {
+                    self.cut_start = ca;
+                    self.cut_end = cb;
+                    self.cut_orient = CutOrientation::Custom;
                     self.cut_dragging = Some(1);
                 }
             }
@@ -2895,6 +3020,7 @@ impl MagView {
                     } else {
                         self.cut_end = wp;
                     }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     dragged_cut = true;
                 } else if !resp.dragged() {
                     self.cut_dragging = None;
@@ -2905,7 +3031,7 @@ impl MagView {
         }
 
         if !dragged_cut {
-            Self::handle_world_cam(&mut self.pan, &mut self.zoom, &mut self.fitted, ui, &resp, wlo, whi, 115.0);
+            Self::handle_world_cam(&mut self.pan, &mut self.zoom, &mut self.fitted, ui, &resp, wlo, whi, 128.0);
         }
 
         let to_screen = |w: [f32; 2]| -> Pos2 {
@@ -3075,7 +3201,7 @@ impl MagView {
                 }
                 let arrow_len_px = (rect.width().min(rect.height()) / nx as f32 * 0.72).clamp(8.0, 26.0);
                 let acol = if self.vector_h {
-                    if dark { Color32::from_rgb(150, 230, 255) } else { Color32::from_rgb(15, 95, 165) }
+                    app_theme::info(dark)
                 } else if dark {
                     Color32::from_rgb(255, 245, 200)
                 } else {
@@ -3118,17 +3244,20 @@ impl MagView {
                 }
             }
 
-            // 6. Probes
+            // 6. Probes (de-overlapped labels)
             if self.probes
                 && let Some(d0) = members.first()
             {
+                let mut placed_labels: Vec<Rect> = Vec::new();
+                let p_dot = app_theme::iface_active(dark);
                 for pr in &d0.probes {
                     let sp = to_screen([pr.pos[0] as f32, pr.pos[1] as f32]);
-                    painter.circle_stroke(sp, 5.5, Stroke::new(1.5, if dark { Color32::WHITE } else { Color32::BLACK }));
-                    painter.circle_filled(sp, 3.0, Color32::from_rgb(255, 195, 50));
-                    let g = painter.layout_no_wrap(pr.name.clone(), FontId::proportional(11.0), tc);
-                    let pr_rect = Rect::from_min_size(Pos2::new(sp.x + 7.0, sp.y - 7.0 - g.size().y), g.size());
-                    painter.rect_filled(pr_rect.expand2(Vec2::new(4.0, 2.0)), CornerRadius::same(3), pill_bg);
+                    painter.circle_stroke(sp, 5.5, Stroke::new(1.5, app_theme::contrast_ink(p_dot)));
+                    painter.circle_filled(sp, 3.0, p_dot);
+                    let g = painter.layout_no_wrap(pr.name.clone(), FontId::proportional(app_theme::FONT_MIN), tc);
+                    let desired = Rect::from_min_size(Pos2::new(sp.x + 7.0, sp.y - 7.0 - g.size().y), g.size());
+                    let pr_rect = place_label_rect(desired, rect, &mut placed_labels);
+                    painter.rect_filled(pr_rect.expand2(Vec2::new(4.0, 2.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
                     painter.galley(pr_rect.min, g, tc);
                 }
             }
@@ -3137,7 +3266,7 @@ impl MagView {
             if axi {
                 let a0 = to_screen([0.0, wlo[1]]);
                 let a1 = to_screen([0.0, whi[1]]);
-                painter.line_segment([a0, a1], Stroke::new(1.2, Color32::from_rgb(110, 190, 255).gamma_multiply(0.7)));
+                painter.line_segment([a0, a1], Stroke::new(1.2, app_theme::info(dark).gamma_multiply(0.75)));
             }
 
             // 8. Interactive Line Profile Cut overlay
@@ -3145,56 +3274,90 @@ impl MagView {
                 let (ca, cb) = self.active_cut_endpoints(wlo, whi, axi);
                 let sa = to_screen(ca);
                 let sb = to_screen(cb);
-                let cut_col = if dark { Color32::from_rgb(70, 235, 255) } else { Color32::from_rgb(220, 110, 10) };
+                let cut_col = app_theme::iface_active(dark);
+                let cut_ink = app_theme::contrast_ink(cut_col);
                 dashed_segment(&painter, sa, sb, Stroke::new(2.2, cut_col), 8.0, 5.0);
                 for (pt, lbl) in [(sa, "A"), (sb, "B")] {
                     painter.circle_filled(pt, 5.0, cut_col);
-                    painter.circle_stroke(pt, 5.5, Stroke::new(1.2, if dark { Color32::BLACK } else { Color32::WHITE }));
-                    painter.text(pt + Vec2::new(7.0, -7.0), Align2::LEFT_BOTTOM, lbl, FontId::proportional(11.0), cut_col);
+                    painter.circle_stroke(pt, 5.5, Stroke::new(1.2, cut_ink));
+                    let g = painter.layout_no_wrap(lbl.to_string(), FontId::proportional(app_theme::FONT_MIN), cut_col);
+                    let lr = Rect::from_min_size(pt + Vec2::new(7.0, -7.0 - g.size().y), g.size());
+                    painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                    painter.galley(lr.min, g, cut_col);
                 }
             }
 
-            // 9. Hover readout
+            // 9. Hover readout (UnitSel-aware)
             if let Some(pos) = resp.hover_pos() && rect.contains(pos) {
                 let wp = to_world(pos);
                 if let Some(hit) = sample_at_point(&members, &frames, wp, harm_phase) {
+                    let u_m = UnitSel::get(&ctx, "m");
+                    let u_b = UnitSel::get(&ctx, "T");
+                    let u_h = UnitSel::get(&ctx, "A/m");
+                    let u_j = UnitSel::get(&ctx, "A/m²");
+                    let u_l = UnitSel::get(&ctx, "W/m³");
+                    let u_e = UnitSel::get(&ctx, "J/m³");
                     let bmag = hit.b_mag_override.unwrap_or_else(|| hit.bx.hypot(hit.by));
                     let hmag = hit.hx.hypot(hit.hy);
                     let mur = if hmag > 1e-6 { (bmag as f64) / (MU0 * hmag as f64) } else { 1.0 };
                     let (ax_a, ax_b) = if axi { ("r", "z") } else { ("x", "y") };
                     let pot_lbl = if axi { "r·A_φ" } else { "A_z" };
                     let mut txt = format!(
-                        "{} ({:?})\n({ax_a}, {ax_b}) = ({}, {}) m\n|B| = {} T  (B_{ax_a}={}, B_{ax_b}={})\n|H| = {} A/m  (H_{ax_a}={}, H_{ax_b}={}, μ_r ≈ {})\n{pot_lbl} = {} {}  |J| = {} A/m²",
+                        "{} ({:?})\n({ax_a}, {ax_b}) = ({}, {}) {}\n|B| = {}  (B_{ax_a}={}, B_{ax_b}={})\n|H| = {}  (H_{ax_a}={}, H_{ax_b}={}, μ_r ≈ {})\n{pot_lbl} = {} {}  |J| = {}",
                         hit.region,
                         hit.kind,
-                        fmt2(wp[0] as f64),
-                        fmt2(wp[1] as f64),
-                        fmt2(bmag as f64),
-                        fmt2(hit.bx as f64),
-                        fmt2(hit.by as f64),
-                        fmt2(hmag as f64),
-                        fmt2(hit.hx as f64),
-                        fmt2(hit.hy as f64),
+                        fmt2(u_m.v(wp[0] as f64)),
+                        fmt2(u_m.v(wp[1] as f64)),
+                        u_m.shown,
+                        viewkit::fmt_unit(u_b.v(bmag as f64), &u_b.shown),
+                        fmt2(u_b.v(hit.bx as f64)),
+                        fmt2(u_b.v(hit.by as f64)),
+                        viewkit::fmt_unit(u_h.v(hmag as f64), &u_h.shown),
+                        fmt2(u_h.v(hit.hx as f64)),
+                        fmt2(u_h.v(hit.hy as f64)),
                         fmt2(mur),
                         fmt2(hit.az as f64),
                         if axi { "Wb/(2π)" } else { "Wb/m" },
-                        fmt2(hit.jz as f64),
+                        viewkit::fmt_unit(u_j.v(hit.jz as f64), &u_j.shown),
                     );
                     if let Some(p_loss) = hit.loss {
-                        txt.push_str(&format!("\nloss density = {} W/m³", fmt2(p_loss as f64)));
+                        txt.push_str(&format!("\nloss density = {}", viewkit::fmt_unit(u_l.v(p_loss as f64), &u_l.shown)));
                     }
                     if let Some(w_m) = hit.energy {
-                        txt.push_str(&format!("\nenergy density = {} J/m³", fmt2(w_m as f64)));
+                        txt.push_str(&format!("\nenergy density = {}", viewkit::fmt_unit(u_e.v(w_m as f64), &u_e.shown)));
                     }
                     tip(&painter, rect, pos, &txt, dark);
                 }
             }
         }
 
-        // Legend & title pill
-        let unit = self.field.unit(axi);
-        let lbl = format!("{} [{unit}]", self.field.name(axi));
-        paint_legend(&painter, rect, &lbl, lo_v, hi_v, tc, cmap, log_on, signed);
+        // Interactive plated legend & title pill
+        let lbl = if log_on {
+            format!("{} [{}] (log)", self.field.name(axi), u_field.shown)
+        } else {
+            format!("{} [{}]", self.field.name(axi), u_field.shown)
+        };
+        let lo_disp = u_field.v(lo_v as f64) as f32;
+        let hi_disp = u_field.v(hi_v as f64) as f32;
+        let s_scale = u_field.v(1.0);
+        let inv_scale = if s_scale.is_finite() && s_scale.abs() > 1e-30 { 1.0 / s_scale } else { 1.0 };
+        let cm_disp = |disp_val: f32| cm((disp_val as f64 * inv_scale) as f32);
+        if legend_interactive(
+            ui,
+            &painter,
+            rect,
+            ui.scope_id().with("mag_legend_2d"),
+            &lbl,
+            lo_disp,
+            hi_disp,
+            &mut self.scale_2d,
+            &cm_disp,
+        ) {
+            self.fixed_range = self.scale_2d.global_range;
+            self.log_scale = self.scale_2d.log_scale;
+            self.cmap = if self.scale_2d.auto_cmap { None } else { Some(self.scale_2d.cmap) };
+            self.range_cache = None;
+        }
 
         let mut title = format!("{} · {}", r.case_name, group_label);
         if let Some(fr_r) = frames.get(1).or(frames.first()) {
@@ -3207,7 +3370,7 @@ impl MagView {
         }
         let tg = painter.layout_no_wrap(title, FontId::proportional(13.0), tc);
         let trect = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 8.0), tg.size());
-        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(4), pill_bg);
+        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
         painter.galley(trect.min, tg, tc);
     }
 
@@ -3230,25 +3393,39 @@ impl MagView {
         self.domain_3d = self.domain_3d.min(m3d.domains.len() - 1);
         let dom = &m3d.domains[self.domain_3d];
         self.ensure_slice3d_cache(r.case, self.domain_3d, dom, k);
-        let (lo_v, hi_v) = if self.slice_fixed_range {
+
+        // Sync ColorScaleCfg with 3D slice fields
+        self.scale_3d.global_range = self.slice_fixed_range;
+        self.scale_3d.log_scale = self.slice_log_scale;
+        if let Some(c) = self.cmap {
+            self.scale_3d.auto_cmap = false;
+            self.scale_3d.cmap = c;
+        } else {
+            self.scale_3d.auto_cmap = true;
+        }
+
+        let ctx = ui.ctx().clone();
+        let u_field = UnitSel::get(&ctx, self.slice_field.unit());
+        let (auto_lo, auto_hi) = if self.slice_fixed_range {
             self.range_3d(r.case, self.domain_3d, dom)
         } else if let Some(sc) = &self.slice3d_cache {
             (sc.val_lo, sc.val_hi)
         } else {
             (0.0, 1.0)
         };
+        let (lo_v, hi_v) = apply_scale_bounds(&self.scale_3d, auto_lo, auto_hi, &u_field);
 
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _wall) = theme(dark);
-        let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(23, 23, 23, 210)
-        } else {
-            Color32::from_rgba_unmultiplied(250, 251, 253, 220)
-        };
+        let pill_bg = app_theme::scrim_fill(dark);
 
         let signed = self.slice_field.signed();
-        let log_on = self.slice_log_scale && !signed;
-        let cmap = self.cmap.unwrap_or_else(|| if signed { Colormap::Diverging } else { Colormap::Turbo });
+        let log_on = self.scale_3d.log_scale && !signed;
+        let cmap = if self.scale_3d.auto_cmap {
+            if signed { Colormap::Diverging } else { Colormap::Turbo }
+        } else {
+            self.scale_3d.cmap
+        };
         let cm = |val: f32| map_color(cmap, val, lo_v, hi_v, log_on, signed);
 
         let canvas_sz = Vec2::new(ui.available_width(), canvas_h);
@@ -3263,7 +3440,65 @@ impl MagView {
             ([-0.05, -0.05], [0.05, 0.05], 0.0, 0, 2, 0.1)
         };
 
-        Self::handle_world_cam(&mut self.pan_3d, &mut self.zoom_3d, &mut self.fitted_3d, ui, &resp, wlo, whi, 115.0);
+        // Interactive 3D cut line endpoint dragging + cursor feedback before panning camera
+        let mut dragged_cut = false;
+        if self.cut_on && self.fitted_3d {
+            let to_scr = |w: [f32; 2]| -> Pos2 {
+                Pos2::new(rect.left() + self.pan_3d.x + w[0] * self.zoom_3d, rect.top() + self.pan_3d.y - w[1] * self.zoom_3d)
+            };
+            let to_wld = |s: Pos2| -> [f32; 2] {
+                [(s.x - rect.left() - self.pan_3d.x) / self.zoom_3d, -(s.y - rect.top() - self.pan_3d.y) / self.zoom_3d]
+            };
+            let (ca, cb) = self.active_3d_cut_endpoints(wlo, whi);
+            let sa = to_scr(ca);
+            let sb = to_scr(cb);
+            if let Some(hp) = resp.hover_pos()
+                && (hp.distance(sa) < 14.0 || hp.distance(sb) < 14.0)
+            {
+                ui.ctx().set_cursor_icon(if self.cut3d_dragging.is_some() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+            if resp.drag_started()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                if p.distance(sa) < 14.0 {
+                    self.cut3d_start = ca;
+                    self.cut3d_end = cb;
+                    self.cut3d_custom = true;
+                    self.cut3d_dragging = Some(0);
+                } else if p.distance(sb) < 14.0 {
+                    self.cut3d_start = ca;
+                    self.cut3d_end = cb;
+                    self.cut3d_custom = true;
+                    self.cut3d_dragging = Some(1);
+                }
+            }
+            if let Some(which) = self.cut3d_dragging {
+                if resp.dragged()
+                    && let Some(p) = resp.interact_pointer_pos()
+                {
+                    let wp = to_wld(p);
+                    if which == 0 {
+                        self.cut3d_start = wp;
+                    } else {
+                        self.cut3d_end = wp;
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    dragged_cut = true;
+                } else if !resp.dragged() {
+                    self.cut3d_dragging = None;
+                }
+            }
+        } else {
+            self.cut3d_dragging = None;
+        }
+
+        if !dragged_cut {
+            Self::handle_world_cam(&mut self.pan_3d, &mut self.zoom_3d, &mut self.fitted_3d, ui, &resp, wlo, whi, 128.0);
+        }
         let to_screen = |w: [f32; 2]| -> Pos2 {
             Pos2::new(rect.left() + self.pan_3d.x + w[0] * self.zoom_3d, rect.top() + self.pan_3d.y - w[1] * self.zoom_3d)
         };
@@ -3304,7 +3539,7 @@ impl MagView {
                 }
                 let arrow_len_px = (rect.width().min(rect.height()) / nx as f32 * 0.72).clamp(8.0, 26.0);
                 let acol = if self.slice_vector_h {
-                    if dark { Color32::from_rgb(150, 230, 255) } else { Color32::from_rgb(15, 95, 165) }
+                    app_theme::info(dark)
                 } else if dark {
                     Color32::from_rgb(255, 245, 200)
                 } else {
@@ -3331,25 +3566,25 @@ impl MagView {
                 }
             }
 
+            let mut placed_labels: Vec<Rect> = Vec::new();
+
             // 3. Projected 3D coils onto the cut plane
             if self.slice_coils {
                 for coil in &dom.coils {
-                    paint_projected_coil3d(&painter, coil, self.slice_axis, ua, va, plane_val, axis_span, self.zoom_3d, &to_screen, dark, pill_bg, tc);
+                    paint_projected_coil3d(&painter, rect, coil, self.slice_axis, ua, va, plane_val, axis_span, self.zoom_3d, &to_screen, dark, pill_bg, tc, &mut placed_labels);
                 }
             }
 
-            // 4. Projected 3D probes onto the cut plane
+            // 4. Projected 3D probes onto the cut plane (de-overlapped)
             if self.slice_probes {
+                let p_dot = app_theme::iface_active(dark);
+                let p_ink = app_theme::contrast_ink(p_dot);
                 for pr in &dom.probes {
                     let dist = (pr.pos[self.slice_axis] as f32 - plane_val).abs();
                     let near = dist <= 0.14 * axis_span;
                     let sp = to_screen([pr.pos[ua] as f32, pr.pos[va] as f32]);
-                    let col = if near {
-                        Color32::from_rgb(255, 195, 50)
-                    } else {
-                        Color32::from_rgb(255, 195, 50).gamma_multiply(0.4)
-                    };
-                    painter.circle_stroke(sp, 5.5, Stroke::new(if near { 1.5 } else { 1.0 }, if dark { Color32::WHITE } else { Color32::BLACK }.gamma_multiply(if near { 0.9 } else { 0.45 })));
+                    let col = if near { p_dot } else { p_dot.gamma_multiply(0.45) };
+                    painter.circle_stroke(sp, 5.5, Stroke::new(if near { 1.5 } else { 1.0 }, p_ink.gamma_multiply(if near { 0.9 } else { 0.45 })));
                     if near {
                         painter.circle_filled(sp, 3.0, col);
                     }
@@ -3358,61 +3593,70 @@ impl MagView {
                     } else {
                         format!("{} (Δ{}={})", pr.name, axis_name(self.slice_axis), viewkit::fmt_length(dist as f64))
                     };
-                    let g = painter.layout_no_wrap(lbl, FontId::proportional(10.5), tc.gamma_multiply(if near { 1.0 } else { 0.7 }));
-                    let pr_rect = Rect::from_min_size(Pos2::new(sp.x + 7.0, sp.y - 7.0 - g.size().y), g.size());
-                    painter.rect_filled(pr_rect.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(3), pill_bg);
-                    painter.galley(pr_rect.min, g, tc);
+                    let lcol = tc.gamma_multiply(if near { 1.0 } else { 0.72 });
+                    let g = painter.layout_no_wrap(lbl, FontId::proportional(app_theme::FONT_MIN), lcol);
+                    let desired = Rect::from_min_size(Pos2::new(sp.x + 7.0, sp.y - 7.0 - g.size().y), g.size());
+                    let pr_rect = place_label_rect(desired, rect, &mut placed_labels);
+                    painter.rect_filled(pr_rect.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                    painter.galley(pr_rect.min, g, lcol);
                 }
             }
 
-            // 5. Cut line overlay for 3D line profile
+            // 5. Cut line overlay for 3D line profile (draggable A/B handles)
             if self.cut_on {
-                let f = self.cut3d_frac.clamp(0.05, 0.95);
-                let (ca, cb) = if self.cut3d_horiz {
-                    let v = wlo[1] + f * (whi[1] - wlo[1]);
-                    ([wlo[0], v], [whi[0], v])
-                } else {
-                    let u = wlo[0] + f * (whi[0] - wlo[0]);
-                    ([u, wlo[1]], [u, whi[1]])
-                };
-                let cut_col = if dark { Color32::from_rgb(70, 235, 255) } else { Color32::from_rgb(220, 110, 10) };
-                dashed_segment(&painter, to_screen(ca), to_screen(cb), Stroke::new(2.0, cut_col), 8.0, 5.0);
-                for (pt, lbl) in [(to_screen(ca), "A"), (to_screen(cb), "B")] {
-                    painter.circle_filled(pt, 4.5, cut_col);
-                    painter.text(pt + Vec2::new(6.0, -6.0), Align2::LEFT_BOTTOM, lbl, FontId::proportional(11.0), cut_col);
+                let (ca, cb) = self.active_3d_cut_endpoints(wlo, whi);
+                let sa = to_screen(ca);
+                let sb = to_screen(cb);
+                let cut_col = app_theme::iface_active(dark);
+                let cut_ink = app_theme::contrast_ink(cut_col);
+                dashed_segment(&painter, sa, sb, Stroke::new(2.0, cut_col), 8.0, 5.0);
+                for (pt, lbl) in [(sa, "A"), (sb, "B")] {
+                    painter.circle_filled(pt, 5.0, cut_col);
+                    painter.circle_stroke(pt, 5.5, Stroke::new(1.2, cut_ink));
+                    let g = painter.layout_no_wrap(lbl.to_string(), FontId::proportional(app_theme::FONT_MIN), cut_col);
+                    let lr = Rect::from_min_size(pt + Vec2::new(7.0, -7.0 - g.size().y), g.size());
+                    painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                    painter.galley(lr.min, g, cut_col);
                 }
             }
 
-            // 6. Hover readout
+            // 6. Hover readout (UnitSel-aware)
             if let Some(pos) = resp.hover_pos() && rect.contains(pos) {
                 let wp = to_world(pos);
                 if let Some((st, _)) = sample_slice3d(sc, wp) {
+                    let u_m = UnitSel::get(&ctx, "m");
+                    let u_b = UnitSel::get(&ctx, "T");
+                    let u_h = UnitSel::get(&ctx, "A/m");
+                    let u_j = UnitSel::get(&ctx, "A/m²");
+                    let u_l = UnitSel::get(&ctx, "W/m³");
+                    let u_e = UnitSel::get(&ctx, "J/m³");
                     let mut p3 = [0.0f32; 3];
                     p3[self.slice_axis] = plane_val;
                     p3[ua] = wp[0];
                     p3[va] = wp[1];
                     let reg = dom.region_names.get(st.rid as usize).map(|s| s.as_str()).unwrap_or("region");
                     let mut txt = format!(
-                        "{reg}\n(x, y, z) = ({}, {}, {}) m\n|B| = {} T  (Bx={}, By={}, Bz={})",
-                        fmt2(p3[0] as f64),
-                        fmt2(p3[1] as f64),
-                        fmt2(p3[2] as f64),
-                        fmt2(st.b_mag as f64),
-                        fmt2(st.b3[0] as f64),
-                        fmt2(st.b3[1] as f64),
-                        fmt2(st.b3[2] as f64),
+                        "{reg}\n(x, y, z) = ({}, {}, {}) {}\n|B| = {}  (Bx={}, By={}, Bz={})",
+                        fmt2(u_m.v(p3[0] as f64)),
+                        fmt2(u_m.v(p3[1] as f64)),
+                        fmt2(u_m.v(p3[2] as f64)),
+                        u_m.shown,
+                        viewkit::fmt_unit(u_b.v(st.b_mag as f64), &u_b.shown),
+                        fmt2(u_b.v(st.b3[0] as f64)),
+                        fmt2(u_b.v(st.b3[1] as f64)),
+                        fmt2(u_b.v(st.b3[2] as f64)),
                     );
                     if st.h_mag > 0.0 {
-                        txt.push_str(&format!("\n|H| = {} A/m", fmt2(st.h_mag as f64)));
+                        txt.push_str(&format!("\n|H| = {}", viewkit::fmt_unit(u_h.v(st.h_mag as f64), &u_h.shown)));
                     }
                     if st.j_mag > 0.0 {
-                        txt.push_str(&format!("  |J| = {} A/m²", fmt2(st.j_mag as f64)));
+                        txt.push_str(&format!("  |J| = {}", viewkit::fmt_unit(u_j.v(st.j_mag as f64), &u_j.shown)));
                     }
                     if st.energy > 0.0 {
-                        txt.push_str(&format!("\nw_m = {} J/m³", fmt2(st.energy as f64)));
+                        txt.push_str(&format!("\nw_m = {}", viewkit::fmt_unit(u_e.v(st.energy as f64), &u_e.shown)));
                     }
                     if st.loss > 0.0 {
-                        txt.push_str(&format!("  loss = {} W/m³", fmt2(st.loss as f64)));
+                        txt.push_str(&format!("  loss = {}", viewkit::fmt_unit(u_l.v(st.loss as f64), &u_l.shown)));
                     }
                     tip(&painter, rect, pos, &txt, dark);
                 }
@@ -3424,11 +3668,35 @@ impl MagView {
         let ax_col = tc.gamma_multiply(0.75);
         viewkit::arrow(&painter, ax_o, ax_o + Vec2::new(26.0, 0.0), ax_col, 1.3, 5.0);
         viewkit::arrow(&painter, ax_o, ax_o + Vec2::new(0.0, -26.0), ax_col, 1.3, 5.0);
-        painter.text(ax_o + Vec2::new(30.0, 0.0), Align2::LEFT_CENTER, axis_name(ua), FontId::proportional(11.0), ax_col);
-        painter.text(ax_o + Vec2::new(0.0, -30.0), Align2::CENTER_BOTTOM, axis_name(va), FontId::proportional(11.0), ax_col);
+        painter.text(ax_o + Vec2::new(30.0, 0.0), Align2::LEFT_CENTER, axis_name(ua), FontId::proportional(app_theme::FONT_MIN), ax_col);
+        painter.text(ax_o + Vec2::new(0.0, -30.0), Align2::CENTER_BOTTOM, axis_name(va), FontId::proportional(app_theme::FONT_MIN), ax_col);
 
-        let lbl = format!("{} [{}]", self.slice_field.name(), self.slice_field.unit());
-        paint_legend(&painter, rect, &lbl, lo_v, hi_v, tc, cmap, log_on, signed);
+        let lbl = if log_on {
+            format!("{} [{}] (log)", self.slice_field.name(), u_field.shown)
+        } else {
+            format!("{} [{}]", self.slice_field.name(), u_field.shown)
+        };
+        let lo_disp = u_field.v(lo_v as f64) as f32;
+        let hi_disp = u_field.v(hi_v as f64) as f32;
+        let s_scale = u_field.v(1.0);
+        let inv_scale = if s_scale.is_finite() && s_scale.abs() > 1e-30 { 1.0 / s_scale } else { 1.0 };
+        let cm_disp = |disp_val: f32| cm((disp_val as f64 * inv_scale) as f32);
+        if legend_interactive(
+            ui,
+            &painter,
+            rect,
+            ui.scope_id().with("mag_legend_3d"),
+            &lbl,
+            lo_disp,
+            hi_disp,
+            &mut self.scale_3d,
+            &cm_disp,
+        ) {
+            self.slice_fixed_range = self.scale_3d.global_range;
+            self.slice_log_scale = self.scale_3d.log_scale;
+            self.cmap = if self.scale_3d.auto_cmap { None } else { Some(self.scale_3d.cmap) };
+            self.range3d_cache = None;
+        }
 
         let title = format!(
             "{} · {} · {} = {} · {}",
@@ -3440,7 +3708,7 @@ impl MagView {
         );
         let tg = painter.layout_no_wrap(title, FontId::proportional(13.0), tc);
         let trect = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 8.0), tg.size());
-        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(4), pill_bg);
+        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
         painter.galley(trect.min, tg, tc);
     }
 
@@ -3456,11 +3724,12 @@ impl MagView {
 
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = theme(dark);
-        let pill_bg = if dark {
-            Color32::from_rgba_unmultiplied(23, 23, 23, 215)
-        } else {
-            Color32::from_rgba_unmultiplied(250, 251, 253, 225)
-        };
+        let pill_bg = app_theme::scrim_fill(dark);
+        let ctx = ui.ctx().clone();
+        let u_b = UnitSel::get(&ctx, "T");
+        let u_wb = UnitSel::get(&ctx, "Wb");
+        let u_h = UnitSel::get(&ctx, "A/m");
+        let u_f = UnitSel::get(&ctx, "N");
 
         // Gather live branch states across all islands at frame k
         let mut branch_map: HashMap<&str, &ReluctanceBranchViz> = HashMap::new();
@@ -3481,12 +3750,20 @@ impl MagView {
             }
         }
 
-        let cmap = self.cmap.unwrap_or(Colormap::Turbo);
-        let (scale_lo, scale_hi, scale_lbl) = match self.net_color_by {
-            NetColorBy::BField => (0.0f32, max_b as f32, "|B| [T]"),
-            NetColorBy::Flux => (0.0f32, max_flux as f32, "|Φ| [Wb]"),
+        if let Some(c) = self.cmap {
+            self.scale_0d.auto_cmap = false;
+            self.scale_0d.cmap = c;
+        } else {
+            self.scale_0d.auto_cmap = true;
+        }
+        let cmap = if self.scale_0d.auto_cmap { Colormap::Turbo } else { self.scale_0d.cmap };
+        let (auto_lo, auto_hi, u_scale, scale_prefix) = match self.net_color_by {
+            NetColorBy::BField => (0.0f32, max_b as f32, &u_b, "|B|"),
+            NetColorBy::Flux => (0.0f32, max_flux as f32, &u_wb, "|Φ|"),
         };
-        let cm = |val: f32| map_color(cmap, val, scale_lo, scale_hi, false, false);
+        let (scale_lo, scale_hi) = apply_scale_bounds(&self.scale_0d, auto_lo, auto_hi, u_scale);
+        let log_0d = self.scale_0d.log_scale;
+        let cm = |val: f32| map_color(cmap, val, scale_lo, scale_hi, log_0d, false);
 
         let canvas_sz = Vec2::new(ui.available_width(), canvas_h);
         let (resp, painter) = ui.allocate_painter(canvas_sz, Sense::click_and_drag());
@@ -3602,7 +3879,7 @@ impl MagView {
                 && viewkit::poly_dist(hp, &spts) < 7.0
                 && let Some(b) = br
             {
-                hover_tip = Some((hp, format_branch_tip(b)));
+                hover_tip = Some((hp, format_branch_tip(&ctx, b)));
             }
         }
 
@@ -3635,32 +3912,48 @@ impl MagView {
                 let readout = match c.kind.as_str() {
                     "mag_reluctance" => {
                         if b.force_n.abs() > 1e-6 {
-                            format!("B={} T · F={} N", fmt2(b.b_t), fmt2(b.force_n))
+                            format!(
+                                "B={} · F={}",
+                                viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown),
+                                viewkit::fmt_unit(u_f.v(b.force_n), &u_f.shown)
+                            )
                         } else {
-                            format!("B={} T · Φ={}", fmt2(b.b_t), viewkit::fmt_unit(b.flux_wb, "Wb"))
+                            format!(
+                                "B={} · Φ={}",
+                                viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown),
+                                viewkit::fmt_unit(u_wb.v(b.flux_wb), &u_wb.shown)
+                            )
                         }
                     }
-                    "mag_core" => format!("B={} T · H={} A/m", fmt2(b.b_t), fmt2(b.h_am)),
+                    "mag_core" => format!(
+                        "B={} · H={}",
+                        viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown),
+                        viewkit::fmt_unit(u_h.v(b.h_am), &u_h.shown)
+                    ),
                     "mag_pm" => {
                         if b.demagnetized {
-                            format!("B={} T · DEMAG!", fmt2(b.b_t))
+                            format!("B={} · DEMAG!", viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown))
                         } else {
-                            format!("B={} T · m={}%", fmt2(b.b_t), fmt2(b.demag_margin_pct))
+                            format!("B={} · m={}%", viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown), fmt2(b.demag_margin_pct))
                         }
                     }
-                    _ => format!("Φ={} · B={} T", viewkit::fmt_unit(b.flux_wb, "Wb"), fmt2(b.b_t)),
+                    _ => format!(
+                        "Φ={} · B={}",
+                        viewkit::fmt_unit(u_wb.v(b.flux_wb), &u_wb.shown),
+                        viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown)
+                    ),
                 };
-                let rcol = if b.demagnetized { Color32::from_rgb(235, 70, 70) } else { tc };
-                let g = painter.layout_no_wrap(readout, FontId::proportional(10.0), rcol);
+                let rcol = if b.demagnetized { app_theme::error(dark) } else { tc };
+                let g = painter.layout_no_wrap(readout, FontId::proportional(app_theme::FONT_MIN), rcol);
                 let rpos = Pos2::new(crect.center().x - 0.5 * g.size().x, crect.bottom() + 3.0);
                 let rrect = Rect::from_min_size(rpos, g.size());
-                painter.rect_filled(rrect.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(3), pill_bg);
+                painter.rect_filled(rrect.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
                 painter.galley(rpos, g, rcol);
             }
 
             if let Some(hp) = hover_pos && crect.expand(4.0).contains(hp) {
                 let txt = if let Some(b) = br {
-                    format_branch_tip(b)
+                    format_branch_tip(&ctx, b)
                 } else {
                     format!("{} ({})", c.name, c.kind)
                 };
@@ -3681,17 +3974,39 @@ impl MagView {
             tip(&painter, rect, hp, &txt, dark);
         }
 
-        legend(&painter, rect, scale_lbl, scale_lo, scale_hi, tc, &cm);
+        let scale_lbl = if log_0d {
+            format!("{scale_prefix} [{}] (log)", u_scale.shown)
+        } else {
+            format!("{scale_prefix} [{}]", u_scale.shown)
+        };
+        let lo_disp = u_scale.v(scale_lo as f64) as f32;
+        let hi_disp = u_scale.v(scale_hi as f64) as f32;
+        let s_sc = u_scale.v(1.0);
+        let inv_sc = if s_sc.is_finite() && s_sc.abs() > 1e-30 { 1.0 / s_sc } else { 1.0 };
+        let cm_disp = |disp_val: f32| cm((disp_val as f64 * inv_sc) as f32);
+        if legend_interactive(
+            ui,
+            &painter,
+            rect,
+            ui.scope_id().with("mag_legend_0d"),
+            &scale_lbl,
+            lo_disp,
+            hi_disp,
+            &mut self.scale_0d,
+            &cm_disp,
+        ) {
+            self.cmap = if self.scale_0d.auto_cmap { None } else { Some(self.scale_0d.cmap) };
+        }
 
         let title = format!("{} · 0D Reluctance Network · {stamp}", r.case_name);
         let tg = painter.layout_no_wrap(title, FontId::proportional(13.0), tc);
         let trect = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 8.0), tg.size());
-        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(4), pill_bg);
+        painter.rect_filled(trect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
         painter.galley(trect.min, tg, tc);
     }
 
     fn show_islands_table(&self, ui: &mut egui::Ui, mag: &MagViz, k: usize, h: f32) {
-        egui::ScrollArea::vertical().id_salt("mag_islands_fallback").max_height(h).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("mag_islands_fallback").max_height(h).show(ui, |ui| {
             for (ii, isl) in mag.islands.iter().enumerate() {
                 let Some(fr) = isl.frames.get(k).or_else(|| isl.frames.last()) else { continue };
                 ui.group(|ui| {
@@ -3743,16 +4058,22 @@ impl MagView {
         let right_w = (total_w - left_w - 8.0).max(140.0);
 
         ui.horizontal_top(|ui| {
-            // Left: Animated cross-section schematic of selected device
+            // Left: Animated cross-section schematic of selected device with hover readout
+            let ctx = ui.ctx().clone();
             let dev = &mag.devices[self.device_idx];
             let fr = dev.frames.get(k).or_else(|| dev.frames.last()).cloned().unwrap_or_default();
             let (resp, painter) = ui.allocate_painter(Vec2::new(left_w, canvas_h), Sense::hover());
-            paint_device_schematic(&painter, resp.rect, dev, &fr, stamp, dark);
+            paint_device_schematic(&ctx, &painter, resp.rect, dev, &fr, stamp, dark);
+            if let Some(hp) = resp.hover_pos() && resp.rect.contains(hp) {
+                let txt = format_device_tip(&ctx, dev, &fr);
+                tip(&painter, resp.rect, hp, &txt, dark);
+            }
 
             // Right: All magnetic devices summary table (click row to select)
-            ui.allocate_ui(Vec2::new(right_w, canvas_h), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(right_w, canvas_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.label(RichText::new("Magnetic Devices Summary").strong());
-                egui::ScrollArea::both().id_salt("mag_dev_summary_scroll").max_height((canvas_h - 22.0).max(100.0)).show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::ScrollArea::both().id_salt("mag_dev_summary_scroll").max_height((canvas_h - 26.0).max(100.0)).show(ui, |ui| {
                     egui::Grid::new("mag_dev_summary_grid").striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
                         for hdr in ["Device", "Kind", "I [A]", "ψ [Wb]", "|B| [T]", "L [H]", "F / T", "W_m [J]"] {
                             ui.label(RichText::new(hdr).strong().small());
@@ -3841,6 +4162,7 @@ impl MagView {
     // =============================================================================================
 
     fn show_traces(&self, ui: &mut egui::Ui, r: &CaseResult, mag: &MagViz, cur_t: f64, cur_freq: Option<f64>, h: f32) {
+        let dark = ui.visuals().dark_mode;
         let comp_groups = mag_comp_groups(r);
         let items = self.qs.items();
 
@@ -3863,7 +4185,7 @@ impl MagView {
                         label: format!("{cname}: {}", q.name),
                         unit: q.unit.clone(),
                         pts,
-                        color: viewkit::pal(n),
+                        color: viewkit::pal_for(n, dark),
                     })
                 })
                 .collect();
@@ -3896,7 +4218,7 @@ impl MagView {
                         label: format!("{cname}: {}", q.name),
                         unit: q.unit.clone(),
                         pts,
-                        color: viewkit::pal(n),
+                        color: viewkit::pal_for(n, dark),
                     })
                 })
                 .collect();
@@ -3926,7 +4248,7 @@ impl MagView {
                         label: format!("{cname}: {}", q.name),
                         unit: q.unit.clone(),
                         vals,
-                        color: viewkit::pal(n),
+                        color: viewkit::pal_for(n, dark),
                     })
                 })
                 .collect();
@@ -3956,7 +4278,7 @@ impl MagView {
                     label: format!("{cname}: {}", q.name),
                     unit: q.unit.clone(),
                     pts,
-                    color: viewkit::pal(n),
+                    color: viewkit::pal_for(n, dark),
                 })
             })
             .collect();
@@ -3968,11 +4290,16 @@ impl MagView {
     // =============================================================================================
 
     fn show_quantities(&self, ui: &mut egui::Ui, r: &CaseResult, mag: &MagViz, k: usize, h: f32) {
+        egui::ScrollArea::both().id_salt("mag_quantities_scroll").max_height(h).show(ui, |ui| {
+            self.show_quantities_contents(ui, r, mag, k, "tab");
+        });
+    }
+
+    fn show_quantities_contents(&self, ui: &mut egui::Ui, r: &CaseResult, mag: &MagViz, k: usize, salt: &str) {
         let summary = self.summary_cache.as_ref().and_then(|c| c.summary.as_ref());
         let dark = ui.visuals().dark_mode;
 
-        egui::ScrollArea::vertical().id_salt("mag_quantities_scroll").max_height(h).show(ui, |ui| {
-            // 1. Energy & Loss Horizontal Bar Breakdown
+            // 1. Energy & Loss Horizontal Bar Breakdown (natural height, stacks below 420 px)
             let mut tot_e = summary.map_or(0.0, |s| s.total_stored_energy_j);
             let tot_co = summary.map_or(0.0, |s| s.total_coenergy_j);
             let mut p_core = summary.map_or(0.0, |s| s.total_core_loss_w);
@@ -3989,66 +4316,84 @@ impl MagView {
             }
             let tot_loss = p_core + p_eddy + p_cu;
             if tot_e > 0.0 || tot_loss > 0.0 {
-                ui.horizontal_top(|ui| {
-                    let half = (ui.available_width() * 0.5 - 8.0).max(180.0);
+                let avail_w = ui.available_width();
+                let side_by_side = tot_e > 0.0 && tot_loss > 0.0 && avail_w >= 420.0;
+                let col_w = if side_by_side { (avail_w * 0.5 - 8.0).max(180.0) } else { avail_w.max(180.0) };
+                let paint_energy = |ui: &mut egui::Ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(col_w);
+                        ui.label(RichText::new("Magnetic Energy Balance").strong().small());
+                        let mut segs: Vec<(String, f64, Color32, Color32)> = Vec::new();
+                        if let Some(s) = summary {
+                            for (di, dom) in s.domains.iter().enumerate() {
+                                if dom.stored_energy_j > 0.0 {
+                                    segs.push((dom.comp.clone(), dom.stored_energy_j, viewkit::pal_for(di, dark), viewkit::pal_text(di, dark)));
+                                }
+                            }
+                        }
+                        if segs.is_empty() {
+                            for (di, d) in mag.devices.iter().enumerate() {
+                                if let Some(fr) = d.frames.get(k).or_else(|| d.frames.last())
+                                    && fr.energy_j > 0.0
+                                {
+                                    segs.push((d.comp.clone(), fr.energy_j, viewkit::pal_for(di, dark), viewkit::pal_text(di, dark)));
+                                }
+                            }
+                        }
+                        paint_stacked_bar(ui, &segs, "J", dark);
+                        if (tot_co - tot_e).abs() > 1e-9 * tot_e.max(1e-12) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Stored W_m = {} · Co-energy W'_m = {}",
+                                    viewkit::fmt_unit(tot_e, "J"),
+                                    viewkit::fmt_unit(tot_co, "J")
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    });
+                };
+                let paint_loss = |ui: &mut egui::Ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(col_w);
+                        ui.label(RichText::new(format!("Loss Breakdown ({})", viewkit::fmt_unit(tot_loss, "W"))).strong().small());
+                        let mut segs = Vec::new();
+                        if p_core > 0.0 {
+                            let c = app_theme::warn(dark);
+                            segs.push(("Core".into(), p_core, c, c));
+                        }
+                        if p_eddy > 0.0 {
+                            let c = app_theme::error(dark);
+                            segs.push(("Eddy".into(), p_eddy, c, c));
+                        }
+                        if p_cu > 0.0 {
+                            let c = app_theme::info(dark);
+                            segs.push(("Copper".into(), p_cu, c, c));
+                        }
+                        paint_stacked_bar(ui, &segs, "W", dark);
+                    });
+                };
+                if side_by_side {
+                    ui.horizontal_top(|ui| {
+                        paint_energy(ui);
+                        paint_loss(ui);
+                    });
+                } else {
                     if tot_e > 0.0 {
-                        ui.allocate_ui(Vec2::new(half, 68.0), |ui| {
-                            ui.label(RichText::new("Magnetic Energy Balance").strong().small());
-                            let mut segs: Vec<(String, f64, Color32)> = Vec::new();
-                            if let Some(s) = summary {
-                                for (di, dom) in s.domains.iter().enumerate() {
-                                    if dom.stored_energy_j > 0.0 {
-                                        segs.push((dom.comp.clone(), dom.stored_energy_j, viewkit::pal(di)));
-                                    }
-                                }
-                            }
-                            if segs.is_empty() {
-                                for (di, d) in mag.devices.iter().enumerate() {
-                                    if let Some(fr) = d.frames.get(k).or_else(|| d.frames.last())
-                                        && fr.energy_j > 0.0
-                                    {
-                                        segs.push((d.comp.clone(), fr.energy_j, viewkit::pal(di)));
-                                    }
-                                }
-                            }
-                            paint_stacked_bar(ui, &segs, "J", dark);
-                            if (tot_co - tot_e).abs() > 1e-9 * tot_e.max(1e-12) {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Stored W_m = {} · Co-energy W'_m = {}",
-                                        viewkit::fmt_unit(tot_e, "J"),
-                                        viewkit::fmt_unit(tot_co, "J")
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                        });
+                        paint_energy(ui);
                     }
                     if tot_loss > 0.0 {
-                        ui.allocate_ui(Vec2::new(half, 68.0), |ui| {
-                            ui.label(RichText::new(format!("Loss Breakdown ({})", viewkit::fmt_unit(tot_loss, "W"))).strong().small());
-                            let mut segs = Vec::new();
-                            if p_core > 0.0 {
-                                segs.push(("Core".into(), p_core, Color32::from_rgb(235, 170, 55)));
-                            }
-                            if p_eddy > 0.0 {
-                                segs.push(("Eddy".into(), p_eddy, Color32::from_rgb(225, 95, 80)));
-                            }
-                            if p_cu > 0.0 {
-                                segs.push(("Copper".into(), p_cu, Color32::from_rgb(80, 175, 240)));
-                            }
-                            paint_stacked_bar(ui, &segs, "W", dark);
-                        });
+                        paint_loss(ui);
                     }
-                });
+                }
                 ui.add_space(4.0);
             }
 
             // 2. Windings
             if let Some(s) = summary && !s.windings.is_empty() {
                 ui.label(RichText::new("Windings").strong());
-                egui::Grid::new("mag_qty_windings").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_windings", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Winding", "I [A]", "V [V]", "Ψ [Wb]", "L [H]", "Back-EMF [V]", "P_cu [W]", "P_eddy [W]"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4073,7 +4418,7 @@ impl MagView {
                 let has_regions = s.domains.iter().any(|d| !d.regions.is_empty());
                 if has_regions {
                     ui.label(RichText::new("FE Region Field Statistics").strong());
-                    egui::Grid::new("mag_qty_regions").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                    egui::Grid::new(("mag_qty_regions", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                         for hdr in ["Domain / Region", "Elems", "Mean |B| [T]", "Peak |B| [T]", "Mean |H| [A/m]", "Peak |J| [A/m²]", "Energy [J]", "Loss [W]"] {
                             ui.label(RichText::new(hdr).strong().small());
                         }
@@ -4098,7 +4443,7 @@ impl MagView {
                 let has_branches = s.domains.iter().any(|d| !d.branches.is_empty());
                 if has_branches {
                     ui.label(RichText::new("0D Reluctance Network Branches").strong());
-                    egui::Grid::new("mag_qty_branches").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                    egui::Grid::new(("mag_qty_branches", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                         for hdr in ["Branch", "Kind", "Flux Φ", "|B| [T]", "|H| [A/m]", "Force [N]", "Energy [J]"] {
                             ui.label(RichText::new(hdr).strong().small());
                         }
@@ -4132,7 +4477,7 @@ impl MagView {
                     .collect();
                 if !ind_rows.is_empty() {
                     ui.label(RichText::new("Inductance Matrix").strong());
-                    egui::Grid::new("mag_qty_ind").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                    egui::Grid::new(("mag_qty_ind", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                         for hdr in ["Domain", "Entry", "Value"] {
                             ui.label(RichText::new(hdr).strong().small());
                         }
@@ -4152,7 +4497,7 @@ impl MagView {
             let has_motions = summary.is_some_and(|s| !s.motions.is_empty());
             if has_motions && let Some(s) = summary {
                 ui.label(RichText::new("Electromagnetic Forces & Torques").strong());
-                egui::Grid::new("mag_qty_motions").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_motions", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Component", "F (x, y, z) [N]", "|F| [N]", "T (x, y, z) [N·m]", "|T| [N·m]", "Disp", "Vel"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4184,7 +4529,7 @@ impl MagView {
             let has_fe_mags = summary.is_some_and(|s| !s.magnets.is_empty());
             if has_fe_mags || !pm_branches.is_empty() {
                 ui.label(RichText::new("Permanent Magnets & Demagnetization").strong());
-                egui::Grid::new("mag_qty_magnets").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_magnets", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Magnet", "Mean |B| [T]", "Min H_∥ [A/m]", "Demag Margin", "Status"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4218,7 +4563,7 @@ impl MagView {
             let has_ch_probes = summary.is_some_and(|s| !s.probes.is_empty());
             if has_2d_probes || has_3d_probes || has_ch_probes {
                 ui.label(RichText::new("Spatial Field Probes").strong());
-                egui::Grid::new("mag_qty_probes").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_probes", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Probe", "Position [m]", "|B| [T]", "B Components [T]", "|H| [A/m]", "|J| [A/m²]"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4288,7 +4633,7 @@ impl MagView {
             // 7. Circuit-Native Magnetic Devices
             if !mag.devices.is_empty() {
                 ui.label(RichText::new("Magnetic Devices").strong());
-                egui::Grid::new("mag_qty_devices").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_devices", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Device", "Kind", "I [A]", "V [V]", "ψ [Wb]", "|B| [T]", "L [H]", "F [N]", "T [N·m]", "W_m [J]"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4314,7 +4659,7 @@ impl MagView {
             // 8. Harmonic Spectra Peaks & Summary Metrics
             if let Some(s) = summary && !s.spectra_peaks.is_empty() {
                 ui.label(RichText::new("Harmonic Spectra Peaks").strong());
-                egui::Grid::new("mag_qty_spec_peaks").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_spec_peaks", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Component", "Quantity", "Peak Value", "At Frequency"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4338,7 +4683,7 @@ impl MagView {
                 .collect();
             if !mag_metrics.is_empty() {
                 ui.label(RichText::new("Summary Metrics").strong());
-                egui::Grid::new("mag_qty_metrics").striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
+                egui::Grid::new(("mag_qty_metrics", salt)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                     for hdr in ["Component", "Metric", "Value"] {
                         ui.label(RichText::new(hdr).strong().small());
                     }
@@ -4351,7 +4696,6 @@ impl MagView {
                     }
                 });
             }
-        });
     }
 
     // =============================================================================================
@@ -4404,32 +4748,54 @@ impl MagView {
         });
 
         let ph = (h - 32.0).max(120.0);
+        let avail_w = ui.available_width();
+        let stack = avail_w < 360.0;
         match self.bh_view_mode {
             BhViewMode::BhCurve if has_bh => {
                 self.core_idx = self.core_idx.min(cores.len() - 1);
-                paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, ui.available_width(), ph);
+                paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, avail_w, ph);
             }
             BhViewMode::PsiI if has_psi => {
                 self.psi_idx = self.psi_idx.min(psi_list.len() - 1);
                 let s = &psi_list[self.psi_idx];
-                let half_w = (ui.available_width() * 0.5 - 6.0).max(150.0);
-                ui.horizontal_top(|ui| {
-                    paint_psi_i_plot(ui, s, k, cur_t, half_w, ph);
-                    paint_l_diff_plot(ui, s, k, cur_t, half_w, ph);
-                });
+                if stack {
+                    egui::ScrollArea::vertical().id_salt("mag_psi_stack").max_height(ph).show(ui, |ui| {
+                        let w = ui.available_width().max(150.0);
+                        paint_psi_i_plot(ui, s, k, cur_t, w, ph.max(140.0));
+                        ui.add_space(6.0);
+                        paint_l_diff_plot(ui, s, k, cur_t, w, ph.max(140.0));
+                    });
+                } else {
+                    let half_w = (avail_w * 0.5 - 6.0).max(150.0);
+                    ui.horizontal_top(|ui| {
+                        paint_psi_i_plot(ui, s, k, cur_t, half_w, ph);
+                        paint_l_diff_plot(ui, s, k, cur_t, half_w, ph);
+                    });
+                }
             }
             _ => {
-                let half_w = (ui.available_width() * 0.5 - 6.0).max(150.0);
-                ui.horizontal_top(|ui| {
-                    if has_bh {
+                if stack && has_bh && has_psi {
+                    egui::ScrollArea::vertical().id_salt("mag_bh_stack").max_height(ph).show(ui, |ui| {
+                        let w = ui.available_width().max(150.0);
                         self.core_idx = self.core_idx.min(cores.len() - 1);
-                        paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, half_w, ph);
-                    }
-                    if has_psi {
+                        paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, w, ph.max(140.0));
+                        ui.add_space(6.0);
                         self.psi_idx = self.psi_idx.min(psi_list.len() - 1);
-                        paint_psi_i_plot(ui, &psi_list[self.psi_idx], k, cur_t, half_w, ph);
-                    }
-                });
+                        paint_psi_i_plot(ui, &psi_list[self.psi_idx], k, cur_t, w, ph.max(140.0));
+                    });
+                } else {
+                    let half_w = if has_bh && has_psi { (avail_w * 0.5 - 6.0).max(150.0) } else { avail_w.max(150.0) };
+                    ui.horizontal_top(|ui| {
+                        if has_bh {
+                            self.core_idx = self.core_idx.min(cores.len() - 1);
+                            paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, half_w, ph);
+                        }
+                        if has_psi {
+                            self.psi_idx = self.psi_idx.min(psi_list.len() - 1);
+                            paint_psi_i_plot(ui, &psi_list[self.psi_idx], k, cur_t, half_w, ph);
+                        }
+                    });
+                }
             }
         }
     }
@@ -4458,7 +4824,7 @@ impl MagView {
                 ui.separator();
             }
             if self.profile_mode == ProfileSubMode::LineCut {
-                if !self.cut_on {
+                if !self.cut_on && ui.small_button("Show cut on canvas").clicked() {
                     self.cut_on = true;
                 }
                 let axi = groups.get(self.domain).is_some_and(|g| g.axisymmetric);
@@ -4542,6 +4908,7 @@ impl MagView {
         };
         let ys = UnitSel::get(&ctx, y_native);
 
+        let dark = ui.visuals().dark_mode;
         let resp = viewkit::with_legend(
             ui,
             viewkit::plot(("mag_2d_profile", &xs.shown, &ys.shown, self.profile_qty as u8)).height(h),
@@ -4551,18 +4918,18 @@ impl MagView {
             match self.profile_qty {
                 ProfileQty::BComp => {
                     let (la, lb) = if g.axisymmetric { ("B_r", "B_z") } else { ("B_x", "B_y") };
-                    hv.line(pu, "|B|", Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bmag.iter().copied()));
-                    hv.line(pu, la, Color32::from_rgb(236, 128, 72), 1.5, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bx.iter().copied()));
-                    hv.line(pu, lb, Color32::from_rgb(110, 200, 110), 1.5, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_by.iter().copied()));
+                    hv.line(pu, "|B|", viewkit::pal_for(0, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bmag.iter().copied()));
+                    hv.line(pu, la, viewkit::pal_for(1, dark), 1.5, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bx.iter().copied()));
+                    hv.line(pu, lb, viewkit::pal_for(2, dark), 1.5, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_by.iter().copied()));
                 }
                 ProfileQty::BMag => {
-                    hv.line(pu, "|B|", Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bmag.iter().copied()));
+                    hv.line(pu, "|B|", viewkit::pal_for(0, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bmag.iter().copied()));
                 }
                 ProfileQty::HMag => {
-                    hv.line(pu, "|H|", Color32::from_rgb(80, 200, 200), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_hmag.iter().copied()));
+                    hv.line(pu, "|H|", viewkit::pal_for(5, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_hmag.iter().copied()));
                 }
                 ProfileQty::JMag => {
-                    hv.line(pu, "|J|", Color32::from_rgb(236, 128, 72), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_jmag.iter().copied()));
+                    hv.line(pu, "|J|", viewkit::pal_for(1, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_jmag.iter().copied()));
                 }
             }
             hv
@@ -4572,15 +4939,32 @@ impl MagView {
     }
 
     fn show_3d_line_profile(&mut self, ui: &mut egui::Ui, _r: &CaseResult, h: f32) {
+        let dark = ui.visuals().dark_mode;
         let (ua, va) = slice_plane_axes(self.slice_axis);
         ui.horizontal_wrapped(|ui| {
-            if !self.cut_on {
+            ui.label(RichText::new("3D Line Profile:").strong());
+            if !self.cut_on && ui.small_button("Show cut on canvas").clicked() {
                 self.cut_on = true;
             }
-            ui.label(RichText::new("3D Line Profile:").strong());
-            ui.selectable_value(&mut self.cut3d_horiz, true, format!("Along {}", axis_name(ua).to_uppercase()));
-            ui.selectable_value(&mut self.cut3d_horiz, false, format!("Along {}", axis_name(va).to_uppercase()));
-            ui.add(egui::Slider::new(&mut self.cut3d_frac, 0.05..=0.95).max_decimals(2).text("offset"));
+            if ui.selectable_label(!self.cut3d_custom && self.cut3d_horiz, format!("Along {}", axis_name(ua).to_uppercase())).clicked() {
+                self.cut3d_custom = false;
+                self.cut3d_horiz = true;
+            }
+            if ui.selectable_label(!self.cut3d_custom && !self.cut3d_horiz, format!("Along {}", axis_name(va).to_uppercase())).clicked() {
+                self.cut3d_custom = false;
+                self.cut3d_horiz = false;
+            }
+            if ui.selectable_label(self.cut3d_custom, "Custom").clicked() {
+                if !self.cut3d_custom && let Some(sc) = &self.slice3d_cache {
+                    let (a, b) = self.active_3d_cut_endpoints(sc.lo_2d, sc.hi_2d);
+                    self.cut3d_start = a;
+                    self.cut3d_end = b;
+                }
+                self.cut3d_custom = true;
+            }
+            if !self.cut3d_custom {
+                ui.add(egui::Slider::new(&mut self.cut3d_frac, 0.05..=0.95).max_decimals(2).text("offset"));
+            }
             ui.separator();
             ui.selectable_value(&mut self.profile_qty, ProfileQty::BComp, "Bx/By/Bz");
             ui.selectable_value(&mut self.profile_qty, ProfileQty::BMag, "|B|");
@@ -4592,13 +4976,14 @@ impl MagView {
             ui.label(RichText::new("No 3D slice available for profiling.").weak());
             return;
         };
-        let f = self.cut3d_frac.clamp(0.05, 0.95);
-        let (ca, cb, x_lbl) = if self.cut3d_horiz {
-            let v = sc.lo_2d[1] + f * (sc.hi_2d[1] - sc.lo_2d[1]);
-            ([sc.lo_2d[0], v], [sc.hi_2d[0], v], axis_name(ua))
+        let (ca, cb) = self.active_3d_cut_endpoints(sc.lo_2d, sc.hi_2d);
+        let total_len = ((cb[0] - ca[0]) as f64).hypot((cb[1] - ca[1]) as f64);
+        let x_lbl = if self.cut3d_custom {
+            "distance s"
+        } else if self.cut3d_horiz {
+            axis_name(ua)
         } else {
-            let u = sc.lo_2d[0] + f * (sc.hi_2d[0] - sc.lo_2d[0]);
-            ([u, sc.lo_2d[1]], [u, sc.hi_2d[1]], axis_name(va))
+            axis_name(va)
         };
 
         let n = 140usize;
@@ -4612,7 +4997,13 @@ impl MagView {
         for i in 0..n {
             let t = i as f32 / (n - 1) as f32;
             let pt = [ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])];
-            let xval = if self.cut3d_horiz { pt[0] as f64 } else { pt[1] as f64 };
+            let xval = if self.cut3d_custom {
+                t as f64 * total_len
+            } else if self.cut3d_horiz {
+                pt[0] as f64
+            } else {
+                pt[1] as f64
+            };
             if let Some((st, _)) = sample_slice3d(sc, pt) {
                 s_bm.push((xval, st.b_mag as f64));
                 s_bx.push((xval, st.b3[0] as f64));
@@ -4641,19 +5032,19 @@ impl MagView {
             let mut hv = Hover::begin(pu, None);
             match self.profile_qty {
                 ProfileQty::BComp => {
-                    hv.line(pu, "|B|", Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bm.iter().copied()));
-                    hv.line(pu, "B_x", Color32::from_rgb(236, 128, 72), 1.4, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bx.iter().copied()));
-                    hv.line(pu, "B_y", Color32::from_rgb(110, 200, 110), 1.4, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_by.iter().copied()));
-                    hv.line(pu, "B_z", Color32::from_rgb(214, 100, 200), 1.6, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bz.iter().copied()));
+                    hv.line(pu, "|B|", viewkit::pal_for(0, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bm.iter().copied()));
+                    hv.line(pu, "B_x", viewkit::pal_for(1, dark), 1.4, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bx.iter().copied()));
+                    hv.line(pu, "B_y", viewkit::pal_for(2, dark), 1.4, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_by.iter().copied()));
+                    hv.line(pu, "B_z", viewkit::pal_for(3, dark), 1.6, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bz.iter().copied()));
                 }
                 ProfileQty::BMag => {
-                    hv.line(pu, "|B|", Color32::from_rgb(86, 156, 236), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bm.iter().copied()));
+                    hv.line(pu, "|B|", viewkit::pal_for(0, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_bm.iter().copied()));
                 }
                 ProfileQty::HMag => {
-                    hv.line(pu, "|H|", Color32::from_rgb(80, 200, 200), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_hm.iter().copied()));
+                    hv.line(pu, "|H|", viewkit::pal_for(5, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_hm.iter().copied()));
                 }
                 ProfileQty::JMag => {
-                    hv.line(pu, "|J|", Color32::from_rgb(236, 128, 72), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_jm.iter().copied()));
+                    hv.line(pu, "|J|", viewkit::pal_for(1, dark), 2.0, LineStyle::Solid, &ys.shown, ys.xy(&xs, s_jm.iter().copied()));
                 }
             }
             hv
@@ -4752,28 +5143,28 @@ impl MagView {
             }
         });
 
+        let dark = ui.visuals().dark_mode;
         let ctx = ui.ctx().clone();
         let xs_deg = UnitSel::get(&ctx, "deg");
         let ys_b = UnitSel::get(&ctx, "T");
-        let bars: Vec<Bar> = amps
-            .iter()
-            .enumerate()
-            .map(|(m, &a)| Bar::new(m as f64, ys_b.v(a)).width(0.65))
-            .collect();
+        let bar_pts: Vec<[f64; 2]> = amps.iter().enumerate().map(|(m, &a)| [m as f64, ys_b.v(a)]).collect();
+        let bars: Vec<Bar> = bar_pts.iter().map(|&[x, y]| Bar::new(x, y).width(0.65)).collect();
+        let bar_col = viewkit::pal_for(5, dark);
 
         let ph = (h - 26.0).max(110.0);
-        let half_w = (ui.available_width() * 0.5 - 8.0).max(150.0);
-        ui.horizontal_top(|ui| {
+        let avail_w = ui.available_width();
+        let stack = avail_w < 360.0;
+        let paint_wave = |ui: &mut egui::Ui, w: f32, height: f32| {
             let w_resp = viewkit::with_legend(
                 ui,
-                viewkit::plot(("mag_gap_wave", &xs_deg.shown, &ys_b.shown)).width(half_w).height(ph),
+                viewkit::plot(("mag_gap_wave", &xs_deg.shown, &ys_b.shown)).width(w).height(height),
             )
             .show(ui, |pu| {
                 let mut hv = Hover::begin(pu, None);
                 hv.line(
                     pu,
                     "B_r(θ)",
-                    Color32::from_rgb(86, 156, 236),
+                    viewkit::pal_for(0, dark),
                     1.8,
                     LineStyle::Solid,
                     &ys_b.shown,
@@ -4782,7 +5173,7 @@ impl MagView {
                 hv.line(
                     pu,
                     "B_θ(θ)",
-                    Color32::from_rgb(236, 128, 72),
+                    viewkit::pal_for(1, dark),
                     1.5,
                     LineStyle::Solid,
                     &ys_b.shown,
@@ -4792,19 +5183,35 @@ impl MagView {
             });
             w_resp.inner.paint(ui, &w_resp.transform, "θ", &xs_deg.shown);
             viewkit::axis_chips(ui, &w_resp.response, &w_resp.transform, Some(("θ", "deg")), Some(("B", "T")));
-
+        };
+        let paint_fft = |ui: &mut egui::Ui, w: f32, height: f32| {
             let f_resp = viewkit::with_legend(
                 ui,
-                viewkit::plot(("mag_gap_fft", &ys_b.shown)).width(half_w).height(ph),
+                viewkit::plot(("mag_gap_fft", &ys_b.shown)).width(w).height(height),
             )
             .show(ui, |pu| {
-                let hv = Hover::begin(pu, None);
-                pu.bar_chart(BarChart::new("Spatial FFT |B_r|", bars).color(Color32::from_rgb(90, 195, 175)));
+                let mut hv = Hover::begin(pu, None);
+                hv.track(pu, "Spatial FFT |B_r|", bar_col, &ys_b.shown, &bar_pts);
+                pu.bar_chart(BarChart::new("Spatial FFT |B_r|", bars.clone()).color(bar_col));
                 hv
             });
             f_resp.inner.paint(ui, &f_resp.transform, "order n", "");
             viewkit::axis_chips(ui, &f_resp.response, &f_resp.transform, Some(("harmonic order n", "")), Some(("|B_r,n|", "T")));
-        });
+        };
+        if stack {
+            egui::ScrollArea::vertical().id_salt("mag_gap_stack").max_height(ph).show(ui, |ui| {
+                let w = ui.available_width().max(150.0);
+                paint_wave(ui, w, ph.max(130.0));
+                ui.add_space(6.0);
+                paint_fft(ui, w, ph.max(130.0));
+            });
+        } else {
+            let half_w = (avail_w * 0.5 - 8.0).max(150.0);
+            ui.horizontal_top(|ui| {
+                paint_wave(ui, half_w, ph);
+                paint_fft(ui, half_w, ph);
+            });
+        }
     }
 }
 
@@ -4815,6 +5222,7 @@ impl MagView {
 #[allow(clippy::too_many_arguments)]
 fn paint_projected_coil3d(
     painter: &egui::Painter,
+    bounds: Rect,
     coil: &MagCoil3dViz,
     na: usize,
     ua: usize,
@@ -4826,14 +5234,15 @@ fn paint_projected_coil3d(
     dark: bool,
     pill_bg: Color32,
     tc: Color32,
+    placed_labels: &mut Vec<Rect>,
 ) {
     let ax_n = (coil.axis[0] * coil.axis[0] + coil.axis[1] * coil.axis[1] + coil.axis[2] * coil.axis[2]).sqrt().max(1e-12);
     let ax = [coil.axis[0] / ax_n, coil.axis[1] / ax_n, coil.axis[2] / ax_n];
     let r_in = coil.radius.max(1e-4) as f32;
     let r_out = coil.r_outer.max(coil.radius * 1.12).max(r_in as f64 + 1e-4) as f32;
     let half_l = (0.5 * coil.length.max(coil.radius * 0.25)) as f32;
-    let cu_fill = Color32::from_rgba_unmultiplied(215, 128, 56, if dark { 155 } else { 135 });
-    let cu_stroke = Color32::from_rgb(245, 165, 80);
+    let cu_stroke = app_theme::warn(dark);
+    let cu_fill = cu_stroke.gamma_multiply(if dark { 0.48 } else { 0.35 });
 
     let cu = coil.center[ua] as f32;
     let cv = coil.center[va] as f32;
@@ -4843,14 +5252,16 @@ fn paint_projected_coil3d(
         // Cut plane is roughly perpendicular to coil axis -> concentric rings
         let dist = (plane_val - cn).abs();
         let near = dist <= half_l + 0.15 * axis_span;
-        let alpha = if near { 1.0 } else { 0.35 };
+        let alpha = if near { 1.0 } else { 0.4 };
         let sp = to_screen([cu, cv]);
         painter.circle_stroke(sp, r_in * zoom, Stroke::new(1.8, cu_stroke.gamma_multiply(alpha)));
         painter.circle_stroke(sp, r_out * zoom, Stroke::new(1.8, cu_stroke.gamma_multiply(alpha)));
-        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(10.5), cu_stroke.gamma_multiply(alpha));
-        let lr = Rect::from_min_size(Pos2::new(sp.x + r_out * zoom + 4.0, sp.y - 0.5 * g.size().y), g.size());
-        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(3), pill_bg);
-        painter.galley(lr.min, g, cu_stroke);
+        let lcol = cu_stroke.gamma_multiply(alpha);
+        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(app_theme::FONT_MIN), lcol);
+        let desired = Rect::from_min_size(Pos2::new(sp.x + r_out * zoom + 4.0, sp.y - 0.5 * g.size().y), g.size());
+        let lr = place_label_rect(desired, bounds, placed_labels);
+        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(app_theme::R_SM), pill_bg);
+        painter.galley(lr.min, g, lcol);
     } else {
         // Cut plane cuts across coil sides -> two copper cross-section blocks with ⊗ / ⊙
         let dist = (plane_val - cn).abs();
@@ -4872,38 +5283,86 @@ fn paint_projected_coil3d(
             let spts: Vec<Pos2> = corners.iter().map(|&p| to_screen(p)).collect();
             painter.add(Shape::convex_polygon(spts.clone(), cu_fill, Stroke::new(1.3, cu_stroke)));
             let mid = to_screen([cu + perp[0] * side * 0.5 * (r_in + r_out), cv + perp[1] * side * 0.5 * (r_in + r_out)]);
-            painter.text(mid, Align2::CENTER_CENTER, sym, FontId::proportional(11.0), tc);
+            painter.text(mid, Align2::CENTER_CENTER, sym, FontId::proportional(app_theme::FONT_MIN), tc);
         }
         let lbl_p = to_screen([cu + perp[0] * r_out, cv + perp[1] * r_out + dir[1] * half_l]);
-        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(10.5), cu_stroke);
-        let lr = Rect::from_min_size(lbl_p + Vec2::new(4.0, -g.size().y), g.size());
-        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(3), pill_bg);
+        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(app_theme::FONT_MIN), cu_stroke);
+        let desired = Rect::from_min_size(lbl_p + Vec2::new(4.0, -g.size().y), g.size());
+        let lr = place_label_rect(desired, bounds, placed_labels);
+        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(app_theme::R_SM), pill_bg);
         painter.galley(lr.min, g, cu_stroke);
     }
 }
 
-fn format_branch_tip(b: &ReluctanceBranchViz) -> String {
+fn format_branch_tip(ctx: &egui::Context, b: &ReluctanceBranchViz) -> String {
+    let u_wb = UnitSel::get(ctx, "Wb");
+    let u_b = UnitSel::get(ctx, "T");
+    let u_h = UnitSel::get(ctx, "A/m");
+    let u_e = UnitSel::get(ctx, "J");
+    let u_f = UnitSel::get(ctx, "N");
     let flux_txt = if b.flux_im_wb.abs() > 1e-18 {
-        viewkit::phasor_text([b.flux_wb as f32, b.flux_im_wb as f32], "Wb")
+        viewkit::phasor_text([u_wb.v(b.flux_wb) as f32, u_wb.v(b.flux_im_wb) as f32], &u_wb.shown)
     } else {
-        viewkit::fmt_unit(b.flux_wb, "Wb")
+        viewkit::fmt_unit(u_wb.v(b.flux_wb), &u_wb.shown)
     };
     let mut s = format!(
-        "{} ({})\nΦ = {flux_txt}\nB = {} T · H = {} A/m\nW_m = {}",
+        "{} ({})\nΦ = {flux_txt}\nB = {} · H = {}\nW_m = {}",
         b.comp,
         b.kind,
-        fmt2(b.b_t),
-        fmt2(b.h_am),
-        viewkit::fmt_unit(b.energy_j, "J"),
+        viewkit::fmt_unit(u_b.v(b.b_t), &u_b.shown),
+        viewkit::fmt_unit(u_h.v(b.h_am), &u_h.shown),
+        viewkit::fmt_unit(u_e.v(b.energy_j), &u_e.shown),
     );
     if b.force_n.abs() > 1e-9 {
-        s.push_str(&format!("\nForce = {}", viewkit::fmt_unit(b.force_n, "N")));
+        s.push_str(&format!("\nForce = {}", viewkit::fmt_unit(u_f.v(b.force_n), &u_f.shown)));
     }
     if b.kind == "mag_pm" || b.demagnetized {
         s.push_str(&format!(
             "\nDemag margin = {}{}",
             viewkit::fmt_pct(b.demag_margin_pct),
             if b.demagnetized { "  [DEMAGNETIZED]" } else { "" }
+        ));
+    }
+    s
+}
+
+fn format_device_tip(ctx: &egui::Context, dev: &MagDeviceViz, fr: &MagDeviceFrame) -> String {
+    let u_i = UnitSel::get(ctx, "A");
+    let u_v = UnitSel::get(ctx, "V");
+    let u_wb = UnitSel::get(ctx, "Wb");
+    let u_b = UnitSel::get(ctx, "T");
+    let u_h = UnitSel::get(ctx, "A/m");
+    let u_l = UnitSel::get(ctx, "H");
+    let u_f = UnitSel::get(ctx, "N");
+    let u_t = UnitSel::get(ctx, "N·m");
+    let u_e = UnitSel::get(ctx, "J");
+    let u_w = UnitSel::get(ctx, "W");
+    let mut s = format!(
+        "{} ({})\nI = {} · V = {}\nψ = {} · |B| = {}\nH = {} · L = {}\nW_m = {}",
+        dev.comp,
+        dev.kind.trim_start_matches("el_"),
+        viewkit::fmt_unit(u_i.v(fr.current_a), &u_i.shown),
+        viewkit::fmt_unit(u_v.v(fr.voltage_v), &u_v.shown),
+        viewkit::fmt_unit(u_wb.v(fr.flux_wb), &u_wb.shown),
+        viewkit::fmt_unit(u_b.v(fr.b_t.abs()), &u_b.shown),
+        viewkit::fmt_unit(u_h.v(fr.h_am), &u_h.shown),
+        viewkit::fmt_unit(u_l.v(fr.inductance_h), &u_l.shown),
+        viewkit::fmt_unit(u_e.v(fr.energy_j), &u_e.shown),
+    );
+    if fr.force_n.abs() > 1e-9 {
+        s.push_str(&format!("\nForce = {}", viewkit::fmt_unit(u_f.v(fr.force_n), &u_f.shown)));
+    }
+    if fr.torque_nm.abs() > 1e-9 {
+        s.push_str(&format!("\nTorque = {}", viewkit::fmt_unit(u_t.v(fr.torque_nm), &u_t.shown)));
+    }
+    if fr.gap_m > 0.0 {
+        s.push_str(&format!("\nAir gap = {}", viewkit::fmt_length(fr.gap_m)));
+    }
+    if fr.core_loss_w > 0.0 || fr.copper_loss_w > 0.0 {
+        s.push_str(&format!(
+            "\nLosses: core {} · Cu {}",
+            viewkit::fmt_unit(u_w.v(fr.core_loss_w), &u_w.shown),
+            viewkit::fmt_unit(u_w.v(fr.copper_loss_w), &u_w.shown),
         ));
     }
     s
@@ -4923,9 +5382,9 @@ fn paint_mag_net_symbol(
     let (_, tc, wall) = theme(dark);
     let fill_base = if dark { Color32::from_gray(41) } else { Color32::from_rgb(238, 241, 246) };
     let border_col = if selected {
-        Color32::from_rgb(80, 185, 255)
+        app_theme::accent(dark)
     } else if br.is_some_and(|b| b.demagnetized) {
-        Color32::from_rgb(240, 65, 65)
+        app_theme::error(dark)
     } else {
         wall
     };
@@ -4936,7 +5395,7 @@ fn paint_mag_net_symbol(
             painter.rect_filled(r, CornerRadius::same(6), fill_base);
             painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(border_w, border_col), StrokeKind::Inside);
             // Coil winding loops + MMF arrow
-            let cu = Color32::from_rgb(230, 145, 65);
+            let cu = app_theme::warn(dark);
             let n_loops = 4;
             let x0 = r.left() + r.width() * 0.18;
             let x1 = r.right() - r.width() * 0.18;
@@ -4955,10 +5414,10 @@ fn paint_mag_net_symbol(
                 5.0,
             );
             painter.text(
-                Pos2::new(r.center().x, r.top() + 5.0),
+                Pos2::new(r.center().x, r.top() + 4.0),
                 Align2::CENTER_TOP,
                 "ℱ",
-                FontId::proportional((11.0 * zoom.clamp(0.8, 1.3)).max(9.0)),
+                FontId::proportional((11.0 * zoom.clamp(0.95, 1.3)).max(app_theme::FONT_MIN)),
                 cu,
             );
         }
@@ -4969,7 +5428,7 @@ fn paint_mag_net_symbol(
             painter.rect_filled(r, CornerRadius::same(3), glow);
             painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(border_w, border_col), StrokeKind::Inside);
             // 3 parallel lamination bars
-            let lam_col = tc.gamma_multiply(0.55);
+            let lam_col = app_theme::contrast_ink(glow).gamma_multiply(0.65);
             for f in [0.28f32, 0.50, 0.72] {
                 let y = r.top() + f * r.height();
                 painter.line_segment(
@@ -5013,7 +5472,7 @@ fn paint_mag_net_symbol(
                     painter,
                     Pos2::new(right_pole.center().x, fy),
                     Pos2::new(left_pole.right() + 3.0, fy),
-                    Color32::from_rgb(245, 190, 55),
+                    app_theme::iface_active(dark),
                     1.8,
                     5.5,
                 );
@@ -5023,17 +5482,19 @@ fn paint_mag_net_symbol(
             let mid_x = r.center().x;
             let n_rect = Rect::from_min_max(r.left_top(), Pos2::new(mid_x, r.bottom()));
             let s_rect = Rect::from_min_max(Pos2::new(mid_x, r.top()), r.right_bottom());
-            painter.rect_filled(n_rect, CornerRadius::same(3), Color32::from_rgb(205, 68, 68));
-            painter.rect_filled(s_rect, CornerRadius::same(3), Color32::from_rgb(62, 118, 210));
+            let n_col = Color32::from_rgb(195, 58, 58);
+            let s_col = Color32::from_rgb(52, 108, 198);
+            painter.rect_filled(n_rect, CornerRadius::same(3), n_col);
+            painter.rect_filled(s_rect, CornerRadius::same(3), s_col);
             painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(border_w, border_col), StrokeKind::Inside);
-            let fnt = FontId::proportional((11.0 * zoom.clamp(0.8, 1.3)).max(9.0));
-            painter.text(n_rect.center(), Align2::CENTER_CENTER, "N", fnt.clone(), Color32::WHITE);
-            painter.text(s_rect.center(), Align2::CENTER_CENTER, "S", fnt, Color32::WHITE);
+            let fnt = FontId::proportional((11.0 * zoom.clamp(0.95, 1.3)).max(app_theme::FONT_MIN));
+            painter.text(n_rect.center(), Align2::CENTER_CENTER, "N", fnt.clone(), app_theme::on_solid(n_col));
+            painter.text(s_rect.center(), Align2::CENTER_CENTER, "S", fnt, app_theme::on_solid(s_col));
             if let Some(b) = br && (b.demagnetized || b.demag_margin_pct < 20.0) {
-                let badge_col = if b.demagnetized { Color32::from_rgb(245, 50, 50) } else { Color32::from_rgb(240, 175, 45) };
+                let badge_col = if b.demagnetized { app_theme::error(dark) } else { app_theme::warn(dark) };
                 let bp = Pos2::new(r.right() - 2.0, r.top() + 2.0);
-                painter.circle_filled(bp, 7.0, badge_col);
-                painter.text(bp, Align2::CENTER_CENTER, "!", FontId::proportional(10.0), Color32::WHITE);
+                painter.circle_filled(bp, 7.5, badge_col);
+                painter.text(bp, Align2::CENTER_CENTER, "!", FontId::proportional(app_theme::FONT_MIN), app_theme::on_solid(badge_col));
             }
         }
         "mag_flux_probe" => {
@@ -5041,10 +5502,10 @@ fn paint_mag_net_symbol(
             let rad = (r.width().min(r.height()) * 0.44).max(10.0);
             painter.circle_filled(c0, rad, fill_base);
             painter.circle_stroke(c0, rad, Stroke::new(border_w, border_col));
-            painter.circle_stroke(c0, rad * 0.55, Stroke::new(1.2, Color32::from_rgb(80, 200, 225)));
+            painter.circle_stroke(c0, rad * 0.55, Stroke::new(1.2, app_theme::info(dark)));
             painter.line_segment([c0 - Vec2::new(rad * 0.75, 0.0), c0 + Vec2::new(rad * 0.75, 0.0)], Stroke::new(1.0, tc.gamma_multiply(0.5)));
             painter.line_segment([c0 - Vec2::new(0.0, rad * 0.75), c0 + Vec2::new(0.0, rad * 0.75)], Stroke::new(1.0, tc.gamma_multiply(0.5)));
-            painter.circle_filled(c0, 3.0, Color32::from_rgb(255, 195, 50));
+            painter.circle_filled(c0, 3.0, app_theme::iface_active(dark));
         }
         "mag_ground" => {
             let c0 = r.center();
@@ -5065,6 +5526,7 @@ fn paint_mag_net_symbol(
 }
 
 fn paint_device_schematic(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     rect: Rect,
     dev: &MagDeviceViz,
@@ -5073,6 +5535,7 @@ fn paint_device_schematic(
     dark: bool,
 ) {
     let (bg, tc, wall) = theme(dark);
+    let pill_bg = app_theme::scrim_fill(dark);
     painter.rect_filled(rect, 4.0, bg);
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0, wall.gamma_multiply(0.4)), StrokeKind::Inside);
     let painter = painter.with_clip_rect(rect);
@@ -5091,28 +5554,39 @@ fn paint_device_schematic(
     let b_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     let iron_base = if dark { Color32::from_gray(86) } else { Color32::from_rgb(138, 148, 164) };
     let iron_col = viewkit::mix(iron_base, b_col, 0.18 + 0.52 * b_frac);
-    let cu_col = viewkit::mix(Color32::from_rgb(185, 108, 48), Color32::from_rgb(255, 175, 65), i_frac);
+    let cu_col = viewkit::mix(Color32::from_rgb(170, 96, 40), app_theme::warn(dark), i_frac);
+    let cu_ink = app_theme::on_solid(cu_col);
+    let force_col = app_theme::iface_active(dark);
+    let gap_info_col = app_theme::info(dark);
 
     // Header title
     let title = format!("{} ({}) · {stamp}", dev.comp, dev.kind.trim_start_matches("el_"));
     painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
 
-    // Schematic area (left 64%) and live callouts column (right 36%)
+    // Schematic area (left) and live callouts column (right, widened so labels/values never collide)
+    let info_w = (rect.width() * 0.40).clamp(145.0, (rect.width() * 0.52).max(145.0));
+    let draw_right = (rect.right() - info_w - 18.0).max(rect.left() + 110.0);
     let draw_r = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, rect.top() + 30.0),
-        Pos2::new(rect.left() + rect.width() * 0.65, rect.bottom() - 12.0),
+        Pos2::new(rect.left() + 10.0, rect.top() + 30.0),
+        Pos2::new(draw_right, rect.bottom() - 10.0),
     );
     let info_r = Rect::from_min_max(
         Pos2::new(draw_r.right() + 10.0, rect.top() + 30.0),
         Pos2::new(rect.right() - 10.0, rect.bottom() - 10.0),
     );
 
+    let draw_p = painter.with_clip_rect(draw_r);
+    let u_b = UnitSel::get(ctx, "T");
+    let u_f = UnitSel::get(ctx, "N");
+    let u_t = UnitSel::get(ctx, "N·m");
+
     match dev.kind.as_str() {
         "el_solenoid" => {
-            let cx = draw_r.center().x;
-            let cy = draw_r.center().y;
-            let w = draw_r.width().min(draw_r.height() * 1.55) * 0.84;
+            // Keep C-frame + plunger + force arrow comfortably inside draw_r
+            let w = (draw_r.width() * 0.72).min(draw_r.height() * 1.45 * 0.80).max(60.0);
             let h = w * 0.62;
+            let cx = draw_r.left() + draw_r.width() * 0.44;
+            let cy = draw_r.center().y;
             let frame_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w, h));
             let wall_t = (h * 0.16).max(10.0);
 
@@ -5121,27 +5595,27 @@ fn paint_device_schematic(
             let bot_bar = Rect::from_min_max(Pos2::new(frame_r.left(), frame_r.bottom() - wall_t), frame_r.right_bottom());
             let left_bar = Rect::from_min_max(frame_r.left_top(), Pos2::new(frame_r.left() + wall_t * 1.15, frame_r.bottom()));
             for bar in [top_bar, bot_bar, left_bar] {
-                painter.rect_filled(bar, CornerRadius::same(2), iron_col);
-                painter.rect_stroke(bar, CornerRadius::same(2), Stroke::new(1.2, wall), StrokeKind::Inside);
+                draw_p.rect_filled(bar, CornerRadius::same(2), iron_col);
+                draw_p.rect_stroke(bar, CornerRadius::same(2), Stroke::new(1.2, wall), StrokeKind::Inside);
             }
 
             // Energizing coil windings (upper & lower blocks)
-            let coil_h = (h * 0.17).max(10.0);
+            let coil_h = (h * 0.17).max(11.0);
             let coil_l = left_bar.right() + 6.0;
-            let coil_r = frame_r.right() - 12.0;
+            let coil_r = (frame_r.right() - 10.0).max(coil_l + 20.0);
             let top_coil = Rect::from_min_max(Pos2::new(coil_l, top_bar.bottom() + 3.0), Pos2::new(coil_r, top_bar.bottom() + 3.0 + coil_h));
             let bot_coil = Rect::from_min_max(Pos2::new(coil_l, bot_bar.top() - 3.0 - coil_h), Pos2::new(coil_r, bot_bar.top() - 3.0));
             for (cr, sym) in [(top_coil, "⊗"), (bot_coil, "⊙")] {
-                painter.rect_filled(cr, CornerRadius::same(2), cu_col);
-                painter.rect_stroke(cr, CornerRadius::same(2), Stroke::new(1.1, wall), StrokeKind::Inside);
+                draw_p.rect_filled(cr, CornerRadius::same(2), cu_col);
+                draw_p.rect_stroke(cr, CornerRadius::same(2), Stroke::new(1.1, wall), StrokeKind::Inside);
                 let n_turns = 5;
                 let dx = cr.width() / n_turns as f32;
                 for i in 0..n_turns {
-                    painter.text(Pos2::new(cr.left() + (i as f32 + 0.5) * dx, cr.center().y), Align2::CENTER_CENTER, sym, FontId::proportional(10.0), Color32::WHITE);
+                    draw_p.text(Pos2::new(cr.left() + (i as f32 + 0.5) * dx, cr.center().y), Align2::CENTER_CENTER, sym, FontId::proportional(app_theme::FONT_MIN), cu_ink);
                 }
             }
 
-            // Sliding ferromagnetic plunger at gap_m(t)
+            // Sliding ferromagnetic plunger constrained strictly inside draw_r
             let gap_frac = if max_gap > min_gap + 1e-9 && fr.gap_m > 0.0 {
                 ((fr.gap_m - min_gap) / (max_gap - min_gap)).clamp(0.0, 1.0) as f32
             } else if max_gap > 1e-9 {
@@ -5149,27 +5623,26 @@ fn paint_device_schematic(
             } else {
                 0.5
             };
-            let max_gap_px = (w * 0.24).max(18.0);
+            let max_gap_px = (w * 0.22).max(14.0);
             let gap_px = 6.0 + gap_frac * max_gap_px;
-            let pl_l = left_bar.right() + gap_px;
-            let pl_r = frame_r.right() + w * 0.14;
-            let pl_h = (bot_coil.top() - top_coil.bottom() - 8.0).max(14.0);
+            let pl_l = (left_bar.right() + gap_px).min(draw_r.right() - 48.0);
+            let pl_r = (frame_r.right() + w * 0.10).min(draw_r.right() - 8.0).max(pl_l + 30.0);
+            let pl_h = (bot_coil.top() - top_coil.bottom() - 8.0).max(16.0);
             let plunger = Rect::from_min_max(Pos2::new(pl_l, cy - 0.5 * pl_h), Pos2::new(pl_r, cy + 0.5 * pl_h));
-            painter.rect_filled(plunger, CornerRadius::same(3), iron_col);
-            painter.rect_stroke(plunger, CornerRadius::same(3), Stroke::new(1.5, tc.gamma_multiply(0.8)), StrokeKind::Inside);
-            painter.text(plunger.center(), Align2::CENTER_CENTER, "Plunger", FontId::proportional(10.5), tc);
+            draw_p.rect_filled(plunger, CornerRadius::same(3), iron_col);
+            draw_p.rect_stroke(plunger, CornerRadius::same(3), Stroke::new(1.5, tc.gamma_multiply(0.8)), StrokeKind::Inside);
+            draw_p.text(plunger.center(), Align2::CENTER_CENTER, "Plunger", FontId::proportional(app_theme::FONT_MIN), app_theme::contrast_ink(iron_col));
 
             // Air gap dimension bracket
             let gy = cy - 0.5 * pl_h - 4.0;
-            painter.line_segment([Pos2::new(left_bar.right(), gy), Pos2::new(pl_l, gy)], Stroke::new(1.2, Color32::from_rgb(90, 210, 245)));
+            draw_p.line_segment([Pos2::new(left_bar.right(), gy), Pos2::new(pl_l, gy)], Stroke::new(1.3, gap_info_col));
             if fr.gap_m > 0.0 {
-                painter.text(
-                    Pos2::new(0.5 * (left_bar.right() + pl_l), gy - 2.0),
-                    Align2::CENTER_BOTTOM,
-                    format!("g={}", viewkit::fmt_length(fr.gap_m)),
-                    FontId::proportional(10.0),
-                    Color32::from_rgb(90, 210, 245),
-                );
+                let gtxt = format!("g={}", viewkit::fmt_length(fr.gap_m));
+                let gg = draw_p.layout_no_wrap(gtxt, FontId::proportional(app_theme::FONT_MIN), gap_info_col);
+                let gpos = Pos2::new((0.5 * (left_bar.right() + pl_l) - 0.5 * gg.size().x).clamp(draw_r.left() + 4.0, draw_r.right() - gg.size().x - 4.0), (gy - gg.size().y - 2.0).max(draw_r.top() + 2.0));
+                let gr = Rect::from_min_size(gpos, gg.size());
+                draw_p.rect_filled(gr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                draw_p.galley(gpos, gg, gap_info_col);
             }
 
             // Flux loop arrows scaled by |B|
@@ -5178,27 +5651,31 @@ fn paint_device_schematic(
                 let fw = 1.4 + 1.8 * b_frac;
                 let top_y = top_bar.center().y;
                 let bot_y = bot_bar.center().y;
-                viewkit::arrow(&painter, Pos2::new(coil_l, top_y), Pos2::new(coil_r, top_y), fc, fw, 6.0);
-                viewkit::arrow(&painter, Pos2::new(coil_r, bot_y), Pos2::new(coil_l, bot_y), fc, fw, 6.0);
-                viewkit::arrow(&painter, Pos2::new(pl_l + 18.0, cy), Pos2::new(left_bar.right() - 2.0, cy), fc, fw, 6.0);
+                viewkit::arrow(&draw_p, Pos2::new(coil_l, top_y), Pos2::new(coil_r, top_y), fc, fw, 6.0);
+                viewkit::arrow(&draw_p, Pos2::new(coil_r, bot_y), Pos2::new(coil_l, bot_y), fc, fw, 6.0);
+                viewkit::arrow(&draw_p, Pos2::new(pl_l + 14.0, cy), Pos2::new(left_bar.right() - 2.0, cy), fc, fw, 6.0);
             }
 
-            // EM pull force arrow
+            // EM pull force arrow — placed below frame inside draw_r so it never overflows into info_r
             if fr.force_n.abs() > 1e-6 {
                 let f_frac = (fr.force_n.abs() / max_f).clamp(0.25, 1.0) as f32;
-                let flen = 18.0 + 34.0 * f_frac;
-                let f_col = Color32::from_rgb(245, 195, 55);
-                let a = Pos2::new(plunger.right() + 6.0, cy);
+                let max_arrow = (draw_r.width() * 0.34).max(20.0);
+                let flen = (18.0 + 34.0 * f_frac).min(max_arrow);
                 let dir = if fr.force_n >= 0.0 { -1.0 } else { 1.0 };
-                let b = Pos2::new(a.x + dir * flen, cy);
-                viewkit::arrow(&painter, a, b, f_col, 2.5, 7.5);
-                painter.text(
-                    Pos2::new(0.5 * (a.x + b.x), cy - 10.0),
-                    Align2::CENTER_BOTTOM,
-                    format!("F = {}", viewkit::fmt_unit(fr.force_n, "N")),
-                    FontId::proportional(11.0),
-                    f_col,
+                let fy = (frame_r.bottom() + 14.0).min(draw_r.bottom() - 12.0);
+                let mid_x = plunger.center().x.clamp(draw_r.left() + flen * 0.5 + 8.0, draw_r.right() - flen * 0.5 - 8.0);
+                let a = Pos2::new(mid_x - dir * flen * 0.5, fy);
+                let b = Pos2::new(mid_x + dir * flen * 0.5, fy);
+                viewkit::arrow(&draw_p, a, b, force_col, 2.4, 7.0);
+                let ftxt = format!("F = {}", viewkit::fmt_unit(u_f.v(fr.force_n), &u_f.shown));
+                let fg = draw_p.layout_no_wrap(ftxt, FontId::proportional(app_theme::FONT_MIN), force_col);
+                let fpos = Pos2::new(
+                    (mid_x - 0.5 * fg.size().x).clamp(draw_r.left() + 4.0, (draw_r.right() - fg.size().x - 4.0).max(draw_r.left() + 4.0)),
+                    (fy - fg.size().y - 5.0).max(draw_r.top() + 2.0),
                 );
+                let fr_box = Rect::from_min_size(fpos, fg.size());
+                draw_p.rect_filled(fr_box.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                draw_p.galley(fpos, fg, force_col);
             }
         }
         "el_saturable_inductor" | "el_transformer" | "el_coupled_inductors" | "el_inductor" => {
@@ -5212,23 +5689,23 @@ fn paint_device_schematic(
             let win_r = core_r.shrink(leg);
 
             // Outer core frame with hollow center window
-            painter.rect_filled(core_r, CornerRadius::same(4), iron_col);
-            painter.rect_stroke(core_r, CornerRadius::same(4), Stroke::new(1.4, wall), StrokeKind::Inside);
-            painter.rect_filled(win_r, CornerRadius::same(2), bg);
-            painter.rect_stroke(win_r, CornerRadius::same(2), Stroke::new(1.2, wall), StrokeKind::Inside);
+            draw_p.rect_filled(core_r, CornerRadius::same(4), iron_col);
+            draw_p.rect_stroke(core_r, CornerRadius::same(4), Stroke::new(1.4, wall), StrokeKind::Inside);
+            draw_p.rect_filled(win_r, CornerRadius::same(2), bg);
+            draw_p.rect_stroke(win_r, CornerRadius::same(2), Stroke::new(1.2, wall), StrokeKind::Inside);
 
             // Primary winding on left leg
             let w1 = Rect::from_min_max(
                 Pos2::new(core_r.left() - 6.0, win_r.top() + 4.0),
                 Pos2::new(win_r.left() + 6.0, win_r.bottom() - 4.0),
             );
-            painter.rect_filled(w1, CornerRadius::same(3), cu_col);
-            painter.rect_stroke(w1, CornerRadius::same(3), Stroke::new(1.2, wall), StrokeKind::Inside);
+            draw_p.rect_filled(w1, CornerRadius::same(3), cu_col);
+            draw_p.rect_stroke(w1, CornerRadius::same(3), Stroke::new(1.2, wall), StrokeKind::Inside);
             for i in 1..=4 {
                 let y = w1.top() + i as f32 * w1.height() / 5.0;
-                painter.line_segment([Pos2::new(w1.left() + 2.0, y), Pos2::new(w1.right() - 2.0, y)], Stroke::new(1.0, Color32::from_black_alpha(120)));
+                draw_p.line_segment([Pos2::new(w1.left() + 2.0, y), Pos2::new(w1.right() - 2.0, y)], Stroke::new(1.0, Color32::from_black_alpha(120)));
             }
-            painter.circle_filled(Pos2::new(w1.left() - 6.0, w1.top() + 5.0), 3.0, tc);
+            draw_p.circle_filled(Pos2::new(w1.left() - 6.0, w1.top() + 5.0), 3.0, tc);
 
             // Secondary winding on right leg for transformers / coupled inductors
             if is_xfmr {
@@ -5236,14 +5713,14 @@ fn paint_device_schematic(
                     Pos2::new(win_r.right() - 6.0, win_r.top() + 4.0),
                     Pos2::new(core_r.right() + 6.0, win_r.bottom() - 4.0),
                 );
-                let cu2 = Color32::from_rgb(90, 175, 230);
-                painter.rect_filled(w2, CornerRadius::same(3), cu2);
-                painter.rect_stroke(w2, CornerRadius::same(3), Stroke::new(1.2, wall), StrokeKind::Inside);
+                let cu2 = app_theme::info(dark);
+                draw_p.rect_filled(w2, CornerRadius::same(3), cu2);
+                draw_p.rect_stroke(w2, CornerRadius::same(3), Stroke::new(1.2, wall), StrokeKind::Inside);
                 for i in 1..=4 {
                     let y = w2.top() + i as f32 * w2.height() / 5.0;
-                    painter.line_segment([Pos2::new(w2.left() + 2.0, y), Pos2::new(w2.right() - 2.0, y)], Stroke::new(1.0, Color32::from_black_alpha(120)));
+                    draw_p.line_segment([Pos2::new(w2.left() + 2.0, y), Pos2::new(w2.right() - 2.0, y)], Stroke::new(1.0, Color32::from_black_alpha(120)));
                 }
-                painter.circle_filled(Pos2::new(w2.right() + 6.0, w2.top() + 5.0), 3.0, tc);
+                draw_p.circle_filled(Pos2::new(w2.right() + 6.0, w2.top() + 5.0), 3.0, tc);
             }
 
             // Circulating flux loop arrows inside core legs
@@ -5252,13 +5729,19 @@ fn paint_device_schematic(
                 let ty = 0.5 * (core_r.top() + win_r.top());
                 let by = 0.5 * (core_r.bottom() + win_r.bottom());
                 let rx = 0.5 * (win_r.right() + core_r.right());
-                viewkit::arrow(&painter, Pos2::new(win_r.left(), ty), Pos2::new(win_r.right(), ty), b_col, fw, 6.0);
-                viewkit::arrow(&painter, Pos2::new(win_r.right(), by), Pos2::new(win_r.left(), by), b_col, fw, 6.0);
+                viewkit::arrow(&draw_p, Pos2::new(win_r.left(), ty), Pos2::new(win_r.right(), ty), b_col, fw, 6.0);
+                viewkit::arrow(&draw_p, Pos2::new(win_r.right(), by), Pos2::new(win_r.left(), by), b_col, fw, 6.0);
                 if !is_xfmr {
-                    viewkit::arrow(&painter, Pos2::new(rx, win_r.top()), Pos2::new(rx, win_r.bottom()), b_col, fw, 6.0);
+                    viewkit::arrow(&draw_p, Pos2::new(rx, win_r.top()), Pos2::new(rx, win_r.bottom()), b_col, fw, 6.0);
                 }
             }
-            painter.text(win_r.center(), Align2::CENTER_CENTER, format!("|B|={}", viewkit::fmt_unit(fr.b_t.abs(), "T")), FontId::proportional(11.0), tc);
+            draw_p.text(
+                win_r.center(),
+                Align2::CENTER_CENTER,
+                format!("|B|={}", viewkit::fmt_unit(u_b.v(fr.b_t.abs()), &u_b.shown)),
+                FontId::proportional(app_theme::FONT_MIN),
+                tc,
+            );
         }
         "el_voice_coil" => {
             let cx = draw_r.center().x;
@@ -5270,51 +5753,51 @@ fn paint_device_schematic(
             let pm_h = h * 0.24;
             let top_pm = Rect::from_min_max(box_r.left_top(), Pos2::new(box_r.right(), box_r.top() + pm_h));
             let bot_pm = Rect::from_min_max(Pos2::new(box_r.left(), box_r.bottom() - pm_h), box_r.right_bottom());
-            painter.rect_filled(top_pm, CornerRadius::same(3), Color32::from_rgb(205, 68, 68));
-            painter.rect_filled(bot_pm, CornerRadius::same(3), Color32::from_rgb(62, 118, 210));
-            painter.text(top_pm.center(), Align2::CENTER_CENTER, "N", FontId::proportional(11.0), Color32::WHITE);
-            painter.text(bot_pm.center(), Align2::CENTER_CENTER, "S", FontId::proportional(11.0), Color32::WHITE);
+            let n_col = Color32::from_rgb(195, 58, 58);
+            let s_col = Color32::from_rgb(52, 108, 198);
+            draw_p.rect_filled(top_pm, CornerRadius::same(3), n_col);
+            draw_p.rect_filled(bot_pm, CornerRadius::same(3), s_col);
+            draw_p.text(top_pm.center(), Align2::CENTER_CENTER, "N", FontId::proportional(app_theme::FONT_MIN), app_theme::on_solid(n_col));
+            draw_p.text(bot_pm.center(), Align2::CENTER_CENTER, "S", FontId::proportional(app_theme::FONT_MIN), app_theme::on_solid(s_col));
             // Air-gap vertical flux arrows
             for f in [0.25f32, 0.5, 0.75] {
                 let x = box_r.left() + f * box_r.width();
-                viewkit::arrow(&painter, Pos2::new(x, top_pm.bottom() + 3.0), Pos2::new(x, bot_pm.top() - 3.0), b_col, 1.4, 5.0);
+                viewkit::arrow(&draw_p, Pos2::new(x, top_pm.bottom() + 3.0), Pos2::new(x, bot_pm.top() - 3.0), b_col, 1.4, 5.0);
             }
             // Moving voice-coil bobbin
             let max_pos = dev.frames.iter().map(|f| f.position_m.abs()).fold(1e-3f64, f64::max);
             let dx = ((fr.position_m / max_pos).clamp(-1.0, 1.0) as f32) * (w * 0.16);
             let coil_r = Rect::from_center_size(Pos2::new(cx + dx, cy), Vec2::new(w * 0.44, h * 0.32));
-            painter.rect_filled(coil_r, CornerRadius::same(3), cu_col);
-            painter.rect_stroke(coil_r, CornerRadius::same(3), Stroke::new(1.3, wall), StrokeKind::Inside);
-            painter.text(coil_r.center(), Align2::CENTER_CENTER, "Voice Coil", FontId::proportional(10.5), Color32::WHITE);
+            draw_p.rect_filled(coil_r, CornerRadius::same(3), cu_col);
+            draw_p.rect_stroke(coil_r, CornerRadius::same(3), Stroke::new(1.3, wall), StrokeKind::Inside);
+            draw_p.text(coil_r.center(), Align2::CENTER_CENTER, "Voice Coil", FontId::proportional(app_theme::FONT_MIN), cu_ink);
             if fr.force_n.abs() > 1e-6 {
                 let f_frac = (fr.force_n.abs() / max_f).clamp(0.25, 1.0) as f32;
                 let flen = 18.0 + 30.0 * f_frac;
                 let dir = if fr.force_n >= 0.0 { 1.0 } else { -1.0 };
-                let f_col = Color32::from_rgb(245, 195, 55);
                 let a = Pos2::new(coil_r.center().x, coil_r.center().y);
                 let b = Pos2::new(a.x + dir * flen, a.y);
-                viewkit::arrow(&painter, a, b, f_col, 2.4, 7.0);
+                viewkit::arrow(&draw_p, a, b, force_col, 2.4, 7.0);
             }
         }
         _ => {
             // Rotating machine / generic magnetic gauge visual
             let c0 = draw_r.center();
-            let rad = (draw_r.width().min(draw_r.height()) * 0.40).max(32.0);
-            painter.circle_filled(c0, rad, iron_col);
-            painter.circle_stroke(c0, rad, Stroke::new(1.5, wall));
-            painter.circle_filled(c0, rad * 0.68, bg);
-            painter.circle_stroke(c0, rad * 0.68, Stroke::new(1.2, wall));
-            painter.circle_filled(c0, rad * 0.56, iron_base);
-            painter.circle_stroke(c0, rad * 0.56, Stroke::new(1.2, tc.gamma_multiply(0.6)));
+            let rad = (draw_r.width().min(draw_r.height()) * 0.36).max(28.0);
+            draw_p.circle_filled(c0, rad, iron_col);
+            draw_p.circle_stroke(c0, rad, Stroke::new(1.5, wall));
+            draw_p.circle_filled(c0, rad * 0.68, bg);
+            draw_p.circle_stroke(c0, rad * 0.68, Stroke::new(1.2, wall));
+            draw_p.circle_filled(c0, rad * 0.56, iron_base);
+            draw_p.circle_stroke(c0, rad * 0.56, Stroke::new(1.2, tc.gamma_multiply(0.6)));
             // Flux vector arrow
             let ang = (fr.t * 4.0) as f32;
             let flen = rad * (0.25 + 0.65 * b_frac);
             let tip_p = c0 + Vec2::new(ang.cos(), -ang.sin()) * flen;
-            viewkit::arrow(&painter, c0, tip_p, b_col, 2.4, 7.0);
+            viewkit::arrow(&draw_p, c0, tip_p, b_col, 2.4, 7.0);
             // Torque arc indicator
             if fr.torque_nm.abs() > 1e-9 {
                 let t_frac = (fr.torque_nm.abs() / max_t).clamp(0.15, 1.0) as f32;
-                let t_col = Color32::from_rgb(245, 195, 55);
                 let r_arc = rad * 1.12;
                 let a0 = -0.7f32;
                 let sweep = (1.4 * t_frac) * if fr.torque_nm >= 0.0 { 1.0 } else { -1.0 };
@@ -5322,54 +5805,70 @@ fn paint_device_schematic(
                 for i in 0..segs {
                     let t0 = a0 + sweep * (i as f32 / segs as f32);
                     let t1 = a0 + sweep * ((i + 1) as f32 / segs as f32);
-                    painter.line_segment(
+                    draw_p.line_segment(
                         [c0 + Vec2::new(t0.cos(), -t0.sin()) * r_arc, c0 + Vec2::new(t1.cos(), -t1.sin()) * r_arc],
-                        Stroke::new(2.4, t_col),
+                        Stroke::new(2.4, force_col),
                     );
                 }
-                painter.text(
-                    Pos2::new(c0.x, c0.y + rad + 8.0),
-                    Align2::CENTER_TOP,
-                    format!("T_em = {}", viewkit::fmt_unit(fr.torque_nm, "N·m")),
-                    FontId::proportional(11.0),
-                    t_col,
-                );
+                let ttxt = format!("T_em = {}", viewkit::fmt_unit(u_t.v(fr.torque_nm), &u_t.shown));
+                let tg = draw_p.layout_no_wrap(ttxt, FontId::proportional(app_theme::FONT_MIN), force_col);
+                let tpos = Pos2::new(c0.x - 0.5 * tg.size().x, (c0.y + rad + 6.0).min(draw_r.bottom() - tg.size().y - 2.0));
+                let tr = Rect::from_min_size(tpos, tg.size());
+                draw_p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(app_theme::R_SM), pill_bg);
+                draw_p.galley(tpos, tg, force_col);
             }
         }
     }
 
-    // Live callout table on right side of schematic card
+    // Live callout table on right side of schematic card (UnitSel-aware, wraps when narrow)
+    let u_i = UnitSel::get(ctx, "A");
+    let u_v = UnitSel::get(ctx, "V");
+    let u_wb = UnitSel::get(ctx, "Wb");
+    let u_h = UnitSel::get(ctx, "A/m");
+    let u_l = UnitSel::get(ctx, "H");
+    let u_e = UnitSel::get(ctx, "J");
+    let u_w = UnitSel::get(ctx, "W");
     let rows: Vec<(&str, String)> = vec![
-        ("Current I", viewkit::fmt_unit(fr.current_a, "A")),
-        ("Voltage V", viewkit::fmt_unit(fr.voltage_v, "V")),
-        ("Flux ψ", viewkit::fmt_unit(fr.flux_wb, "Wb")),
-        ("Field B", viewkit::fmt_unit(fr.b_t, "T")),
-        ("Field H", viewkit::fmt_unit(fr.h_am, "A/m")),
-        ("Inductance L", viewkit::fmt_unit(fr.inductance_h, "H")),
-        ("Force F", viewkit::fmt_unit(fr.force_n, "N")),
-        ("Torque T", viewkit::fmt_unit(fr.torque_nm, "N·m")),
-        ("Energy W_m", viewkit::fmt_unit(fr.energy_j, "J")),
-        ("Core Loss", viewkit::fmt_unit(fr.core_loss_w, "W")),
-        ("Copper Loss", viewkit::fmt_unit(fr.copper_loss_w, "W")),
+        ("Current I", viewkit::fmt_unit(u_i.v(fr.current_a), &u_i.shown)),
+        ("Voltage V", viewkit::fmt_unit(u_v.v(fr.voltage_v), &u_v.shown)),
+        ("Flux ψ", viewkit::fmt_unit(u_wb.v(fr.flux_wb), &u_wb.shown)),
+        ("Field B", viewkit::fmt_unit(u_b.v(fr.b_t), &u_b.shown)),
+        ("Field H", viewkit::fmt_unit(u_h.v(fr.h_am), &u_h.shown)),
+        ("Inductance L", viewkit::fmt_unit(u_l.v(fr.inductance_h), &u_l.shown)),
+        ("Force F", viewkit::fmt_unit(u_f.v(fr.force_n), &u_f.shown)),
+        ("Torque T", viewkit::fmt_unit(u_t.v(fr.torque_nm), &u_t.shown)),
+        ("Energy W_m", viewkit::fmt_unit(u_e.v(fr.energy_j), &u_e.shown)),
+        ("Core Loss", viewkit::fmt_unit(u_w.v(fr.core_loss_w), &u_w.shown)),
+        ("Copper Loss", viewkit::fmt_unit(u_w.v(fr.copper_loss_w), &u_w.shown)),
         ("Air Gap", if fr.gap_m > 0.0 { viewkit::fmt_length(fr.gap_m) } else { "–".into() }),
     ];
+    let info_p = painter.with_clip_rect(info_r);
+    let font = FontId::proportional(app_theme::FONT_MIN);
     let mut y = info_r.top() + 2.0;
     let lh = 16.0f32;
     for (lbl, val) in rows {
-        if y + lh > info_r.bottom() {
-            break;
-        }
         if val == "–" {
             continue;
         }
-        painter.text(Pos2::new(info_r.left(), y), Align2::LEFT_TOP, lbl, FontId::proportional(11.0), tc.gamma_multiply(0.7));
-        painter.text(Pos2::new(info_r.right(), y), Align2::RIGHT_TOP, val, FontId::proportional(11.0), tc);
-        y += lh;
+        let gl = info_p.layout_no_wrap(lbl.to_string(), font.clone(), tc.gamma_multiply(0.72));
+        let gv = info_p.layout_no_wrap(val, font.clone(), tc);
+        let fits_one_line = gl.size().x + gv.size().x + 8.0 <= info_r.width();
+        let row_h = if fits_one_line { lh } else { lh * 1.85 };
+        if y + row_h > info_r.bottom() {
+            break;
+        }
+        info_p.galley(Pos2::new(info_r.left(), y), gl, tc.gamma_multiply(0.72));
+        if fits_one_line {
+            info_p.galley(Pos2::new(info_r.right() - gv.size().x, y), gv, tc);
+        } else {
+            info_p.galley(Pos2::new(info_r.left() + 6.0, y + lh * 0.85), gv, tc);
+        }
+        y += row_h;
     }
 }
 
-fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32)], unit: &str, dark: bool) {
-    let total: f64 = segs.iter().map(|(_, v, _)| (*v).max(0.0)).sum();
+fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32, Color32)], unit: &str, dark: bool) {
+    let total: f64 = segs.iter().map(|(_, v, _, _)| (*v).max(0.0)).sum();
     if total <= 0.0 {
         return;
     }
@@ -5379,7 +5878,7 @@ fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32)], unit: &
     let bg = if dark { Color32::from_gray(42) } else { Color32::from_gray(224) };
     painter.rect_filled(r, CornerRadius::same(3), bg);
     let mut x = r.left();
-    for (_, v, col) in segs {
+    for (_, v, col, _) in segs {
         let frac = ((*v).max(0.0) / total) as f32;
         let sw = frac * r.width();
         if sw > 0.5 {
@@ -5390,12 +5889,12 @@ fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32)], unit: &
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        for (lbl, v, col) in segs {
+        for (lbl, v, _, txt_col) in segs {
             let pct = 100.0 * (*v).max(0.0) / total;
             ui.label(
                 RichText::new(format!("■ {lbl}: {} ({}%)", viewkit::fmt_unit(*v, unit), fmt2(pct)))
                     .small()
-                    .color(*col),
+                    .color(*txt_col),
             );
         }
     });
@@ -5403,16 +5902,16 @@ fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32)], unit: &
 
 fn paint_demag_status(ui: &mut egui::Ui, demag: bool, margin_pct: f64, dark: bool) {
     if demag {
-        ui.label(RichText::new("DEMAGNETIZED").strong().color(Color32::from_rgb(235, 65, 65)));
+        ui.label(RichText::new("DEMAGNETIZED").strong().color(app_theme::error(dark)));
     } else if margin_pct < 20.0 {
-        ui.label(RichText::new("Low Margin").strong().color(Color32::from_rgb(235, 165, 45)));
+        ui.label(RichText::new("Low Margin").strong().color(app_theme::warn(dark)));
     } else {
-        let col = if dark { Color32::from_rgb(95, 205, 125) } else { Color32::from_rgb(28, 138, 66) };
-        ui.label(RichText::new("OK").strong().color(col));
+        ui.label(RichText::new("OK").strong().color(app_theme::success(dark)));
     }
 }
 
 fn paint_bh_plot(ui: &mut egui::Ui, core: &CoreBhViz, k: usize, cur_t: f64, w: f32, h: f32) {
+    let dark = ui.visuals().dark_mode;
     let ts: Vec<f64> = core.history.iter().map(|s| s.t).collect();
     let end_idx = active_series_idx(&ts, k, cur_t);
     let mut cur_pt: Option<[f64; 2]> = None;
@@ -5461,16 +5960,16 @@ fn paint_bh_plot(ui: &mut egui::Ui, core: &CoreBhViz, k: usize, cur_t: f64, w: f
             let mut hv = Hover::begin(pu, None);
             if !core.curve.is_empty() {
                 let ref_pts = ys.xy(&xs, core.curve.iter().map(|p| (p[0] as f64, p[1] as f64)));
-                hv.line(pu, "Material B-H", Color32::from_rgb(130, 150, 190), 1.6, LineStyle::dashed_dense(), &ys.shown, ref_pts);
+                hv.line(pu, "Material B-H", viewkit::pal_for(7, dark), 1.6, LineStyle::dashed_dense(), &ys.shown, ref_pts);
             }
             if !traj.is_empty() {
                 let tr_pts = ys.xy(&xs, traj.iter().map(|p| (p[0], p[1])));
-                pu.line(Line::new("Trajectory", PlotPoints::from(tr_pts)).color(Color32::from_rgb(86, 176, 240)).width(2.0));
+                hv.line(pu, "Trajectory", viewkit::pal_for(0, dark), 2.0, LineStyle::Solid, &ys.shown, tr_pts);
             }
             if let Some(pt) = cur_pt {
                 pu.points(
                     Points::new("Current (H, B)", PlotPoints::from(vec![[xs.v(pt[0]), ys.v(pt[1])]]))
-                        .color(Color32::from_rgb(245, 130, 60))
+                        .color(app_theme::warn(dark))
                         .radius(5.5),
                 );
             }
@@ -5482,6 +5981,7 @@ fn paint_bh_plot(ui: &mut egui::Ui, core: &CoreBhViz, k: usize, cur_t: f64, w: f
 }
 
 fn paint_psi_i_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w: f32, h: f32) {
+    let dark = ui.visuals().dark_mode;
     let ctx = ui.ctx().clone();
     let xs = UnitSel::get(&ctx, "A");
     let ys = UnitSel::get(&ctx, "Wb");
@@ -5511,11 +6011,11 @@ fn paint_psi_i_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w: 
         .show(ui, |pu| {
             let mut hv = Hover::begin(pu, None);
             let pts = ys.xy(&xs, s.i.iter().copied().zip(s.psi.iter().copied()));
-            hv.line(pu, "ψ(i)", Color32::from_rgb(110, 200, 110), 2.0, LineStyle::Solid, &ys.shown, pts);
+            hv.line(pu, "ψ(i)", viewkit::pal_for(2, dark), 2.0, LineStyle::Solid, &ys.shown, pts);
             if let Some(pt) = cur_pt {
                 pu.points(
                     Points::new("Current (i, ψ)", PlotPoints::from(vec![[xs.v(pt[0]), ys.v(pt[1])]]))
-                        .color(Color32::from_rgb(245, 130, 60))
+                        .color(app_theme::warn(dark))
                         .radius(5.5),
                 );
             }
@@ -5527,6 +6027,7 @@ fn paint_psi_i_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w: 
 }
 
 fn paint_l_diff_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w: f32, h: f32) {
+    let dark = ui.visuals().dark_mode;
     let ctx = ui.ctx().clone();
     let xs = UnitSel::get(&ctx, "A");
     let ys = UnitSel::get(&ctx, "H");
@@ -5556,11 +6057,11 @@ fn paint_l_diff_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w:
         .show(ui, |pu| {
             let mut hv = Hover::begin(pu, None);
             let pts = ys.xy(&xs, s.i.iter().copied().zip(s.l_diff.iter().copied()));
-            hv.line(pu, "L_diff(i)", Color32::from_rgb(214, 100, 200), 2.0, LineStyle::Solid, &ys.shown, pts);
+            hv.line(pu, "L_diff(i)", viewkit::pal_for(3, dark), 2.0, LineStyle::Solid, &ys.shown, pts);
             if let Some(pt) = cur_pt {
                 pu.points(
                     Points::new("Current (i, L)", PlotPoints::from(vec![[xs.v(pt[0]), ys.v(pt[1])]]))
-                        .color(Color32::from_rgb(245, 130, 60))
+                        .color(app_theme::warn(dark))
                         .radius(5.5),
                 );
             }

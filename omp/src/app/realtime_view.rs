@@ -3,11 +3,12 @@
 //! banners, and a rolling dynamic live-plot drawer.
 
 use super::icons::{self, ui as ic};
+use super::numfield;
 use super::theme;
 use super::view3d::{DrawOpts, Field, View3D};
 use super::viewkit::{self, fmt2, fmt_unit};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+use egui_plot::LineStyle;
 use omp::model::Project;
 use omp::realtime::{RtAssessment, RtCmd, RtEvent, RtFrame, RtInit, RtRisk, VehicleTelemetry};
 use omp::run::{CaseResult, Snapshot};
@@ -28,6 +29,12 @@ pub enum RtUiAction {
     SaveResults,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtLeftTab {
+    Controls,
+    Channels,
+}
+
 /// Interactive drive state for one vehicle.
 struct VehicleInputState {
     manual: bool,
@@ -36,6 +43,8 @@ struct VehicleInputState {
     throttle: f64,
     steering: f64,
     braking: f64,
+    /// Observed peak engine RPM for dynamic HUD redline scaling.
+    peak_rpm: f64,
     /// Tracks whether keyboard keys recently drove each axis so mouse-set slider values
     /// are not immediately decayed back to zero when no keys are held.
     kb_throttle: bool,
@@ -52,6 +61,7 @@ impl Default for VehicleInputState {
             throttle: 0.0,
             steering: 0.0,
             braking: 0.0,
+            peak_rpm: 0.0,
             kb_throttle: false,
             kb_brake: false,
             kb_steer: false,
@@ -99,6 +109,8 @@ pub struct RealtimeView {
     split_by_unit: bool,
     show_plots: bool,
     show_hud: bool,
+    left_tab: RtLeftTab,
+    plot_reset: bool,
     /// When true, the `CaseResult` returned on stop is forwarded straight into `View::Results`.
     /// When false, it is kept in `last_result` so the user can still click "Save Results" after stopping.
     save_on_stop: bool,
@@ -113,6 +125,7 @@ pub struct RealtimeView {
     stream_rate: f64,
     stream_inputs: u64,
     stream_error: Option<String>,
+    stream_copied: bool,
 }
 
 impl Default for RealtimeView {
@@ -145,6 +158,8 @@ impl Default for RealtimeView {
             split_by_unit: true,
             show_plots: true,
             show_hud: true,
+            left_tab: RtLeftTab::Controls,
+            plot_reset: false,
             save_on_stop: false,
             last_result: None,
             tap: None,
@@ -155,6 +170,7 @@ impl Default for RealtimeView {
             stream_rate: 50.0,
             stream_inputs: 0,
             stream_error: None,
+            stream_copied: false,
         }
     }
 }
@@ -305,6 +321,12 @@ impl RealtimeView {
                             dom.frames.push(fr.clone());
                         }
                     }
+                    // Track observed peak engine RPM per vehicle for dynamic HUD redline scaling
+                    for (vi, vt) in frame.vehicles.iter().enumerate() {
+                        if let Some(st) = self.veh_inputs.get_mut(vi) && vt.engine_rpm.is_finite() {
+                            st.peak_rpm = st.peak_rpm.max(vt.engine_rpm.max(0.0));
+                        }
+                    }
                     self.frame = Some(*frame);
                 }
                 RtEvent::Log(line) => {
@@ -384,7 +406,8 @@ impl RealtimeView {
         }
     }
 
-    /// The "Stream" window: endpoints, prefix, format and rate; start / stop and the stream state.
+    /// Live Streaming & HIL Setup dialog: protocol presets, endpoints, prefix, human-readable format,
+    /// copyable URI, rate and live streaming status.
     fn stream_window(&mut self, ctx: &egui::Context) {
         if !self.stream_open {
             return;
@@ -394,46 +417,117 @@ impl RealtimeView {
         let mut stop = false;
         let streaming = self.tap.is_some();
         let running = self.is_running();
-        egui::Window::new("Stream the live session").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.label(RichText::new("Publishes the live channels and takes inputs for the live controls (omp-stream protocol).").small().weak());
-            ui.add_space(4.0);
-            ui.add_enabled_ui(!streaming, |ui| {
-                ui.label("Endpoints (one per line)");
-                ui.add(egui::TextEdit::multiline(&mut self.stream_endpoints).desired_rows(2).desired_width(320.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text(endpoint::USAGE);
-                egui::Grid::new("rt_stream_grid").num_columns(2).show(ui, |ui| {
-                    ui.label("Topic prefix");
-                    ui.add(egui::TextEdit::singleline(&mut self.stream_prefix).desired_width(120.0));
-                    ui.end_row();
-                    ui.label("Format");
-                    egui::ComboBox::from_id_salt("rt_stream_format").selected_text(self.stream_format.clone()).show_ui(ui, |ui| {
-                        for f in ["json", "bin", "cdr"] {
-                            ui.selectable_value(&mut self.stream_format, f.to_string(), f);
+        let fmt_label = |code: &str| -> &'static str {
+            match code {
+                "bin" => "Binary (compact frames)",
+                "cdr" => "CDR (ROS 2 / DDS)",
+                _ => "JSON (UTF-8 text)",
+            }
+        };
+        let mut close_clicked = false;
+        egui::Window::new("Live Streaming & HIL Setup")
+            .id(egui::Id::unique("rt_stream_setup_window"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([440.0, 340.0])
+            .min_size([340.0, 260.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Publishes live channels and receives external HIL / controller inputs over the omp-stream protocol.").small().weak());
+                ui.add_space(theme::SP_SM);
+
+                if let Some(t) = &self.tap {
+                    viewkit::status_banner(
+                        ui,
+                        viewkit::Severity::Success,
+                        &format!("Streaming on {} · {} frames sent · {} inputs received · {} dropped", t.name(), t.frames(), self.stream_inputs, t.dropped()),
+                    );
+                    ui.add_space(theme::SP_XS);
+                } else if let Some(e) = &self.stream_error {
+                    viewkit::status_banner(ui, viewkit::Severity::Error, e);
+                    ui.add_space(theme::SP_XS);
+                } else if !running {
+                    viewkit::status_banner(ui, viewkit::Severity::Info, "Start or relaunch the live session to begin streaming.");
+                    ui.add_space(theme::SP_XS);
+                }
+
+                ui.add_enabled_ui(!streaming, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Protocol Presets:").small().strong());
+                        if ui.small_button("WebSocket Server").on_hover_text("Listen for local WebSocket clients on port 8765").clicked() {
+                            self.stream_endpoints = "ws-listen://127.0.0.1:8765".into();
+                            self.stream_copied = false;
+                        }
+                        if ui.small_button("MQTT Broker").on_hover_text("Publish/subscribe through a local MQTT broker on port 1883").clicked() {
+                            self.stream_endpoints = "mqtt://127.0.0.1:1883".into();
+                            self.stream_copied = false;
+                        }
+                        if ui.small_button("UDP Socket").on_hover_text("Low-latency UDP datagrams to localhost:9000").clicked() {
+                            self.stream_endpoints = "udp://127.0.0.1:9000".into();
+                            self.stream_copied = false;
                         }
                     });
-                    ui.end_row();
-                    ui.label("Rate");
-                    ui.add(egui::DragValue::new(&mut self.stream_rate).range(0.1..=1000.0).speed(1.0).suffix(" Hz"));
-                    ui.end_row();
+                    ui.add_space(theme::SP_XS);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Endpoints (one URI per line)");
+                        let copy_ic = if self.stream_copied { ic::COPY_CHECK } else { ic::COPY };
+                        let copy_lbl = if self.stream_copied { "Copied URI" } else { "Copy URI" };
+                        if ui.add(icons::button(copy_ic, copy_lbl)).on_hover_text("Copy active endpoint URI(s) to clipboard").clicked() {
+                            ui.ctx().copy_text(self.stream_endpoints.trim().to_string());
+                            self.stream_copied = true;
+                        }
+                    });
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.stream_endpoints)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text(endpoint::USAGE)
+                        .changed()
+                    {
+                        self.stream_copied = false;
+                    }
+                    ui.add_space(theme::SP_XS);
+                    egui::Grid::new("rt_stream_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Topic Prefix");
+                        ui.add(egui::TextEdit::singleline(&mut self.stream_prefix).desired_width(160.0));
+                        ui.end_row();
+                        ui.label("Wire Format");
+                        egui::ComboBox::from_id_salt("rt_stream_format")
+                            .width(190.0)
+                            .selected_text(fmt_label(&self.stream_format))
+                            .show_ui(ui, |ui| {
+                                for f in ["json", "bin", "cdr"] {
+                                    ui.selectable_value(&mut self.stream_format, f.to_string(), fmt_label(f));
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Publish Rate");
+                        numfield::bounded_drag(ui, &mut self.stream_rate, 0.1, 1000.0, |dv| dv.speed(1.0).suffix(" Hz"));
+                        ui.end_row();
+                    });
+                });
+
+                ui.add_space(theme::SP_SM);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if streaming {
+                        if ui.add(icons::button(ic::STOP, "Stop Streaming")).clicked() {
+                            stop = true;
+                        }
+                    } else if ui.add_enabled(running, icons::button(ic::PLAY, "Start Streaming")).clicked() {
+                        start = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
                 });
             });
-            ui.add_space(4.0);
-            if let Some(t) = &self.tap {
-                ui.label(format!("Streaming on {}: {} frames, {} inputs received, {} dropped", t.name(), t.frames(), self.stream_inputs, t.dropped()));
-            }
-            if let Some(e) = &self.stream_error {
-                ui.colored_label(theme::error(ui.visuals().dark_mode), e);
-            }
-            ui.horizontal(|ui| {
-                if streaming {
-                    if ui.button("Stop streaming").clicked() {
-                        stop = true;
-                    }
-                } else if ui.add_enabled(running, egui::Button::new("Start streaming")).clicked() {
-                    start = true;
-                }
-            });
-        });
+        if close_clicked {
+            open = false;
+        }
         if start {
             self.start_stream();
         }
@@ -506,6 +600,9 @@ impl RealtimeView {
         let mut action = RtUiAction::None;
 
         if !self.is_running() && self.init.is_none() {
+            let dark = ui.visuals().dark_mode;
+            let accent_bg = theme::solid_accent_bg(dark);
+            let accent_ink = theme::on_solid(accent_bg);
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.25);
@@ -514,11 +611,11 @@ impl RealtimeView {
                     ui.label(RichText::new("Interactively drive vehicles, actuators, circuits, thermal networks, gas loops, refrigeration, magnetics, and PID controllers in real time with live telemetry plots and 3D graphics.").weak());
                     if let Some(err) = &self.error {
                         ui.add_space(10.0);
-                        ui.colored_label(theme::error(ui.visuals().dark_mode), format!("Last session error: {err}"));
+                        viewkit::status_banner(ui, viewkit::Severity::Error, &format!("Last session error: {err}"));
                     }
                     ui.add_space(14.0);
-                    let btn = egui::Button::new((icons::atom_colored(ic::PLAY, 16.0, Color32::WHITE), RichText::new("Launch Real-Time").color(Color32::WHITE).strong()))
-                        .fill(Color32::from_rgb(45, 115, 185))
+                    let btn = egui::Button::new((icons::atom_colored(ic::PLAY, 16.0, accent_ink), RichText::new("Launch Real-Time").color(accent_ink).strong()))
+                        .fill(accent_bg)
                         .min_size(Vec2::new(170.0, 32.0));
                     if ui.add(btn).clicked() {
                         action = RtUiAction::LaunchRequested;
@@ -802,8 +899,10 @@ impl RealtimeView {
                     }
                 }
                 ui.separator();
+                let err_bg = theme::solid_error_bg(dark);
+                let err_ink = theme::on_solid(err_bg);
                 if ui
-                    .add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, Color32::WHITE), RichText::new("Stop").color(Color32::WHITE))).fill(Color32::from_rgb(175, 58, 52)))
+                    .add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, err_ink), RichText::new("Stop").color(err_ink))).fill(err_bg))
                     .on_hover_text("Stop real-time simulation (you can still save results afterward)")
                     .clicked()
                 {
@@ -814,16 +913,20 @@ impl RealtimeView {
                 } else {
                     "Stop and transfer recorded time-series channels into the Results view"
                 };
+                let ok_bg = theme::solid_success_bg(dark);
+                let ok_ink = theme::on_solid(ok_bg);
                 if ui
-                    .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Stop & Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
+                    .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, ok_ink), RichText::new("Stop & Save Results").color(ok_ink))).fill(ok_bg))
                     .on_hover_text(save_tip)
                     .clicked()
                 {
                     action = RtUiAction::StopRequested { save: true };
                 }
             } else {
+                let acc_bg = theme::solid_accent_bg(dark);
+                let acc_ink = theme::on_solid(acc_bg);
                 if ui
-                    .add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, Color32::WHITE), RichText::new("Relaunch Live").color(Color32::WHITE).strong())).fill(Color32::from_rgb(45, 115, 185)))
+                    .add(egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, acc_ink), RichText::new("Relaunch Live").color(acc_ink).strong())).fill(acc_bg))
                     .clicked()
                 {
                     action = RtUiAction::LaunchRequested;
@@ -833,9 +936,11 @@ impl RealtimeView {
                 } else {
                     "Transfer the stopped real-time recording (time-series channels) into the Results view"
                 };
+                let ok_bg = theme::solid_success_bg(dark);
+                let ok_ink = theme::on_solid(ok_bg);
                 if self.last_result.is_some()
                     && ui
-                        .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, Color32::WHITE), RichText::new("Save Results").color(Color32::WHITE))).fill(Color32::from_rgb(40, 130, 75)))
+                        .add(egui::Button::new((icons::atom_colored(ic::SAVE, 14.0, ok_ink), RichText::new("Save Results").color(ok_ink))).fill(ok_bg))
                         .on_hover_text(save_tip)
                         .clicked()
                 {
@@ -847,50 +952,52 @@ impl RealtimeView {
                 ui.separator();
                 ui.toggle_value(&mut self.show_plots, (icons::atom(ic::CHART), "Live Plots")).on_hover_text("Toggle the rolling live-plots drawer");
             }
-            if self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty()) {
-                ui.toggle_value(&mut self.show_hud, (icons::atom(ic::VEHICLE), "HUD")).on_hover_text("Toggle the vehicle telemetry HUD overlay");
+            let has_hud = self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty() || i.mag_static.is_some() || i.mag_3d_static.is_some())
+                || self.frame.as_ref().is_some_and(|f| f.mag_telemetry.is_some());
+            if has_hud {
+                let hud_ic = if self.init.as_ref().is_some_and(|i| !i.vehicles.is_empty()) { ic::VEHICLE } else { ic::PHYS_MAGNETIC };
+                ui.toggle_value(&mut self.show_hud, (icons::atom(hud_ic), "HUD"))
+                    .on_hover_text("Toggle the live telemetry HUD overlay");
             }
             if running {
-                ui.toggle_value(&mut self.stream_open, (icons::atom(ic::LINK), "Stream…")).on_hover_text("Stream the live channels over WebSocket / MQTT and take inputs for the live controls");
+                ui.toggle_value(&mut self.stream_open, (icons::atom(ic::LINK), "Stream…"))
+                    .on_hover_text("Stream live channels over WebSocket / MQTT / UDP and receive external HIL inputs");
             }
 
-            // Live status chips on the right
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(t) = &self.tap {
-                    let col = if dark { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) };
-                    status_chip(ui, &format!("streaming · {} frames · {} in", t.frames(), self.stream_inputs), col, dark);
-                } else if self.stream_error.is_some() {
-                    status_chip(ui, "stream error", theme::error(dark), dark);
-                }
-                if let Some(init) = &self.init {
-                    if init.has_3d {
-                        status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
+            // Live status chips (flowing naturally in horizontal_wrapped, never right_to_left inside wrapped)
+            ui.separator();
+            if let Some(fr) = &self.frame {
+                let dt_hint = self.init.as_ref().map(|i| i.dt).unwrap_or(1e-3);
+                status_chip(ui, &format!("t = {}", fmt_sim_time(fr.sim_time, dt_hint)), ui.visuals().strong_text_color(), dark);
+                let ratio = if fr.target_speed > 0.0 { fr.rtf / fr.target_speed } else { 1.0 };
+                let rtf_col = if ratio >= 0.9 {
+                    theme::success(dark)
+                } else if ratio >= 0.6 {
+                    theme::warn(dark)
+                } else {
+                    theme::error(dark)
+                };
+                status_chip(ui, &format!("RTF: {}", fmt_speed(fr.rtf)), rtf_col, dark);
+                status_chip(ui, &format!("step: {} ms", fmt2(fr.step_ms)), ui.visuals().text_color(), dark);
+                status_chip(ui, &format!("{:.0} FPS", fr.fps), ui.visuals().text_color(), dark);
+            }
+            if let Some(init) = &self.init {
+                if init.has_3d {
+                    status_chip(ui, &format!("{} bodies · {} DOFs", init.body_count, init.dof_count), ui.visuals().weak_text_color(), dark);
+                } else {
+                    let dom_lbl = if init.domains.is_empty() {
+                        "Non-mechanical".to_string()
                     } else {
-                        let dom_lbl = if init.domains.is_empty() {
-                            "Non-mechanical".to_string()
-                        } else {
-                            init.domains.join(" · ")
-                        };
-                        status_chip(ui, &format!("{dom_lbl} · {} ch", init.channels.len()), ui.visuals().weak_text_color(), dark);
-                    }
-                }
-                if let Some(fr) = &self.frame {
-                    let dt_hint = self.init.as_ref().map(|i| i.dt).unwrap_or(1e-3);
-                    status_chip(ui, &format!("{:.0} FPS", fr.fps), ui.visuals().text_color(), dark);
-                    status_chip(ui, &format!("step: {:.2} ms", fr.step_ms), ui.visuals().text_color(), dark);
-                    let ratio = if fr.target_speed > 0.0 { fr.rtf / fr.target_speed } else { 1.0 };
-                    let rtf_col = if ratio >= 0.9 {
-                        if dark { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) }
-                    } else if ratio >= 0.6 {
-                        theme::warn(dark)
-                    } else {
-                        theme::error(dark)
+                        init.domains.join(" · ")
                     };
-                    status_chip(ui, &format!("RTF: {}", fmt_speed(fr.rtf)), rtf_col, dark);
-                    status_chip(ui, &format!("t = {}", fmt_sim_time(fr.sim_time, dt_hint)), ui.visuals().strong_text_color(), dark);
+                    status_chip(ui, &format!("{dom_lbl} · {} ch", init.channels.len()), ui.visuals().weak_text_color(), dark);
                 }
-            });
+            }
+            if let Some(t) = &self.tap {
+                status_chip(ui, &format!("streaming · {} frames · {} in", t.frames(), self.stream_inputs), theme::success(dark), dark);
+            } else if self.stream_error.is_some() {
+                status_chip(ui, "stream error", theme::error(dark), dark);
+            }
         });
 
         action
@@ -987,308 +1094,335 @@ impl RealtimeView {
             .collect();
         let channels: Vec<(String, String, String)> = init.channels.clone();
 
-        egui::ScrollArea::vertical().id_salt("rt_left_scroll").show(ui, |ui| {
-            // ---- Vehicle Drive Section ----
-            if !vehicles.is_empty() {
-                ui.horizontal(|ui| {
-                    icons::show(ui, ic::VEHICLE, 16.0, theme::accent(ui.visuals().dark_mode));
-                    ui.label(RichText::new("Vehicle Drive").strong());
-                });
-                ui.add_space(4.0);
+        let has_controls = !vehicles.is_empty() || !controls.is_empty();
+        if !has_controls {
+            self.left_tab = RtLeftTab::Channels;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if has_controls {
+                let n_ctrl = vehicles.len() + controls.len();
+                ui.selectable_value(&mut self.left_tab, RtLeftTab::Controls, format!("Controls ({n_ctrl})"));
+            }
+            ui.selectable_value(
+                &mut self.left_tab,
+                RtLeftTab::Channels,
+                format!("Channels ({}/{})", self.selected_channels.len(), channels.len()),
+            );
+        });
+        ui.separator();
 
-                if vehicles.len() > 1 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Keyboard:").small().weak());
-                        for (vi, (_, _, name, _)) in vehicles.iter().enumerate() {
-                            if ui.selectable_label(self.active_vehicle == vi, name).clicked() {
-                                self.active_vehicle = vi;
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
+        let dark = ui.visuals().dark_mode;
+        match self.left_tab {
+            RtLeftTab::Controls => {
+                egui::ScrollArea::vertical().id_salt("rt_left_controls_scroll").show(ui, |ui| {
+                    // ---- Vehicle Drive Section ----
+                    if !vehicles.is_empty() {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, ic::VEHICLE, 16.0, theme::accent(dark));
+                            ui.label(RichText::new("Vehicle Drive").strong());
+                        });
+                        ui.add_space(4.0);
 
-                for (vi, (veh_idx, comp_id, comp_name, is_tracked)) in vehicles.iter().enumerate() {
-                    let mut cmds: Vec<RtCmd> = Vec::new();
-                    if let Some(st) = self.veh_inputs.get_mut(vi) {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(comp_name).strong());
-                                if *is_tracked {
-                                    ui.label(RichText::new("(tracked)").small().weak());
-                                }
-                            });
-
-                            // [Manual Drive | Model Driver]
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(st.manual, "Manual Drive").clicked() && !st.manual {
-                                    st.manual = true;
-                                    cmds.push(RtCmd::SetVehicle {
-                                        index: *veh_idx,
-                                        manual: true,
-                                        throttle: st.throttle,
-                                        steering: st.steering,
-                                        braking: st.braking,
-                                    });
-                                }
-                                if ui.selectable_label(!st.manual, "Model Driver").clicked() && st.manual {
-                                    st.manual = false;
-                                    cmds.push(RtCmd::SetVehicle {
-                                        index: *veh_idx,
-                                        manual: false,
-                                        throttle: st.throttle,
-                                        steering: st.steering,
-                                        braking: st.braking,
-                                    });
-                                }
-                            });
-
-                            // Drive mode [D] [N] [R]
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Gear:").small().weak());
-                                for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
-                                    if ui.selectable_label(st.drive_mode == mode, RichText::new(lbl).strong()).clicked() {
-                                        st.drive_mode = mode;
-                                        cmds.push(RtCmd::SetVehicleDriveMode { index: *veh_idx, mode });
+                        if vehicles.len() > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Keyboard:").small().weak());
+                                for (vi, (_, _, name, _)) in vehicles.iter().enumerate() {
+                                    if ui.selectable_label(self.active_vehicle == vi, name).clicked() {
+                                        self.active_vehicle = vi;
                                     }
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let following = self.view3d.follow && self.view3d.track == Some(*comp_id);
-                                    if ui.selectable_label(following, if following { "Follow" } else { "Free Orbit" }).on_hover_text("Toggle camera tracking on this vehicle").clicked() {
-                                        if following {
-                                            self.view3d.follow = false;
-                                        } else {
-                                            self.view3d.follow = true;
-                                            self.view3d.track = Some(*comp_id);
-                                        }
-                                    }
-                                });
                             });
-
                             ui.add_space(4.0);
-                            ui.add_enabled_ui(st.manual, |ui| {
-                                let mut slider_changed = false;
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Throttle").small());
-                                    if ui.add(egui::Slider::new(&mut st.throttle, 0.0..=1.0).max_decimals(2)).changed() {
-                                        st.kb_throttle = false;
-                                        slider_changed = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Steering").small());
-                                    if ui.add(egui::Slider::new(&mut st.steering, -1.0..=1.0).max_decimals(2)).on_hover_text("+1 = Left, -1 = Right").changed() {
-                                        st.kb_steer = false;
-                                        slider_changed = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Brake   ").small());
-                                    if ui.add(egui::Slider::new(&mut st.braking, 0.0..=1.0).max_decimals(2)).changed() {
-                                        st.kb_brake = false;
-                                        slider_changed = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Center Steer").clicked() {
-                                        st.steering = 0.0;
-                                        st.kb_steer = false;
-                                        slider_changed = true;
-                                    }
-                                    if ui.small_button("Release Pedals").on_hover_text("Release throttle and brake (X)").clicked() {
-                                        st.throttle = 0.0;
-                                        st.braking = 0.0;
-                                        st.kb_throttle = false;
-                                        st.kb_brake = false;
-                                        slider_changed = true;
-                                    }
-                                });
-                                if slider_changed {
-                                    st.last_sent = (st.manual, st.throttle, st.steering, st.braking);
-                                    cmds.push(RtCmd::SetVehicle {
-                                        index: *veh_idx,
-                                        manual: st.manual,
-                                        throttle: st.throttle,
-                                        steering: st.steering,
-                                        braking: st.braking,
-                                    });
-                                }
-                            });
-                        });
-                    }
-                    for c in cmds {
-                        self.send_cmd(c);
-                    }
-                    ui.add_space(4.0);
-                }
+                        }
 
-                ui.label(RichText::new("WASD / Arrows: Drive · Space: Brake · P: Pause · R: Reset").small().weak());
-                ui.add_space(8.0);
-                ui.separator();
-            }
-
-            // ---- Live Controls Section ----
-            if !controls.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    icons::show(ui, ic::SETTINGS, 15.0, theme::accent(ui.visuals().dark_mode));
-                    ui.label(RichText::new("Live Controls").strong());
-                });
-                if vehicles.is_empty() {
-                    ui.label(RichText::new("Use A/D or Left/Right to nudge the selected control.").small().weak());
-                }
-                ui.add_space(4.0);
-
-                for (ci, (ctrl_id, comp_name, label, unit, initial, is_switch)) in controls.iter().enumerate() {
-                    let mut cmd_to_send: Option<RtCmd> = None;
-                    if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if vehicles.is_empty() {
-                                    let active = self.active_control == ci;
-                                    if ui.selectable_label(active, RichText::new(format!("{comp_name}: {label}")).strong()).clicked() {
-                                        self.active_control = ci;
-                                    }
-                                } else {
-                                    ui.label(RichText::new(format!("{comp_name}: {label}")).strong());
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if *is_switch {
-                                        let on = cst.value >= 0.5;
-                                        let col = if on {
-                                            if ui.visuals().dark_mode { Color32::from_rgb(100, 215, 125) } else { Color32::from_rgb(20, 130, 50) }
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        };
-                                        ui.label(RichText::new(if on { "ON" } else { "OFF" }).monospace().small().strong().color(col));
-                                    } else {
-                                        ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
-                                    }
-                                });
-                            });
-                            if *is_switch {
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                    }
-                                    if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
-                                        cst.manual = false;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
-                                    }
-                                    ui.separator();
-                                    let is_on = cst.value >= 0.5;
-                                    if ui.selectable_label(!is_on, "OFF").clicked() {
-                                        cst.value = 0.0;
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 0.0 });
-                                    }
-                                    if ui.selectable_label(is_on, RichText::new("ON").strong()).clicked() {
-                                        cst.value = 1.0;
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                    }
-                                    if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
-                                        cst.manual = false;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
-                                    }
-                                    if ui.small_button("0").on_hover_text("Set to zero").clicked() {
-                                        cst.value = 0.0_f64.clamp(cst.min, cst.max);
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                    }
-                                    if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
-                                        cst.value = 1.0;
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
-                                    }
-                                    if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
-                                        cst.value = *initial;
-                                        cst.manual = true;
-                                        cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                    }
-                                    ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
-                                });
-                                if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
-                                    cst.manual = true;
-                                    cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
-                                }
-                                if cst.show_range {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("min").small().weak());
-                                        ui.add(egui::DragValue::new(&mut cst.min).speed(0.1));
-                                        ui.label(RichText::new("max").small().weak());
-                                        ui.add(egui::DragValue::new(&mut cst.max).speed(0.1));
-                                        if cst.max <= cst.min {
-                                            cst.max = cst.min + 1e-3;
+                        for (vi, (veh_idx, comp_id, comp_name, is_tracked)) in vehicles.iter().enumerate() {
+                            let mut cmds: Vec<RtCmd> = Vec::new();
+                            if let Some(st) = self.veh_inputs.get_mut(vi) {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(comp_name).strong());
+                                        if *is_tracked {
+                                            ui.label(RichText::new("(tracked)").small().weak());
                                         }
-                                        cst.value = cst.value.clamp(cst.min, cst.max);
                                     });
-                                }
-                            }
-                        });
-                    }
-                    if let Some(c) = cmd_to_send {
-                        self.send_cmd(c);
-                    }
-                    ui.add_space(4.0);
-                }
-                ui.add_space(6.0);
-                ui.separator();
-            }
 
-            // ---- Output Channels Selector ----
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                icons::show(ui, ic::CHART, 15.0, theme::accent(ui.visuals().dark_mode));
-                ui.label(RichText::new(format!("Output Channels ({})", self.selected_channels.len())).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    // [Manual Drive | Model Driver]
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.selectable_label(st.manual, "Manual Drive").clicked() && !st.manual {
+                                            st.manual = true;
+                                            cmds.push(RtCmd::SetVehicle {
+                                                index: *veh_idx,
+                                                manual: true,
+                                                throttle: st.throttle,
+                                                steering: st.steering,
+                                                braking: st.braking,
+                                            });
+                                        }
+                                        if ui.selectable_label(!st.manual, "Model Driver").clicked() && st.manual {
+                                            st.manual = false;
+                                            cmds.push(RtCmd::SetVehicle {
+                                                index: *veh_idx,
+                                                manual: false,
+                                                throttle: st.throttle,
+                                                steering: st.steering,
+                                                braking: st.braking,
+                                            });
+                                        }
+                                    });
+
+                                    // Drive mode [D] [N] [R] + camera follow
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Gear:").small().weak());
+                                        for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
+                                            if ui.selectable_label(st.drive_mode == mode, RichText::new(lbl).strong()).clicked() {
+                                                st.drive_mode = mode;
+                                                cmds.push(RtCmd::SetVehicleDriveMode { index: *veh_idx, mode });
+                                            }
+                                        }
+                                        ui.separator();
+                                        let following = self.view3d.follow && self.view3d.track == Some(*comp_id);
+                                        if ui.selectable_label(following, if following { "Follow" } else { "Free Orbit" }).on_hover_text("Toggle camera tracking on this vehicle").clicked() {
+                                            if following {
+                                                self.view3d.follow = false;
+                                            } else {
+                                                self.view3d.follow = true;
+                                                self.view3d.track = Some(*comp_id);
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.add_enabled_ui(st.manual, |ui| {
+                                        let mut slider_changed = false;
+                                        egui::Grid::new(("rt_veh_sliders", vi)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                                            ui.label(RichText::new("Throttle").small());
+                                            if ui.add(egui::Slider::new(&mut st.throttle, 0.0..=1.0).max_decimals(2)).changed() {
+                                                st.kb_throttle = false;
+                                                slider_changed = true;
+                                            }
+                                            ui.end_row();
+                                            ui.label(RichText::new("Steering").small());
+                                            if ui.add(egui::Slider::new(&mut st.steering, -1.0..=1.0).max_decimals(2)).on_hover_text("+1 = Left, -1 = Right").changed() {
+                                                st.kb_steer = false;
+                                                slider_changed = true;
+                                            }
+                                            ui.end_row();
+                                            ui.label(RichText::new("Brake").small());
+                                            if ui.add(egui::Slider::new(&mut st.braking, 0.0..=1.0).max_decimals(2)).changed() {
+                                                st.kb_brake = false;
+                                                slider_changed = true;
+                                            }
+                                            ui.end_row();
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.small_button("Center Steer").clicked() {
+                                                st.steering = 0.0;
+                                                st.kb_steer = false;
+                                                slider_changed = true;
+                                            }
+                                            if ui.small_button("Release Pedals").on_hover_text("Release throttle and brake (X)").clicked() {
+                                                st.throttle = 0.0;
+                                                st.braking = 0.0;
+                                                st.kb_throttle = false;
+                                                st.kb_brake = false;
+                                                slider_changed = true;
+                                            }
+                                        });
+                                        if slider_changed {
+                                            st.last_sent = (st.manual, st.throttle, st.steering, st.braking);
+                                            cmds.push(RtCmd::SetVehicle {
+                                                index: *veh_idx,
+                                                manual: st.manual,
+                                                throttle: st.throttle,
+                                                steering: st.steering,
+                                                braking: st.braking,
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                            for c in cmds {
+                                self.send_cmd(c);
+                            }
+                            ui.add_space(4.0);
+                        }
+
+                        ui.label(RichText::new("WASD / Arrows: Drive · Space: Brake · P: Pause · R: Reset").small().weak());
+                        if !controls.is_empty() {
+                            ui.add_space(8.0);
+                            ui.separator();
+                        }
+                    }
+
+                    // ---- Live Controls Section ----
+                    if !controls.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            icons::show(ui, ic::SETTINGS, 15.0, theme::accent(dark));
+                            ui.label(RichText::new("Live Controls").strong());
+                        });
+                        if vehicles.is_empty() {
+                            ui.label(RichText::new("Use A/D or Left/Right to nudge the selected control.").small().weak());
+                        }
+                        ui.add_space(4.0);
+
+                        for (ci, (ctrl_id, comp_name, label, unit, initial, is_switch)) in controls.iter().enumerate() {
+                            let mut cmd_to_send: Option<RtCmd> = None;
+                            if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if vehicles.is_empty() {
+                                            let active = self.active_control == ci;
+                                            if ui.selectable_label(active, RichText::new(format!("{comp_name}: {label}")).strong()).clicked() {
+                                                self.active_control = ci;
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(format!("{comp_name}: {label}")).strong());
+                                        }
+                                        if *is_switch {
+                                            let on = cst.value >= 0.5;
+                                            let col = if on { theme::success(dark) } else { ui.visuals().weak_text_color() };
+                                            ui.label(RichText::new(if on { "ON" } else { "OFF" }).monospace().small().strong().color(col));
+                                        } else {
+                                            ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
+                                        }
+                                    });
+                                    if *is_switch {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                            }
+                                            if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
+                                                cst.manual = false;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                            }
+                                            ui.separator();
+                                            let is_on = cst.value >= 0.5;
+                                            if ui.selectable_label(!is_on, "OFF").clicked() {
+                                                cst.value = 0.0;
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 0.0 });
+                                            }
+                                            if ui.selectable_label(is_on, RichText::new("ON").strong()).clicked() {
+                                                cst.value = 1.0;
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                            }
+                                            if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
+                                                cst.manual = false;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                            }
+                                            if ui.small_button("0").on_hover_text("Set to zero").clicked() {
+                                                cst.value = 0.0_f64.clamp(cst.min, cst.max);
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                            }
+                                            if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
+                                                cst.value = 1.0;
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                            }
+                                            if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
+                                                cst.value = *initial;
+                                                cst.manual = true;
+                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                            }
+                                            ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
+                                        });
+                                        if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
+                                            cst.manual = true;
+                                            cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                        }
+                                        if cst.show_range {
+                                            let step = ((cst.max - cst.min).abs() * 0.01).max(0.01);
+                                            if numfield::bounded_range_pair(ui, &mut cst.min, &mut cst.max, f64::NEG_INFINITY, f64::INFINITY, step) {
+                                                cst.value = cst.value.clamp(cst.min, cst.max);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(c) = cmd_to_send {
+                                self.send_cmd(c);
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+            }
+            RtLeftTab::Channels => {
+                // ---- Output Channels Selector ----
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, ic::CHART, 15.0, theme::accent(dark));
+                    ui.label(RichText::new(format!("Output Channels ({})", self.selected_channels.len())).strong());
                     if !self.selected_channels.is_empty() && ui.small_button("Clear").clicked() {
                         self.selected_channels.clear();
                     }
                 });
-            });
-            ui.add(egui::TextEdit::singleline(&mut self.channel_filter).hint_text("filter channels…").desired_width(f32::INFINITY));
-            ui.add_space(4.0);
+                let flt_pre = self.channel_filter.trim().to_lowercase();
+                let matched_ch = if flt_pre.is_empty() {
+                    channels.len()
+                } else {
+                    channels
+                        .iter()
+                        .filter(|(c, n, _)| c.to_lowercase().contains(&flt_pre) || n.to_lowercase().contains(&flt_pre))
+                        .count()
+                };
+                let badge = (!flt_pre.is_empty()).then(|| format!("{matched_ch}/{}", channels.len()));
+                viewkit::search_box(
+                    ui,
+                    ui.make_persistent_id("rt_ch_search"),
+                    &mut self.channel_filter,
+                    "Filter channels…",
+                    badge.as_deref(),
+                );
+                ui.add_space(4.0);
 
-            let flt = self.channel_filter.to_lowercase();
-            let mut by_comp: BTreeMap<&str, Vec<(usize, &str, &str)>> = BTreeMap::new();
-            for (idx, (comp, name, unit)) in channels.iter().enumerate() {
-                if !flt.is_empty() && !comp.to_lowercase().contains(&flt) && !name.to_lowercase().contains(&flt) {
-                    continue;
+                let flt = self.channel_filter.trim().to_lowercase();
+                let mut by_comp: BTreeMap<&str, Vec<(usize, &str, &str)>> = BTreeMap::new();
+                for (idx, (comp, name, unit)) in channels.iter().enumerate() {
+                    if !flt.is_empty() && !comp.to_lowercase().contains(&flt) && !name.to_lowercase().contains(&flt) {
+                        continue;
+                    }
+                    by_comp.entry(comp.as_str()).or_default().push((idx, name.as_str(), unit.as_str()));
                 }
-                by_comp.entry(comp.as_str()).or_default().push((idx, name.as_str(), unit.as_str()));
-            }
-            for list in by_comp.values_mut() {
-                list.sort_by(|a, b| a.1.cmp(b.1));
-            }
-            for (comp, list) in by_comp {
-                let any_sel = list.iter().any(|(idx, _, _)| self.selected_channels.contains(idx));
-                egui::CollapsingHeader::new(RichText::new(comp).strong())
-                    .id_salt(("rt_ch_grp", comp))
-                    .default_open(any_sel || !flt.is_empty())
-                    .show(ui, |ui| {
-                        for (idx, name, unit) in list {
-                            let mut checked = self.selected_channels.contains(&idx);
-                            let lbl = if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
-                            if ui.checkbox(&mut checked, lbl).changed() {
-                                if checked {
-                                    self.selected_channels.push(idx);
-                                } else {
-                                    self.selected_channels.retain(|x| *x != idx);
+                for list in by_comp.values_mut() {
+                    list.sort_by(|a, b| a.1.cmp(b.1));
+                }
+                egui::ScrollArea::vertical().id_salt("rt_left_channels_scroll").show(ui, |ui| {
+                    if by_comp.is_empty() {
+                        ui.label(RichText::new("No matching channels.").small().weak());
+                    }
+                    for (comp, list) in by_comp {
+                        let any_sel = list.iter().any(|(idx, _, _)| self.selected_channels.contains(idx));
+                        egui::CollapsingHeader::new(RichText::new(comp).strong())
+                            .id_salt(("rt_ch_grp", comp))
+                            .default_open(any_sel || !flt.is_empty())
+                            .show(ui, |ui| {
+                                for (idx, name, unit) in list {
+                                    let mut checked = self.selected_channels.contains(&idx);
+                                    let lbl = if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
+                                    if ui.checkbox(&mut checked, lbl).changed() {
+                                        if checked {
+                                            self.selected_channels.push(idx);
+                                        } else {
+                                            self.selected_channels.retain(|x| *x != idx);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    });
+                            });
+                    }
+                });
             }
-        });
+        }
     }
 
     /// Central workspace for pure non-mechanical models (electrical, thermal, gas, refrigeration,
@@ -1341,14 +1475,13 @@ impl RealtimeView {
                     ui.label(RichText::new(dom_lbl).strong().color(accent));
                     ui.separator();
                     ui.label(RichText::new(format!("dt = {dt_str} · pace = {speed_str}/s · {ctrl_str}")).monospace().small());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let tip = if n_ctrl > 0 {
-                            "A/D or ←/→: nudge control · P: pause · R: reset"
-                        } else {
-                            "P: pause · R: reset"
-                        };
-                        ui.label(RichText::new(tip).small().weak());
-                    });
+                    ui.separator();
+                    let tip = if n_ctrl > 0 {
+                        "A/D or ←/→: nudge control · P: pause · R: reset"
+                    } else {
+                        "P: pause · R: reset"
+                    };
+                    ui.label(RichText::new(tip).small().weak());
                 });
             });
         ui.add_space(6.0);
@@ -1384,6 +1517,10 @@ impl RealtimeView {
         }
         let multi_unit = unit_groups.len() > 1;
 
+        let dark = ui.visuals().dark_mode;
+        let interactive_plots = !self.is_running() || self.paused;
+        let mut reset_now = std::mem::take(&mut self.plot_reset);
+
         // Header bar
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Live Outputs").strong());
@@ -1393,54 +1530,66 @@ impl RealtimeView {
                 let sel = (self.window_s - w).abs() <= w * 0.05;
                 if ui.selectable_label(sel, fmt_span(w)).clicked() {
                     self.window_s = w;
+                    reset_now = true;
                 }
             }
-            if ui.small_button("Clear history").clicked() {
+            if ui.small_button("Clear History").clicked() {
                 self.history.clear();
             }
+            if interactive_plots
+                && ui.add(icons::button(ic::RESET, "Reset Zoom")).on_hover_text("Fit plot bounds to recorded history").clicked()
+            {
+                reset_now = true;
+            }
+            viewkit::legend_checkbox(ui);
             if expanded && multi_unit {
                 ui.separator();
-                ui.toggle_value(&mut self.split_by_unit, "Split by unit")
+                ui.toggle_value(&mut self.split_by_unit, "Split by Unit")
                     .on_hover_text("Plot channels with different physical units on separate stacked axes");
             }
             if !expanded {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
-                        self.show_plots = false;
-                    }
-                });
+                ui.separator();
+                if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
+                    self.show_plots = false;
+                }
             }
         });
 
-        // Live Numeric Readouts strip
+        // Live Numeric Readouts strip (height-capped ScrollArea so many channels never crush plots to 0 px)
         if !self.selected_channels.is_empty() {
             let latest = self.frame.as_ref().map(|f| f.sample.as_slice());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
-                    let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
-                    let col = viewkit::pal(trace_i);
-                    let val_txt = latest
-                        .and_then(|s| s.get(ch_idx).copied())
-                        .map(|v| fmt_unit(v, unit))
-                        .unwrap_or_else(|| "–".into());
-                    egui::Frame::new()
-                        .fill(ui.visuals().extreme_bg_color)
-                        .stroke(Stroke::new(1.0, col.gamma_multiply(0.35)))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(if expanded { 8 } else { 6 }, if expanded { 4 } else { 2 }))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.5, col);
-                                ui.label(RichText::new(format!("{comp}: {name}")).small().weak());
-                                let val_rt = RichText::new(val_txt).monospace().strong();
-                                ui.label(if expanded { val_rt } else { val_rt.small() });
-                            });
-                        });
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt(("rt_readout_chips", expanded))
+                .max_height(if expanded { 92.0 } else { 56.0 })
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+                            let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                            let col = viewkit::pal_for(trace_i, dark);
+                            let val_txt = latest
+                                .and_then(|s| s.get(ch_idx).copied())
+                                .map(|v| fmt_unit(v, unit))
+                                .unwrap_or_else(|| "–".into());
+                            egui::Frame::new()
+                                .fill(theme::card_fill(dark, false))
+                                .stroke(Stroke::new(1.0, col.gamma_multiply(0.45)))
+                                .corner_radius(CornerRadius::same(theme::R_SM))
+                                .inner_margin(egui::Margin::symmetric(if expanded { 8 } else { 6 }, if expanded { 4 } else { 2 }))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                        ui.painter().circle_filled(dot_r.center(), 3.5, col);
+                                        ui.label(RichText::new(format!("{comp}: {name}")).small().weak());
+                                        let val_rt = RichText::new(val_txt).monospace().strong();
+                                        ui.label(if expanded { val_rt } else { val_rt.small() });
+                                    });
+                                });
+                        }
+                    });
+                });
             ui.add_space(4.0);
         }
 
@@ -1463,79 +1612,99 @@ impl RealtimeView {
         }
 
         if self.selected_channels.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Select output channels on the left to plot them live.").weak());
-            });
+            viewkit::empty_state(
+                ui,
+                ic::CHART,
+                "No Channels Selected",
+                "Switch to the Channels tab on the left and check signals to plot them live.",
+            );
             return;
         }
 
         let t_now = self.frame.as_ref().map(|f| f.sim_time).unwrap_or(0.0);
         let t_lo = (t_now - self.window_s).max(0.0);
         let t_hi = t_lo + self.window_s;
-        let (t_scale, x_label) = time_axis_scale(self.window_s);
+        let (t_scale, x_unit) = time_axis_scale(self.window_s);
         let t_margin = 0.05 * self.window_s;
 
         if expanded && self.split_by_unit && multi_unit {
             let n_groups = unit_groups.len();
             let avail_h = ui.available_height();
-            let each_h = ((avail_h - (n_groups as f32) * 24.0) / n_groups as f32).max(110.0);
-            for (gi, (unit_lbl, traces)) in unit_groups.iter().enumerate() {
-                if !unit_lbl.is_empty() {
-                    ui.label(RichText::new(format!("[{unit_lbl}]")).small().weak().strong());
-                }
-                let mut plot = Plot::new(("rt_live_plot_grp", gi, unit_lbl.as_str()))
-                    .legend(Legend::default())
-                    .height(each_h)
-                    .allow_scroll(false)
-                    .allow_drag(false)
-                    .allow_zoom(false);
-                if gi + 1 == n_groups {
-                    plot = plot.x_axis_label(x_label);
-                }
-                plot.show(ui, |pu| {
-                    pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
-                    for &(trace_i, ch_idx) in traces {
-                        let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
-                        let label = if unit.is_empty() {
-                            format!("{comp}: {name}")
-                        } else {
-                            format!("{comp}: {name} [{unit}]")
-                        };
-                        let pts: Vec<[f64; 2]> = self
-                            .history
-                            .iter()
-                            .filter(|(t, _)| *t >= t_lo - t_margin)
-                            .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
-                            .collect();
-                        pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
+            let each_h = ((avail_h - (n_groups as f32) * 26.0) / n_groups as f32).max(140.0);
+            egui::ScrollArea::vertical().id_salt("rt_split_plots_scroll").show(ui, |ui| {
+                for (gi, (unit_lbl, traces)) in unit_groups.iter().enumerate() {
+                    let mut plot = viewkit::with_legend(
+                        ui,
+                        viewkit::plot(("rt_live_plot_grp", gi, unit_lbl.as_str())).height(each_h),
+                    )
+                    .allow_scroll(interactive_plots)
+                    .allow_drag(interactive_plots)
+                    .allow_zoom(interactive_plots);
+                    if reset_now {
+                        plot = plot.reset();
                     }
-                });
-            }
+                    let resp = plot.show(ui, |pu| {
+                        if !interactive_plots {
+                            pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
+                        }
+                        let mut hv = viewkit::Hover::begin(pu, None);
+                        for &(trace_i, ch_idx) in traces {
+                            let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                            let label = if unit.is_empty() {
+                                format!("{comp}: {name}")
+                            } else {
+                                format!("{comp}: {name} [{unit}]")
+                            };
+                            let pts: Vec<[f64; 2]> = self
+                                .history
+                                .iter()
+                                .filter(|(t, _)| interactive_plots || *t >= t_lo - t_margin)
+                                .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
+                                .collect();
+                            hv.line(pu, label, viewkit::pal_for(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
+                        }
+                        hv
+                    });
+                    resp.inner.paint(ui, &resp.transform, "t", x_unit);
+                    let x_ax = (gi + 1 == n_groups).then_some(("time", x_unit));
+                    let y_ax = (!unit_lbl.is_empty()).then_some((unit_lbl.as_str(), unit_lbl.as_str()));
+                    viewkit::axis_chips(ui, &resp.response, &resp.transform, x_ax, y_ax);
+                }
+            });
         } else {
-            Plot::new("rt_live_plot")
-                .legend(Legend::default())
-                .allow_scroll(false)
-                .allow_drag(false)
-                .allow_zoom(false)
-                .x_axis_label(x_label)
-                .show(ui, |pu| {
+            let h = ui.available_height().max(120.0);
+            let mut plot = viewkit::with_legend(ui, viewkit::plot("rt_live_plot").height(h))
+                .allow_scroll(interactive_plots)
+                .allow_drag(interactive_plots)
+                .allow_zoom(interactive_plots);
+            if reset_now {
+                plot = plot.reset();
+            }
+            let resp = plot.show(ui, |pu| {
+                if !interactive_plots {
                     pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
-                    for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
-                        let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
-                        let label = if unit.is_empty() {
-                            format!("{comp}: {name}")
-                        } else {
-                            format!("{comp}: {name} [{unit}]")
-                        };
-                        let pts: Vec<[f64; 2]> = self
-                            .history
-                            .iter()
-                            .filter(|(t, _)| *t >= t_lo - t_margin)
-                            .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
-                            .collect();
-                        pu.line(Line::new(label, PlotPoints::from(pts)).color(viewkit::pal(trace_i)).width(1.8));
-                    }
-                });
+                }
+                let mut hv = viewkit::Hover::begin(pu, None);
+                for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
+                    let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                    let label = if unit.is_empty() {
+                        format!("{comp}: {name}")
+                    } else {
+                        format!("{comp}: {name} [{unit}]")
+                    };
+                    let pts: Vec<[f64; 2]> = self
+                        .history
+                        .iter()
+                        .filter(|(t, _)| interactive_plots || *t >= t_lo - t_margin)
+                        .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
+                        .collect();
+                    hv.line(pu, label, viewkit::pal_for(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
+                }
+                hv
+            });
+            resp.inner.paint(ui, &resp.transform, "t", x_unit);
+            let single_u = unit_groups.first().filter(|_| unit_groups.len() == 1 && !unit_groups[0].0.is_empty()).map(|(u, _)| (u.as_str(), u.as_str()));
+            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("time", x_unit)), single_u);
         }
     }
 
@@ -1555,11 +1724,11 @@ impl RealtimeView {
         // Compact 3D viewport toolbar
         let has_live_m3d = omp::mag::viz::has_mag3d_frames(&self.live_mag_3d);
         let has_live_mag_ov = super::mag3d::MagOverlay3d::has_data(self.live_mag.as_ref(), self.live_mag_3d.as_ref());
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.view3d.show_ground, "ground");
-            ui.checkbox(&mut self.view3d.show_names, "labels");
-            ui.checkbox(&mut self.view3d.show_axes, "axes");
-            ui.checkbox(&mut self.view3d.show_glyphs, "glyphs");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.view3d.show_ground, "Ground");
+            ui.checkbox(&mut self.view3d.show_names, "Labels");
+            ui.checkbox(&mut self.view3d.show_axes, "Axes");
+            ui.checkbox(&mut self.view3d.show_glyphs, "Glyphs");
             if has_live_m3d || has_live_mag_ov {
                 ui.menu_button("Magnetics", |ui| {
                     self.mag3d_overlay.tree_with_3d(
@@ -1646,8 +1815,12 @@ impl RealtimeView {
         if self.show_hud && !frame.vehicles.is_empty() {
             let vi = self.active_vehicle.min(frame.vehicles.len() - 1);
             let telem = &frame.vehicles[vi];
-            let drive_mode = self.veh_inputs.get(vi).map(|s| s.drive_mode).unwrap_or(0);
-            paint_vehicle_hud(ui, vp_rect, telem, drive_mode);
+            let (drive_mode, peak_rpm) = self
+                .veh_inputs
+                .get(vi)
+                .map(|s| (s.drive_mode, s.peak_rpm))
+                .unwrap_or((0, 0.0));
+            paint_vehicle_hud(ui, vp_rect, telem, drive_mode, peak_rpm);
         } else if self.show_hud && let Some(mt) = &frame.mag_telemetry {
             paint_mag_hud(ui, vp_rect, mt, dark);
         }
@@ -1720,47 +1893,29 @@ fn fmt_speed(sp: f64) -> String {
 /// Formats a simulated time span (window duration, dt, or speed rate) with engineering time units.
 fn fmt_span(secs: f64) -> String {
     let a = secs.abs();
-    if a == 0.0 {
-        "0 s".into()
-    } else if a < 1e-9 {
-        fmt_compact_unit(secs * 1e12, "ps")
-    } else if a < 1e-6 {
-        fmt_compact_unit(secs * 1e9, "ns")
-    } else if a < 1e-3 {
-        fmt_compact_unit(secs * 1e6, "µs")
-    } else if a < 1.0 {
-        fmt_compact_unit(secs * 1e3, "ms")
-    } else if a >= 7200.0 {
+    if a >= 7200.0 {
         fmt_compact_unit(secs / 3600.0, "h")
     } else if a >= 300.0 {
         fmt_compact_unit(secs / 60.0, "min")
+    } else if a > 0.0 && a < 1e-9 {
+        fmt_compact_unit(secs * 1e12, "ps")
     } else {
-        fmt_compact_unit(secs, "s")
+        viewkit::fmt_time(secs)
     }
 }
 
 fn fmt_compact_unit(v: f64, unit: &str) -> String {
-    if (v - v.round()).abs() < 1e-3 && v.abs() >= 1.0 {
-        format!("{} {unit}", v.round() as i64)
-    } else if v.abs() >= 10.0 {
-        format!("{v:.1} {unit}")
-    } else {
-        format!("{v:.2} {unit}")
-    }
+    format!("{} {unit}", fmt2(v))
 }
 
 /// Formats the live simulation clock `t` at a resolution appropriate for `dt`.
 fn fmt_sim_time(t: f64, dt: f64) -> String {
-    if dt < 1e-9 {
-        format!("{:.2} ns", t * 1e9)
-    } else if dt < 1e-6 {
-        format!("{:.2} µs", t * 1e6)
-    } else if dt < 1e-4 && t < 1.0 {
-        format!("{:.2} ms", t * 1e3)
-    } else if t >= 3600.0 {
+    if t >= 3600.0 {
         let h = (t / 3600.0).floor() as i64;
         let m = ((t % 3600.0) / 60.0).floor() as i64;
         format!("{h}h {m:02}m")
+    } else if dt < 1e-4 && t.abs() < 1.0 {
+        viewkit::fmt_time(t)
     } else if dt < 1e-3 {
         format!("{t:.3} s")
     } else {
@@ -1768,20 +1923,20 @@ fn fmt_sim_time(t: f64, dt: f64) -> String {
     }
 }
 
-/// Returns `(scale, x_axis_label)` for rolling plots covering `window_s` simulated seconds.
+/// Returns `(scale, x_axis_unit)` for rolling plots covering `window_s` simulated seconds.
 fn time_axis_scale(window_s: f64) -> (f64, &'static str) {
     if window_s < 1e-6 {
-        (1e9, "t [ns]")
+        (1e9, "ns")
     } else if window_s < 1e-3 {
-        (1e6, "t [µs]")
+        (1e6, "µs")
     } else if window_s < 1.0 {
-        (1e3, "t [ms]")
+        (1e3, "ms")
     } else if window_s >= 7200.0 {
-        (1.0 / 3600.0, "t [h]")
+        (1.0 / 3600.0, "h")
     } else if window_s >= 300.0 {
-        (1.0 / 60.0, "t [min]")
+        (1.0 / 60.0, "min")
     } else {
-        (1.0, "t [s]")
+        (1.0, "s")
     }
 }
 
@@ -1913,33 +2068,29 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
 }
 
 /// Paints a translucent game-style vehicle telemetry HUD onto the 3D viewport.
-fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode: i32) {
-    if rect.width() < 260.0 || rect.height() < 150.0 {
+fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode: i32, peak_rpm: f64) {
+    if rect.width() < 240.0 || rect.height() < 150.0 {
         return;
     }
     let dark = ui.visuals().dark_mode;
     let painter = ui.painter_at(rect);
-    let bg = if dark { Color32::from_rgba_unmultiplied(20, 20, 20, 210) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 225) };
-    let border = if dark { Color32::from_rgba_unmultiplied(90, 105, 125, 130) } else { Color32::from_rgba_unmultiplied(150, 160, 175, 160) };
-    let tc = if dark { Color32::from_gray(240) } else { Color32::from_gray(25) };
-    let weak = if dark { Color32::from_gray(165) } else { Color32::from_gray(95) };
-    let bar_bg = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 28) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 25) };
+    let bg = theme::scrim_fill(dark);
+    let border = theme::popover_stroke(dark);
+    let tc = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let bar_bg = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 28) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 22) };
 
     let pad = 12.0;
+    let compact = rect.width() < 420.0;
 
     // ---- Bottom-left: Speed, Gear, RPM bar, G-forces ----
-    let card_w = 210.0;
-    let card_h = 104.0;
+    let card_w = (224.0_f32).min(rect.width() - 2.0 * pad);
+    let card_h = 108.0;
     let bl = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.bottom() - card_h - pad), Vec2::new(card_w, card_h));
-    painter.rect_filled(bl, CornerRadius::same(8), bg);
-    painter.rect_stroke(bl, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_filled(bl, CornerRadius::same(theme::R_MD), bg);
+    painter.rect_stroke(bl, CornerRadius::same(theme::R_MD), Stroke::new(1.0, border), StrokeKind::Inside);
 
-    let kmh = t.speed_mps.abs() * 3.6;
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 8.0), Align2::LEFT_TOP, format!("{kmh:5.1}"), FontId::monospace(26.0), tc);
-    painter.text(Pos2::new(bl.left() + 94.0, bl.top() + 19.0), Align2::LEFT_TOP, "km/h", FontId::proportional(12.0), weak);
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 38.0), Align2::LEFT_TOP, format!("{} m/s", fmt2(t.speed_mps)), FontId::monospace(11.0), weak);
-
-    // Gear badge
+    // Gear badge (placed first so speed + "km/h" never collide with it)
     let gear_str = match drive_mode {
         1 => "N".to_string(),
         2 => "R".to_string(),
@@ -1949,84 +2100,113 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     };
     let gear_rect = Rect::from_min_size(Pos2::new(bl.right() - 46.0, bl.top() + 10.0), Vec2::new(34.0, 30.0));
     let gear_col = if drive_mode == 2 || t.gear < 0 {
-        Color32::from_rgb(230, 120, 60)
+        theme::warn(dark)
     } else if drive_mode == 1 {
         weak
     } else {
         theme::accent(dark)
     };
-    painter.rect_filled(gear_rect, CornerRadius::same(5), gear_col.gamma_multiply(0.22));
-    painter.rect_stroke(gear_rect, CornerRadius::same(5), Stroke::new(1.2, gear_col), StrokeKind::Inside);
+    painter.rect_filled(gear_rect, CornerRadius::same(theme::R_SM), gear_col.gamma_multiply(0.22));
+    painter.rect_stroke(gear_rect, CornerRadius::same(theme::R_SM), Stroke::new(1.2, gear_col), StrokeKind::Inside);
     painter.text(gear_rect.center(), Align2::CENTER_CENTER, gear_str, FontId::monospace(15.0), gear_col);
 
-    // RPM bar
-    let rpm_frac = (t.engine_rpm.max(0.0) / 7000.0).clamp(0.0, 1.0) as f32;
-    let rpm_bar = Rect::from_min_size(Pos2::new(bl.left() + 12.0, bl.top() + 58.0), Vec2::new(card_w - 24.0, 10.0));
-    painter.rect_filled(rpm_bar, CornerRadius::same(3), bar_bg);
-    let rpm_col = if rpm_frac > 0.8 {
-        Color32::from_rgb(235, 75, 65)
-    } else if rpm_frac > 0.6 {
-        Color32::from_rgb(235, 175, 60)
+    // Speed readout measured dynamically so >= 1000 km/h never collides with "km/h" or gear badge
+    let kmh = t.speed_mps.abs() * 3.6;
+    let spd_txt = if kmh >= 1000.0 { format!("{kmh:.0}") } else { format!("{kmh:.1}") };
+    let spd_font = if kmh >= 1000.0 { FontId::monospace(21.0) } else { FontId::monospace(24.0) };
+    let g_spd = painter.layout_no_wrap(spd_txt, spd_font, tc);
+    let spd_pos = Pos2::new(bl.left() + 12.0, bl.top() + 9.0);
+    let kmh_x = (spd_pos.x + g_spd.size().x + 5.0).min(gear_rect.left() - 36.0);
+    painter.galley(spd_pos, g_spd, tc);
+    painter.text(Pos2::new(kmh_x, bl.top() + 18.0), Align2::LEFT_TOP, "km/h", FontId::proportional(theme::FONT_MIN), weak);
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 38.0), Align2::LEFT_TOP, format!("{} m/s", fmt2(t.speed_mps)), FontId::monospace(theme::FONT_MIN), weak);
+
+    // Dynamic RPM redline derived from observed peak engine speed (adapts to diesel, petrol, or EV)
+    let cur_rpm = t.engine_rpm.max(0.0);
+    let max_obs = peak_rpm.max(cur_rpm);
+    let rpm_redline = if max_obs > 100.0 {
+        ((max_obs * 1.15) / 1000.0).ceil() * 1000.0
     } else {
-        Color32::from_rgb(80, 175, 240)
+        6000.0
+    }
+    .max(3000.0);
+    let rpm_frac = (cur_rpm / rpm_redline).clamp(0.0, 1.0) as f32;
+    let rpm_bar = Rect::from_min_size(Pos2::new(bl.left() + 12.0, bl.top() + 56.0), Vec2::new(card_w - 24.0, 10.0));
+    painter.rect_filled(rpm_bar, CornerRadius::same(3), bar_bg);
+    let rpm_col = if rpm_frac > 0.85 {
+        theme::error(dark)
+    } else if rpm_frac > 0.65 {
+        theme::warn(dark)
+    } else {
+        theme::accent(dark)
     };
     painter.rect_filled(Rect::from_min_size(rpm_bar.min, Vec2::new(rpm_bar.width() * rpm_frac, rpm_bar.height())), CornerRadius::same(3), rpm_col);
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 72.0), Align2::LEFT_TOP, format!("{:.0} rpm", t.engine_rpm.max(0.0)), FontId::monospace(11.0), tc);
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 70.0), Align2::LEFT_TOP, format!("{cur_rpm:.0} rpm"), FontId::monospace(theme::FONT_MIN), tc);
     painter.text(
-        Pos2::new(bl.right() - 12.0, bl.top() + 72.0),
+        Pos2::new(bl.right() - 12.0, bl.top() + 70.0),
         Align2::RIGHT_TOP,
-        format!("{:.2}g / {:.2}g", t.a_long / 9.81, t.a_lat / 9.81),
-        FontId::monospace(10.5),
+        format!("{}g / {}g", fmt2(t.a_long / 9.81), fmt2(t.a_lat / 9.81)),
+        FontId::monospace(theme::FONT_MIN),
         weak,
     );
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 87.0), Align2::LEFT_TOP, format!("{} N·m", fmt2(t.engine_torque)), FontId::monospace(10.5), weak);
+    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 87.0), Align2::LEFT_TOP, format!("{} N·m", fmt2(t.engine_torque)), FontId::monospace(theme::FONT_MIN), weak);
 
-    // ---- Bottom-right: Pedals (Throttle / Brake) & Steering bar ----
-    let br_w = 176.0;
-    let br_h = 84.0;
-    let br = Rect::from_min_size(Pos2::new(rect.right() - br_w - pad, rect.bottom() - br_h - pad), Vec2::new(br_w, br_h));
-    painter.rect_filled(br, CornerRadius::same(8), bg);
-    painter.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+    // ---- Pedals (Throttle / Brake) & Steering bar ----
+    // Stack above the speed card when viewport is narrower than 420 px so the two cards never overlap.
+    let br_w = 186.0;
+    let br_h = 88.0;
+    let br_opt = if compact {
+        let stacked_top = bl.top() - br_h - 8.0;
+        (stacked_top >= rect.top() + pad).then(|| Rect::from_min_size(Pos2::new(bl.left(), stacked_top), Vec2::new(card_w, br_h)))
+    } else {
+        Some(Rect::from_min_size(Pos2::new(rect.right() - br_w - pad, rect.bottom() - br_h - pad), Vec2::new(br_w, br_h)))
+    };
 
-    let bar_h = 46.0;
-    let bar_y = br.top() + 10.0;
-    // Throttle vertical bar (green)
-    let thr_r = Rect::from_min_size(Pos2::new(br.left() + 16.0, bar_y), Vec2::new(16.0, bar_h));
-    let thr_f = t.throttle.clamp(0.0, 1.0) as f32;
-    painter.rect_filled(thr_r, CornerRadius::same(3), bar_bg);
-    painter.rect_filled(Rect::from_min_max(Pos2::new(thr_r.left(), thr_r.bottom() - bar_h * thr_f), thr_r.max), CornerRadius::same(3), Color32::from_rgb(75, 200, 110));
-    painter.text(Pos2::new(thr_r.center().x, thr_r.bottom() + 4.0), Align2::CENTER_TOP, "THR", FontId::monospace(9.5), weak);
+    if let Some(br) = br_opt {
+        painter.rect_filled(br, CornerRadius::same(theme::R_MD), bg);
+        painter.rect_stroke(br, CornerRadius::same(theme::R_MD), Stroke::new(1.0, border), StrokeKind::Inside);
 
-    // Brake vertical bar (red)
-    let brk_r = Rect::from_min_size(Pos2::new(br.left() + 44.0, bar_y), Vec2::new(16.0, bar_h));
-    let brk_f = t.braking.clamp(0.0, 1.0) as f32;
-    painter.rect_filled(brk_r, CornerRadius::same(3), bar_bg);
-    painter.rect_filled(Rect::from_min_max(Pos2::new(brk_r.left(), brk_r.bottom() - bar_h * brk_f), brk_r.max), CornerRadius::same(3), Color32::from_rgb(235, 80, 70));
-    painter.text(Pos2::new(brk_r.center().x, brk_r.bottom() + 4.0), Align2::CENTER_TOP, "BRK", FontId::monospace(9.5), weak);
+        let bar_h = 46.0;
+        let bar_y = br.top() + 10.0;
+        // Throttle vertical bar
+        let thr_r = Rect::from_min_size(Pos2::new(br.left() + 16.0, bar_y), Vec2::new(16.0, bar_h));
+        let thr_f = t.throttle.clamp(0.0, 1.0) as f32;
+        painter.rect_filled(thr_r, CornerRadius::same(3), bar_bg);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(thr_r.left(), thr_r.bottom() - bar_h * thr_f), thr_r.max), CornerRadius::same(3), theme::success(dark));
+        painter.text(Pos2::new(thr_r.center().x, thr_r.bottom() + 4.0), Align2::CENTER_TOP, "THR", FontId::monospace(theme::FONT_MIN), weak);
 
-    // Steering horizontal bar (+1 = left, -1 = right)
-    let st_r = Rect::from_min_size(Pos2::new(br.left() + 74.0, bar_y + 18.0), Vec2::new(88.0, 10.0));
-    painter.rect_filled(st_r, CornerRadius::same(3), bar_bg);
-    let mid_x = st_r.center().x;
-    let st_val = t.steering.clamp(-1.0, 1.0) as f32;
-    // +1 left -> moves left of center; -1 right -> moves right of center
-    let ind_x = mid_x - st_val * (st_r.width() * 0.5);
-    let fill_r = Rect::from_min_max(Pos2::new(mid_x.min(ind_x), st_r.top()), Pos2::new(mid_x.max(ind_x), st_r.bottom()));
-    painter.rect_filled(fill_r, CornerRadius::same(2), theme::accent(dark));
-    painter.line_segment([Pos2::new(mid_x, st_r.top() - 2.0), Pos2::new(mid_x, st_r.bottom() + 2.0)], Stroke::new(1.2, weak));
-    painter.text(Pos2::new(st_r.left(), st_r.top() - 4.0), Align2::LEFT_BOTTOM, "L", FontId::monospace(9.5), weak);
-    painter.text(Pos2::new(st_r.right(), st_r.top() - 4.0), Align2::RIGHT_BOTTOM, "R", FontId::monospace(9.5), weak);
-    painter.text(Pos2::new(mid_x, st_r.bottom() + 6.0), Align2::CENTER_TOP, format!("STEER {:+.2}", t.steering), FontId::monospace(9.5), weak);
+        // Brake vertical bar
+        let brk_r = Rect::from_min_size(Pos2::new(br.left() + 46.0, bar_y), Vec2::new(16.0, bar_h));
+        let brk_f = t.braking.clamp(0.0, 1.0) as f32;
+        painter.rect_filled(brk_r, CornerRadius::same(3), bar_bg);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(brk_r.left(), brk_r.bottom() - bar_h * brk_f), brk_r.max), CornerRadius::same(3), theme::error(dark));
+        painter.text(Pos2::new(brk_r.center().x, brk_r.bottom() + 4.0), Align2::CENTER_TOP, "BRK", FontId::monospace(theme::FONT_MIN), weak);
 
-    // ---- Bottom-center: compact keybind legend pill ----
-    if rect.width() >= 660.0 {
-        let legend = "WASD / Arrows: Drive  •  Space: Brake  •  X: Release  •  P: Pause  •  R: Reset";
-        let g = painter.layout_no_wrap(legend.to_string(), FontId::proportional(11.0), weak);
-        let pill = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - pad - 12.0), g.size() + Vec2::new(18.0, 8.0));
-        if pill.left() > bl.right() + 8.0 && pill.right() < br.left() - 8.0 {
-            painter.rect_filled(pill, CornerRadius::same(10), bg);
-            painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
-            painter.galley(pill.center() - g.size() * 0.5, g, weak);
+        // Steering horizontal bar (+1 = left, -1 = right)
+        let st_left = br.left() + 76.0;
+        let st_w = (br.right() - 12.0 - st_left).max(60.0);
+        let st_r = Rect::from_min_size(Pos2::new(st_left, bar_y + 18.0), Vec2::new(st_w, 10.0));
+        painter.rect_filled(st_r, CornerRadius::same(3), bar_bg);
+        let mid_x = st_r.center().x;
+        let st_val = t.steering.clamp(-1.0, 1.0) as f32;
+        let ind_x = mid_x - st_val * (st_r.width() * 0.5);
+        let fill_r = Rect::from_min_max(Pos2::new(mid_x.min(ind_x), st_r.top()), Pos2::new(mid_x.max(ind_x), st_r.bottom()));
+        painter.rect_filled(fill_r, CornerRadius::same(2), theme::accent(dark));
+        painter.line_segment([Pos2::new(mid_x, st_r.top() - 2.0), Pos2::new(mid_x, st_r.bottom() + 2.0)], Stroke::new(1.2, weak));
+        painter.text(Pos2::new(st_r.left(), st_r.top() - 3.0), Align2::LEFT_BOTTOM, "L", FontId::monospace(theme::FONT_MIN), weak);
+        painter.text(Pos2::new(st_r.right(), st_r.top() - 3.0), Align2::RIGHT_BOTTOM, "R", FontId::monospace(theme::FONT_MIN), weak);
+        painter.text(Pos2::new(mid_x, st_r.bottom() + 5.0), Align2::CENTER_TOP, format!("STEER {:+.2}", t.steering), FontId::monospace(theme::FONT_MIN), weak);
+
+        // ---- Bottom-center: compact keybind legend pill ----
+        if !compact && rect.width() >= 660.0 {
+            let legend = "WASD / Arrows: Drive  •  Space: Brake  •  X: Release  •  P: Pause  •  R: Reset";
+            let g = painter.layout_no_wrap(legend.to_string(), FontId::proportional(theme::FONT_MIN), weak);
+            let pill = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - pad - 12.0), g.size() + Vec2::new(18.0, 8.0));
+            if pill.left() > bl.right() + 8.0 && pill.right() < br.left() - 8.0 {
+                painter.rect_filled(pill, CornerRadius::same(10), bg);
+                painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
+                painter.galley(pill.center() - g.size() * 0.5, g, weak);
+            }
         }
     }
 }
@@ -2036,14 +2216,10 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
         return;
     }
     let painter = ui.painter().with_clip_rect(rect);
-    let bg = if dark {
-        Color32::from_rgba_unmultiplied(21, 21, 21, 210)
-    } else {
-        Color32::from_rgba_unmultiplied(248, 250, 254, 222)
-    };
-    let border = if dark { Color32::from_rgba_unmultiplied(90, 150, 220, 120) } else { Color32::from_rgba_unmultiplied(60, 110, 175, 130) };
-    let text = if dark { Color32::from_gray(236) } else { Color32::from_gray(26) };
-    let weak = if dark { Color32::from_gray(160) } else { Color32::from_gray(95) };
+    let bg = theme::scrim_fill(dark);
+    let border = theme::popover_stroke(dark);
+    let text = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
     let accent = theme::accent(dark);
 
     let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
@@ -2058,21 +2234,21 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
         lines.push(("EM Force/Torque", fmt2(mt.max_em_force_or_torque)));
     }
     let pad = 12.0;
-    let w = 188.0;
-    let h = 24.0 + lines.len() as f32 * 16.0 + 6.0;
+    let w = 196.0;
+    let h = 26.0 + lines.len() as f32 * 17.0 + 6.0;
     let box_r = Rect::from_min_size(Pos2::new(rect.left() + pad, rect.bottom() - pad - h), Vec2::new(w, h));
-    painter.rect_filled(box_r, CornerRadius::same(8), bg);
-    painter.rect_stroke(box_r, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_filled(box_r, CornerRadius::same(theme::R_MD), bg);
+    painter.rect_stroke(box_r, CornerRadius::same(theme::R_MD), Stroke::new(1.0, border), StrokeKind::Inside);
     painter.text(
         Pos2::new(box_r.left() + 10.0, box_r.top() + 7.0),
         Align2::LEFT_TOP,
         "MAGNETICS LIVE",
-        FontId::proportional(10.0),
+        FontId::proportional(theme::FONT_MIN),
         accent,
     );
     for (i, (k, v)) in lines.iter().enumerate() {
-        let y = box_r.top() + 24.0 + i as f32 * 16.0;
-        painter.text(Pos2::new(box_r.left() + 10.0, y), Align2::LEFT_TOP, *k, FontId::proportional(11.0), weak);
+        let y = box_r.top() + 25.0 + i as f32 * 17.0;
+        painter.text(Pos2::new(box_r.left() + 10.0, y), Align2::LEFT_TOP, *k, FontId::proportional(theme::FONT_MIN), weak);
         painter.text(Pos2::new(box_r.right() - 10.0, y), Align2::RIGHT_TOP, v, FontId::monospace(11.5), text);
     }
 }

@@ -15,7 +15,9 @@
 //!   colored by their response amplitude, and the panel shows Bode and Nyquist plots (amplitude and phase
 //!   of the channels, optionally as a transfer function against a reference quantity).
 
-use super::viewkit::{self, along, arrow, fmt2, fmt_unit, legend, mix, poly_dist, poly_len, rot, theme, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace, UnitSel};
+use super::icons;
+use super::theme;
+use super::viewkit::{self, along, arrow, fmt2, fmt_unit, legend, mix, poly_dist, poly_len, rot, tip, Cam, FreqCurve, QSel, Qty, StatRow, Trace, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::mechviz::glyph::{self, Glyph, GlyphKind, Side, Tone};
 use omp::mechviz::teeth;
@@ -166,7 +168,12 @@ impl MechView {
         ui.checkbox(&mut self.panel, "plots of the checked quantities");
         ui.checkbox(&mut self.detail, "drivetrain detail").on_hover_text("Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
         ui.separator();
-        ui.label(RichText::new("Components").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Components").strong());
+            if !self.qs.is_empty() && ui.small_button("Clear").on_hover_text("Uncheck all plotted quantities").clicked() {
+                self.qs.clear_all();
+            }
+        });
         let freq = r.kind == omp::model::StudyKind::Frequency && freqs(r, m).is_some();
         if let Some(ci) = self.sel.filter(|c| *c < m.layout.comps.len()) {
             self.qs.ensure_defaults(ci, &qtys(r, m, ci, freq));
@@ -194,7 +201,12 @@ impl MechView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(mv) = &r.mech else { return };
         if !has_data(r) {
-            ui.label(RichText::new("No mechanical states were stored for this run.").weak());
+            viewkit::empty_state(
+                ui,
+                icons::ui::PHYS_MECHANICS,
+                "No mechanical states stored",
+                "Run a mechanical simulation with bodies, shafts, springs, gears, or joints to inspect the schematic and power flow.",
+            );
             return;
         }
         self.ensure_cache(case, r, mv);
@@ -212,27 +224,32 @@ impl MechView {
         let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = theme(dark);
+        let (bg, tc, wall) = viewkit::theme(dark);
         painter.rect_filled(rect, 0.0, bg);
-        self.cam.handle(ui, &resp, lay.lo, lay.hi, if kf.is_some() { 65.0 } else { 20.0 });
+        self.cam.handle(ui, &resp, lay.lo, lay.hi, if kf.is_some() { 110.0 } else { 20.0 });
         let (zoom, pan, origin) = (self.cam.zoom, self.cam.pan, rect.min);
         let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
         let painter = painter.with_clip_rect(rect);
         let pointer = resp.hover_pos();
-        let small = FontId::proportional((9.5 * zoom.sqrt()).clamp(8.0, 12.0));
-        let font = FontId::proportional((11.0 * zoom.sqrt()).clamp(9.0, 14.0));
+        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+        let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 15.0));
         let mut tips: Vec<(f32, String)> = vec![];
         let flow = mv.flow.get(k).cloned().unwrap_or_default();
         let power = mv.power.get(k).cloned().unwrap_or_default();
         let ui_ctx = ui.ctx().clone();
         let p_sel = UnitSel::get(&ui_ctx, "W");
+        let shaft_col = theme::warn(dark);
+        let frame_col = theme::accent(dark);
+        let deliver_col = theme::error(dark);
+        let absorb_col = theme::accent(dark);
+        let sel_col = theme::iface_active(dark);
 
         // ------------------------------------------------------------ connections with power flow
         for (li, l) in lay.links.iter().enumerate() {
             let pts: Vec<Pos2> = l.pts.iter().map(|p| to(*p)).collect();
             let p = flow.get(li).copied().unwrap_or(0.0);
             let a = (p.abs() / cache.p_max).sqrt().min(1.0);
-            let base = if l.shaft { Color32::from_rgb(255, 170, 60) } else { Color32::from_rgb(120, 150, 200) };
+            let base = if l.shaft { shaft_col } else { frame_col };
             let (wd, col) = if self.flows && a > 0.02 { ((1.6 + 7.0 * a) * zoom.sqrt().min(1.6), mix(wall, base, 0.35 + 0.65 * a)) } else { ((1.4 * zoom.sqrt()).max(1.0), wall.gamma_multiply(0.55)) };
             painter.add(Shape::line(pts.clone(), Stroke::new(wd, col)));
             if self.flows && a > 0.02 && pts.len() >= 2 {
@@ -271,12 +288,12 @@ impl MechView {
             let c = to(g.pos);
             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
             if self.sel == Some(ci) {
-                painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, Color32::from_rgb(255, 210, 60)), StrokeKind::Outside);
+                painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.8, sel_col), StrokeKind::Outside);
             }
             // frequency response: ring colored by the amplitude of the checked quantities at this frequency
             if let Some(f) = kf
                 && let Some(a) = self.response_level(r, g, ci, f) {
-                    painter.rect_stroke(box_.expand(5.0), CornerRadius::same(8), Stroke::new(2.0 + 4.0 * a, mix(Color32::from_rgb(70, 130, 240), Color32::from_rgb(240, 70, 50), a)), StrokeKind::Outside);
+                    painter.rect_stroke(box_.expand(5.0), CornerRadius::same(8), Stroke::new(2.0 + 4.0 * a, mix(theme::accent(dark), theme::error(dark), a)), StrokeKind::Outside);
                 }
             if let Some(p) = pointer
                 && box_.contains(p) {
@@ -285,11 +302,11 @@ impl MechView {
                         hit = Some((ci, d));
                     }
                 }
-            // power badge: delivering (red, up) or absorbing (blue) as a dot growing with √|P|
+            // power badge: delivering (red) or absorbing (blue) as a dot growing with √|P|
             let pw = power.get(ci).copied().unwrap_or(0.0);
             let a = (pw.abs() / cache.p_max).sqrt().min(1.0);
             if self.flows && a > 0.03 && g.role != "ground" {
-                let col = if pw < 0.0 { Color32::from_rgb(240, 110, 80) } else { Color32::from_rgb(90, 150, 240) };
+                let col = if pw < 0.0 { deliver_col } else { absorb_col };
                 painter.circle_filled(box_.right_top() + Vec2::new(-4.0, 4.0), (3.0 + 5.0 * a) * zoom.sqrt(), col.gamma_multiply(0.9));
             }
             if self.labels {
@@ -300,7 +317,7 @@ impl MechView {
                 let gl = painter.layout_no_wrap(t, small.clone(), tc);
                 let pos = Pos2::new(c.x, box_.top() - 2.0);
                 let rr = Align2::CENTER_BOTTOM.anchor_size(pos, gl.size());
-                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(27, 27, 27, 205) } else { Color32::from_rgba_unmultiplied(246, 247, 249, 205) });
+                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), theme::scrim_fill(dark));
                 painter.galley(rr.min, gl, tc);
             }
         }
@@ -359,16 +376,46 @@ impl MechView {
             (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name),
             _ => format!("{} · t = {}", r.case_name, r.time.get(k).copied().map(viewkit::fmt_time).unwrap_or_default()),
         };
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
-        if kf.is_some() {
-            legend(&painter, rect, "norm. |resp|", 0.0, 1.0, tc, &|a| mix(Color32::from_rgb(70, 130, 240), Color32::from_rgb(240, 70, 50), a));
+        // Clamp title away from top-right response colorbar when present
+        let title_pos = rect.left_top() + Vec2::new(10.0, 8.0);
+        let right_reserve = if kf.is_some() { 132.0 } else { 16.0 };
+        let max_tw = (rect.width() - right_reserve - 14.0).max(60.0);
+        let title_font = FontId::proportional(13.0);
+        let mut title_g = painter.layout_no_wrap(title.clone(), title_font.clone(), tc);
+        if title_g.size().x > max_tw {
+            let mut short = title;
+            while !short.is_empty() {
+                short.pop();
+                let cand = painter.layout_no_wrap(format!("{short}…"), title_font.clone(), tc);
+                if cand.size().x <= max_tw || short.len() <= 6 {
+                    title_g = cand;
+                    break;
+                }
+            }
         }
-        // legend of the power marks
-        let ly = rect.bottom() - 40.0;
-        painter.circle_filled(Pos2::new(rect.left() + 18.0, ly), 5.0, Color32::from_rgb(240, 110, 80));
-        painter.text(Pos2::new(rect.left() + 28.0, ly), Align2::LEFT_CENTER, "delivers power (source)", FontId::proportional(11.0), tc);
-        painter.circle_filled(Pos2::new(rect.left() + 18.0, ly + 16.0), 5.0, Color32::from_rgb(90, 150, 240));
-        painter.text(Pos2::new(rect.left() + 28.0, ly + 16.0), Align2::LEFT_CENTER, "absorbs power (storage / dissipation)", FontId::proportional(11.0), tc);
+        painter.galley(title_pos, title_g, tc);
+        if kf.is_some() {
+            legend(&painter, rect, "norm. |resp|", 0.0, 1.0, tc, &|a| mix(theme::accent(dark), theme::error(dark), a));
+        }
+        // Legend of the power marks inside a scrim pill, hidden when power flow overlay is off
+        if self.flows {
+            let leg_font = FontId::proportional(theme::FONT_MIN);
+            let rows = [(deliver_col, "delivers power (source)"), (absorb_col, "absorbs power (storage / dissipation)")];
+            let max_lw = rows
+                .iter()
+                .map(|(_, t)| painter.layout_no_wrap((*t).to_string(), leg_font.clone(), tc).size().x)
+                .fold(0.0_f32, f32::max);
+            let pill_w = (max_lw + 28.0).min(rect.width() - 16.0);
+            let pill_h = 40.0;
+            let pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - pill_h - 8.0), Vec2::new(pill_w, pill_h));
+            painter.rect_filled(pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
+            painter.rect_stroke(pill, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+            for (i, (col, text)) in rows.iter().enumerate() {
+                let cy = pill.top() + 12.0 + 16.0 * i as f32;
+                painter.circle_filled(Pos2::new(pill.left() + 12.0, cy), 4.5, *col);
+                painter.text(Pos2::new(pill.left() + 22.0, cy), Align2::LEFT_CENTER, *text, leg_font.clone(), tc);
+            }
+        }
         if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
             tip(&painter, rect, p, t, dark);
         }
@@ -410,9 +457,10 @@ impl MechView {
             let q = qtys(r, mv, ci, kf.is_some()).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)
         };
+        let dark = ui.visuals().dark_mode;
         if let Some(f) = fr {
             let now = f.get(kf.unwrap_or(0)).copied();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.ftab, FTab::Bode, "Bode");
                 ui.selectable_value(&mut self.ftab, FTab::Nyquist, "Nyquist");
                 ui.separator();
@@ -421,7 +469,7 @@ impl MechView {
                     Some((c, k)) if items.iter().any(|(ic, ik)| ic == c && ik == k) => info(*c, k).0,
                     _ => "none (absolute)".to_string(),
                 };
-                egui::ComboBox::from_id_salt("mech_ref").selected_text(cur).width(200.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("mech_ref").selected_text(cur).width(ui.available_width().clamp(120.0, 200.0)).show_ui(ui, |ui| {
                     if ui.selectable_label(self.ref_sel.is_none(), "none (absolute)").clicked() {
                         self.ref_sel = None;
                     }
@@ -457,9 +505,9 @@ impl MechView {
                     None => z,
                 };
                 let (f2, z2): (Vec<f64>, Vec<[f64; 2]>) = ff.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
-                curves.push(FreqCurve { label: l, f: f2, z: z2, color: viewkit::pal(n) });
+                curves.push(FreqCurve { label: l, f: f2, z: z2, color: viewkit::pal_for(n, dark) });
             }
-            let body = h - 34.0;
+            let body = (h - 34.0).max(80.0);
             match self.ftab {
                 FTab::Bode => viewkit::bode(ui, "mech_bode", &curves, now, body),
                 FTab::Nyquist => {
@@ -470,7 +518,7 @@ impl MechView {
             }
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.ptab, PTab::Quantities, "Quantities");
             ui.selectable_value(&mut self.ptab, PTab::Energy, "System Energy");
         });
@@ -487,15 +535,14 @@ impl MechView {
                     .enumerate()
                     .map(|(n, (ci, key))| {
                         let (l, q) = info(*ci, key);
-                        StatRow { label: l, unit: q.unit, vals: series(r, mv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) }
+                        StatRow { label: l, unit: q.unit, vals: series(r, mv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal_for(n, dark) }
                     })
                     .collect();
                 if r.kind == omp::model::StudyKind::Modal && !r.modes.is_empty() {
                     let hz = UnitSel::get(ui.ctx(), "Hz");
                     let kg = UnitSel::get(ui.ctx(), "kg");
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(Vec2::new(ui.available_width() * 0.58, body), |ui| viewkit::static_panel(ui, "mech_static", cols, &rows, body - 6.0));
-                        egui::ScrollArea::both().id_salt("mech_modes").max_height(body - 6.0).show(ui, |ui| {
+                    let draw_modes = |ui: &mut egui::Ui, mh: f32| {
+                        egui::ScrollArea::both().id_salt("mech_modes").max_height(mh).show(ui, |ui| {
                             egui::Grid::new("mech_mode_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
                                 for hd in [
                                     "mode".to_string(),
@@ -519,7 +566,17 @@ impl MechView {
                                 }
                             });
                         });
-                    });
+                    };
+                    if ui.available_width() < 560.0 {
+                        viewkit::static_panel(ui, "mech_static", cols, &rows, (body * 0.5).max(90.0));
+                        ui.add_space(4.0);
+                        draw_modes(ui, (body * 0.45).max(80.0));
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(Vec2::new(ui.available_width() * 0.58, body), |ui| viewkit::static_panel(ui, "mech_static", cols, &rows, body - 6.0));
+                            draw_modes(ui, body - 6.0);
+                        });
+                    }
                 } else {
                     viewkit::static_panel(ui, "mech_static", cols, &rows, body - 6.0);
                 }
@@ -530,7 +587,7 @@ impl MechView {
                     .enumerate()
                     .map(|(n, (ci, key))| {
                         let (l, q) = info(*ci, key);
-                        Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: viewkit::pal(n) }
+                        Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: viewkit::pal_for(n, dark) }
                     })
                     .collect();
                 viewkit::trace_plots(ui, "mech_trace", &traces, ("time", "s"), r.time.get(k).copied(), body - 4.0);
@@ -550,6 +607,7 @@ impl MechView {
             ("cumulative dissipation", "J"),
             ("contact count", "contacts"),
         ];
+        let dark = ui.visuals().dark_mode;
         if let Some(e) = mv.energy.get(k) {
             let j_sel = UnitSel::get(ui.ctx(), "J");
             ui.horizontal_wrapped(|ui| {
@@ -559,7 +617,7 @@ impl MechView {
                     } else {
                         format!("{name}: {}", fmt2(*val as f64))
                     };
-                    ui.label(RichText::new(txt).small().color(viewkit::pal(idx)));
+                    ui.label(RichText::new(txt).small().color(viewkit::pal_text(idx, dark)));
                     if idx + 1 < LABELS.len() {
                         ui.label(RichText::new("·").small().weak());
                     }
@@ -577,7 +635,7 @@ impl MechView {
                     label: (*name).to_string(),
                     unit: if *unit == "contacts" { String::new() } else { (*unit).to_string() },
                     vals: mv.energy.iter().map(|e| e[j] as f64).collect(),
-                    color: viewkit::pal(j),
+                    color: viewkit::pal_for(j, dark),
                 })
                 .collect();
             viewkit::static_panel(ui, "mech_energy_static", cols, &rows, body);
@@ -590,7 +648,7 @@ impl MechView {
                     label: (*name).to_string(),
                     unit: (*unit).to_string(),
                     pts: (0..n).map(|i| [r.time[i], mv.energy[i][j] as f64]).collect(),
-                    color: viewkit::pal(j),
+                    color: viewkit::pal_for(j, dark),
                 })
                 .collect();
             viewkit::trace_plots(ui, "mech_energy", &traces, ("time", "s"), r.time.get(k).copied(), body);
@@ -640,7 +698,8 @@ impl MechView {
                 let th = v("angle").unwrap_or(0.0);
                 let a = w_frac("speed");
                 leads(c, &[]);
-                p.circle(c, rad, mix(fill, Color32::from_rgb(255, 170, 60), 0.15 + 0.6 * a), stroke);
+                let w_col = theme::warn(ctx.dark);
+                p.circle(c, rad, mix(fill, w_col, 0.15 + 0.6 * a), stroke);
                 for j in 0..6 {
                     let ang = th + TAU * j as f32 / 6.0;
                     p.line_segment([c + Vec2::new(ang.cos(), ang.sin()) * rad * 0.3, c + Vec2::new(ang.cos(), ang.sin()) * rad * 0.92], Stroke::new(1.3, ctx.tc.gamma_multiply(0.8)));
@@ -651,21 +710,22 @@ impl MechView {
                     let sgn = if w >= 0.0 { 1.0 } else { -1.0 };
                     let a0 = -0.6 * sgn;
                     let pts: Vec<Pos2> = (0..=10).map(|i| c + Vec2::new((a0 + sgn * 1.4 * i as f32 / 10.0).cos(), -(a0 + sgn * 1.4 * i as f32 / 10.0).sin()) * rad * 1.22).collect();
-                    p.add(Shape::line(pts.clone(), Stroke::new(1.5, Color32::from_rgb(255, 190, 60))));
+                    p.add(Shape::line(pts.clone(), Stroke::new(1.6, w_col)));
                     if let (Some(l), Some(b)) = (pts.last(), pts.get(pts.len().saturating_sub(2))) {
-                        arrow(p, *b, *l, Color32::from_rgb(255, 190, 60), 1.5, 6.0 * z.sqrt());
+                        arrow(p, *b, *l, w_col, 1.6, 6.0 * z.sqrt());
                     }
                 }
             }
             "body" => {
                 let r_ = Rect::from_center_size(c, half * 1.5);
                 let a = w_frac("speed |v|");
+                let b_col = theme::accent(ctx.dark);
                 leads(c, &[]);
-                p.rect(r_, CornerRadius::same(5), mix(fill, Color32::from_rgb(90, 160, 240), 0.1 + 0.6 * a), stroke, StrokeKind::Inside);
+                p.rect(r_, CornerRadius::same(5), mix(fill, b_col, 0.1 + 0.6 * a), stroke, StrokeKind::Inside);
                 if let Some(s) = v("speed |v|") {
                     let l = (s / w_max.max(1e-9)).clamp(0.0, 1.0) * r_.width() * 0.4;
                     if l > 2.0 {
-                        arrow(p, c - Vec2::new(l * 0.5, 0.0), c + Vec2::new(l * 0.5, 0.0), Color32::from_rgb(90, 170, 255), 2.0, 8.0 * z.sqrt());
+                        arrow(p, c - Vec2::new(l * 0.5, 0.0), c + Vec2::new(l * 0.5, 0.0), b_col, 2.0, 8.0 * z.sqrt());
                     }
                 }
                 p.text(c + Vec2::new(0.0, half.y * 0.5), Align2::CENTER_CENTER, "m", ctx.small.clone(), ctx.tc.gamma_multiply(0.6));
@@ -677,7 +737,7 @@ impl MechView {
                 let u = dv / l.max(1.0);
                 let n = rot(u);
                 let x = (v("deflection").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(-1.0, 1.0);
-                let col = if x > 0.0 { mix(ctx.tc, Color32::from_rgb(90, 150, 255), x.abs()) } else { mix(ctx.tc, Color32::from_rgb(255, 110, 80), x.abs()) };
+                let col = if x > 0.0 { mix(ctx.tc, theme::accent(ctx.dark), x.abs()) } else { mix(ctx.tc, theme::error(ctx.dark), x.abs()) };
                 // spring on one side: coil length follows the deflection
                 let off = 9.0 * z;
                 let cl = l * (0.55 + 0.3 * x);
@@ -721,7 +781,7 @@ impl MechView {
                 p.add(Shape::line(pts, Stroke::new(stroke.width, ctx.tc.gamma_multiply(0.9))));
                 let x = (a / defl_max.max(1e-9)).clamp(-1.0, 1.0);
                 let ang = 1.2 * x + PI * 0.5;
-                arrow(p, c, c + Vec2::new(ang.cos(), -ang.sin()) * rad * 1.1, if x >= 0.0 { Color32::from_rgb(90, 150, 255) } else { Color32::from_rgb(255, 110, 80) }, 2.0, 7.0 * z.sqrt());
+                arrow(p, c, c + Vec2::new(ang.cos(), -ang.sin()) * rad * 1.1, if x >= 0.0 { theme::accent(ctx.dark) } else { theme::error(ctx.dark) }, 2.0, 7.0 * z.sqrt());
             }
             "gear" => {
                 leads(c, &[]);
@@ -741,14 +801,15 @@ impl MechView {
                 let hot = v("dissipated power").map(|d| (d.abs() / ch_max(r, g, "dissipated power").max(1e-9)).clamp(0.0, 1.0)).unwrap_or(0.0);
                 for s in [-1.0f32, 1.0] {
                     let r_ = Rect::from_center_size(c + Vec2::new(s * (gap * 0.5 + 3.0 * z), 0.0), Vec2::new(6.0 * z, hh * 2.0));
-                    p.rect(r_, CornerRadius::same(2), mix(fill, Color32::from_rgb(255, 90, 50), hot), stroke, StrokeKind::Inside);
+                    p.rect(r_, CornerRadius::same(2), mix(fill, theme::error(ctx.dark), hot), stroke, StrokeKind::Inside);
                 }
                 p.text(c + Vec2::new(0.0, hh + 8.0 * z), Align2::CENTER_CENTER, g.kind.as_str(), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
             }
             "source" | "load" => {
                 leads(c, &[]);
                 let rad = 15.0 * z;
-                let orange = Color32::from_rgb(255, 150, 70);
+                let orange = theme::series_line(1, ctx.dark);
+                let arrow_col = theme::warn(ctx.dark);
                 let rotary = matches!(g.kind.as_str(), "motor_rot" | "motor_speed" | "motor_angle" | "motor_driveline" | "engine");
                 let linear = matches!(g.kind.as_str(), "motor_lin" | "lin_actuator" | "hydraulic_actuator" | "motor_driveline_lin");
                 if self.detail && rotary {
@@ -785,7 +846,7 @@ impl MechView {
                     let d = if q >= 0.0 { 1.0 } else { -1.0 };
                     // above the cylinder of the detailed linear motors
                     let ac = if self.detail && linear { c - Vec2::new(0.0, rad * 1.25) } else { c };
-                    arrow(p, ac - Vec2::new(l * 0.5 * d, 0.0), ac + Vec2::new(l * 0.5 * d, 0.0), Color32::from_rgb(255, 170, 70), 2.4, 9.0 * z.sqrt());
+                    arrow(p, ac - Vec2::new(l * 0.5 * d, 0.0), ac + Vec2::new(l * 0.5 * d, 0.0), arrow_col, 2.4, 9.0 * z.sqrt());
                 } else {
                     let sgn = if q >= 0.0 { 1.0 } else { -1.0 };
                     let a0 = -sgn;
@@ -795,9 +856,9 @@ impl MechView {
                         let ang = a0 + sgn * 2.1 * i as f32 / 12.0 + PI * 0.5;
                         c + Vec2::new(ang.cos(), -ang.sin()) * rad * (ra0 + ra1 * a)
                     }).collect();
-                    p.add(Shape::line(pts.clone(), Stroke::new(2.4, Color32::from_rgb(255, 170, 70))));
+                    p.add(Shape::line(pts.clone(), Stroke::new(2.4, arrow_col)));
                     if pts.len() > 2 {
-                        arrow(p, pts[pts.len() - 2], pts[pts.len() - 1], Color32::from_rgb(255, 170, 70), 2.4, 8.0 * z.sqrt());
+                        arrow(p, pts[pts.len() - 2], pts[pts.len() - 1], arrow_col, 2.4, 8.0 * z.sqrt());
                     }
                 }
                 p.text(c + Vec2::new(0.0, rad + 7.0 * z), Align2::CENTER_CENTER, g.kind.as_str(), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
@@ -842,7 +903,7 @@ impl MechView {
                     }
                 }
                 // reaction force as a ring that glows with the load
-                p.circle_stroke(c, rad * 1.5, Stroke::new(1.0 + 2.5 * a, Color32::from_rgb(240, 130, 70).gamma_multiply(0.2 + 0.8 * a)));
+                p.circle_stroke(c, rad * 1.5, Stroke::new(1.0 + 2.5 * a, theme::series_line(1, ctx.dark).gamma_multiply(0.25 + 0.75 * a)));
                 p.text(c + Vec2::new(0.0, rad * 2.6), Align2::CENTER_CENTER, g.kind.as_str(), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
             }
             "vt_cam" => {
@@ -861,7 +922,7 @@ impl MechView {
                         c + Vec2::new(phi.cos(), -phi.sin()) * rr
                     })
                     .collect();
-                p.add(Shape::convex_polygon(pts, mix(fill, Color32::from_rgb(255, 160, 60), 0.15 + 0.55 * a), stroke));
+                p.add(Shape::convex_polygon(pts, mix(fill, theme::warn(ctx.dark), 0.15 + 0.55 * a), stroke));
                 p.circle_filled(c, rad * 0.18, ctx.tc);
                 p.text(c + Vec2::new(0.0, rad * 1.45), Align2::CENTER_CENTER, "cam", ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
             }
@@ -871,11 +932,11 @@ impl MechView {
                 let seat = v("seat force").unwrap_or(0.0) > 1.0;
                 let sep = v("cam separation (fraction of the step)").unwrap_or(0.0) > 0.01;
                 let col = if seat {
-                    mix(fill, Color32::from_rgb(235, 90, 70), 0.7)
+                    mix(fill, theme::error(ctx.dark), 0.7)
                 } else if sep {
-                    mix(fill, Color32::from_rgb(255, 180, 50), 0.65)
+                    mix(fill, theme::warn(ctx.dark), 0.65)
                 } else {
-                    mix(fill, Color32::from_rgb(90, 160, 240), 0.15 + 0.5 * lift_f)
+                    mix(fill, theme::accent(ctx.dark), 0.15 + 0.5 * lift_f)
                 };
                 let dy = lift_f * 6.0 * z;
                 let top = c + Vec2::new(0.0, -12.0 * z + dy);
@@ -898,7 +959,7 @@ impl MechView {
                 let comp = (v("compression").unwrap_or(0.0) / defl_max.max(1e-9)).clamp(0.0, 1.0);
                 let f = v("force").unwrap_or(0.0);
                 let fa = (f.abs() / cache.f_max).clamp(0.0, 1.0);
-                let col = mix(ctx.tc, Color32::from_rgb(90, 150, 255), fa);
+                let col = mix(ctx.tc, theme::accent(ctx.dark), fa);
                 let h_tot = 26.0 * z * (1.0 - 0.35 * comp);
                 let y0 = c.y + 13.0 * z;
                 let y1 = y0 - h_tot;
@@ -919,14 +980,14 @@ impl MechView {
                 let pf = (v("pressure").unwrap_or(0.0).abs() / pmax).clamp(0.0, 1.0);
                 let f = v("force").unwrap_or(0.0);
                 let box_r = Rect::from_center_size(c, Vec2::new(20.0 * z, 22.0 * z));
-                p.rect(box_r, CornerRadius::same(3), mix(fill, Color32::from_rgb(240, 130, 70), pf * 0.7), stroke, StrokeKind::Inside);
+                p.rect(box_r, CornerRadius::same(3), mix(fill, theme::series_line(1, ctx.dark), pf * 0.7), stroke, StrokeKind::Inside);
                 let open = v("spool opening").or(v("command")).unwrap_or(0.0).clamp(0.0, 1.0);
                 let py = box_r.center().y - open * 5.0 * z;
                 p.line_segment([Pos2::new(box_r.left() + 2.0, py), Pos2::new(box_r.right() - 2.0, py)], Stroke::new(2.0, ctx.tc));
                 p.line_segment([Pos2::new(c.x, py), Pos2::new(c.x, box_r.top() - 7.0 * z)], Stroke::new(stroke.width, ctx.tc));
                 if f.abs() > 1e-3 {
                     let d = if f >= 0.0 { -1.0 } else { 1.0 };
-                    arrow(p, c, c + Vec2::new(0.0, d * 12.0 * z), Color32::from_rgb(255, 170, 70), 2.0, 7.0 * z.sqrt());
+                    arrow(p, c, c + Vec2::new(0.0, d * 12.0 * z), theme::warn(ctx.dark), 2.0, 7.0 * z.sqrt());
                 }
             }
             "valvetrain" => {
@@ -1137,7 +1198,7 @@ fn draw_gear_pair(ctx: &Ctx, mv: &MechViz, ci: usize, g: &MechGeo, ang: &[Option
     };
     let gl = Glyph::coupling(if pulley { GlyphKind::Pulley } else { GlyphKind::Gear }, [0.0, 0.0, 1.0], [r1 as f64, r2 as f64], [n1, n2], sp.internal);
     let sides = (Side { pos: [x1 as f64, 0.0, 0.0], phase: th1 as f64 }, Side { pos: [x2 as f64, 0.0, 0.0], phase: th2 as f64 });
-    let accent = Color32::from_rgb(230, 160, 60);
+    let accent = theme::warn(ctx.dark);
     for poly in glyph::polys(&gl, [0.0, 0.0, 1.0], (12.0 * z) as f64, sides.0, sides.1) {
         let pts: Vec<Pos2> = poly.pts.iter().map(|q| c + Vec2::new(q[0] as f32, -(q[1] as f32))).collect();
         if pts.len() < 2 {
@@ -1156,7 +1217,7 @@ fn draw_gear_pair(ctx: &Ctx, mv: &MechViz, ci: usize, g: &MechGeo, ang: &[Option
         p.circle_filled(c + Vec2::new(x, 0.0), 2.0 * z.sqrt(), ctx.tc);
     }
     if let Some((a, b)) = sp.teeth {
-        p.text(c - Vec2::new(0.0, r1.max(r2) + 9.0 * z), Align2::CENTER_CENTER, format!("z {a} : {b}"), ctx.small.clone(), ctx.tc.gamma_multiply(0.7));
+        p.text(c + Vec2::new(0.0, r1.max(r2) + 9.0 * z), Align2::CENTER_CENTER, format!("z {a} : {b}"), ctx.small.clone(), ctx.tc.gamma_multiply(0.8));
     }
 }
 

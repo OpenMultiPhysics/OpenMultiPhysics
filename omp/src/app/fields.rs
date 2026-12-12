@@ -10,6 +10,7 @@
 //! cut planes stored with them.
 
 use super::icons::{self, ui, views};
+use super::theme;
 use super::view3d::{DrawOpts, View3D};
 use super::viewkit::{fmt2, FieldVis, UnitSel};
 use eframe::egui::{self, Color32, RichText};
@@ -343,7 +344,6 @@ impl FieldView {
         if before != self.quantity && self.auto_cmap {
             self.cmap = self.quantity.default_cmap();
         }
-        ui.checkbox(&mut self.hold_amp, "hold static |p| while animating").on_hover_text("Keep the static amplitude |p| (or RMS SPL) while animating phase");
         ui.separator();
         ui.label(RichText::new("Display").strong());
         ui.horizontal(|ui| {
@@ -358,10 +358,8 @@ impl FieldView {
         });
         ui.checkbox(&mut self.auto_range, "auto range").on_hover_text("Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating");
         if !self.auto_range {
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.range.0).speed(0.1).prefix("min ").custom_formatter(|v, _| fmt2(v)));
-                ui.add(egui::DragValue::new(&mut self.range.1).speed(0.1).prefix("max ").custom_formatter(|v, _| fmt2(v)));
-            });
+            let span = (self.range.1 - self.range.0).abs().max(1e-6);
+            super::numfield::bounded_range_pair(ui, &mut self.range.0, &mut self.range.1, f64::NEG_INFINITY, f64::INFINITY, span * 0.01);
         }
         ui.checkbox(&mut self.planes, "slices / cut planes");
         self.vis.controls(ui, "primary field (boundary surfaces)", self.planes);
@@ -391,7 +389,7 @@ impl FieldView {
         let mut remove = None;
         for (i, s) in self.slices.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut s.on, format!("#{}", i + 1));
                     egui::ComboBox::from_id_salt(("slice_ax", i)).width(54.0).selected_text(format!("⊥ {}", AXES[s.axis])).show_ui(ui, |ui| {
                         for (k, n) in AXES.iter().enumerate() {
@@ -635,7 +633,8 @@ impl FieldView {
             let sc = if dark { Color32::from_white_alpha(60) } else { Color32::from_black_alpha(60) };
             lines3d.extend(slice_lines.iter().map(|(a, b)| (*a, *b, sc)));
         }
-        let points = f.points.iter().map(|p| (p.map(|x| x as f64), Color32::from_rgb(255, 220, 40), 4.0)).collect();
+        let probe_col = theme::vp_select(dark);
+        let points = f.points.iter().map(|p| (p.map(|x| x as f64), probe_col, 4.0)).collect();
         let mut overlay = if animate || self.phase != 0.0 {
             format!("{}: {} · {} {} · ωt = {}", f.comp, f.name, fmt2(hz.v(f.freqs[self.freq])), hz.shown, super::viewkit::fmt_deg(self.phase.to_degrees()))
         } else {
@@ -651,7 +650,7 @@ impl FieldView {
             lines3d,
             points,
             full_quality_export: export.full_quality_active(),
-            hint: Some("drag: orbit · shift/right-drag: pan · scroll: zoom · yellow dots: probes and sources · slices: tree on the left".into()),
+            hint: Some("drag: orbit · shift/right-drag: pan · scroll: zoom · highlighted dots: probes and sources · slices: tree on the left".into()),
             ..Default::default()
         };
         let empty = Snapshot::default();

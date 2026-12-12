@@ -62,6 +62,11 @@ pub struct Doc {
     pub canvas: Canvas,
     pub results: Arc<Vec<CaseResult>>,
     pub results_name: String,
+    /// Monotonically incremented whenever the entire model in this tab is replaced (e.g. via assistant),
+    /// NOT when the user merely renames `project.name`.
+    pub model_gen: u64,
+    /// `model_gen` that `results` were computed for; prevents renaming a model from breaking `.ompr` saves.
+    pub results_gen: Option<u64>,
     /// the model the current results were computed from (a stopped run leaves `None`);
     /// equal to `project` means "already calculated"
     pub results_project: Option<Project>,
@@ -123,6 +128,8 @@ impl Doc {
             redo: vec![],
             edit_at: Instant::now(),
             results_name: project.name.clone(),
+            model_gen: 1,
+            results_gen: None,
             project,
             path,
             view: View::Map,
@@ -185,7 +192,7 @@ impl Doc {
     /// Name shown on the tab and in the window title.
     pub fn title(&self) -> String {
         let n = self.project.name.trim();
-        if n.is_empty() { "untitled".into() } else { n.to_string() }
+        if n.is_empty() { "Untitled".into() } else { n.to_string() }
     }
 
     pub fn running(&self) -> bool {
@@ -226,10 +233,11 @@ impl Doc {
     fn apply_realtime_result(&mut self, res: Box<omp::run::CaseResult>) {
         self.results = Arc::new(vec![*res]);
         self.results_name = self.project.name.clone();
+        self.results_gen = Some(self.model_gen);
         self.results_project = None;
         self.rview.reset(&self.results);
         self.view = View::Results;
-        self.messages.push((false, "saved real-time run to Results".into()));
+        self.messages.push((false, "Saved real-time run to Results".into()));
     }
 
     /// Saves the cached recording from a stopped real-time run into `View::Results`.
@@ -261,10 +269,15 @@ impl Doc {
         !self.results.is_empty() && self.results_project.as_ref().is_some_and(|r| omp::subassembly::same_model(r, &self.project))
     }
 
+    /// Whether `self.results` belong to the active model in this tab (robust to renaming `project.name`).
+    pub fn results_belong_to_doc(&self) -> bool {
+        !self.results.is_empty() && self.results_gen == Some(self.model_gen)
+    }
+
     /// There are finished results of this model that a save can store.
     pub fn has_saveable_results(&self) -> bool {
         !self.running()
-            && ((!self.results.is_empty() && self.results_name == self.project.name)
+            && (self.results_belong_to_doc()
                 || self.opt_result.is_some()
                 || self.mc_result.is_some())
     }
@@ -280,9 +293,10 @@ impl Doc {
 
     /// Stores results loaded from an .ompr file as the results of this model.
     pub fn set_loaded_results(&mut self, results: Vec<CaseResult>) {
-        self.messages.push((false, format!("loaded {} saved result case(s)", results.len())));
+        self.messages.push((false, format!("Loaded {} saved result case(s)", results.len())));
         self.results = Arc::new(results);
         self.results_name = self.project.name.clone();
+        self.results_gen = Some(self.model_gen);
         self.results_project = Some(self.project.clone());
         self.rview.reset(&self.results);
     }
@@ -429,6 +443,7 @@ impl Doc {
             self.level_changed();
         }
         if replaced {
+            self.model_gen = self.model_gen.wrapping_add(1);
             self.geom_rev = self.geom_rev.wrapping_add(1);
             self.fresh = false;
             self.rview.audio.stop();
@@ -456,8 +471,9 @@ impl Doc {
         if results_changed {
             self.rview.reset(&self.results);
             // results of the tool run belong to the model as it is now
+            self.results_gen = if self.results.is_empty() { None } else { Some(self.model_gen) };
             self.results_project = if self.results.is_empty() { None } else { Some(self.project.clone()) };
-            if !self.results.is_empty() && self.results_name == self.project.name && !replaced {
+            if self.results_belong_to_doc() && !replaced {
                 self.view = View::Results;
             }
         }
@@ -532,6 +548,7 @@ impl Doc {
         self.results_project = None;
         self.run_project = Some(self.project.clone());
         self.results_name = self.project.name.clone();
+        self.results_gen = Some(self.model_gen);
         self.progress = self.project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| (i, 0.0)).collect();
         self.run_names = self.project.cases.cases.iter().map(|c| c.name.clone()).collect();
         self.rview.live.clear();
@@ -819,6 +836,7 @@ impl Doc {
         self.results_project = None;
         self.run_project = None;
         self.results_name = format!("{} ({case_label})", self.project.name);
+        self.results_gen = Some(self.model_gen);
         self.progress = vec![(0, 0.0)];
         self.run_names = vec![case_label.clone()];
         self.rview.live.clear();
@@ -1091,16 +1109,23 @@ impl Doc {
             let complete = !self.cancel.load(Ordering::Relaxed) && self.results.iter().any(|r| r.error.is_none());
             self.results_project = if complete { self.run_project.take() } else { None };
             self.run_project = None;
-            match std::env::var("OMP_TAB").as_deref() {
-                Ok("anim") => {
-                    self.rview.tab = results::RTab::Animation;
+            if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
+                self.rview.set_tab_named(&t);
+                if self.rview.tab == results::RTab::Animation {
                     self.rview.frame = usize::MAX;
                 }
-                Ok("plots") => self.rview.tab = results::RTab::Plots,
-                Ok("table") => self.rview.tab = results::RTab::Table,
-                Ok("spectra") => self.rview.tab = results::RTab::Spectra,
-                Ok("fields") => self.rview.tab = results::RTab::Fields,
-                _ => {}
+            } else {
+                match std::env::var("OMP_TAB").as_deref() {
+                    Ok("anim") => {
+                        self.rview.tab = results::RTab::Animation;
+                        self.rview.frame = usize::MAX;
+                    }
+                    Ok("plots") => self.rview.tab = results::RTab::Plots,
+                    Ok("table") => self.rview.tab = results::RTab::Table,
+                    Ok("spectra") => self.rview.tab = results::RTab::Spectra,
+                    Ok("fields") => self.rview.tab = results::RTab::Fields,
+                    _ => {}
+                }
             }
             if self.results.iter().any(|r| r.error.is_none() || !r.time.is_empty()) {
                 self.view = View::Results;
@@ -1155,8 +1180,8 @@ impl Doc {
             }
         }
         let ompr = is_ompr(&path);
-        // results are only stored if they belong to this model
-        let include_res = ompr && !self.running() && !self.results.is_empty() && self.results_name == self.project.name;
+        // results are only stored if they belong to this model (tracked by generation, not model name)
+        let include_res = ompr && !self.running() && self.results_belong_to_doc();
         let opt_arc = if ompr && !self.running() { self.opt_result.clone() } else { None };
         let mc_arc = if ompr && !self.running() { self.mc_result.clone() } else { None };
         if ompr && !include_res && !self.results.is_empty() {

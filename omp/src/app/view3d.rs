@@ -9,17 +9,20 @@
 //! A frame whose inputs did not change is not rebuilt: the last image is shown again.
 
 
+use super::geom_nav;
 use super::render_panel::{self, MediaInput, PanelInfo};
+use super::robotics_viz;
+use super::theme;
 use super::view3d_gpu::{self, GpuView, LiveView};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::assemble::{Anchor, NodeSrc, Visual};
 use omp::render::cpu_raster::{self, PickBuffer};
 use omp::render::export::{VolumeChoice, VolumeSetting};
 use omp::render::live::{LivePreset, LiveSettings, LiveStatus};
-use omp::render::project::{Cam, project};
+use omp::render::project::{Cam, NEAR, project};
 pub use omp::render::project::Scene;
 pub use omp::render::scene::{BG_ID, BodyPaint, CadPreview, Field, LiquidSurfaceSet, Mag3dField, Mag3dOpts, NodeValues, PickEntityKind, PickSubId, anchor_point, bbox, colormap};
-use omp::render::scene::{RenderScene, SceneCache, SceneOpts, add, append_liquid_cpu_tris, bbox_iter, dot, project_liquids, scale, sub};
+use omp::render::scene::{RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris, apply_cmap, bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub};
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -184,8 +187,23 @@ pub struct View3D {
     pub(super) live_prev: LivePreset,
     /// revision counter of `live_scene`
     pub(super) live_rev: u64,
-    /// actual screen rect of the top-right live render overlay on the last frame (if drawn)
+    /// actual screen rect of the right-side live render overlay on the last frame (if drawn)
     pub(super) live_ui_rect: Option<Rect>,
+    /// built-in navigation overlay state for Results/Animation views (`ext_nav == false`)
+    pub(super) nav: geom_nav::NavState,
+    /// cached collision-free label placements (recomputed only when frame key, rect, or theme changes)
+    pub(super) label_cache: Option<LabelCache>,
+    /// per-legend user collapse override (keyed by legend label; absent = auto-fit to viewport height)
+    pub(super) legend_collapsed: HashMap<String, bool>,
+    /// screen rects of rendered legend cards / collapsed side tabs on the last frame (for input exclusion)
+    pub(super) legend_rects: Vec<Rect>,
+}
+
+pub(super) struct LabelCache {
+    key: u64,
+    dark: bool,
+    rect: Rect,
+    placed: Vec<(Pos2, Rect, String, Color32)>,
 }
 
 /// The world-space scene of the live renderer: the hash of its inputs (without the camera), the scene, the field legend and the
@@ -236,6 +254,10 @@ impl Default for View3D {
             live_prev: LivePreset::Raster,
             live_rev: 0,
             live_ui_rect: None,
+            nav: geom_nav::NavState::default(),
+            label_cache: None,
+            legend_collapsed: HashMap::new(),
+            legend_rects: Vec::new(),
         }
     }
 }
@@ -304,6 +326,8 @@ pub struct DrawOpts<'a> {
     pub dots: Vec<([f64; 3], Color32, f32)>,
     /// spheres of a physical size (Lagrangian particles at their diameter): center, radius [world units], color
     pub spheres: Vec<([f64; 3], f32, Color32)>,
+    /// shared cached batches of physical-size spheres (zero-clone SPH / particle batches)
+    pub sphere_batches: Vec<Arc<Vec<([f64; 3], f32, Color32)>>>,
     /// 3D polylines with a width: points, color, width px
     pub polylines: Vec<(Vec<[f64; 3]>, Color32, f32)>,
     /// further legends (label, min, max) in the colormap of the view, stacked to the left of the first one
@@ -340,8 +364,53 @@ pub struct LiveExportState {
     pub max_spp: u32,
 }
 
+// Selection highlight color uses `theme::vp_select(dark)` dynamically.
+
+/// Expands a bounding box by the tube radius of 1D mesh visuals (`tris.is_empty() && !lines.is_empty() && line_radius > 0`),
+/// such as `vbd_body` cables/rods and `spatial_tendon` routed polylines, so slender 1D geometries auto-frame cleanly.
+fn expand_bbox_for_1d_meshes(visuals: &[Visual], snap: &Snapshot, mut b: Option<([f64; 3], [f64; 3])>) -> Option<([f64; 3], [f64; 3])> {
+    let mut lo = b.map_or([f64::INFINITY; 3], |x| x.0);
+    let mut hi = b.map_or([f64::NEG_INFINITY; 3], |x| x.1);
+    let mut touched = false;
+    let mut addp = |p: [f64; 3], r: f64| {
+        if !p.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] - r);
+            hi[k] = hi[k].max(p[k] + r);
+        }
+        touched = true;
+    };
+    for v in visuals {
+        if let Visual::Mesh { src, nodes, tris, lines, line_radius, .. } = v
+            && tris.is_empty()
+            && !lines.is_empty()
+            && *line_radius > 0.0
+        {
+            let r = *line_radius as f64;
+            if !nodes.is_empty() {
+                for k in 0..nodes.len() as u32 {
+                    addp(mesh_node(snap, *src, nodes, k), r);
+                }
+            } else if let NodeSrc::Mp(m) = *src
+                && let Some(pts) = snap.mp.get(m)
+            {
+                for p in pts {
+                    addp([p[0] as f64, p[1] as f64, p[2] as f64], r);
+                }
+            }
+        }
+    }
+    if touched && lo[0].is_finite() {
+        b = Some((lo, hi));
+    }
+    b
+}
+
 fn bbox_opts_valid(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> Option<([f64; 3], [f64; 3])> {
-    omp::render::scene::bbox_with(visuals, snap, o.bounds, o.cad_preview, o.mag_3d)
+    let b = omp::render::scene::bbox_with(visuals, snap, o.bounds, o.cad_preview, o.mag_3d);
+    expand_bbox_for_1d_meshes(visuals, snap, b)
 }
 
 fn bbox_opts(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> ([f64; 3], [f64; 3]) {
@@ -598,9 +667,8 @@ impl View3D {
         self.comp_appearances.clear();
     }
 
-    /// Screen rectangle occupied by the top-right live render preset selector and status line,
-    /// or `None` when hidden. Other overlays in the same viewport (legends, orientation gizmo)
-    /// position themselves below this rect and exclude it from viewport camera input.
+    /// Screen rectangle occupied by the right-side live render preset selector (positioned below the
+    /// top-right orientation gizmo when present), or `None` when hidden.
     pub fn live_ui_rect(&self, rect: Rect) -> Option<Rect> {
         if !(self.live_ui && view3d_gpu::available() && rect.width() > 220.0) {
             return None;
@@ -610,12 +678,21 @@ impl View3D {
         {
             return Some(r);
         }
-        let has_status = self.live_err.is_some() || (self.live_status.is_some() && self.live.preset != LivePreset::Raster);
-        let h = if has_status { 48.0 } else { 28.0 };
+        let has_gizmo = self.ext_nav || (rect.width() > 260.0 && rect.height() > 180.0);
+        let top_y = if has_gizmo {
+            geom_nav::gizmo_overlay_rect(rect, None).bottom() + 8.0
+        } else {
+            rect.top() + 6.0
+        };
         Some(Rect::from_min_max(
-            Pos2::new(rect.right() - 340.0_f32.min(rect.width() - 16.0), rect.top() + 4.0),
-            Pos2::new(rect.right() - 8.0, rect.top() + 4.0 + h),
+            Pos2::new(rect.right() - 180.0_f32.min(rect.width() - 16.0), top_y),
+            Pos2::new(rect.right() - 8.0, top_y + 32.0),
         ))
+    }
+
+    /// Whether `p` lies over any rendered colorbar legend card or collapsed side tab.
+    pub fn over_legend(&self, p: Pos2) -> bool {
+        self.legend_rects.iter().any(|r| r.contains(p))
     }
 
     /// Camera mode menu: fixed, following the whole model, or following one part.
@@ -636,7 +713,7 @@ impl View3D {
             (true, None) => "whole model".to_string(),
             (true, Some(c)) => parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into()),
         };
-        egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(170.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(130.0).show_ui(ui, |ui| {
             if ui.selectable_label(!self.follow, "fixed").on_hover_text("The camera stays where it is").clicked() {
                 self.follow = false;
             }
@@ -661,7 +738,8 @@ impl View3D {
     }
 
     pub fn fit(&mut self, visuals: &[Visual], snap: &Snapshot) {
-        let (lo, hi) = bbox(visuals, snap);
+        let base = omp::render::scene::bbox_with(visuals, snap, None, None, None);
+        let (lo, hi) = expand_bbox_for_1d_meshes(visuals, snap, base).unwrap_or_else(|| bbox(visuals, snap));
         self.fit_box(lo, hi);
     }
 
@@ -691,6 +769,7 @@ impl View3D {
             polylines: &o.polylines,
             dots: &o.dots,
             spheres: &o.spheres,
+            sphere_batches: &o.sphere_batches,
             cad_preview: o.cad_preview,
             paint: o.paint,
             mag_3d: o.mag_3d,
@@ -699,10 +778,419 @@ impl View3D {
         }
     }
 
+    /// Extracts the world-space render scene with enhanced handling for:
+    /// - `Visual::Mesh` with `NodeSrc::Mp` and `scalar = true` (per-vertex `p[3]` scalar colormapping
+    ///   for `vbd_body` displacement or `spatial_tendon` tension without requiring thermal `has_t`),
+    /// - 1D cable/tendon `Visual::Mesh` (`tris.is_empty() && !lines.is_empty() && line_radius > 0`)
+    ///   rendered as smooth-shaded graded 3D tubes with spherical capsule joint caps,
+    /// - `Visual::Particles` (`mpm_domain`) color-mapped by displacement `||p(t) - p(0)||` (or
+    ///   elevation `z` when particle counts differ) when `Field::Displacement` and `o.reference` are active.
+    ///
+    /// Existing thermal `fe_solid` (`NodeSrc::Mp`, `scalar = false`, non-empty `tris`) visuals pass
+    /// through `RenderScene::extract` unchanged.
+    fn extract_render_scene(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> RenderScene {
+        let particle_field_active = self.field == Field::Displacement && o.reference.is_some();
+        let intercept = |v: &Visual| -> bool {
+            match v {
+                Visual::Mesh { src, tris, lines, scalar, line_radius, .. } => {
+                    let mp_scalar = matches!(src, NodeSrc::Mp(_)) && *scalar;
+                    let tube_1d = tris.is_empty() && !lines.is_empty() && *line_radius > 0.0;
+                    mp_scalar || tube_1d
+                }
+                Visual::Particles { .. } => particle_field_active,
+                _ => false,
+            }
+        };
+        let has_custom = visuals.iter().any(intercept);
+        if !has_custom {
+            let so = self.scene_opts(o, reference, dark);
+            return RenderScene::extract(visuals, snap, &so, cam, true, &self.scene_cache);
+        }
+
+        // Keep full scene bounds (including intercepted visuals) so ground grid sizing stays identical
+        let full_bounds = bbox_opts_valid(visuals, reference, o);
+        let pass_visuals: Vec<Visual> = visuals.iter().filter(|v| !intercept(v)).cloned().collect();
+        let mut so = self.scene_opts(o, reference, dark);
+        so.bounds = full_bounds;
+        let mut rs = RenderScene::extract(&pass_visuals, snap, &so, cam, true, &self.scene_cache);
+
+        let cm = |t: f32| apply_cmap(self.cmap, t);
+        let tc = if dark { Color32::WHITE } else { Color32::BLACK };
+        let highlight: HashSet<u32> = o.highlight.iter().copied().collect();
+        let fixed: HashMap<u32, Color32> = o.comp_colors.iter().copied().collect();
+
+        // Global displacement range across FE/MP nodes (matches omp::render::scene)
+        let mut dmax: f32 = 1e-12;
+        for (a, b) in snap.nodes.iter().zip(reference.nodes.iter()) {
+            dmax = dmax.max(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+        }
+        for (ma, mb) in snap.mp.iter().zip(reference.mp.iter()) {
+            for (a, b) in ma.iter().zip(mb.iter()) {
+                dmax = dmax.max(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+            }
+        }
+
+        // Scalar p[3] range across all `NodeSrc::Mp` meshes with `scalar == true`
+        let mut mp_slo = f32::INFINITY;
+        let mut mp_shi = f32::NEG_INFINITY;
+        let mut mp_scalar_1d_only = true;
+        let mut any_mp_scalar = false;
+        for v in visuals {
+            if let Visual::Mesh { src: NodeSrc::Mp(m), tris, scalar: true, .. } = v {
+                any_mp_scalar = true;
+                if !tris.is_empty() {
+                    mp_scalar_1d_only = false;
+                }
+                if let Some(pts) = snap.mp.get(*m) {
+                    for p in pts {
+                        if p[3].is_finite() {
+                            mp_slo = mp_slo.min(p[3]);
+                            mp_shi = mp_shi.max(p[3]);
+                        }
+                    }
+                }
+            }
+        }
+        // Uniform positive tension (e.g. frictionless tendon): anchor lower bound at 0 so color is well-defined
+        if mp_slo.is_finite() && mp_shi.is_finite() && (mp_shi - mp_slo) <= 1e-12 && mp_shi > 0.0 && mp_slo >= 0.0 {
+            mp_slo = 0.0;
+        }
+        let has_mp_scalar_range = any_mp_scalar && mp_slo.is_finite() && mp_shi.is_finite() && mp_shi > mp_slo + 1e-12;
+        let has_t = snap.mp.iter().flatten().any(|p| p[3] != 0.0);
+
+        // Append intercepted `Visual::Mesh` visuals (NodeSrc::Mp scalar=true and/or 1D capsule tubes)
+        for v in visuals {
+            let Visual::Mesh { comp, src, nodes, tris, lines, color, name, scalar, line_radius, .. } = v else { continue };
+            let mp_scalar = matches!(src, NodeSrc::Mp(_)) && *scalar;
+            let tube_1d = tris.is_empty() && !lines.is_empty() && *line_radius > 0.0;
+            if !(mp_scalar || tube_1d) {
+                continue;
+            }
+            let fc = fixed.get(comp).copied();
+            let hl = highlight.contains(comp);
+            let mesh_app = if fc.is_some() || hl { None } else { self.comp_appearances.get(comp) };
+            let base = if hl {
+                theme::vp_select(dark)
+            } else if let Some(c) = fc {
+                c
+            } else if let Some(a) = mesh_app {
+                let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+            } else {
+                Color32::from_rgb(color[0], color[1], color[2])
+            };
+            let mat = mesh_app.map(|a| (a.metallic, a.roughness));
+
+            let n_verts = if !nodes.is_empty() {
+                nodes.len()
+            } else if let NodeSrc::Mp(m) = *src {
+                snap.mp.get(m).map_or(0, Vec::len)
+            } else {
+                0
+            };
+            if n_verts == 0 {
+                continue;
+            }
+            let id_of = |k: u32| -> usize {
+                if nodes.is_empty() {
+                    k as usize
+                } else {
+                    nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize
+                }
+            };
+            let pos_at = |s: &Snapshot, k: u32| -> [f64; 3] {
+                if nodes.is_empty() {
+                    match *src {
+                        NodeSrc::Mp(m) => s.mp.get(m).and_then(|v| v.get(k as usize)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+                        NodeSrc::Global => s.nodes.get(k as usize).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+                    }
+                } else {
+                    mesh_node(s, *src, nodes, k)
+                }
+            };
+            let pos: Vec<[f64; 3]> = (0..n_verts).map(|k| pos_at(snap, k as u32)).collect();
+            let mid_p = pos[n_verts / 2];
+            if cam.p(mid_p).is_some() {
+                rs.anchors.push((*comp, mid_p));
+                if self.show_names && !name.is_empty() {
+                    rs.labels.push((mid_p, name.clone(), tc));
+                }
+            }
+
+            let disp_of = |k: u32| -> f32 {
+                let a = pos[k as usize];
+                let b0 = pos_at(reference, k);
+                (((a[0] - b0[0]).powi(2) + (a[1] - b0[1]).powi(2) + (a[2] - b0[2]).powi(2)).sqrt()) as f32
+            };
+            let p3_of = |k: u32| -> Option<f32> {
+                match *src {
+                    NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id_of(k))).map(|p| p[3]).filter(|x| x.is_finite()),
+                    NodeSrc::Global if *scalar => snap.field.get(id_of(k)).copied().filter(|x| x.is_finite()),
+                    _ => None,
+                }
+            };
+            let ext_val = |k: u32| -> Option<f32> {
+                let nv = o.values?;
+                let v = match *src {
+                    NodeSrc::Global => nv.global.get(id_of(k)).copied(),
+                    NodeSrc::Mp(m) => nv.mp.get(m).and_then(|x| x.get(id_of(k))).copied(),
+                }?;
+                v.is_finite().then_some(v)
+            };
+            let ext_t = |val: f32| -> f32 {
+                let (lo, hi) = o.values.map(|n| n.range).unwrap_or((0.0, 1.0));
+                ((val - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0)
+            };
+
+            let vcolt = |k: u32| -> (Color32, f32) {
+                if hl || fc.is_some() {
+                    return (base, f32::NAN);
+                }
+                if o.values.is_some() {
+                    return ext_val(k).map(|val| { let t = ext_t(val); (cm(t), t) }).unwrap_or((base, f32::NAN));
+                }
+                match self.field {
+                    Field::Scalar if mp_scalar && has_mp_scalar_range => {
+                        let t = ((p3_of(k).unwrap_or(mp_slo) - mp_slo) / (mp_shi - mp_slo)).clamp(0.0, 1.0);
+                        (cm(t), t)
+                    }
+                    Field::Displacement if mp_scalar && has_mp_scalar_range => {
+                        let t = ((p3_of(k).unwrap_or(mp_slo) - mp_slo) / (mp_shi - mp_slo)).clamp(0.0, 1.0);
+                        (cm(t), t)
+                    }
+                    Field::Displacement => {
+                        let t = (disp_of(k) / dmax).clamp(0.0, 1.0);
+                        (cm(t), t)
+                    }
+                    Field::Temperature if matches!(src, NodeSrc::Mp(_)) && has_t => {
+                        let t = ((p3_of(k).unwrap_or(o.t_range.0) - o.t_range.0) / (o.t_range.1 - o.t_range.0).max(1e-9)).clamp(0.0, 1.0);
+                        (cm(t), t)
+                    }
+                    _ => (base, f32::NAN),
+                }
+            };
+
+            // Update field legend for intercepted meshes
+            if o.values.is_none() && fc.is_none() && !hl {
+                match self.field {
+                    Field::Scalar if mp_scalar && has_mp_scalar_range => {
+                        rs.legend = Some(("\u{1}field", mp_slo, mp_shi));
+                    }
+                    Field::Displacement if mp_scalar && has_mp_scalar_range => {
+                        if rs.legend.is_none() {
+                            let lab = if mp_scalar_1d_only {
+                                if o.field_label.is_empty() { "tension / scalar" } else { "\u{1}field" }
+                            } else {
+                                "|u| [m]"
+                            };
+                            rs.legend = Some((lab, mp_slo, mp_shi));
+                        }
+                    }
+                    Field::Displacement => {
+                        rs.legend.get_or_insert(("|u| [m]", 0.0, dmax));
+                    }
+                    Field::Temperature if matches!(src, NodeSrc::Mp(_)) && has_t => {
+                        rs.legend = Some(("T [K]", o.t_range.0, o.t_range.1));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Smooth-shaded triangles (e.g., VBD cloth / soft tet surface with scalar=true)
+            if !tris.is_empty() {
+                let cn = corner_normals(&pos, tris.as_slice());
+                let blend = self.field == Field::None && o.values.is_none() && base.a() < 255;
+                rs.tris.reserve(tris.len());
+                for (ti, t) in tris.iter().enumerate() {
+                    if t.iter().any(|&k| k as usize >= pos.len()) {
+                        continue;
+                    }
+                    let vw = t.map(|k| pos[k as usize]);
+                    let cv = t.map(vcolt);
+                    rs.tris.push(WorldTri {
+                        v: vw,
+                        n: cn[ti],
+                        col: cv.map(|c| c.0),
+                        val: cv.map(|c| c.1),
+                        mat,
+                        comp: *comp,
+                        shade: true,
+                        raw: false,
+                        blend,
+                        look: u32::MAX,
+                        tex: u32::MAX,
+                        no_shadow: false,
+                    });
+                }
+                for l in lines.iter() {
+                    let (Some(&a), Some(&bb)) = (pos.get(l[0] as usize), pos.get(l[1] as usize)) else { continue };
+                    rs.segs.push(WorldSeg { a, b: bb, half: 0.5, rgba: Color32::from_black_alpha(90).to_srgba_unmultiplied(), id: u32::MAX });
+                }
+            } else if !lines.is_empty() {
+                // 1D mesh (VBD CableRod, spatial_tendon): smooth graded 3D tubes + capsule joint caps
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in &pos {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+                let span = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let rw = *line_radius as f64;
+                let draw_tube = *line_radius > 0.0 && span.is_finite() && span > 1e-9 && rw <= 0.35 * span;
+
+                let vcols: Vec<(Color32, f32)> = (0..n_verts).map(|k| vcolt(k as u32)).collect();
+                let mut tube_verts: Vec<bool> = if draw_tube { vec![false; n_verts] } else { vec![] };
+
+                for l in lines.iter() {
+                    let (ia, ib) = (l[0] as usize, l[1] as usize);
+                    let (Some(&a), Some(&bb)) = (pos.get(ia), pos.get(ib)) else { continue };
+                    let (ca, va) = vcols[ia];
+                    let (cb, vb) = vcols[ib];
+                    if draw_tube {
+                        let mid = [(a[0] + bb[0]) * 0.5, (a[1] + bb[1]) * 0.5, (a[2] + bb[2]) * 0.5];
+                        let zc = cam.depth(mid);
+                        let px = if cam.ortho { rw * cam.ortho_scale } else if zc > rw { rw / zc * cam.focal } else { f64::INFINITY };
+                        if px > 0.75 {
+                            append_graded_tube(&mut rs, a, bb, rw, ca, cb, va, vb, *comp, mat, 10);
+                            tube_verts[ia] = true;
+                            tube_verts[ib] = true;
+                            continue;
+                        }
+                    }
+                    let [r0, g0, b0, a0] = ca.to_srgba_unmultiplied();
+                    let [r1, g1, b1, a1] = cb.to_srgba_unmultiplied();
+                    let rgba = [
+                        ((r0 as u16 + r1 as u16) / 2) as u8,
+                        ((g0 as u16 + g1 as u16) / 2) as u8,
+                        ((b0 as u16 + b1 as u16) / 2) as u8,
+                        ((a0 as u16 + a1 as u16) / 2) as u8,
+                    ];
+                    rs.segs.push(WorldSeg { a, b: bb, half: 2.0, rgba, id: *comp });
+                }
+                if draw_tube {
+                    for (vi, &used) in tube_verts.iter().enumerate() {
+                        if used {
+                            append_sphere_or_octahedron(&mut rs, cam, true, pos[vi], rw, vcols[vi].0, *comp);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Append intercepted `Visual::Particles` (mpm_domain) colored by ||p(t) - p(0)|| or elevation z
+        if particle_field_active {
+            // Pass 1: global displacement / elevation ranges across particle clouds
+            let mut p_dmax: f32 = 0.0;
+            let mut p_zlo: f32 = f32::INFINITY;
+            let mut p_zhi: f32 = f32::NEG_INFINITY;
+            let mut any_disp_cloud = false;
+            let mut any_elev_cloud = false;
+            for v in visuals {
+                let Visual::Particles { comp, cloud, .. } = v else { continue };
+                if highlight.contains(comp) || fixed.contains_key(comp) {
+                    continue;
+                }
+                let pts = snap.particles.get(*cloud).map(|x| x.as_slice()).unwrap_or(&[]);
+                if pts.is_empty() {
+                    continue;
+                }
+                let ref_pts = reference.particles.get(*cloud).map(|x| x.as_slice());
+                if let Some(rp) = ref_pts
+                    && rp.len() == pts.len()
+                {
+                    any_disp_cloud = true;
+                    for (q, q0) in pts.iter().zip(rp.iter()) {
+                        let d = ((q[0] - q0[0]).powi(2) + (q[1] - q0[1]).powi(2) + (q[2] - q0[2]).powi(2)).sqrt();
+                        if d.is_finite() {
+                            p_dmax = p_dmax.max(d);
+                        }
+                    }
+                } else {
+                    any_elev_cloud = true;
+                    for q in pts {
+                        if q[2].is_finite() {
+                            p_zlo = p_zlo.min(q[2]);
+                            p_zhi = p_zhi.max(q[2]);
+                        }
+                    }
+                }
+            }
+
+            // Unify displacement legend with any existing |u| legend in the scene
+            let eff_dmax = if let Some(("|u| [m]", _, old_hi)) = rs.legend {
+                old_hi.max(p_dmax)
+            } else {
+                p_dmax
+            };
+            if any_disp_cloud && eff_dmax > 1e-9 {
+                if let Some(("|u| [m]", lo, hi)) = &mut rs.legend {
+                    *lo = 0.0;
+                    *hi = eff_dmax;
+                } else if rs.legend.is_none() {
+                    rs.legend = Some(("|u| [m]", 0.0, eff_dmax));
+                }
+            } else if any_elev_cloud && p_zlo.is_finite() && p_zhi > p_zlo + 1e-9 && rs.legend.is_none() {
+                rs.legend = Some(("z [m]", p_zlo, p_zhi));
+            }
+
+            // Pass 2: emit analytic spheres (or near-plane octahedra) with mapped colors
+            for v in visuals {
+                let Visual::Particles { comp, cloud, radius, color, name } = v else { continue };
+                let pts = snap.particles.get(*cloud).map(|x| x.as_slice()).unwrap_or(&[]);
+                if pts.is_empty() {
+                    continue;
+                }
+                let r = radius.max(1e-9);
+                let base_col = if highlight.contains(comp) {
+                    theme::vp_select(dark)
+                } else if let Some(&fc) = fixed.get(comp) {
+                    fc
+                } else {
+                    Color32::from_rgb(color[0], color[1], color[2])
+                };
+                let override_col = highlight.contains(comp) || fixed.contains_key(comp);
+                let ref_pts = reference.particles.get(*cloud).map(|x| x.as_slice());
+                let use_disp = !override_col && ref_pts.is_some_and(|rp| rp.len() == pts.len()) && eff_dmax > 1e-9;
+                let use_elev = !override_col && !ref_pts.is_some_and(|rp| rp.len() == pts.len()) && p_zlo.is_finite() && p_zhi > p_zlo + 1e-9;
+
+                rs.spheres.reserve(pts.len());
+                if use_disp {
+                    let rp = ref_pts.unwrap();
+                    let inv = 1.0 / eff_dmax;
+                    for (q, q0) in pts.iter().zip(rp.iter()) {
+                        let d = ((q[0] - q0[0]).powi(2) + (q[1] - q0[1]).powi(2) + (q[2] - q0[2]).powi(2)).sqrt();
+                        let col = cm((d * inv).clamp(0.0, 1.0));
+                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, col, *comp);
+                    }
+                } else if use_elev {
+                    let inv = 1.0 / (p_zhi - p_zlo);
+                    for q in pts {
+                        let col = cm(((q[2] - p_zlo) * inv).clamp(0.0, 1.0));
+                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, col, *comp);
+                    }
+                } else {
+                    for q in pts {
+                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, base_col, *comp);
+                    }
+                }
+                if self.show_names && !name.is_empty() {
+                    let q = pts[0];
+                    let p = [q[0] as f64, q[1] as f64, q[2] as f64];
+                    if cam.p(p).is_some() {
+                        rs.labels.push((p, name.clone(), tc));
+                    }
+                }
+            }
+        }
+
+        rs
+    }
+
     /// Builds the projected scene (triangles, spheres, line segments, labels) and the field legend.
     fn build_scene<'c>(&self, cam: &'c Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> (Scene<'c>, Option<(&'static str, f32, f32)>) {
-        let so = self.scene_opts(o, reference, dark);
-        let rs = RenderScene::extract(visuals, snap, &so, cam, true, &self.scene_cache);
+        let rs = self.extract_render_scene(cam, visuals, snap, reference, o, dark);
         (project(&rs, cam), rs.legend)
     }
 
@@ -725,6 +1213,12 @@ impl View3D {
     /// Hash of everything the image (and the overlay built with it) depends on; without `with_cam` the camera and the viewport
     /// are left out (the key of the world-space scene).
     #[allow(clippy::too_many_arguments)]
+    /// Whether the live ray-traced renderer (Enhanced / Path traced) will draw this frame.
+    pub fn live_active(&self) -> bool {
+        let err_active = self.live_err.is_some() && self.live.preset == self.live_prev;
+        view3d_gpu::available() && self.live.preset != LivePreset::Raster && !err_active
+    }
+
     /// Reports whether the live path tracer (Enhanced / Path traced) is active and has converged on the latest scene revision.
     pub fn live_export_state(&self) -> LiveExportState {
         let max_spp = self.live.max_spp.max(1);
@@ -783,6 +1277,10 @@ impl View3D {
             for m in &reference.mp {
                 k.pod(m);
             }
+            k.u64(reference.particles.len() as u64);
+            for p in &reference.particles {
+                k.pod(p);
+            }
         }
         k.f32(o.t_range.0);
         k.f32(o.t_range.1);
@@ -840,11 +1338,17 @@ impl View3D {
         }
         k.u64(o.liquids.len() as u64);
         for l in &o.liquids {
-            k.pod(&l.verts);
-            k.pod(&l.tris);
-            k.pod(&l.normals);
-            k.pod(&l.foam);
-            k.pod(&l.field_colors);
+            k.u64(l.rev);
+            k.u64(Arc::as_ptr(&l.verts) as usize as u64);
+            k.u64(l.verts.len() as u64);
+            k.u64(Arc::as_ptr(&l.tris) as usize as u64);
+            k.u64(l.tris.len() as u64);
+            k.u64(Arc::as_ptr(&l.normals) as usize as u64);
+            k.u64(l.normals.len() as u64);
+            k.u64(Arc::as_ptr(&l.foam) as usize as u64);
+            k.u64(l.foam.len() as u64);
+            k.u64(Arc::as_ptr(&l.field_colors) as usize as u64);
+            k.u64(l.field_colors.len() as u64);
             k.u64(l.style as u64);
             k.f32(l.opacity);
             k.f32(l.foam_strength);
@@ -862,6 +1366,11 @@ impl View3D {
             k.pod(p);
             k.f32(*r);
             k.color(*c);
+        }
+        k.u64(o.sphere_batches.len() as u64);
+        for b in &o.sphere_batches {
+            k.u64(Arc::as_ptr(b) as usize as u64);
+            k.u64(b.len() as u64);
         }
         for (p, c, w) in &o.polylines {
             k.pod(p);
@@ -954,25 +1463,45 @@ impl View3D {
             self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         }
         let mut ev = ViewEvents::default();
-        let avail = ui.available_size().max(Vec2::new(100.0, 100.0));
+        let mut avail = ui.available_size();
+        if ui.clip_rect().right().is_finite() {
+            avail.x = avail.x.min((ui.clip_rect().right() - ui.cursor().min.x).max(100.0));
+        }
+        let avail = avail.max(Vec2::new(100.0, 100.0));
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_gray(26) } else { Color32::from_rgb(236, 238, 242) };
+        robotics_viz::set_viewport_dark(dark);
+        let bg = theme::vp_bg(dark);
         painter.rect_filled(rect, 0.0, bg);
-        let shift = ui.input(|i| i.modifiers.shift);
+
+        let nav_bounds = bbox_opts_valid(visuals, snap, o);
+        let (min_dist, max_dist) = geom_nav::limits(nav_bounds);
+        let show_results_nav = !self.ext_nav && rect.width() > 260.0 && rect.height() > 180.0;
+        let mut moved = false;
+        if show_results_nav {
+            let mut nav_st = std::mem::take(&mut self.nav);
+            moved |= geom_nav::results_nav_begin(ui, self, &mut nav_st, rect);
+            self.nav = nav_st;
+        }
+        let nav_claimed = show_results_nav && self.nav.claimed();
+
+        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
         let primary_tool = o.paint_mode || o.box_select;
         let orbit_btn = if primary_tool { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-        let mut moved = false;
-        if !self.ext_nav && resp.dragged_by(orbit_btn) && !shift {
+        let mid_orbit = resp.dragged_by(egui::PointerButton::Middle) && !shift && !ctrl;
+        let mid_pan = resp.dragged_by(egui::PointerButton::Middle) && shift;
+        let mid_zoom = resp.dragged_by(egui::PointerButton::Middle) && ctrl;
+
+        if !self.ext_nav && !nav_claimed && ((resp.dragged_by(orbit_btn) && !shift) || mid_orbit) {
             let d = resp.drag_delta();
             self.yaw -= d.x as f64 * 0.008;
-            self.pitch = (self.pitch + d.y as f64 * 0.008).clamp(-1.5, 1.5);
+            self.pitch = (self.pitch + d.y as f64 * 0.008).clamp(-1.55, 1.55);
             moved |= d != Vec2::ZERO;
         }
         let (r, u, f, mut eye) = self.basis();
-        let pan = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(orbit_btn) && shift) || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
-        if pan && !self.ext_nav {
+        let pan = mid_pan || (resp.dragged_by(orbit_btn) && shift) || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
+        if pan && !self.ext_nav && !nav_claimed {
             let d = resp.drag_delta();
             if d != Vec2::ZERO {
                 let k = self.dist * 0.0015;
@@ -981,22 +1510,33 @@ impl View3D {
                 moved = true;
             }
         }
-        ev.hovered = resp.hovered();
-        if resp.hovered() && !self.ext_nav {
-            let s = ui.input(|i| i.smooth_scroll_delta.y + (i.zoom_delta() - 1.0) * 200.0);
-            if s != 0.0 {
-                self.dist *= (-(s as f64) * 0.002).exp();
+        if mid_zoom && !self.ext_nav && !nav_claimed {
+            let d = resp.drag_delta();
+            if d.y != 0.0 {
+                self.dist = (self.dist * (d.y as f64 * 0.01).exp()).clamp(min_dist, max_dist.max(min_dist * 10.0));
                 moved = true;
             }
         }
-        if resp.double_clicked() && !self.ext_nav {
-            if let Some((lo, hi)) = bbox_opts_valid(visuals, snap, o) {
+        ev.hovered = resp.hovered() && !nav_claimed;
+        if resp.hovered() && !self.ext_nav && !nav_claimed {
+            let s = ui.input(|i| i.smooth_scroll_delta.y + (i.zoom_delta() - 1.0) * 200.0);
+            if s != 0.0 {
+                self.dist = (self.dist * (-(s as f64) * 0.002).exp()).clamp(min_dist, max_dist.max(min_dist * 10.0));
+                moved = true;
+            }
+        }
+        if resp.double_clicked() && !self.ext_nav && !nav_claimed {
+            if let Some((lo, hi)) = nav_bounds {
                 self.fit_box(lo, hi);
             }
             if let Some(c) = o.orbit_center {
                 self.target = c;
                 self.user_panned = false;
             }
+            moved = true;
+        }
+        if !self.ext_nav {
+            self.dist = self.dist.clamp(min_dist, max_dist.max(min_dist * 10.0));
         }
         let now = ui.input(|i| i.time);
         if moved {
@@ -1057,10 +1597,7 @@ impl View3D {
                 // world-space scene for the renderer (new revision when its inputs change; a moving camera keeps it), and the
                 // overlay of egui projected through the current camera
                 if self.live_scene.as_ref().is_none_or(|s| s.key != scene_key) {
-                    let mut rs = {
-                        let so = self.scene_opts(o, reference, dark);
-                        RenderScene::extract(visuals, snap, &so, &cam, true, &self.scene_cache)
-                    };
+                    let mut rs = self.extract_render_scene(&cam, visuals, snap, reference, o, dark);
                     rs.media = o.media.as_ref().map(|m| m.media.clone());
                     rs.base_dir = self.model_dir.clone();
                     self.live_rev += 1;
@@ -1123,9 +1660,9 @@ impl View3D {
         }
 
         // picking: the component / sub-entity and depth of the pixel under the cursor
-        if let Some(pp) = resp.hover_pos() {
+        if let Some(pp) = resp.hover_pos().filter(|_| !nav_claimed) {
             let hit = if fr.live {
-                // the live renderer returns the component only: no depth for the hover point
+                // the live renderer returns the component id; world depth falls back to CPU ray-triangle intersection below
                 let (x, y) = (((pp.x - rect.min.x) * ppp).clamp(0.0, wpx as f32 - 1.0) as u32, ((pp.y - rect.min.y) * ppp).clamp(0.0, hpx as f32 - 1.0) as u32);
                 self.live_view.as_ref().and_then(|lv| lv.pick(x, y)).map(|id| (id, f32::INFINITY))
             } else if fr.on_gpu {
@@ -1169,8 +1706,11 @@ impl View3D {
             } else {
                 match surf_hit {
                     Some((comp, z)) => {
-                        if !fr.live {
+                        if z.is_finite() {
                             ev.hover_point = Some(fr.cam.unproject(pp, z as f64));
+                        } else if let Some(ls) = &self.live_scene {
+                            // Live renderer returns infinite depth: fall back to CPU ray-triangle/sphere intersection
+                            ev.hover_point = ray_pick_live_scene(&fr.cam, pp, &ls.scene, comp);
                         }
                         ev.hovered_sub = PickSubId::unpack(comp);
                         if resp.clicked() {
@@ -1238,8 +1778,8 @@ impl View3D {
             painter.image(fr.tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         if let Some(r) = active_box {
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 165, 255, 45));
-            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::from_rgb(90, 165, 255)), egui::StrokeKind::Inside);
+            painter.rect_filled(r, 0.0, theme::sel_box_fill_for(dark));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, theme::sel_box_stroke_for(dark)), egui::StrokeKind::Inside);
         }
         // overlay markers (no depth)
         for (pts, s) in &fr.overlay {
@@ -1271,26 +1811,129 @@ impl View3D {
                 painter.circle_filled(s.0, *r, *c);
             }
         }
-        draw_labels(&painter, rect, fr.labels.clone(), dark);
-        if !o.overlay.is_empty() {
-            painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &o.overlay, FontId::monospace(13.0), tc);
+
+        // Snapshot frame metadata we still need before mutably updating `self.label_cache` / `self.nav`
+        let fr_key = fr.key;
+        let fr_legend = fr.legend;
+        let fr_anchors = fr.anchors.clone();
+        let fr_labels = fr.labels.clone();
+
+        draw_labels_cached(&painter, rect, fr_key, &fr_labels, dark, &mut self.label_cache);
+
+        let scrim = theme::scrim_fill(dark);
+        let scrim_stroke = Stroke::new(1.0, theme::popover_stroke(dark));
+
+        // Built-in navigation overlay at the top-right (orientation gizmo) + top-left (Fit/Reset/View/Persp bar)
+        let mut results_gizmo_rect: Option<Rect> = None;
+        let mut results_bar_rect: Option<Rect> = None;
+        if show_results_nav {
+            let mut nav_st = std::mem::take(&mut self.nav);
+            let (_, gz_r, bar_r) = geom_nav::results_nav_finish(ui, self, &mut nav_st, rect, nav_bounds);
+            self.nav = nav_st;
+            results_gizmo_rect = Some(gz_r);
+            results_bar_rect = Some(bar_r);
         }
-        // render preset selector and status over the top right corner (drawn before legends so
-        // legends can sit strictly below its actual height without overlapping it)
+
+        // Render preset selector directly below the top-right orientation gizmo (compact, fixed width;
+        // performance status is drawn at the bottom-right so this box never resizes)
+        let gz_bottom = results_gizmo_rect
+            .map(|r| r.bottom())
+            .or_else(|| self.ext_nav.then(|| geom_nav::gizmo_overlay_rect(rect, None).bottom()));
         self.live_ui_rect = None;
+        let mut perf_rect: Option<Rect> = None;
         if self.live_ui && view3d_gpu::available() && rect.width() > 220.0 {
-            let bar = Rect::from_min_max(Pos2::new(rect.right() - 340.0f32.min(rect.width() - 16.0), rect.top() + 4.0), Pos2::new(rect.right() - 8.0, rect.top() + 80.0));
+            let live_top = gz_bottom.map_or(rect.top() + 6.0, |b| b + 8.0);
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.right() - 200.0f32.min(rect.width() - 16.0), live_top),
+                Pos2::new(rect.right() - 8.0, live_top + 44.0),
+            );
             let salt = format!("v3d_live_{:p}", self as *const Self);
             let mut changed = false;
+            let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
             let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Max)), |ui| {
-                let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-                changed = render_panel::overlay(ui, &mut self.live, info, &salt);
+                egui::Frame::NONE
+                    .fill(scrim)
+                    .stroke(scrim_stroke)
+                    .corner_radius(theme::R_MD)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        changed = render_panel::overlay(ui, &mut self.live, info, &salt);
+                    });
             });
             self.live_ui_rect = Some(resp.response.rect);
             if changed {
                 ui.ctx().request_repaint();
             }
+
+            // Bottom-right rendering performance readout (separate from the controls box)
+            let info_status = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+            if let Some((status_txt, status_col)) = render_panel::status_text(&self.live, info_status, dark) {
+                let max_perf_w = (rect.width() - 24.0).max(120.0);
+                let g = painter.layout(status_txt, FontId::proportional(theme::FONT_MIN), status_col, max_perf_w);
+                let pad = Vec2::new(7.0, 3.0);
+                let sz = g.size() + pad * 2.0;
+                let pill = Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
+                painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
+                painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+                painter.galley(pill.min + pad, g, status_col);
+                perf_rect = Some(pill);
+            }
         }
+
+        // Top-left overlay readout (multi-line safe, plated with themed scrim, positioned below nav bar if shown)
+        let mut left_y = results_bar_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 6.0);
+        let mut left_right = results_bar_rect.map_or(rect.left() + 8.0, |r| r.right());
+        if !o.overlay.is_empty() {
+            let max_ov_w = (rect.width() * 0.56).max(160.0).min((rect.width() - 120.0).max(120.0));
+            let ov_galley = painter.layout(o.overlay.clone(), FontId::monospace(12.0), tc, max_ov_w);
+            let pad = Vec2::new(8.0, 5.0);
+            let ov_rect = Rect::from_min_size(Pos2::new(rect.left() + 8.0, left_y), ov_galley.size() + pad * 2.0);
+            painter.rect_filled(ov_rect, CornerRadius::same(theme::R_SM), scrim);
+            painter.rect_stroke(ov_rect, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+            painter.galley(ov_rect.min + pad, ov_galley, tc);
+            left_y = ov_rect.bottom() + 6.0;
+            left_right = left_right.max(ov_rect.right());
+        }
+
+        // Value tags: stacked boxes at component anchors (clamped inside rect), unanchored listed below `o.overlay`
+        let mut stack: HashMap<u32, f32> = Default::default();
+        let mut corner_y = left_y;
+        let clamp_bounds = rect.shrink(4.0);
+        for (c, t, col) in &o.tags {
+            let at = c.and_then(|c| fr_anchors.get(&c).copied().map(|p| (c, p)));
+            let galley = painter.layout_no_wrap(t.clone(), FontId::monospace(12.0), *col);
+            let pad = Vec2::new(4.0, 3.0);
+            let box_sz = galley.size() + pad * 2.0;
+            let (r, leader) = match at {
+                Some((c, p)) => {
+                    let k = stack.entry(c).or_insert(0.0);
+                    let raw_tl = p + Vec2::new(14.0, -24.0 - *k);
+                    *k += box_sz.y + 4.0;
+                    let mut r = Rect::from_min_size(raw_tl, box_sz);
+                    let dx = if r.right() > clamp_bounds.right() { clamp_bounds.right() - r.right() } else if r.left() < clamp_bounds.left() { clamp_bounds.left() - r.left() } else { 0.0 };
+                    let dy = if r.bottom() > clamp_bounds.bottom() { clamp_bounds.bottom() - r.bottom() } else if r.top() < clamp_bounds.top() { clamp_bounds.top() - r.top() } else { 0.0 };
+                    r = r.translate(Vec2::new(dx, dy));
+                    (r, Some(p))
+                }
+                None => {
+                    let r = Rect::from_min_size(Pos2::new(rect.left() + 8.0, corner_y), box_sz);
+                    corner_y += box_sz.y + 4.0;
+                    left_right = left_right.max(r.right());
+                    (r, None)
+                }
+            };
+            if let Some(p) = leader {
+                let near = Pos2::new(p.x.clamp(r.left(), r.right()), p.y.clamp(r.top(), r.bottom()));
+                painter.line_segment([p, near], Stroke::new(1.0, col.gamma_multiply(0.65)));
+            }
+            painter.rect_filled(r, CornerRadius::same(theme::R_SM), scrim);
+            painter.rect_stroke(r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, col.gamma_multiply(0.75)), StrokeKind::Inside);
+            painter.galley(r.min + pad, galley, *col);
+        }
+
+        // Colorbar legends: stacked vertically along the right edge below render settings & gizmo,
+        // minimizable to compact side tabs and auto-collapsed to fit the available viewport height.
+        self.legend_rects.clear();
         let cmap = self.cmap;
         let cm = move |t: f32| -> Color32 {
             match cmap {
@@ -1301,57 +1944,146 @@ impl View3D {
                 None => colormap(t),
             }
         };
-        let mut all_legends: Vec<(Rect, String, f32, f32)> = Vec::new();
-        for (i, (lab, lo, hi)) in o.legends.iter().enumerate() {
-            // to the left of the main legend, one column per legend
-            let r2 = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 84.0 * (i + 1) as f32, rect.bottom()));
-            all_legends.push((r2, lab.clone(), *lo, *hi));
-        }
+        let mut all_legends: Vec<(String, f32, f32)> = Vec::new();
         if let Some((lab, lo, hi)) = &o.legend {
-            all_legends.push((rect, lab.clone(), *lo, *hi));
-        } else if let Some((lab, lo, hi)) = fr.legend {
-            // the scalar field's legend carries the field's own name
+            all_legends.push((lab.clone(), *lo, *hi));
+        } else if let Some((lab, lo, hi)) = fr_legend {
             let lab = if lab == "\u{1}field" { if o.field_label.is_empty() { "field" } else { o.field_label.as_str() } } else { lab };
-            all_legends.push((rect, lab.to_string(), lo, hi));
+            all_legends.push((lab.to_string(), lo, hi));
+        }
+        for (lab, lo, hi) in &o.legends {
+            all_legends.push((lab.clone(), *lo, *hi));
         }
         if !all_legends.is_empty() {
-            let legend_top = self.live_ui_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 8.0);
-            let galleys: Vec<Arc<egui::Galley>> = all_legends.iter().map(|(_, lab, _, _)| painter.layout(lab.clone(), FontId::proportional(11.0), tc, 78.0)).collect();
-            let max_label_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
-            let bar_top = legend_top + max_label_h + 4.0;
-            let bar_h = 160.0_f32.min((rect.bottom() - bar_top - 26.0).max(40.0));
-            for ((col_rect, _, lo, hi), g) in all_legends.into_iter().zip(galleys) {
-                draw_legend(&painter, col_rect, bar_top, bar_h, g, lo, hi, tc, &cm);
+            let top_guard = self
+                .live_ui_rect
+                .map_or(rect.top() + 8.0, |r| r.bottom() + 8.0)
+                .max(gz_bottom.map_or(rect.top() + 8.0, |b| b + 8.0));
+            let bottom_guard = perf_rect.map_or(rect.bottom() - 34.0, |p| p.top() - 8.0);
+            let avail_h = (bottom_guard - top_guard).max(0.0);
+
+            let card_w = 102.0_f32.min((rect.right() - (left_right + 14.0)).max(84.0));
+            let tab_h = 24.0_f32;
+            let gap = 6.0_f32;
+            let bar_h = if all_legends.len() > 1 { 112.0_f32 } else { 136.0_f32 };
+
+            let galleys: Vec<Arc<egui::Galley>> = all_legends
+                .iter()
+                .map(|(lab, _, _)| painter.layout(lab.clone(), FontId::proportional(theme::FONT_MIN), tc, (card_w - 26.0).max(48.0)))
+                .collect();
+            let exp_heights: Vec<f32> = galleys.iter().map(|g| g.size().y.max(14.0) + 14.0 + bar_h + 10.0).collect();
+
+            // Auto-collapse to fit the most expanded legends that fit vertically on the screen,
+            // while honoring manual expand/collapse toggles.
+            let n = all_legends.len();
+            let mut expanded = vec![false; n];
+            let mut used_h = (n as f32) * tab_h + (n.saturating_sub(1) as f32) * gap;
+            // Pass 1: honor explicitly expanded legends first (as long as they fit)
+            for i in 0..n {
+                if self.legend_collapsed.get(&all_legends[i].0) == Some(&false) {
+                    let extra = (exp_heights[i] - tab_h).max(0.0);
+                    if used_h + extra <= avail_h + 1.0 {
+                        expanded[i] = true;
+                        used_h += extra;
+                    }
+                }
+            }
+            // Pass 2: auto-expand remaining non-manually-collapsed legends while space permits
+            for i in 0..n {
+                if !expanded[i] && self.legend_collapsed.get(&all_legends[i].0) != Some(&true) {
+                    let extra = (exp_heights[i] - tab_h).max(0.0);
+                    if used_h + extra <= avail_h + 1.0 {
+                        expanded[i] = true;
+                        used_h += extra;
+                    }
+                }
+            }
+
+            let mut cur_y = top_guard;
+            let view_salt = format!("v3d_leg_{:p}", self as *const Self);
+            for (i, ((lab, lo, hi), g)) in all_legends.into_iter().zip(galleys).enumerate() {
+                if cur_y + tab_h > bottom_guard + 2.0 {
+                    break;
+                }
+                if expanded[i] {
+                    let h_card = exp_heights[i].min((bottom_guard - cur_y).max(tab_h));
+                    let hdr_h = g.size().y.max(14.0) + 8.0;
+                    let actual_bar_h = (h_card - hdr_h - 14.0).max(36.0);
+                    let plate = Rect::from_min_max(
+                        Pos2::new((rect.right() - 8.0 - card_w).max(rect.left() + 4.0), cur_y),
+                        Pos2::new(rect.right() - 8.0, cur_y + h_card),
+                    );
+                    let bar_top = plate.top() + hdr_h + 4.0;
+                    draw_legend(&painter, plate, bar_top, actual_bar_h, g, lo, hi, tc, dark, &cm);
+
+                    // Collapse button in the top-right corner of the legend card
+                    let btn_rect = Rect::from_min_size(Pos2::new(plate.right() - 20.0, plate.top() + 3.0), Vec2::splat(16.0));
+                    let btn_resp = ui.interact(btn_rect, egui::Id::unique((&view_salt, "min", i)), Sense::click());
+                    let btn_col = if btn_resp.hovered() { tc } else { ui.visuals().weak_text_color() };
+                    painter.text(btn_rect.center(), Align2::CENTER_CENTER, "▸", FontId::proportional(11.0), btn_col);
+                    if btn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if btn_resp.on_hover_text(format!("Collapse '{lab}' legend")).clicked() {
+                        self.legend_collapsed.insert(lab, true);
+                        ui.ctx().request_repaint();
+                    }
+                    self.legend_rects.push(plate);
+                    cur_y = plate.bottom() + gap;
+                } else {
+                    // Minimized side tab docked to the right edge with label + mini gradient swatch
+                    let max_lbl_w = (rect.right() - (left_right + 48.0)).clamp(56.0, 168.0);
+                    let tg = painter.layout_no_wrap(lab.clone(), FontId::proportional(theme::FONT_MIN), tc);
+                    let lbl_w = tg.size().x.min(max_lbl_w);
+                    let tab_w = (lbl_w + 34.0).min(rect.width() - 16.0);
+                    let tab = Rect::from_min_max(
+                        Pos2::new((rect.right() - 8.0 - tab_w).max(rect.left() + 4.0), cur_y),
+                        Pos2::new(rect.right() - 8.0, cur_y + tab_h),
+                    );
+                    let tab_resp = ui.interact(tab, egui::Id::unique((&view_salt, "tab", i)), Sense::click());
+                    let fill = if tab_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
+                    painter.rect_filled(tab, CornerRadius::same(theme::R_SM), fill);
+                    painter.rect_stroke(tab, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+
+                    // Left chevron + mini vertical colormap swatch + label
+                    painter.text(Pos2::new(tab.left() + 8.0, tab.center().y), Align2::CENTER_CENTER, "◂", FontId::proportional(11.0), tc);
+                    let sw = Rect::from_center_size(Pos2::new(tab.left() + 19.0, tab.center().y), Vec2::new(6.0, 14.0));
+                    for s in 0..7 {
+                        let t0 = s as f32 / 7.0;
+                        let y1 = sw.bottom() - t0 * sw.height();
+                        let y0 = sw.bottom() - (s + 1) as f32 / 7.0 * sw.height();
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)), 0.0, cm(t0 + 0.5 / 7.0));
+                    }
+                    let clip_lbl = Rect::from_min_max(Pos2::new(sw.right() + 5.0, tab.top()), Pos2::new(tab.right() - 6.0, tab.bottom()));
+                    painter.with_clip_rect(clip_lbl).galley(Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5), tg, tc);
+
+                    if tab_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if tab_resp.on_hover_text(format!("Expand '{lab}' legend")).clicked() {
+                        self.legend_collapsed.insert(lab, false);
+                        ui.ctx().request_repaint();
+                    }
+                    self.legend_rects.push(tab);
+                    cur_y = tab.bottom() + gap;
+                }
             }
         }
-        // value tags: stacked boxes at the component, the rest listed in the corner
-        let mut stack: HashMap<u32, f32> = Default::default();
-        let mut corner_y = rect.top() + 30.0;
-        let tag_bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 28, 210) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 220) };
-        for (c, t, col) in &o.tags {
-            let at = c.and_then(|c| fr.anchors.get(&c).copied().map(|p| (c, p)));
-            let galley = painter.layout_no_wrap(t.clone(), FontId::monospace(12.0), *col);
-            let pos = match at {
-                Some((c, p)) => {
-                    let k = stack.entry(c).or_insert(0.0);
-                    let q = p + Vec2::new(14.0, -24.0 - *k);
-                    *k += galley.size().y + 6.0;
-                    painter.line_segment([p, q + Vec2::new(0.0, galley.size().y)], Stroke::new(1.0, col.gamma_multiply(0.6)));
-                    q
-                }
-                None => {
-                    let q = Pos2::new(rect.left() + 10.0, corner_y);
-                    corner_y += galley.size().y + 6.0;
-                    q
-                }
-            };
-            let r = Rect::from_min_size(pos, galley.size()).expand(3.0);
-            painter.rect_filled(r, 3.0, tag_bg);
-            painter.rect_stroke(r, 3.0, Stroke::new(1.0, col.gamma_multiply(0.7)), egui::StrokeKind::Inside);
-            painter.galley(pos, galley, *col);
+
+        // Bottom-left shortcut hint pill (clamped so it never overlaps the bottom-right performance pill)
+        let hint = o.hint.clone().unwrap_or_else(|| "drag: orbit · middle: orbit · shift/right: pan · wheel: zoom · double-click: fit".into());
+        let hint_max_right = perf_rect.map_or(rect.right() - 8.0, |p| p.left() - 10.0);
+        let hint_avail_w = hint_max_right - (rect.left() + 8.0);
+        if !hint.is_empty() && hint_avail_w > 110.0 {
+            let hint_col = ui.visuals().weak_text_color();
+            let g = painter.layout(hint, FontId::proportional(theme::FONT_MIN), hint_col, (hint_avail_w - 14.0).max(80.0));
+            let pad = Vec2::new(7.0, 3.0);
+            let sz = g.size() + pad * 2.0;
+            let pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - 8.0 - sz.y), sz);
+            painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
+            painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+            painter.galley(pill.min + pad, g, hint_col);
         }
-        let hint = o.hint.clone().unwrap_or_else(|| "drag: orbit · shift/right-drag: pan · scroll: zoom · double-click: fit".into());
-        painter.text(rect.left_bottom() + Vec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, hint, FontId::proportional(11.0), Color32::GRAY);
         ev
     }
 
@@ -1374,9 +2106,85 @@ fn project_overlay(rs: &RenderScene, cam: &Cam) -> (Vec<(Pos2, String, Color32)>
     (labels, anchors, overlay)
 }
 
+/// CPU ray-triangle / ray-sphere fallback for `LiveView::pick` when the live raytracer returns an
+/// entity ID without depth, keeping Stage 3 `TangentChain`, `PickPoint` and Brush tools functional
+/// in Enhanced and Path Traced modes.
+fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32) -> Option<[f64; 3]> {
+    let dx = (pp.x - cam.c.x) as f64;
+    let dy = (cam.c.y - pp.y) as f64;
+    let (orig, dir) = if cam.ortho {
+        let inv = 1.0 / cam.ortho_scale.max(1e-12);
+        (add(cam.eye, add(scale(cam.r, dx * inv), scale(cam.u, dy * inv))), cam.f)
+    } else {
+        let inv_f = 1.0 / cam.focal.max(1e-12);
+        let d = add(cam.f, add(scale(cam.r, dx * inv_f), scale(cam.u, dy * inv_f)));
+        (cam.eye, norm(d))
+    };
+
+    let mut best_match = f64::INFINITY;
+    let mut best_any = f64::INFINITY;
+
+    // Möller–Trumbore ray-triangle intersection (double-sided)
+    for t in &scene.tris {
+        let e1 = sub(t.v[1], t.v[0]);
+        let e2 = sub(t.v[2], t.v[0]);
+        let pvec = cross(dir, e2);
+        let det = dot(e1, pvec);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = sub(orig, t.v[0]);
+        let u = dot(tvec, pvec) * inv_det;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let qvec = cross(tvec, e1);
+        let v = dot(dir, qvec) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let dist = dot(e2, qvec) * inv_det;
+        if dist > 1e-6 {
+            if t.comp == want_comp && dist < best_match {
+                best_match = dist;
+            }
+            if dist < best_any {
+                best_any = dist;
+            }
+        }
+    }
+
+    // Ray-sphere intersection
+    for s in &scene.spheres {
+        let oc = sub(orig, s.center);
+        let b = dot(oc, dir);
+        let c = dot(oc, oc) - s.radius * s.radius;
+        let disc = b * b - c;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            let dist = if -b - sq > 1e-6 { -b - sq } else { -b + sq };
+            if dist > 1e-6 {
+                if s.comp == want_comp && dist < best_match {
+                    best_match = dist;
+                }
+                if dist < best_any {
+                    best_any = dist;
+                }
+            }
+        }
+    }
+
+    let hit_t = if best_match.is_finite() { best_match } else { best_any };
+    hit_t.is_finite().then(|| add(orig, scale(dir, hit_t)))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_legend(painter: &egui::Painter, rect: Rect, bar_top: f32, h: f32, g: Arc<egui::Galley>, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
-    let bar = Rect::from_min_size(Pos2::new(rect.right() - 34.0, bar_top), Vec2::new(14.0, h));
+fn draw_legend(painter: &egui::Painter, plate: Rect, bar_top: f32, h: f32, g: Arc<egui::Galley>, lo: f32, hi: f32, tc: Color32, dark: bool, cm: &dyn Fn(f32) -> Color32) {
+    painter.rect_filled(plate, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
+    painter.rect_stroke(plate, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+
+    let bar = Rect::from_min_size(Pos2::new(plate.right() - 22.0, bar_top), Vec2::new(14.0, h));
     let n = 32;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
@@ -1384,12 +2192,15 @@ fn draw_legend(painter: &egui::Painter, rect: Rect, bar_top: f32, h: f32, g: Arc
         let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * h;
         painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(t0 + 0.5 / n as f32));
     }
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
     let f = |v: f32| super::viewkit::fmt2(v as f64);
-    painter.text(bar.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(11.0), tc);
-    painter.text(bar.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(11.0), tc);
-    // the label over the bar, wrapped to the width of a legend column and kept inside the view
-    let x = (bar.center().x - 0.5 * g.size().x).min(rect.right() - 4.0 - g.size().x);
-    painter.galley(Pos2::new(x, bar.top() - 4.0 - g.size().y), g, tc);
+    let mid = 0.5 * (lo + hi);
+    painter.text(bar.left_top() + Vec2::new(-5.0, 2.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(theme::FONT_MIN), tc);
+    painter.text(Pos2::new(bar.left() - 5.0, bar.center().y), Align2::RIGHT_CENTER, f(mid), FontId::proportional(theme::FONT_MIN), tc);
+    painter.text(bar.left_bottom() + Vec2::new(-5.0, -2.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(theme::FONT_MIN), tc);
+    // the label over the bar, left-aligned with room on the right for the collapse chevron
+    let x = plate.left() + 7.0;
+    painter.galley(Pos2::new(x, plate.top() + 5.0), g, tc);
 }
 
 /// Renders `visuals` at `snap` into an image (software rasterizer; used for thumbnails).
@@ -1402,7 +2213,7 @@ pub fn render_image(visuals: &[Visual], snap: &Snapshot, w: usize, h: usize, dar
     let cam = Cam { eye, r, u, f, focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(), ortho: false, ortho_scale: 0.0, ortho_inv_far: 0.0, c: rect.center(), view: rect };
     let o = DrawOpts::default();
     let (sc, _) = v.build_scene(&cam, visuals, snap, snap, &o, dark);
-    let bg = if dark { Color32::from_gray(26) } else { Color32::from_rgb(236, 238, 242) };
+    let bg = theme::vp_bg(dark);
     zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0
 }
 
@@ -1412,77 +2223,250 @@ fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
     (egui::ColorImage { size: [w, h], pixels: r.pixels, source_size: Vec2::new(w as f32, h as f32) }, r.pick)
 }
 
-/// Draws part labels without overlap: each label starts next to its anchor and, if that spot is
-/// taken, moves outwards to the nearest free one. A label that ended up away from its anchor gets
-/// a leader line (and a dot on the part) so it can still be traced back.
-fn draw_labels(painter: &egui::Painter, view: Rect, labels: Vec<(Pos2, String, Color32)>, dark: bool) {
+/// Draws part labels without overlap, caching the ring-search placement across frames when
+/// `(frame_key, dark, view)` are unchanged.
+fn draw_labels_cached(
+    painter: &egui::Painter,
+    view: Rect,
+    frame_key: u64,
+    labels: &[(Pos2, String, Color32)],
+    dark: bool,
+    cache: &mut Option<LabelCache>,
+) {
     if labels.is_empty() {
+        *cache = None;
         return;
     }
-    let bg = if dark { Color32::from_rgba_unmultiplied(20, 22, 28, 190) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) };
+    let bg = theme::scrim_fill(dark);
     let pad = 2.0;
-    // lay out the left-most anchors first so the result does not flicker with the visual order
-    let mut items: Vec<_> = labels.into_iter().map(|(p, t, c)| (p, painter.layout_no_wrap(t, FontId::proportional(12.0), c), c)).collect();
-    items.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
-    let bounds = view.shrink(2.0);
-    let mut placed: Vec<Rect> = vec![];
-    let mut out = vec![];
-    for (anchor, galley, col) in items {
-        let size = galley.size() + Vec2::splat(2.0 * pad);
-        // candidate top-left corners: the default spot (up-right of the anchor), then rings of growing radius
-        let try_at = |tl: Pos2| -> Option<Rect> {
-            let r = Rect::from_min_size(tl, size);
-            (bounds.contains_rect(r) && !placed.iter().any(|q| q.intersects(r.expand(1.0)))).then_some(r)
-        };
-        let base = anchor + Vec2::new(6.0, -6.0 - size.y);
-        let mut spot = try_at(base);
-        let mut ring = 1;
-        while spot.is_none() && ring <= 40 {
-            let rad = 10.0 + 12.0 * ring as f32;
-            let n = 8 + 4 * ring;
-            for k in 0..n {
-                let a = -std::f32::consts::FRAC_PI_4 + std::f32::consts::TAU * k as f32 / n as f32;
-                // label center on the ring around the anchor
-                let c = anchor + Vec2::new(a.cos() * (rad + size.x * 0.5), a.sin() * (rad * 0.6 + size.y * 0.5));
-                if let Some(r) = try_at(c - size * 0.5) {
-                    spot = Some(r);
-                    break;
+    let hit = cache.as_ref().is_some_and(|c| c.key == frame_key && c.dark == dark && c.rect == view);
+    if !hit {
+        let mut items: Vec<_> = labels
+            .iter()
+            .map(|(p, t, c)| (*p, t.clone(), painter.layout_no_wrap(t.clone(), FontId::proportional(12.0), *c), *c))
+            .collect();
+        items.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+        let bounds = view.shrink(2.0);
+        let mut placed_rects: Vec<Rect> = Vec::with_capacity(items.len());
+        let mut out = Vec::with_capacity(items.len());
+        for (anchor, text, galley, col) in items {
+            let size = galley.size() + Vec2::splat(2.0 * pad);
+            let try_at = |tl: Pos2| -> Option<Rect> {
+                let r = Rect::from_min_size(tl, size);
+                (bounds.contains_rect(r) && !placed_rects.iter().any(|q| q.intersects(r.expand(1.0)))).then_some(r)
+            };
+            let base = anchor + Vec2::new(6.0, -6.0 - size.y);
+            let mut spot = try_at(base);
+            let mut ring = 1;
+            while spot.is_none() && ring <= 40 {
+                let rad = 10.0 + 12.0 * ring as f32;
+                let n = 8 + 4 * ring;
+                for k in 0..n {
+                    let a = -std::f32::consts::FRAC_PI_4 + std::f32::consts::TAU * k as f32 / n as f32;
+                    let c = anchor + Vec2::new(a.cos() * (rad + size.x * 0.5), a.sin() * (rad * 0.6 + size.y * 0.5));
+                    if let Some(r) = try_at(c - size * 0.5) {
+                        spot = Some(r);
+                        break;
+                    }
                 }
+                ring += 1;
             }
-            ring += 1;
+            let r = spot.unwrap_or_else(|| Rect::from_min_size(base, size));
+            placed_rects.push(r);
+            out.push((anchor, r, text, col));
         }
-        // nothing free (crowded view): keep the default spot
-        let r = spot.unwrap_or_else(|| Rect::from_min_size(base, size));
-        placed.push(r);
-        out.push((anchor, r, galley, col));
+        *cache = Some(LabelCache { key: frame_key, dark, rect: view, placed: out });
     }
-    for (anchor, r, galley, col) in out {
-        // the point of the label rectangle closest to the anchor
+    let Some(c) = cache.as_ref() else { return };
+    for (anchor, r, text, col) in &c.placed {
         let near = Pos2::new(anchor.x.clamp(r.left(), r.right()), anchor.y.clamp(r.top(), r.bottom()));
-        if near.distance(anchor) > 8.0 {
+        if near.distance(*anchor) > 8.0 {
             let lc = col.gamma_multiply(0.75);
-            painter.line_segment([anchor, near], Stroke::new(1.0, lc));
-            painter.circle_filled(anchor, 2.0, lc);
+            painter.line_segment([*anchor, near], Stroke::new(1.0, lc));
+            painter.circle_filled(*anchor, 2.0, lc);
         }
-        painter.rect_filled(r, 3.0, bg);
-        painter.galley(r.min + Vec2::splat(pad), galley, col);
+        painter.rect_filled(*r, 3.0, bg);
+        let galley = painter.layout_no_wrap(text.clone(), FontId::proportional(12.0), *col);
+        painter.galley(r.min + Vec2::splat(pad), galley, *col);
+    }
+}
+
+/// Smooth-shaded cylinder segment between `a` and `b` with per-end vertex colors and normalized scalar values.
+#[allow(clippy::too_many_arguments)]
+fn append_graded_tube(
+    rs: &mut RenderScene,
+    a: [f64; 3],
+    b: [f64; 3],
+    r: f64,
+    col_a: Color32,
+    col_b: Color32,
+    val_a: f32,
+    val_b: f32,
+    comp: u32,
+    mat: Option<(f32, f32)>,
+    ns: usize,
+) {
+    let d = sub(b, a);
+    let l = dot(d, d).sqrt();
+    if l < 1e-12 {
+        return;
+    }
+    let e = [d[0] / l, d[1] / l, d[2] / l];
+    let h = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u = norm(cross(e, h));
+    let v = cross(e, u);
+    let ring = |i: usize| {
+        let th = std::f64::consts::TAU * i as f64 / ns as f64;
+        add(scale(u, th.cos()), scale(v, th.sin()))
+    };
+    let at = |c: [f64; 3], n: [f64; 3]| add(c, scale(n, r));
+    for i in 0..ns {
+        let (n0, n1) = (ring(i), ring(i + 1));
+        let (v0, v1, v2, v3) = (at(a, n0), at(a, n1), at(b, n1), at(b, n0));
+        rs.tris.push(WorldTri {
+            v: [v0, v1, v2],
+            n: [n0, n1, n1],
+            col: [col_a, col_a, col_b],
+            val: [val_a, val_a, val_b],
+            mat,
+            comp,
+            shade: true,
+            raw: false,
+            blend: false,
+            look: u32::MAX,
+            tex: u32::MAX,
+            no_shadow: false,
+        });
+        rs.tris.push(WorldTri {
+            v: [v0, v2, v3],
+            n: [n0, n1, n0],
+            col: [col_a, col_b, col_b],
+            val: [val_a, val_b, val_b],
+            mat,
+            comp,
+            shade: true,
+            raw: false,
+            blend: false,
+            look: u32::MAX,
+            tex: u32::MAX,
+            no_shadow: false,
+        });
+    }
+}
+
+/// Appends an analytic sphere (ray-traced per pixel on GPU and CPU), falling back to a clipped
+/// octahedron when the sphere reaches the camera near plane.
+fn append_sphere_or_octahedron(
+    rs: &mut RenderScene,
+    cam: &Cam,
+    lod: bool,
+    c: [f64; 3],
+    r: f64,
+    col: Color32,
+    comp: u32,
+) {
+    if lod {
+        let z = dot(sub(c, cam.eye), cam.f);
+        if z + r < NEAR {
+            return;
+        }
+        if z - r >= NEAR {
+            rs.spheres.push(WorldSphere {
+                center: c,
+                radius: r,
+                q: [1.0, 0.0, 0.0, 0.0],
+                colors: [col; 2],
+                comp,
+                look: u32::MAX,
+            });
+            return;
+        }
+    } else {
+        rs.spheres.push(WorldSphere {
+            center: c,
+            radius: r,
+            q: [1.0, 0.0, 0.0, 0.0],
+            colors: [col; 2],
+            comp,
+            look: u32::MAX,
+        });
+        return;
+    }
+    let px = [c[0] + r, c[1], c[2]];
+    let nx = [c[0] - r, c[1], c[2]];
+    let py = [c[0], c[1] + r, c[2]];
+    let ny = [c[0], c[1] - r, c[2]];
+    let pz = [c[0], c[1], c[2] + r];
+    let nz = [c[0], c[1], c[2] - r];
+    for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
+        let n1 = cross(sub(b, a), sub(pz, a));
+        rs.tris.push(WorldTri {
+            v: [a, b, pz],
+            n: [n1; 3],
+            col: [col; 3],
+            val: [f32::NAN; 3],
+            mat: None,
+            comp,
+            shade: true,
+            raw: false,
+            blend: false,
+            look: u32::MAX,
+            tex: u32::MAX,
+            no_shadow: false,
+        });
+        let n2 = cross(sub(a, b), sub(nz, b));
+        rs.tris.push(WorldTri {
+            v: [b, a, nz],
+            n: [n2; 3],
+            col: [col; 3],
+            val: [f32::NAN; 3],
+            mat: None,
+            comp,
+            shade: true,
+            raw: false,
+            blend: false,
+            look: u32::MAX,
+            tex: u32::MAX,
+            no_shadow: false,
+        });
     }
 }
 
 /// One frame of the scripted scene check (`OMP_SCENE_BASELINE`, see `scene_baseline.rs`): the projected scene
 /// of one of two fixed cameras ([`omp::render::baseline`]), handed to `hash`, and its software rendering at `w` x `h`.
-pub(super) fn baseline_frame(visuals: &[Visual], snap: &Snapshot, variant: u8, w: usize, h: usize, hash: &mut dyn FnMut(&Scene)) -> egui::ColorImage {
-    let b = omp::render::baseline::baseline_scene(visuals, snap, variant, w, h, true);
+/// When `dark` is true, renders over the dark theme viewport background with high-contrast label ink.
+pub(super) fn baseline_frame(visuals: &[Visual], snap: &Snapshot, variant: u8, w: usize, h: usize, dark: bool, hash: &mut dyn FnMut(&Scene)) -> egui::ColorImage {
+    let mut b = omp::render::baseline::baseline_scene(visuals, snap, variant, w, h, true);
+    let bg = if dark {
+        for (_, _, c) in &mut b.scene.labels {
+            if *c == Color32::BLACK {
+                *c = Color32::WHITE;
+            }
+        }
+        theme::vp_bg(true)
+    } else {
+        b.bg
+    };
     let sc = project(&b.scene, &b.cam);
     hash(&sc);
-    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, b.bg, false).0
+    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0
 }
 
 /// [`baseline_frame`] for one 3D magnetics case of the scene check ([`omp::render::baseline::mag_cases`]).
-pub(super) fn baseline_mag_frame(scenario: &omp::render::baseline::MagScenario, case: &omp::render::baseline::MagCase, variant: u8, w: usize, h: usize, hash: &mut dyn FnMut(&Scene)) -> Option<egui::ColorImage> {
-    let b = omp::render::baseline::mag_case_scene(scenario, case, variant, w, h, true)?;
+pub(super) fn baseline_mag_frame(scenario: &omp::render::baseline::MagScenario, case: &omp::render::baseline::MagCase, variant: u8, w: usize, h: usize, dark: bool, hash: &mut dyn FnMut(&Scene)) -> Option<egui::ColorImage> {
+    let mut b = omp::render::baseline::mag_case_scene(scenario, case, variant, w, h, true)?;
+    let bg = if dark {
+        for (_, _, c) in &mut b.scene.labels {
+            if *c == Color32::BLACK {
+                *c = Color32::WHITE;
+            }
+        }
+        theme::vp_bg(true)
+    } else {
+        b.bg
+    };
     let sc = project(&b.scene, &b.cam);
     hash(&sc);
-    Some(zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, b.bg, false).0)
+    Some(zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0)
 }
 

@@ -23,7 +23,8 @@ pub const SPECTRUM: Icon = Icon("spectrum");
 pub const CURVES: Icon = Icon("curves");
 pub const FIELD: Icon = Icon("field");
 pub const NOZZLE: Icon = Icon("nozzle");
-pub const MAGNET: Icon = Icon("phys_magnetic");
+/// Same drawing as `ui::PHYS_MAGNETIC`.
+pub const MAGNET: Icon = super::ui::PHYS_MAGNETIC;
 pub const TIMING: Icon = Icon("timing");
 /// Same drawing as `ui::PHYS_ACOUSTICS`.
 pub const SPEAKER: Icon = super::ui::PHYS_ACOUSTICS;
@@ -56,7 +57,7 @@ pub const WAVE: Icon = Icon("wave");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, NOZZLE, MAGNET, TIMING, TABLE, LOG, SKIP_START, LOOP, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
+    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, NOZZLE, TIMING, TABLE, LOG, SKIP_START, LOOP, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
     RADIATION, HEAT_SOURCE, WAVE,
 ];
 
@@ -64,10 +65,7 @@ pub const ALL: &[Icon] = &[
 pub fn draw(name: &str, p: &mut Pen) -> bool {
     match name {
         // axes with a measured signal
-        "plot" => {
-            p.poly(&[[4.0, 3.5], [4.0, 20.0], [20.5, 20.0]]);
-            p.poly(&[[7.5, 15.5], [11.0, 9.5], [14.0, 13.5], [19.5, 6.0]]);
-        }
+        "plot" => return super::ui::draw("chart", p),
         // axes with two smooth characteristic curves
         "curves" => {
             p.poly(&[[4.0, 3.5], [4.0, 20.0], [20.5, 20.0]]);
@@ -132,12 +130,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.bezier([10.0, 14.8], [13.5, 15.2], [16.5, 18.8], [21.0, 19.5]);
             p.thin(|p| p.arrow([5.0, 12.0], [18.5, 12.0], 2.8));
         }
-        "table" => {
-            p.rect(3.5, 4.5, 20.5, 19.5, 2.0);
-            p.line([3.5, 9.5], [20.5, 9.5]);
-            p.line([3.5, 14.5], [20.5, 14.5]);
-            p.line([10.0, 9.5], [10.0, 19.5]);
-        }
+        "table" => return super::ui::draw("cases", p),
         // log: page with text lines
         "log" => {
             p.rect(5.0, 3.5, 19.0, 20.5, 2.0);
@@ -152,8 +145,10 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.bezier([7.0, 16.5], [1.5, 16.5], [1.5, 7.5], [7.0, 7.5]);
         }
         "skip_start" => {
-            p.line([6.0, 5.5], [6.0, 18.5]);
-            p.fill(&[[18.5, 5.5], [18.5, 18.5], [9.5, 12.0]]);
+            p.line([6.0, 5.0], [6.0, 19.0]);
+            let t = [[18.0, 5.5], [18.0, 18.5], [9.0, 12.0]];
+            p.closed(&t);
+            p.fill(&t);
         }
         // slice planes seen in perspective
         "slice_square" => p.closed(&[[3.5, 17.5], [7.5, 6.5], [20.5, 6.5], [16.5, 17.5]]),
@@ -188,33 +183,12 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.wave(3.0, 21.0, 18.0, 1.6, 1.5);
         }
         // sun
-        "radiation" => {
-            p.circle([12.0, 12.0], 4.2);
-            for k in 0..8 {
-                let t = (k as f32 * 45.0).to_radians();
-                p.line([12.0 + 7.2 * t.cos(), 12.0 + 7.2 * t.sin()], [12.0 + 9.8 * t.cos(), 12.0 + 9.8 * t.sin()]);
-            }
-        }
+        "radiation" => return super::ui::draw("sun", p),
         // rising heat
         "heat_source" => {
             for x in [6.5, 12.0, 17.5] {
                 p.bezier([x, 19.5], [x + 3.2, 15.5], [x - 3.2, 8.5], [x, 4.5]);
             }
-        }
-        // horseshoe magnet with flux lines (also Physics::Magnetic)
-        "phys_magnetic" => {
-            p.arc([12.0, 11.5], 6.5, 180.0, 360.0);
-            p.line([5.5, 11.5], [5.5, 19.5]);
-            p.line([18.5, 11.5], [18.5, 19.5]);
-            p.line([9.5, 11.5], [9.5, 19.5]);
-            p.line([14.5, 11.5], [14.5, 19.5]);
-            p.arc([12.0, 11.5], 2.5, 180.0, 360.0);
-            p.line([5.5, 19.5], [9.5, 19.5]);
-            p.line([14.5, 19.5], [18.5, 19.5]);
-            p.thin(|p| {
-                p.line([5.5, 16.0], [9.5, 16.0]);
-                p.line([14.5, 16.0], [18.5, 16.0]);
-            });
         }
         // stepped digital timing diagram (logic analyzer)
         "timing" => {

@@ -19,8 +19,9 @@
 //! (orientation gizmo and view bar over the image). [`NavState::claimed`] tells whether the pointer is on one
 //! of those overlays, so the host ignores the viewport click that comes with it.
 
+use super::theme;
 use super::view3d::View3D;
-use eframe::egui::{self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 
 /// Axis-aligned world bounds `(lo, hi)`.
 pub type Bounds = ([f64; 3], [f64; 3]);
@@ -61,6 +62,10 @@ pub struct NavState {
     claimed: bool,
     /// Gizmo geometry of this frame, for [`gizmo_draw`].
     gz: Option<GizmoGeo>,
+    /// Optional horizontal left-inset (px) for the top-left view bar when a left floating panel is open.
+    pub bar_left_inset: f32,
+    /// Actual rendered screen rect of the top-left view bar on the previous frame (avoids dead-zone padding).
+    last_bar_rect: Option<Rect>,
 }
 
 impl NavState {
@@ -162,7 +167,7 @@ pub fn fit(v: &mut View3D, b: Bounds) {
 }
 
 /// Eye distance limits for a model with `bounds`: close enough to inspect it, far enough to lose it.
-fn limits(bounds: Option<Bounds>) -> (f64, f64) {
+pub fn limits(bounds: Option<Bounds>) -> (f64, f64) {
     match bounds {
         Some((lo, hi)) => {
             let d = sub(hi, lo);
@@ -196,14 +201,172 @@ struct OverlayLayout {
     bar_rect: Rect,
 }
 
-fn overlay_layout(rect: Rect, live_ui_rect: Option<Rect>) -> OverlayLayout {
-    let top_y = live_ui_rect.map_or(rect.top() + 14.0, |r| r.bottom() + 10.0);
+fn overlay_layout(rect: Rect, _live_ui_rect: Option<Rect>, bar_left_inset: f32, last_bar_rect: Option<Rect>) -> OverlayLayout {
+    // Orientation gizmo + Home chip always sit at the top-right corner; render settings sit below them.
+    let top_y = rect.top() + 14.0;
     let center = Pos2::new(rect.right() - AXIS_GIZMO_HALF - 14.0, top_y + AXIS_GIZMO_HALF);
     let gizmo_rect = Rect::from_center_size(center, Vec2::splat(AXIS_GIZMO_HALF * 2.0));
     let home_rect = Rect::from_center_size(center + Vec2::new(-38.0, -38.0), Vec2::splat(20.0));
     let overlay_rect = gizmo_rect.union(home_rect);
-    let bar_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(330.0, 26.0));
+    let bar_min = rect.min + Vec2::new(8.0 + bar_left_inset.max(0.0), 8.0);
+    let max_bar_w = (rect.right() - bar_min.x - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0);
+    let bar_rect = match last_bar_rect {
+        Some(r) if (r.left() - bar_min.x).abs() <= 2.0 && (r.top() - bar_min.y).abs() <= 2.0 => {
+            Rect::from_min_size(bar_min, Vec2::new(r.width().min(max_bar_w).max(60.0), r.height().clamp(20.0, 34.0)))
+        }
+        _ => Rect::from_min_size(bar_min, Vec2::new(208.0_f32.min(max_bar_w), 26.0)),
+    };
     OverlayLayout { center, gizmo_rect, home_rect, overlay_rect, bar_rect }
+}
+
+/// Screen rect occupied by the top-right orientation gizmo + Home chip (for positioning legends below it).
+pub fn gizmo_overlay_rect(rect: Rect, live_ui_rect: Option<Rect>) -> Rect {
+    overlay_layout(rect, live_ui_rect, 0.0, None).overlay_rect
+}
+
+/// Processes orientation-gizmo orbit drag and overlay hover claiming for Results/Animation views
+/// (`ext_nav == false`). Call before `View3D::show` camera input; returns `true` if the camera moved.
+pub fn results_nav_begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect) -> bool {
+    let mut moved = false;
+    let live_ui = v.live_ui_rect(rect);
+    let lay = overlay_layout(rect, live_ui, st.bar_left_inset, st.last_bar_rect);
+    let (hover, interact_pos, pressed, down, delta) = ui.input(|i| {
+        let p = &i.pointer;
+        let pressed = [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle]
+            .into_iter()
+            .find(|b| p.button_pressed(*b));
+        let down = [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle]
+            .map(|b| p.button_down(b));
+        (p.hover_pos(), p.interact_pos(), pressed, down, p.delta())
+    });
+    let idx = |b: PointerButton| match b {
+        PointerButton::Primary => 0,
+        PointerButton::Secondary => 1,
+        _ => 2,
+    };
+    let layer = ui.layer_id();
+    let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
+    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)) || v.over_legend(p));
+    st.claimed = over_view && over_overlay;
+
+    st.axis_gizmo.just_finished_orbit = false;
+    if st.axis_gizmo.button.is_none()
+        && let Some(b @ (PointerButton::Primary | PointerButton::Middle)) = pressed
+        && over_view
+        && let Some(p) = hover
+        && lay.gizmo_rect.contains(p)
+        && !lay.home_rect.contains(p)
+    {
+        st.axis_gizmo.button = Some(b);
+        st.axis_gizmo.start = p;
+        st.axis_gizmo.orbiting = false;
+        st.claimed = true;
+    }
+    if let Some(b) = st.axis_gizmo.button {
+        if !down[idx(b)] {
+            if st.axis_gizmo.orbiting {
+                st.axis_gizmo.just_finished_orbit = true;
+                st.claimed = true;
+            }
+            st.axis_gizmo.button = None;
+            st.axis_gizmo.orbiting = false;
+        } else {
+            st.claimed = true;
+            if !st.axis_gizmo.orbiting
+                && let Some(p) = interact_pos.or(hover)
+                && p.distance(st.axis_gizmo.start) >= AXIS_GIZMO_DRAG_PX
+            {
+                st.axis_gizmo.orbiting = true;
+            }
+            if st.axis_gizmo.orbiting && delta != Vec2::ZERO {
+                v.yaw -= delta.x as f64 * 0.008;
+                v.pitch = (v.pitch + delta.y as f64 * 0.008).clamp(-MAX_PITCH, MAX_PITCH);
+                moved = true;
+            }
+        }
+    }
+    if moved {
+        v.last_motion = ui.input(|i| i.time);
+        ui.ctx().request_repaint();
+    }
+    moved
+}
+
+/// Paints the orientation gizmo and compact Reset / Fit / View / Persp bar for Results/Animation views.
+/// Returns `(moved, gizmo_overlay_rect, bar_rect)`.
+pub fn results_nav_finish(
+    ui: &mut egui::Ui,
+    v: &mut View3D,
+    st: &mut NavState,
+    rect: Rect,
+    bounds: Option<Bounds>,
+) -> (bool, Rect, Rect) {
+    let mut moved = false;
+    let dark = ui.visuals().dark_mode;
+    let lay = overlay_layout(rect, v.live_ui_rect(rect), st.bar_left_inset, st.last_bar_rect);
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    let layer = ui.layer_id();
+    let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
+
+    if draw_axis_gizmo(ui, v, st, rect, &lay, hover.filter(|_| over_view), bounds) {
+        moved = true;
+    }
+
+    let bar_max = Rect::from_min_size(
+        lay.bar_rect.min,
+        Vec2::new((rect.right() - lay.bar_rect.left() - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0), 30.0),
+    );
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_max).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let frame_resp = egui::Frame::NONE
+        .fill(theme::scrim_fill(dark))
+        .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+        .corner_radius(theme::R_SM)
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(&mut bar_ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if ui.small_button("Fit").on_hover_text("Fit model in view (double-click)").clicked()
+                && let Some(b) = bounds
+            {
+                fit(v, b);
+                moved = true;
+            }
+            if ui.small_button("Reset").on_hover_text("Reset camera to isometric view and fit").clicked() {
+                standard_view(v, "iso");
+                if let Some(b) = bounds {
+                    fit(v, b);
+                }
+                moved = true;
+            }
+            ui.menu_button("View", |ui| {
+                for (key, label) in [
+                    ("front", "Front"),
+                    ("back", "Back"),
+                    ("left", "Left"),
+                    ("right", "Right"),
+                    ("top", "Top"),
+                    ("bottom", "Bottom"),
+                    ("iso", "Isometric"),
+                ] {
+                    if ui.button(label).clicked() {
+                        standard_view(v, key);
+                        moved = true;
+                        ui.close();
+                    }
+                }
+            });
+            let proj = if v.ortho { "Ortho" } else { "Persp" };
+            if ui.selectable_label(v.ortho, proj).on_hover_text("Toggle orthographic / perspective projection").clicked() {
+                v.ortho = !v.ortho;
+                moved = true;
+            }
+        });
+    let actual_bar = frame_resp.response.rect;
+    st.last_bar_rect = Some(actual_bar);
+    if moved {
+        v.last_motion = ui.input(|i| i.time);
+        ui.ctx().request_repaint();
+    }
+    (moved, lay.overlay_rect, actual_bar)
 }
 
 /// Camera input of this frame (call before `View3D::show`, so the frame shows the new camera).
@@ -215,7 +378,7 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
     let mut moved = false;
     let (min_dist, max_dist) = limits(bounds);
     let live_ui = v.live_ui_rect(rect);
-    let lay = overlay_layout(rect, live_ui);
+    let lay = overlay_layout(rect, live_ui, st.bar_left_inset, st.last_bar_rect);
 
     let (hover, interact_pos, pressed, down, delta, mods, decided, mid_dbl, scroll, pinch) = ui.input(|i| {
         let p = &i.pointer;
@@ -242,7 +405,7 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
 
     let layer = ui.layer_id();
     let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
-    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)));
+    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)) || v.over_legend(p));
     let free = over_view && !over_overlay && !st.block_nav;
     st.claimed = (over_view && over_overlay) || st.block_nav;
     st.block_nav = false;
@@ -358,7 +521,8 @@ pub fn begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, b
 /// `selection`: bounds of the selected entity for Zoom to selection.
 pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, bounds: Option<Bounds>, selection: Option<Bounds>) -> bool {
     let mut moved = false;
-    let lay = overlay_layout(rect, v.live_ui_rect(rect));
+    let dark = ui.visuals().dark_mode;
+    let lay = overlay_layout(rect, v.live_ui_rect(rect), st.bar_left_inset, st.last_bar_rect);
     let hover = ui.input(|i| i.pointer.hover_pos());
     let layer = ui.layer_id();
     let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
@@ -367,11 +531,16 @@ pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, 
         moved = true;
     }
 
-    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(lay.bar_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    egui::Frame::new()
-        .fill(bar_ui.visuals().window_fill.gamma_multiply(0.82))
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(4, 1))
+    let bar_max = Rect::from_min_size(
+        lay.bar_rect.min,
+        Vec2::new((rect.right() - lay.bar_rect.left() - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0), 30.0),
+    );
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_max).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let frame_resp = egui::Frame::NONE
+        .fill(theme::scrim_fill(dark))
+        .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+        .corner_radius(theme::R_SM)
+        .inner_margin(egui::Margin::symmetric(5, 2))
         .show(&mut bar_ui, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             if ui.small_button("Fit").on_hover_text("Fit all (middle double-click)").clicked()
@@ -401,6 +570,7 @@ pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, 
                 moved = true;
             }
         });
+    st.last_bar_rect = Some(frame_resp.response.rect);
     if moved {
         v.last_motion = ui.input(|i| i.time);
         ui.ctx().request_repaint();
@@ -414,12 +584,11 @@ pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, 
 
 /// Length (px) of one axis arm of the orientation gizmo, from its centre to a handle centre.
 const AXIS_ARM_PX: f32 = 30.0;
-/// Radius (px) of a positive-axis handle; the negative-axis handles are smaller and dimmer.
-const AXIS_HANDLE_PX: f32 = 7.5;
-const AXIS_HANDLE_NEG_PX: f32 = 5.5;
-/// X, Y, Z axis colors (red, green, blue).
-const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(226, 72, 72), Color32::from_rgb(74, 190, 92), Color32::from_rgb(70, 124, 232)];
+/// Radius (px) of a positive-axis handle; negative-axis handles are slightly smaller with ringed contrast.
+const AXIS_HANDLE_PX: f32 = 8.5;
+const AXIS_HANDLE_NEG_PX: f32 = 7.2;
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
+const AXIS_NEG_NAMES: [&str; 3] = ["-X", "-Y", "-Z"];
 /// View names when looking from the positive / negative end of each axis.
 const AXIS_VIEWS: [[&str; 2]; 3] = [["Right", "Left"], ["Back", "Front"], ["Top", "Bottom"]];
 
@@ -496,39 +665,48 @@ fn draw_axis_gizmo(ui: &mut egui::Ui, v: &mut View3D, st: &NavState, clip: Rect,
     let hovered = if orbiting || over_chip { None } else { hover.and_then(|p| hit_test_axis_handles(&handles, p)) };
 
     let painter = ui.painter_at(clip);
-    let seam_col = if dark { Color32::from_rgb(36, 41, 50) } else { Color32::from_rgb(150, 160, 174) };
-    let hover_stroke = if dark { Color32::from_rgb(235, 240, 248) } else { Color32::from_rgb(30, 36, 46) };
-    let hover_fill = if dark { Color32::from_rgb(50, 142, 242) } else { Color32::from_rgb(42, 128, 232) };
+    let seam_col = theme::popover_stroke(dark);
+    let hover_stroke = ui.visuals().strong_text_color();
+    let hover_fill = theme::accent(dark);
+    let scrim = theme::scrim_fill(dark);
 
-    // 1. Soft disc behind the arms: marks the area where a drag orbits the camera.
-    let disc = if dark { Color32::from_rgb(40, 46, 56) } else { Color32::from_rgb(226, 231, 238) };
+    // 1. Soft themed scrim disc behind the arms: marks the area where a drag orbits the camera.
     let disc_alpha = if orbiting {
-        0.7
+        0.95
     } else if active {
-        0.5
+        0.82
     } else {
-        0.28
+        0.55
     };
-    painter.circle(lay.center, AXIS_GIZMO_HALF - 4.0, disc.gamma_multiply(disc_alpha), Stroke::new(1.0, if orbiting { hover_fill } else { seam_col.gamma_multiply(disc_alpha) }));
+    painter.circle(
+        lay.center,
+        AXIS_GIZMO_HALF - 4.0,
+        scrim.gamma_multiply(disc_alpha),
+        Stroke::new(1.0, if orbiting { hover_fill } else { seam_col.gamma_multiply(disc_alpha) }),
+    );
 
-    // 2. Axis arms: full strength toward the positive end, faint toward the negative end.
+    // 2. Axis arms: full strength toward the positive end, softer toward the negative end.
     for k in 0..3 {
+        let col = theme::vp_axis(k, dark);
         let pos_end = handles.iter().find(|h| h.axis == k && !h.negative).map(|h| h.pos).unwrap_or(lay.center);
         let neg_end = handles.iter().find(|h| h.axis == k && h.negative).map(|h| h.pos).unwrap_or(lay.center);
-        painter.line_segment([lay.center, neg_end], Stroke::new(1.4, AXIS_COLORS[k].gamma_multiply(0.38)));
-        painter.line_segment([lay.center, pos_end], Stroke::new(2.4, AXIS_COLORS[k]));
+        painter.line_segment([lay.center, neg_end], Stroke::new(1.5, col.gamma_multiply(0.55)));
+        painter.line_segment([lay.center, pos_end], Stroke::new(2.4, col));
     }
 
     // 3. Handles back to front.
     for h in &handles {
         let hot = hovered.is_some_and(|x| x.axis == h.axis && x.negative == h.negative);
-        let col = AXIS_COLORS[h.axis];
+        let col = theme::vp_axis(h.axis, dark);
         if h.negative {
-            let fill = if hot { col } else { col.gamma_multiply(0.45) };
-            painter.circle(h.pos, h.radius(), fill, Stroke::new(if hot { 1.6 } else { 1.0 }, if hot { hover_stroke } else { col.gamma_multiply(0.7) }));
+            let fill = if hot { col } else { scrim };
+            let stroke_col = if hot { hover_stroke } else { col };
+            painter.circle(h.pos, h.radius(), fill, Stroke::new(if hot { 1.8 } else { 1.4 }, stroke_col));
+            let txt_col = if hot { theme::on_solid(col) } else { col };
+            painter.text(h.pos, Align2::CENTER_CENTER, AXIS_NEG_NAMES[h.axis], FontId::proportional(theme::FONT_MIN), txt_col);
         } else {
             painter.circle(h.pos, h.radius(), col, Stroke::new(if hot { 1.8 } else { 1.0 }, if hot { hover_stroke } else { seam_col }));
-            painter.text(h.pos, Align2::CENTER_CENTER, AXIS_NAMES[h.axis], FontId::proportional(9.5), Color32::WHITE);
+            painter.text(h.pos, Align2::CENTER_CENTER, AXIS_NAMES[h.axis], FontId::proportional(theme::FONT_MIN), theme::on_solid(col));
         }
     }
 
@@ -556,18 +734,14 @@ fn draw_axis_gizmo(ui: &mut egui::Ui, v: &mut View3D, st: &NavState, clip: Rect,
     };
     let chip_bg = if home_hot {
         hover_fill
-    } else if dark {
-        Color32::from_rgb(48, 54, 64).gamma_multiply(chip_alpha)
     } else {
-        Color32::from_rgb(232, 236, 242).gamma_multiply(chip_alpha)
+        scrim.gamma_multiply(chip_alpha)
     };
     let chip_border = if home_hot { hover_stroke } else { seam_col };
     let icon_col = if home_hot {
-        Color32::WHITE
-    } else if dark {
-        Color32::from_rgb(218, 224, 234).gamma_multiply(if active { 0.95 } else { 0.72 })
+        theme::on_solid(hover_fill)
     } else {
-        Color32::from_rgb(45, 52, 64).gamma_multiply(if active { 0.95 } else { 0.72 })
+        ui.visuals().text_color().gamma_multiply(if active { 0.95 } else { 0.78 })
     };
     painter.circle(lay.home_rect.center(), 9.5, chip_bg, Stroke::new(1.0, chip_border));
     paint_home_icon(&painter, lay.home_rect.center(), icon_col);
@@ -651,10 +825,13 @@ pub fn gizmo_update(ui: &mut egui::Ui, v: &View3D, st: &mut NavState, rect: Rect
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let tips = [0, 1, 2].map(|k| project(v, rect, add(center, scale(axes[k], len_w))));
     let (hover, pressed, down) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.pointer.primary_down()));
+    let layer = ui.layer_id();
+    let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
 
     let mut hot: Option<usize> = None;
     if st.gizmo.is_none()
-        && let Some(h) = hover.filter(|p| rect.contains(*p))
+        && over_view
+        && let Some(h) = hover
     {
         let mut best = 9.0f32;
         for (k, t) in tips.iter().enumerate() {
@@ -668,6 +845,7 @@ pub fn gizmo_update(ui: &mut egui::Ui, v: &View3D, st: &mut NavState, rect: Rect
         }
     }
     if st.gizmo.is_none()
+        && over_view
         && pressed
         && let Some(k) = hot
         && let Some(p) = hover
@@ -705,7 +883,8 @@ pub fn gizmo_update(ui: &mut egui::Ui, v: &View3D, st: &mut NavState, rect: Rect
 /// Paints the gizmo prepared by [`gizmo_update`] (call after `View3D::show`).
 pub fn gizmo_draw(ui: &mut egui::Ui, st: &mut NavState, rect: Rect) {
     let Some(geo) = st.gz.take() else { return };
-    let cols = [egui::Color32::from_rgb(230, 70, 70), egui::Color32::from_rgb(80, 200, 90), egui::Color32::from_rgb(80, 130, 240)];
+    let dark = ui.visuals().dark_mode;
+    let cols = [theme::vp_axis(0, dark), theme::vp_axis(1, dark), theme::vp_axis(2, dark)];
     let painter = ui.painter().with_clip_rect(rect);
     let active = st.gizmo.map(|g| g.axis).or(geo.hot);
     for (k, t) in geo.tips.iter().enumerate() {
@@ -720,13 +899,23 @@ pub fn gizmo_draw(ui: &mut egui::Ui, st: &mut NavState, rect: Rect) {
             painter.add(egui::Shape::convex_polygon(vec![*t + u * 9.0, *t - u * 3.0 + n * 5.0, *t - u * 3.0 - n * 5.0], col, egui::Stroke::NONE));
         }
     }
-    painter.circle_filled(geo.origin, 3.5, egui::Color32::WHITE);
+    painter.circle(geo.origin, 4.0, ui.visuals().strong_text_color(), Stroke::new(1.5, theme::scrim_fill(dark)));
     if let Some(g) = st.gizmo
         && let Some(t) = geo.tips[g.axis]
     {
         let shift = (t - geo.origin) * (g.delta_m / geo.len_w) as f32;
-        painter.line_segment([geo.origin + shift, t + shift], egui::Stroke::new(2.0, cols[g.axis].gamma_multiply(0.6)));
-        painter.text(geo.origin + shift + Vec2::new(10.0, -14.0), egui::Align2::LEFT_BOTTOM, format!("{:+.2} mm", g.delta_m * 1000.0), egui::FontId::proportional(12.0), cols[g.axis]);
+        painter.line_segment([geo.origin + shift, t + shift], egui::Stroke::new(2.0, cols[g.axis].gamma_multiply(0.65)));
+        let label = format!("{:+.2} mm", g.delta_m * 1000.0);
+        let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), cols[g.axis]);
+        let pad = Vec2::new(6.0, 3.0);
+        let size = galley.size() + pad * 2.0;
+        let mut pill = Rect::from_min_size(geo.origin + shift + Vec2::new(10.0, -size.y - 6.0), size);
+        let dx = if pill.right() > rect.right() - 4.0 { (rect.right() - 4.0) - pill.right() } else if pill.left() < rect.left() + 4.0 { (rect.left() + 4.0) - pill.left() } else { 0.0 };
+        let dy = if pill.top() < rect.top() + 4.0 { (rect.top() + 4.0) - pill.top() } else if pill.bottom() > rect.bottom() - 4.0 { (rect.bottom() - 4.0) - pill.bottom() } else { 0.0 };
+        pill = pill.translate(Vec2::new(dx, dy));
+        painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+        painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.galley(pill.min + pad, galley, cols[g.axis]);
     }
 }
 

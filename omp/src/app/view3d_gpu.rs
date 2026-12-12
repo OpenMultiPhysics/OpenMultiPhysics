@@ -15,7 +15,7 @@ use super::view3d::{BG_ID, Scene};
 use eframe::egui::{self, Color32, Pos2};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
-use omp::render::scene::LiquidTri;
+use omp::render::scene::{LiquidMat, ProjectedLiquids};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -136,7 +136,24 @@ struct SegI {
     id: u32,
 }
 
-/// Translucent liquid triangle vertex: screen pos, depth, camera-space pos/normal, shallow/foam, deep/alpha, foam RGB, optical params.
+/// Maximum number of distinct liquid surfaces in one frame's material uniform table.
+const MAX_LIQ_MATS: usize = 32;
+
+/// Uniform table of per-mesh liquid optical parameters (`@group(0) @binding(1)`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LiqMats {
+    mats: [LiquidMat; MAX_LIQ_MATS],
+}
+
+impl Default for LiqMats {
+    fn default() -> Self {
+        Self { mats: [LiquidMat::default(); MAX_LIQ_MATS] }
+    }
+}
+
+/// Translucent liquid triangle vertex (48 bytes, 16-byte aligned): screen pos, depth, camera-space pos/normal,
+/// packed unorm shallow sRGB + foam, spatial depth cue, and per-mesh material index.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LiqV {
@@ -144,10 +161,9 @@ struct LiqV {
     z: f32,
     cam_p: [f32; 3],
     cam_n: [f32; 3],
-    shallow_foam: [f32; 4],
-    deep_alpha: [f32; 4],
-    foam_col: [f32; 4],
-    optical: [f32; 4],
+    shallow_foam: [u8; 4],
+    depth_cue: f32,
+    mat_idx: u32,
 }
 
 const SHADER: &str = r#"
@@ -165,6 +181,16 @@ struct U {
     pad2: f32,
 };
 @group(0) @binding(0) var<uniform> u: U;
+
+struct LiqMat {
+    deep_alpha: vec4<f32>,
+    foam_col: vec4<f32>,
+    optical: vec4<f32>,
+};
+struct LiqMats {
+    mats: array<LiqMat, 32>,
+};
+@group(0) @binding(1) var<uniform> liq_mats: LiqMats;
 
 const INV_PI: f32 = 0.318309886;
 
@@ -601,9 +627,8 @@ struct LiqOut {
     @location(0) cam_p: vec3<f32>,
     @location(1) cam_n: vec3<f32>,
     @location(2) shallow_foam: vec4<f32>,
-    @location(3) @interpolate(flat) deep_alpha: vec4<f32>,
-    @location(4) @interpolate(flat) foam_col: vec4<f32>,
-    @location(5) @interpolate(flat) optical: vec4<f32>,
+    @location(3) depth_cue: f32,
+    @location(4) @interpolate(flat) mat_idx: u32,
 };
 
 @vertex
@@ -613,9 +638,8 @@ fn liquid_vs(
     @location(2) cam_p: vec3<f32>,
     @location(3) cam_n: vec3<f32>,
     @location(4) shallow_foam: vec4<f32>,
-    @location(5) deep_alpha: vec4<f32>,
-    @location(6) foam_col: vec4<f32>,
-    @location(7) optical: vec4<f32>,
+    @location(5) depth_cue: f32,
+    @location(6) mat_idx: u32,
 ) -> LiqOut {
     var o: LiqOut;
     if (u.ortho_scale > 0.0) {
@@ -626,41 +650,48 @@ fn liquid_vs(
     o.cam_p = cam_p;
     o.cam_n = cam_n;
     o.shallow_foam = shallow_foam;
-    o.deep_alpha = deep_alpha;
-    o.foam_col = foam_col;
-    o.optical = optical;
+    o.depth_cue = depth_cue;
+    o.mat_idx = mat_idx;
     return o;
 }
 
 @fragment
-fn liquid_fs(i: LiqOut) -> @location(0) vec4<f32> {
+fn liquid_fs(i: LiqOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let mat = liq_mats.mats[min(i.mat_idx, 31u)];
     let v = select(
         -i.cam_p * inverseSqrt(max(dot(i.cam_p, i.cam_p), 1.0e-12)),
         vec3<f32>(0.0, 0.0, -1.0),
         u.ortho_scale > 0.0,
     );
     var n = i.cam_n * inverseSqrt(max(dot(i.cam_n, i.cam_n), 1.0e-12));
-    let facing = dot(n, v);
-    let back_face = facing < 0.0;
+    let back_face = !is_front;
     if (back_face) {
         n = -n;
+    } else if (dot(n, v) < 0.0) {
+        // Keep grazing interpolated front-face normals facing the camera without flipping to back-face shading
+        n = normalize(n - v * (dot(n, v) - 0.02));
     }
-    let ndotv = clamp(abs(facing), 1.0e-4, 1.0);
+    let ndotv = clamp(abs(dot(n, v)), 1.0e-4, 1.0);
 
-    let ior = max(i.optical.x, 1.02);
-    let base_rough = clamp(i.optical.y, 0.03, 0.95);
-    let metallic = clamp(i.optical.z, 0.0, 1.0);
-    let foam_str = clamp(i.optical.w, 0.0, 1.0);
+    let ior = max(mat.optical.x, 1.02);
+    let base_rough = clamp(mat.optical.y, 0.03, 0.95);
+    let metallic = clamp(mat.optical.z, 0.0, 1.0);
+    let foam_str = clamp(mat.optical.w, 0.0, 1.0);
     let foam = clamp(i.shallow_foam.w * foam_str, 0.0, 1.0);
-    let field_blend = clamp(i.foam_col.w, 0.0, 1.0);
+    let field_blend = clamp(mat.foam_col.w, 0.0, 1.0);
+
+    let base_a = clamp(mat.deep_alpha.w, 0.05, 0.98);
+    if (back_face && metallic > 0.85) {
+        discard;
+    }
 
     // Physical Schlick Fresnel from IOR (dielectrics) or metallic F0 (liquid metal)
     let r0_s = (ior - 1.0) / (ior + 1.0);
     let f0_diel = r0_s * r0_s;
     let shallow_lin = srgb_to_linear(i.shallow_foam.rgb);
-    let deep_base_lin = srgb_to_linear(i.deep_alpha.rgb);
+    let deep_base_lin = srgb_to_linear(mat.deep_alpha.rgb);
     let deep_lin = mix(deep_base_lin, shallow_lin * 0.45, field_blend);
-    let foam_lin = srgb_to_linear(i.foam_col.rgb);
+    let foam_lin = srgb_to_linear(mat.foam_col.rgb);
 
     let f0 = mix(vec3<f32>(f0_diel), shallow_lin, metallic);
     let om = 1.0 - ndotv;
@@ -669,8 +700,10 @@ fn liquid_fs(i: LiqOut) -> @location(0) vec4<f32> {
     let fresnel_vec = f0 + (vec3<f32>(1.0) - f0) * om5;
     let fresnel = clamp(f0_diel + (1.0 - f0_diel) * om5, 0.0, 1.0);
 
-    // Beer-Lambert angle/depth color gradient: shallow/glancing glow to rich deep bulk
-    let depth_t = pow(ndotv, 0.72);
+    // Beer-Lambert depth cue blending view angle with liquid thickness/elevation so shallow puddles stay clear
+    let view_depth = pow(ndotv, 0.72);
+    let dc = clamp(i.depth_cue, 0.0, 1.0);
+    let depth_t = clamp(mix(dc * 0.55, view_depth * (0.35 + 0.65 * dc), 0.75), 0.0, 1.0);
     let body_col = mix(shallow_lin, deep_lin, depth_t * (1.0 - 0.65 * foam));
 
     let r_eff = mix(base_rough, 0.58, foam);
@@ -693,30 +726,33 @@ fn liquid_fs(i: LiqOut) -> @location(0) vec4<f32> {
         + shallow_lin * (0.42 * sss_back + 0.16 * (1.0 - depth_t) * (1.0 - metallic))
     );
 
-    // Crisp GGX specular highlights from key, fill and rim studio lights
-    let back_weight = select(1.0, 0.55, back_face);
-    let spec_k = eval_ggx_spec(n, v, l_key, ndotv, f0, a2, vec3<f32>(2.35, 2.28, 2.18));
-    let spec_f = eval_ggx_spec(n, v, l_fill, ndotv, f0, a2, vec3<f32>(0.65, 0.72, 0.85));
-    let spec_r = eval_ggx_spec(n, v, l_rim, ndotv, f0, a2, vec3<f32>(0.85, 0.90, 1.00));
-    let spec_sum = (spec_k + spec_f + spec_r) * (1.0 - 0.82 * foam) * back_weight;
-    lin += spec_sum;
+    // Crisp GGX specular highlights & studio reflections on front faces only; suppress on interior back faces
+    // so closed tanks and bottoms never show double softbox glare.
+    var spec_sum = vec3<f32>(0.0);
+    if (!back_face) {
+        let spec_k = eval_ggx_spec(n, v, l_key, ndotv, f0, a2, vec3<f32>(2.35, 2.28, 2.18));
+        let spec_f = eval_ggx_spec(n, v, l_fill, ndotv, f0, a2, vec3<f32>(0.65, 0.72, 0.85));
+        let spec_r = eval_ggx_spec(n, v, l_rim, ndotv, f0, a2, vec3<f32>(0.85, 0.90, 1.00));
+        spec_sum = (spec_k + spec_f + spec_r) * (1.0 - 0.82 * foam);
+        lin += spec_sum;
 
-    // Studio sky dome + bright softbox environment reflections
-    let refl = reflect(-v, n);
-    let horizon = exp(-abs(refl.y) * 5.0);
-    let sky_t = smoothstep(-0.22 - 0.40 * r_eff, 0.42 + 0.35 * r_eff, refl.y);
-    var env_col = mix(vec3<f32>(0.10, 0.14, 0.19), vec3<f32>(0.68, 0.79, 0.94), sky_t);
-    env_col += vec3<f32>(0.24, 0.28, 0.34) * horizon * (1.0 - 0.5 * r_eff);
-    let box1 = normalize(vec3<f32>(-0.28, 0.84, -0.46));
-    let box2 = normalize(vec3<f32>(0.72, 0.36, -0.20));
-    let box3 = normalize(vec3<f32>(0.15, 0.55, 0.82));
-    let lobe1 = pow(max(dot(refl, box1), 0.0), mix(64.0, 3.0, r_eff));
-    let lobe2 = pow(max(dot(refl, box2), 0.0), mix(36.0, 2.5, r_eff));
-    let lobe3 = pow(max(dot(refl, box3), 0.0), mix(24.0, 2.5, r_eff));
-    env_col += vec3<f32>(1.45, 1.44, 1.40) * lobe1 * mix(1.0, 0.25, r_eff);
-    env_col += vec3<f32>(0.62, 0.72, 0.86) * lobe2 * mix(1.0, 0.28, r_eff);
-    env_col += vec3<f32>(0.45, 0.52, 0.64) * lobe3 * mix(1.0, 0.28, r_eff);
-    lin += env_col * fresnel_vec * (1.0 - 0.78 * foam) * back_weight;
+        // Studio sky dome + bright softbox environment reflections
+        let refl = reflect(-v, n);
+        let horizon = exp(-abs(refl.y) * 5.0);
+        let sky_t = smoothstep(-0.22 - 0.40 * r_eff, 0.42 + 0.35 * r_eff, refl.y);
+        var env_col = mix(vec3<f32>(0.10, 0.14, 0.19), vec3<f32>(0.68, 0.79, 0.94), sky_t);
+        env_col += vec3<f32>(0.24, 0.28, 0.34) * horizon * (1.0 - 0.5 * r_eff);
+        let box1 = normalize(vec3<f32>(-0.28, 0.84, -0.46));
+        let box2 = normalize(vec3<f32>(0.72, 0.36, -0.20));
+        let box3 = normalize(vec3<f32>(0.15, 0.55, 0.82));
+        let lobe1 = pow(max(dot(refl, box1), 0.0), mix(64.0, 3.0, r_eff));
+        let lobe2 = pow(max(dot(refl, box2), 0.0), mix(36.0, 2.5, r_eff));
+        let lobe3 = pow(max(dot(refl, box3), 0.0), mix(24.0, 2.5, r_eff));
+        env_col += vec3<f32>(1.45, 1.44, 1.40) * lobe1 * mix(1.0, 0.25, r_eff);
+        env_col += vec3<f32>(0.62, 0.72, 0.86) * lobe2 * mix(1.0, 0.28, r_eff);
+        env_col += vec3<f32>(0.45, 0.52, 0.64) * lobe3 * mix(1.0, 0.28, r_eff);
+        lin += env_col * fresnel_vec * (1.0 - 0.78 * foam);
+    }
 
     // Whitewater foam fill & rim diffuse illumination
     lin += foam * foam_lin * INV_PI * (
@@ -724,12 +760,17 @@ fn liquid_fs(i: LiqOut) -> @location(0) vec4<f32> {
         + vec3<f32>(0.75, 0.80, 0.90) * max(dot(n, l_rim), 0.0)
     );
 
-    // Fresnel-modulated alpha: clear at normal incidence, reflective at grazing angles, opaque on foam & bright glints
-    let base_a = clamp(i.deep_alpha.w, 0.05, 0.98);
-    let fresnel_a = mix(base_a, 0.94, fresnel * 0.85);
-    let alpha = clamp(mix(fresnel_a, 0.96, foam), 0.05, 0.98);
-    let spec_lum = clamp(dot(spec_sum, vec3<f32>(0.2126, 0.7152, 0.0722)) * 0.45, 0.0, 0.45);
-    let out_alpha = clamp(alpha + spec_lum * (1.0 - alpha), 0.05, 0.98);
+    // Fresnel-modulated alpha: clear at normal incidence, reflective at grazing angles (never dropping below base_a),
+    // opaque on foam & bright glints; attenuated dim interior tint on back faces.
+    var out_alpha: f32;
+    if (back_face) {
+        out_alpha = clamp(base_a * 0.22 * (1.0 - metallic), 0.0, 0.35);
+    } else {
+        let fresnel_a = mix(base_a, max(base_a, 0.96), fresnel * 0.85);
+        let alpha = clamp(mix(fresnel_a, 0.96, foam), 0.05, 0.98);
+        let spec_lum = clamp(dot(spec_sum, vec3<f32>(0.2126, 0.7152, 0.0722)) * 0.45, 0.0, 0.45);
+        out_alpha = clamp(alpha + spec_lum * (1.0 - alpha), 0.05, 0.98);
+    }
     return vec4<f32>(agx_tonemap(lin, 1.15), out_alpha);
 }
 "#;
@@ -756,18 +797,26 @@ impl Pipes {
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let tri_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Unorm8x4, 3 => Uint32];
         let sph_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x4, 5 => Unorm8x4, 6 => Unorm8x4, 7 => Uint32];
         let seg_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Unorm8x4, 4 => Uint32];
-        let liq_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x3, 3 => Float32x3, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+        let liq_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x3, 3 => Float32x3, 4 => Unorm8x4, 5 => Float32, 6 => Uint32];
         let tri_buf = wgpu::VertexBufferLayout { array_stride: size_of::<TriV>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tri_attr };
         let sph_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SphI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &sph_attr };
         let seg_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SegI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &seg_attr };
@@ -843,6 +892,7 @@ impl Buf {
 /// Buffers of one view.
 struct Res {
     ubuf: wgpu::Buffer,
+    liq_mbuf: wgpu::Buffer,
     bind: wgpu::BindGroup,
     tri: Buf,
     sph: Buf,
@@ -855,9 +905,17 @@ impl Res {
     fn new(g: &Gpu) -> Self {
         let dev = &g.rs.device;
         let ubuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d uniforms"), size: size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("view3d"), layout: &g.p.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }] });
+        let liq_mbuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d liquid mats"), size: size_of::<LiqMats>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d"),
+            layout: &g.p.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: liq_mbuf.as_entire_binding() },
+            ],
+        });
         let readback = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d pick"), size: 256, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Res { ubuf, bind, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), liq: Buf::default(), readback }
+        Res { ubuf, liq_mbuf, bind, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), liq: Buf::default(), readback }
     }
 }
 
@@ -973,7 +1031,7 @@ impl GpuView {
     /// Renders `sc` and translucent `liquids` (view corner `origin`, w × h pixels, `px` pixels per point);
     /// returns the egui texture of the image.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&mut self, sc: &Scene, liquids: &[LiquidTri], origin: Pos2, w: u32, h: u32, px: f32, bg: Color32) -> Result<egui::TextureId, String> {
+    pub fn render(&mut self, sc: &Scene, liquids: &ProjectedLiquids, origin: Pos2, w: u32, h: u32, px: f32, bg: Color32) -> Result<egui::TextureId, String> {
         let g = gpu().ok_or("no GPU")?;
         let (dev, q) = (&g.rs.device, &g.rs.queue);
         let lim = dev.limits().max_texture_dimension_2d;
@@ -992,25 +1050,34 @@ impl GpuView {
 
         // vertex and instance data, relative to the view's corner
         let o = origin;
-        let vertices = |blend: bool| -> Vec<TriV> {
-            sc.tris
-                .par_iter()
-                .filter(|t| t.blend == blend)
-                .flat_map_iter(|t| {
-                    (0..3).map(move |k| {
-                        let [r, g, b, a] = t.colors[k].to_srgba_unmultiplied();
-                        TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [r, g, b, if blend { a } else { 255 }], id: t.comp }
-                    })
-                })
-                .collect()
+        let make_tri_v = |t: &omp::render::project::Tri, blend: bool| -> [TriV; 3] {
+            [0, 1, 2].map(|k| {
+                let [r, g, b, a] = t.colors[k].to_srgba_unmultiplied();
+                TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [r, g, b, if blend { a } else { 255 }], id: t.comp }
+            })
         };
-        let mut tris = vertices(false);
+        let mut tris: Vec<TriV> = sc
+            .tris
+            .par_iter()
+            .filter(|t| !t.blend)
+            .flat_map_iter(|t| make_tri_v(t, false))
+            .collect();
         let n_opaque = tris.len();
-        // translucent triangles last, far to near, so overlapping slices blend in order
-        let mut blended: Vec<[TriV; 3]> = vertices(true).chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-        blended.sort_by(|a, b| b.iter().map(|v| v.z).sum::<f32>().total_cmp(&a.iter().map(|v| v.z).sum::<f32>()));
-        tris.extend(blended.iter().flatten().copied());
-        self.n_blend = (tris.len() - n_opaque) as u32;
+        // Translucent triangles (slices) sorted back-to-front in parallel via compact (depth_key, index) pairs
+        let mut blend_keys: Vec<(u32, usize)> = sc
+            .tris
+            .par_iter()
+            .enumerate()
+            .filter(|(_, t)| t.blend)
+            .map(|(i, t)| {
+                let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                (!sum.to_bits(), i)
+            })
+            .collect();
+        blend_keys.par_sort_unstable_by_key(|&(k, _)| k);
+        let blended_verts: Vec<TriV> = blend_keys.par_iter().flat_map_iter(|&(_, i)| make_tri_v(&sc.tris[i], true)).collect();
+        self.n_blend = blended_verts.len() as u32;
+        tris.extend(blended_verts);
         let rgb = |c: [f32; 3]| [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255];
         let sph: Vec<SphI> = sc
             .spheres
@@ -1027,29 +1094,45 @@ impl GpuView {
             })
             .collect();
         let seg: Vec<SegI> = sc.segs.par_iter().map(|s| SegI { ab: [s.a.x - o.x, s.a.y - o.y, s.b.x - o.x, s.b.y - o.y], z: [s.za.max(1e-6), s.zb.max(1e-6)], r: (s.r * px).max(0.5), c: s.rgba, id: s.id }).collect();
-        // Translucent liquid triangles sorted back-to-front per triangle
-        let mut liq_tris: Vec<[LiqV; 3]> = liquids
+        // Translucent liquid triangles: sort compact 8-byte (depth_key, index) keys in parallel, build [LiqV; 3]
+        // directly in sorted order, and upload contiguous bytes without a redundant flatten allocation.
+        let mut liq_keys: Vec<(u32, u32)> = liquids
+            .tris
             .par_iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
+                let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                (!sum.to_bits(), i as u32)
+            })
+            .collect();
+        liq_keys.par_sort_unstable_by_key(|&(k, _)| k);
+        let liq_tris: Vec<[LiqV; 3]> = liq_keys
+            .par_iter()
+            .map(|&(_, idx)| {
+                let t = &liquids.tris[idx as usize];
+                let mat_idx = t.mat_idx.min((MAX_LIQ_MATS - 1) as u32);
                 [0, 1, 2].map(|k| LiqV {
                     p: [t.p[k].x - o.x, t.p[k].y - o.y],
                     z: t.d[k].max(1e-6),
                     cam_p: t.cam_p[k],
                     cam_n: t.cam_n[k],
                     shallow_foam: t.shallow_foam[k],
-                    deep_alpha: t.deep_alpha,
-                    foam_col: t.foam_col,
-                    optical: t.optical,
+                    depth_cue: t.depth_cue[k],
+                    mat_idx,
                 })
             })
             .collect();
-        liq_tris.sort_by(|a, b| (b[0].z + b[1].z + b[2].z).total_cmp(&(a[0].z + a[1].z + a[2].z)));
-        let liq_verts: Vec<LiqV> = liq_tris.into_iter().flatten().collect();
-        self.n_liq = liq_verts.len() as u32;
+        self.n_liq = (liq_tris.len() * 3) as u32;
+        if !liquids.mats.is_empty() {
+            let mut lm = LiqMats::default();
+            let nm = liquids.mats.len().min(MAX_LIQ_MATS);
+            lm.mats[..nm].copy_from_slice(&liquids.mats[..nm]);
+            q.write_buffer(&res.liq_mbuf, 0, bytes(std::slice::from_ref(&lm)));
+        }
         res.tri.upload(dev, q, bytes(&tris));
         res.sph.upload(dev, q, bytes(&sph));
         res.seg.upload(dev, q, bytes(&seg));
-        res.liq.upload(dev, q, bytes(&liq_verts));
+        res.liq.upload(dev, q, bytes(&liq_tris));
         self.counts = [n_opaque as u32, sph.len() as u32, seg.len() as u32];
         let cam = sc.cam;
         let light = [cam.r, cam.u, cam.f].map(|a| (a[0] * sc.light[0] + a[1] * sc.light[1] + a[2] * sc.light[2]) as f32);
@@ -1057,6 +1140,66 @@ impl GpuView {
         let ortho_inv_far = if cam.ortho { cam.ortho_inv_far as f32 } else { 0.0 };
         let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, ortho_scale, ortho_inv_far, pad0: 0.0, pad1: 0.0, pad2: 0.0 };
         q.write_buffer(&res.ubuf, 0, bytes(std::slice::from_ref(&un)));
+
+        // Interleave translucent slices (`tri_a`) and liquids (`liq`) in back-to-front depth slabs when both exist,
+        // so slices in front of a liquid are not occluded behind it while capping pipeline switches at <= 64.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TransKind {
+            Slice,
+            Liq,
+        }
+        let mut trans_runs: Vec<(TransKind, u32, u32)> = Vec::new();
+        let push_run = |runs: &mut Vec<(TransKind, u32, u32)>, kind: TransKind, start: u32, end: u32| {
+            if start >= end {
+                return;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.0 == kind
+                && last.2 == start
+            {
+                last.2 = end;
+            } else {
+                runs.push((kind, start, end));
+            }
+        };
+        if self.n_blend > 0 && self.n_liq > 0 {
+            let z_of_key = |k: u32| f32::from_bits(!k);
+            let z_hi = z_of_key(blend_keys[0].0).max(z_of_key(liq_keys[0].0));
+            let z_lo = z_of_key(blend_keys[blend_keys.len() - 1].0).min(z_of_key(liq_keys[liq_keys.len() - 1].0));
+            let base_b = self.counts[0];
+            if z_hi <= z_lo + 1e-6 {
+                push_run(&mut trans_runs, TransKind::Slice, base_b, base_b + self.n_blend);
+                push_run(&mut trans_runs, TransKind::Liq, 0, self.n_liq);
+            } else {
+                const SLABS: usize = 32;
+                let (mut bi, mut li) = (0usize, 0usize);
+                for s in 0..SLABS {
+                    let z_cut = if s + 1 == SLABS { 0.0 } else { z_hi - (s + 1) as f32 * (z_hi - z_lo) / SLABS as f32 };
+                    let li0 = li;
+                    while li < liq_keys.len() && z_of_key(liq_keys[li].0) >= z_cut {
+                        li += 1;
+                    }
+                    let bi0 = bi;
+                    while bi < blend_keys.len() && z_of_key(blend_keys[bi].0) >= z_cut {
+                        bi += 1;
+                    }
+                    // Within one slab, draw whichever stream starts farther behind first.
+                    let l_far = (li > li0).then(|| z_of_key(liq_keys[li0].0)).unwrap_or(-1.0);
+                    let b_far = (bi > bi0).then(|| z_of_key(blend_keys[bi0].0)).unwrap_or(-1.0);
+                    if l_far >= b_far {
+                        push_run(&mut trans_runs, TransKind::Liq, (li0 * 3) as u32, (li * 3) as u32);
+                        push_run(&mut trans_runs, TransKind::Slice, base_b + (bi0 * 3) as u32, base_b + (bi * 3) as u32);
+                    } else {
+                        push_run(&mut trans_runs, TransKind::Slice, base_b + (bi0 * 3) as u32, base_b + (bi * 3) as u32);
+                        push_run(&mut trans_runs, TransKind::Liq, (li0 * 3) as u32, (li * 3) as u32);
+                    }
+                }
+            }
+        } else if self.n_blend > 0 {
+            push_run(&mut trans_runs, TransKind::Slice, self.counts[0], self.counts[0] + self.n_blend);
+        } else if self.n_liq > 0 {
+            push_run(&mut trans_runs, TransKind::Liq, 0, self.n_liq);
+        }
 
         let Some(t) = self.t.as_ref() else { return Err("no render target".into()) };
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d") });
@@ -1077,15 +1220,23 @@ impl GpuView {
             pass.set_bind_group(0, &res.bind, &[]);
             draw(&mut pass, &g.p.tri, &res.tri, self.counts[0], false);
             draw(&mut pass, &g.p.sph, &res.sph, self.counts[1], true);
-            if self.n_blend > 0 {
-                if let Some(b) = &res.tri.buf {
-                    pass.set_pipeline(&g.p.tri_a);
-                    pass.set_vertex_buffer(0, b.slice(..));
-                    pass.draw(self.counts[0]..self.counts[0] + self.n_blend, 0..1);
+            for (kind, start, end) in trans_runs {
+                match kind {
+                    TransKind::Slice => {
+                        if let Some(b) = &res.tri.buf {
+                            pass.set_pipeline(&g.p.tri_a);
+                            pass.set_vertex_buffer(0, b.slice(..));
+                            pass.draw(start..end, 0..1);
+                        }
+                    }
+                    TransKind::Liq => {
+                        if let Some(b) = &res.liq.buf {
+                            pass.set_pipeline(&g.p.liq);
+                            pass.set_vertex_buffer(0, b.slice(..));
+                            pass.draw(start..end, 0..1);
+                        }
+                    }
                 }
-            }
-            if self.n_liq > 0 {
-                draw(&mut pass, &g.p.liq, &res.liq, self.n_liq, false);
             }
             draw(&mut pass, &g.p.seg, &res.seg, self.counts[2], true);
         }
@@ -1105,7 +1256,7 @@ impl GpuView {
         let (Some(t), Some(res)) = (self.t.as_ref(), self.res.as_ref()) else { return (None, true) };
         let dev = &g.rs.device;
         let _ = dev.poll(wgpu::PollType::Poll);
-        let st = *self.pick.lock().unwrap();
+        let st = *self.pick.lock().unwrap_or_else(|e| e.into_inner());
         match st {
             PickState::Mapped(px, py, generation) => {
                 let v = res.readback.get_mapped_range(0..8).ok().map(|b| (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_bits(u32::from_le_bytes([b[4], b[5], b[6], b[7]]))));
@@ -1113,12 +1264,12 @@ impl GpuView {
                 if let Some((id, z)) = v {
                     self.last = Some((px, py, generation, id, z));
                 }
-                *self.pick.lock().unwrap() = PickState::Idle;
+                *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Idle;
             }
-            PickState::Failed => *self.pick.lock().unwrap() = PickState::Idle,
+            PickState::Failed => *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Idle,
             _ => {}
         }
-        let pending = matches!(*self.pick.lock().unwrap(), PickState::Pending);
+        let pending = matches!(*self.pick.lock().unwrap_or_else(|e| e.into_inner()), PickState::Pending);
         let fresh = self.last.is_some_and(|l| l.0 == x && l.1 == y && l.2 == self.generation);
         if !pending && !fresh && x < t.w && y < t.h {
             let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1134,13 +1285,13 @@ impl GpuView {
             );
             g.rs.queue.submit([enc.finish()]);
             let generation = self.generation;
-            *self.pick.lock().unwrap() = PickState::Pending;
+            *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Pending;
             let st = self.pick.clone();
             res.readback.map_async(wgpu::MapMode::Read, 0..8, move |r| {
-                *st.lock().unwrap() = if r.is_ok() { PickState::Mapped(x, y, generation) } else { PickState::Failed };
+                *st.lock().unwrap_or_else(|e| e.into_inner()) = if r.is_ok() { PickState::Mapped(x, y, generation) } else { PickState::Failed };
             });
             if block_on(scope.pop()).flatten().is_some() {
-                *self.pick.lock().unwrap() = PickState::Idle;
+                *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Idle;
             }
         }
         (self.last.map(|l| (l.3, l.4)), fresh)

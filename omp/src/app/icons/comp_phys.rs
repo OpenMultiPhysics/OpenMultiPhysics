@@ -114,7 +114,13 @@ kinds! {
     // electrochemistry, aftertreatment, DAC, MHD, RF, topology optimization, soft mechanics
     "echem_p2d_cell", "echem_fuel_cell", "echem_catalyst_brick", "echem_dac_sorbent",
     "mhd_blanket_duct", "th_point_kinetics",
-    "rf_waveguide_2d", "topopt_simp_2d",
+    "rf_waveguide_2d",
+    "topopt_simp_2d",
+    "topopt_ipm_motor",
+    "topopt_implicit_housing",
+    "topopt_fluid_cht",
+    "topopt_solid_adv",
+    "topopt_wave",
     "soft_pneumatic_actuator", "soft_nitinol_stent",
 }
 
@@ -152,11 +158,12 @@ fn flame(p: &mut Pen, cx: f32, cy: f32, h: f32) {
     p.bezier(q(-0.22, -0.3), q(-0.12, -0.2), q(-0.06, -0.25), q(0.1, -0.5));
 }
 
-/// Open circular arrow: arc from `a0` to `a1` (clockwise) with a head at the end.
+/// Open circular arrow: arc from `a0` to `a1` (clockwise if `a1 > a0`) with a head at the end.
 fn circ_arrow(p: &mut Pen, c: P, r: f32, a0: f32, a1: f32, head: f32) {
     p.arc(c, r, a0, a1);
     let a = a1.to_radians();
-    p.head([c[0] + r * a.cos(), c[1] + r * a.sin()], a1 + 90.0, head);
+    let dir = if a1 >= a0 { a1 + 90.0 } else { a1 - 90.0 };
+    p.head([c[0] + r * a.cos(), c[1] + r * a.sin()], dir, head);
 }
 
 /// Line between two circles of radius `r` centred on `a` and `b` (a bond).
@@ -281,19 +288,17 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.head([14.5, 17.2], 31.0, 2.8);
         }
         "el_nmos" | "el_pmos" => {
-            // 4-pin MOSFET: gate bar, 3 channel segments, D/S leads, bulk terminal with arrow
+            // 4-pin MOSFET: gate bar, channel bar, D/S leads, bulk terminal with arrow
             p.line([2.0, 12.0], [6.0, 12.0]);
             p.line([6.0, 6.5], [6.0, 17.5]);
-            for (y0, y1) in [(6.0, 9.0), (10.5, 13.5), (15.0, 18.0)] {
-                p.line([9.5, y0], [9.5, y1]);
-            }
-            p.poly(&[[9.5, 7.5], [16.5, 7.5], [16.5, 3.0]]);
-            p.poly(&[[9.5, 16.5], [16.5, 16.5], [16.5, 21.0]]);
-            p.line([9.5, 12.0], [21.5, 12.0]);
+            p.line([10.0, 6.0], [10.0, 18.0]);
+            p.poly(&[[10.0, 7.0], [17.5, 7.0], [17.5, 3.0]]);
+            p.poly(&[[10.0, 17.0], [17.5, 17.0], [17.5, 21.0]]);
+            p.line([10.0, 12.0], [21.5, 12.0]);
             if name == "el_nmos" {
-                p.head([11.5, 12.0], 180.0, 2.8);
+                p.head([12.5, 12.0], 180.0, 3.0);
             } else {
-                p.head([16.0, 12.0], 0.0, 2.8);
+                p.head([17.5, 12.0], 0.0, 3.0);
             }
         }
         "el_npn" | "el_pnp" => {
@@ -335,13 +340,13 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "el_gate" => {
             // IEEE AND/NAND gate outline with 2 inputs, output bubble
-            p.line([2.0, 8.5], [6.0, 8.5]);
-            p.line([2.0, 15.5], [6.0, 15.5]);
-            p.poly(&[[6.0, 5.5], [12.5, 5.5]]);
-            p.arc([12.5, 12.0], 6.5, -90.0, 90.0);
-            p.poly(&[[12.5, 18.5], [6.0, 18.5], [6.0, 5.5]]);
-            p.circle([20.2, 12.0], 1.2);
-            p.line([21.4, 12.0], [22.5, 12.0]);
+            p.line([2.0, 8.5], [5.5, 8.5]);
+            p.line([2.0, 15.5], [5.5, 15.5]);
+            p.poly(&[[5.5, 5.5], [11.5, 5.5]]);
+            p.arc([11.5, 12.0], 6.5, -90.0, 90.0);
+            p.poly(&[[11.5, 18.5], [5.5, 18.5], [5.5, 5.5]]);
+            p.circle([19.2, 12.0], 1.2);
+            p.line([20.4, 12.0], [22.0, 12.0]);
         }
         "el_dff" => {
             p.rect(5.5, 4.0, 18.5, 20.0, 1.5);
@@ -393,11 +398,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.thin(|p| p.bezier([7.0, 6.0], [10.0, 2.5], [14.0, 6.0], [17.0, 2.5]));
         }
         "el_solenoid" => {
-            p.rect(5.0, 6.0, 15.0, 18.0, 1.5);
-            p.line([2.0, 9.0], [5.0, 9.0]);
-            p.line([2.0, 15.0], [5.0, 15.0]);
-            p.rect(11.0, 9.5, 20.5, 14.5, 1.0);
-            p.arrow([16.5, 12.0], [22.5, 12.0], 2.5);
+            p.rect(4.5, 6.0, 14.0, 18.0, 1.5);
+            p.line([2.0, 9.0], [4.5, 9.0]);
+            p.line([2.0, 15.0], [4.5, 15.0]);
+            p.rect(10.5, 9.5, 19.0, 14.5, 1.0);
+            p.arrow([15.5, 12.0], [21.5, 12.0], 2.5);
         }
         "el_half_bridge" => {
             switch_box(p, 9.5, 6.5, 7.0);
@@ -529,29 +534,18 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "th_pump" => {
             // pump symbol: circle with a triangle pointing in the flow direction, inlet stub, outlet arrow, drive shaft
-            p.circle([11.5, 11.5], 6.5);
-            p.closed(&[[9.0, 8.0], [9.0, 15.0], [14.5, 11.5]]);
+            p.circle([11.0, 11.5], 6.0);
+            p.closed(&[[8.8, 8.2], [8.8, 14.8], [14.0, 11.5]]);
             p.line([2.0, 11.5], [5.0, 11.5]);
-            p.arrow([18.0, 11.5], [22.5, 11.5], 2.0);
-            p.line([11.5, 18.0], [11.5, 22.0]);
+            p.arrow([17.0, 11.5], [22.0, 11.5], 2.2);
+            p.line([11.0, 17.5], [11.0, 21.5]);
         }
         "th_mass" => {
             p.rect(4.0, 5.5, 20.0, 18.5, 2.5);
             p.dot([12.0, 12.0], 2.4);
         }
-        "th_temperature" => {
-            p.line([9.5, 13.8], [9.5, 5.5]);
-            p.arc([12.0, 5.5], 2.5, 180.0, 360.0);
-            p.line([14.5, 5.5], [14.5, 13.8]);
-            p.arc([12.0, 17.2], 4.2, -53.5, 233.5);
-            p.line([12.0, 16.5], [12.0, 9.5]);
-            p.dot([12.0, 16.8], 1.4);
-        }
-        "th_heat_source" => {
-            for x in [6.5, 12.0, 17.5] {
-                p.bezier([x, 20.0], [x - 3.6, 15.5], [x + 3.6, 8.5], [x, 4.0]);
-            }
-        }
+        "th_temperature" => return super::comp_mech::draw("thermometer_bc", p),
+        "th_heat_source" => return super::views::draw("heat_source", p),
         "th_reaction" => {
             // flame over a flask
             p.bezier([12.0, 3.0], [6.0, 8.5], [7.5, 13.0], [12.0, 14.0]);
@@ -609,12 +603,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(3.0, 5.0, 21.0, 19.0, 4.0);
             flame(p, 12.0, 12.0, 9.0);
         }
-        "gas_cylinder" => {
-            p.poly(&[[6.5, 16.0], [6.5, 3.5], [17.5, 3.5], [17.5, 16.0]]);
-            p.rect(6.5, 8.5, 17.5, 12.5, 0.5);
-            p.line([12.0, 12.5], [12.0, 17.0]);
-            p.circle([12.0, 19.2], 1.9);
-        }
+        "gas_cylinder" => return super::views::draw("engine", p),
         "gas_pipe" => {
             p.line([2.5, 6.5], [21.5, 6.5]);
             p.line([2.5, 17.5], [21.5, 17.5]);
@@ -665,11 +654,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.circle([8.0, 12.0], 5.0);
             p.arrow([13.0, 12.0], [21.5, 12.0], 3.2);
         }
-        "gas_source" => {
-            p.closed(&[[3.5, 9.5], [7.5, 9.5], [12.0, 5.0], [12.0, 19.0], [7.5, 14.5], [3.5, 14.5]]);
-            p.arc([12.0, 12.0], 4.5, -50.0, 50.0);
-            p.arc([12.0, 12.0], 8.5, -50.0, 50.0);
-        }
+        "gas_source" => return super::ui::draw("phys_acoustics", p),
         "gas_helmholtz" => {
             p.line([2.5, 3.0], [21.5, 3.0]);
             p.line([2.5, 8.0], [10.0, 8.0]);
@@ -713,12 +698,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
                 p.line([t, 17.5], [t, 21.5]);
             }
         }
-        "gas_mic" => {
-            p.rect(9.0, 2.5, 15.0, 12.5, 3.0);
-            p.arc([12.0, 10.0], 6.5, 0.0, 180.0);
-            p.line([12.0, 16.5], [12.0, 21.0]);
-            p.line([8.5, 21.0], [15.5, 21.0]);
-        }
+        "gas_mic" => return super::comp_mech::draw("microphone", p),
 
         // ---------------------------------------------------------------- chemistry
         "chem_equilibrium" => {
@@ -782,14 +762,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.bezier([12.0, 14.0], [15.0, 22.0], [10.0, 22.5], [9.5, 19.0]);
             p.line([9.5, 19.0], [11.2, 13.8]);
         }
-        "cfd_probe" => {
-            p.circle([12.0, 12.0], 6.5);
-            p.line([12.0, 2.5], [12.0, 7.0]);
-            p.line([12.0, 17.0], [12.0, 21.5]);
-            p.line([2.5, 12.0], [7.0, 12.0]);
-            p.line([17.0, 12.0], [21.5, 12.0]);
-            p.dot([12.0, 12.0], 1.4);
-        }
+        "cfd_probe" => return super::comp_mech::draw("point_probe", p),
         "cfd_inlet" => {
             // wall with an opening, and the jet entering the box through it
             p.line([8.0, 2.5], [8.0, 8.0]);
@@ -809,39 +782,25 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "cfd_particles" => {
             // Lagrangian point particles with short motion trails
-            p.dot([6.5, 7.0], 1.5);
-            p.dot([16.0, 6.0], 1.4);
-            p.dot([12.0, 12.0], 1.6);
-            p.dot([18.5, 14.0], 1.4);
-            p.dot([7.5, 17.5], 1.5);
-            p.dot([16.0, 18.5], 1.4);
-            p.thin(|p| {
-                p.line([3.0, 8.0], [5.0, 7.3]);
-                p.line([8.0, 13.0], [10.3, 12.3]);
-                p.line([3.5, 18.5], [5.8, 17.8]);
-                p.line([12.8, 19.2], [14.5, 18.7]);
-            });
+            for (x, y) in [(10.0, 6.5), (17.5, 12.0), (11.5, 17.5)] {
+                p.dot([x, y], 1.9);
+                p.thin(|p| p.line([x - 6.5, y], [x - 2.8, y]));
+            }
         }
         "sph_domain" => {
             // open-top tank with wavy liquid surface and SPH particles inside
-            p.line([3.0, 5.0], [3.0, 20.0]);
-            p.line([3.0, 20.0], [21.0, 20.0]);
-            p.line([21.0, 20.0], [21.0, 5.0]);
-            p.wave(3.0, 21.0, 11.0, 1.4, 2.0);
-            p.dot([7.0, 15.0], 1.3);
-            p.dot([12.0, 14.5], 1.3);
-            p.dot([17.0, 15.2], 1.3);
-            p.dot([9.5, 17.8], 1.3);
-            p.dot([14.5, 17.8], 1.3);
+            p.poly(&[[3.0, 5.0], [3.0, 20.0], [21.0, 20.0], [21.0, 5.0]]);
+            p.wave(3.0, 21.0, 10.5, 1.4, 1.5);
+            for x in [7.5, 12.0, 16.5] {
+                p.dot([x, 15.8], 1.5);
+            }
         }
         "sph_liquid" => {
             p.rect(3.0, 4.0, 21.0, 20.0, 1.5);
-            p.wave(3.0, 21.0, 10.5, 1.4, 2.0);
-            p.dot([7.5, 14.5], 1.2);
-            p.dot([12.0, 14.5], 1.2);
-            p.dot([16.5, 14.5], 1.2);
-            p.dot([9.8, 17.5], 1.2);
-            p.dot([14.2, 17.5], 1.2);
+            p.wave(3.0, 21.0, 10.0, 1.4, 1.5);
+            for x in [7.5, 12.0, 16.5] {
+                p.dot([x, 15.5], 1.5);
+            }
         }
         "sph_body" => {
             p.ellipse([13.0, 12.5], 4.8, 3.4);
@@ -860,14 +819,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.dot([16.2, 14.2], 1.2);
             p.dot([20.5, 14.8], 1.1);
         }
-        "sph_probe" => {
-            p.circle([12.0, 12.0], 6.5);
-            p.line([12.0, 2.5], [12.0, 7.0]);
-            p.line([12.0, 17.0], [12.0, 21.5]);
-            p.line([2.5, 12.0], [7.0, 12.0]);
-            p.line([17.0, 12.0], [21.5, 12.0]);
-            p.dot([12.0, 12.0], 1.5);
-        }
+        "sph_probe" => return super::comp_mech::draw("point_probe", p),
 
         // ---------------------------------------------------------------- refrigeration (ISO 1219-style cycle symbols)
         "ref_compressor" => {
@@ -877,12 +829,14 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([5.5, 16.7], [19.5, 14.0]);
         }
         "ref_condenser" | "ref_evaporator" => {
-            p.rect(3.0, 6.0, 21.0, 18.0, 1.5);
-            p.zigzag([3.0, 12.0], [21.0, 12.0], 5, 3.5);
             if name == "ref_condenser" {
-                p.arrow([12.0, 5.5], [12.0, 1.0], 2.2);
+                p.rect(3.0, 8.0, 21.0, 20.5, 1.5);
+                p.zigzag([3.0, 14.25], [21.0, 14.25], 5, 3.2);
+                p.arrow([12.0, 7.5], [12.0, 2.0], 2.4);
             } else {
-                p.arrow([12.0, 23.0], [12.0, 18.5], 2.2);
+                p.rect(3.0, 3.5, 21.0, 16.0, 1.5);
+                p.zigzag([3.0, 9.75], [21.0, 9.75], 5, 3.2);
+                p.arrow([12.0, 22.0], [12.0, 16.5], 2.4);
             }
         }
         "ref_valve" => {
@@ -916,7 +870,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.circle([12.0, 13.0], 8.5);
             p.line([12.0, 13.0], [17.0, 8.0]);
             p.dot([12.0, 13.0], 1.2);
-            p.thin(|p| p.arc([12.0, 13.0], 6.0, 3.6, 5.8));
+            p.thin(|p| p.arc([12.0, 13.0], 6.0, 200.0, 340.0));
         }
         "hyd_pipe" => {
             // pipe walls with the flow arrow
@@ -1018,32 +972,28 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "hyd_plunger" => {
             // barrel with the plunger, the cam below
-            p.rect(7.0, 2.0, 17.0, 13.0, 0.5);
-            p.rect(9.5, 8.0, 14.5, 17.0, 0.3);
-            p.circle([12.0, 20.0], 3.0);
-            p.line([2.0, 5.0], [7.0, 5.0]);
-            p.line([17.0, 5.0], [22.0, 5.0]);
+            p.rect(7.0, 2.5, 17.0, 12.5, 0.5);
+            p.rect(9.5, 8.0, 14.5, 16.5, 0.3);
+            p.circle([12.0, 19.0], 2.5);
+            p.line([2.5, 5.5], [7.0, 5.5]);
+            p.line([17.0, 5.5], [21.5, 5.5]);
         }
         "hyd_injector" => {
             // nozzle body tapering to the tip, needle, spray
-            p.poly(&[[8.0, 2.0], [8.0, 14.0], [12.0, 19.0], [16.0, 14.0], [16.0, 2.0]]);
-            p.thin(|p| p.line([12.0, 4.0], [12.0, 17.0]));
+            p.poly(&[[8.0, 2.5], [8.0, 13.0], [12.0, 18.0], [16.0, 13.0], [16.0, 2.5]]);
+            p.thin(|p| p.line([12.0, 4.5], [12.0, 16.0]));
             p.thin(|p| {
-                p.line([12.0, 19.0], [9.0, 23.0]);
-                p.line([12.0, 19.0], [15.0, 23.0]);
+                p.line([12.0, 18.0], [9.0, 22.0]);
+                p.line([12.0, 18.0], [15.0, 22.0]);
             });
         }
         "el_piezo" => {
-            // stack of layers between the electrodes
-            p.rect(7.0, 3.0, 17.0, 21.0, 0.5);
-            p.thin(|p| {
-                for k in 1..6 {
-                    let y = 3.0 + 3.0 * k as f32;
-                    p.line([7.0, y], [17.0, y]);
-                }
-            });
-            p.line([2.0, 12.0], [7.0, 12.0]);
-            p.line([17.0, 12.0], [22.0, 12.0]);
+            // piezoelectric crystal between electrode plates
+            p.line([2.0, 12.0], [6.5, 12.0]);
+            p.line([6.5, 6.0], [6.5, 18.0]);
+            p.rect(9.5, 4.5, 14.5, 19.5, 0.5);
+            p.line([17.5, 6.0], [17.5, 18.0]);
+            p.line([17.5, 12.0], [22.0, 12.0]);
         }
 
         // ---------------------------------------------------------------- valvetrains
@@ -1156,10 +1106,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.bezier([9.5, 16.0], [13.5, 9.0], [16.5, 9.0], [18.5, 16.0]);
         }
         "mag_domain_3d" => {
-            p.poly(&[[12.0, 3.0], [20.5, 7.5], [20.5, 16.5], [12.0, 21.0], [3.5, 16.5], [3.5, 7.5], [12.0, 3.0]]);
-            p.line([3.5, 7.5], [12.0, 12.0]);
-            p.line([20.5, 7.5], [12.0, 12.0]);
-            p.line([12.0, 12.0], [12.0, 21.0]);
+            super::ui::draw("cube", p);
             p.arrow([8.0, 10.0], [16.5, 14.5], 2.5);
         }
         "mag_winding" => {
@@ -1176,14 +1123,7 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arrow([4.0, 8.5], [20.0, 8.5], 3.0);
             p.arrow([20.0, 15.5], [4.0, 15.5], 3.0);
         }
-        "mag_field_probe" => {
-            p.circle([12.0, 12.0], 6.5);
-            p.line([12.0, 2.5], [12.0, 7.5]);
-            p.line([12.0, 16.5], [12.0, 21.5]);
-            p.line([2.5, 12.0], [7.5, 12.0]);
-            p.line([16.5, 12.0], [21.5, 12.0]);
-            p.dot([12.0, 12.0], 1.6);
-        }
+        "mag_field_probe" => return super::comp_mech::draw("point_probe", p),
         _ => return draw_ext(name, p),
     }
     true
@@ -1195,15 +1135,15 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
     match name {
         // ---------------------------------------------------------------- control blocks
         "ctl_rom" => {
-            // reduced-order block: big state-space block squeezed into a small one
-            p.rect(3.0, 4.0, 14.0, 20.0, 1.5);
-            p.rect(15.5, 9.0, 21.0, 15.0, 1.0);
-            p.thin(|p| p.poly(&[[14.0, 7.0], [15.5, 9.0]]));
-            p.thin(|p| p.poly(&[[14.0, 17.0], [15.5, 15.0]]));
-            p.dot([6.5, 9.0], 1.1);
-            p.dot([10.5, 9.0], 1.1);
-            p.dot([6.5, 15.0], 1.1);
-            p.dot([10.5, 15.0], 1.1);
+            // reduced-order block: large state-space block projected into a compact one
+            p.rect(2.5, 4.0, 10.5, 20.0, 1.5);
+            p.thin(|p| {
+                p.line([10.5, 6.5], [15.5, 9.5]);
+                p.line([10.5, 17.5], [15.5, 14.5]);
+            });
+            p.rect(15.5, 8.5, 21.5, 15.5, 1.2);
+            p.dot([6.5, 9.5], 1.4);
+            p.dot([6.5, 14.5], 1.4);
         }
         "ctl_wasm" => {
             // module block with a W-shaped trace
@@ -1211,23 +1151,15 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[6.5, 8.5], [9.0, 16.5], [12.0, 10.0], [15.0, 16.5], [17.5, 8.5]]);
         }
         "ctl_onnx" => {
-            // small 3-layer MLP / policy network inside a control block frame
+            // 3-node / 2-layer neural network inside a control block frame
             p.rect(2.5, 3.5, 21.5, 20.5, 2.0);
             p.thin(|p| {
-                p.line([6.5, 8.0], [12.0, 7.5]);
-                p.line([6.5, 8.0], [12.0, 12.0]);
-                p.line([6.5, 16.0], [12.0, 12.0]);
-                p.line([6.5, 16.0], [12.0, 16.5]);
-                p.line([12.0, 7.5], [17.5, 12.0]);
-                p.line([12.0, 12.0], [17.5, 12.0]);
-                p.line([12.0, 16.5], [17.5, 12.0]);
+                p.line([7.5, 8.5], [16.5, 12.0]);
+                p.line([7.5, 15.5], [16.5, 12.0]);
             });
-            p.dot([6.5, 8.0], 1.3);
-            p.dot([6.5, 16.0], 1.3);
-            p.dot([12.0, 7.5], 1.3);
-            p.dot([12.0, 12.0], 1.3);
-            p.dot([12.0, 16.5], 1.3);
-            p.dot([17.5, 12.0], 1.4);
+            p.dot([7.5, 8.5], 1.8);
+            p.dot([7.5, 15.5], 1.8);
+            p.dot([16.5, 12.0], 1.8);
         }
         "rom_thermal" => {
             // thermometer feeding a reduced model block
@@ -1260,15 +1192,15 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.arrow([17.0, 12.0], [22.0, 12.0], 2.0);
         }
         "ctl_gain" => {
-            p.closed(&[[5.0, 4.0], [5.0, 20.0], [20.0, 12.0]]);
-            p.line([1.5, 12.0], [5.0, 12.0]);
+            p.closed(&[[5.5, 4.0], [5.5, 20.0], [20.5, 12.0]]);
+            p.line([2.0, 12.0], [5.5, 12.0]);
         }
         "ctl_sum" => {
-            p.circle([12.0, 12.0], 7.0);
-            p.line([12.0, 8.5], [12.0, 15.5]);
-            p.line([8.5, 12.0], [15.5, 12.0]);
-            p.line([1.5, 12.0], [5.0, 12.0]);
-            p.arrow([19.0, 12.0], [22.5, 12.0], 2.0);
+            p.circle([12.0, 12.0], 6.2);
+            p.line([12.0, 9.0], [12.0, 15.0]);
+            p.line([9.0, 12.0], [15.0, 12.0]);
+            p.line([2.0, 12.0], [5.8, 12.0]);
+            p.arrow([18.2, 12.0], [22.0, 12.0], 2.0);
         }
         "ctl_math" => {
             block(p);
@@ -1289,12 +1221,7 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
                 p.dot([x, y], 1.2);
             }
         }
-        "ctl_fmu" => {
-            // packaged unit: cube
-            p.closed(&[[12.0, 3.0], [20.0, 7.5], [20.0, 16.5], [12.0, 21.0], [4.0, 16.5], [4.0, 7.5]]);
-            p.poly(&[[4.0, 7.5], [12.0, 12.0], [20.0, 7.5]]);
-            p.line([12.0, 12.0], [12.0, 21.0]);
-        }
+        "ctl_fmu" => return super::ui::draw("cube", p),
         "ctl_delay" => {
             // clock face: a sample is held back in time
             p.circle([12.0, 12.0], 8.5);
@@ -1361,15 +1288,13 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[7.5, 8.5], [7.5, 4.5], [20.5, 4.5], [20.5, 16.5], [16.0, 16.5]]);
         }
         "ctl_state_machine" => {
-            // two states with transitions
-            p.circle([7.0, 7.5], 3.5);
-            p.circle([17.0, 16.5], 3.5);
-            p.arrow([10.5, 7.5], [17.0, 7.5], 2.0);
-            p.line([17.0, 7.5], [17.0, 12.0]);
-            p.arrow([17.0, 12.0], [17.0, 12.9], 1.5);
-            p.arrow([13.5, 16.5], [7.0, 16.5], 2.0);
-            p.line([7.0, 16.5], [7.0, 12.0]);
-            p.arrow([7.0, 12.0], [7.0, 11.1], 1.5);
+            // two states with clean directional transitions
+            p.circle([7.0, 7.5], 3.3);
+            p.circle([17.0, 16.5], 3.3);
+            p.poly(&[[10.3, 7.5], [17.0, 7.5], [17.0, 13.0]]);
+            p.head([17.0, 13.0], 90.0, 2.6);
+            p.poly(&[[13.7, 16.5], [7.0, 16.5], [7.0, 11.0]]);
+            p.head([7.0, 11.0], 270.0, 2.6);
         }
         "ctl_pid_gs" => {
             // controller with stepped (scheduled) gain levels
@@ -1377,10 +1302,10 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[5.5, 17.0], [9.0, 17.0], [9.0, 13.0], [13.0, 13.0], [13.0, 9.0], [18.5, 9.0]]);
         }
         "ctl_dq0" => {
-            // rotating frame axes
+            // rotating frame axes with counter-clockwise rotation arrow
             p.arrow([12.0, 20.0], [12.0, 4.0], 2.5);
             p.arrow([4.0, 12.0], [20.0, 12.0], 2.5);
-            p.arc([12.0, 12.0], 7.0, 300.0, 330.0 + 30.0);
+            circ_arrow(p, [12.0, 12.0], 6.5, -15.0, -70.0, 2.2);
         }
         "ctl_pll" => {
             // locked oscillator
@@ -1393,18 +1318,18 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.wave(12.0, 21.5, 12.0, 2.0, 1.0);
         }
         "ctl_wireless_tx" => {
-            p.line([7.0, 21.0], [7.0, 10.0]);
-            p.dot([7.0, 9.0], 1.6);
-            p.arc([7.0, 9.0], 5.0, -50.0, 50.0);
-            p.arc([7.0, 9.0], 9.0, -50.0, 50.0);
-            p.arc([7.0, 9.0], 13.0, -45.0, 45.0);
+            p.line([6.0, 21.0], [6.0, 12.0]);
+            p.dot([6.0, 11.0], 1.5);
+            p.arc([6.0, 11.0], 5.0, -40.0, 40.0);
+            p.arc([6.0, 11.0], 8.8, -40.0, 40.0);
+            p.arc([6.0, 11.0], 12.6, -40.0, 40.0);
         }
         "ctl_wireless_rx" => {
-            p.line([17.0, 21.0], [17.0, 10.0]);
-            p.dot([17.0, 9.0], 1.6);
-            p.arc([17.0, 9.0], 5.0, 130.0, 230.0);
-            p.arc([17.0, 9.0], 9.0, 130.0, 230.0);
-            p.arc([17.0, 9.0], 13.0, 135.0, 225.0);
+            p.line([18.0, 21.0], [18.0, 12.0]);
+            p.dot([18.0, 11.0], 1.5);
+            p.arc([18.0, 11.0], 5.0, 140.0, 220.0);
+            p.arc([18.0, 11.0], 8.8, 140.0, 220.0);
+            p.arc([18.0, 11.0], 12.6, 140.0, 220.0);
         }
         "ctl_ik" => {
             // two-link articulated arm reaching a target point
@@ -1452,13 +1377,7 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.rect(16.0, 16.0, 21.5, 20.0, 0.5);
             p.bezier([5.0, 16.0], [5.0, 3.0], [19.0, 3.0], [19.0, 16.0]);
         }
-        "ctl_life_aging" => {
-            // hourglass
-            p.line([6.0, 3.5], [18.0, 3.5]);
-            p.line([6.0, 20.5], [18.0, 20.5]);
-            p.closed(&[[7.5, 3.5], [16.5, 3.5], [12.0, 12.0]]);
-            p.closed(&[[12.0, 12.0], [16.5, 20.5], [7.5, 20.5]]);
-        }
+        "ctl_life_aging" => return super::ui::draw("busy", p),
         "ctl_life_bearing" => {
             // rolling element ring
             p.circle([12.0, 12.0], 9.0);
@@ -1559,23 +1478,23 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
         }
         "solid_elastic_2d" => {
             // plate with a hole under tension
-            p.rect(5.5, 6.5, 18.5, 17.5, 1.0);
+            p.rect(6.0, 6.5, 18.0, 17.5, 1.0);
             p.circle([12.0, 12.0], 2.8);
-            p.arrow([18.5, 12.0], [22.5, 12.0], 2.0);
-            p.arrow([5.5, 12.0], [1.5, 12.0], 2.0);
+            p.arrow([18.0, 12.0], [22.0, 12.0], 2.0);
+            p.arrow([6.0, 12.0], [2.0, 12.0], 2.0);
         }
         "solid_contact_2d" => {
             // roller pressed on a block
-            p.circle([12.0, 9.0], 5.0);
-            p.rect(3.0, 14.0, 21.0, 21.0, 1.0);
-            p.thin(|p| p.arrow([12.0, 0.5], [12.0, 3.5], 1.5));
+            p.thin(|p| p.arrow([12.0, 2.0], [12.0, 6.2], 2.0));
+            p.circle([12.0, 10.8], 4.2);
+            p.rect(3.0, 15.0, 21.0, 21.5, 1.0);
         }
         "solid_crack_2d" => {
             // cracked panel opened by tension
-            p.rect(4.5, 4.0, 19.5, 20.0, 1.0);
+            p.rect(4.5, 6.0, 19.5, 18.0, 1.0);
             p.line([4.5, 12.0], [11.5, 12.0]);
-            p.arrow([12.0, 4.0], [12.0, 0.8], 1.8);
-            p.arrow([12.0, 20.0], [12.0, 23.2], 1.8);
+            p.arrow([12.0, 6.0], [12.0, 2.0], 2.0);
+            p.arrow([12.0, 18.0], [12.0, 22.0], 2.0);
         }
         "solid_cohesive_2d" => {
             // split beam with cohesive ligaments ahead of the crack
@@ -1656,13 +1575,14 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.closed(&[[12.0, 14.0], [9.5, 18.0], [10.0, 20.0], [12.0, 21.0], [14.0, 20.0], [14.5, 18.0]]);
         }
         "th_delphi" => {
-            // chip package with pins
-            p.rect(7.0, 7.0, 17.0, 17.0, 1.0);
-            for v in [9.5, 12.0, 14.5] {
-                p.line([v, 3.5], [v, 7.0]);
-                p.line([v, 17.0], [v, 20.5]);
-                p.line([3.5, v], [7.0, v]);
-                p.line([17.0, v], [20.5, v]);
+            // compact thermal IC package: die inside package with well-spaced pins
+            p.rect(6.5, 6.5, 17.5, 17.5, 1.5);
+            p.thin(|p| p.rect(9.5, 9.5, 14.5, 14.5, 0.5));
+            for v in [9.5, 14.5] {
+                p.line([v, 2.5], [v, 6.5]);
+                p.line([v, 17.5], [v, 21.5]);
+                p.line([2.5, v], [6.5, v]);
+                p.line([17.5, v], [21.5, v]);
             }
         }
         "echem_p2d_cell" => {
@@ -1691,7 +1611,7 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
                 p.line([9.5, 5.0], [9.5, 19.0]);
                 p.line([14.5, 5.0], [14.5, 19.0]);
             });
-            p.arrow([1.5, 12.0], [5.0, 12.0], 1.5);
+            p.arrow([2.0, 12.0], [5.0, 12.0], 1.5);
         }
         "echem_dac_sorbent" => {
             // packed sorbent bed column with CO2 capture flow
@@ -1725,6 +1645,50 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.rect(2.5, 6.5, 21.5, 17.5, 0.8);
             p.poly(&[[3.5, 16.5], [8.5, 7.5], [13.5, 16.5], [18.5, 7.5], [20.5, 16.5]]);
             p.line([3.5, 7.5], [20.5, 7.5]);
+        }
+        "topopt_ipm_motor" => {
+            // interior permanent-magnet rotor with V-shaped magnet pockets inside stator ring
+            p.circle([12.0, 12.0], 9.0);
+            p.thin(|p| p.circle([12.0, 12.0], 5.6));
+            p.circle([12.0, 12.0], 1.8);
+            p.line([9.4, 7.8], [12.0, 9.2]);
+            p.line([14.6, 7.8], [12.0, 9.2]);
+            p.line([9.4, 16.2], [12.0, 14.8]);
+            p.line([14.6, 16.2], [12.0, 14.8]);
+        }
+        "topopt_implicit_housing" => {
+            // ribbed implicit housing / TPMS lattice inside structural enclosure
+            p.rect(3.0, 4.0, 21.0, 20.0, 1.4);
+            p.circle([12.0, 12.0], 3.4);
+            p.thin(|p| {
+                p.line([3.5, 4.5], [9.6, 9.6]);
+                p.line([20.5, 4.5], [14.4, 9.6]);
+                p.line([3.5, 19.5], [9.6, 14.4]);
+                p.line([20.5, 19.5], [14.4, 14.4]);
+            });
+        }
+        "topopt_fluid_cht" => {
+            // bifurcating cooling manifold inside thermal plate
+            p.rect(2.5, 5.0, 21.5, 19.0, 1.0);
+            p.poly(&[[2.5, 12.0], [7.5, 12.0], [11.5, 8.2], [16.5, 8.2], [21.5, 12.0]]);
+            p.poly(&[[7.5, 12.0], [11.5, 15.8], [16.5, 15.8], [21.5, 12.0]]);
+        }
+        "topopt_solid_adv" => {
+            // unstructured Tri3 continuum topology with angled overhang ribs
+            p.rect(2.5, 5.5, 21.5, 18.5, 0.8);
+            p.poly(&[[3.5, 17.5], [7.5, 6.5], [12.0, 14.5], [16.5, 6.5], [20.5, 17.5]]);
+            p.thin(|p| {
+                p.line([7.5, 6.5], [16.5, 6.5]);
+                p.line([5.5, 12.0], [18.5, 12.0]);
+            });
+        }
+        "topopt_wave" => {
+            // wave inverse-design domain with propagating wave and optimized scatterers
+            p.rect(2.5, 5.5, 21.5, 18.5, 0.8);
+            p.wave(3.5, 11.0, 12.0, 2.8, 1.5);
+            p.rect(12.2, 7.5, 14.8, 11.2, 0.4);
+            p.rect(15.8, 12.8, 18.4, 16.5, 0.4);
+            p.arrow([18.8, 12.0], [21.0, 12.0], 1.4);
         }
         "soft_pneumatic_actuator" => {
             // curved bellows bending finger

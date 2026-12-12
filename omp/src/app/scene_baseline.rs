@@ -116,11 +116,32 @@ pub(super) fn scene_hash(sc: &Scene) -> (u64, [usize; 3]) {
     (h.0, [sc.tris.len(), sc.spheres.len(), sc.segs.len()])
 }
 
+/// Themes requested via `OMP_SCENE_BASELINE_THEME` (`light` [default], `dark`, or `both`).
+fn baseline_themes() -> Vec<(bool, &'static str)> {
+    match std::env::var("OMP_SCENE_BASELINE_THEME").unwrap_or_default().to_ascii_lowercase().as_str() {
+        "dark" => vec![(true, "_dark")],
+        "both" => vec![(false, ""), (true, "_dark")],
+        _ => vec![(false, "")],
+    }
+}
+
 /// Writes the baseline into `dir` (called from `main` when `OMP_SCENE_BASELINE` is set).
 pub fn run(dir: &Path) -> std::io::Result<()> {
+    let themes = baseline_themes();
+    if themes.len() == 1 {
+        return run_themed(dir, themes[0].0, themes[0].1);
+    }
+    for (dark, suffix) in themes {
+        run_themed(dir, dark, suffix)?;
+    }
+    Ok(())
+}
+
+/// Writes the baseline into `dir` for a specific theme (`dark: false` = light, `dark: true` = dark).
+pub fn run_themed(dir: &Path, dark: bool, suffix: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     if let Ok(cache) = std::env::var("OMP_SCENE_BASELINE_MAG") {
-        return run_mag(dir, Path::new(&cache));
+        return run_mag_themed(dir, Path::new(&cache), dark, suffix);
     }
     let part = std::env::var("OMP_SCENE_BASELINE_PART").ok().and_then(|s| {
         let (k, n) = s.split_once('/')?;
@@ -130,6 +151,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     let demos = omp::demos::demos();
     let mut entries = vec![];
     let mut sweep_hash = Fnv::new();
+    let theme_name = if dark { "dark" } else { "light" };
     for (i, d) in demos.iter().enumerate() {
         if part.is_some_and(|(k, n)| i % n != k) || (!only.is_empty() && !only.iter().any(|x| x == d.id)) {
             continue;
@@ -142,52 +164,53 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         }
         for cam in 0..2u8 {
             let mut hash = (0u64, [0usize; 3]);
-            let img = baseline_frame(&pv.visuals, &pv.snap, cam, W, H, &mut |sc| hash = scene_hash(sc));
+            let img = baseline_frame(&pv.visuals, &pv.snap, cam, W, H, dark, &mut |sc| hash = scene_hash(sc));
             let mut px = Fnv::new();
             let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
             px.bytes(&bytes);
-            let name = format!("{}_cam{}.png", d.id, cam);
+            let name = format!("{}_cam{}{}.png", d.id, cam, suffix);
             if let Some(buf) = image::RgbaImage::from_raw(W as u32, H as u32, bytes) {
                 let _ = buf.save(dir.join(&name));
             }
             sweep_hash.u64(hash.0);
-            entries.push(format!("    {{\"id\": \"{}\", \"cam\": {}, \"scene_hash\": \"{:016x}\", \"png_hash\": \"{:016x}\", \"tris\": {}, \"spheres\": {}, \"segs\": {}, \"png\": \"{}\"}}", d.id, cam, hash.0, px.0, hash.1[0], hash.1[1], hash.1[2], name));
+            entries.push(format!("    {{\"id\": \"{}\", \"cam\": {}, \"theme\": \"{}\", \"scene_hash\": \"{:016x}\", \"png_hash\": \"{:016x}\", \"tris\": {}, \"spheres\": {}, \"segs\": {}, \"png\": \"{}\"}}", d.id, cam, theme_name, hash.0, px.0, hash.1[0], hash.1[1], hash.1[2], name));
         }
-        eprintln!("scene baseline: {} ({:.1} s)", d.id, t0.elapsed().as_secs_f64());
+        eprintln!("scene baseline ({theme_name}): {} ({:.1} s)", d.id, t0.elapsed().as_secs_f64());
     }
     let file = match part {
-        Some((k, n)) => format!("index_{k}_{n}.json"),
-        None => "index.json".to_string(),
+        Some((k, n)) => format!("index_{k}_{n}{suffix}.json"),
+        None => format!("index{suffix}.json"),
     };
-    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
+    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
     std::fs::write(dir.join(file), json)
 }
 
 /// The 3D magnetics cases of the baseline (`OMP_SCENE_BASELINE_MAG`).
-fn run_mag(dir: &Path, cache_dir: &Path) -> std::io::Result<()> {
+fn run_mag_themed(dir: &Path, cache_dir: &Path, dark: bool, suffix: &str) -> std::io::Result<()> {
     let scenarios = omp::render::baseline::mag_scenarios(cache_dir).map_err(std::io::Error::other)?;
     let mut entries = vec![];
     let mut sweep_hash = Fnv::new();
+    let theme_name = if dark { "dark" } else { "light" };
     for sc in &scenarios {
         let Some(viz) = sc.result.mag_3d.as_ref() else { continue };
         for case in omp::render::baseline::mag_cases(sc.kind, viz) {
             for cam in 0..2u8 {
                 let mut hash = (0u64, [0usize; 3]);
-                let Some(img) = baseline_mag_frame(sc, &case, cam, W, H, &mut |s| hash = scene_hash(s)) else { continue };
+                let Some(img) = baseline_mag_frame(sc, &case, cam, W, H, dark, &mut |s| hash = scene_hash(s)) else { continue };
                 let mut px = Fnv::new();
                 let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                 px.bytes(&bytes);
                 let id = format!("{}_{}", sc.kind.id(), case.name);
-                let name = format!("{id}_cam{cam}.png");
+                let name = format!("{id}_cam{cam}{suffix}.png");
                 if let Some(buf) = image::RgbaImage::from_raw(W as u32, H as u32, bytes) {
                     let _ = buf.save(dir.join(&name));
                 }
                 sweep_hash.u64(hash.0);
-                entries.push(format!("    {{\"id\": \"{id}\", \"cam\": {cam}, \"scene_hash\": \"{:016x}\", \"png_hash\": \"{:016x}\", \"tris\": {}, \"spheres\": {}, \"segs\": {}, \"png\": \"{name}\"}}", hash.0, px.0, hash.1[0], hash.1[1], hash.1[2]));
+                entries.push(format!("    {{\"id\": \"{id}\", \"cam\": {cam}, \"theme\": \"{theme_name}\", \"scene_hash\": \"{:016x}\", \"png_hash\": \"{:016x}\", \"tris\": {}, \"spheres\": {}, \"segs\": {}, \"png\": \"{name}\"}}", hash.0, px.0, hash.1[0], hash.1[1], hash.1[2]));
             }
-            eprintln!("scene baseline: magnetics {} case {}", sc.kind.id(), case.name);
+            eprintln!("scene baseline ({theme_name}): magnetics {} case {}", sc.kind.id(), case.name);
         }
     }
-    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
-    std::fs::write(dir.join("index_mag.json"), json)
+    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
+    std::fs::write(dir.join(format!("index_mag{suffix}.json")), json)
 }

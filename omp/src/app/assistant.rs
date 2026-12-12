@@ -4,7 +4,7 @@
 //! (`OmpApp::run_mcp_jobs`), so they go through the normal change / undo path.
 
 use super::icons::{self, ui as ic};
-use super::theme;
+use super::{markdown, theme, viewkit};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use omp::mcp::acp;
 use omp::mcp::attach::{self, Attachment, File, Image};
@@ -16,10 +16,11 @@ use omp::mcp::trace::{
     self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, PlanStatus, PlanStep, TraceHit, TraceQuery, TraceStatus, TraceStepKind, TraceSummary,
 };
 use std::collections::{HashMap, HashSet};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Lightweight borrow of the currently active model tab passed from `OmpApp::update`.
@@ -68,6 +69,14 @@ struct ChatSession {
     /// the ACP agent process of this conversation
     agent: acp::Slot,
     stick: bool,
+    /// last observed vertical scroll offset (to detect user upward scroll and unlock `stick`)
+    last_scroll_y: f32,
+    /// whether the transcript is currently near the bottom
+    at_bottom: bool,
+    /// request an explicit scroll to the bottom on the next frame
+    jump_bottom: bool,
+    /// two-step confirmation flag for Clear
+    confirm_clear: bool,
     /// images and files attached to the message being written (pasted, dropped or picked)
     pending: Vec<Attachment>,
     /// thumbnails of the attached images, by the address of their bytes (the entry holds the
@@ -87,6 +96,12 @@ struct ChatSession {
     last_agent_doc_id: Option<u64>,
     /// canonical model snapshot at the end of the last assistant turn
     last_agent_snap: Option<ModelSnapshot>,
+    /// snapshot and project captured immediately before the current prompt turn (for turn diff + Revert turn)
+    turn_start_doc_id: Option<u64>,
+    turn_start_snap: Option<ModelSnapshot>,
+    turn_start_project: Option<omp::model::Project>,
+    /// summary of model changes applied by the most recent assistant turn: (diff lines, pre-turn project, doc_id)
+    last_turn_changes: Option<(Vec<String>, omp::model::Project, u64)>,
     /// cached manual engineer edits detected since `last_agent_snap`
     pending_diff: Vec<String>,
     /// SHA-256 of the model state corresponding to `pending_diff`
@@ -113,6 +128,10 @@ impl ChatSession {
             cancel: Arc::new(AtomicBool::new(false)),
             agent: acp::new_slot(),
             stick: true,
+            last_scroll_y: 0.0,
+            at_bottom: true,
+            jump_bottom: false,
+            confirm_clear: false,
             pending: vec![],
             thumbs: HashMap::new(),
             attach_msg: None,
@@ -122,6 +141,10 @@ impl ChatSession {
             plan_open: true,
             last_agent_doc_id: None,
             last_agent_snap: None,
+            turn_start_doc_id: None,
+            turn_start_snap: None,
+            turn_start_project: None,
+            last_turn_changes: None,
             pending_diff: vec![],
             pending_diff_sha: None,
             dismissed_diff_sha: None,
@@ -172,6 +195,11 @@ impl ChatSession {
         self.plan_open = true;
         self.last_agent_doc_id = None;
         self.last_agent_snap = None;
+        self.turn_start_doc_id = None;
+        self.turn_start_snap = None;
+        self.turn_start_project = None;
+        self.last_turn_changes = None;
+        self.confirm_clear = false;
         self.clear_pending_diff();
     }
 
@@ -183,7 +211,9 @@ impl ChatSession {
             match rx.try_recv() {
                 Ok(Event::Turn(t)) => {
                     self.history.push(t);
-                    self.stick = true;
+                    if self.at_bottom {
+                        self.stick = true;
+                    }
                 }
                 Ok(Event::Status(s)) => self.status = s,
                 Ok(Event::Options(a, o)) => {
@@ -195,7 +225,9 @@ impl ChatSession {
                 Ok(Event::Plan(steps)) => {
                     self.plan = steps;
                     self.plan_open = true;
-                    self.stick = true;
+                    if self.at_bottom {
+                        self.stick = true;
+                    }
                 }
                 Ok(Event::Trace(id)) => {
                     self.trace_id = Some(id);
@@ -514,6 +546,17 @@ pub struct Assistant {
     cached_snap: Option<SnapCache>,
     /// throttles periodic manual-edit detection while the assistant window is open
     last_diff_check: Instant,
+    /// safety gate: ask for explicit user approval before executing mutating model edits
+    ask_before_edits: bool,
+    /// allow remaining mutating edits for the current turn without prompting again
+    allow_turn_edits: bool,
+    /// mutating jobs awaiting user approval when `ask_before_edits` is on
+    pending_approval: Mutex<Vec<UiJob>>,
+    /// approved / synthetic (e.g. Revert turn) jobs ready to be drained by `take_jobs`
+    approved_jobs: Mutex<Vec<UiJob>>,
+    /// background connection-test channel and latest result in Settings
+    test_conn_rx: Option<Receiver<Result<String, String>>>,
+    test_conn_res: Option<(bool, String)>,
 }
 
 impl Assistant {
@@ -553,6 +596,12 @@ impl Assistant {
             traces: TraceBrowser::default(),
             cached_snap: None,
             last_diff_check: Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now),
+            ask_before_edits: false,
+            allow_turn_edits: false,
+            pending_approval: Mutex::new(Vec::new()),
+            approved_jobs: Mutex::new(Vec::new()),
+            test_conn_rx: None,
+            test_conn_res: None,
         };
         a.sync_bridge();
         a
@@ -660,8 +709,27 @@ impl Assistant {
     }
 
     /// Edits from the assistant and MCP clients waiting for the UI thread.
+    /// When `ask_before_edits` is enabled, mutating tool jobs are held in `pending_approval`
+    /// until the user approves or declines them in the assistant window.
     pub fn take_jobs(&self) -> Vec<UiJob> {
-        self.jobs.try_iter().collect()
+        let mut out: Vec<UiJob> = self
+            .approved_jobs
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let gate = self.ask_before_edits && !self.allow_turn_edits;
+        for job in self.jobs.try_iter() {
+            if gate && is_mutating_job(&job.label) {
+                if let Ok(mut pending) = self.pending_approval.lock() {
+                    pending.push(job);
+                } else {
+                    out.push(job);
+                }
+            } else {
+                out.push(job);
+            }
+        }
+        out
     }
 
     /// Starts or stops the MCP endpoint as the settings say.
@@ -727,6 +795,11 @@ impl Assistant {
 
         let chat = &mut self.chats[idx];
         chat.clear_pending_diff();
+        chat.confirm_clear = false;
+        chat.turn_start_doc_id = active_doc_id;
+        chat.turn_start_snap = current_snap.clone();
+        chat.turn_start_project = active.map(|d| d.project.clone());
+        chat.last_turn_changes = None;
         let text = chat.input.trim().to_string();
         chat.input.clear();
         let attachments = std::mem::take(&mut chat.pending);
@@ -745,7 +818,9 @@ impl Assistant {
 
         chat.history.push(Turn::User { text, attachments });
         chat.stick = true;
+        chat.jump_bottom = true;
         let (history, access) = (chat.history.clone(), self.access.clone());
+        self.allow_turn_edits = false;
         self.spawn(idx, ctx, true, move |settings, cancel, tx, wake, agent| llm::run_agent(settings, history, access, cancel, tx, wake, agent, trace_id));
     }
 
@@ -784,6 +859,22 @@ impl Assistant {
     }
 
     fn poll(&mut self, active: Option<&ActiveModelCtx<'_>>) {
+        if let Some(rx) = &self.test_conn_rx {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.test_conn_res = Some((true, msg));
+                    self.test_conn_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.test_conn_res = Some((false, e));
+                    self.test_conn_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.test_conn_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let mut finished: Vec<usize> = vec![];
         for (i, c) in self.chats.iter_mut().enumerate() {
             if c.poll(&mut self.settings, &mut self.listed) {
@@ -791,10 +882,25 @@ impl Assistant {
             }
         }
         if !finished.is_empty() {
+            self.allow_turn_edits = false;
             let snap = self.snapshot_for(active);
             let doc_id = active.map(|d| d.doc_id);
             for i in finished {
                 let chat = &mut self.chats[i];
+                if let (Some(before_snap), Some(before_proj), Some(start_doc), Some(cur_snap), Some(cur_doc)) = (
+                    chat.turn_start_snap.take(),
+                    chat.turn_start_project.take(),
+                    chat.turn_start_doc_id.take(),
+                    snap.as_ref(),
+                    doc_id,
+                ) && start_doc == cur_doc
+                    && cur_snap.sha256 != before_snap.sha256
+                {
+                    let diff = trace::diff_snapshots(&before_snap, cur_snap);
+                    if !diff.is_empty() {
+                        chat.last_turn_changes = Some((diff, before_proj, cur_doc));
+                    }
+                }
                 chat.last_agent_doc_id = doc_id;
                 chat.last_agent_snap = snap.clone();
                 chat.clear_pending_diff();
@@ -866,6 +972,34 @@ impl Assistant {
 
         let log_label = if log_count > 0 { format!("Design Log ({log_count})") } else { "Design Log".to_string() };
         let traces_label = if trace_count > 0 { format!("Traces ({trace_count})") } else { "Traces".to_string() };
+        let narrow = ui.available_width() < 470.0;
+
+        let render_view_buttons = |ui: &mut egui::Ui, view: &mut View| {
+            let info_on = *view == View::Info;
+            if ui.add(egui::Button::new(icons::atom(ic::INFO)).selected(info_on).frame_when_inactive(info_on)).on_hover_text("Info & setup instructions").clicked() {
+                *view = if info_on { View::Chat } else { View::Info };
+            }
+            let settings_on = *view == View::Settings;
+            if ui.add(egui::Button::new(icons::atom(ic::SETTINGS)).selected(settings_on).frame_when_inactive(settings_on)).on_hover_text("Settings").clicked() {
+                *view = if settings_on { View::Chat } else { View::Settings };
+            }
+            let log_on = *view == View::DesignLog;
+            if ui
+                .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(&log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
+                .on_hover_text("Engineering Design Log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
+                .clicked()
+            {
+                *view = if log_on { View::Chat } else { View::DesignLog };
+            }
+            let traces_on = *view == View::Traces;
+            if ui
+                .add(egui::Button::new((icons::atom_sized(ic::LINK, 13.0), RichText::new(&traces_label).size(12.5))).selected(traces_on).frame_when_inactive(traces_on))
+                .on_hover_text("Searchable Agent Traces (prompts, plans, decisions, problems, engineer corrections, linked models & runs)")
+                .clicked()
+            {
+                *view = if traces_on { View::Chat } else { View::Traces };
+            }
+        };
 
         ui.horizontal(|ui| {
             let measure_btn = |text: &str| -> f32 {
@@ -877,10 +1011,14 @@ impl Assistant {
                 (tw + 13.0 + sp.icon_spacing + 2.0 * sp.button_padding.x).ceil() + 4.0
             };
             let icon_btn_w = (icons::SIZE + 2.0 * ui.spacing().button_padding.x).ceil() + 4.0;
-            let right_w = measure_btn(&traces_label) + measure_btn(&log_label) + 2.0 * icon_btn_w + 3.0 * ui.spacing().item_spacing.x + 8.0;
+            let right_w = if narrow {
+                0.0
+            } else {
+                measure_btn(&traces_label) + measure_btn(&log_label) + 2.0 * icon_btn_w + 3.0 * ui.spacing().item_spacing.x + 8.0
+            };
             let plus_w = 28.0;
             let arrows_w = if overflow { 52.0 } else { 0.0 };
-            let tabs_w = (ui.available_width() - right_w - plus_w - arrows_w).max(60.0);
+            let tabs_w = (ui.available_width() - right_w - plus_w - arrows_w).max(80.0);
 
             if overflow {
                 let can_left = self.tabs_scroll > 0.5;
@@ -947,7 +1085,7 @@ impl Assistant {
                         }
                         if can_close
                             && ui
-                                .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 11.0)).frame(false))
+                                .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame(false))
                                 .on_hover_text(format!("Close {}", chat.title))
                                 .clicked()
                         {
@@ -974,33 +1112,17 @@ impl Assistant {
                 add_chat = true;
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let info_on = self.view == View::Info;
-                if ui.add(egui::Button::new(icons::atom(ic::INFO)).selected(info_on).frame_when_inactive(info_on)).on_hover_text("Info & setup instructions").clicked() {
-                    self.view = if info_on { View::Chat } else { View::Info };
-                }
-                let settings_on = self.view == View::Settings;
-                if ui.add(egui::Button::new(icons::atom(ic::SETTINGS)).selected(settings_on).frame_when_inactive(settings_on)).on_hover_text("Settings").clicked() {
-                    self.view = if settings_on { View::Chat } else { View::Settings };
-                }
-                let log_on = self.view == View::DesignLog;
-                if ui
-                    .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(&log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
-                    .on_hover_text("Engineering Design Log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
-                    .clicked()
-                {
-                    self.view = if log_on { View::Chat } else { View::DesignLog };
-                }
-                let traces_on = self.view == View::Traces;
-                if ui
-                    .add(egui::Button::new((icons::atom_sized(ic::LINK, 13.0), RichText::new(&traces_label).size(12.5))).selected(traces_on).frame_when_inactive(traces_on))
-                    .on_hover_text("Searchable Agent Traces (prompts, plans, decisions, problems, engineer corrections, linked models & runs)")
-                    .clicked()
-                {
-                    self.view = if traces_on { View::Chat } else { View::Traces };
-                }
-            });
+            if !narrow {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_view_buttons(ui, &mut self.view);
+                });
+            }
         });
+        if narrow {
+            ui.horizontal_wrapped(|ui| {
+                render_view_buttons(ui, &mut self.view);
+            });
+        }
 
         if cancel_rename {
             self.renaming = None;
@@ -1048,7 +1170,7 @@ impl Assistant {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(model_label).weak().small());
             if let Some(b) = &self.bridge {
-                ui.label(RichText::new(format!("· MCP on :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Antigravity, Cursor) can edit this model; see Info (ⓘ)");
+                ui.label(RichText::new(format!("· MCP :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Antigravity, Cursor) can edit this model; see Info (ⓘ)");
             }
             if let Some(tid) = &trace_id {
                 let badge_text = if let Some(s) = &trace_summary {
@@ -1078,36 +1200,86 @@ impl Assistant {
                     open_trace_id = Some(tid.clone());
                 }
             }
+            ui.checkbox(&mut self.ask_before_edits, RichText::new("Ask before edits").small())
+                .on_hover_text("Prompt for approval before the assistant applies mutating edits to the open model");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let chat = &mut self.chats[idx];
-                if ui
-                    .add_enabled(!chat.history.is_empty() || chat.trace_id.is_some(), icons::button(ic::TRASH, "Clear"))
+                let can_clear = !chat.history.is_empty() || chat.trace_id.is_some();
+                if chat.confirm_clear {
+                    let err_bg = theme::solid_error_bg(dark);
+                    let confirm_lbl = if chat.busy { "Stop & clear" } else { "Confirm clear" };
+                    if ui
+                        .add(egui::Button::new(RichText::new(confirm_lbl).small().color(theme::on_solid(err_bg))).fill(err_bg))
+                        .clicked()
+                    {
+                        chat.stop();
+                        chat.history.clear();
+                        chat.thumbs.clear();
+                        chat.clear_trace_tracking();
+                        acp::close(&chat.agent);
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        chat.confirm_clear = false;
+                    }
+                } else if ui
+                    .add_enabled(can_clear, icons::button(ic::TRASH, "Clear"))
                     .on_hover_text("Clear this conversation (the saved Agent Trace remains in the Traces tab)")
                     .clicked()
                 {
-                    chat.stop();
-                    chat.history.clear();
-                    chat.thumbs.clear();
-                    chat.clear_trace_tracking();
-                    acp::close(&chat.agent);
+                    chat.confirm_clear = true;
                 }
             });
         });
         if !ready {
-            ui.horizontal_wrapped(|ui| {
-                let msg = if self.settings.provider == Provider::Acp { self.acp_missing_message() } else { format!("No API key ({}).", self.settings.key_source()) };
-                ui.colored_label(Color32::from_rgb(235, 170, 70), msg);
-                if ui.link("Setup help (Info)").clicked() {
-                    self.view = View::Info;
-                }
-                if ui.link("Open Settings").clicked() {
-                    self.view = View::Settings;
-                }
-            });
+            egui::Frame::NONE
+                .fill(theme::card_fill(dark, false))
+                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                .corner_radius(theme::R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                    let msg = if self.settings.provider == Provider::Acp {
+                        self.acp_missing_message()
+                    } else {
+                        format!("No API key configured ({}).", self.settings.key_source())
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, ic::WARNING, 14.0, theme::warn(dark));
+                        ui.label(RichText::new(msg).strong().color(theme::warn(dark)));
+                    });
+                    if self.settings.provider != Provider::Acp {
+                        ui.add_space(theme::SP_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("API key:").small());
+                            let w = (ui.available_width() - 120.0).clamp(110.0, 260.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.active_mut().api_key)
+                                    .password(!self.show_key)
+                                    .desired_width(w)
+                                    .hint_text("Paste key here…"),
+                            );
+                            ui.checkbox(&mut self.show_key, RichText::new("show").small());
+                        });
+                    }
+                    ui.add_space(theme::SP_XS);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.settings.provider == Provider::Acp && ui.small_button("Use API key instead").clicked() {
+                            self.settings.set_acp_mode(false);
+                        } else if self.settings.provider != Provider::Acp && ui.small_button("Use signed-in ACP agent").clicked() {
+                            self.settings.set_acp_mode(true);
+                        }
+                        if ui.link("Open Settings").clicked() {
+                            self.view = View::Settings;
+                        }
+                        if ui.link("Setup help (Info)").clicked() {
+                            self.view = View::Info;
+                        }
+                    });
+                });
         }
         if self.settings.provider == Provider::Acp && self.bridge.is_none() {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(235, 170, 70), "The agent reaches this model through the MCP endpoint, which is off: it would edit an in-memory model instead.");
+                ui.colored_label(theme::warn(dark), "The agent reaches this model through the MCP endpoint, which is off: it would edit an in-memory model instead.");
                 if ui.link("Turn it on").clicked() {
                     self.settings.mcp_server = true;
                     self.sync_bridge();
@@ -1115,30 +1287,281 @@ impl Assistant {
                 }
             });
         }
+
+        // Pending edit approval gate banner (when "Ask before edits" is enabled)
+        let pending_label = self.pending_approval.lock().ok().and_then(|g| g.first().map(|j| (j.label.clone(), g.len())));
+        if let Some((label, n_pend)) = pending_label {
+            let mut decision: Option<u8> = None; // 0 = allow one, 1 = allow turn, 2 = decline
+            egui::Frame::NONE
+                .fill(theme::warn_bg(dark))
+                .stroke(Stroke::new(1.0, theme::warn(dark).gamma_multiply(0.55)))
+                .corner_radius(theme::R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, ic::WARNING, 14.0, theme::warn(dark));
+                        let extra = if n_pend > 1 { format!(" (+{} queued)", n_pend - 1) } else { String::new() };
+                        ui.label(RichText::new(format!("Approve model edit: {label}{extra}")).small().strong().color(theme::warn(dark)));
+                        let ok_bg = theme::solid_success_bg(dark);
+                        if ui.add(egui::Button::new(RichText::new("Allow").small().color(theme::on_solid(ok_bg))).fill(ok_bg)).clicked() {
+                            decision = Some(0);
+                        }
+                        if ui.small_button("Allow turn").on_hover_text("Allow all remaining model edits in this turn").clicked() {
+                            decision = Some(1);
+                        }
+                        let err_bg = theme::solid_error_bg(dark);
+                        if ui.add(egui::Button::new(RichText::new("Decline").small().color(theme::on_solid(err_bg))).fill(err_bg)).clicked() {
+                            decision = Some(2);
+                        }
+                    });
+                });
+            if let Some(d) = decision {
+                match d {
+                    0 => {
+                        if let (Ok(mut pend), Ok(mut appr)) = (self.pending_approval.lock(), self.approved_jobs.lock())
+                            && !pend.is_empty()
+                        {
+                            appr.push(pend.remove(0));
+                        }
+                    }
+                    1 => {
+                        self.allow_turn_edits = true;
+                        if let (Ok(mut pend), Ok(mut appr)) = (self.pending_approval.lock(), self.approved_jobs.lock()) {
+                            appr.append(&mut pend);
+                        }
+                    }
+                    _ => {
+                        if let Ok(mut pend) = self.pending_approval.lock()
+                            && !pend.is_empty()
+                        {
+                            let job = pend.remove(0);
+                            let _ = job.reply.send(Err("Declined by user (Ask before edits is enabled).".into()));
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        let mut send = false;
+        let mut stopped = false;
+        let mut save_inline_note = false;
+        let mut revert_project: Option<omp::model::Project> = None;
+        let active_doc_id = active.map(|d| d.doc_id);
         let chat = &mut self.chats[idx];
         let chat_id = chat.id;
-        // Reserve height below the conversation scroll area for plan card, edit banner, attachments, and input box.
-        let plan_h = if chat.plan.is_empty() {
-            0.0
-        } else if chat.plan_open {
-            32.0 + (chat.plan.len().min(5) as f32 * 22.0) + 10.0
-        } else {
-            32.0
-        };
         let show_edit_banner = !chat.busy && !chat.pending_diff.is_empty();
-        let edit_h = if !show_edit_banner {
-            0.0
-        } else if chat.inline_note_open {
-            98.0
-        } else {
-            38.0
-        };
-        let input_h = 92.0 + plan_h + edit_h + if chat.pending.is_empty() { 0.0 } else { 88.0 } + if chat.attach_msg.is_some() { 18.0 } else { 0.0 };
-        let h = (ui.available_height() - input_h).max(80.0);
-        // results of tool calls by id
-        let results: HashMap<&str, (&str, bool)> = chat.history.iter().filter_map(|t| if let Turn::Tool { id, content, is_error, .. } = t { Some((id.as_str(), (content.as_str(), *is_error))) } else { None }).collect();
+
+        // Reserve bottom composer (plan card, turn-change / edit banners, attachments, message box) with Panel::bottom
+        // so the transcript ScrollArea automatically fills exact remaining height with zero overflow math.
+        egui::Panel::bottom(("assistant_composer", chat_id))
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 }))
+            .show(ui, |ui| {
+                // Jump-to-bottom pill when user scrolled up
+                if !chat.at_bottom && !chat.history.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Jump to bottom ↓").clicked() {
+                                chat.stick = true;
+                                chat.jump_bottom = true;
+                            }
+                        });
+                    });
+                }
+
+                // Turn-change summary badge with Revert turn trigger
+                if !chat.busy
+                    && let Some((diff, prev_proj, changed_doc)) = &chat.last_turn_changes
+                    && Some(*changed_doc) == active_doc_id
+                {
+                    let n = diff.len();
+                    let tip = diff.iter().take(20).cloned().collect::<Vec<_>>().join("\n");
+                    egui::Frame::NONE
+                        .fill(theme::info_bg(dark))
+                        .stroke(Stroke::new(1.0, theme::info(dark).gamma_multiply(0.45)))
+                        .corner_radius(theme::R_SM)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                            ui.horizontal_wrapped(|ui| {
+                                icons::show(ui, ic::INFO, 13.0, theme::info(dark));
+                                ui.label(RichText::new(format!("Last turn edited the model ({n} change{})", if n == 1 { "" } else { "s" })).small().color(theme::info(dark)))
+                                    .on_hover_text(tip);
+                                if ui.add(icons::button(ic::UNDO, "Revert turn").small()).on_hover_text("Restore the model to its exact state before the last assistant turn").clicked() {
+                                    revert_project = Some(prev_proj.clone());
+                                }
+                            });
+                        });
+                    ui.add_space(theme::SP_XS);
+                }
+
+                // Live Plan Progress Card
+                if !chat.plan.is_empty() {
+                    let done_count = chat.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
+                    let total_count = chat.plan.len();
+                    egui::Frame::NONE
+                        .fill(theme::card_fill(dark, false))
+                        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                            ui.horizontal(|ui| {
+                                let arrow = if chat.plan_open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT };
+                                let hdr = format!("Plan ({done_count}/{total_count} done)");
+                                if ui.add(egui::Button::new((icons::atom_sized(arrow, 12.0), RichText::new(hdr).small().strong())).frame_when_inactive(false)).clicked() {
+                                    chat.plan_open = !chat.plan_open;
+                                }
+                                if chat.plan.iter().any(|s| s.status == PlanStatus::InProgress) && !chat.plan_open {
+                                    ui.spinner();
+                                }
+                            });
+                            if chat.plan_open {
+                                egui::ScrollArea::vertical().id_salt(("chat_plan", chat_id)).max_height(104.0).auto_shrink([false, true]).show(ui, |ui| {
+                                    render_plan_rows(ui, &chat.plan, dark);
+                                });
+                            }
+                        });
+                    ui.add_space(theme::SP_XS);
+                }
+
+                // Manual Engineer Edit Banner
+                if show_edit_banner {
+                    let n = chat.pending_diff.len();
+                    let banner_fg = theme::warn(dark);
+                    let diff_tip = chat.pending_diff.join("\n");
+                    egui::Frame::NONE
+                        .fill(theme::warn_bg(dark))
+                        .stroke(Stroke::new(1.0, banner_fg.gamma_multiply(0.45)))
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                            ui.horizontal_wrapped(|ui| {
+                                icons::show(ui, ic::EDIT, 13.0, banner_fg);
+                                ui.label(
+                                    RichText::new(format!("Engineer edits detected ({n} change{} since last assistant turn)", if n == 1 { "" } else { "s" }))
+                                        .small()
+                                        .color(banner_fg),
+                                )
+                                .on_hover_text(format!("{diff_tip}\n\nEdits are also logged automatically when you send your next message."));
+                                if ui.small_button(if chat.inline_note_open { "Hide note" } else { "Record note" }).clicked() {
+                                    chat.inline_note_open = !chat.inline_note_open;
+                                }
+                                if ui.small_button("Dismiss").on_hover_text("Hide this banner (changes will still auto-log on your next message)").clicked() {
+                                    chat.dismissed_diff_sha = chat.pending_diff_sha.clone();
+                                    chat.pending_diff.clear();
+                                    chat.inline_note_open = false;
+                                }
+                            });
+                            if chat.inline_note_open {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let w = (ui.available_width() - 96.0).max(120.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut chat.inline_note_text)
+                                            .desired_width(w)
+                                            .hint_text("Why did you make this edit? (optional rationale)"),
+                                    );
+                                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if ui.small_button("Save to trace").clicked() || enter {
+                                        save_inline_note = true;
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(theme::SP_XS);
+                }
+
+                if !chat.pending.is_empty() {
+                    let mut remove: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, a) in chat.pending.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                match a {
+                                    Attachment::Image(im) => {
+                                        if let Some(t) = thumb(&mut chat.thumbs, ctx, im) {
+                                            ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 56.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
+                                        }
+                                    }
+                                    Attachment::File(f) => file_chip(ui, f),
+                                }
+                                if ui.add(icons::button(ic::CLOSE, "Remove").small()).on_hover_text("Do not send this attachment").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                    });
+                    if let Some(i) = remove {
+                        let a = chat.pending.remove(i);
+                        chat.thumbs.remove(&a.key());
+                    }
+                }
+                if let Some(m) = &chat.attach_msg {
+                    ui.colored_label(theme::warn(dark), RichText::new(m).small());
+                }
+                ui.horizontal(|ui| {
+                    let id = egui::Id::unique(("assistant_input", chat_id));
+                    // Enter sends only when idle; input stays editable while busy so user can draft next message.
+                    if ui.memory(|m| m.has_focus(id)) && !chat.busy && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                        send = true;
+                    }
+                    let text_w = ["Send", "Stop", "Attach"].into_iter().map(|t| egui::WidgetText::from(t).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x).fold(0.0, f32::max);
+                    let sp = ui.spacing();
+                    let full_w = (text_w + icons::SIZE + sp.icon_spacing + 2.0 * sp.button_padding.x).ceil() + 2.0;
+                    let one_line = ui.available_width() - full_w - sp.item_spacing.x >= MIN_INPUT_W;
+                    let field_w = (ui.available_width() - if one_line { full_w + sp.item_spacing.x } else { 70.0 }).max(100.0);
+                    let hint = if chat.busy {
+                        "Draft your next message while the assistant works…"
+                    } else {
+                        "Message (Enter sends, Shift+Enter for a new line; paste an image or drop a file to attach it)"
+                    };
+                    let te = egui::TextEdit::multiline(&mut chat.input).id(id).desired_rows(3).desired_width(field_w).hint_text(hint);
+                    ui.add(te);
+                    ui.vertical(|ui| {
+                        if one_line {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        }
+                        if chat.busy {
+                            if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
+                                stopped = true;
+                            }
+                        } else if ui.add_enabled(!chat.input.trim().is_empty() || !chat.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
+                            send = true;
+                        }
+                        let room = chat.pending.len() < attach::MAX_PER_MESSAGE;
+                        if ui.add_enabled(room, icons::button(ic::IMPORT, "Attach")).on_hover_text(format!("Attach an image or a file (PDF, text, data, an OpenMultiPhysics model; up to {} each). You can also paste an image with Ctrl/Cmd+V or drop files on this window.", attach::fmt_size(attach::MAX_FILE_BYTES))).clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        {
+                            let r = Attachment::from_path(&path);
+                            chat.add_attachment(r);
+                        }
+                    });
+                });
+            });
+
+        // Results of tool calls by id
+        let results: HashMap<&str, (&str, bool)> = chat
+            .history
+            .iter()
+            .filter_map(|t| if let Turn::Tool { id, content, is_error, .. } = t { Some((id.as_str(), (content.as_str(), *is_error))) } else { None })
+            .collect();
         let mut pick: Option<String> = None;
-        egui::ScrollArea::vertical().id_salt(("chat", chat_id)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).stick_to_bottom(chat.stick).show(ui, |ui| {
+        let scroll_h = ui.available_height().max(80.0);
+        let mut sa = egui::ScrollArea::vertical()
+            .id_salt(("chat", chat_id))
+            .max_height(scroll_h)
+            .min_scrolled_height(scroll_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(chat.stick);
+        if chat.jump_bottom {
+            sa = sa.vertical_scroll_offset(f32::MAX);
+            chat.jump_bottom = false;
+        }
+        let scroll_out = sa.show(ui, |ui| {
             if chat.history.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Ask for a model, a change or an analysis. The assistant edits the model open in this window; every change can be undone (Ctrl/Cmd+Z).").weak());
@@ -1152,39 +1575,55 @@ impl Assistant {
             for (i, t) in chat.history.iter().enumerate() {
                 match t {
                     Turn::User { text, attachments } => {
-                        egui::Frame::new().fill(ui.visuals().faint_bg_color.gamma_multiply(2.0)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("You").small().weak());
-                            if !attachments.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    for a in attachments {
-                                        match a {
-                                            Attachment::Image(im) => {
-                                                if let Some(t) = thumb(&mut chat.thumbs, ctx, im) {
-                                                    ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 96.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
+                        egui::Frame::NONE
+                            .fill(theme::bubble_fill(dark))
+                            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                            .corner_radius(theme::R_MD)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(0.0));
+                                ui.label(RichText::new("You").small().weak());
+                                if !attachments.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for a in attachments {
+                                            match a {
+                                                Attachment::Image(im) => {
+                                                    if let Some(t) = thumb(&mut chat.thumbs, ctx, im) {
+                                                        ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 96.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
+                                                    }
                                                 }
+                                                Attachment::File(f) => file_chip(ui, f),
                                             }
-                                            Attachment::File(f) => file_chip(ui, f),
                                         }
-                                    }
-                                });
-                            }
-                            ui.add(egui::Label::new(text.as_str()).selectable(true));
-                        });
+                                    });
+                                }
+                                ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                            });
                     }
                     Turn::Assistant { text, calls, .. } => {
                         if !text.is_empty() {
                             ui.label(RichText::new("Assistant").small().weak());
-                            ui.add(egui::Label::new(text.as_str()).selectable(true));
+                            if let Some(link) = markdown::show(ui, ("chat_md", chat_id, i), text) {
+                                match link {
+                                    markdown::DocLink::Url(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+                                    other => {
+                                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), other));
+                                    }
+                                }
+                            }
                         }
-                        for c in calls {
+                        if calls.len() == 1 {
+                            let c = &calls[0];
                             tool_step(ui, chat_id, i, c, results.get(c.id.as_str()).copied(), chat.busy);
+                        } else if calls.len() > 1 {
+                            tool_group(ui, chat_id, i, calls, &results, chat.busy);
                         }
                     }
                     Turn::Tool { .. } => {}
                     Turn::Note(n) => {
                         let err = n.starts_with("error");
-                        ui.colored_label(if err { Color32::from_rgb(235, 100, 80) } else { Color32::GRAY }, n);
+                        let col = if err { theme::error(dark) } else { ui.visuals().weak_text_color() };
+                        ui.colored_label(col, n);
                     }
                 }
                 ui.add_space(4.0);
@@ -1196,156 +1635,45 @@ impl Assistant {
                 });
             }
         });
+        // Detect upward user scroll to unlock stick_to_bottom; re-lock when returned to bottom.
+        let max_scroll_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+        let cur_scroll_y = scroll_out.state.clamped_offset().y;
+        let wheel_up = ui.rect_contains_pointer(scroll_out.inner_rect) && ui.input(|i| i.smooth_scroll_delta.y > 0.5);
+        if (cur_scroll_y < chat.last_scroll_y - 2.0 || wheel_up) && cur_scroll_y < max_scroll_y - 10.0 {
+            chat.stick = false;
+        }
+        let near_bottom = max_scroll_y <= 2.0 || cur_scroll_y >= max_scroll_y - 10.0;
+        if near_bottom {
+            chat.stick = true;
+        }
+        chat.at_bottom = near_bottom;
+        chat.last_scroll_y = cur_scroll_y;
+
         if let Some(p) = pick {
             chat.input = p;
         }
 
-        // Live Plan Progress Card
-        if !chat.plan.is_empty() {
-            let done_count = chat.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
-            let total_count = chat.plan.len();
-            let card_bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(245, 247, 251) };
-            let card_border = theme::card_stroke(dark);
-            egui::Frame::new()
-                .fill(card_bg)
-                .stroke(Stroke::new(1.0, card_border))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let arrow = if chat.plan_open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT };
-                        let hdr = format!("Plan ({done_count}/{total_count} done)");
-                        if ui.add(egui::Button::new((icons::atom_sized(arrow, 12.0), RichText::new(hdr).small().strong())).frame_when_inactive(false)).clicked() {
-                            chat.plan_open = !chat.plan_open;
-                        }
-                        if chat.plan.iter().any(|s| s.status == PlanStatus::InProgress) && !chat.plan_open {
-                            ui.spinner();
-                        }
-                    });
-                    if chat.plan_open {
-                        egui::ScrollArea::vertical().id_salt(("chat_plan", chat_id)).max_height(112.0).auto_shrink([false, true]).show(ui, |ui| {
-                            render_plan_rows(ui, &chat.plan, dark);
-                        });
-                    }
-                });
-        }
-
-        // Manual Engineer Edit Banner
-        let mut save_inline_note = false;
-        if show_edit_banner {
-            let n = chat.pending_diff.len();
-            let banner_bg = if dark { Color32::from_rgb(56, 44, 22) } else { Color32::from_rgb(254, 246, 226) };
-            let banner_border = if dark { Color32::from_rgb(125, 92, 36) } else { Color32::from_rgb(225, 185, 105) };
-            let banner_fg = theme::warn(dark);
-            let diff_tip = chat.pending_diff.join("\n");
-            egui::Frame::new()
-                .fill(banner_bg)
-                .stroke(Stroke::new(1.0, banner_border))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        icons::show(ui, ic::EDIT, 13.0, banner_fg);
-                        ui.label(
-                            RichText::new(format!("Engineer edits detected ({n} change{} since last assistant turn)", if n == 1 { "" } else { "s" }))
-                                .small()
-                                .color(banner_fg),
-                        )
-                        .on_hover_text(format!("{diff_tip}\n\nEdits are also logged automatically when you send your next message."));
-                        if ui.small_button(if chat.inline_note_open { "Hide note" } else { "Record note" }).clicked() {
-                            chat.inline_note_open = !chat.inline_note_open;
-                        }
-                        if ui.small_button("Dismiss").on_hover_text("Hide this banner (changes will still auto-log on your next message)").clicked() {
-                            chat.dismissed_diff_sha = chat.pending_diff_sha.clone();
-                            chat.pending_diff.clear();
-                            chat.inline_note_open = false;
-                        }
-                    });
-                    if chat.inline_note_open {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).max(120.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut chat.inline_note_text)
-                                    .desired_width(w)
-                                    .hint_text("Why did you make this edit? (optional rationale)"),
-                            );
-                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.small_button("Save to trace").clicked() || enter {
-                                save_inline_note = true;
-                            }
-                        });
-                    }
-                });
-        }
-
-        ui.separator();
-        let mut send = false;
-        let mut stopped = false;
-        if !chat.pending.is_empty() {
-            let mut remove: Option<usize> = None;
-            ui.horizontal_wrapped(|ui| {
-                for (i, a) in chat.pending.iter().enumerate() {
-                    ui.vertical(|ui| {
-                        match a {
-                            Attachment::Image(im) => {
-                                if let Some(t) = thumb(&mut chat.thumbs, ctx, im) {
-                                    ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 56.0)))).on_hover_text(format!("{} × {} px", im.width, im.height));
-                                }
-                            }
-                            Attachment::File(f) => file_chip(ui, f),
-                        }
-                        if ui.add(icons::button(ic::CLOSE, "Remove").small()).on_hover_text("Do not send this attachment").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                }
-            });
-            if let Some(i) = remove {
-                let a = chat.pending.remove(i);
-                chat.thumbs.remove(&a.key());
+        if let Some(prev_proj) = revert_project {
+            let (tx, _rx) = channel();
+            let job = UiJob {
+                label: "revert assistant turn".into(),
+                f: Box::new(move |c| {
+                    *c.project = prev_proj;
+                    c.touched = true;
+                    c.replaced = true;
+                    Ok(serde_json::json!({"reverted": true}))
+                }),
+                reply: tx,
+            };
+            if let Ok(mut appr) = self.approved_jobs.lock() {
+                appr.push(job);
             }
+            let chat = &mut self.chats[idx];
+            chat.last_turn_changes = None;
+            chat.history.push(Turn::Note("reverted changes from the last assistant turn".into()));
+            chat.stick = true;
+            ctx.request_repaint();
         }
-        if let Some(m) = &chat.attach_msg {
-            ui.colored_label(Color32::from_rgb(235, 170, 70), RichText::new(m).small());
-        }
-        ui.horizontal(|ui| {
-            let id = egui::Id::unique(("assistant_input", chat_id));
-            // Enter sends: take it before the text field turns it into a new line
-            if ui.memory(|m| m.has_focus(id)) && !chat.busy && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                send = true;
-            }
-            // button labels stay on one line while the message box keeps a usable width beside them;
-            // in a narrower window they wrap in a narrow column instead
-            let text_w = ["Send", "Stop", "Attach"].into_iter().map(|t| egui::WidgetText::from(t).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x).fold(0.0, f32::max);
-            let sp = ui.spacing();
-            let full_w = (text_w + icons::SIZE + sp.icon_spacing + 2.0 * sp.button_padding.x).ceil() + 2.0;
-            let one_line = ui.available_width() - full_w - sp.item_spacing.x >= MIN_INPUT_W;
-            let field_w = ui.available_width() - if one_line { full_w + sp.item_spacing.x } else { 70.0 };
-            let te = egui::TextEdit::multiline(&mut chat.input).id(id).desired_rows(3).desired_width(field_w).hint_text("Message (Enter sends, Shift+Enter for a new line; paste an image or drop a file to attach it)");
-            ui.add_enabled(!chat.busy, te);
-            ui.vertical(|ui| {
-                if one_line {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                }
-                if chat.busy {
-                    if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
-                        stopped = true;
-                    }
-                } else if ui.add_enabled(!chat.input.trim().is_empty() || !chat.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
-                    send = true;
-                }
-                let room = chat.pending.len() < attach::MAX_PER_MESSAGE;
-                if ui.add_enabled(room, icons::button(ic::IMPORT, "Attach")).on_hover_text(format!("Attach an image or a file (PDF, text, data, an OpenMultiPhysics model; up to {} each). You can also paste an image with Ctrl/Cmd+V or drop files on this window.", attach::fmt_size(attach::MAX_FILE_BYTES))).clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
-                {
-                    let r = Attachment::from_path(&path);
-                    chat.add_attachment(r);
-                }
-            });
-        });
 
         if save_inline_note {
             let snap = self.snapshot_for(active);
@@ -1523,9 +1851,10 @@ impl Assistant {
                 .on_hover_text("Thinking token budget of the agent (some models only distinguish off and on). A change restarts the agent");
         }
         let label = if offered.is_empty() { "Load models" } else { "Refresh" };
+        let dark = ui.visuals().dark_mode;
         let (button, tip) = if stale {
-            // colored while there is something to load or refresh
-            (egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(Color32::from_rgb(235, 170, 70)), "Start the agent to get the models and options it offers now")
+            let bg = theme::warn(dark);
+            (egui::Button::new(RichText::new(label).color(theme::on_solid(bg))).fill(bg), "Start the agent to get the models and options it offers now")
         } else {
             (egui::Button::new(label), "Start the agent and list the models and options it offers")
         };
@@ -1554,7 +1883,45 @@ impl Assistant {
         }
     }
 
+    fn start_test_connection(&mut self, ctx: &egui::Context) {
+        let settings = self.settings.clone();
+        let bridge_port = self.bridge.as_ref().map(|b| b.port);
+        let (tx, rx) = channel();
+        self.test_conn_rx = Some(rx);
+        self.test_conn_res = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res: Result<String, String> = match settings.provider {
+                Provider::Acp => match settings.acp.exe() {
+                    Some(p) => {
+                        if let Some(port) = bridge_port {
+                            Ok(format!("ACP executable ready ({}) and MCP bridge listening on 127.0.0.1:{port}.", p.display()))
+                        } else {
+                            Err(format!("ACP executable found ({}), but MCP bridge is off (turn it on below).", p.display()))
+                        }
+                    }
+                    None => Err(format!("ACP executable not found ({}).", settings.acp.command_line())),
+                },
+                Provider::Anthropic | Provider::OpenAi => {
+                    let active = match settings.provider {
+                        Provider::Anthropic => &settings.anthropic,
+                        _ => &settings.openai,
+                    };
+                    if !settings.ready() {
+                        Err(format!("No API key configured ({}).", settings.key_source()))
+                    } else {
+                        test_url_reachable(&active.base_url)
+                    }
+                }
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
             ui.label(RichText::new("Language model").strong());
             ui.horizontal_wrapped(|ui| {
@@ -1562,67 +1929,91 @@ impl Assistant {
                 for p in [Provider::Acp, Provider::Anthropic, Provider::OpenAi] {
                     if ui.selectable_label(self.settings.provider == p, p.label()).clicked() {
                         if p == Provider::Acp { self.settings.set_acp_mode(true) } else { self.settings.set_api_provider(p) }
+                        self.test_conn_res = None;
                     }
                 }
             });
             ui.label(RichText::new("Setup steps for each way (Node.js, sign-in, API keys) are on the Info tab.").small().weak());
             let provider = self.settings.provider;
+            let field_w = (ui.available_width() - 108.0).clamp(140.0, 340.0);
             if provider == Provider::Acp {
                 self.acp_settings(ui);
             } else {
-            egui::Grid::new("llm_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("Model");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().model).desired_width(240.0));
-                    if provider == Provider::Anthropic {
-                        egui::ComboBox::from_id_salt("model_pick").selected_text("choose").show_ui(ui, |ui| {
-                            for m in ANTHROPIC_MODELS {
-                                if ui.selectable_label(self.settings.anthropic.model == *m, *m).clicked() {
-                                    self.settings.anthropic.model = m.to_string();
+                egui::Grid::new("llm_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Model");
+                    ui.horizontal_wrapped(|ui| {
+                        let mw = (field_w - if provider == Provider::Anthropic { 90.0 } else { 0.0 }).max(110.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().model).desired_width(mw));
+                        if provider == Provider::Anthropic {
+                            egui::ComboBox::from_id_salt("model_pick").selected_text("choose").show_ui(ui, |ui| {
+                                for m in ANTHROPIC_MODELS {
+                                    if ui.selectable_label(self.settings.anthropic.model == *m, *m).clicked() {
+                                        self.settings.anthropic.model = m.to_string();
+                                    }
                                 }
-                            }
-                        });
-                    }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Base URL");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().base_url).desired_width(field_w));
+                    ui.end_row();
+                    ui.label("API key");
+                    ui.horizontal_wrapped(|ui| {
+                        let kw = (field_w - 64.0).max(110.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().api_key).password(!self.show_key).desired_width(kw).hint_text("empty: use the environment variable"));
+                        ui.checkbox(&mut self.show_key, "show");
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-                ui.label("Base URL");
-                ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().base_url).desired_width(340.0));
-                ui.end_row();
-                ui.label("API key");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.active_mut().api_key).password(!self.show_key).desired_width(280.0).hint_text("empty: use the environment variable"));
-                    ui.checkbox(&mut self.show_key, "show");
-                });
-                ui.end_row();
-            });
-            if provider == Provider::OpenAi {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Presets:");
-                    for (n, url, model) in [("OpenAI", "https://api.openai.com/v1", "gpt-4.1"), ("Ollama (local)", "http://localhost:11434/v1", "llama3.1"), ("LM Studio (local)", "http://localhost:1234/v1", ""), ("OpenRouter", "https://openrouter.ai/api/v1", "")] {
-                        if ui.small_button(n).clicked() {
-                            self.settings.openai.base_url = url.into();
-                            if !model.is_empty() {
-                                self.settings.openai.model = model.into();
+                if provider == Provider::OpenAi {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Presets:");
+                        for (n, url, model) in [("OpenAI", "https://api.openai.com/v1", "gpt-4.1"), ("Ollama (local)", "http://localhost:11434/v1", "llama3.1"), ("LM Studio (local)", "http://localhost:1234/v1", ""), ("OpenRouter", "https://openrouter.ai/api/v1", "")] {
+                            if ui.small_button(n).clicked() {
+                                self.settings.openai.base_url = url.into();
+                                if !model.is_empty() {
+                                    self.settings.openai.model = model.into();
+                                }
+                                self.test_conn_res = None;
                             }
                         }
-                    }
-                });
-                ui.label(RichText::new("Any server with the OpenAI chat-completions API and tool calling works. The model must support tool calls; for Ollama pull one that does (e.g. llama3.1, qwen2.5, mistral-nemo).").small().weak());
-            } else {
-                ui.label(RichText::new("Default model claude-sonnet-5-5; also claude-opus-5-5, claude-haiku-5-5 (fastest, cheapest) and claude-fable-5-2 (most capable). The thinking level is picked on the Chat tab.").small().weak());
+                    });
+                    ui.label(RichText::new("Any server with the OpenAI chat-completions API and tool calling works. The model must support tool calls; for Ollama pull one that does (e.g. llama3.1, qwen2.5, mistral-nemo).").small().weak());
+                } else {
+                    let presets = ANTHROPIC_MODELS.join(", ");
+                    ui.label(RichText::new(format!("Available Anthropic presets: {presets}. The thinking level is picked on the Chat tab.")).small().weak());
+                }
+                ui.label(RichText::new(format!("Key in use: {}", self.settings.key_source())).small());
+                ui.label(RichText::new(format!("The key is stored in {} (readable by your user only), never in model files. Environment variables {} are used when the field is empty.", Settings::path().display(), self.settings.key_env_vars().join(" / "))).small().weak());
             }
-            ui.label(RichText::new(format!("Key in use: {}", self.settings.key_source())).small());
-            ui.label(RichText::new(format!("The key is stored in {} (readable by your user only), never in model files. Environment variables {} are used when the field is empty.", Settings::path().display(), self.settings.key_env_vars().join(" / "))).small().weak());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let testing = self.test_conn_rx.is_some();
+                if ui.add_enabled(!testing, egui::Button::new("Test connection")).clicked() {
+                    self.start_test_connection(&ctx);
+                }
+                if testing {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking endpoint…").small().weak());
+                }
+            });
+            if let Some((ok, msg)) = &self.test_conn_res {
+                viewkit::status_banner(ui, if *ok { viewkit::Severity::Success } else { viewkit::Severity::Error }, msg);
             }
             ui.add_space(6.0);
             if provider != Provider::Acp {
                 self.model_limits(ui);
             }
             ui.separator();
+            ui.label(RichText::new("Safety").strong());
+            ui.checkbox(&mut self.ask_before_edits, "Ask before applying model edits")
+                .on_hover_text("Pause mutating tool calls until you click Allow in the Chat tab");
+            ui.separator();
             ui.label(RichText::new("MCP server for other assistants").strong());
             let was = (self.settings.mcp_server, self.settings.mcp_port);
             ui.checkbox(&mut self.settings.mcp_server, "Let MCP clients connect (Claude Desktop, Claude Code, Antigravity, Cursor, …)");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Preferred port");
                 ui.add_enabled_ui(self.settings.mcp_server, |ui| {
                     super::numfield::bounded_drag(ui, &mut self.settings.mcp_port, 1024.0, 65520.0, |dv| dv);
@@ -1636,10 +2027,10 @@ impl Assistant {
             }
             match (&self.bridge, &self.bridge_err) {
                 (Some(b), _) => {
-                    ui.colored_label(Color32::from_rgb(120, 200, 120), format!("Listening on 127.0.0.1:{} (this computer only, token protected)", b.port));
+                    ui.colored_label(theme::success(dark), format!("Listening on 127.0.0.1:{} (this computer only, token protected)", b.port));
                 }
                 (None, Some(e)) => {
-                    ui.colored_label(Color32::from_rgb(235, 100, 80), format!("Cannot listen: {e}"));
+                    ui.colored_label(theme::error(dark), format!("Cannot listen: {e}"));
                 }
                 _ => {
                     ui.label(RichText::new("Off: MCP clients work on an in-memory model only.").weak());
@@ -1647,7 +2038,7 @@ impl Assistant {
             }
             ui.label(RichText::new("See the Info tab for how to add omp-mcp to your assistant.").small().weak());
             if let Some(m) = &self.settings_msg {
-                ui.colored_label(Color32::from_rgb(235, 100, 80), format!("could not save settings: {m}"));
+                ui.colored_label(theme::error(dark), format!("could not save settings: {m}"));
             }
         });
         self.save_settings();
@@ -1655,6 +2046,7 @@ impl Assistant {
 
     /// Settings of the ACP provider: which agent, how it starts, and how it signs in.
     fn acp_settings(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
         let needs_node = self.acp_needs_node();
         let cfg = &mut self.settings.acp;
         ui.horizontal_wrapped(|ui| {
@@ -1663,9 +2055,10 @@ impl Assistant {
                 ui.selectable_value(&mut cfg.agent, a, a.label());
             }
         });
+        let cmd_w = (ui.available_width() - 96.0).clamp(140.0, 380.0);
         egui::Grid::new("acp_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Command");
-            ui.add(egui::TextEdit::singleline(&mut cfg.command).desired_width(380.0).hint_text(cfg.agent.default_command()));
+            ui.add(egui::TextEdit::singleline(&mut cfg.command).desired_width(cmd_w).hint_text(cfg.agent.default_command()));
             ui.end_row();
         });
         let keys = cfg.agent.key_env_vars().join(" / ");
@@ -1673,7 +2066,7 @@ impl Assistant {
         ui.checkbox(&mut cfg.account_only, label).on_hover_text("Agents prefer an API key in the environment over their login; hiding it makes the account's plan run the requests");
         match cfg.exe() {
             Some(p) => {
-                ui.colored_label(Color32::from_rgb(120, 200, 120), format!("Found {}", p.display()));
+                ui.colored_label(theme::success(dark), format!("Found {}", p.display()));
             }
             None => {
                 let msg = if needs_node {
@@ -1681,7 +2074,7 @@ impl Assistant {
                 } else {
                     "Program not found. Install the agent CLI (see the Info tab), or enter the full path of the program above."
                 };
-                ui.colored_label(Color32::from_rgb(235, 100, 80), msg);
+                ui.colored_label(theme::error(dark), msg);
             }
         }
         ui.label(RichText::new(format!("The agent runs as an Agent Client Protocol server and signs in with its own account, no API key needed: {} once, then chat here. It edits the open model through omp-mcp (needs the MCP endpoint below); other tools it asks for are refused. The default commands are the usual ACP launchers and can be changed. Setup steps: Info tab.", cfg.agent.login_hint())).small().weak());
@@ -1689,11 +2082,12 @@ impl Assistant {
 
     /// A status line for the Info tab: green when found, red when not.
     fn status_row(ui: &mut egui::Ui, what: &str, found: Option<String>, missing: &str) {
+        let dark = ui.visuals().dark_mode;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(what).strong());
             match found {
-                Some(p) => ui.colored_label(Color32::from_rgb(120, 200, 120), format!("found: {p}")),
-                None => ui.colored_label(Color32::from_rgb(235, 100, 80), missing),
+                Some(p) => ui.colored_label(theme::success(dark), format!("found: {p}")),
+                None => ui.colored_label(theme::error(dark), missing),
             };
         });
     }
@@ -2170,11 +2564,12 @@ impl Assistant {
             Self::status_row(ui, "Node.js (npx):", config::find_exe("npx").map(|p| p.display().to_string()), "not found: install Node.js (LTS) from nodejs.org and restart the app");
             let cmd = self.settings.acp.command_line();
             Self::status_row(ui, "ACP agent program:", self.settings.acp.exe().map(|p| p.display().to_string()), &format!("not found ({cmd}); see the setup sections below"));
+            let dark = ui.visuals().dark_mode;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("MCP endpoint:").strong());
                 match &self.bridge {
-                    Some(b) => ui.colored_label(Color32::from_rgb(120, 200, 120), format!("listening on 127.0.0.1:{}", b.port)),
-                    None => ui.colored_label(Color32::from_rgb(235, 170, 70), "off (Settings tab)"),
+                    Some(b) => ui.colored_label(theme::success(dark), format!("listening on 127.0.0.1:{}", b.port)),
+                    None => ui.colored_label(theme::warn(dark), "off (Settings tab)"),
                 };
             });
             ui.horizontal_wrapped(|ui| {
@@ -2236,13 +2631,105 @@ fn options_key(c: &AcpCfg) -> String {
     format!("{:?}|{}|{}", c.agent, c.command_line(), c.account_only)
 }
 
-/// One tool call of the assistant: a collapsed line with the outcome, details on demand.
+/// Heuristic to distinguish read-only inspection tools from model-mutating jobs for the safety gate.
+fn is_mutating_job(label: &str) -> bool {
+    let l = label.trim().to_ascii_lowercase();
+    let read_prefixes = [
+        "get_", "list_", "describe_", "search_", "validate", "check_", "inspect_", "read_", "query_", "help", "catalog", "trace_", "plan", "summary", "info", "status", "diff",
+    ];
+    !read_prefixes.iter().any(|p| l.starts_with(p))
+}
+
+/// Lightweight TCP reachability check against an API base URL (parses scheme/host/port).
+fn test_url_reachable(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("Base URL is empty.".into());
+    }
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        (443u16, trimmed)
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest).trim();
+    if host_port.is_empty() {
+        return Err(format!("Invalid base URL: {trimmed}"));
+    }
+    let addr_str = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{default_port}")
+    };
+    let addrs: Vec<_> = addr_str.to_socket_addrs().map_err(|e| format!("DNS resolution failed for {addr_str}: {e}"))?.collect();
+    let Some(first) = addrs.first() else {
+        return Err(format!("No addresses resolved for {addr_str}"));
+    };
+    TcpStream::connect_timeout(first, Duration::from_secs(4)).map_err(|e| format!("Could not reach {addr_str}: {e}"))?;
+    Ok(format!("Connected to {addr_str} (API key present)."))
+}
+
+/// Compact collapsible group of multiple tool calls in a single assistant turn.
+fn tool_group(ui: &mut egui::Ui, chat_id: u64, turn: usize, calls: &[llm::ToolCall], results: &HashMap<&str, (&str, bool)>, busy: bool) {
+    let dark = ui.visuals().dark_mode;
+    let total = calls.len();
+    let mut ok = 0usize;
+    let mut err = 0usize;
+    let mut running = 0usize;
+    for c in calls {
+        match results.get(c.id.as_str()) {
+            Some((_, false)) => ok += 1,
+            Some((_, true)) => err += 1,
+            None if busy => running += 1,
+            None => {}
+        }
+    }
+    let (mark, col) = if err > 0 {
+        (ic::ERROR, theme::error(dark))
+    } else if running > 0 {
+        (ic::BUSY, theme::info(dark))
+    } else if ok == total {
+        (ic::CHECK, theme::success(dark))
+    } else {
+        (ic::DOT, ui.visuals().weak_text_color())
+    };
+    let id = ui.make_persistent_id(("tool_group", chat_id, turn));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(running > 0);
+    let summary = if running > 0 {
+        format!("Tools: {ok}/{total} done ({running} running)")
+    } else if err > 0 {
+        format!("Tools: {total} calls ({ok} ok, {err} failed)")
+    } else {
+        format!("Tools: {total} calls ({ok} ok)")
+    };
+    let head = (
+        icons::atom_colored(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, col),
+        icons::atom_colored(mark, 13.0, col),
+        RichText::new(summary).small().color(col),
+    );
+    if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.indent(id, |ui| {
+            for c in calls {
+                tool_step(ui, chat_id, turn, c, results.get(c.id.as_str()).copied(), busy);
+            }
+        });
+    }
+}
+
+/// One tool call of the assistant: a collapsed line with the outcome, details + Copy buttons on demand.
 fn tool_step(ui: &mut egui::Ui, chat_id: u64, turn: usize, c: &llm::ToolCall, result: Option<(&str, bool)>, busy: bool) {
+    let dark = ui.visuals().dark_mode;
+    let weak = ui.visuals().weak_text_color();
     let (mark, col, msize) = match result {
-        Some((_, false)) => (ic::CHECK, Color32::from_rgb(120, 200, 120), 13.0),
-        Some((_, true)) => (ic::ERROR, Color32::from_rgb(235, 100, 80), 13.0),
-        None if busy => (ic::BUSY, Color32::GRAY, 13.0),
-        None => (ic::DOT, Color32::GRAY, 9.0),
+        Some((_, false)) => (ic::CHECK, theme::success(dark), 13.0),
+        Some((_, true)) => (ic::ERROR, theme::error(dark), 13.0),
+        None if busy => (ic::BUSY, weak, 13.0),
+        None => (ic::DOT, weak, 10.0),
     };
     let brief = brief_args(&c.args);
     let id = ui.make_persistent_id(("tool_step", chat_id, turn, &c.id));
@@ -2259,11 +2746,23 @@ fn tool_step(ui: &mut egui::Ui, chat_id: u64, turn: usize, c: &llm::ToolCall, re
     if open {
         ui.indent(id, |ui| {
             let args = serde_json::to_string_pretty(&c.args).unwrap_or_default();
-            ui.add(egui::Label::new(RichText::new(clip(&args, 1500)).monospace().small()).selectable(true));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Args").small().strong().weak());
+                if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool arguments").clicked() {
+                    ui.ctx().copy_text(args.clone());
+                }
+            });
+            ui.add(egui::Label::new(RichText::new(clip(&args, 1500)).monospace().small()).wrap().selectable(true));
             if let Some((r, _)) = result {
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Output").small().strong().weak());
+                    if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool output").clicked() {
+                        ui.ctx().copy_text(r.to_string());
+                    }
+                });
                 egui::ScrollArea::vertical().id_salt(("tool_res", chat_id, turn, &c.id)).max_height(220.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).selectable(true));
+                    ui.add(egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).wrap().selectable(true));
                 });
             }
         });
@@ -2282,10 +2781,16 @@ fn brief_args(a: &serde_json::Value) -> String {
 
 /// A non-image attachment: file icon, name and size.
 fn file_chip(ui: &mut egui::Ui, f: &File) {
-    egui::Frame::new().fill(ui.visuals().faint_bg_color.gamma_multiply(2.0)).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
-        let short: String = if f.name.chars().count() > 26 { format!("{}…", f.name.chars().take(25).collect::<String>()) } else { f.name.clone() };
-        icons::label(ui, ic::BOOK, format!("{short} · {}", attach::fmt_size(f.data.len() as u64))).on_hover_text(format!("{} ({})", f.name, f.mime));
-    });
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::NONE
+        .fill(theme::bubble_fill(dark))
+        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+        .corner_radius(theme::R_MD)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            let short: String = if f.name.chars().count() > 26 { format!("{}…", f.name.chars().take(25).collect::<String>()) } else { f.name.clone() };
+            icons::label(ui, ic::BOOK, format!("{short} · {}", attach::fmt_size(f.data.len() as u64))).on_hover_text(format!("{} ({})", f.name, f.mime));
+        });
 }
 
 /// The thumbnail texture of an attached image (made once).
@@ -2719,7 +3224,7 @@ fn render_trace_detail(
                         ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(RichText::new(format!("#{tag}")).small().color(tag_fg));
                         if ui
-                            .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 9.0)).frame(false))
+                            .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.5)).frame(false))
                             .on_hover_text(format!("Remove tag #{tag}"))
                             .clicked()
                         {

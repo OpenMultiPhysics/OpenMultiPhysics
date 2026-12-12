@@ -70,9 +70,25 @@ pub fn native_window(ctx: &egui::Context, id: &str, title: &str, size: [f32; 2],
     static EMBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *EMBED.get_or_init(|| std::env::var("OMP_EMBED_WINDOWS").is_ok_and(|v| v != "0" && !v.is_empty()));
     if forced || ctx.embed_viewports() {
-        // no multi-window backend: an ordinary window inside the main one
+        // no multi-window backend: an ordinary window inside the main one, clamped to viewport
+        let cr = ctx.content_rect();
+        let max_sz = vec2((cr.width() - 24.0).max(260.0), (cr.height() - 48.0).max(200.0));
+        let clamped = vec2(size[0].min(max_sz.x), size[1].min(max_sz.y));
+        let def_pos = pos2(
+            (cr.center().x - clamped.x * 0.5).max(cr.left() + 12.0),
+            (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
+        );
         let mut o = true;
-        egui::Window::new(title).id(egui::Id::unique(("detached", id))).open(&mut o).default_size(size).resizable(true).show(ctx, |ui| add_contents(ui));
+        egui::Window::new(title)
+            .id(egui::Id::unique(("detached", id)))
+            .open(&mut o)
+            .fade_in(false)
+            .default_pos(def_pos)
+            .default_size(clamped)
+            .max_size(max_sz)
+            .constrain_to(cr)
+            .resizable(true)
+            .show(ctx, |ui| add_contents(ui));
         *open = o;
         return;
     }
@@ -120,11 +136,22 @@ pub fn native_window_custom_titlebar(
     static EMBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *EMBED.get_or_init(|| std::env::var("OMP_EMBED_WINDOWS").is_ok_and(|v| v != "0" && !v.is_empty()));
     if forced || ctx.embed_viewports() {
+        let cr = ctx.content_rect();
+        let max_sz = vec2((cr.width() - 24.0).max(260.0), (cr.height() - 48.0).max(200.0));
+        let clamped = vec2(size[0].min(max_sz.x), size[1].min(max_sz.y));
+        let def_pos = pos2(
+            (cr.center().x - clamped.x * 0.5).max(cr.left() + 12.0),
+            (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
+        );
         let mut o = true;
         egui::Window::new(title)
             .id(egui::Id::unique(("detached", id)))
             .open(&mut o)
-            .default_size(size)
+            .fade_in(false)
+            .default_pos(def_pos)
+            .default_size(clamped)
+            .max_size(max_sz)
+            .constrain_to(cr)
             .resizable(true)
             .show(ctx, |ui| {
                 let flag_id = egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));

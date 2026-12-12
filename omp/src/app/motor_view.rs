@@ -10,17 +10,49 @@
 //! plotted below, one plot per unit (static operating point: value table and bars instead).
 
 use super::icons::{self, views, Icon};
-use super::viewkit::{self, arrow, max_abs, mix, rot, theme, QSel, Qty, StatRow, Trace};
+use super::theme;
+use super::viewkit::{self, arrow, fmt2, fmt_unit, max_abs, mix, rot, Hover, QSel, Qty, StatRow, Trace, UnitSel};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use egui_plot::{Line, LineStyle, PlotPoints, Points, Polygon};
 use omp::circuit::viz::{im_characteristic, MState, MotorGeo};
-use super::viewkit::fmt2;
 use omp::run::CaseResult;
 use std::f32::consts::{PI, TAU};
 
-const PHASE: [Color32; 3] = [Color32::from_rgb(235, 90, 85), Color32::from_rgb(80, 200, 115), Color32::from_rgb(95, 150, 245)];
-const AMBER: Color32 = Color32::from_rgb(255, 190, 60);
-const CYAN: Color32 = Color32::from_rgb(70, 200, 220);
-const VOLT: Color32 = Color32::from_rgb(120, 150, 255);
+fn phase_col(idx: usize, dark: bool) -> Color32 {
+    match idx % 3 {
+        0 => theme::error(dark),
+        1 => theme::success(dark),
+        _ => theme::accent(dark),
+    }
+}
+
+fn amber_line(dark: bool) -> Color32 {
+    theme::series_line(1, dark)
+}
+fn amber_text(dark: bool) -> Color32 {
+    theme::series_text(1, dark)
+}
+fn cyan_line(dark: bool) -> Color32 {
+    theme::series_line(5, dark)
+}
+fn cyan_text(dark: bool) -> Color32 {
+    theme::series_text(5, dark)
+}
+fn volt_line(dark: bool) -> Color32 {
+    theme::series_line(0, dark)
+}
+fn volt_text(dark: bool) -> Color32 {
+    theme::series_text(0, dark)
+}
+fn green_line(dark: bool) -> Color32 {
+    theme::series_line(2, dark)
+}
+fn green_text(dark: bool) -> Color32 {
+    theme::series_text(2, dark)
+}
+fn load_line(dark: bool) -> Color32 {
+    theme::series_line(3, dark)
+}
 
 pub struct MotorView {
     pub sel: usize,
@@ -29,6 +61,8 @@ pub struct MotorView {
     pub vectors: bool,
     pub labels: bool,
     pub fe_flux: bool,
+    pub eff_bands: bool,
+    reset_ts: bool,
     /// Cached estimated stator fundamental frequency [Hz] per `(case, machine_idx)` for grid-fed IM.
     im_fs_cache: std::collections::HashMap<(usize, usize), f64>,
 }
@@ -42,6 +76,8 @@ impl Default for MotorView {
             vectors: true,
             labels: true,
             fe_flux: false,
+            eff_bands: true,
+            reset_ts: false,
             im_fs_cache: std::collections::HashMap::new(),
         }
     }
@@ -52,9 +88,12 @@ impl MotorView {
         self.sel = 0;
         self.qs.reset();
         self.im_fs_cache.clear();
+        self.reset_ts = true;
     }
 
-    pub fn refit_view(&mut self) {}
+    pub fn refit_view(&mut self) {
+        self.reset_ts = true;
+    }
 
     fn est_im_fs(&mut self, case: usize, mi: usize, m: &MotorGeo, st: &[&MState], times: &[f64]) -> f64 {
         if let Some(&fs) = self.im_fs_cache.get(&(case, mi)) {
@@ -75,7 +114,12 @@ impl MotorView {
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(c) = &r.circ else { return };
-        ui.label(RichText::new("Machines").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Machines").strong());
+            if !self.qs.is_empty() && ui.small_button("Clear").on_hover_text("Uncheck all plotted quantities").clicked() {
+                self.qs.clear_all();
+            }
+        });
         if let Some(m) = c.machines.get(self.sel) {
             let qs = qtys(c, self.sel, m);
             self.qs.ensure_defaults(self.sel, &qs);
@@ -99,6 +143,7 @@ impl MotorView {
         ui.separator();
         ui.label(RichText::new("Display").strong());
         ui.checkbox(&mut self.trail, "torque–speed trajectory").on_hover_text("Operating point history of the whole run (the part up to the shown frame is highlighted)");
+        ui.checkbox(&mut self.eff_bands, "efficiency bands").on_hover_text("Color torque–speed operating points by efficiency band when power data are present");
         ui.checkbox(&mut self.vectors, "space vectors");
         ui.checkbox(&mut self.labels, "labels");
         if let Some(m) = c.machines.get(self.sel)
@@ -144,13 +189,18 @@ impl MotorView {
             });
         }
         ui.separator();
-        ui.label(RichText::new("Rotor angle, flux and current vectors turn with the simulated motion. Torque–speed: trajectory (orange), load torque (grey), torque limit (shaded) or the steady-state characteristic of the induction machine at the present stator frequency.").small().weak());
+        ui.label(RichText::new("Rotor angle, flux and current vectors turn with the simulated motion. Torque–speed plot supports pan/zoom (double-click or Fit to reset) and overlays torque limits, steady-state IM curve, and efficiency bands.").small().weak());
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(circ) = &r.circ else { return };
         if circ.machines.is_empty() || circ.motor_frames.is_empty() {
-            ui.label(RichText::new("No machine states were stored for this run.").weak());
+            viewkit::empty_state(
+                ui,
+                icons::ui::PHYS_ELECTRIC,
+                "No machine states stored",
+                "Run a simulation with a PMSM, induction, or DC machine to inspect its cross-section, vector diagram, and torque–speed curves.",
+            );
             return;
         }
         self.sel = self.sel.min(circ.machines.len() - 1);
@@ -158,6 +208,12 @@ impl MotorView {
         let k = k.min(circ.motor_frames.len() - 1);
         let st: Vec<&MState> = circ.motor_frames.iter().filter_map(|f| f.m.get(mi)).collect();
         if st.is_empty() {
+            viewkit::empty_state(
+                ui,
+                icons::ui::PHYS_ELECTRIC,
+                "No machine frames available",
+                "No time-series or equilibrium states were recorded for the selected machine.",
+            );
             return;
         }
         let times: Vec<f64> = circ.frames.iter().map(|f| f.t).collect();
@@ -168,118 +224,140 @@ impl MotorView {
             0.0
         };
         let cur = st[k.min(st.len() - 1)];
+        let ctx = ui.ctx().clone();
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = theme(dark);
+        let weak = ui.visuals().weak_text_color();
+        let (bg, tc, wall) = viewkit::theme(dark);
+        let u_rpm = UnitSel::get(&ctx, "rpm");
+        let u_trq = UnitSel::get(&ctx, "N·m");
+        let u_cur = UnitSel::get(&ctx, "A");
+        let u_vol = UnitSel::get(&ctx, "V");
+        let u_flx = UnitSel::get(&ctx, "Wb");
+        let u_pwr = UnitSel::get(&ctx, "W");
+        let u_tmp = UnitSel::get(&ctx, "°C");
+        let rpm_f = 30.0 / PI;
 
-        let bottom_h = (ui.available_height() * 0.34).clamp(150.0, 260.0);
-        let top = ui.available_size() - Vec2::new(0.0, bottom_h + 6.0);
-        let (resp, painter) = ui.allocate_painter(top.max(Vec2::new(300.0, 200.0)), Sense::hover());
-        let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, bg);
-        let painter = painter.with_clip_rect(rect);
         let header = if r.kind == omp::model::StudyKind::Static {
             format!("{} · {} · DC operating point ({})", r.case_name, m.comp, if k == 0 { "initial" } else { "equilibrium" })
         } else {
             format!("{} · {} · t = {}", r.case_name, m.comp, viewkit::fmt_time(times.get(k).copied().unwrap_or(0.0)))
         };
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, header, FontId::proportional(13.0), tc);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(header).strong());
+        });
 
-        // layout of the panels
-        let h = rect.height() - 34.0;
-        let w_cs = h.min(rect.width() * 0.3);
-        let cs = Rect::from_min_size(rect.left_top() + Vec2::new(6.0, 28.0), Vec2::new(w_cs, h));
-        let w_dq = (h * 0.95).min(rect.width() * 0.26);
-        let dq = Rect::from_min_size(cs.right_top() + Vec2::new(6.0, 0.0), Vec2::new(w_dq, h));
-        let ts = Rect::from_min_max(dq.right_top() + Vec2::new(10.0, 0.0), Pos2::new(rect.right() - 10.0, rect.bottom() - 6.0));
-
+        let avail_h = ui.available_height();
+        let bottom_h = (avail_h * 0.34).clamp(150.0, 260.0);
+        let top_h = (avail_h - bottom_h - 10.0).max(210.0);
+        let avail_w = ui.available_width();
         let ranges = Ranges::new(m, &st);
-        self.cross_section(&painter, cs, m, cur, &ranges, tc, wall, dark);
-        if self.fe_flux {
-            draw_fe_flux_overlay(&painter, cs, m, r, k);
-        }
-        self.vector_diagram(&painter, dq, m, cur, &ranges, tc, wall, dark);
-        let ts_plot = self.torque_speed(&painter, ts, m, &st, k, cur, &ranges, im_fs_est, tc, wall, dark);
 
-        // Hover readouts on top diagrams
-        if let Some(pos) = resp.hover_pos() {
-            let rpm = 30.0 / PI;
-            if cs.contains(pos) {
-                let mut tip_txt = format!("{} · {} rpm\nθ_m = {}°", m.comp, fmt2((cur.w * rpm) as f64), fmt2(cur.th.to_degrees() as f64));
+        // Compute top-row column widths safely so nothing overflows or collapses on narrow windows
+        let gap = 6.0;
+        let min_ts = 180.0;
+        let mut w_cs = top_h.min(avail_w * 0.30).max(130.0);
+        let mut w_dq = (top_h * 0.95).min(avail_w * 0.26).max(130.0);
+        if w_cs + w_dq + min_ts + 2.0 * gap > avail_w {
+            let rem = (avail_w - min_ts - 2.0 * gap).max(200.0);
+            let sum = (w_cs + w_dq).max(1.0);
+            w_cs = (rem * (w_cs / sum)).max(110.0);
+            w_dq = (rem - w_cs).max(110.0);
+        }
+        let w_ts = (avail_w - w_cs - w_dq - 2.0 * gap).max(150.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            // 1) Cross-section
+            let (resp_cs, p_cs) = ui.allocate_painter(Vec2::new(w_cs, top_h), Sense::hover());
+            p_cs.rect_filled(resp_cs.rect, CornerRadius::same(theme::R_SM), bg);
+            p_cs.rect_stroke(resp_cs.rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::border_subtle(dark)), StrokeKind::Inside);
+            let p_cs_clip = p_cs.with_clip_rect(resp_cs.rect);
+            let (cs_center, cs_rad) = self.cross_section(&p_cs_clip, resp_cs.rect, m, cur, &ranges, &u_rpm, tc, weak, wall, dark);
+            if self.fe_flux {
+                draw_fe_flux_overlay(&p_cs_clip, cs_center, cs_rad, m, r, k, dark);
+            }
+            if let Some(pos) = resp_cs.hover_pos() {
+                let mut tip_txt = format!(
+                    "{} · {}\nθ_m = {}°",
+                    m.comp,
+                    fmt_unit(u_rpm.v((cur.w * rpm_f) as f64), &u_rpm.shown),
+                    fmt2(cur.th.to_degrees() as f64)
+                );
                 if m.kind == "dcm" {
-                    tip_txt += &format!("\nIa = {} A, Va = {} V\nEMF = {} V", fmt2(cur.idq[0] as f64), fmt2(cur.vdq[0] as f64), fmt2(cur.vdq[1] as f64));
+                    tip_txt += &format!(
+                        "\nIa = {}, Va = {}\nEMF = {}",
+                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
+                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown)
+                    );
                 } else {
                     tip_txt += &format!(
-                        "\nθ_e = {}°\nia = {} A, ib = {} A, ic = {} A\n|i| = {} A, |ψ| = {} Wb",
+                        "\nθ_e = {}°\nia = {}, ib = {}, ic = {}\n|i| = {}, |ψ| = {}",
                         fmt2(cur.th_e.to_degrees() as f64),
-                        fmt2(cur.iabc[0] as f64),
-                        fmt2(cur.iabc[1] as f64),
-                        fmt2(cur.iabc[2] as f64),
-                        fmt2(cur.iab[0].hypot(cur.iab[1]) as f64),
-                        fmt2(cur.psi[0].hypot(cur.psi[1]) as f64),
+                        fmt_unit(u_cur.v(cur.iabc[0] as f64), &u_cur.shown),
+                        fmt_unit(u_cur.v(cur.iabc[1] as f64), &u_cur.shown),
+                        fmt_unit(u_cur.v(cur.iabc[2] as f64), &u_cur.shown),
+                        fmt_unit(u_cur.v(cur.iab[0].hypot(cur.iab[1]) as f64), &u_cur.shown),
+                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
                     );
                 }
-                viewkit::tip(&painter, rect, pos, &tip_txt, dark);
-            } else if dq.contains(pos) {
+                viewkit::tip(&p_cs_clip, resp_cs.rect, pos, &tip_txt, dark);
+            }
+
+            // 2) Vector diagram
+            let (resp_dq, p_dq) = ui.allocate_painter(Vec2::new(w_dq, top_h), Sense::hover());
+            p_dq.rect_filled(resp_dq.rect, CornerRadius::same(theme::R_SM), bg);
+            let p_dq_clip = p_dq.with_clip_rect(resp_dq.rect);
+            self.vector_diagram(&p_dq_clip, resp_dq.rect, m, cur, &ranges, &u_cur, &u_vol, &u_flx, tc, weak, wall, dark);
+            if let Some(pos) = resp_dq.hover_pos() {
                 let tip_txt = if m.kind == "dcm" {
                     let ri = m.rs as f32 * cur.idq[0];
                     let ldi = cur.vdq[0] - cur.vdq[1] - ri;
                     format!(
-                        "Armature balance\nVa = {} V\nEMF = {} V\nR·i = {} V\nL·di/dt = {} V",
-                        fmt2(cur.vdq[0] as f64),
-                        fmt2(cur.vdq[1] as f64),
-                        fmt2(ri as f64),
-                        fmt2(ldi as f64),
+                        "Armature balance\nVa = {}\nEMF = {}\nR·i = {}\nL·di/dt = {}",
+                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(ri as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(ldi as f64), &u_vol.shown),
                     )
                 } else if m.kind == "pmsm" {
                     format!(
-                        "Rotor dq frame\nid = {} A, iq = {} A\nvd = {} V, vq = {} V\nψd = {} Wb, ψq = {} Wb{}",
-                        fmt2(cur.idq[0] as f64),
-                        fmt2(cur.idq[1] as f64),
-                        fmt2(cur.vdq[0] as f64),
-                        fmt2(cur.vdq[1] as f64),
-                        fmt2(cur.psi[0] as f64),
-                        fmt2(cur.psi[1] as f64),
+                        "Rotor dq frame\nid = {}, iq = {}\nvd = {}, vq = {}\nψd = {}, ψq = {}{}",
+                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
+                        fmt_unit(u_cur.v(cur.idq[1] as f64), &u_cur.shown),
+                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                        fmt_unit(u_flx.v(cur.psi[0] as f64), &u_flx.shown),
+                        fmt_unit(u_flx.v(cur.psi[1] as f64), &u_flx.shown),
                         if !m.ctrl.is_empty() {
-                            format!("\nid* = {} A, iq* = {} A", fmt2(cur.idq_ref[0] as f64), fmt2(cur.idq_ref[1] as f64))
+                            format!(
+                                "\nid* = {}, iq* = {}",
+                                fmt_unit(u_cur.v(cur.idq_ref[0] as f64), &u_cur.shown),
+                                fmt_unit(u_cur.v(cur.idq_ref[1] as f64), &u_cur.shown)
+                            )
                         } else {
                             String::new()
                         }
                     )
                 } else {
                     format!(
-                        "Stator αβ frame\niα = {} A, iβ = {} A\nvα = {} V, vβ = {} V\n|ψ_s| = {} Wb, |ψ_R| = {} Wb",
-                        fmt2(cur.iab[0] as f64),
-                        fmt2(cur.iab[1] as f64),
-                        fmt2(cur.vdq[0] as f64),
-                        fmt2(cur.vdq[1] as f64),
-                        fmt2(cur.psi[0].hypot(cur.psi[1]) as f64),
-                        fmt2(cur.psir[0].hypot(cur.psir[1]) as f64),
+                        "Stator αβ frame\niα = {}, iβ = {}\nvα = {}, vβ = {}\n|ψ_s| = {}, |ψ_R| = {}",
+                        fmt_unit(u_cur.v(cur.iab[0] as f64), &u_cur.shown),
+                        fmt_unit(u_cur.v(cur.iab[1] as f64), &u_cur.shown),
+                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
+                        fmt_unit(u_flx.v(cur.psir[0].hypot(cur.psir[1]) as f64), &u_flx.shown),
                     )
                 };
-                viewkit::tip(&painter, rect, pos, &tip_txt, dark);
-            } else if let Some((plot_rect, xa, xb, ya, yb)) = ts_plot && plot_rect.contains(pos) {
-                let w_ptr = xa + ((pos.x - plot_rect.left()) / plot_rect.width().max(1.0)) * (xb - xa);
-                let t_ptr = yb - ((pos.y - plot_rect.top()) / plot_rect.height().max(1.0)) * (yb - ya);
-                let mut tip_txt = format!("cursor: {} rpm, {} N·m\nnow: {} rpm, Te = {} N·m, TL = {} N·m", fmt2((w_ptr * rpm) as f64), fmt2(t_ptr as f64), fmt2((cur.w * rpm) as f64), fmt2(cur.te as f64), fmt2(cur.tl as f64));
-                if let Some((idx, _)) = st.iter().enumerate().min_by(|(_, a), (_, b)| {
-                    let sx = |w: f32| plot_rect.left() + (w - xa) / (xb - xa) * plot_rect.width();
-                    let sy = |t: f32| plot_rect.bottom() - (t - ya) / (yb - ya) * plot_rect.height();
-                    let da = (sx(a.w) - pos.x).hypot(sy(a.te) - pos.y);
-                    let db = (sx(b.w) - pos.x).hypot(sy(b.te) - pos.y);
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                }).filter(|(idx, s)| {
-                    let sx = (s.w - xa) / (xb - xa) * plot_rect.width() + plot_rect.left();
-                    let sy = plot_rect.bottom() - (s.te - ya) / (yb - ya) * plot_rect.height();
-                    let _ = idx;
-                    (sx - pos.x).hypot(sy - pos.y) < 16.0
-                }) {
-                    let s = st[idx];
-                    let tj = times.get(idx).copied().unwrap_or(0.0);
-                    tip_txt += &format!("\ntrace @ {}: {} rpm, {} N·m", viewkit::fmt_time(tj), fmt2((s.w * rpm) as f64), fmt2(s.te as f64));
-                }
-                viewkit::tip(&painter, rect, pos, &tip_txt, dark);
+                viewkit::tip(&p_dq_clip, resp_dq.rect, pos, &tip_txt, dark);
             }
-        }
+
+            // 3) Interactive Torque-Speed plane (egui_plot)
+            ui.allocate_ui_with_layout(Vec2::new(w_ts, top_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.torque_speed_plot(ui, case, mi, w_ts, top_h, m, &st, k, cur, im_fs_est, &u_rpm, &u_trq, &u_vol, tc, dark);
+            });
+        });
 
         // ------------------------------------------------------------ bottom: checked quantities, duties, power
         ui.add_space(6.0);
@@ -293,43 +371,113 @@ impl MotorView {
                 0.0
             }
         }).collect();
-        let wl = (ui.available_width() * 0.26).clamp(220.0, 340.0);
-        let wp = ui.available_width() - wl - 12.0;
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(wp, bottom_h - 8.0), |ui| {
-                if r.kind == omp::model::StudyKind::Static {
-                    let rows: Vec<StatRow> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(n, (ci, key))| {
-                            let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
-                            Some(StatRow { label: format!("{}: {}", circ.machines[*ci].comp, q.name), unit: q.unit, vals: mseries(circ, *ci, key, fs_ests[*ci]).iter().map(|p| p[1]).collect(), color: viewkit::pal(n) })
+
+        let bottom_avail = ui.available_width();
+        let stacked_bottom = bottom_avail < 440.0;
+        let draw_traces = |ui: &mut egui::Ui, h_use: f32| {
+            if r.kind == omp::model::StudyKind::Static {
+                let rows: Vec<StatRow> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, (ci, key))| {
+                        let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
+                        Some(StatRow {
+                            label: format!("{}: {}", circ.machines[*ci].comp, q.name),
+                            unit: q.unit,
+                            vals: mseries(circ, *ci, key, fs_ests[*ci]).iter().map(|p| p[1]).collect(),
+                            color: viewkit::pal_for(n, dark),
                         })
-                        .collect();
-                    viewkit::static_panel(ui, "motor_static", &["initial", "equilibrium"], &rows, bottom_h - 12.0);
+                    })
+                    .collect();
+                viewkit::static_panel(ui, "motor_static", &["initial", "equilibrium"], &rows, h_use);
+            } else {
+                let traces: Vec<Trace> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, (ci, key))| {
+                        let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
+                        Some(Trace {
+                            label: format!("{}: {}", circ.machines[*ci].comp, q.name),
+                            unit: q.unit,
+                            pts: mseries(circ, *ci, key, fs_ests[*ci]),
+                            color: viewkit::pal_for(n, dark),
+                        })
+                    })
+                    .collect();
+                viewkit::trace_plots(ui, "motor_trace", &traces, ("time", "s"), Some(t_now), h_use);
+            }
+        };
+        let draw_duty_card = |ui: &mut egui::Ui, w_card: f32, h_card: f32| {
+            let (resp, p) = ui.allocate_painter(Vec2::new(w_card, h_card), Sense::hover());
+            p.rect_filled(resp.rect, CornerRadius::same(theme::R_SM), bg);
+            p.rect_stroke(resp.rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::border_subtle(dark)), StrokeKind::Inside);
+            self.duty_power(&p, resp.rect, m, cur, &ranges, &u_vol, &u_pwr, &u_tmp, tc, weak, wall, dark);
+            if let Some(pos) = resp.hover_pos() {
+                let mut tip_txt = if m.n_legs > 0 {
+                    let ds: Vec<String> = (0..m.n_legs.min(3)).map(|j| format!("d{} = {}", j + 1, fmt2(cur.duty[j] as f64))).collect();
+                    format!("Inverter (V_dc = {})\n{}", fmt_unit(u_vol.v(cur.vdc as f64), &u_vol.shown), ds.join(", "))
                 } else {
-                    let traces: Vec<Trace> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(n, (ci, key))| {
-                            let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
-                            Some(Trace { label: format!("{}: {}", circ.machines[*ci].comp, q.name), unit: q.unit, pts: mseries(circ, *ci, key, fs_ests[*ci]), color: viewkit::pal(n) })
-                        })
-                        .collect();
-                    viewkit::trace_plots(ui, "motor_trace", &traces, ("time", "s"), Some(t_now), bottom_h - 12.0);
+                    "Inverter: open loop".into()
+                };
+                let eta = if cur.p_el > 1e-6 && cur.p_mech >= 0.0 {
+                    Some((cur.p_mech / cur.p_el).clamp(0.0, 1.0) * 100.0)
+                } else if cur.p_mech < -1e-6 && cur.p_el <= 0.0 {
+                    Some(((-cur.p_el) / (-cur.p_mech)).clamp(0.0, 1.0) * 100.0)
+                } else {
+                    None
+                };
+                tip_txt += &format!(
+                    "\nP_el = {}\nP_mech = {}\nP_cu = {}",
+                    fmt_unit(u_pwr.v(cur.p_el as f64), &u_pwr.shown),
+                    fmt_unit(u_pwr.v(cur.p_mech as f64), &u_pwr.shown),
+                    fmt_unit(u_pwr.v(cur.p_cu as f64), &u_pwr.shown),
+                );
+                if let Some(e) = eta {
+                    tip_txt += &format!("\nη = {} %", fmt2(e as f64));
                 }
+                if let Some(t) = cur.temp {
+                    tip_txt += &format!("\nWinding = {}", fmt_unit(u_tmp.v(t as f64), &u_tmp.shown));
+                }
+                viewkit::tip(&p.with_clip_rect(resp.rect), resp.rect, pos, &tip_txt, dark);
+            }
+        };
+
+        if stacked_bottom {
+            ui.vertical(|ui| {
+                draw_traces(ui, (bottom_h * 0.55).max(110.0));
+                ui.add_space(6.0);
+                draw_duty_card(ui, bottom_avail, 150.0);
             });
-            // inverter duty and power balance
-            let (resp, p) = ui.allocate_painter(Vec2::new(wl, bottom_h - 8.0), Sense::hover());
-            p.rect_filled(resp.rect, CornerRadius::same(4), bg);
-            self.duty_power(&p, resp.rect, m, cur, &ranges, tc, wall);
-        });
+        } else {
+            let wl = (bottom_avail * 0.28).clamp(220.0, 340.0).min((bottom_avail - 172.0).max(160.0));
+            let wp = (bottom_avail - wl - 12.0).max(160.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(Vec2::new(wp, bottom_h - 8.0), |ui| {
+                    draw_traces(ui, bottom_h - 12.0);
+                });
+                draw_duty_card(ui, wl, bottom_h - 8.0);
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cross_section(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, tc: Color32, wall: Color32, dark: bool) {
-        let c = rect.center() + Vec2::new(0.0, 6.0);
-        let rad = 0.5 * rect.size().min_elem() - 16.0;
+    fn cross_section(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, u_rpm: &UnitSel, tc: Color32, weak: Color32, wall: Color32, dark: bool) -> (Pos2, f32) {
+        let p = &p.with_clip_rect(rect);
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let mut leg: Vec<(Icon, &str, Color32)> = vec![];
+        if self.labels {
+            leg.push((views::DOT_CROSS, if m.kind == "dcm" { "armature current" } else { "phase a / b / c" }, weak));
+            if self.vectors && m.kind != "dcm" {
+                leg.push((views::VECTOR, "stator current i", amber_text(dark)));
+                leg.push((views::VECTOR, "flux linkage ψ", cyan_text(dark)));
+            }
+        }
+        let pill_h = if leg.is_empty() { 4.0 } else { 10.0 + 14.0 * leg.len() as f32 };
+        let top_hdr = 22.0;
+        let usable_h = (rect.height() - top_hdr - pill_h - 10.0).max(40.0);
+        let rad = (0.5 * (rect.width() - 28.0)).min(0.5 * usable_h).max(20.0);
+        let c = Pos2::new(rect.center().x, rect.top() + top_hdr + 4.0 + usable_h * 0.5);
+
         let iron = if dark { Color32::from_gray(66) } else { Color32::from_rgb(196, 202, 214) };
         let iron2 = if dark { Color32::from_gray(88) } else { Color32::from_rgb(170, 178, 194) };
         let pt = |a: f32, r: f32| -> Pos2 { c + Vec2::new(a.cos(), -a.sin()) * r };
@@ -351,76 +499,81 @@ impl MotorView {
             let belt = (k / spp) % 6;
             let (ph, sg) = seq[belt];
             let cur = s.iabc[ph] * sg;
-            let col = PHASE[ph];
+            let col = phase_col(ph, dark);
             let strength = (cur.abs() / imax).clamp(0.0, 1.0);
             ring(p, c, rad * 0.76, rad * 0.9, a - slot_half, a + slot_half, if dark { Color32::from_gray(34) } else { Color32::from_rgb(230, 233, 240) });
             let q = pt(a, rad * 0.83);
-            p.circle_filled(q, (rad * 0.055 * (12.0 / ns.max(12) as f32).sqrt()).max(2.5), mix(if dark { Color32::from_gray(70) } else { Color32::from_gray(190) }, col, 0.25 + 0.75 * strength));
+            let fill = mix(if dark { Color32::from_gray(70) } else { Color32::from_gray(190) }, col, 0.25 + 0.75 * strength);
+            p.circle_filled(q, (rad * 0.055 * (12.0 / ns.max(12) as f32).sqrt()).max(2.5), fill);
             if strength > 0.12 {
                 let d_sz = (rad * 0.028 * (12.0 / ns.max(12) as f32).sqrt()).max(1.6);
+                let sym_ink = theme::contrast_ink(fill);
                 if cur > 0.0 {
-                    p.circle_filled(q, d_sz * 0.72, Color32::BLACK);
+                    p.circle_filled(q, d_sz * 0.72, sym_ink);
                 } else {
-                    p.line_segment([q - Vec2::splat(d_sz), q + Vec2::splat(d_sz)], Stroke::new(1.3, Color32::BLACK));
-                    p.line_segment([q + Vec2::new(-d_sz, d_sz), q + Vec2::new(d_sz, -d_sz)], Stroke::new(1.3, Color32::BLACK));
+                    p.line_segment([q - Vec2::splat(d_sz), q + Vec2::splat(d_sz)], Stroke::new(1.3, sym_ink));
+                    p.line_segment([q + Vec2::new(-d_sz, d_sz), q + Vec2::new(d_sz, -d_sz)], Stroke::new(1.3, sym_ink));
                 }
             }
-            if self.labels && k % spp == 0 && k < 6 * spp {
-                p.text(pt(a, rad * 0.96), Align2::CENTER_CENTER, slot_names[belt], FontId::proportional(9.5), tc.gamma_multiply(0.85));
+            if self.labels && k % spp == 0 && k < 6 * spp && rad >= 42.0 {
+                p.text(pt(a, rad * 0.97), Align2::CENTER_CENTER, slot_names[belt], f_min.clone(), tc);
             }
         }
         match m.kind.as_str() {
             "pmsm" => {
-                // magnets rotate with the electrical angle / pole pairs
                 let th = s.th_e / pp;
                 ring(p, c, rad * 0.2, rad * 0.68, 0.0, TAU, iron2);
                 let np = (2.0 * m.pp).round().max(2.0) as usize;
+                let n_col = theme::error(dark);
+                let s_col = theme::accent(dark);
                 for j in 0..np {
                     let a0 = th + TAU * j as f32 / np as f32 - PI / np as f32 * 0.85;
                     let a1 = a0 + TAU / np as f32 * 0.85;
-                    ring(p, c, rad * 0.56, rad * 0.68, a0, a1, if j % 2 == 0 { Color32::from_rgb(214, 70, 70) } else { Color32::from_rgb(70, 110, 214) });
+                    ring(p, c, rad * 0.56, rad * 0.68, a0, a1, if j % 2 == 0 { n_col } else { s_col });
                 }
-                // d-axis
                 arrow(p, pt(th, rad * 0.06), pt(th, rad * 0.62), rotor_mark, 1.6, 8.0);
                 if self.labels {
-                    p.text(pt(th, rad * 0.46) + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, "d", FontId::proportional(11.0), rotor_mark);
+                    p.text(pt(th, rad * 0.46) + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, "d", f_min.clone(), rotor_mark);
                 }
             }
             "im" => {
                 ring(p, c, rad * 0.2, rad * 0.68, 0.0, TAU, iron2);
                 let nb = 18;
+                let bar_col = theme::warn(dark);
                 for j in 0..nb {
                     let a = s.th + TAU * (j as f32 + 0.5) / nb as f32;
-                    p.circle_filled(pt(a, rad * 0.62), rad * 0.035, Color32::from_rgb(210, 170, 90));
+                    p.circle_filled(pt(a, rad * 0.62), (rad * 0.035).max(1.8), bar_col);
                 }
-                // marker of the shaft position
                 p.line_segment([pt(s.th, rad * 0.2), pt(s.th, rad * 0.5)], Stroke::new(2.0, rotor_mark));
             }
             _ => {
-                // permanent-magnet field poles (fixed) and the armature
-                ring(p, c, rad * 0.74, rad * 0.9, -0.7, 0.7, Color32::from_rgb(70, 110, 214));
-                ring(p, c, rad * 0.74, rad * 0.9, PI - 0.7, PI + 0.7, Color32::from_rgb(214, 70, 70));
+                let n_col = theme::error(dark);
+                let s_col = theme::accent(dark);
+                ring(p, c, rad * 0.74, rad * 0.9, -0.7, 0.7, s_col);
+                ring(p, c, rad * 0.74, rad * 0.9, PI - 0.7, PI + 0.7, n_col);
                 if self.labels {
-                    p.text(pt(0.0, rad * 0.82), Align2::CENTER_CENTER, "S", FontId::proportional(13.0), Color32::WHITE);
-                    p.text(pt(PI, rad * 0.82), Align2::CENTER_CENTER, "N", FontId::proportional(13.0), Color32::WHITE);
+                    p.text(pt(0.0, rad * 0.82), Align2::CENTER_CENTER, "S", FontId::proportional(13.0), theme::on_solid(s_col));
+                    p.text(pt(PI, rad * 0.82), Align2::CENTER_CENTER, "N", FontId::proportional(13.0), theme::on_solid(n_col));
                 }
                 ring(p, c, rad * 0.12, rad * 0.62, 0.0, TAU, iron2);
                 let nb = 10;
+                let amb = amber_line(dark);
                 for j in 0..nb {
                     let a = s.th + TAU * (j as f32 + 0.5) / nb as f32;
                     let q = pt(a, rad * 0.54);
-                    // commutation: the current under the N pole flows one way, under the S pole the other
                     let under_n = a.cos() < 0.0;
                     let cur = s.idq[0] * if under_n { 1.0 } else { -1.0 };
                     let strength = (cur.abs() / imax).clamp(0.0, 1.0);
-                    p.circle_filled(q, rad * 0.05, mix(Color32::from_gray(90), AMBER, 0.2 + 0.8 * strength));
+                    let fill = mix(Color32::from_gray(90), amb, 0.2 + 0.8 * strength);
+                    p.circle_filled(q, (rad * 0.05).max(2.0), fill);
                     if strength > 0.1 {
+                        let sym_ink = theme::contrast_ink(fill);
                         if cur > 0.0 {
-                            p.circle_filled(q, rad * 0.018, Color32::BLACK);
+                            p.circle_filled(q, (rad * 0.018).max(1.2), sym_ink);
                         } else {
-                            let d = rad * 0.024;
-                            p.line_segment([q - Vec2::splat(d), q + Vec2::splat(d)], Stroke::new(1.2, Color32::BLACK));
-                            p.line_segment([q + Vec2::new(-d, d), q + Vec2::new(d, -d)], Stroke::new(1.2, Color32::BLACK));
+                            let d = (rad * 0.024).max(1.4);
+                            p.line_segment([q - Vec2::splat(d), q + Vec2::splat(d)], Stroke::new(1.2, sym_ink));
+                            p.line_segment([q + Vec2::new(-d, d), q + Vec2::new(d, -d)], Stroke::new(1.2, sym_ink));
                         }
                     }
                 }
@@ -428,7 +581,7 @@ impl MotorView {
             }
         }
         p.circle_filled(c, rad * 0.06, iron);
-        // space vectors mapped into the mechanical rotor frame (electrical angle / pole pairs)
+        // space vectors mapped into the mechanical rotor frame
         if self.vectors && m.kind != "dcm" {
             let mech_angle = |vx: f32, vy: f32| -> f32 {
                 let ae = vy.atan2(vx);
@@ -438,9 +591,8 @@ impl MotorView {
             let il = (iv[0].hypot(iv[1]) / imax).clamp(0.0, 1.2);
             if il > 0.02 {
                 let a = mech_angle(iv[0], iv[1]);
-                arrow(p, c, pt(a, rad * 0.7 * il.max(0.15)), AMBER, 2.6, 11.0);
+                arrow(p, c, pt(a, rad * 0.7 * il.max(0.15)), amber_line(dark), 2.6, 11.0);
             }
-            // flux
             let psi = if m.kind == "pmsm" {
                 let (sn, cs) = s.th_e.sin_cos();
                 [cs * s.psi[0] - sn * s.psi[1], sn * s.psi[0] + cs * s.psi[1]]
@@ -450,123 +602,207 @@ impl MotorView {
             let fl = (psi[0].hypot(psi[1]) / rg.psi.max(1e-9)).clamp(0.0, 1.2);
             if fl > 0.02 {
                 let a = mech_angle(psi[0], psi[1]);
-                arrow(p, c, pt(a, rad * 0.5 * fl.max(0.15)), CYAN, 2.2, 9.0);
+                arrow(p, c, pt(a, rad * 0.5 * fl.max(0.15)), cyan_line(dark), 2.2, 9.0);
             }
         }
-        let tcol = tc;
-        let amber_txt = if dark { AMBER } else { Color32::from_rgb(175, 100, 10) };
-        let cyan_txt = if dark { CYAN } else { Color32::from_rgb(15, 125, 150) };
+        // Top title and speed readout
         if self.labels {
-            p.text(rect.left_top() + Vec2::new(4.0, 4.0), Align2::LEFT_TOP, "cross-section", FontId::proportional(11.0), tcol.gamma_multiply(0.8));
-            let mut leg: Vec<(Icon, &str, Color32)> = vec![(views::DOT_CROSS, if m.kind == "dcm" { "armature conductor current (commutated)" } else { "conductor current (a red, b green, c blue)" }, Color32::from_gray(135))];
-            if self.vectors && m.kind != "dcm" {
-                leg.push((views::VECTOR, "stator current vector", amber_txt));
-                leg.push((views::VECTOR, "flux linkage vector", cyan_txt));
-            }
+            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "cross-section", f_min.clone(), weak);
+        }
+        p.text(
+            Pos2::new(rect.right() - 6.0, rect.top() + 5.0),
+            Align2::RIGHT_TOP,
+            fmt_unit(u_rpm.v((s.w * 30.0 / PI) as f64), &u_rpm.shown),
+            FontId::proportional(12.0),
+            tc,
+        );
+        // Compact bottom scrim pill for legend (always outside stator radius and clipped to rect)
+        if !leg.is_empty() {
+            let max_tw = leg
+                .iter()
+                .map(|(_, t, col)| p.layout_no_wrap((*t).to_string(), f_min.clone(), *col).size().x)
+                .fold(0.0_f32, f32::max);
+            let pw = (max_tw + 28.0).min(rect.width() - 8.0);
+            let ph = 6.0 + 14.0 * leg.len() as f32;
+            let pill = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.bottom() - ph - 4.0), Vec2::new(pw, ph));
+            p.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+            p.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
             for (i, (icon, t, col)) in leg.iter().enumerate() {
-                let y = rect.bottom() - 4.0 - 13.0 * (leg.len() - 1 - i) as f32;
-                icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 10.0, y - 6.0), Vec2::splat(13.0)), *icon, *col);
-                p.text(Pos2::new(rect.left() + 19.0, y), Align2::LEFT_BOTTOM, *t, FontId::proportional(10.0), *col);
+                let y = pill.top() + 3.0 + 14.0 * i as f32;
+                icons::paint(p, Rect::from_center_size(Pos2::new(pill.left() + 11.0, y + 6.5), Vec2::splat(12.0)), *icon, *col);
+                p.text(Pos2::new(pill.left() + 20.0, y), Align2::LEFT_TOP, *t, f_min.clone(), *col);
             }
         }
-        p.text(Pos2::new(rect.right() - 2.0, rect.top() + 4.0), Align2::RIGHT_TOP, format!("{} rpm", fmt2((s.w * 30.0 / PI) as f64)), FontId::proportional(12.0), tc);
+        (c, rad)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn vector_diagram(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, tc: Color32, wall: Color32, dark: bool) {
-        p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, wall.gamma_multiply(0.35)), StrokeKind::Inside);
+    fn vector_diagram(
+        &self,
+        p: &egui::Painter,
+        rect: Rect,
+        m: &MotorGeo,
+        s: &MState,
+        rg: &Ranges,
+        u_cur: &UnitSel,
+        u_vol: &UnitSel,
+        u_flx: &UnitSel,
+        tc: Color32,
+        weak: Color32,
+        wall: Color32,
+        dark: bool,
+    ) {
+        p.rect_stroke(rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::border_subtle(dark)), StrokeKind::Inside);
         let p = &p.with_clip_rect(rect);
-        let c = rect.center() + Vec2::new(0.0, 8.0);
-        let rad = 0.5 * rect.size().min_elem() - 22.0;
-        let f10 = FontId::proportional(10.0);
-        let amber_txt = if dark { AMBER } else { Color32::from_rgb(175, 100, 10) };
-        let cyan_txt = if dark { CYAN } else { Color32::from_rgb(15, 125, 150) };
-        let volt_txt = if dark { VOLT } else { Color32::from_rgb(45, 75, 195) };
-        let green_txt = if dark { Color32::from_rgb(150, 220, 130) } else { Color32::from_rgb(35, 140, 60) };
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let amb_l = amber_line(dark);
+        let amb_t = amber_text(dark);
+        let cyn_l = cyan_line(dark);
+        let cyn_t = cyan_text(dark);
+        let vlt_l = volt_line(dark);
+        let vlt_t = volt_text(dark);
+        let grn_l = green_line(dark);
+        let grn_t = green_text(dark);
         if m.kind == "dcm" {
-            // armature circuit: v = R i + L di/dt + back-EMF
-            p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "armature voltage balance", FontId::proportional(11.0), tc.gamma_multiply(0.8));
+            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "armature balance", f_min.clone(), weak);
             let vmax = rg.v_amp.max(1e-9);
             let (v, emf) = (s.vdq[0], s.vdq[1]);
             let ri = m.rs as f32 * s.idq[0];
             let ldi = v - emf - ri;
-            let w = rect.width() - 40.0;
+            let w = (rect.width() - 28.0).max(40.0);
+            let row_pitch = ((rect.height() - 34.0) / 4.0).clamp(30.0, 46.0);
+            let bar_h = (row_pitch - 18.0).clamp(8.0, 14.0);
             let bar = |p: &egui::Painter, y: f32, val: f32, col: Color32, name: &str| {
-                let x0 = rect.left() + 20.0 + w * 0.5;
-                p.rect_filled(Rect::from_min_size(Pos2::new(rect.left() + 20.0, y), Vec2::new(w, 14.0)), 2.0, tc.gamma_multiply(0.08));
+                let x0 = rect.left() + 14.0 + w * 0.5;
+                p.rect_filled(Rect::from_min_size(Pos2::new(rect.left() + 14.0, y), Vec2::new(w, bar_h)), 2.0, tc.gamma_multiply(0.08));
                 let x1 = x0 + w * 0.5 * (val / vmax).clamp(-1.0, 1.0);
-                p.rect_filled(Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), y..=y + 14.0), 2.0, col);
-                p.text(Pos2::new(rect.left() + 22.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} V", fmt2(val as f64)), f10.clone(), tc);
+                p.rect_filled(Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), y..=y + bar_h), 2.0, col);
+                p.text(
+                    Pos2::new(rect.left() + 14.0, y + bar_h + 2.0),
+                    Align2::LEFT_TOP,
+                    format!("{name} {}", fmt_unit(u_vol.v(val as f64), &u_vol.shown)),
+                    f_min.clone(),
+                    tc,
+                );
             };
-            let y0 = rect.top() + 34.0;
-            bar(p, y0, v, VOLT, "supply v");
-            bar(p, y0 + 44.0, emf, Color32::from_rgb(235, 140, 70), "back-EMF k·ω");
-            bar(p, y0 + 88.0, ri, Color32::from_rgb(220, 90, 90), "resistive drop R·i");
-            bar(p, y0 + 132.0, ldi, CYAN, "inductive L·di/dt");
+            let y0 = rect.top() + 26.0;
+            bar(p, y0, v, vlt_l, "supply v");
+            bar(p, y0 + row_pitch, emf, amb_l, "back-EMF k·ω");
+            bar(p, y0 + 2.0 * row_pitch, ri, theme::error(dark), "R·i drop");
+            bar(p, y0 + 3.0 * row_pitch, ldi, cyn_l, "L·di/dt");
             return;
         }
         let pm = m.kind == "pmsm";
-        p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if pm { "dq vectors (rotor frame)" } else { "αβ vectors (stator frame)" }, FontId::proportional(11.0), tc.gamma_multiply(0.8));
+        let has_ref = pm && !m.ctrl.is_empty();
+        // Title at top-left; reference badge placed on a clean second row when narrow so they never collide
+        let title = if pm { "dq vectors (rotor)" } else { "αβ vectors (stator)" };
+        let title_r = p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, title, f_min.clone(), weak);
+        let top_reserved = if has_ref {
+            let ref_g = p.layout_no_wrap("ref i*".into(), f_min.clone(), amb_t);
+            let same_row = title_r.right() + 24.0 + ref_g.size().x <= rect.right() - 6.0;
+            if same_row {
+                let r = p.text(rect.right_top() + Vec2::new(-6.0, 5.0), Align2::RIGHT_TOP, "ref i*", f_min.clone(), amb_t);
+                icons::paint(p, Rect::from_center_size(Pos2::new(r.left() - 8.0, r.center().y), Vec2::splat(12.0)), views::TARGET, amb_t);
+                22.0
+            } else {
+                icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 12.0, rect.top() + 26.0), Vec2::splat(12.0)), views::TARGET, amb_t);
+                p.text(Pos2::new(rect.left() + 21.0, rect.top() + 20.0), Align2::LEFT_TOP, "ref i*", f_min.clone(), amb_t);
+                36.0
+            }
+        } else {
+            22.0
+        };
+
+        let nrm = |a: [f32; 2]| a[0].hypot(a[1]) as f64;
+        let rows: Vec<(String, Color32)> = if pm {
+            vec![
+                (format!("i  d {}  q {} {}", fmt2(u_cur.v(s.idq[0] as f64)), fmt2(u_cur.v(s.idq[1] as f64)), u_cur.shown), amb_t),
+                (format!("v  d {}  q {} {}", fmt2(u_vol.v(s.vdq[0] as f64)), fmt2(u_vol.v(s.vdq[1] as f64)), u_vol.shown), vlt_t),
+                (format!("ψ  d {}  q {} {}", fmt2(u_flx.v(s.psi[0] as f64)), fmt2(u_flx.v(s.psi[1] as f64)), u_flx.shown), cyn_t),
+            ]
+        } else {
+            vec![
+                (format!("|i| {}", fmt_unit(u_cur.v(nrm(s.iab)), &u_cur.shown)), amb_t),
+                (format!("|v| {}", fmt_unit(u_vol.v(nrm([s.vdq[0], s.vdq[1]])), &u_vol.shown)), vlt_t),
+                (format!("|ψ_s| {}", fmt_unit(u_flx.v(nrm(s.psi)), &u_flx.shown)), cyn_t),
+                (format!("|ψ_R| {}", fmt_unit(u_flx.v(nrm(s.psir)), &u_flx.shown)), grn_t),
+            ]
+        };
+        let row_h = 14.0;
+        let pill_h = 8.0 + row_h * rows.len() as f32;
+        let avail_h = (rect.height() - top_reserved - pill_h - 14.0).max(36.0);
+        let rad = (0.5 * (rect.width() - 34.0)).min(0.5 * avail_h).max(16.0);
+        let c = Pos2::new(rect.center().x, rect.top() + top_reserved + 6.0 + avail_h * 0.5);
+
         // axes
-        let ax = wall.gamma_multiply(0.5);
+        let ax = wall.gamma_multiply(0.55);
         p.line_segment([c - Vec2::new(rad, 0.0), c + Vec2::new(rad, 0.0)], Stroke::new(1.0, ax));
         p.line_segment([c - Vec2::new(0.0, rad), c + Vec2::new(0.0, rad)], Stroke::new(1.0, ax));
         if self.labels {
-            p.text(c + Vec2::new(rad + 2.0, 0.0), Align2::LEFT_CENTER, if pm { "d" } else { "α" }, f10.clone(), tc);
-            p.text(c - Vec2::new(0.0, rad + 2.0), Align2::CENTER_BOTTOM, if pm { "q" } else { "β" }, f10.clone(), tc);
+            p.text(c + Vec2::new(rad + 3.0, 0.0), Align2::LEFT_CENTER, if pm { "d" } else { "α" }, f_min.clone(), tc);
+            p.text(c - Vec2::new(0.0, rad + 2.0), Align2::CENTER_BOTTOM, if pm { "q" } else { "β" }, f_min.clone(), tc);
         }
         // current limit circle
         let ic = rg.i_amp.max(1e-9);
         if m.i_max > 0.0 {
-            p.circle_stroke(c, rad * (m.i_max as f32 / ic).min(1.0), Stroke::new(1.0, AMBER.gamma_multiply(0.45)));
+            p.circle_stroke(c, rad * (m.i_max as f32 / ic).min(1.0), Stroke::new(1.0, amb_l.gamma_multiply(0.5)));
         }
         let to = |v: [f32; 2], scale: f32| -> Pos2 { c + Vec2::new(v[0], -v[1]) * (rad / scale.max(1e-9)) };
         let (i, v, psi) = if pm { (s.idq, s.vdq, s.psi) } else { (s.iab, [s.vdq[0], s.vdq[1]], s.psi) };
-        // references
-        if pm && !m.ctrl.is_empty() {
+        if has_ref {
             let r = to(s.idq_ref, ic);
-            p.circle_stroke(r, 5.0, Stroke::new(1.6, AMBER));
-            p.line_segment([r - Vec2::new(3.5, 0.0), r + Vec2::new(3.5, 0.0)], Stroke::new(1.0, AMBER));
-            p.line_segment([r - Vec2::new(0.0, 3.5), r + Vec2::new(0.0, 3.5)], Stroke::new(1.0, AMBER));
+            p.circle_stroke(r, 5.0, Stroke::new(1.6, amb_l));
+            p.line_segment([r - Vec2::new(3.5, 0.0), r + Vec2::new(3.5, 0.0)], Stroke::new(1.0, amb_l));
+            p.line_segment([r - Vec2::new(0.0, 3.5), r + Vec2::new(0.0, 3.5)], Stroke::new(1.0, amb_l));
         }
         let vs = rg.v_amp.max(1e-9);
-        arrow(p, c, to(psi, rg.psi), CYAN, 1.8, 8.0);
-        arrow(p, c, to(v, vs), VOLT, 1.8, 8.0);
-        arrow(p, c, to(i, ic), AMBER, 2.4, 9.0);
+        arrow(p, c, to(psi, rg.psi), cyn_l, 1.8, 8.0);
+        arrow(p, c, to(v, vs), vlt_l, 1.8, 8.0);
+        arrow(p, c, to(i, ic), amb_l, 2.4, 9.0);
         if !pm {
-            // rotor flux
-            arrow(p, c, to(s.psir, rg.psi), Color32::from_rgb(150, 220, 130), 1.6, 7.0);
+            arrow(p, c, to(s.psir, rg.psi), grn_l, 1.6, 7.0);
         }
-        let mut y = rect.bottom() - 4.0 - 13.0 * if pm { 3.0 } else { 4.0 };
-        let mut row = |t: String, col: Color32| {
-            p.text(Pos2::new(rect.left() + 6.0, y), Align2::LEFT_TOP, t, f10.clone(), col);
-            y += 13.0;
-        };
-        let nrm = |a: [f32; 2]| a[0].hypot(a[1]) as f64;
-        if pm {
-            row(format!("i  d {}  q {} A", fmt2(s.idq[0] as f64), fmt2(s.idq[1] as f64)), amber_txt);
-            row(format!("v  d {}  q {} V", fmt2(s.vdq[0] as f64), fmt2(s.vdq[1] as f64)), volt_txt);
-            row(format!("ψ  d {}  q {} Wb", fmt2(s.psi[0] as f64), fmt2(s.psi[1] as f64)), cyan_txt);
-        } else {
-            row(format!("|i| {} A", fmt2(nrm(s.iab))), amber_txt);
-            row(format!("|v| {} V", fmt2(nrm([s.vdq[0], s.vdq[1]]))), volt_txt);
-            row(format!("|ψ_s| {} Wb", fmt2(nrm(s.psi))), cyan_txt);
-            row(format!("|ψ_R| {} Wb", fmt2(nrm(s.psir))), green_txt);
-        }
-        if pm && !m.ctrl.is_empty() {
-            let r = p.text(rect.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, "reference i*", f10, amber_txt);
-            icons::paint(p, Rect::from_center_size(Pos2::new(r.left() - 8.0, r.center().y), Vec2::splat(12.0)), views::TARGET, amber_txt);
+
+        // Scrim pill behind value rows
+        let max_rw = rows
+            .iter()
+            .map(|(t, col)| p.layout_no_wrap(t.clone(), f_min.clone(), *col).size().x)
+            .fold(0.0_f32, f32::max);
+        let pill_w = (max_rw + 12.0).min(rect.width() - 8.0);
+        let pill = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.bottom() - pill_h - 4.0), Vec2::new(pill_w, pill_h));
+        p.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+        p.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        let mut y = pill.top() + 4.0;
+        for (t, col) in rows {
+            p.text(Pos2::new(pill.left() + 6.0, y), Align2::LEFT_TOP, t, f_min.clone(), col);
+            y += row_h;
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn torque_speed(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, st: &[&MState], k: usize, cur: &MState, rg: &Ranges, im_fs_est: f64, tc: Color32, wall: Color32, dark: bool) -> Option<(Rect, f32, f32, f32, f32)> {
-        let rpm = 30.0 / PI;
-        let plot = Rect::from_min_max(rect.min + Vec2::new(54.0, 30.0), rect.max - Vec2::new(10.0, 34.0));
-        if plot.width() < 20.0 || plot.height() < 20.0 {
-            return None;
-        }
-        // steady-state characteristic of an induction machine at the present (or grid-estimated) stator frequency
+    fn torque_speed_plot(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: usize,
+        mi: usize,
+        w: f32,
+        h: f32,
+        m: &MotorGeo,
+        st: &[&MState],
+        k: usize,
+        cur: &MState,
+        im_fs_est: f64,
+        u_rpm: &UnitSel,
+        u_trq: &UnitSel,
+        u_vol: &UnitSel,
+        tc: Color32,
+        dark: bool,
+    ) {
+        let rpm = 30.0 / std::f64::consts::PI;
+        let wx = |w_rad: f32| u_rpm.v(w_rad as f64 * rpm);
+        let ty = |trq: f32| u_trq.v(trq as f64);
+
+        // Steady-state characteristic of an induction machine at the present (or grid-estimated) stator frequency
         let mut ch: Vec<[f32; 2]> = vec![];
         let mut ch_label = String::new();
         let fs = if cur.f_s > 0.5 { cur.f_s as f64 } else { im_fs_est };
@@ -575,169 +811,253 @@ impl MotorView {
             if v > 1e-3 {
                 let ws = std::f64::consts::TAU * fs;
                 ch = im_characteristic(m, ws, v, (ws / m.pp.max(1.0)).abs().max(1.0));
-                ch_label = format!("steady state at f = {} Hz, |v| = {} V", fmt2(fs), fmt2(v));
+                ch_label = format!("steady state: {} Hz, {}", fmt2(fs), fmt_unit(u_vol.v(v), &u_vol.shown));
             }
         }
-        // the run sets the ranges; the limit only adds its peak torque (the curve is clipped)
-        let (mut x0, mut x1, mut y0, mut y1) = (rg.w_min * 1.3, rg.w_max * 1.3, rg.t_min, rg.t_max);
-        if let Some(q) = m.limit.first() {
-            y1 = y1.max(q[1]);
-            if m.kind == "dcm" || m.kind == "pmsm" {
-                y0 = y0.min(-q[1]);
-            }
+
+        let lim_col = theme::error(dark);
+        let ch_col = green_line(dark);
+        let load_col = load_line(dark);
+        let amb_col = amber_line(dark);
+
+        let do_reset = std::mem::take(&mut self.reset_ts);
+        let mut base = viewkit::plot(("motor_ts", case, mi, &u_rpm.shown, &u_trq.shown)).width(w).height(h);
+        if do_reset {
+            base = base.reset();
         }
-        if m.kind == "dcm" || (m.kind == "pmsm" && rg.w_min < -1e-3) {
-            x0 = x0.min(-x1);
-        }
-        for q in ch.iter() {
-            y1 = y1.max(q[1].min(3.0 * rg.t_max.max(1e-3)));
-            y0 = y0.min(q[1].max(3.0 * rg.t_min.min(-1e-3)));
-        }
-        let pad = |a: f32, b: f32| {
-            let d = (b - a).max(1e-6);
-            (a - 0.06 * d, b + 0.06 * d)
-        };
-        x0 = x0.min(0.0);
-        y0 = y0.min(0.0);
-        x1 = x1.max(1e-6);
-        y1 = y1.max(1e-6);
-        let (xa, xb) = pad(x0, x1);
-        let (ya, yb) = pad(y0, y1);
-        let sx = |w: f32| plot.left() + (w - xa) / (xb - xa) * plot.width();
-        let sy = |t: f32| plot.bottom() - (t - ya) / (yb - ya) * plot.height();
-        p.rect_filled(plot, 2.0, if dark { Color32::from_gray(20) } else { Color32::WHITE });
-        let clip = p.with_clip_rect(plot);
-        // grid and axes (speed in rpm)
-        let ticks = |lo: f32, hi: f32, n: usize| -> Vec<f32> {
-            let span = hi - lo;
-            let raw = span / n as f32;
-            let mag = 10f32.powf(raw.log10().floor());
-            let step = [1.0, 2.0, 5.0, 10.0].iter().map(|f| f * mag).find(|s| *s >= raw).unwrap_or(mag * 10.0);
-            let mut v = (lo / step).ceil() * step;
-            let mut out = vec![];
-            while v <= hi && out.len() < 40 {
-                out.push(v);
-                v += step;
-            }
-            out
-        };
-        let f10 = FontId::proportional(10.0);
-        for t in ticks(xa * rpm, xb * rpm, 6) {
-            let x = sx(t / rpm);
-            clip.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, wall.gamma_multiply(if t.abs() < 1e-6 { 0.7 } else { 0.18 })));
-            p.text(Pos2::new(x, plot.bottom() + 3.0), Align2::CENTER_TOP, fmt2(t as f64), f10.clone(), tc);
-        }
-        for t in ticks(ya, yb, 5) {
-            let y = sy(t);
-            clip.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, wall.gamma_multiply(if t.abs() < 1e-6 { 0.7 } else { 0.18 })));
-            p.text(Pos2::new(plot.left() - 4.0, y), Align2::RIGHT_CENTER, fmt2(t as f64), f10.clone(), tc);
-        }
-        p.text(Pos2::new(plot.center().x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, "speed [rpm]", FontId::proportional(11.0), tc);
-        p.text(rect.left_top() + Vec2::new(2.0, 4.0), Align2::LEFT_TOP, "torque–speed plane  (torque [N·m])", FontId::proportional(11.0), tc.gamma_multiply(0.8));
-        // limit region
-        if m.limit.len() >= 2 {
-            let up: Vec<Pos2> = m.limit.iter().map(|q| Pos2::new(sx(q[0]), sy(q[1]))).collect();
-            let sym = m.kind == "dcm" || m.kind == "pmsm";
-            let lim_col = Color32::from_rgb(235, 90, 85);
-            let z0 = sy(0.0);
-            let zx = sx(0.0);
-            // shaded interior (between the curve and the axis), one polygon per segment pair
-            for w in up.windows(2) {
-                let (a, b) = (w[0], w[1]);
-                clip.add(Shape::convex_polygon(vec![a, b, Pos2::new(b.x, z0), Pos2::new(a.x, z0)], lim_col.gamma_multiply(0.07), Stroke::NONE));
+        let resp = viewkit::with_legend(ui, base).show(ui, |pu| {
+            let mut hv = Hover::begin(pu, None);
+
+            // 1) Torque limit envelope
+            if m.limit.len() >= 2 {
+                let sym = m.kind == "dcm" || m.kind == "pmsm";
+                let up: Vec<[f64; 2]> = m.limit.iter().map(|q| [wx(q[0]), ty(q[1])]).collect();
+                let mut poly_pos: Vec<[f64; 2]> = up.clone();
+                if let (Some(last), Some(first)) = (up.last(), up.first()) {
+                    poly_pos.push([last[0], ty(0.0)]);
+                    poly_pos.push([first[0], ty(0.0)]);
+                }
+                pu.polygon(Polygon::new("", PlotPoints::from(poly_pos)).fill_color(lim_col.gamma_multiply(0.08)).stroke(Stroke::NONE).allow_hover(false));
                 if sym {
-                    let (a2, b2) = (Pos2::new(a.x, 2.0 * z0 - a.y), Pos2::new(b.x, 2.0 * z0 - b.y));
-                    clip.add(Shape::convex_polygon(vec![a2, b2, Pos2::new(b.x, z0), Pos2::new(a.x, z0)], lim_col.gamma_multiply(0.07), Stroke::NONE));
-                    let (na, nb) = (Pos2::new(2.0 * zx - a.x, a.y), Pos2::new(2.0 * zx - b.x, b.y));
-                    clip.add(Shape::convex_polygon(vec![nb, na, Pos2::new(na.x, z0), Pos2::new(nb.x, z0)], lim_col.gamma_multiply(0.05), Stroke::NONE));
-                    let (na2, nb2) = (Pos2::new(2.0 * zx - a.x, 2.0 * z0 - a.y), Pos2::new(2.0 * zx - b.x, 2.0 * z0 - b.y));
-                    clip.add(Shape::convex_polygon(vec![nb2, na2, Pos2::new(na2.x, z0), Pos2::new(nb2.x, z0)], lim_col.gamma_multiply(0.05), Stroke::NONE));
+                    let dn: Vec<[f64; 2]> = up.iter().map(|p| [p[0], -p[1]]).collect();
+                    let mut poly_dn = dn.clone();
+                    if let (Some(last), Some(first)) = (dn.last(), dn.first()) {
+                        poly_dn.push([last[0], ty(0.0)]);
+                        poly_dn.push([first[0], ty(0.0)]);
+                    }
+                    pu.polygon(Polygon::new("", PlotPoints::from(poly_dn)).fill_color(lim_col.gamma_multiply(0.08)).stroke(Stroke::NONE).allow_hover(false));
+                    pu.line(Line::new("", PlotPoints::from(dn)).color(lim_col).width(1.5).allow_hover(false));
+
+                    let neg_up: Vec<[f64; 2]> = up.iter().rev().map(|p| [-p[0], p[1]]).collect();
+                    let neg_dn: Vec<[f64; 2]> = up.iter().rev().map(|p| [-p[0], -p[1]]).collect();
+                    pu.line(Line::new("", PlotPoints::from(neg_up)).color(lim_col.gamma_multiply(0.65)).width(1.2).allow_hover(false));
+                    pu.line(Line::new("", PlotPoints::from(neg_dn)).color(lim_col.gamma_multiply(0.65)).width(1.2).allow_hover(false));
+                }
+                let lim_name = if m.limit_label.is_empty() { "torque limit".to_string() } else { m.limit_label.clone() };
+                hv.line(pu, lim_name, lim_col, 1.6, LineStyle::Solid, &u_trq.shown, up);
+            }
+
+            // 2) Steady-state IM characteristic
+            if ch.len() >= 2 {
+                let pts: Vec<[f64; 2]> = ch.iter().map(|q| [wx(q[0]), ty(q[1])]).collect();
+                hv.line(pu, "steady-state IM", ch_col, 1.8, LineStyle::Solid, &u_trq.shown, pts);
+            }
+
+            // 3) Efficiency bands along visited operating points (when power data exist)
+            if self.eff_bands {
+                let mut bands: [Vec<[f64; 2]>; 4] = Default::default();
+                for s in st {
+                    let pe = s.p_el as f64;
+                    let pm = s.p_mech as f64;
+                    let eta = if pe > 1e-6 && pm > 0.0 {
+                        Some((pm / pe).clamp(0.0, 1.0) * 100.0)
+                    } else if pm < -1e-6 && pe < 0.0 {
+                        Some(((-pe) / (-pm)).clamp(0.0, 1.0) * 100.0)
+                    } else {
+                        None
+                    };
+                    if let Some(e) = eta {
+                        let b = if e >= 90.0 { 0 } else if e >= 80.0 { 1 } else if e >= 60.0 { 2 } else { 3 };
+                        bands[b].push([wx(s.w), ty(s.te)]);
+                    }
+                }
+                let band_meta = [
+                    ("η ≥ 90%", theme::success(dark)),
+                    ("η 80–90%", theme::series_line(5, dark)),
+                    ("η 60–80%", theme::warn(dark)),
+                    ("η < 60%", theme::error(dark).gamma_multiply(0.8)),
+                ];
+                for ((name, col), pts) in band_meta.into_iter().zip(bands) {
+                    if !pts.is_empty() {
+                        pu.points(Points::new(name, PlotPoints::from(pts)).color(col).radius(2.6).filled(true).allow_hover(false));
+                    }
                 }
             }
-            clip.add(Shape::line(up.clone(), Stroke::new(1.6, lim_col)));
-            if sym {
-                clip.add(Shape::line(up.iter().map(|q| Pos2::new(q.x, 2.0 * z0 - q.y)).collect(), Stroke::new(1.6, lim_col)));
-                // mirrored to the negative speeds (4-quadrant envelope)
-                clip.add(Shape::line(up.iter().map(|q| Pos2::new(2.0 * zx - q.x, q.y)).collect(), Stroke::new(1.2, lim_col.gamma_multiply(0.7))));
-                clip.add(Shape::line(up.iter().map(|q| Pos2::new(2.0 * zx - q.x, 2.0 * z0 - q.y)).collect(), Stroke::new(1.2, lim_col.gamma_multiply(0.7))));
+
+            // 4) Load torque & electromagnetic torque trajectories
+            if self.trail {
+                let load_pts: Vec<[f64; 2]> = st.iter().map(|s| [wx(s.w), ty(s.tl)]).collect();
+                hv.line(pu, "load torque", load_col, 1.4, LineStyle::dashed_dense(), &u_trq.shown, load_pts);
+
+                let full_pts: Vec<[f64; 2]> = st.iter().map(|s| [wx(s.w), ty(s.te)]).collect();
+                hv.track(pu, "torque", amb_col, &u_trq.shown, &full_pts);
+                pu.line(Line::new("torque trajectory", PlotPoints::from(full_pts)).color(amb_col.gamma_multiply(0.45)).width(1.2));
+
+                let k0 = k.min(st.len().saturating_sub(1));
+                let start = k0.saturating_sub(60);
+                if k0 > start {
+                    let recent: Vec<[f64; 2]> = st[start..=k0].iter().map(|s| [wx(s.w), ty(s.te)]).collect();
+                    pu.line(Line::new("", PlotPoints::from(recent)).color(amb_col).width(2.4).allow_hover(false));
+                }
             }
-            p.text(plot.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, &m.limit_label, f10.clone(), lim_col);
+
+            // 5) Current operating point & current load torque
+            pu.points(Points::new("operating point", PlotPoints::from(vec![[wx(cur.w), ty(cur.te)]])).color(amb_col).radius(5.5).filled(true));
+            pu.points(Points::new("", PlotPoints::from(vec![[wx(cur.w), ty(cur.tl)]])).color(load_col).radius(3.8).filled(true).allow_hover(false));
+
+            hv
+        });
+
+        // Bottom-left compact "now" scrim readout + stacked limit/steady-state badges above it
+        // (avoids colliding with the top-right plot legend and top-left Y-axis unit chip).
+        let frame = *resp.transform.frame();
+        let painter = ui.painter_at(frame);
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let now_txt = format!(
+            "now: {}, {} (load {})",
+            fmt_unit(wx(cur.w), &u_rpm.shown),
+            fmt_unit(ty(cur.te), &u_trq.shown),
+            fmt_unit(ty(cur.tl), &u_trq.shown)
+        );
+        let now_g = painter.layout_no_wrap(now_txt, f_min.clone(), tc);
+        let now_r = Rect::from_min_size(
+            Pos2::new(frame.left() + 6.0, frame.bottom() - now_g.size().y - 10.0),
+            now_g.size() + Vec2::new(10.0, 4.0),
+        );
+        painter.rect_filled(now_r, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+        painter.rect_stroke(now_r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.galley(now_r.min + Vec2::new(5.0, 2.0), now_g, tc);
+
+        let mut badges: Vec<(String, Color32)> = vec![];
+        if !m.limit_label.is_empty() && m.limit.len() >= 2 {
+            badges.push((m.limit_label.clone(), theme::error(dark)));
         }
-        if ch.len() >= 2 {
-            let pts: Vec<Pos2> = ch.iter().map(|q| Pos2::new(sx(q[0]), sy(q[1]))).collect();
-            let ch_col = if dark { Color32::from_rgb(150, 220, 130) } else { Color32::from_rgb(35, 140, 60) };
-            clip.add(Shape::line(pts, Stroke::new(1.8, ch_col)));
-            p.text(plot.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, &ch_label, f10.clone(), ch_col);
+        if !ch_label.is_empty() {
+            badges.push((ch_label, green_text(dark)));
         }
-        // load torque (purple) and electromagnetic torque (orange) over the speed
-        let load_col = if dark { Color32::from_rgb(180, 120, 220) } else { Color32::from_rgb(135, 65, 175) };
-        let amber_txt = if dark { AMBER } else { Color32::from_rgb(185, 105, 10) };
-        let n = st.len();
-        if self.trail {
-            let load: Vec<Pos2> = st.iter().map(|s| Pos2::new(sx(s.w), sy(s.tl))).collect();
-            clip.add(Shape::line(load, Stroke::new(1.2, load_col.gamma_multiply(0.7))));
-            let full: Vec<Pos2> = st.iter().map(|s| Pos2::new(sx(s.w), sy(s.te))).collect();
-            clip.add(Shape::line(full, Stroke::new(1.0, AMBER.gamma_multiply(0.3))));
-            // up to the shown frame, brighter toward the present
-            let k0 = k.min(n - 1);
-            let m_seg = 60.min(k0);
-            for j in 0..m_seg {
-                let (a, b) = (k0 - m_seg + j, k0 - m_seg + j + 1);
-                let al = (j + 1) as f32 / m_seg as f32;
-                clip.line_segment([Pos2::new(sx(st[a].w), sy(st[a].te)), Pos2::new(sx(st[b].w), sy(st[b].te))], Stroke::new(2.4, AMBER.gamma_multiply(0.25 + 0.75 * al)));
+        if !badges.is_empty() {
+            let max_bw = badges
+                .iter()
+                .map(|(t, c)| painter.layout_no_wrap(t.clone(), f_min.clone(), *c).size().x)
+                .fold(0.0_f32, f32::max);
+            let ph = 6.0 + 14.0 * badges.len() as f32;
+            let pw = (max_bw + 12.0).min(frame.width() - 12.0);
+            let pill = Rect::from_min_size(Pos2::new(frame.left() + 6.0, (now_r.top() - ph - 4.0).max(frame.top() + 26.0)), Vec2::new(pw, ph));
+            painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+            painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+            for (i, (t, c)) in badges.iter().enumerate() {
+                painter.text(Pos2::new(pill.left() + 6.0, pill.top() + 3.0 + 14.0 * i as f32), Align2::LEFT_TOP, t, f_min.clone(), *c);
             }
         }
-        let pp = Pos2::new(sx(cur.w), sy(cur.te));
-        let ring_col = if dark { Color32::WHITE } else { Color32::from_rgb(28, 32, 40) };
-        clip.circle(pp, 6.0, AMBER, Stroke::new(1.5, ring_col));
-        clip.circle_filled(Pos2::new(sx(cur.w), sy(cur.tl)), 3.5, load_col);
-        // legend
-        let lg = [("operating point (torque)", amber_txt), ("load torque", load_col)];
-        for (i, (t, col)) in lg.iter().enumerate() {
-            let y = plot.top() + 4.0 + 13.0 * i as f32;
-            p.circle_filled(Pos2::new(plot.left() + 10.0, y + 6.0), 3.0, *col);
-            p.text(Pos2::new(plot.left() + 18.0, y), Align2::LEFT_TOP, *t, f10.clone(), *col);
-        }
-        p.text(Pos2::new(plot.left() + 6.0, plot.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("now: {} rpm, {} N·m (load {} N·m)", fmt2((cur.w * rpm) as f64), fmt2(cur.te as f64), fmt2(cur.tl as f64)), f10, tc);
+
+        resp.inner.paint(ui, &resp.transform, "speed", &u_rpm.shown);
+        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("speed", "rpm")), Some(("torque", "N·m")));
         let _ = rot;
-        Some((plot, xa, xb, ya, yb))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn duty_power(&self, p: &egui::Painter, rect: Rect, m: &MotorGeo, s: &MState, rg: &Ranges, tc: Color32, wall: Color32) {
+    fn duty_power(
+        &self,
+        p: &egui::Painter,
+        rect: Rect,
+        m: &MotorGeo,
+        s: &MState,
+        rg: &Ranges,
+        u_vol: &UnitSel,
+        u_pwr: &UnitSel,
+        u_tmp: &UnitSel,
+        tc: Color32,
+        weak: Color32,
+        wall: Color32,
+        dark: bool,
+    ) {
         let p = &p.with_clip_rect(rect);
-        let f10 = FontId::proportional(10.0);
-        p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, if m.n_legs > 0 { format!("inverter duty (V_dc {} V)", fmt2(s.vdc as f64)) } else { "inverter (open loop)".to_string() }, FontId::proportional(11.0), tc.gamma_multiply(0.8));
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let split_x = rect.left() + rect.width() * 0.48;
+
+        // Left column: inverter duty (clipped so header never bleeds into right column)
+        let left_clip = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(split_x - 4.0, rect.bottom())));
+        let duty_hdr = if m.n_legs > 0 {
+            if rect.width() < 260.0 {
+                format!("duty ({})", fmt_unit(u_vol.v(s.vdc as f64), &u_vol.shown))
+            } else {
+                format!("inverter duty ({})", fmt_unit(u_vol.v(s.vdc as f64), &u_vol.shown))
+            }
+        } else {
+            "open loop".to_string()
+        };
+        left_clip.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, duty_hdr, f_min.clone(), weak);
         let top = rect.top() + 24.0;
-        let h = rect.height() - 56.0;
-        let half = rect.width() * 0.46;
+        let bar_area_h = (rect.height() - 48.0).max(24.0);
+        let left_w = (split_x - rect.left() - 12.0).max(40.0);
         let nl = m.n_legs.min(3);
-        for j in 0..nl {
-            let bw = (half / 4.5).min(26.0);
-            let x = rect.left() + 14.0 + (bw + 10.0) * j as f32;
-            let bar = Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, h));
-            p.rect_filled(bar, 2.0, tc.gamma_multiply(0.08));
-            let d = s.duty[j].clamp(0.0, 1.0);
-            p.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - d * h), bar.right_bottom()), 2.0, PHASE[j]);
-            p.line_segment([Pos2::new(bar.left(), bar.bottom() - 0.5 * h), Pos2::new(bar.right(), bar.bottom() - 0.5 * h)], Stroke::new(1.0, wall.gamma_multiply(0.6)));
-            p.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, fmt2(d as f64).to_string(), f10.clone(), tc);
+        if nl > 0 {
+            let gap_x = 8.0;
+            let bw = ((left_w - gap_x * (nl as f32 + 1.0)) / nl as f32).clamp(14.0, 26.0);
+            for j in 0..nl {
+                let x = rect.left() + gap_x + (bw + gap_x) * j as f32;
+                let bar = Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, bar_area_h));
+                left_clip.rect_filled(bar, 2.0, tc.gamma_multiply(0.08));
+                let d = s.duty[j].clamp(0.0, 1.0);
+                left_clip.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - d * bar_area_h), bar.right_bottom()), 2.0, phase_col(j, dark));
+                left_clip.line_segment(
+                    [Pos2::new(bar.left(), bar.bottom() - 0.5 * bar_area_h), Pos2::new(bar.right(), bar.bottom() - 0.5 * bar_area_h)],
+                    Stroke::new(1.0, wall.gamma_multiply(0.6)),
+                );
+                left_clip.text(Pos2::new(bar.center().x, bar.bottom() + 2.0), Align2::CENTER_TOP, fmt2(d as f64), f_min.clone(), tc);
+            }
         }
-        // power balance bars: electrical in, copper loss, mechanical out
-        let px = rect.left() + rect.width() * 0.5;
-        p.text(Pos2::new(px + 6.0, rect.top() + 4.0), Align2::LEFT_TOP, "power balance", FontId::proportional(11.0), tc.gamma_multiply(0.8));
+
+        // Divider between left and right columns
+        p.line_segment([Pos2::new(split_x, rect.top() + 6.0), Pos2::new(split_x, rect.bottom() - 6.0)], Stroke::new(1.0, theme::border_subtle(dark)));
+
+        // Right column: power balance (clipped, bottom reserved for winding temperature)
+        let right_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(split_x + 2.0, rect.top()), rect.max));
+        let px = split_x + 6.0;
+        right_clip.text(Pos2::new(px, rect.top() + 4.0), Align2::LEFT_TOP, "power balance", f_min.clone(), weak);
         let pm = rg.p_max.max(1e-9);
-        let rows = [("electrical", s.p_el, VOLT), ("mechanical", s.p_mech, AMBER), ("copper loss", s.p_cu, Color32::from_rgb(235, 100, 85))];
-        let bw = rect.right() - px - 14.0;
+        let rows = [
+            ("elec", s.p_el, volt_line(dark)),
+            ("mech", s.p_mech, amber_line(dark)),
+            ("Cu loss", s.p_cu, theme::error(dark)),
+        ];
+        let temp_reserve = if s.temp.is_some() { 20.0 } else { 4.0 };
+        let avail_rows_h = (rect.height() - 26.0 - temp_reserve).max(66.0);
+        let row_pitch = (avail_rows_h / 3.0).clamp(22.0, 38.0);
+        let bar_h = (row_pitch - 15.0).clamp(6.0, 14.0);
+        let bw = (rect.right() - px - 8.0).max(32.0);
         for (i, (name, val, col)) in rows.iter().enumerate() {
-            let y = rect.top() + 28.0 + 38.0 * i as f32;
-            let zero = px + 6.0 + bw * 0.5;
-            p.rect_filled(Rect::from_min_size(Pos2::new(px + 6.0, y), Vec2::new(bw, 14.0)), 2.0, tc.gamma_multiply(0.08));
+            let y = rect.top() + 24.0 + row_pitch * i as f32;
+            let zero = px + bw * 0.5;
+            right_clip.rect_filled(Rect::from_min_size(Pos2::new(px, y), Vec2::new(bw, bar_h)), 2.0, tc.gamma_multiply(0.08));
             let x1 = zero + bw * 0.5 * (val / pm).clamp(-1.0, 1.0);
-            p.rect_filled(Rect::from_x_y_ranges(zero.min(x1)..=zero.max(x1), y..=y + 14.0), 2.0, *col);
-            p.text(Pos2::new(px + 6.0, y + 16.0), Align2::LEFT_TOP, format!("{name} {} W", fmt2(*val as f64)), f10.clone(), tc);
+            right_clip.rect_filled(Rect::from_x_y_ranges(zero.min(x1)..=zero.max(x1), y..=y + bar_h), 2.0, *col);
+            right_clip.text(
+                Pos2::new(px, y + bar_h + 1.0),
+                Align2::LEFT_TOP,
+                format!("{name} {}", fmt_unit(u_pwr.v(*val as f64), &u_pwr.shown)),
+                f_min.clone(),
+                tc,
+            );
         }
         if let Some(t) = s.temp {
-            p.text(Pos2::new(px + 6.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, format!("winding {} °C", fmt2(t as f64)), f10, tc);
+            right_clip.text(
+                Pos2::new(px, rect.bottom() - 4.0),
+                Align2::LEFT_BOTTOM,
+                format!("winding {}", fmt_unit(u_tmp.v(t as f64), &u_tmp.shown)),
+                f_min,
+                tc,
+            );
         }
     }
 }
@@ -994,7 +1314,7 @@ fn domain_matches_motor(d: &omp::mag::viz::MagDomainViz, m: &MotorGeo) -> bool {
 }
 
 /// Overlays iso-A_z magnetic flux lines from the matching 2D planar FE domain onto the motor cross-section.
-fn draw_fe_flux_overlay(p: &egui::Painter, rect: Rect, m: &MotorGeo, r: &CaseResult, k: usize) {
+fn draw_fe_flux_overlay(p: &egui::Painter, c: Pos2, rad: f32, m: &MotorGeo, r: &CaseResult, k: usize, dark: bool) {
     let Some(mag) = &r.mag else { return };
     let planar: Vec<_> = mag
         .domains
@@ -1047,12 +1367,10 @@ fn draw_fe_flux_overlay(p: &egui::Painter, rect: Rect, m: &MotorGeo, r: &CaseRes
     if r_max <= 1e-6 {
         return;
     }
-    let c = rect.center() + Vec2::new(0.0, 6.0);
-    let rad = 0.5 * rect.size().min_elem() - 16.0;
     let scale = rad / r_max;
     let n_levels = 10usize;
     let levels: Vec<f32> = (1..=n_levels).map(|i| alo + (i as f32) * (ahi - alo) / ((n_levels + 1) as f32)).collect();
-    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 225, 240, 170));
+    let stroke = Stroke::new(1.0, cyan_line(dark).gamma_multiply(0.75));
 
     for d in &planar {
         let Some(fr) = d.frames.get(k).or_else(|| d.frames.last()) else { continue };

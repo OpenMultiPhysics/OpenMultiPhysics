@@ -2,23 +2,16 @@
 //! circuit DC sweeps, refrigerant cycles, nozzle axial profiles, valvetrain kinematics, ...),
 //! grouped in one plot per (x quantity, x unit, y unit), cases overlaid, with logarithmic axes per plot.
 
-use eframe::egui::{self, Color32, RichText};
+use super::theme;
 use super::viewkit::{self, Hover, UnitSel};
+use eframe::egui::{self, RichText};
 use egui_plot::{LineStyle, Points};
 use omp::model::StudyKind;
 use omp::run::{CaseResult, Curve};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 
-const PAL: [Color32; 8] = [
-    Color32::from_rgb(86, 156, 236),
-    Color32::from_rgb(236, 128, 72),
-    Color32::from_rgb(110, 200, 110),
-    Color32::from_rgb(214, 100, 200),
-    Color32::from_rgb(230, 200, 70),
-    Color32::from_rgb(80, 200, 200),
-    Color32::from_rgb(210, 80, 90),
-    Color32::from_rgb(160, 160, 240),
-];
+type SnmResult = (f64, f64, [f64; 2], f64, [f64; 2]);
 
 #[derive(Default)]
 pub struct CurveView {
@@ -33,6 +26,8 @@ pub struct CurveView {
     pub butterfly: bool,
     pub snm_curve_a: Option<(String, String)>,
     pub snm_curve_b: Option<(String, String)>,
+    /// cached SNM calculation keyed by curve content fingerprint
+    snm_cache: Option<(u64, Option<SnmResult>)>,
 }
 
 /// Splits a DC-sweep family name `"Ids (Vgs=1.2 V)"` into `("Ids", Some("Vgs=1.2 V"))`.
@@ -180,6 +175,23 @@ fn compute_snm(c_a: &Curve, c_b: &Curve) -> Option<(f64, f64, [f64; 2], f64, [f6
     (snm > 0.0).then_some((snm, best_l, best_l_sq, best_r, best_r_sq))
 }
 
+fn snm_fingerprint(ca: &Curve, cb: &Curve) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in [ca, cb] {
+        c.comp.hash(&mut h);
+        c.name.hash(&mut h);
+        c.x.len().hash(&mut h);
+        c.y.len().hash(&mut h);
+        if let Some(&v) = c.x.first() { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.x.last() { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.x.get(c.x.len() / 2) { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.y.first() { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.y.last() { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.y.get(c.y.len() / 2) { v.to_bits().hash(&mut h); }
+    }
+    h.finish()
+}
+
 pub fn has_curves(results: &[CaseResult]) -> bool {
     results.iter().any(|r| !r.curves.is_empty())
 }
@@ -224,6 +236,7 @@ impl CurveView {
             .collect();
         self.snm_curve_a = v_curves.first().cloned();
         self.snm_curve_b = v_curves.get(1).cloned().or_else(|| self.snm_curve_a.clone());
+        self.snm_cache = None;
     }
 
     fn render_curve_groups(
@@ -339,13 +352,14 @@ impl CurveView {
                 self.sel.clear();
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter…"));
+        viewkit::search_box(ui, ui.scope_id().with("curve_filter"), &mut self.filter, "Filter curves…", None);
         let mut comps: Vec<&str> = vec![];
         for a in &all {
             if !comps.contains(&a.0) {
                 comps.push(a.0);
             }
         }
+        comps.sort_unstable();
         let mut nz: Vec<(&str, &str, &str)> = vec![];
         let mut zr: Vec<(&str, &str, &str)> = vec![];
         for &a in all.iter().filter(|a| hit(a)) {
@@ -436,6 +450,7 @@ impl CurveView {
         let ncases = case_on.iter().filter(|b| **b).count();
         let on = |c: &Curve| self.sel.contains(&key(c));
         let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
         let h = ((ui.available_height() - 40.0 * groups.len() as f32) / groups.len().max(1) as f32).max(170.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (xn, xu, unit) in &groups {
@@ -486,7 +501,7 @@ impl CurveView {
                                 })
                                 .collect();
                             let label = if ncases > 1 { format!("{}: {} — {}", c.comp, c.name, r.case_name) } else { format!("{}: {}", c.comp, c.name) };
-                            let col = if ncases > 1 { PAL[ci % PAL.len()] } else { PAL[idx % PAL.len()] };
+                            let col = if ncases > 1 { theme::series_line(ci, dark) } else { theme::series_line(idx, dark) };
                             if pts.len() == 1 {
                                 pu.points(Points::new(label, pts).radius(4.0).color(col));
                             } else {
@@ -557,7 +572,16 @@ impl CurveView {
         });
         let find = |k: &Option<(String, String)>| k.as_ref().and_then(|k| v_curves.iter().find(|c| key(c) == *k).copied());
         if let (Some(ca), Some(cb)) = (find(&self.snm_curve_a), find(&self.snm_curve_b)) {
-            let snm = compute_snm(ca, cb);
+            let dark = ui.visuals().dark_mode;
+            let fp = snm_fingerprint(ca, cb);
+            let snm = match self.snm_cache {
+                Some((k, res)) if k == fp => res,
+                _ => {
+                    let res = compute_snm(ca, cb);
+                    self.snm_cache = Some((fp, res));
+                    res
+                }
+            };
             if let Some((val, best_l, _, best_r, _)) = snm {
                 ui.label(
                     RichText::new(format!(
@@ -568,7 +592,7 @@ impl CurveView {
                         viewkit::fmt2(best_r * 1e3),
                     ))
                     .strong()
-                    .color(Color32::from_rgb(90, 210, 140)),
+                    .color(theme::success(dark)),
                 );
             }
             let vs = UnitSel::get(ui.ctx(), "V");
@@ -580,8 +604,8 @@ impl CurveView {
                 let mut hv = Hover::begin(pu, None);
                 let pts_a: Vec<[f64; 2]> = ca.x.iter().copied().zip(ca.y.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [vs.v(x), vs.v(y)]).collect();
                 let pts_b: Vec<[f64; 2]> = cb.y.iter().copied().zip(cb.x.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [vs.v(x), vs.v(y)]).collect();
-                hv.line(pu, format!("{}: {}", ca.comp, ca.name), PAL[0], 2.0, LineStyle::Solid, &vs.shown, pts_a);
-                hv.line(pu, format!("{}: {} (mirrored)", cb.comp, cb.name), PAL[1], 2.0, LineStyle::Solid, &vs.shown, pts_b);
+                hv.line(pu, format!("{}: {}", ca.comp, ca.name), theme::series_line(0, dark), 2.0, LineStyle::Solid, &vs.shown, pts_a);
+                hv.line(pu, format!("{}: {} (mirrored)", cb.comp, cb.name), theme::series_line(1, dark), 2.0, LineStyle::Solid, &vs.shown, pts_b);
                 if let Some((_, best_l, sq_l, best_r, sq_r)) = snm {
                     for (idx, (side, sq)) in [(best_l, sq_l), (best_r, sq_r)].into_iter().enumerate() {
                         if side <= 0.0 {
@@ -593,7 +617,7 @@ impl CurveView {
                         let poly = vec![[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s], [x0, y0]];
                         pu.line(
                             egui_plot::Line::new(if idx == 0 { "SNM square" } else { "" }, egui_plot::PlotPoints::from(poly))
-                                .color(Color32::from_rgb(90, 210, 140))
+                                .color(theme::success(dark))
                                 .style(LineStyle::dashed_dense())
                                 .width(1.6)
                                 .allow_hover(false),

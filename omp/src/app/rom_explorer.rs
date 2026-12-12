@@ -11,9 +11,11 @@
 //! so camera, colormaps and the GPU / software rasterizer match the other 3D result views.
 
 use super::detach;
+use super::icons;
+use super::numfield;
 use super::theme;
 use super::view3d::{self, DrawOpts, Field, View3D};
-use super::viewkit::{fmt2, fmt_unit};
+use super::viewkit::{self, fmt2, fmt_unit};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::schema::{Candidate, EvalStatus, OptimizationResult};
@@ -101,6 +103,22 @@ static PENDING_OPT: Mutex<Option<Arc<OptimizationResult>>> = Mutex::new(None);
 /// Active model (id and name; `None` on the home page) and its latest completed optimization
 /// result, synced by the main app loop. Each model has an explorer state of its own.
 static ACTIVE: Mutex<(Option<(u64, String)>, Option<Arc<OptimizationResult>>)> = Mutex::new((None, None));
+
+/// Action requested from the Design-Space Explorer for the active model.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum ExplorerAction {
+    ApplyCursorToModel { var_names: Vec<String>, params: Vec<f64> },
+    AddCursorAsCase { var_names: Vec<String>, params: Vec<f64> },
+}
+
+static PENDING_ACTION: Mutex<Option<ExplorerAction>> = Mutex::new(None);
+
+/// Takes a queued action triggered from the explorer window (apply cursor design or add as case).
+#[allow(dead_code)]
+pub fn take_action() -> Option<ExplorerAction> {
+    PENDING_ACTION.lock().ok().and_then(|mut p| p.take())
+}
 
 /// Hands a 3D field surrogate to the explorer (call [`set_open`] too when the window should appear).
 pub fn submit(s: Box<dyn FieldSurrogate + Send>) {
@@ -265,8 +283,8 @@ impl OptSurrogate {
             points3d: Vec::new(),
             overlay: String::new(),
         };
-        // Fit all objectives up to 6 on load so the live multi-KPI readout is immediate.
-        for k in 0..m.min(6) {
+        // Fit objectives immediately up to 8; any remaining objectives are lazy-fitted in update_opt.
+        for k in 0..m.min(8) {
             s.ensure_gp(k);
         }
         if !matches!(s.gps.first(), Some(Some(Ok(_))))
@@ -378,6 +396,9 @@ struct Explorer {
     predict_ms: f64,
     stats: (f64, f64, f64),
     error: Option<String>,
+    notice: Option<String>,
+    param_search: String,
+    last_dark: Option<bool>,
 }
 
 impl Explorer {
@@ -418,6 +439,9 @@ impl Explorer {
             predict_ms: 0.0,
             stats: (0.0, 0.0, 0.0),
             error: None,
+            notice: None,
+            param_search: String::new(),
+            last_dark: None,
         }
     }
 
@@ -509,11 +533,12 @@ impl Explorer {
 
     /// Evaluates the surrogate and rebuilds the vertex colors (only when a slider, the shown quantity or the
     /// range changed).
-    fn update(&mut self) {
+    fn update(&mut self, dark: bool) {
+        self.last_dark = Some(dark);
         match &self.source {
             Source::None => return,
             Source::Field(_) => self.update_field(),
-            Source::Opt(_) => self.update_opt(),
+            Source::Opt(_) => self.update_opt(dark),
         }
     }
 
@@ -561,7 +586,7 @@ impl Explorer {
         self.dirty = false;
     }
 
-    fn update_opt(&mut self) {
+    fn update_opt(&mut self, dark: bool) {
         let t0 = Instant::now();
         let Source::Opt(os) = &mut self.source else { return };
         let d = os.opt.var_names.len();
@@ -576,6 +601,12 @@ impl Explorer {
             os.y_var = 0;
         }
         os.ensure_gp(os.obj_idx);
+        // Lazy-fit all objectives so every KPI in the live readout is available (even > 6 objectives)
+        for k in 0..m {
+            if os.gps[k].is_none() {
+                os.ensure_gp(k);
+            }
+        }
         self.label = os.opt.obj_names.get(os.obj_idx).cloned().unwrap_or_else(|| "Objective".into());
         self.unit = os.opt.obj_units.get(os.obj_idx).cloned().unwrap_or_default();
 
@@ -699,26 +730,29 @@ impl Explorer {
             }
         }
 
-        // Build 3D axes, subtle base grid, and cursor drop-line
+        // Build 3D axes, subtle base grid, and cursor drop-line (theme-aware)
         os.lines3d.clear();
-        let grid_col = Color32::from_rgba_unmultiplied(140, 145, 155, 110);
+        let grid_col = theme::vp_grid_minor(dark);
         for k in 0..=4 {
             let t = k as f64 * 0.25;
             os.lines3d.push(([t, 0.0, 0.0], [t, 1.0, 0.0], grid_col));
             os.lines3d.push(([0.0, t, 0.0], [1.0, t, 0.0], grid_col));
         }
-        os.lines3d.push(([0.0, 0.0, 0.0], [1.04, 0.0, 0.0], Color32::from_rgb(225, 95, 85)));
-        os.lines3d.push(([0.0, 0.0, 0.0], [0.0, 1.04, 0.0], Color32::from_rgb(90, 200, 115)));
-        os.lines3d.push(([0.0, 0.0, 0.0], [0.0, 0.0, SURF_Z_SCALE + 0.04], Color32::from_rgb(90, 165, 240)));
+        os.lines3d.push(([0.0, 0.0, 0.0], [1.04, 0.0, 0.0], theme::vp_axis(0, dark)));
+        os.lines3d.push(([0.0, 0.0, 0.0], [0.0, 1.04, 0.0], theme::vp_axis(1, dark)));
+        os.lines3d.push(([0.0, 0.0, 0.0], [0.0, 0.0, SURF_Z_SCALE + 0.04], theme::vp_axis(2, dark)));
 
         let cx = q_cur[os.x_var];
         let cy = if d >= 2 { q_cur[os.y_var] } else { 0.5 };
         let (mu_cur, _) = gp.predict(&q_cur);
         let cz = if mu_cur.is_finite() { map_z(mu_cur) } else { 0.0 };
-        let cursor_col = Color32::from_rgb(55, 220, 255);
+        let cursor_col = theme::series_line(5, dark);
         os.lines3d.push(([cx, cy, 0.0], [cx, cy, cz], cursor_col));
 
         // Evaluated design points + current slider cursor
+        let best_col = theme::vp_select(dark);
+        let feas_col = if dark { Color32::from_gray(242) } else { Color32::from_gray(42) };
+        let infeas_col = theme::error(dark);
         os.points3d.clear();
         if os.show_points {
             for (ci, c) in os.opt.candidates.iter().enumerate() {
@@ -738,11 +772,11 @@ impl Explorer {
                 let pz = map_z(ov);
                 let is_best = os.opt.best_index == Some(ci);
                 let (col, rad) = if is_best {
-                    (Color32::from_rgb(255, 205, 50), 6.5)
+                    (best_col, 6.5)
                 } else if c.feasible {
-                    (Color32::from_rgb(245, 248, 252), 4.0)
+                    (feas_col, 4.0)
                 } else {
-                    (Color32::from_rgb(220, 100, 90), 3.2)
+                    (infeas_col, 3.2)
                 };
                 os.points3d.push(([px, py, pz], col, rad));
             }
@@ -873,35 +907,43 @@ impl Explorer {
                     if let Some(a) = active_opt {
                         let show_load = !matches!(self.source, Source::Opt(_)) || is_opt_stale;
                         if show_load {
-                            let lbl = if is_opt_stale { "Reload latest run" } else { "Load optimization run" };
+                            let lbl = if is_opt_stale { "Reload Latest Run" } else { "Load Optimization Run" };
                             if ui.small_button(lbl).clicked() {
                                 load_opt_req = Some(a.clone());
                             }
                         }
                     }
-                    if ui.small_button("Open ROM file…").on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom").clicked()
+                    if ui.small_button("Open ROM File…").on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom").clicked()
                         && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
                     {
                         match omp::rom::FieldRom::load(&path) {
-                            Ok(rom) => submit(Box::new(rom)),
-                            Err(e) => eprintln!("ROM explorer: {}: {e}", path.display()),
+                            Ok(rom) => {
+                                self.error = None;
+                                submit(Box::new(rom));
+                            }
+                            Err(e) => {
+                                self.error = Some(format!("Failed to open {}: {e}", path.display()));
+                            }
                         }
                     }
                     if let Source::Field(m) = &self.source {
                         let can_save = !self.is_demo;
-                        let resp = ui.add_enabled(can_save, egui::Button::new("Save ROM…").small()).on_hover_text("Write this field ROM as a .omprom file (reload it with 'Open ROM file…')").on_disabled_hover_text("The built-in demo surrogate cannot be saved");
+                        let resp = ui.add_enabled(can_save, egui::Button::new("Save ROM…").small()).on_hover_text("Write this field ROM as a .omprom file (reload it with 'Open ROM File…')").on_disabled_hover_text("The built-in demo surrogate cannot be saved");
                         if resp.clicked()
                             && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).set_file_name(format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_"))).save_file()
                         {
                             let path = if path.extension().is_none() { path.with_extension("omprom") } else { path };
-                            self.error = match m.save_rom(&path) {
-                                Some(Ok(())) => None,
-                                Some(Err(e)) => Some(format!("Save ROM: {e}")),
-                                None => Some("This surrogate cannot be saved as a ROM file".into()),
-                            };
+                            match m.save_rom(&path) {
+                                Some(Ok(())) => {
+                                    self.error = None;
+                                    self.notice = Some(format!("Saved ROM to {}", path.display()));
+                                }
+                                Some(Err(e)) => self.error = Some(format!("Save ROM: {e}")),
+                                None => self.error = Some("This surrogate cannot be saved as a ROM file".into()),
+                            }
                         }
                     }
-                    if !self.is_demo && ui.small_button("3D field demo").on_hover_text("Load the synthetic heated-block 3D field surrogate demo").clicked() {
+                    if !self.is_demo && ui.small_button("3D Field Demo").on_hover_text("Load the synthetic heated-block 3D field surrogate demo").clicked() {
                         load_demo_req = true;
                     }
                 });
@@ -935,7 +977,7 @@ impl Explorer {
 
             let d = os.opt.var_names.len();
             if d >= 2 {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("X:").small());
                     let prev_x = os.x_var;
                     egui::ComboBox::from_id_salt("rom_opt_x")
@@ -997,9 +1039,32 @@ impl Explorer {
             self.reset_range();
         }
 
-        // Design parameter sliders
-        ui.label(RichText::new("Design parameters").strong());
+        // Design parameter sliders with search filter
+        ui.label(RichText::new("Design Parameters").strong());
+        if self.params.len() > 3 {
+            let q = self.param_search.trim().to_ascii_lowercase();
+            let matched = if q.is_empty() {
+                self.params.len()
+            } else {
+                self.names.iter().filter(|n| n.to_ascii_lowercase().contains(&q)).count()
+            };
+            let badge = (!q.is_empty()).then(|| format!("{matched}/{}", self.params.len()));
+            viewkit::search_box(
+                ui,
+                ui.make_persistent_id("rom_param_search"),
+                &mut self.param_search,
+                "Filter parameters…",
+                badge.as_deref(),
+            );
+            ui.add_space(theme::SP_XS);
+        }
+        let pq = self.param_search.trim().to_ascii_lowercase();
+        let mut shown_params = 0usize;
         for i in 0..self.params.len() {
+            if !pq.is_empty() && !self.names[i].to_ascii_lowercase().contains(&pq) {
+                continue;
+            }
+            shown_params += 1;
             let (a, b) = self.bounds[i];
             let log = a > 0.0 && b / a > 100.0;
             let u = self.units.get(i).map(|s| s.as_str()).unwrap_or("");
@@ -1022,8 +1087,11 @@ impl Explorer {
             );
             moved |= r.changed();
         }
+        if shown_params == 0 && !pq.is_empty() {
+            ui.label(RichText::new("No matching parameters.").small().weak());
+        }
         ui.horizontal_wrapped(|ui| {
-            let reset_lbl = if matches!(self.source, Source::Opt(_)) { "Reset to best" } else { "Reset all" };
+            let reset_lbl = if matches!(self.source, Source::Opt(_)) { "Reset to Best" } else { "Reset All" };
             if ui.button(reset_lbl).clicked() {
                 self.params = self.defaults.clone();
                 moved = true;
@@ -1050,6 +1118,56 @@ impl Explorer {
                 moved = true;
             }
         });
+        if matches!(self.source, Source::Opt(_)) {
+            ui.add_space(theme::SP_XS);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(icons::button(icons::ui::CHECK, "Apply Cursor to Model"))
+                    .on_hover_text("Queue the current slider parameters to be applied to the model")
+                    .clicked()
+                {
+                    if let Ok(mut slot) = PENDING_ACTION.lock() {
+                        *slot = Some(ExplorerAction::ApplyCursorToModel {
+                            var_names: self.names.clone(),
+                            params: self.params.clone(),
+                        });
+                    }
+                    self.notice = Some("Queued cursor design for model apply".into());
+                }
+                if ui
+                    .add(icons::button(icons::ui::PLUS, "Add as Case"))
+                    .on_hover_text("Queue the current slider point as a new simulation case")
+                    .clicked()
+                {
+                    if let Ok(mut slot) = PENDING_ACTION.lock() {
+                        *slot = Some(ExplorerAction::AddCursorAsCase {
+                            var_names: self.names.clone(),
+                            params: self.params.clone(),
+                        });
+                    }
+                    self.notice = Some("Queued cursor design as new case".into());
+                }
+                if ui
+                    .add(icons::button(icons::ui::COPY, "Copy Params"))
+                    .on_hover_text("Copy cursor parameter values to the clipboard")
+                    .clicked()
+                {
+                    let txt = self
+                        .names
+                        .iter()
+                        .zip(&self.params)
+                        .enumerate()
+                        .map(|(i, (n, &v))| {
+                            let u = self.units.get(i).map(|s| s.as_str()).unwrap_or("");
+                            if u.is_empty() { format!("{n} = {}", fmt2(v)) } else { format!("{n} = {} {u}", fmt2(v)) }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.ctx().copy_text(txt);
+                    self.notice = Some("Copied cursor parameters to clipboard".into());
+                }
+            });
+        }
 
         // Live multi-KPI prediction readout in Optimization mode
         if let Source::Opt(os) = &self.source {
@@ -1132,17 +1250,20 @@ impl Explorer {
             });
         match self.range_mode {
             RangeMode::Running => {
-                if ui.small_button("Reset range").clicked() {
+                if ui.small_button("Reset Range").clicked() {
                     self.reset_range();
                 }
             }
             RangeMode::Fixed => {
                 let step = 0.01 * (self.fixed_range.1 - self.fixed_range.0).abs().max(1e-9);
-                ui.horizontal(|ui| {
-                    changed |= ui.add(egui::DragValue::new(&mut self.fixed_range.0).speed(step)).changed();
-                    ui.label("to");
-                    changed |= ui.add(egui::DragValue::new(&mut self.fixed_range.1).speed(step)).changed();
-                });
+                changed |= numfield::bounded_range_pair(
+                    ui,
+                    &mut self.fixed_range.0,
+                    &mut self.fixed_range.1,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    step,
+                );
             }
             RangeMode::PerFrame => {}
         }
@@ -1160,36 +1281,31 @@ impl Explorer {
             changed = true;
         }
         ui.checkbox(&mut self.view.ortho, "Orthographic");
-        if ui.button("Fit view").clicked() {
+        if ui.button("Fit View").clicked() {
             self.view.fitted = false;
         }
         ui.separator();
         if !matches!(self.source, Source::None) && self.error.is_none() {
-            let fmt4 = |v: f64| {
-                let a = v.abs();
-                if a == 0.0 {
-                    "0".to_string()
-                } else if (1e-3..1e4).contains(&a) {
-                    format!("{v:.4}")
-                } else {
-                    format!("{v:.3e}")
-                }
-            };
             let u = if self.unit.is_empty() { String::new() } else { format!(" {}", self.unit) };
-            ui.label(RichText::new(format!("{}: min {}, max {}, mean {}{u}", self.label, fmt4(self.stats.0), fmt4(self.stats.1), fmt4(self.stats.2))).small());
+            ui.label(RichText::new(format!("{}: min {}, max {}, mean {}{u}", self.label, fmt2(self.stats.0), fmt2(self.stats.1), fmt2(self.stats.2))).small());
             if let Some(s) = &self.std {
                 let m = s.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max);
-                ui.label(RichText::new(format!("max std. dev. {}{u}", fmt4(m))).small());
+                ui.label(RichText::new(format!("Max std. dev. {}{u}", fmt2(m))).small());
             }
-            let txt = format!("prediction {:.2} ms ({:.0} Hz possible)", self.predict_ms, 1e3 / self.predict_ms.max(1e-3));
+            let txt = format!("Prediction {} ms ({} Hz possible)", fmt2(self.predict_ms), fmt2(1e3 / self.predict_ms.max(1e-3)));
             if self.predict_ms > 16.7 {
-                ui.label(RichText::new(txt).small().color(Color32::from_rgb(230, 150, 60)));
+                ui.label(RichText::new(txt).small().color(theme::warn(dark)));
             } else {
                 ui.label(RichText::new(txt).small().weak());
             }
         }
+        if let Some(note) = &self.notice {
+            ui.add_space(theme::SP_XS);
+            viewkit::status_banner(ui, viewkit::Severity::Info, note);
+        }
         if let Some(e) = &self.error {
-            ui.colored_label(theme::error(dark), e);
+            ui.add_space(theme::SP_XS);
+            viewkit::status_banner(ui, viewkit::Severity::Error, e);
         }
         if moved || changed {
             self.dirty = true;
@@ -1199,7 +1315,7 @@ impl Explorer {
     fn show_empty(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>) {
         let dark = ui.visuals().dark_mode;
         ui.add_space(16.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("rom_explorer_empty_scroll").show(ui, |ui| {
             egui::Frame::NONE
                 .fill(theme::card_fill(dark, false))
                 .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
@@ -1260,7 +1376,7 @@ impl Explorer {
                     });
                     if let Some(e) = &self.error {
                         ui.add_space(8.0);
-                        ui.colored_label(theme::error(dark), e);
+                        viewkit::status_banner(ui, viewkit::Severity::Error, e);
                     }
                 });
         });
@@ -1291,8 +1407,12 @@ impl Explorer {
             self.show_empty(ui, active_opt.as_ref());
             return;
         }
+        let dark = ui.visuals().dark_mode;
+        if self.last_dark != Some(dark) {
+            self.dirty = true;
+        }
         if self.dirty {
-            self.update();
+            self.update(dark);
         }
         egui::Panel::left("rom_explorer_controls")
             .default_size(290.0)
@@ -1308,7 +1428,7 @@ impl Explorer {
         // Recompute immediately when controls() moved a slider, changed axes/objective, or switched
         // source so the 3D surface updates on this same frame with no blank frame or 1-frame lag.
         if self.dirty {
-            self.update();
+            self.update(dark);
             ui.ctx().request_repaint();
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {

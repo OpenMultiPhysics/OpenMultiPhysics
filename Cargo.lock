@@ -4791,7 +4791,7 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "lbm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -5085,7 +5085,7 @@ dependencies = [
 
 [[package]]
 name = "mpm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -5917,7 +5917,7 @@ dependencies = [
 
 [[package]]
 name = "omp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -5959,7 +5959,7 @@ dependencies = [
 
 [[package]]
 name = "omp-cad"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "flate2",
  "roxmltree",
@@ -5969,7 +5969,7 @@ dependencies = [
 
 [[package]]
 name = "omp-fmu"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "omp",
 ]
@@ -6928,7 +6928,7 @@ dependencies = [
 
 [[package]]
 name = "pyomp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "omp",
  "pyo3",
@@ -10290,7 +10290,7 @@ dependencies = [
 
 [[package]]
 name = "vbd"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "cubecl",

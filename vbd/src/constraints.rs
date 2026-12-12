@@ -153,6 +153,10 @@ pub struct VbdProblem {
     pub lam_nh: f64,
     /// Contact half-thickness margin [m].
     pub contact_margin: f64,
+    /// Material/mass floor for rigid/floor/self penalty stiffness [N/m].
+    pub k_pen_base: f64,
+    /// Material/mass ceiling scale for penalty stiffness [N/m].
+    pub k_pen_max: f64,
     /// Vertex-to-edge CSR: entries pack `(edge_id << 1) | slot`.
     pub v_edge_off: Vec<u32>,
     pub v_edge_list: Vec<u32>,
@@ -225,7 +229,9 @@ impl VbdProblem {
                 let lx = cfg.dims[0].abs().max(1e-4);
                 let ly = cfg.dims[1].abs().max(1e-4);
                 let th = cfg.dims[2].abs().max(1e-4);
-                contact_margin = 0.0;
+                let char_len = (lx / nx as f64).min(ly / ny as f64).max(1e-4);
+                contact_margin =
+                    (0.5 * th.max(cfg.contact_thickness.abs())).clamp(1e-4, 0.25 * char_len);
 
                 let nv = (nx + 1) * (ny + 1);
                 rest_pos.resize(nv, [0.0; 3]);
@@ -525,6 +531,20 @@ impl VbdProblem {
         contact_margin: f64,
     ) -> Self {
         let nv = rest_pos.len();
+        let char_len = match config.kind {
+            BodyKind::Cloth => (config.dims[0].abs() / config.nx.max(1) as f64)
+                .min(config.dims[1].abs() / config.ny.max(1) as f64),
+            BodyKind::SoftTet => (config.dims[0].abs() / config.nx.max(1) as f64)
+                .min(config.dims[1].abs() / config.ny.max(1) as f64)
+                .min(config.dims[2].abs() / config.nz.max(1) as f64),
+            BodyKind::CableRod => config.dims[0].abs() / config.nx.max(2) as f64,
+        }
+        .max(1e-4);
+        let total_mass = masses.iter().sum::<f64>();
+        let k_pen_base =
+            (total_mass * 2.0e3 / (nv.max(1) as f64)).max(config.young * char_len * 0.05);
+        let k_pen_max = k_pen_base * 1.0e3;
+
         let (v_edge_off, v_edge_list) = build_csr(nv, edges.iter().map(|e| [e.a, e.b]), 1);
         let (v_bend_off, v_bend_list) =
             build_csr(nv, bends.iter().map(|b| [b.v0, b.v1, b.v2, b.v3]), 2);
@@ -546,6 +566,8 @@ impl VbdProblem {
             mu,
             lam_nh,
             contact_margin,
+            k_pen_base,
+            k_pen_max,
             v_edge_off,
             v_edge_list,
             v_bend_off,
@@ -798,11 +820,11 @@ pub fn m3_m_mt(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// Solves symmetric positive definite $3\times 3$ system `H * dx = f` via modified `LDLT` with
-/// diagonal floor clamping (`1e-12 * max(1, tr(H)/3)`).
+/// diagonal floor clamping (`1e-9 * max(1e-12, tr(H)/3)`).
 #[inline]
 pub fn solve_3x3_ldlt(h: [[f64; 3]; 3], f: [f64; 3]) -> [f64; 3] {
     let tr = (h[0][0] + h[1][1] + h[2][2]) / 3.0;
-    let eps = 1.0e-12 * tr.max(1.0);
+    let eps = 1.0e-9 * tr.max(1.0e-12);
     let d0 = h[0][0].max(eps);
     let l10 = h[0][1] / d0;
     let l20 = h[0][2] / d0;
@@ -1054,12 +1076,25 @@ pub fn eval_collider_sdf(x: [f64; 3], col: &Collider) -> (f64, [f64; 3]) {
             let (phi, n_loc) = if max_q > 0.0 {
                 let qp = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
                 let d = vnorm(qp);
-                let nl = [
-                    xl[0].signum() * qp[0] / d,
-                    xl[1].signum() * qp[1] / d,
-                    xl[2].signum() * qp[2] / d,
-                ];
-                (d, nl)
+                if d > 1e-12 {
+                    let nl = [
+                        xl[0].signum() * qp[0] / d,
+                        xl[1].signum() * qp[1] / d,
+                        xl[2].signum() * qp[2] / d,
+                    ];
+                    (d, nl)
+                } else {
+                    let mut axis = 0;
+                    if q[1] > q[axis] {
+                        axis = 1;
+                    }
+                    if q[2] > q[axis] {
+                        axis = 2;
+                    }
+                    let mut nl = [0.0; 3];
+                    nl[axis] = if xl[axis] >= 0.0 { 1.0 } else { -1.0 };
+                    (max_q, nl)
+                }
             } else {
                 let mut axis = 0;
                 if q[1] > q[axis] {
@@ -1221,7 +1256,18 @@ impl SelfContactList {
     /// Packs `v_off`, `v_list`, and pair descriptors `[v0, v1, v2, v3, sc_mult]` into a single
     /// contiguous `u32` buffer for GPU kernels, returning `(buf, off_sc_list, off_sc_pairs)`.
     pub fn pack_gpu_u32(&self) -> (Vec<u32>, u32, u32) {
-        let mut out = Vec::with_capacity(self.v_off.len() + self.v_list.len().max(1) + self.pairs.len().max(1) * 5);
+        let mut out = Vec::new();
+        let (off_sc_list, off_sc_pairs) = self.pack_gpu_u32_into(&mut out);
+        (out, off_sc_list, off_sc_pairs)
+    }
+
+    /// Packs `v_off`, `v_list`, and pair descriptors into a reusable `u32` buffer `out`.
+    pub fn pack_gpu_u32_into(&self, out: &mut Vec<u32>) -> (u32, u32) {
+        out.clear();
+        let need = self.v_off.len() + self.v_list.len().max(1) + self.pairs.len().max(1) * 5;
+        if out.capacity() < need {
+            out.reserve(need - out.capacity());
+        }
         out.extend_from_slice(&self.v_off);
         let off_sc_list = out.len() as u32;
         if self.v_list.is_empty() {
@@ -1244,8 +1290,23 @@ impl SelfContactList {
                 }
             }
         }
-        (out, off_sc_list, off_sc_pairs)
+        (off_sc_list, off_sc_pairs)
     }
+}
+
+/// Persistent reusable scratch buffers for zero-allocation spatial-hash self-collision broadphase.
+#[derive(Clone, Debug, Default)]
+pub struct SelfContactScratch {
+    cell_entries: Vec<(u32, u32)>,
+    seg_bounds: Vec<([i32; 3], [i32; 3])>,
+    v_cells: Vec<[i32; 3]>,
+    counts: Vec<u32>,
+    off: Vec<u32>,
+    cursor: Vec<u32>,
+    bucket_items: Vec<u32>,
+    cand: Vec<(u32, u32)>,
+    v_counts: Vec<u32>,
+    v_cursor: Vec<u32>,
 }
 
 /// Deterministic 3D spatial hash cell key (Teschner et al. 2003 prime XOR hash).
@@ -1258,38 +1319,63 @@ pub fn spatial_hash_cell(ix: i32, iy: i32, iz: i32, mask: u32) -> usize {
 }
 
 /// Runs deterministic 3D spatial-hash grid broadphase (`cell_size = 2 * contact_thickness`)
-/// and topological exclusion (graph distance <= 2 along mesh/rod edges), collecting all
-/// candidate self-collision pairs within `d_detect = 2.0 * contact_thickness`.
+/// and topological exclusion, collecting all candidate self-collision pairs within
+/// `d_detect = 2.0 * contact_thickness`.
 pub fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactList {
+    let mut scratch = SelfContactScratch::default();
+    let mut out = SelfContactList::default();
+    let d_hat = problem.config.contact_thickness.max(1e-4);
+    build_self_contacts_into(problem, pos, 2.0 * d_hat, &mut scratch, &mut out);
+    out
+}
+
+/// Zero-allocation spatial-hash self-collision broadphase with configurable detection radius
+/// `d_detect_min` (clamped at least `2 * contact_thickness`, with `cell_size = d_detect`).
+pub fn build_self_contacts_into(
+    problem: &VbdProblem,
+    pos: &[[f64; 3]],
+    d_detect_min: f64,
+    scratch: &mut SelfContactScratch,
+    out: &mut SelfContactList,
+) {
     let nv = problem.num_verts();
+    out.pairs.clear();
+    out.v_list.clear();
     if !problem.config.self_collision || nv < 2 {
-        return SelfContactList::empty(nv);
+        out.v_off.resize(nv + 1, 0);
+        out.v_off.fill(0);
+        return;
     }
 
     let d_hat = problem.config.contact_thickness.max(1e-4);
-    let cell_size = 2.0 * d_hat;
+    let d_detect = d_detect_min.max(2.0 * d_hat);
+    let cell_size = d_detect;
     let inv_cell = 1.0 / cell_size;
-    let d_detect = 2.0 * d_hat;
     let d_detect2 = d_detect * d_detect;
     let rest_clear = 1.05 * d_hat;
-
-    let mut pairs: Vec<SelfContactPair> = Vec::new();
 
     if problem.config.kind == BodyKind::CableRod && !problem.edges.is_empty() {
         // Rod segment-to-segment broadphase via deterministic 3D spatial hash.
         let ne = problem.edges.len();
-        let table_size = (4 * ne).next_power_of_two().max(64);
+        let table_size = (4 * ne).next_power_of_two().max(256);
         let mask = (table_size - 1) as u32;
 
-        // Collect (bucket, seg_id) entries for every cell overlapped by each segment's AABB
+        // Collect (bucket, seg_id) entries for every cell overlapped by each segment
         // inflated by 0.5 * d_detect (so any two segments within d_detect share >= 1 cell).
         let pad = 0.5 * d_detect;
-        let mut cell_entries: Vec<(u32, u32)> = Vec::with_capacity(ne * 4);
-        let mut seg_bounds: Vec<([i32; 3], [i32; 3])> = Vec::with_capacity(ne);
+        scratch.cell_entries.clear();
+        scratch.seg_bounds.clear();
+        if scratch.seg_bounds.capacity() < ne {
+            scratch.seg_bounds.reserve(ne - scratch.seg_bounds.capacity());
+        }
 
         for (eid, e) in problem.edges.iter().enumerate() {
             let xa = pos[e.a as usize];
             let xb = pos[e.b as usize];
+            if !xa.iter().chain(xb.iter()).all(|v| v.is_finite()) {
+                scratch.seg_bounds.push(([0; 3], [-1; 3]));
+                continue;
+            }
             let lo = [
                 ((xa[0].min(xb[0]) - pad) * inv_cell).floor() as i32,
                 ((xa[1].min(xb[1]) - pad) * inv_cell).floor() as i32,
@@ -1300,58 +1386,107 @@ pub fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContac
                 ((xa[1].max(xb[1]) + pad) * inv_cell).floor() as i32,
                 ((xa[2].max(xb[2]) + pad) * inv_cell).floor() as i32,
             ];
-            // Bound span per axis to prevent degenerate stretched segment explosion.
-            let hi_clamped = [
-                hi[0].min(lo[0] + 16),
-                hi[1].min(lo[1] + 16),
-                hi[2].min(lo[2] + 16),
-            ];
-            seg_bounds.push((lo, hi_clamped));
-            for iz in lo[2]..=hi_clamped[2] {
-                for iy in lo[1]..=hi_clamped[1] {
-                    for ix in lo[0]..=hi_clamped[0] {
-                        let b = spatial_hash_cell(ix, iy, iz, mask) as u32;
-                        cell_entries.push((b, eid as u32));
+            scratch.seg_bounds.push((lo, hi));
+
+            let span_x = (hi[0] as i64 - lo[0] as i64 + 1).max(1);
+            let span_y = (hi[1] as i64 - lo[1] as i64 + 1).max(1);
+            let span_z = (hi[2] as i64 - lo[2] as i64 + 1).max(1);
+            let aabb_cells = span_x.saturating_mul(span_y).saturating_mul(span_z);
+            if aabb_cells <= 64 {
+                for iz in lo[2]..=hi[2] {
+                    for iy in lo[1]..=hi[1] {
+                        for ix in lo[0]..=hi[0] {
+                            let b = spatial_hash_cell(ix, iy, iz, mask) as u32;
+                            scratch.cell_entries.push((b, eid as u32));
+                        }
                     }
+                }
+            } else {
+                // For long segments, march along the segment at <= 0.5*cell_size spacing instead
+                // of rasterizing the full 3D AABB volume or truncating at 16 cells.
+                let seg_d = vsub(xb, xa);
+                let seg_len = vnorm(seg_d);
+                let n_steps = ((seg_len * 2.0 * inv_cell).ceil() as usize).clamp(1, 2048);
+                let pad_step = (pad + 0.5 * (seg_len / (n_steps as f64))).min(4.0 * cell_size);
+                let mut has_prev = false;
+                let mut p_lo = [0i32; 3];
+                let mut p_hi = [-1i32; 3];
+                for k in 0..=n_steps {
+                    let t = (k as f64) / (n_steps as f64);
+                    let p = vadd(xa, vscale(seg_d, t));
+                    let slo = [
+                        ((p[0] - pad_step) * inv_cell).floor() as i32,
+                        ((p[1] - pad_step) * inv_cell).floor() as i32,
+                        ((p[2] - pad_step) * inv_cell).floor() as i32,
+                    ];
+                    let shi = [
+                        ((p[0] + pad_step) * inv_cell).floor() as i32,
+                        ((p[1] + pad_step) * inv_cell).floor() as i32,
+                        ((p[2] + pad_step) * inv_cell).floor() as i32,
+                    ];
+                    for iz in slo[2]..=shi[2] {
+                        for iy in slo[1]..=shi[1] {
+                            for ix in slo[0]..=shi[0] {
+                                if has_prev
+                                    && ix >= p_lo[0]
+                                    && ix <= p_hi[0]
+                                    && iy >= p_lo[1]
+                                    && iy <= p_hi[1]
+                                    && iz >= p_lo[2]
+                                    && iz <= p_hi[2]
+                                {
+                                    continue;
+                                }
+                                let b = spatial_hash_cell(ix, iy, iz, mask) as u32;
+                                scratch.cell_entries.push((b, eid as u32));
+                            }
+                        }
+                    }
+                    p_lo = slo;
+                    p_hi = shi;
+                    has_prev = true;
                 }
             }
         }
 
         // Deterministic CSR bucket table via counting sort.
-        let mut counts = vec![0u32; table_size];
-        for &(b, _) in &cell_entries {
-            counts[b as usize] += 1;
+        scratch.counts.clear();
+        scratch.counts.resize(table_size, 0);
+        for &(b, _) in &scratch.cell_entries {
+            scratch.counts[b as usize] += 1;
         }
-        let mut off = vec![0u32; table_size + 1];
+        scratch.off.clear();
+        scratch.off.resize(table_size + 1, 0);
         for i in 0..table_size {
-            off[i + 1] = off[i] + counts[i];
+            scratch.off[i + 1] = scratch.off[i] + scratch.counts[i];
         }
-        let mut cursor = off[..table_size].to_vec();
-        let mut bucket_segs = vec![0u32; cell_entries.len()];
-        for &(b, eid) in &cell_entries {
-            let p = cursor[b as usize] as usize;
-            bucket_segs[p] = eid;
-            cursor[b as usize] += 1;
+        scratch.cursor.clear();
+        scratch.cursor.extend_from_slice(&scratch.off[..table_size]);
+        scratch.bucket_items.resize(scratch.cell_entries.len(), 0);
+        for &(b, eid) in &scratch.cell_entries {
+            let p = scratch.cursor[b as usize] as usize;
+            scratch.bucket_items[p] = eid;
+            scratch.cursor[b as usize] += 1;
         }
 
-        let mut cand: Vec<(u32, u32)> = Vec::new();
+        scratch.cand.clear();
         for b in 0..table_size {
-            let s0 = off[b] as usize;
-            let s1 = off[b + 1] as usize;
+            let s0 = scratch.off[b] as usize;
+            let s1 = scratch.off[b + 1] as usize;
             if s1 - s0 < 2 {
                 continue;
             }
             for idx1 in s0..s1 {
-                let e1 = bucket_segs[idx1];
+                let e1 = scratch.bucket_items[idx1];
                 for idx2 in (idx1 + 1)..s1 {
-                    let e2 = bucket_segs[idx2];
+                    let e2 = scratch.bucket_items[idx2];
                     if e1 == e2 {
                         continue;
                     }
                     let (lo_e, hi_e) = if e1 < e2 { (e1, e2) } else { (e2, e1) };
                     // Quick cell-AABB overlap test before narrowphase (filters hash collisions).
-                    let (a_lo, a_hi) = seg_bounds[lo_e as usize];
-                    let (b_lo, b_hi) = seg_bounds[hi_e as usize];
+                    let (a_lo, a_hi) = scratch.seg_bounds[lo_e as usize];
+                    let (b_lo, b_hi) = scratch.seg_bounds[hi_e as usize];
                     if a_hi[0] < b_lo[0]
                         || b_hi[0] < a_lo[0]
                         || a_hi[1] < b_lo[1]
@@ -1361,37 +1496,18 @@ pub fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContac
                     {
                         continue;
                     }
-                    cand.push((lo_e, hi_e));
+                    scratch.cand.push((lo_e, hi_e));
                 }
             }
         }
-        cand.sort_unstable();
-        cand.dedup();
+        scratch.cand.sort_unstable();
+        scratch.cand.dedup();
 
-        for (e1, e2) in cand {
+        for &(e1, e2) in &scratch.cand {
             let s1 = &problem.edges[e1 as usize];
             let s2 = &problem.edges[e2 as usize];
-            // Skip segments within segment graph distance 2 (sharing a vertex or separated by 1 edge)
-            // so adjacent rod segments never falsely self-collide.
-            if problem.within_1hop(s1.a, s2.a)
-                || problem.within_1hop(s1.a, s2.b)
-                || problem.within_1hop(s1.b, s2.a)
-                || problem.within_1hop(s1.b, s2.b)
-            {
-                continue;
-            }
-            // Also guarantee rest geometry never self-collides even for very fine discretizations.
-            let d_rest = seg_seg_distance(
-                problem.rest_pos[s1.a as usize],
-                problem.rest_pos[s1.b as usize],
-                problem.rest_pos[s2.a as usize],
-                problem.rest_pos[s2.b as usize],
-            );
-            let endpoints_2hop = problem.within_2hop(s1.a, s2.a)
-                || problem.within_2hop(s1.a, s2.b)
-                || problem.within_2hop(s1.b, s2.a)
-                || problem.within_2hop(s1.b, s2.b);
-            if endpoints_2hop && d_rest < rest_clear {
+            // Exclude only directly adjacent segments sharing an endpoint vertex.
+            if s1.a == s2.a || s1.a == s2.b || s1.b == s2.a || s1.b == s2.b {
                 continue;
             }
             let dist = seg_seg_distance(
@@ -1400,37 +1516,58 @@ pub fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContac
                 pos[s2.a as usize],
                 pos[s2.b as usize],
             );
-            if dist < d_detect {
-                let vs = [s1.a, s1.b, s2.a, s2.b];
-                let cols = [
-                    problem.coloring.colors[vs[0] as usize],
-                    problem.coloring.colors[vs[1] as usize],
-                    problem.coloring.colors[vs[2] as usize],
-                    problem.coloring.colors[vs[3] as usize],
-                ];
-                let mut sc_mult_packed = 0u32;
-                for slot in 0..4 {
-                    let mut cnt = 0u32;
-                    for &c in &cols {
-                        if c == cols[slot] {
-                            cnt += 1;
-                        }
-                    }
-                    sc_mult_packed |= (cnt.clamp(1, 4)) << (slot * 4);
-                }
-                pairs.push(SelfContactPair::SegSeg {
-                    v: vs,
-                    sc_mult_packed,
-                });
+            if dist >= d_detect {
+                continue;
             }
+            // Guarantee rest geometry never self-collides even for very fine discretizations.
+            let endpoints_2hop = problem.within_2hop(s1.a, s2.a)
+                || problem.within_2hop(s1.a, s2.b)
+                || problem.within_2hop(s1.b, s2.a)
+                || problem.within_2hop(s1.b, s2.b);
+            if endpoints_2hop {
+                let d_rest = seg_seg_distance(
+                    problem.rest_pos[s1.a as usize],
+                    problem.rest_pos[s1.b as usize],
+                    problem.rest_pos[s2.a as usize],
+                    problem.rest_pos[s2.b as usize],
+                );
+                if d_rest < rest_clear {
+                    continue;
+                }
+            }
+            let vs = [s1.a, s1.b, s2.a, s2.b];
+            let cols = [
+                problem.coloring.colors[vs[0] as usize],
+                problem.coloring.colors[vs[1] as usize],
+                problem.coloring.colors[vs[2] as usize],
+                problem.coloring.colors[vs[3] as usize],
+            ];
+            let mut sc_mult_packed = 0u32;
+            for slot in 0..4 {
+                let mut cnt = 0u32;
+                for &c in &cols {
+                    if c == cols[slot] {
+                        cnt += 1;
+                    }
+                }
+                sc_mult_packed |= (cnt.clamp(1, 4)) << (slot * 4);
+            }
+            out.pairs.push(SelfContactPair::SegSeg {
+                v: vs,
+                sc_mult_packed,
+            });
         }
     } else {
-        // Vertex-vertex broadphase via deterministic 3D spatial hash (`cell_size = 2 * d_hat`).
+        // Vertex-vertex broadphase via deterministic 3D spatial hash (`cell_size = d_detect`).
         let table_size = (4 * nv).next_power_of_two().max(64);
         let mask = (table_size - 1) as u32;
 
-        let mut v_cells: Vec<[i32; 3]> = Vec::with_capacity(nv);
-        let mut counts = vec![0u32; table_size];
+        scratch.v_cells.clear();
+        if scratch.v_cells.capacity() < nv {
+            scratch.v_cells.reserve(nv - scratch.v_cells.capacity());
+        }
+        scratch.counts.clear();
+        scratch.counts.resize(table_size, 0);
         for p in pos {
             let c = [
                 (p[0] * inv_cell).floor() as i32,
@@ -1438,119 +1575,117 @@ pub fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContac
                 (p[2] * inv_cell).floor() as i32,
             ];
             let b = spatial_hash_cell(c[0], c[1], c[2], mask);
-            counts[b] += 1;
-            v_cells.push(c);
+            scratch.counts[b] += 1;
+            scratch.v_cells.push(c);
         }
-        let mut off = vec![0u32; table_size + 1];
+        scratch.off.clear();
+        scratch.off.resize(table_size + 1, 0);
         for i in 0..table_size {
-            off[i + 1] = off[i] + counts[i];
+            scratch.off[i + 1] = scratch.off[i] + scratch.counts[i];
         }
-        let mut cursor = off[..table_size].to_vec();
-        let mut bucket_verts = vec![0u32; nv];
-        for (vi, c) in v_cells.iter().enumerate() {
+        scratch.cursor.clear();
+        scratch.cursor.extend_from_slice(&scratch.off[..table_size]);
+        scratch.bucket_items.resize(nv, 0);
+        for (vi, c) in scratch.v_cells.iter().enumerate() {
             let b = spatial_hash_cell(c[0], c[1], c[2], mask);
-            let p = cursor[b] as usize;
-            bucket_verts[p] = vi as u32;
-            cursor[b] += 1;
+            let p = scratch.cursor[b] as usize;
+            scratch.bucket_items[p] = vi as u32;
+            scratch.cursor[b] += 1;
         }
 
-        let mut cand: Vec<(u32, u32)> = Vec::new();
+        scratch.cand.clear();
         for i in 0..nv {
-            let ci = v_cells[i];
+            let ci = scratch.v_cells[i];
             let xi = pos[i];
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         let b = spatial_hash_cell(ci[0] + dx, ci[1] + dy, ci[2] + dz, mask);
-                        let s0 = off[b] as usize;
-                        let s1 = off[b + 1] as usize;
-                        for &j_u32 in &bucket_verts[s0..s1] {
+                        let s0 = scratch.off[b] as usize;
+                        let s1 = scratch.off[b + 1] as usize;
+                        for &j_u32 in &scratch.bucket_items[s0..s1] {
                             let j = j_u32 as usize;
                             if j <= i {
                                 continue;
                             }
                             // Filter hash collisions using exact integer cell difference.
-                            let cj = v_cells[j];
+                            let cj = scratch.v_cells[j];
                             if (cj[0] - ci[0]).abs() > 1
                                 || (cj[1] - ci[1]).abs() > 1
                                 || (cj[2] - ci[2]).abs() > 1
                             {
                                 continue;
                             }
-                            if problem.within_2hop(i as u32, j_u32) {
-                                continue;
-                            }
-                            if vnorm2(vsub(xi, pos[j])) < d_detect2 {
-                                cand.push((i as u32, j_u32));
+                            if vnorm2(vsub(xi, pos[j])) < d_detect2
+                                && !problem.within_2hop(i as u32, j_u32)
+                            {
+                                scratch.cand.push((i as u32, j_u32));
                             }
                         }
                     }
                 }
             }
         }
-        cand.sort_unstable();
-        cand.dedup();
+        scratch.cand.sort_unstable();
+        scratch.cand.dedup();
 
-        for (a, b) in cand {
-            let sc_mult = if problem.coloring.colors[a as usize] == problem.coloring.colors[b as usize]
-            {
-                2u32
-            } else {
-                1u32
-            };
-            pairs.push(SelfContactPair::VertexVertex { a, b, sc_mult });
+        for &(a, b) in &scratch.cand {
+            let sc_mult =
+                if problem.coloring.colors[a as usize] == problem.coloring.colors[b as usize] {
+                    2u32
+                } else {
+                    1u32
+                };
+            out.pairs.push(SelfContactPair::VertexVertex { a, b, sc_mult });
         }
     }
 
-    // Build per-vertex CSR referencing `pairs`.
-    let mut v_counts = vec![0u32; nv];
+    // Build per-vertex CSR referencing `out.pairs`.
+    scratch.v_counts.clear();
+    scratch.v_counts.resize(nv, 0);
     let mut total_entries = 0usize;
-    for p in &pairs {
+    for p in &out.pairs {
         match *p {
             SelfContactPair::VertexVertex { a, b, .. } => {
-                v_counts[a as usize] += 1;
-                v_counts[b as usize] += 1;
+                scratch.v_counts[a as usize] += 1;
+                scratch.v_counts[b as usize] += 1;
                 total_entries += 2;
             }
             SelfContactPair::SegSeg { v, .. } => {
                 for &vi in &v {
-                    v_counts[vi as usize] += 1;
+                    scratch.v_counts[vi as usize] += 1;
                 }
                 total_entries += 4;
             }
         }
     }
-    let mut v_off = vec![0u32; nv + 1];
+    out.v_off.resize(nv + 1, 0);
+    out.v_off[0] = 0;
     for i in 0..nv {
-        v_off[i + 1] = v_off[i] + v_counts[i];
+        out.v_off[i + 1] = out.v_off[i] + scratch.v_counts[i];
     }
-    let mut v_cursor = v_off[..nv].to_vec();
-    let mut v_list = vec![0u32; total_entries];
-    for (pid, p) in pairs.iter().enumerate() {
+    scratch.v_cursor.clear();
+    scratch.v_cursor.extend_from_slice(&out.v_off[..nv]);
+    out.v_list.resize(total_entries, 0);
+    for (pid, p) in out.pairs.iter().enumerate() {
         let pid_u = pid as u32;
         match *p {
             SelfContactPair::VertexVertex { a, b, .. } => {
-                let pa = v_cursor[a as usize] as usize;
-                v_list[pa] = (pid_u << 3) | 0;
-                v_cursor[a as usize] += 1;
-                let pb = v_cursor[b as usize] as usize;
-                v_list[pb] = (pid_u << 3) | 1;
-                v_cursor[b as usize] += 1;
+                let pa = scratch.v_cursor[a as usize] as usize;
+                out.v_list[pa] = (pid_u << 3) | 0;
+                scratch.v_cursor[a as usize] += 1;
+                let pb = scratch.v_cursor[b as usize] as usize;
+                out.v_list[pb] = (pid_u << 3) | 1;
+                scratch.v_cursor[b as usize] += 1;
             }
             SelfContactPair::SegSeg { v, .. } => {
                 for (slot, &vi) in v.iter().enumerate() {
-                    let pos_idx = v_cursor[vi as usize] as usize;
-                    v_list[pos_idx] = (pid_u << 3) | (1 << 2) | (slot as u32);
-                    v_cursor[vi as usize] += 1;
+                    let pos_idx = scratch.v_cursor[vi as usize] as usize;
+                    out.v_list[pos_idx] = (pid_u << 3) | (1 << 2) | (slot as u32);
+                    scratch.v_cursor[vi as usize] += 1;
                 }
             }
         }
-    }
-
-    SelfContactList {
-        pairs,
-        v_off,
-        v_list,
     }
 }
 
@@ -1843,5 +1978,64 @@ mod tests {
                 assert!((gr[k][a] - (ep - em) / (2.0 * eps)).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn box_sdf_subnormal_and_ldlt_tiny_stiffness_are_well_conditioned() {
+        let box_col = Collider {
+            id: 1,
+            kind: ColliderKind::Box,
+            pos: [0.0, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            vel: [0.0; 3],
+            angvel: [0.0; 3],
+            dims: [0.2, 0.2, 0.2],
+            friction: 0.3,
+        };
+        let (phi, n) = eval_collider_sdf([0.1 + 1.0e-320, 0.0, 0.0], &box_col);
+        assert!(phi.is_finite());
+        assert!((vnorm(n) - 1.0).abs() < 1e-12, "normal not unit: {n:?}");
+
+        let h_tiny = [[1.0e-13, 0.0, 0.0], [0.0, 1.0e-13, 0.0], [0.0, 0.0, 1.0e-13]];
+        let dx = solve_3x3_ldlt(h_tiny, [1.0e-13, -2.0e-13, 3.0e-13]);
+        assert!((dx[0] - 1.0).abs() < 1e-6 && (dx[1] + 2.0).abs() < 1e-6 && (dx[2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cablerod_broadphase_handles_long_segments_and_2hop_folding() {
+        let cfg = VbdConfig {
+            kind: BodyKind::CableRod,
+            dims: [1.5, 0.0025, 0.0],
+            pos: [0.0, 0.0, 0.0],
+            nx: 3,
+            ny: 1,
+            nz: 1,
+            rho: 1200.0,
+            young: 1.0e6,
+            nu: 0.3,
+            bending: 1.0e-3,
+            damping: 0.0,
+            substeps: 1,
+            iterations: 4,
+            pin_mode: PinMode::None,
+            friction: 0.3,
+            floor_z: -10.0,
+            self_collision: true,
+            contact_thickness: 0.005,
+        };
+        // Three 0.5m segments spanning 50 cells each (cell_size = 0.01 m), folded onto each other.
+        let prob = VbdProblem::from_config(&cfg).unwrap();
+        let folded = vec![
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.004, 0.0],
+            [0.0, 0.004, 0.0],
+        ];
+        let sc = build_self_contacts(&prob, &folded);
+        assert_eq!(
+            sc.pairs.len(),
+            1,
+            "expected segment (0,1) vs (2,3) 2-hop folded collision across 50-cell span"
+        );
     }
 }

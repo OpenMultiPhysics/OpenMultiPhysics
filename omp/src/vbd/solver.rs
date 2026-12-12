@@ -18,7 +18,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,7 +113,7 @@ fn build_coloring(num_verts: usize, elem_verts: &[&[u32]]) -> Coloring {
             vert_color: Vec::new(),
         };
     }
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); num_verts];
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); num_verts];
     for verts in elem_verts {
         for a_idx in 0..verts.len() {
             let va = verts[a_idx] as usize;
@@ -123,47 +123,54 @@ fn build_coloring(num_verts: usize, elem_verts: &[&[u32]]) -> Coloring {
             for b_idx in (a_idx + 1)..verts.len() {
                 let vb = verts[b_idx] as usize;
                 if vb < num_verts && va != vb {
-                    adj[va].insert(vb);
-                    adj[vb].insert(va);
+                    adj[va].push(vb as u32);
+                    adj[vb].push(va as u32);
                 }
             }
         }
     }
+    for list in &mut adj {
+        list.sort_unstable();
+        list.dedup();
+    }
 
     let mut order: Vec<usize> = (0..num_verts).collect();
-    order.sort_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
+    order.sort_unstable_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
 
-    let mut vert_color = vec![usize::MAX; num_verts];
-    let mut used: Vec<bool> = Vec::new();
+    let mut vert_color = vec![u32::MAX; num_verts];
+    let mut used_stamp = vec![0u32; num_verts + 1];
+    let mut stamp = 0u32;
     let mut num_colors = 0usize;
 
     for v in order {
-        used.fill(false);
+        stamp += 1;
         for &nb in &adj[v] {
-            let c = vert_color[nb];
-            if c != usize::MAX {
-                if c >= used.len() {
-                    used.resize(c + 1, false);
+            let c = vert_color[nb as usize];
+            if c != u32::MAX {
+                let cu = c as usize;
+                if cu < used_stamp.len() {
+                    used_stamp[cu] = stamp;
                 }
-                used[c] = true;
             }
         }
-        let chosen = used.iter().position(|&u| !u).unwrap_or(num_colors);
-        vert_color[v] = chosen;
-        if chosen >= used.len() {
-            used.resize(chosen + 1, false);
+        let mut chosen = 0usize;
+        while chosen < used_stamp.len() && used_stamp[chosen] == stamp {
+            chosen += 1;
         }
+        if chosen >= used_stamp.len() {
+            used_stamp.resize(chosen + 16, 0);
+        }
+        vert_color[v] = chosen as u32;
         num_colors = num_colors.max(chosen + 1);
     }
 
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); num_colors];
     for (v, &c) in vert_color.iter().enumerate() {
-        buckets[c].push(v);
+        buckets[c as usize].push(v);
     }
-    let vert_color_u32: Vec<u32> = vert_color.into_iter().map(|c| c as u32).collect();
     Coloring {
         colors: buckets,
-        vert_color: vert_color_u32,
+        vert_color,
     }
 }
 
@@ -358,8 +365,8 @@ fn m3_m_mt(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 #[inline]
 fn solve_3x3_ldlt(a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
-    let s = (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(1.0);
-    let delta = 1.0e-10 * s;
+    let tr = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+    let delta = 1.0e-9 * tr.max(1.0e-12);
 
     let d0 = a[0][0].max(delta);
     let l10 = a[0][1] / d0;
@@ -978,8 +985,6 @@ struct VbdProblem {
     v_to_bends: Vec<Vec<(usize, u8)>>,
     v_to_tets: Vec<Vec<(usize, u8)>>,
     v_to_rods: Vec<Vec<(usize, u8)>>,
-    excl1_off: Vec<u32>,
-    excl1_list: Vec<u32>,
     excl2_off: Vec<u32>,
     excl2_list: Vec<u32>,
     coloring: Coloring,
@@ -1052,7 +1057,9 @@ impl VbdProblem {
                         }
                     }
                     PinMode::StartEnd => {
-                        pinned[idx(0, 0) as usize] = true;
+                        for j in 0..=ny {
+                            pinned[idx(0, j) as usize] = true;
+                        }
                     }
                     PinMode::BothEnds => {
                         for j in 0..=ny {
@@ -1165,8 +1172,8 @@ impl VbdProblem {
                 };
                 match cfg.pin_mode {
                     PinMode::TwoCorners => {
-                        pinned[idx(0, 0, nz) as usize] = true;
-                        pinned[idx(nx, 0, nz) as usize] = true;
+                        pinned[idx(0, ny, nz) as usize] = true;
+                        pinned[idx(nx, ny, nz) as usize] = true;
                     }
                     PinMode::TopEdge => {
                         for j in 0..=ny {
@@ -1302,10 +1309,10 @@ impl VbdProblem {
                     rest_pos.push(pt);
                 }
                 match cfg.pin_mode {
-                    PinMode::StartEnd | PinMode::TwoCorners | PinMode::TopEdge => {
+                    PinMode::StartEnd => {
                         pinned[0] = true;
                     }
-                    PinMode::BothEnds => {
+                    PinMode::BothEnds | PinMode::TwoCorners | PinMode::TopEdge => {
                         pinned[0] = true;
                         pinned[n] = true;
                     }
@@ -1405,9 +1412,10 @@ impl VbdProblem {
         .max(1e-4);
 
         let contact_margin = match cfg.kind {
-            BodyKind::Cloth => (0.5 * cfg.dims[2].abs()).clamp(1e-4, 0.05 * char_len),
+            BodyKind::Cloth => (0.5 * cfg.dims[2].abs().max(cfg.contact_thickness.abs()))
+                .clamp(1e-4, 0.25 * char_len),
             BodyKind::CableRod => cfg.dims[1].abs().clamp(1e-4, 0.25 * char_len),
-            BodyKind::SoftTet => 1.0e-4,
+            BodyKind::SoftTet => 0.0,
         };
         let total_mass = masses.iter().sum::<f64>();
         let k_pen_base = (total_mass * 2.0e3 / (nv.max(1) as f64)).max(cfg.young * char_len * 0.05);
@@ -1452,7 +1460,6 @@ impl VbdProblem {
             }
             (off, flat)
         };
-        let (excl1_off, excl1_list) = pack_csr(&adj1);
         let (excl2_off, excl2_list) = pack_csr(&adj2);
 
         Ok(Self {
@@ -1473,19 +1480,10 @@ impl VbdProblem {
             v_to_bends,
             v_to_tets,
             v_to_rods,
-            excl1_off,
-            excl1_list,
             excl2_off,
             excl2_list,
             coloring,
         })
-    }
-
-    #[inline]
-    fn within_1hop(&self, u: u32, v: u32) -> bool {
-        let a = self.excl1_off[u as usize] as usize;
-        let b = self.excl1_off[u as usize + 1] as usize;
-        self.excl1_list[a..b].binary_search(&v).is_ok()
     }
 
     #[inline]
@@ -1496,10 +1494,33 @@ impl VbdProblem {
     }
 }
 
-fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactList {
+#[derive(Default)]
+struct SelfContactScratch {
+    cell_entries: Vec<(u32, u32)>,
+    seg_bounds: Vec<([i32; 3], [i32; 3])>,
+    v_cells: Vec<[i32; 3]>,
+    counts: Vec<u32>,
+    off: Vec<u32>,
+    cursor: Vec<u32>,
+    bucket_items: Vec<u32>,
+    cand: Vec<(u32, u32)>,
+    v_counts: Vec<u32>,
+    v_cursor: Vec<u32>,
+}
+
+fn build_self_contacts_into(
+    problem: &VbdProblem,
+    pos: &[[f64; 3]],
+    scratch: &mut SelfContactScratch,
+    out: &mut SelfContactList,
+) {
     let nv = problem.rest_pos.len();
+    out.pairs.clear();
+    out.v_list.clear();
     if !problem.config.self_collision || nv < 2 {
-        return SelfContactList::empty(nv);
+        out.v_off.resize(nv + 1, 0);
+        out.v_off.fill(0);
+        return;
     }
 
     let d_hat = problem.config.contact_thickness.max(1e-4);
@@ -1508,19 +1529,25 @@ fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactLis
     let d_detect = 2.0 * d_hat;
     let d_detect2 = d_detect * d_detect;
     let rest_clear = 1.05 * d_hat;
-    let mut pairs: Vec<SelfContactPair> = Vec::new();
 
     if problem.config.kind == BodyKind::CableRod && !problem.edges.is_empty() {
         let ne = problem.edges.len();
-        let table_size = (4 * ne).next_power_of_two().max(64);
+        let table_size = (4 * ne).next_power_of_two().max(256);
         let mask = (table_size - 1) as u32;
         let pad = 0.5 * d_detect;
-        let mut cell_entries: Vec<(u32, u32)> = Vec::with_capacity(ne * 4);
-        let mut seg_bounds: Vec<([i32; 3], [i32; 3])> = Vec::with_capacity(ne);
+        scratch.cell_entries.clear();
+        scratch.seg_bounds.clear();
+        if scratch.seg_bounds.capacity() < ne {
+            scratch.seg_bounds.reserve(ne - scratch.seg_bounds.capacity());
+        }
 
         for (eid, e) in problem.edges.iter().enumerate() {
             let xa = pos[e.a as usize];
             let xb = pos[e.b as usize];
+            if !xa.iter().chain(xb.iter()).all(|v| v.is_finite()) {
+                scratch.seg_bounds.push(([0; 3], [-1; 3]));
+                continue;
+            }
             let lo = [
                 ((xa[0].min(xb[0]) - pad) * inv_cell).floor() as i32,
                 ((xa[1].min(xb[1]) - pad) * inv_cell).floor() as i32,
@@ -1531,54 +1558,106 @@ fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactLis
                 ((xa[1].max(xb[1]) + pad) * inv_cell).floor() as i32,
                 ((xa[2].max(xb[2]) + pad) * inv_cell).floor() as i32,
             ];
-            let hi_clamped = [
-                hi[0].min(lo[0] + 16),
-                hi[1].min(lo[1] + 16),
-                hi[2].min(lo[2] + 16),
-            ];
-            seg_bounds.push((lo, hi_clamped));
-            for iz in lo[2]..=hi_clamped[2] {
-                for iy in lo[1]..=hi_clamped[1] {
-                    for ix in lo[0]..=hi_clamped[0] {
-                        cell_entries.push((spatial_hash_cell(ix, iy, iz, mask) as u32, eid as u32));
+            scratch.seg_bounds.push((lo, hi));
+
+            let span_x = (hi[0] as i64 - lo[0] as i64 + 1).max(1);
+            let span_y = (hi[1] as i64 - lo[1] as i64 + 1).max(1);
+            let span_z = (hi[2] as i64 - lo[2] as i64 + 1).max(1);
+            let aabb_cells = span_x.saturating_mul(span_y).saturating_mul(span_z);
+            if aabb_cells <= 64 {
+                for iz in lo[2]..=hi[2] {
+                    for iy in lo[1]..=hi[1] {
+                        for ix in lo[0]..=hi[0] {
+                            scratch
+                                .cell_entries
+                                .push((spatial_hash_cell(ix, iy, iz, mask) as u32, eid as u32));
+                        }
                     }
+                }
+            } else {
+                let seg_d = vsub(xb, xa);
+                let seg_len = vnorm(seg_d);
+                let n_steps = ((seg_len * 2.0 * inv_cell).ceil() as usize).clamp(1, 2048);
+                let pad_step = (pad + 0.5 * (seg_len / (n_steps as f64))).min(4.0 * cell_size);
+                let mut has_prev = false;
+                let mut p_lo = [0i32; 3];
+                let mut p_hi = [-1i32; 3];
+                for k in 0..=n_steps {
+                    let t = (k as f64) / (n_steps as f64);
+                    let p = vadd(xa, vscale(seg_d, t));
+                    let slo = [
+                        ((p[0] - pad_step) * inv_cell).floor() as i32,
+                        ((p[1] - pad_step) * inv_cell).floor() as i32,
+                        ((p[2] - pad_step) * inv_cell).floor() as i32,
+                    ];
+                    let shi = [
+                        ((p[0] + pad_step) * inv_cell).floor() as i32,
+                        ((p[1] + pad_step) * inv_cell).floor() as i32,
+                        ((p[2] + pad_step) * inv_cell).floor() as i32,
+                    ];
+                    for iz in slo[2]..=shi[2] {
+                        for iy in slo[1]..=shi[1] {
+                            for ix in slo[0]..=shi[0] {
+                                if has_prev
+                                    && ix >= p_lo[0]
+                                    && ix <= p_hi[0]
+                                    && iy >= p_lo[1]
+                                    && iy <= p_hi[1]
+                                    && iz >= p_lo[2]
+                                    && iz <= p_hi[2]
+                                {
+                                    continue;
+                                }
+                                scratch.cell_entries.push((
+                                    spatial_hash_cell(ix, iy, iz, mask) as u32,
+                                    eid as u32,
+                                ));
+                            }
+                        }
+                    }
+                    p_lo = slo;
+                    p_hi = shi;
+                    has_prev = true;
                 }
             }
         }
 
-        let mut counts = vec![0u32; table_size];
-        for &(b, _) in &cell_entries {
-            counts[b as usize] += 1;
+        scratch.counts.clear();
+        scratch.counts.resize(table_size, 0);
+        for &(b, _) in &scratch.cell_entries {
+            scratch.counts[b as usize] += 1;
         }
-        let mut off = vec![0u32; table_size + 1];
+        scratch.off.clear();
+        scratch.off.resize(table_size + 1, 0);
         for i in 0..table_size {
-            off[i + 1] = off[i] + counts[i];
+            scratch.off[i + 1] = scratch.off[i] + scratch.counts[i];
         }
-        let mut cursor = off[..table_size].to_vec();
-        let mut bucket_segs = vec![0u32; cell_entries.len()];
-        for &(b, eid) in &cell_entries {
-            let p = cursor[b as usize] as usize;
-            bucket_segs[p] = eid;
-            cursor[b as usize] += 1;
+        scratch.cursor.clear();
+        scratch.cursor.extend_from_slice(&scratch.off[..table_size]);
+        scratch.bucket_items.resize(scratch.cell_entries.len(), 0);
+        for &(b, eid) in &scratch.cell_entries {
+            let p = scratch.cursor[b as usize] as usize;
+            scratch.bucket_items[p] = eid;
+            scratch.cursor[b as usize] += 1;
         }
 
-        let mut cand: Vec<(u32, u32)> = Vec::new();
+        scratch.cand.clear();
         for b in 0..table_size {
-            let s0 = off[b] as usize;
-            let s1 = off[b + 1] as usize;
+            let s0 = scratch.off[b] as usize;
+            let s1 = scratch.off[b + 1] as usize;
             if s1 - s0 < 2 {
                 continue;
             }
             for idx1 in s0..s1 {
-                let e1 = bucket_segs[idx1];
+                let e1 = scratch.bucket_items[idx1];
                 for idx2 in (idx1 + 1)..s1 {
-                    let e2 = bucket_segs[idx2];
+                    let e2 = scratch.bucket_items[idx2];
                     if e1 == e2 {
                         continue;
                     }
                     let (lo_e, hi_e) = if e1 < e2 { (e1, e2) } else { (e2, e1) };
-                    let (a_lo, a_hi) = seg_bounds[lo_e as usize];
-                    let (b_lo, b_hi) = seg_bounds[hi_e as usize];
+                    let (a_lo, a_hi) = scratch.seg_bounds[lo_e as usize];
+                    let (b_lo, b_hi) = scratch.seg_bounds[hi_e as usize];
                     if a_hi[0] < b_lo[0]
                         || b_hi[0] < a_lo[0]
                         || a_hi[1] < b_lo[1]
@@ -1588,34 +1667,17 @@ fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactLis
                     {
                         continue;
                     }
-                    cand.push((lo_e, hi_e));
+                    scratch.cand.push((lo_e, hi_e));
                 }
             }
         }
-        cand.sort_unstable();
-        cand.dedup();
+        scratch.cand.sort_unstable();
+        scratch.cand.dedup();
 
-        for (e1, e2) in cand {
+        for &(e1, e2) in &scratch.cand {
             let s1 = &problem.edges[e1 as usize];
             let s2 = &problem.edges[e2 as usize];
-            if problem.within_1hop(s1.a, s2.a)
-                || problem.within_1hop(s1.a, s2.b)
-                || problem.within_1hop(s1.b, s2.a)
-                || problem.within_1hop(s1.b, s2.b)
-            {
-                continue;
-            }
-            let d_rest = seg_seg_distance(
-                problem.rest_pos[s1.a as usize],
-                problem.rest_pos[s1.b as usize],
-                problem.rest_pos[s2.a as usize],
-                problem.rest_pos[s2.b as usize],
-            );
-            let endpoints_2hop = problem.within_2hop(s1.a, s2.a)
-                || problem.within_2hop(s1.a, s2.b)
-                || problem.within_2hop(s1.b, s2.a)
-                || problem.within_2hop(s1.b, s2.b);
-            if endpoints_2hop && d_rest < rest_clear {
+            if s1.a == s2.a || s1.a == s2.b || s1.b == s2.a || s1.b == s2.b {
                 continue;
             }
             let dist = seg_seg_distance(
@@ -1624,35 +1686,55 @@ fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactLis
                 pos[s2.a as usize],
                 pos[s2.b as usize],
             );
-            if dist < d_detect {
-                let vs = [s1.a, s1.b, s2.a, s2.b];
-                let cols = [
-                    problem.coloring.vert_color[vs[0] as usize],
-                    problem.coloring.vert_color[vs[1] as usize],
-                    problem.coloring.vert_color[vs[2] as usize],
-                    problem.coloring.vert_color[vs[3] as usize],
-                ];
-                let mut sc_mult_packed = 0u32;
-                for slot in 0..4 {
-                    let mut cnt = 0u32;
-                    for &c in &cols {
-                        if c == cols[slot] {
-                            cnt += 1;
-                        }
-                    }
-                    sc_mult_packed |= cnt.clamp(1, 4) << (slot * 4);
-                }
-                pairs.push(SelfContactPair::SegSeg {
-                    v: vs,
-                    sc_mult_packed,
-                });
+            if dist >= d_detect {
+                continue;
             }
+            let endpoints_2hop = problem.within_2hop(s1.a, s2.a)
+                || problem.within_2hop(s1.a, s2.b)
+                || problem.within_2hop(s1.b, s2.a)
+                || problem.within_2hop(s1.b, s2.b);
+            if endpoints_2hop {
+                let d_rest = seg_seg_distance(
+                    problem.rest_pos[s1.a as usize],
+                    problem.rest_pos[s1.b as usize],
+                    problem.rest_pos[s2.a as usize],
+                    problem.rest_pos[s2.b as usize],
+                );
+                if d_rest < rest_clear {
+                    continue;
+                }
+            }
+            let vs = [s1.a, s1.b, s2.a, s2.b];
+            let cols = [
+                problem.coloring.vert_color[vs[0] as usize],
+                problem.coloring.vert_color[vs[1] as usize],
+                problem.coloring.vert_color[vs[2] as usize],
+                problem.coloring.vert_color[vs[3] as usize],
+            ];
+            let mut sc_mult_packed = 0u32;
+            for slot in 0..4 {
+                let mut cnt = 0u32;
+                for &c in &cols {
+                    if c == cols[slot] {
+                        cnt += 1;
+                    }
+                }
+                sc_mult_packed |= cnt.clamp(1, 4) << (slot * 4);
+            }
+            out.pairs.push(SelfContactPair::SegSeg {
+                v: vs,
+                sc_mult_packed,
+            });
         }
     } else {
         let table_size = (4 * nv).next_power_of_two().max(64);
         let mask = (table_size - 1) as u32;
-        let mut v_cells: Vec<[i32; 3]> = Vec::with_capacity(nv);
-        let mut counts = vec![0u32; table_size];
+        scratch.v_cells.clear();
+        if scratch.v_cells.capacity() < nv {
+            scratch.v_cells.reserve(nv - scratch.v_cells.capacity());
+        }
+        scratch.counts.clear();
+        scratch.counts.resize(table_size, 0);
         for p in pos {
             let c = [
                 (p[0] * inv_cell).floor() as i32,
@@ -1660,117 +1742,459 @@ fn build_self_contacts(problem: &VbdProblem, pos: &[[f64; 3]]) -> SelfContactLis
                 (p[2] * inv_cell).floor() as i32,
             ];
             let b = spatial_hash_cell(c[0], c[1], c[2], mask);
-            counts[b] += 1;
-            v_cells.push(c);
+            scratch.counts[b] += 1;
+            scratch.v_cells.push(c);
         }
-        let mut off = vec![0u32; table_size + 1];
+        scratch.off.clear();
+        scratch.off.resize(table_size + 1, 0);
         for i in 0..table_size {
-            off[i + 1] = off[i] + counts[i];
+            scratch.off[i + 1] = scratch.off[i] + scratch.counts[i];
         }
-        let mut cursor = off[..table_size].to_vec();
-        let mut bucket_verts = vec![0u32; nv];
-        for (vi, c) in v_cells.iter().enumerate() {
+        scratch.cursor.clear();
+        scratch.cursor.extend_from_slice(&scratch.off[..table_size]);
+        scratch.bucket_items.resize(nv, 0);
+        for (vi, c) in scratch.v_cells.iter().enumerate() {
             let b = spatial_hash_cell(c[0], c[1], c[2], mask);
-            let p = cursor[b] as usize;
-            bucket_verts[p] = vi as u32;
-            cursor[b] += 1;
+            let p = scratch.cursor[b] as usize;
+            scratch.bucket_items[p] = vi as u32;
+            scratch.cursor[b] += 1;
         }
 
-        let mut cand: Vec<(u32, u32)> = Vec::new();
+        scratch.cand.clear();
         for i in 0..nv {
-            let ci = v_cells[i];
+            let ci = scratch.v_cells[i];
             let xi = pos[i];
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         let b = spatial_hash_cell(ci[0] + dx, ci[1] + dy, ci[2] + dz, mask);
-                        let s0 = off[b] as usize;
-                        let s1 = off[b + 1] as usize;
-                        for &j_u32 in &bucket_verts[s0..s1] {
+                        let s0 = scratch.off[b] as usize;
+                        let s1 = scratch.off[b + 1] as usize;
+                        for &j_u32 in &scratch.bucket_items[s0..s1] {
                             let j = j_u32 as usize;
                             if j <= i {
                                 continue;
                             }
-                            let cj = v_cells[j];
+                            let cj = scratch.v_cells[j];
                             if (cj[0] - ci[0]).abs() > 1
                                 || (cj[1] - ci[1]).abs() > 1
                                 || (cj[2] - ci[2]).abs() > 1
                             {
                                 continue;
                             }
-                            if problem.within_2hop(i as u32, j_u32) {
-                                continue;
-                            }
-                            if vnorm2(vsub(xi, pos[j])) < d_detect2 {
-                                cand.push((i as u32, j_u32));
+                            if vnorm2(vsub(xi, pos[j])) < d_detect2
+                                && !problem.within_2hop(i as u32, j_u32)
+                            {
+                                scratch.cand.push((i as u32, j_u32));
                             }
                         }
                     }
                 }
             }
         }
-        cand.sort_unstable();
-        cand.dedup();
-        for (a, b) in cand {
+        scratch.cand.sort_unstable();
+        scratch.cand.dedup();
+        for &(a, b) in &scratch.cand {
             let sc_mult =
-                if problem.coloring.vert_color[a as usize] == problem.coloring.vert_color[b as usize] {
+                if problem.coloring.vert_color[a as usize] == problem.coloring.vert_color[b as usize]
+                {
                     2u32
                 } else {
                     1u32
                 };
-            pairs.push(SelfContactPair::VertexVertex { a, b, sc_mult });
+            out.pairs.push(SelfContactPair::VertexVertex { a, b, sc_mult });
         }
     }
 
-    let mut v_counts = vec![0u32; nv];
+    scratch.v_counts.clear();
+    scratch.v_counts.resize(nv, 0);
     let mut total_entries = 0usize;
-    for p in &pairs {
+    for p in &out.pairs {
         match *p {
             SelfContactPair::VertexVertex { a, b, .. } => {
-                v_counts[a as usize] += 1;
-                v_counts[b as usize] += 1;
+                scratch.v_counts[a as usize] += 1;
+                scratch.v_counts[b as usize] += 1;
                 total_entries += 2;
             }
             SelfContactPair::SegSeg { v, .. } => {
                 for &vi in &v {
-                    v_counts[vi as usize] += 1;
+                    scratch.v_counts[vi as usize] += 1;
                 }
                 total_entries += 4;
             }
         }
     }
-    let mut v_off = vec![0u32; nv + 1];
+    out.v_off.resize(nv + 1, 0);
+    out.v_off[0] = 0;
     for i in 0..nv {
-        v_off[i + 1] = v_off[i] + v_counts[i];
+        out.v_off[i + 1] = out.v_off[i] + scratch.v_counts[i];
     }
-    let mut v_cursor = v_off[..nv].to_vec();
-    let mut v_list = vec![0u32; total_entries];
-    for (pid, p) in pairs.iter().enumerate() {
+    scratch.v_cursor.clear();
+    scratch.v_cursor.extend_from_slice(&out.v_off[..nv]);
+    out.v_list.resize(total_entries, 0);
+    for (pid, p) in out.pairs.iter().enumerate() {
         let pid_u = pid as u32;
         match *p {
             SelfContactPair::VertexVertex { a, b, .. } => {
-                let pa = v_cursor[a as usize] as usize;
-                v_list[pa] = pid_u << 3;
-                v_cursor[a as usize] += 1;
-                let pb = v_cursor[b as usize] as usize;
-                v_list[pb] = (pid_u << 3) | 1;
-                v_cursor[b as usize] += 1;
+                let pa = scratch.v_cursor[a as usize] as usize;
+                out.v_list[pa] = pid_u << 3;
+                scratch.v_cursor[a as usize] += 1;
+                let pb = scratch.v_cursor[b as usize] as usize;
+                out.v_list[pb] = (pid_u << 3) | 1;
+                scratch.v_cursor[b as usize] += 1;
             }
             SelfContactPair::SegSeg { v, .. } => {
                 for (slot, &vi) in v.iter().enumerate() {
-                    let pos_idx = v_cursor[vi as usize] as usize;
-                    v_list[pos_idx] = (pid_u << 3) | (1 << 2) | (slot as u32);
-                    v_cursor[vi as usize] += 1;
+                    let pos_idx = scratch.v_cursor[vi as usize] as usize;
+                    out.v_list[pos_idx] = (pid_u << 3) | (1 << 2) | (slot as u32);
+                    scratch.v_cursor[vi as usize] += 1;
+                }
+            }
+        }
+    }
+}
+
+const MAX_TET_CACHE: usize = 24;
+
+#[inline]
+fn apply_tet_barrier(wk: [f64; 3], j_cur: f64, dx: [f64; 3], alpha: f64) -> f64 {
+    let dj = vdot(wk, dx);
+    if dj < -1.0e-18 {
+        if j_cur <= 0.0 {
+            return 0.0;
+        }
+        let j_target = (0.02_f64).min(0.5 * j_cur);
+        if j_cur + dj < j_target {
+            let a = (0.9 * (j_cur - j_target) / (-dj)).clamp(0.0, 1.0);
+            return alpha.min(a);
+        }
+    }
+    alpha
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_and_solve_vertex(
+    prob: &VbdProblem,
+    pos_slice: &[[f64; 3]],
+    pos_prev: &[[f64; 3]],
+    y_slice: &[[f64; 3]],
+    floor_k_slice: &[f64],
+    floor_lam_slice: &[f64],
+    self_k_slice: &[f64],
+    col_k_slice: &[f64],
+    col_lam_slice: &[f64],
+    cprev_slice: &[[[f64; 3]; 3]],
+    sub_cols: &[Collider],
+    sc_ref: &SelfContactList,
+    i: usize,
+    h: f64,
+    h2_inv: f64,
+    kd: f64,
+    floor_z: f64,
+    mu_f_floor: f64,
+    margin: f64,
+    self_col: bool,
+    d_hat: f64,
+) -> [f64; 3] {
+    let nv = prob.rest_pos.len();
+    let mi = prob.masses[i];
+    let xi = pos_slice[i];
+    let yi = y_slice[i];
+
+    let mut f = vscale(vsub(yi, xi), mi * h2_inv);
+    let mut h_mat = [
+        [mi * h2_inv, 0.0, 0.0],
+        [0.0, mi * h2_inv, 0.0],
+        [0.0, 0.0, mi * h2_inv],
+    ];
+
+    for &ei in &prob.v_to_edges[i] {
+        let e = &prob.edges[ei];
+        let other = if e.a as usize == i {
+            e.b as usize
+        } else {
+            e.a as usize
+        };
+        let x_other = pos_slice[other];
+        let (_, grad, h_e) = eval_stretch_spring(xi, x_other, e.rest_len, e.stiffness);
+        for r in 0..3 {
+            f[r] -= grad[r];
+            for c in 0..3 {
+                h_mat[r][c] += h_e[r][c];
+            }
+        }
+        if kd > 0.0 {
+            let dv = vsub(vsub(xi, pos_prev[i]), vsub(x_other, pos_prev[other]));
+            let dh = kd / h;
+            let fd = vscale(m3_mv(h_e, dv), dh);
+            f = vsub(f, fd);
+            for r in 0..3 {
+                for c in 0..3 {
+                    h_mat[r][c] += dh * h_e[r][c];
                 }
             }
         }
     }
 
-    SelfContactList {
-        pairs,
-        v_off,
-        v_list,
+    for &(bi, slot) in &prob.v_to_bends[i] {
+        let b = &prob.bends[bi];
+        if b.k_bend <= 0.0 {
+            continue;
+        }
+        let x0 = pos_slice[b.v0 as usize];
+        let x1 = pos_slice[b.v1 as usize];
+        let x2 = pos_slice[b.v2 as usize];
+        let x3 = pos_slice[b.v3 as usize];
+        let (_, grad, h_e, _, u) =
+            eval_dihedral_bend(x0, x1, x2, x3, b.rest_angle, b.k_bend);
+        let s = slot as usize;
+        for r in 0..3 {
+            f[r] -= grad[s][r];
+            for c in 0..3 {
+                h_mat[r][c] += h_e[s][r][c];
+            }
+        }
+        if kd > 0.0 {
+            let mut dtheta_dt = 0.0;
+            let verts = [b.v0, b.v1, b.v2, b.v3];
+            for k in 0..4 {
+                let vk = verts[k] as usize;
+                dtheta_dt += vdot(u[k], vsub(pos_slice[vk], pos_prev[vk])) / h;
+            }
+            let fd = b.k_bend * kd * dtheta_dt;
+            for r in 0..3 {
+                f[r] -= fd * u[s][r];
+                for c in 0..3 {
+                    h_mat[r][c] += (kd / h) * h_e[s][r][c];
+                }
+            }
+        }
     }
+
+    let mut tet_cache = [([0.0_f64; 3], 0.0_f64); MAX_TET_CACHE];
+    let mut tet_count = 0usize;
+    for &(ti, slot) in &prob.v_to_tets[i] {
+        let t = &prob.tets[ti];
+        let x = [
+            pos_slice[t.v[0] as usize],
+            pos_slice[t.v[1] as usize],
+            pos_slice[t.v[2] as usize],
+            pos_slice[t.v[3] as usize],
+        ];
+        let (_, grad, h_e, j_det, w_vecs, f_def) =
+            eval_tet_neohookean(x, t.rest_vol, t.g, prob.mu, prob.lam_nh);
+        let s = slot as usize;
+        if tet_count < MAX_TET_CACHE {
+            tet_cache[tet_count] = (w_vecs[s], j_det);
+        }
+        tet_count += 1;
+        for r in 0..3 {
+            f[r] -= grad[s][r];
+            for c in 0..3 {
+                h_mat[r][c] += h_e[s][r][c];
+            }
+        }
+        if kd > 0.0 {
+            let c_cur = m3_t_m(f_def, f_def);
+            let cp = cprev_slice[ti];
+            let mut de = [[0.0; 3]; 3];
+            let mut tr_de = 0.0;
+            for a in 0..3 {
+                for b in 0..3 {
+                    de[a][b] = 0.5 * (c_cur[a][b] - cp[a][b]);
+                }
+                tr_de += de[a][a];
+            }
+            let mut s0 = [[0.0; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    let eye = if a == b { prob.lam_nh * tr_de } else { 0.0 };
+                    s0[a][b] = 2.0 * prob.mu * de[a][b] + eye;
+                }
+            }
+            let pd = m3_mm(f_def, s0);
+            let dh_v = t.rest_vol * kd / h;
+            f = vsub(f, vscale(m3_mv(pd, t.g[s]), dh_v));
+
+            let fg = m3_mv(f_def, t.g[s]);
+            let g2 = vnorm2(t.g[s]);
+            let fft = m3_m_mt(f_def);
+            let s0g = vdot(t.g[s], m3_mv(s0, t.g[s])).max(0.0);
+            for r in 0..3 {
+                for c in 0..3 {
+                    let eye = if r == c { s0g } else { 0.0 };
+                    h_mat[r][c] += dh_v
+                        * (prob.mu * g2 * fft[r][c]
+                            + (prob.mu + prob.lam_nh) * fg[r] * fg[c]
+                            + eye);
+                }
+            }
+        }
+    }
+
+    for &(ri, slot) in &prob.v_to_rods[i] {
+        let rd = &prob.rods[ri];
+        if rd.k_bend <= 0.0 {
+            continue;
+        }
+        let (_, grad, h_e, j_mats) = eval_rod_bend(
+            pos_slice[rd.v[0] as usize],
+            pos_slice[rd.v[1] as usize],
+            pos_slice[rd.v[2] as usize],
+            rd.k_bend,
+        );
+        let s = slot as usize;
+        for r in 0..3 {
+            f[r] -= grad[s][r];
+            for c in 0..3 {
+                h_mat[r][c] += h_e[s][r][c];
+            }
+        }
+        if kd > 0.0 {
+            let mut ddot = [0.0; 3];
+            for k in 0..3 {
+                let vk = rd.v[k] as usize;
+                let v_k = vscale(vsub(pos_slice[vk], pos_prev[vk]), 1.0 / h);
+                let contrib = m3_mv(j_mats[k], v_k);
+                ddot = vadd(ddot, contrib);
+            }
+            let jt = &j_mats[s];
+            for r in 0..3 {
+                let f_damp_r = kd
+                    * rd.k_bend
+                    * (jt[0][r] * ddot[0] + jt[1][r] * ddot[1] + jt[2][r] * ddot[2]);
+                f[r] -= f_damp_r;
+                for c in 0..3 {
+                    h_mat[r][c] += (kd / h) * h_e[s][r][c];
+                }
+            }
+        }
+    }
+
+    if floor_z.is_finite() {
+        let phi = xi[2] - floor_z;
+        let _ = eval_contact_vertex(
+            xi,
+            pos_prev[i],
+            phi,
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            margin,
+            floor_k_slice[i],
+            floor_lam_slice[i],
+            mu_f_floor,
+            h,
+            &mut f,
+            &mut h_mat,
+        );
+    }
+    for (cid, col) in sub_cols.iter().enumerate() {
+        let (phi, n, v_surf) = eval_collider_sdf(col, xi);
+        let mu_eff = 0.5 * (mu_f_floor + col.friction.max(0.0));
+        let slot_idx = cid * nv + i;
+        let _ = eval_contact_vertex(
+            xi,
+            pos_prev[i],
+            phi,
+            n,
+            v_surf,
+            margin,
+            col_k_slice[slot_idx],
+            col_lam_slice[slot_idx],
+            mu_eff,
+            h,
+            &mut f,
+            &mut h_mat,
+        );
+    }
+
+    if self_col && !sc_ref.pairs.is_empty() {
+        let sc0 = sc_ref.v_off[i] as usize;
+        let sc1 = sc_ref.v_off[i + 1] as usize;
+        for &packed in &sc_ref.v_list[sc0..sc1] {
+            let pid = (packed >> 3) as usize;
+            let slot = (packed & 3) as usize;
+            match sc_ref.pairs[pid] {
+                SelfContactPair::VertexVertex { a, b, sc_mult } => {
+                    let other = if slot == 0 { b } else { a } as usize;
+                    let k_s = self_k_slice[i].max(self_k_slice[other]);
+                    let _ = eval_self_contact_vv(
+                        xi,
+                        pos_slice[other],
+                        pos_prev[i],
+                        pos_prev[other],
+                        d_hat,
+                        k_s,
+                        mu_f_floor,
+                        h,
+                        sc_mult as f64,
+                        &mut f,
+                        &mut h_mat,
+                    );
+                }
+                SelfContactPair::SegSeg { v, sc_mult_packed } => {
+                    let xs = [
+                        pos_slice[v[0] as usize],
+                        pos_slice[v[1] as usize],
+                        pos_slice[v[2] as usize],
+                        pos_slice[v[3] as usize],
+                    ];
+                    let xps = [
+                        pos_prev[v[0] as usize],
+                        pos_prev[v[1] as usize],
+                        pos_prev[v[2] as usize],
+                        pos_prev[v[3] as usize],
+                    ];
+                    let k_s = self_k_slice[v[0] as usize]
+                        .max(self_k_slice[v[1] as usize])
+                        .max(self_k_slice[v[2] as usize])
+                        .max(self_k_slice[v[3] as usize]);
+                    let h_scale = ((sc_mult_packed >> (slot * 4)) & 0xf).max(1) as f64;
+                    let _ = eval_self_contact_ss(
+                        xs,
+                        xps,
+                        slot,
+                        d_hat,
+                        k_s,
+                        mu_f_floor,
+                        h,
+                        h_scale,
+                        &mut f,
+                        &mut h_mat,
+                    );
+                }
+            }
+        }
+    }
+
+    let dx = solve_3x3_ldlt(h_mat, f);
+    if tet_count == 0 {
+        return dx;
+    }
+    let mut alpha = 1.0_f64;
+    if tet_count <= MAX_TET_CACHE {
+        for &(wk, j_cur) in &tet_cache[..tet_count] {
+            alpha = apply_tet_barrier(wk, j_cur, dx, alpha);
+        }
+    } else {
+        for &(ti, slot) in &prob.v_to_tets[i] {
+            let t = &prob.tets[ti];
+            let mut f_mat = [[0.0; 3]; 3];
+            for k in 0..4 {
+                let xk = pos_slice[t.v[k] as usize];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        f_mat[r][c] += xk[r] * t.g[k][c];
+                    }
+                }
+            }
+            let j_cur = m3_det(f_mat);
+            let cof = m3_cof(f_mat);
+            let wk = m3_mv(cof, t.g[slot as usize]);
+            alpha = apply_tet_barrier(wk, j_cur, dx, alpha);
+        }
+    }
+    vscale(dx, alpha)
 }
 
 /// Multi-core `rayon` CPU Unified VBD / AVBD solver instance with per-collider
@@ -1790,6 +2214,10 @@ pub struct CpuVbdSolver {
     col_lambda: Vec<f64>,
     c_prev: Vec<[[f64; 3]; 3]>,
     updates: Vec<[f64; 3]>,
+    sc_scratch: SelfContactScratch,
+    sc_list: SelfContactList,
+    max_self_pen: Vec<f64>,
+    sub_cols: Vec<Collider>,
 }
 
 impl CpuVbdSolver {
@@ -1813,6 +2241,10 @@ impl CpuVbdSolver {
             col_lambda: Vec::new(),
             c_prev: vec![[[0.0; 3]; 3]; nt],
             updates: Vec::with_capacity(nv),
+            sc_scratch: SelfContactScratch::default(),
+            sc_list: SelfContactList::empty(nv),
+            max_self_pen: vec![0.0; nv],
+            sub_cols: Vec::new(),
         })
     }
 
@@ -1967,12 +2399,12 @@ impl CpuVbdSolver {
 
         for sub in 0..substeps {
             let t_sub = ((sub + 1) as f64) * h;
-            let mut sub_cols = Vec::with_capacity(nc);
+            self.sub_cols.clear();
             for c in colliders {
                 let mut sc = *c;
                 sc.pos = vadd(c.pos, vscale(c.vel, t_sub));
                 sc.quat = quat_advance(c.quat, c.angvel, t_sub);
-                sub_cols.push(sc);
+                self.sub_cols.push(sc);
             }
 
             let gn2 = vnorm2(gravity);
@@ -2018,15 +2450,14 @@ impl CpuVbdSolver {
             }
 
             let pos_prev = &self.pos_prev;
-            self.c_prev
-                .par_iter_mut()
-                .zip(self.problem.tets.par_iter())
-                .for_each(|(cp, t)| {
-                    let x0 = pos_prev[t.v[0] as usize];
-                    let x1 = pos_prev[t.v[1] as usize];
-                    let x2 = pos_prev[t.v[2] as usize];
-                    let x3 = pos_prev[t.v[3] as usize];
-                    let x = [x0, x1, x2, x3];
+            if self.problem.tets.len() < 512 {
+                for (cp, t) in self.c_prev.iter_mut().zip(self.problem.tets.iter()) {
+                    let x = [
+                        pos_prev[t.v[0] as usize],
+                        pos_prev[t.v[1] as usize],
+                        pos_prev[t.v[2] as usize],
+                        pos_prev[t.v[3] as usize],
+                    ];
                     let mut f_prev = [[0.0; 3]; 3];
                     for k in 0..4 {
                         for r in 0..3 {
@@ -2036,7 +2467,30 @@ impl CpuVbdSolver {
                         }
                     }
                     *cp = m3_t_m(f_prev, f_prev);
-                });
+                }
+            } else {
+                self.c_prev
+                    .par_iter_mut()
+                    .with_min_len(128)
+                    .zip(self.problem.tets.par_iter())
+                    .for_each(|(cp, t)| {
+                        let x = [
+                            pos_prev[t.v[0] as usize],
+                            pos_prev[t.v[1] as usize],
+                            pos_prev[t.v[2] as usize],
+                            pos_prev[t.v[3] as usize],
+                        ];
+                        let mut f_prev = [[0.0; 3]; 3];
+                        for k in 0..4 {
+                            for r in 0..3 {
+                                for c in 0..3 {
+                                    f_prev[r][c] += x[k][r] * t.g[k][c];
+                                }
+                            }
+                        }
+                        *cp = m3_t_m(f_prev, f_prev);
+                    });
+            }
 
             let h2_inv = 1.0 / (h * h);
             let kd = self.problem.config.damping;
@@ -2045,332 +2499,116 @@ impl CpuVbdSolver {
             let margin = self.problem.contact_margin;
             let self_col = self.problem.config.self_collision;
             let d_hat = self.problem.config.contact_thickness.max(1e-4);
-            let prob = &self.problem;
 
-            let mut sc_list = if self_col {
-                build_self_contacts(prob, &self.pos)
+            if self_col {
+                build_self_contacts_into(
+                    &self.problem,
+                    &self.pos,
+                    &mut self.sc_scratch,
+                    &mut self.sc_list,
+                );
             } else {
-                SelfContactList::empty(0)
-            };
+                self.sc_list.pairs.clear();
+            }
 
             for it in 0..iterations {
                 if self_col && iterations >= 6 && it == iterations / 2 {
-                    sc_list = build_self_contacts(prob, &self.pos);
+                    build_self_contacts_into(
+                        &self.problem,
+                        &self.pos,
+                        &mut self.sc_scratch,
+                        &mut self.sc_list,
+                    );
                 }
-                for color_verts in &prob.coloring.colors {
-                    if color_verts.is_empty() {
+                for color_idx in 0..self.problem.coloring.colors.len() {
+                    let color_len = self.problem.coloring.colors[color_idx].len();
+                    if color_len == 0 {
                         continue;
                     }
-                    let pos_slice = &self.pos;
-                    let y_slice = &self.y_target;
-                    let floor_k_slice = &self.floor_k_pen;
-                    let floor_lam_slice = &self.floor_lambda;
-                    let self_k_slice = &self.self_k_pen;
-                    let col_k_slice = &self.col_k_pen;
-                    let col_lam_slice = &self.col_lambda;
-                    let cprev_slice = &self.c_prev;
-                    let sc_ref = &sc_list;
-
-                    self.updates.clear();
-                    color_verts
-                        .par_iter()
-                        .map(|&i| {
-                            if prob.pinned[i] {
-                                return [0.0; 3];
+                    if color_len < 256 {
+                        for k in 0..color_len {
+                            let i = self.problem.coloring.colors[color_idx][k];
+                            if self.problem.pinned[i] {
+                                continue;
                             }
-                            let mi = prob.masses[i];
-                            let xi = pos_slice[i];
-                            let yi = y_slice[i];
+                            let dx = eval_and_solve_vertex(
+                                &self.problem,
+                                &self.pos,
+                                &self.pos_prev,
+                                &self.y_target,
+                                &self.floor_k_pen,
+                                &self.floor_lambda,
+                                &self.self_k_pen,
+                                &self.col_k_pen,
+                                &self.col_lambda,
+                                &self.c_prev,
+                                &self.sub_cols,
+                                &self.sc_list,
+                                i,
+                                h,
+                                h2_inv,
+                                kd,
+                                floor_z,
+                                mu_f_floor,
+                                margin,
+                                self_col,
+                                d_hat,
+                            );
+                            self.pos[i] = vadd(self.pos[i], dx);
+                        }
+                    } else {
+                        let prob = &self.problem;
+                        let color_verts = &prob.coloring.colors[color_idx];
+                        let pos_slice = &self.pos;
+                        let pos_prev_slice = &self.pos_prev;
+                        let y_slice = &self.y_target;
+                        let floor_k_slice = &self.floor_k_pen;
+                        let floor_lam_slice = &self.floor_lambda;
+                        let self_k_slice = &self.self_k_pen;
+                        let col_k_slice = &self.col_k_pen;
+                        let col_lam_slice = &self.col_lambda;
+                        let cprev_slice = &self.c_prev;
+                        let cols_slice = &self.sub_cols;
+                        let sc_ref = &self.sc_list;
 
-                            let mut f = vscale(vsub(yi, xi), mi * h2_inv);
-                            let mut h_mat = [
-                                [mi * h2_inv, 0.0, 0.0],
-                                [0.0, mi * h2_inv, 0.0],
-                                [0.0, 0.0, mi * h2_inv],
-                            ];
-
-                            for &ei in &prob.v_to_edges[i] {
-                                let e = &prob.edges[ei];
-                                let other = if e.a as usize == i {
-                                    e.b as usize
-                                } else {
-                                    e.a as usize
-                                };
-                                let x_other = pos_slice[other];
-                                let (_, grad, h_e) =
-                                    eval_stretch_spring(xi, x_other, e.rest_len, e.stiffness);
-                                for r in 0..3 {
-                                    f[r] -= grad[r];
-                                    for c in 0..3 {
-                                        h_mat[r][c] += h_e[r][c];
-                                    }
+                        self.updates.clear();
+                        color_verts
+                            .par_iter()
+                            .with_min_len(64)
+                            .map(|&i| {
+                                if prob.pinned[i] {
+                                    return [0.0; 3];
                                 }
-                                if kd > 0.0 {
-                                    let d = vsub(xi, x_other);
-                                    let l = vnorm(d);
-                                    let d_prev = vsub(pos_prev[i], pos_prev[other]);
-                                    let l_prev = vnorm(d_prev);
-                                    if l > 1e-12 && l_prev > 1e-12 {
-                                        let n = vscale(d, 1.0 / l);
-                                        let dl_rate = (l - l_prev) / h;
-                                        let fd = e.stiffness * kd * dl_rate;
-                                        for r in 0..3 {
-                                            f[r] -= fd * n[r];
-                                            for c in 0..3 {
-                                                h_mat[r][c] += (kd / h) * h_e[r][c];
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            for &(bi, slot) in &prob.v_to_bends[i] {
-                                let b = &prob.bends[bi];
-                                let x0 = pos_slice[b.v0 as usize];
-                                let x1 = pos_slice[b.v1 as usize];
-                                let x2 = pos_slice[b.v2 as usize];
-                                let x3 = pos_slice[b.v3 as usize];
-                                let (_, grad, h_e, _, u) = eval_dihedral_bend(
-                                    x0,
-                                    x1,
-                                    x2,
-                                    x3,
-                                    b.rest_angle,
-                                    b.k_bend,
-                                );
-                                let s = slot as usize;
-                                for r in 0..3 {
-                                    f[r] -= grad[s][r];
-                                    for c in 0..3 {
-                                        h_mat[r][c] += h_e[s][r][c];
-                                    }
-                                }
-                                if kd > 0.0 {
-                                    let mut dtheta_dt = 0.0;
-                                    let verts = [b.v0, b.v1, b.v2, b.v3];
-                                    for k in 0..4 {
-                                        let vk = verts[k] as usize;
-                                        dtheta_dt += vdot(u[k], vsub(pos_slice[vk], pos_prev[vk])) / h;
-                                    }
-                                    let fd = b.k_bend * kd * dtheta_dt;
-                                    for r in 0..3 {
-                                        f[r] -= fd * u[s][r];
-                                        for c in 0..3 {
-                                            h_mat[r][c] += (kd / h) * h_e[s][r][c];
-                                        }
-                                    }
-                                }
-                            }
-
-                            let mut tet_w_j: Vec<([f64; 3], f64)> =
-                                Vec::with_capacity(prob.v_to_tets[i].len());
-                            for &(ti, slot) in &prob.v_to_tets[i] {
-                                let t = &prob.tets[ti];
-                                let x = [
-                                    pos_slice[t.v[0] as usize],
-                                    pos_slice[t.v[1] as usize],
-                                    pos_slice[t.v[2] as usize],
-                                    pos_slice[t.v[3] as usize],
-                                ];
-                                let (_, grad, h_e, j_det, w_vecs, f_def) =
-                                    eval_tet_neohookean(x, t.rest_vol, t.g, prob.mu, prob.lam_nh);
-                                let s = slot as usize;
-                                tet_w_j.push((w_vecs[s], j_det));
-                                for r in 0..3 {
-                                    f[r] -= grad[s][r];
-                                    for c in 0..3 {
-                                        h_mat[r][c] += h_e[s][r][c];
-                                    }
-                                }
-                                if kd > 0.0 {
-                                    let c_cur = m3_t_m(f_def, f_def);
-                                    let cp = cprev_slice[ti];
-                                    let mut de = [[0.0; 3]; 3];
-                                    let mut tr_de = 0.0;
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            de[a][b] = 0.5 * (c_cur[a][b] - cp[a][b]);
-                                        }
-                                        tr_de += de[a][a];
-                                    }
-                                    let mut s0 = [[0.0; 3]; 3];
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            let eye = if a == b { prob.lam_nh * tr_de } else { 0.0 };
-                                            s0[a][b] = 2.0 * prob.mu * de[a][b] + eye;
-                                        }
-                                    }
-                                    let pd = m3_mm(f_def, s0);
-                                    let dh_v = t.rest_vol * kd / h;
-                                    f = vsub(f, vscale(m3_mv(pd, t.g[s]), dh_v));
-
-                                    let fg = m3_mv(f_def, t.g[s]);
-                                    let g2 = vnorm2(t.g[s]);
-                                    let fft = m3_m_mt(f_def);
-                                    let s0g = vdot(t.g[s], m3_mv(s0, t.g[s])).max(0.0);
-                                    for r in 0..3 {
-                                        for c in 0..3 {
-                                            let eye = if r == c { s0g } else { 0.0 };
-                                            h_mat[r][c] += dh_v
-                                                * (prob.mu * g2 * fft[r][c]
-                                                    + (prob.mu + prob.lam_nh) * fg[r] * fg[c]
-                                                    + eye);
-                                        }
-                                    }
-                                }
-                            }
-
-                            for &(ri, slot) in &prob.v_to_rods[i] {
-                                let rd = &prob.rods[ri];
-                                let (_, grad, h_e, j_mats) = eval_rod_bend(
-                                    pos_slice[rd.v[0] as usize],
-                                    pos_slice[rd.v[1] as usize],
-                                    pos_slice[rd.v[2] as usize],
-                                    rd.k_bend,
-                                );
-                                let s = slot as usize;
-                                for r in 0..3 {
-                                    f[r] -= grad[s][r];
-                                    for c in 0..3 {
-                                        h_mat[r][c] += h_e[s][r][c];
-                                    }
-                                }
-                                if kd > 0.0 {
-                                    let mut ddot = [0.0; 3];
-                                    for k in 0..3 {
-                                        let vk = rd.v[k] as usize;
-                                        let v_k = vscale(vsub(pos_slice[vk], pos_prev[vk]), 1.0 / h);
-                                        let contrib = m3_mv(j_mats[k], v_k);
-                                        ddot = vadd(ddot, contrib);
-                                    }
-                                    let jt = &j_mats[s];
-                                    for r in 0..3 {
-                                        let f_damp_r = kd * rd.k_bend * (jt[0][r] * ddot[0] + jt[1][r] * ddot[1] + jt[2][r] * ddot[2]);
-                                        f[r] -= f_damp_r;
-                                        for c in 0..3 {
-                                            h_mat[r][c] += (kd / h) * h_e[s][r][c];
-                                        }
-                                    }
-                                }
-                            }
-
-                            if floor_z.is_finite() {
-                                let phi = xi[2] - floor_z;
-                                let _ = eval_contact_vertex(
-                                    xi,
-                                    pos_prev[i],
-                                    phi,
-                                    [0.0, 0.0, 1.0],
-                                    [0.0; 3],
-                                    margin,
-                                    floor_k_slice[i],
-                                    floor_lam_slice[i],
+                                eval_and_solve_vertex(
+                                    prob,
+                                    pos_slice,
+                                    pos_prev_slice,
+                                    y_slice,
+                                    floor_k_slice,
+                                    floor_lam_slice,
+                                    self_k_slice,
+                                    col_k_slice,
+                                    col_lam_slice,
+                                    cprev_slice,
+                                    cols_slice,
+                                    sc_ref,
+                                    i,
+                                    h,
+                                    h2_inv,
+                                    kd,
+                                    floor_z,
                                     mu_f_floor,
-                                    h,
-                                    &mut f,
-                                    &mut h_mat,
-                                );
-                            }
-                            for (cid, col) in sub_cols.iter().enumerate() {
-                                let (phi, n, v_surf) = eval_collider_sdf(col, xi);
-                                let mu_eff = 0.5 * (mu_f_floor + col.friction.max(0.0));
-                                let slot_idx = cid * nv + i;
-                                let _ = eval_contact_vertex(
-                                    xi,
-                                    pos_prev[i],
-                                    phi,
-                                    n,
-                                    v_surf,
                                     margin,
-                                    col_k_slice[slot_idx],
-                                    col_lam_slice[slot_idx],
-                                    mu_eff,
-                                    h,
-                                    &mut f,
-                                    &mut h_mat,
-                                );
-                            }
+                                    self_col,
+                                    d_hat,
+                                )
+                            })
+                            .collect_into_vec(&mut self.updates);
 
-                            if self_col && !sc_ref.pairs.is_empty() {
-                                let sc0 = sc_ref.v_off[i] as usize;
-                                let sc1 = sc_ref.v_off[i + 1] as usize;
-                                for &packed in &sc_ref.v_list[sc0..sc1] {
-                                    let pid = (packed >> 3) as usize;
-                                    let slot = (packed & 3) as usize;
-                                    match sc_ref.pairs[pid] {
-                                        SelfContactPair::VertexVertex { a, b, sc_mult } => {
-                                            let other = if slot == 0 { b } else { a } as usize;
-                                            let k_s = self_k_slice[i].max(self_k_slice[other]);
-                                            let _ = eval_self_contact_vv(
-                                                xi,
-                                                pos_slice[other],
-                                                pos_prev[i],
-                                                pos_prev[other],
-                                                d_hat,
-                                                k_s,
-                                                mu_f_floor,
-                                                h,
-                                                sc_mult as f64,
-                                                &mut f,
-                                                &mut h_mat,
-                                            );
-                                        }
-                                        SelfContactPair::SegSeg { v, sc_mult_packed } => {
-                                            let xs = [
-                                                pos_slice[v[0] as usize],
-                                                pos_slice[v[1] as usize],
-                                                pos_slice[v[2] as usize],
-                                                pos_slice[v[3] as usize],
-                                            ];
-                                            let xps = [
-                                                pos_prev[v[0] as usize],
-                                                pos_prev[v[1] as usize],
-                                                pos_prev[v[2] as usize],
-                                                pos_prev[v[3] as usize],
-                                            ];
-                                            let k_s = self_k_slice[v[0] as usize]
-                                                .max(self_k_slice[v[1] as usize])
-                                                .max(self_k_slice[v[2] as usize])
-                                                .max(self_k_slice[v[3] as usize]);
-                                            let h_scale =
-                                                ((sc_mult_packed >> (slot * 4)) & 0xf).max(1) as f64;
-                                            let _ = eval_self_contact_ss(
-                                                xs,
-                                                xps,
-                                                slot,
-                                                d_hat,
-                                                k_s,
-                                                mu_f_floor,
-                                                h,
-                                                h_scale,
-                                                &mut f,
-                                                &mut h_mat,
-                                            );
-                                        }
-                                    }
-                                }
+                        for (slot, &vi) in color_verts.iter().enumerate() {
+                            if !prob.pinned[vi] {
+                                self.pos[vi] = vadd(self.pos[vi], self.updates[slot]);
                             }
-
-                            let mut dx = solve_3x3_ldlt(h_mat, f);
-                            if !tet_w_j.is_empty() {
-                                let mut alpha = 1.0_f64;
-                                for &(wk, j_cur) in &tet_w_j {
-                                    let dj = vdot(wk, dx);
-                                    let j_target = (0.02_f64).min(0.5 * j_cur);
-                                    if j_cur + dj < j_target && dj < -1e-18 {
-                                        let a = (0.9 * (j_cur - j_target) / (-dj)).clamp(0.0, 1.0);
-                                        alpha = alpha.min(a);
-                                    }
-                                }
-                                dx = vscale(dx, alpha);
-                            }
-                            dx
-                        })
-                        .collect_into_vec(&mut self.updates);
-
-                    for (slot, &vi) in color_verts.iter().enumerate() {
-                        if !prob.pinned[vi] {
-                            self.pos[vi] = vadd(self.pos[vi], self.updates[slot]);
                         }
                     }
                 }
@@ -2379,6 +2617,7 @@ impl CpuVbdSolver {
             let inv_h = 1.0 / h;
             let beta_al = 0.5_f64;
             let pen_thresh = 0.25 * margin.max(1.0e-3);
+            let prob = &self.problem;
             for i in 0..nv {
                 if prob.pinned[i] {
                     self.vel[i] = [0.0; 3];
@@ -2408,7 +2647,7 @@ impl CpuVbdSolver {
                         self.floor_k_pen[i] = (fk * 0.8).max(k_base);
                     }
                 }
-                for (cid, col) in sub_cols.iter().enumerate() {
+                for (cid, col) in self.sub_cols.iter().enumerate() {
                     let slot_idx = cid * nv + i;
                     let kc = self.col_k_pen[slot_idx];
                     let lam = self.col_lambda[slot_idx];
@@ -2451,15 +2690,18 @@ impl CpuVbdSolver {
                 }
             }
 
-            if self_col && !sc_list.pairs.is_empty() {
-                let mut max_self_pen = vec![0.0_f64; nv];
-                for p in &sc_list.pairs {
+            if self_col && !self.sc_list.pairs.is_empty() {
+                self.max_self_pen.resize(nv, 0.0);
+                self.max_self_pen.fill(0.0);
+                for p in &self.sc_list.pairs {
                     match *p {
                         SelfContactPair::VertexVertex { a, b, .. } => {
                             let dp = d_hat - vnorm(vsub(self.pos[a as usize], self.pos[b as usize]));
                             if dp > 0.0 {
-                                max_self_pen[a as usize] = max_self_pen[a as usize].max(dp);
-                                max_self_pen[b as usize] = max_self_pen[b as usize].max(dp);
+                                self.max_self_pen[a as usize] =
+                                    self.max_self_pen[a as usize].max(dp);
+                                self.max_self_pen[b as usize] =
+                                    self.max_self_pen[b as usize].max(dp);
                             }
                         }
                         SelfContactPair::SegSeg { v, .. } => {
@@ -2472,7 +2714,8 @@ impl CpuVbdSolver {
                             let dp = d_hat - dist;
                             if dp > 0.0 {
                                 for &vi in &v {
-                                    max_self_pen[vi as usize] = max_self_pen[vi as usize].max(dp);
+                                    self.max_self_pen[vi as usize] =
+                                        self.max_self_pen[vi as usize].max(dp);
                                 }
                             }
                         }
@@ -2485,9 +2728,9 @@ impl CpuVbdSolver {
                     let k_self_base = (25.0 * prob.masses[i] / (h * h)).max(prob.k_pen_base);
                     let k_self_max = (1.0e3 * prob.masses[i] / (h * h)).max(prob.k_pen_max);
                     let ks = self.self_k_pen[i];
-                    if max_self_pen[i] > 0.1 * d_hat {
+                    if self.max_self_pen[i] > 0.1 * d_hat {
                         self.self_k_pen[i] = (ks * 1.5).min(k_self_max);
-                    } else if max_self_pen[i] <= 0.0 {
+                    } else if self.max_self_pen[i] <= 0.0 {
                         self.self_k_pen[i] = (ks * 0.85).max(k_self_base);
                     }
                 }
@@ -2610,5 +2853,80 @@ mod tests {
         assert!(st.com[2] > 0.004 && st.com[2] < 0.20, "com_z={}", st.com[2]);
         assert!(min_z > -0.005 && max_z < 0.35, "pile z=[{min_z}, {max_z}]");
         assert!(st.kinetic_energy.is_finite() && st.kinetic_energy < 2.0);
+    }
+
+    #[test]
+    fn pin_modes_and_softtet_margin_align_with_canonical_problem() {
+        let cloth_se = VbdProblem::from_config(&VbdConfig {
+            kind: BodyKind::Cloth,
+            dims: [1.0, 1.0, 0.002],
+            pos: [0.0, 0.0, 1.0],
+            nx: 3,
+            ny: 3,
+            nz: 1,
+            rho: 400.0,
+            young: 5.0e4,
+            nu: 0.3,
+            bending: 1.0e-3,
+            damping: 0.01,
+            substeps: 4,
+            iterations: 8,
+            pin_mode: PinMode::StartEnd,
+            friction: 0.3,
+            floor_z: 0.0,
+            self_collision: false,
+            contact_thickness: 0.008,
+        })
+        .unwrap();
+        assert_eq!(cloth_se.pinned.iter().filter(|&&p| p).count(), 4);
+
+        let tet_tc = VbdProblem::from_config(&VbdConfig {
+            kind: BodyKind::SoftTet,
+            dims: [0.2, 0.2, 0.2],
+            pos: [0.0, 0.0, 0.5],
+            nx: 2,
+            ny: 2,
+            nz: 2,
+            rho: 1000.0,
+            young: 2.0e4,
+            nu: 0.35,
+            bending: 0.0,
+            damping: 0.01,
+            substeps: 4,
+            iterations: 8,
+            pin_mode: PinMode::TwoCorners,
+            friction: 0.3,
+            floor_z: 0.0,
+            self_collision: false,
+            contact_thickness: 0.008,
+        })
+        .unwrap();
+        assert_eq!(tet_tc.contact_margin, 0.0);
+        // z == nz (iz=2), y == ny (iy=2), x in {0, 2}: indices 2*9 + 2*3 + 0 = 24, +2 = 26
+        assert!(tet_tc.pinned[24] && tet_tc.pinned[26]);
+        assert_eq!(tet_tc.pinned.iter().filter(|&&p| p).count(), 2);
+
+        let rod_te = VbdProblem::from_config(&VbdConfig {
+            kind: BodyKind::CableRod,
+            dims: [1.0, 0.006, 0.0],
+            pos: [0.0, 0.0, 0.5],
+            nx: 4,
+            ny: 1,
+            nz: 1,
+            rho: 1200.0,
+            young: 1.0e6,
+            nu: 0.3,
+            bending: 1.0e-3,
+            damping: 0.01,
+            substeps: 4,
+            iterations: 8,
+            pin_mode: PinMode::TopEdge,
+            friction: 0.3,
+            floor_z: 0.0,
+            self_collision: false,
+            contact_thickness: 0.008,
+        })
+        .unwrap();
+        assert!(rod_te.pinned[0] && rod_te.pinned[4]);
     }
 }

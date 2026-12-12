@@ -4,11 +4,11 @@
 use rayon::prelude::*;
 
 use crate::constraints::{
-    Collider, SelfContactList, SelfContactPair, VbdProblem, VbdStepStats, build_self_contacts,
-    eval_collider_sdf, eval_dihedral_bend, eval_rod_bend, eval_self_contact_ss,
-    eval_self_contact_vv, eval_stretch_spring, eval_tet_neohookean, m3_cof, m3_det, m3_m_mt,
-    m3_mm, m3_mv, m3_t_m, seg_seg_distance, solve_3x3_ldlt, vadd, vcross, vdot, vnorm, vnorm2,
-    vscale, vsub,
+    Collider, SelfContactList, SelfContactPair, SelfContactScratch, VbdProblem, VbdStepStats,
+    build_self_contacts_into, eval_collider_sdf, eval_dihedral_bend, eval_rod_bend,
+    eval_self_contact_ss, eval_self_contact_vv, eval_stretch_spring, eval_tet_neohookean, m3_cof,
+    m3_det, m3_m_mt, m3_mm, m3_mv, m3_t_m, seg_seg_distance, solve_3x3_ldlt, vadd, vcross, vdot,
+    vnorm, vnorm2, vscale, vsub,
 };
 
 #[inline]
@@ -115,6 +115,373 @@ fn eval_contact_vertex(
     Some((d_pen, fc))
 }
 
+const MAX_TET_CACHE: usize = 24;
+
+#[inline]
+fn apply_tet_barrier(j_cur: f64, w_k: [f64; 3], dx: [f64; 3], alpha: f64) -> f64 {
+    let slope = vdot(w_k, dx);
+    if slope < -1.0e-18 {
+        if j_cur <= 0.0 {
+            return 0.0;
+        }
+        let j_target = (0.02_f64).min(0.5 * j_cur);
+        if j_cur + slope < j_target {
+            let a = (0.9 * (j_cur - j_target) / (-slope)).clamp(0.0, 1.0);
+            return alpha.min(a);
+        }
+    }
+    alpha
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_and_solve_vertex(
+    prob: &VbdProblem,
+    pos_ref: &[[f64; 3]],
+    pos_prev_ref: &[[f64; 3]],
+    y_ref: &[[f64; 3]],
+    floor_k_ref: &[f64],
+    floor_lam_ref: &[f64],
+    self_k_ref: &[f64],
+    col_k_ref: &[f64],
+    col_lam_ref: &[f64],
+    cprev_ref: &[[[f64; 3]; 3]],
+    cols_ref: &[Collider],
+    sc_ref: &SelfContactList,
+    i: usize,
+    h: f64,
+    damping: f64,
+    mu: f64,
+    lam_nh: f64,
+    floor_z: f64,
+    friction: f64,
+    margin: f64,
+    self_col: bool,
+    d_hat: f64,
+) -> [f64; 3] {
+    let nv = prob.num_verts();
+    let m_i = prob.masses[i];
+    let m_h2 = m_i / (h * h);
+    let mut f = vscale(vsub(pos_ref[i], y_ref[i]), -m_h2);
+    let mut h_mat = [[m_h2, 0.0, 0.0], [0.0, m_h2, 0.0], [0.0, 0.0, m_h2]];
+
+    // 1. Stretch springs
+    let e0 = prob.v_edge_off[i] as usize;
+    let e1 = prob.v_edge_off[i + 1] as usize;
+    for &packed in &prob.v_edge_list[e0..e1] {
+        let eid = (packed >> 1) as usize;
+        let slot = packed & 1;
+        let edge = &prob.edges[eid];
+        let other = if slot == 0 { edge.b } else { edge.a } as usize;
+        let (_, ga, hs) = eval_stretch_spring(
+            pos_ref[i],
+            pos_ref[other],
+            edge.rest_len,
+            edge.stiffness,
+        );
+        f = vsub(f, ga);
+        for a in 0..3 {
+            for b in 0..3 {
+                h_mat[a][b] += hs[a][b];
+            }
+        }
+        if damping > 0.0 {
+            let dv = vsub(
+                vsub(pos_ref[i], pos_prev_ref[i]),
+                vsub(pos_ref[other], pos_prev_ref[other]),
+            );
+            let dh = damping / h;
+            let fd = vscale(m3_mv(hs, dv), dh);
+            f = vsub(f, fd);
+            for a in 0..3 {
+                for b in 0..3 {
+                    h_mat[a][b] += dh * hs[a][b];
+                }
+            }
+        }
+    }
+
+    // 2. Cloth dihedral bends
+    let b0 = prob.v_bend_off[i] as usize;
+    let b1 = prob.v_bend_off[i + 1] as usize;
+    for &packed in &prob.v_bend_list[b0..b1] {
+        let bid = (packed >> 2) as usize;
+        let slot = (packed & 3) as usize;
+        let bend = &prob.bends[bid];
+        if bend.k_bend <= 0.0 {
+            continue;
+        }
+        let vs = [bend.v0, bend.v1, bend.v2, bend.v3];
+        let (_, gb, hb, _, ub) = eval_dihedral_bend(
+            pos_ref[vs[0] as usize],
+            pos_ref[vs[1] as usize],
+            pos_ref[vs[2] as usize],
+            pos_ref[vs[3] as usize],
+            bend.rest_angle,
+            bend.k_bend,
+        );
+        f = vsub(f, gb[slot]);
+        for a in 0..3 {
+            for b in 0..3 {
+                h_mat[a][b] += hb[slot][a][b];
+            }
+        }
+        if damping > 0.0 {
+            let mut dth = 0.0;
+            for m in 0..4 {
+                dth += vdot(
+                    ub[m],
+                    vsub(
+                        pos_ref[vs[m] as usize],
+                        pos_prev_ref[vs[m] as usize],
+                    ),
+                );
+            }
+            let dh = damping / h;
+            f = vsub(f, vscale(ub[slot], dh * bend.k_bend * dth));
+            for a in 0..3 {
+                for b in 0..3 {
+                    h_mat[a][b] += dh * hb[slot][a][b];
+                }
+            }
+        }
+    }
+
+    // 3. SoftTet Stable Neo-Hookean
+    let t0 = prob.v_tet_off[i] as usize;
+    let t1 = prob.v_tet_off[i + 1] as usize;
+    let mut tet_cache = [(0.0_f64, [0.0_f64; 3]); MAX_TET_CACHE];
+    let mut tet_count = 0usize;
+    for &packed in &prob.v_tet_list[t0..t1] {
+        let tid = (packed >> 2) as usize;
+        let slot = (packed & 3) as usize;
+        let tet = &prob.tets[tid];
+        let x_tet = [
+            pos_ref[tet.v[0] as usize],
+            pos_ref[tet.v[1] as usize],
+            pos_ref[tet.v[2] as usize],
+            pos_ref[tet.v[3] as usize],
+        ];
+        let (_, gt, ht, j_cur, f_mat, cof) =
+            eval_tet_neohookean(x_tet, tet.rest_vol, tet.g, mu, lam_nh);
+        f = vsub(f, gt[slot]);
+        let w_k = m3_mv(cof, tet.g[slot]);
+        if tet_count < MAX_TET_CACHE {
+            tet_cache[tet_count] = (j_cur, w_k);
+        }
+        tet_count += 1;
+        for a in 0..3 {
+            for b in 0..3 {
+                h_mat[a][b] += ht[slot][a][b];
+            }
+        }
+        if damping > 0.0 {
+            let c_cur = m3_t_m(f_mat);
+            let mut de = [[0.0; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    de[a][b] = 0.5 * (c_cur[a][b] - cprev_ref[tid][a][b]);
+                }
+            }
+            let tr_de = de[0][0] + de[1][1] + de[2][2];
+            let mut s0 = [[0.0; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    let eye = if a == b { lam_nh * tr_de } else { 0.0 };
+                    s0[a][b] = 2.0 * mu * de[a][b] + eye;
+                }
+            }
+            let pd = m3_mm(f_mat, s0);
+            let dh_v = tet.rest_vol * damping / h;
+            f = vsub(f, vscale(m3_mv(pd, tet.g[slot]), dh_v));
+
+            let fg = m3_mv(f_mat, tet.g[slot]);
+            let g2 = vnorm2(tet.g[slot]);
+            let fft = m3_m_mt(f_mat);
+            let s0g = vdot(tet.g[slot], m3_mv(s0, tet.g[slot])).max(0.0);
+            for a in 0..3 {
+                for b in 0..3 {
+                    let eye = if a == b { s0g } else { 0.0 };
+                    h_mat[a][b] += dh_v
+                        * (mu * g2 * fft[a][b]
+                            + (mu + lam_nh) * fg[a] * fg[b]
+                            + eye);
+                }
+            }
+        }
+    }
+
+    // 4. CableRod curvature bending
+    let r0 = prob.v_rod_off[i] as usize;
+    let r1 = prob.v_rod_off[i + 1] as usize;
+    for &packed in &prob.v_rod_list[r0..r1] {
+        let rid = (packed >> 2) as usize;
+        let slot = (packed & 3) as usize;
+        let rod = &prob.rods[rid];
+        if rod.k_bend <= 0.0 {
+            continue;
+        }
+        let (_, gr, hr, jr) = eval_rod_bend(
+            pos_ref[rod.v[0] as usize],
+            pos_ref[rod.v[1] as usize],
+            pos_ref[rod.v[2] as usize],
+            rod.k_bend,
+        );
+        f = vsub(f, gr[slot]);
+        for a in 0..3 {
+            for b in 0..3 {
+                h_mat[a][b] += hr[slot][a][b];
+            }
+        }
+        if damping > 0.0 {
+            let mut dr = [0.0; 3];
+            for m in 0..3 {
+                let dxm = vsub(
+                    pos_ref[rod.v[m] as usize],
+                    pos_prev_ref[rod.v[m] as usize],
+                );
+                dr = vadd(dr, m3_mv(jr[m], dxm));
+            }
+            let dh = damping / h;
+            f = vsub(f, vscale(m3_mv(jr[slot], dr), dh * rod.k_bend));
+            for a in 0..3 {
+                for b in 0..3 {
+                    h_mat[a][b] += dh * hr[slot][a][b];
+                }
+            }
+        }
+    }
+
+    // 5. Floor + per-collider Augmented-Lagrangian / AVBD rigid contact
+    if floor_z.is_finite() {
+        let phi_floor = pos_ref[i][2] - floor_z;
+        let _ = eval_contact_vertex(
+            pos_ref[i],
+            pos_prev_ref[i],
+            phi_floor,
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            margin,
+            floor_k_ref[i],
+            floor_lam_ref[i],
+            friction,
+            h,
+            &mut f,
+            &mut h_mat,
+        );
+    }
+
+    for (cid, col) in cols_ref.iter().enumerate() {
+        let (phi, n) = eval_collider_sdf(pos_ref[i], col);
+        let v_surf = vadd(col.vel, vcross(col.angvel, vsub(pos_ref[i], col.pos)));
+        let mu_eff = 0.5 * (friction + col.friction.max(0.0));
+        let slot_idx = cid * nv + i;
+        let _ = eval_contact_vertex(
+            pos_ref[i],
+            pos_prev_ref[i],
+            phi,
+            n,
+            v_surf,
+            margin,
+            col_k_ref[slot_idx],
+            col_lam_ref[slot_idx],
+            mu_eff,
+            h,
+            &mut f,
+            &mut h_mat,
+        );
+    }
+
+    // 6. Spatial-hash self-collision (vertex-vertex & rod segment-segment)
+    if self_col && !sc_ref.pairs.is_empty() {
+        let sc0 = sc_ref.v_off[i] as usize;
+        let sc1 = sc_ref.v_off[i + 1] as usize;
+        for &packed in &sc_ref.v_list[sc0..sc1] {
+            let pid = (packed >> 3) as usize;
+            let slot = (packed & 3) as usize;
+            match sc_ref.pairs[pid] {
+                SelfContactPair::VertexVertex { a, b, sc_mult } => {
+                    let other = if slot == 0 { b } else { a } as usize;
+                    let k_s = self_k_ref[i].max(self_k_ref[other]);
+                    let _ = eval_self_contact_vv(
+                        pos_ref[i],
+                        pos_ref[other],
+                        pos_prev_ref[i],
+                        pos_prev_ref[other],
+                        d_hat,
+                        k_s,
+                        friction,
+                        h,
+                        sc_mult as f64,
+                        &mut f,
+                        &mut h_mat,
+                    );
+                }
+                SelfContactPair::SegSeg { v, sc_mult_packed } => {
+                    let xs = [
+                        pos_ref[v[0] as usize],
+                        pos_ref[v[1] as usize],
+                        pos_ref[v[2] as usize],
+                        pos_ref[v[3] as usize],
+                    ];
+                    let xps = [
+                        pos_prev_ref[v[0] as usize],
+                        pos_prev_ref[v[1] as usize],
+                        pos_prev_ref[v[2] as usize],
+                        pos_prev_ref[v[3] as usize],
+                    ];
+                    let k_s = self_k_ref[v[0] as usize]
+                        .max(self_k_ref[v[1] as usize])
+                        .max(self_k_ref[v[2] as usize])
+                        .max(self_k_ref[v[3] as usize]);
+                    let h_scale = ((sc_mult_packed >> (slot * 4)) & 0xf).max(1) as f64;
+                    let _ = eval_self_contact_ss(
+                        xs,
+                        xps,
+                        slot,
+                        d_hat,
+                        k_s,
+                        friction,
+                        h,
+                        h_scale,
+                        &mut f,
+                        &mut h_mat,
+                    );
+                }
+            }
+        }
+    }
+
+    let dx = solve_3x3_ldlt(h_mat, f);
+    let mut alpha = 1.0_f64;
+    if tet_count > 0 {
+        if tet_count <= MAX_TET_CACHE {
+            for &(j_cur, w_k) in &tet_cache[..tet_count] {
+                alpha = apply_tet_barrier(j_cur, w_k, dx, alpha);
+            }
+        } else {
+            for &packed in &prob.v_tet_list[t0..t1] {
+                let tid = (packed >> 2) as usize;
+                let slot = (packed & 3) as usize;
+                let tet = &prob.tets[tid];
+                let mut f_mat = [[0.0; 3]; 3];
+                for k in 0..4 {
+                    let xk = pos_ref[tet.v[k] as usize];
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            f_mat[r][c] += xk[r] * tet.g[k][c];
+                        }
+                    }
+                }
+                let j_cur = m3_det(f_mat);
+                let cof = m3_cof(f_mat);
+                let w_k = m3_mv(cof, tet.g[slot]);
+                alpha = apply_tet_barrier(j_cur, w_k, dx, alpha);
+            }
+        }
+    }
+    vadd(pos_ref[i], vscale(dx, alpha.clamp(0.0, 1.0)))
+}
+
 /// CPU state and Rayon graph-colored VBD solver with per-collider ADMM/AVBD dual variables
 /// and spatial-hash self-collision.
 pub struct CpuVbdSolver {
@@ -134,6 +501,9 @@ pub struct CpuVbdSolver {
     pub col_lambda_solved: Vec<f64>,
     pub c_prev: Vec<[[f64; 3]; 3]>,
     updates: Vec<(u32, [f64; 3])>,
+    sc_scratch: SelfContactScratch,
+    sc_list: SelfContactList,
+    max_self_pen: Vec<f64>,
 }
 
 impl CpuVbdSolver {
@@ -158,6 +528,9 @@ impl CpuVbdSolver {
             col_lambda_solved: Vec::new(),
             c_prev: vec![[[0.0; 3]; 3]; nt],
             updates: Vec::with_capacity(nv),
+            sc_scratch: SelfContactScratch::default(),
+            sc_list: SelfContactList::empty(nv),
+            max_self_pen: vec![0.0; nv],
         }
     }
 
@@ -182,7 +555,8 @@ impl CpuVbdSolver {
                     new_lam[dst].copy_from_slice(&self.col_lambda[src]);
                 } else {
                     for i in 0..nv {
-                        new_k[new_cid * nv + i] = 10.0 * self.problem.masses[i] / (h * h);
+                        new_k[new_cid * nv + i] =
+                            (10.0 * self.problem.masses[i] / (h * h)).max(self.problem.k_pen_base);
                     }
                 }
             }
@@ -332,8 +706,9 @@ impl CpuVbdSolver {
                     self.pos[i] =
                         vadd(self.pos_prev[i], vadd(vscale(self.vel[i], h), vscale(a_init, h * h)));
                 }
-                let k_base = 10.0 * self.problem.masses[i] / (h * h);
-                let k_self_base = 25.0 * self.problem.masses[i] / (h * h);
+                let k_base = (10.0 * self.problem.masses[i] / (h * h)).max(self.problem.k_pen_base);
+                let k_self_base =
+                    (25.0 * self.problem.masses[i] / (h * h)).max(self.problem.k_pen_base);
                 if self.floor_k_pen[i] < k_base {
                     self.floor_k_pen[i] = k_base;
                 }
@@ -370,350 +745,118 @@ impl CpuVbdSolver {
             let self_col = self.problem.config.self_collision;
             let d_hat = self.problem.config.contact_thickness.max(1e-4);
 
-            let mut sc_list = if self_col {
-                build_self_contacts(&self.problem, &self.pos)
+            if self_col {
+                build_self_contacts_into(
+                    &self.problem,
+                    &self.pos,
+                    2.0 * d_hat,
+                    &mut self.sc_scratch,
+                    &mut self.sc_list,
+                );
             } else {
-                SelfContactList::empty(0)
-            };
+                self.sc_list.pairs.clear();
+            }
 
             for it in 0..iterations {
                 if self_col && iterations >= 6 && it == iterations / 2 {
-                    sc_list = build_self_contacts(&self.problem, &self.pos);
+                    build_self_contacts_into(
+                        &self.problem,
+                        &self.pos,
+                        2.0 * d_hat,
+                        &mut self.sc_scratch,
+                        &mut self.sc_list,
+                    );
                 }
                 for color in 0..self.problem.coloring.num_colors {
                     let c0 = self.problem.coloring.color_offsets[color] as usize;
                     let c1 = self.problem.coloring.color_offsets[color + 1] as usize;
                     let slice = &self.problem.coloring.color_verts[c0..c1];
-                    let prob = &self.problem;
-                    let pos_ref = &self.pos;
-                    let pos_prev_ref = &self.pos_prev;
-                    let y_ref = &self.y_target;
-                    let floor_k_ref = &self.floor_k_pen;
-                    let floor_lam_ref = &self.floor_lambda;
-                    let self_k_ref = &self.self_k_pen;
-                    let col_k_ref = &self.col_k_pen;
-                    let col_lam_ref = &self.col_lambda;
-                    let cprev_ref = &self.c_prev;
-                    let cols_ref = &sub_cols;
-                    let sc_ref = &sc_list;
-
-                    self.updates.clear();
-                    slice
-                        .par_iter()
-                        .map(|&v_u32| {
+                    if slice.len() < 256 {
+                        for &v_u32 in slice {
                             let i = v_u32 as usize;
-                            if prob.pinned[i] {
-                                return (v_u32, pos_ref[i]);
+                            if self.problem.pinned[i] {
+                                continue;
                             }
-                            let m_i = prob.masses[i];
-                            let m_h2 = m_i / (h * h);
-                            let mut f = vscale(vsub(pos_ref[i], y_ref[i]), -m_h2);
-                            let mut h_mat = [[m_h2, 0.0, 0.0], [0.0, m_h2, 0.0], [0.0, 0.0, m_h2]];
+                            let x_new = eval_and_solve_vertex(
+                                &self.problem,
+                                &self.pos,
+                                &self.pos_prev,
+                                &self.y_target,
+                                &self.floor_k_pen,
+                                &self.floor_lambda,
+                                &self.self_k_pen,
+                                &self.col_k_pen,
+                                &self.col_lambda,
+                                &self.c_prev,
+                                &sub_cols,
+                                &self.sc_list,
+                                i,
+                                h,
+                                damping,
+                                mu,
+                                lam_nh,
+                                floor_z,
+                                friction,
+                                margin,
+                                self_col,
+                                d_hat,
+                            );
+                            self.pos[i] = x_new;
+                        }
+                    } else {
+                        let prob = &self.problem;
+                        let pos_ref = &self.pos;
+                        let pos_prev_ref = &self.pos_prev;
+                        let y_ref = &self.y_target;
+                        let floor_k_ref = &self.floor_k_pen;
+                        let floor_lam_ref = &self.floor_lambda;
+                        let self_k_ref = &self.self_k_pen;
+                        let col_k_ref = &self.col_k_pen;
+                        let col_lam_ref = &self.col_lambda;
+                        let cprev_ref = &self.c_prev;
+                        let cols_ref = &sub_cols;
+                        let sc_ref = &self.sc_list;
 
-                            // 1. Stretch springs
-                            let e0 = prob.v_edge_off[i] as usize;
-                            let e1 = prob.v_edge_off[i + 1] as usize;
-                            for &packed in &prob.v_edge_list[e0..e1] {
-                                let eid = (packed >> 1) as usize;
-                                let slot = packed & 1;
-                                let edge = &prob.edges[eid];
-                                let other = if slot == 0 { edge.b } else { edge.a } as usize;
-                                let (_, ga, hs) = eval_stretch_spring(
-                                    pos_ref[i],
-                                    pos_ref[other],
-                                    edge.rest_len,
-                                    edge.stiffness,
-                                );
-                                f = vsub(f, ga);
-                                for a in 0..3 {
-                                    for b in 0..3 {
-                                        h_mat[a][b] += hs[a][b];
-                                    }
+                        self.updates.clear();
+                        slice
+                            .par_iter()
+                            .with_min_len(64)
+                            .map(|&v_u32| {
+                                let i = v_u32 as usize;
+                                if prob.pinned[i] {
+                                    return (v_u32, pos_ref[i]);
                                 }
-                                if damping > 0.0 {
-                                    let dv = vsub(
-                                        vsub(pos_ref[i], pos_prev_ref[i]),
-                                        vsub(pos_ref[other], pos_prev_ref[other]),
-                                    );
-                                    let dh = damping / h;
-                                    let fd = vscale(m3_mv(hs, dv), dh);
-                                    f = vsub(f, fd);
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            h_mat[a][b] += dh * hs[a][b];
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 2. Cloth dihedral bends
-                            let b0 = prob.v_bend_off[i] as usize;
-                            let b1 = prob.v_bend_off[i + 1] as usize;
-                            for &packed in &prob.v_bend_list[b0..b1] {
-                                let bid = (packed >> 2) as usize;
-                                let slot = (packed & 3) as usize;
-                                let bend = &prob.bends[bid];
-                                if bend.k_bend <= 0.0 {
-                                    continue;
-                                }
-                                let vs = [bend.v0, bend.v1, bend.v2, bend.v3];
-                                let (_, gb, hb, _, ub) = eval_dihedral_bend(
-                                    pos_ref[vs[0] as usize],
-                                    pos_ref[vs[1] as usize],
-                                    pos_ref[vs[2] as usize],
-                                    pos_ref[vs[3] as usize],
-                                    bend.rest_angle,
-                                    bend.k_bend,
-                                );
-                                f = vsub(f, gb[slot]);
-                                for a in 0..3 {
-                                    for b in 0..3 {
-                                        h_mat[a][b] += hb[slot][a][b];
-                                    }
-                                }
-                                if damping > 0.0 {
-                                    let mut dth = 0.0;
-                                    for m in 0..4 {
-                                        dth += vdot(
-                                            ub[m],
-                                            vsub(
-                                                pos_ref[vs[m] as usize],
-                                                pos_prev_ref[vs[m] as usize],
-                                            ),
-                                        );
-                                    }
-                                    let dh = damping / h;
-                                    f = vsub(f, vscale(ub[slot], dh * bend.k_bend * dth));
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            h_mat[a][b] += dh * hb[slot][a][b];
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 3. SoftTet Stable Neo-Hookean
-                            let t0 = prob.v_tet_off[i] as usize;
-                            let t1 = prob.v_tet_off[i + 1] as usize;
-                            let mut j_barriers: Vec<(f64, [f64; 3])> =
-                                Vec::with_capacity(t1 - t0);
-                            for &packed in &prob.v_tet_list[t0..t1] {
-                                let tid = (packed >> 2) as usize;
-                                let slot = (packed & 3) as usize;
-                                let tet = &prob.tets[tid];
-                                let x_tet = [
-                                    pos_ref[tet.v[0] as usize],
-                                    pos_ref[tet.v[1] as usize],
-                                    pos_ref[tet.v[2] as usize],
-                                    pos_ref[tet.v[3] as usize],
-                                ];
-                                let (_, gt, ht, j_cur, f_mat, cof) =
-                                    eval_tet_neohookean(x_tet, tet.rest_vol, tet.g, mu, lam_nh);
-                                f = vsub(f, gt[slot]);
-                                let w_k = m3_mv(cof, tet.g[slot]);
-                                j_barriers.push((j_cur, w_k));
-                                for a in 0..3 {
-                                    for b in 0..3 {
-                                        h_mat[a][b] += ht[slot][a][b];
-                                    }
-                                }
-                                if damping > 0.0 {
-                                    let c_cur = m3_t_m(f_mat);
-                                    let mut de = [[0.0; 3]; 3];
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            de[a][b] = 0.5 * (c_cur[a][b] - cprev_ref[tid][a][b]);
-                                        }
-                                    }
-                                    let tr_de = de[0][0] + de[1][1] + de[2][2];
-                                    let mut s0 = [[0.0; 3]; 3];
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            let eye = if a == b { lam_nh * tr_de } else { 0.0 };
-                                            s0[a][b] = 2.0 * mu * de[a][b] + eye;
-                                        }
-                                    }
-                                    let pd = m3_mm(f_mat, s0);
-                                    let dh_v = tet.rest_vol * damping / h;
-                                    f = vsub(f, vscale(m3_mv(pd, tet.g[slot]), dh_v));
-
-                                    let fg = m3_mv(f_mat, tet.g[slot]);
-                                    let g2 = vnorm2(tet.g[slot]);
-                                    let fft = m3_m_mt(f_mat);
-                                    let s0g = vdot(tet.g[slot], m3_mv(s0, tet.g[slot])).max(0.0);
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            let eye = if a == b { s0g } else { 0.0 };
-                                            h_mat[a][b] += dh_v
-                                                * (mu * g2 * fft[a][b]
-                                                    + (mu + lam_nh) * fg[a] * fg[b]
-                                                    + eye);
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 4. CableRod curvature bending
-                            let r0 = prob.v_rod_off[i] as usize;
-                            let r1 = prob.v_rod_off[i + 1] as usize;
-                            for &packed in &prob.v_rod_list[r0..r1] {
-                                let rid = (packed >> 2) as usize;
-                                let slot = (packed & 3) as usize;
-                                let rod = &prob.rods[rid];
-                                if rod.k_bend <= 0.0 {
-                                    continue;
-                                }
-                                let (_, gr, hr, jr) = eval_rod_bend(
-                                    pos_ref[rod.v[0] as usize],
-                                    pos_ref[rod.v[1] as usize],
-                                    pos_ref[rod.v[2] as usize],
-                                    rod.k_bend,
-                                );
-                                f = vsub(f, gr[slot]);
-                                for a in 0..3 {
-                                    for b in 0..3 {
-                                        h_mat[a][b] += hr[slot][a][b];
-                                    }
-                                }
-                                if damping > 0.0 {
-                                    let mut dr = [0.0; 3];
-                                    for m in 0..3 {
-                                        let dxm = vsub(
-                                            pos_ref[rod.v[m] as usize],
-                                            pos_prev_ref[rod.v[m] as usize],
-                                        );
-                                        dr = vadd(dr, vscale(m3_mv(jr[m], dxm), 1.0));
-                                    }
-                                    let dh = damping / h;
-                                    f = vsub(f, vscale(m3_mv(jr[slot], dr), dh * rod.k_bend));
-                                    for a in 0..3 {
-                                        for b in 0..3 {
-                                            h_mat[a][b] += dh * hr[slot][a][b];
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 5. Floor + per-collider Augmented-Lagrangian / AVBD rigid contact
-                            if floor_z.is_finite() {
-                                let phi_floor = pos_ref[i][2] - floor_z;
-                                let _ = eval_contact_vertex(
-                                    pos_ref[i],
-                                    pos_prev_ref[i],
-                                    phi_floor,
-                                    [0.0, 0.0, 1.0],
-                                    [0.0; 3],
-                                    margin,
-                                    floor_k_ref[i],
-                                    floor_lam_ref[i],
+                                let x_new = eval_and_solve_vertex(
+                                    prob,
+                                    pos_ref,
+                                    pos_prev_ref,
+                                    y_ref,
+                                    floor_k_ref,
+                                    floor_lam_ref,
+                                    self_k_ref,
+                                    col_k_ref,
+                                    col_lam_ref,
+                                    cprev_ref,
+                                    cols_ref,
+                                    sc_ref,
+                                    i,
+                                    h,
+                                    damping,
+                                    mu,
+                                    lam_nh,
+                                    floor_z,
                                     friction,
-                                    h,
-                                    &mut f,
-                                    &mut h_mat,
-                                );
-                            }
-
-                            for (cid, col) in cols_ref.iter().enumerate() {
-                                let (phi, n) = eval_collider_sdf(pos_ref[i], col);
-                                let v_surf =
-                                    vadd(col.vel, vcross(col.angvel, vsub(pos_ref[i], col.pos)));
-                                let mu_eff = 0.5 * (friction + col.friction.max(0.0));
-                                let slot_idx = cid * nv + i;
-                                let _ = eval_contact_vertex(
-                                    pos_ref[i],
-                                    pos_prev_ref[i],
-                                    phi,
-                                    n,
-                                    v_surf,
                                     margin,
-                                    col_k_ref[slot_idx],
-                                    col_lam_ref[slot_idx],
-                                    mu_eff,
-                                    h,
-                                    &mut f,
-                                    &mut h_mat,
+                                    self_col,
+                                    d_hat,
                                 );
-                            }
+                                (v_u32, x_new)
+                            })
+                            .collect_into_vec(&mut self.updates);
 
-                            // 6. Spatial-hash self-collision (vertex-vertex & rod segment-segment)
-                            if self_col && !sc_ref.pairs.is_empty() {
-                                let sc0 = sc_ref.v_off[i] as usize;
-                                let sc1 = sc_ref.v_off[i + 1] as usize;
-                                for &packed in &sc_ref.v_list[sc0..sc1] {
-                                    let pid = (packed >> 3) as usize;
-                                    let slot = (packed & 3) as usize;
-                                    match sc_ref.pairs[pid] {
-                                        SelfContactPair::VertexVertex { a, b, sc_mult } => {
-                                            let other = if slot == 0 { b } else { a } as usize;
-                                            let k_s = self_k_ref[i].max(self_k_ref[other]);
-                                            let _ = eval_self_contact_vv(
-                                                pos_ref[i],
-                                                pos_ref[other],
-                                                pos_prev_ref[i],
-                                                pos_prev_ref[other],
-                                                d_hat,
-                                                k_s,
-                                                friction,
-                                                h,
-                                                sc_mult as f64,
-                                                &mut f,
-                                                &mut h_mat,
-                                            );
-                                        }
-                                        SelfContactPair::SegSeg { v, sc_mult_packed } => {
-                                            let xs = [
-                                                pos_ref[v[0] as usize],
-                                                pos_ref[v[1] as usize],
-                                                pos_ref[v[2] as usize],
-                                                pos_ref[v[3] as usize],
-                                            ];
-                                            let xps = [
-                                                pos_prev_ref[v[0] as usize],
-                                                pos_prev_ref[v[1] as usize],
-                                                pos_prev_ref[v[2] as usize],
-                                                pos_prev_ref[v[3] as usize],
-                                            ];
-                                            let k_s = self_k_ref[v[0] as usize]
-                                                .max(self_k_ref[v[1] as usize])
-                                                .max(self_k_ref[v[2] as usize])
-                                                .max(self_k_ref[v[3] as usize]);
-                                            let h_scale =
-                                                ((sc_mult_packed >> (slot * 4)) & 0xf).max(1) as f64;
-                                            let _ = eval_self_contact_ss(
-                                                xs,
-                                                xps,
-                                                slot,
-                                                d_hat,
-                                                k_s,
-                                                friction,
-                                                h,
-                                                h_scale,
-                                                &mut f,
-                                                &mut h_mat,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            let dx = solve_3x3_ldlt(h_mat, f);
-                            let mut alpha = 1.0_f64;
-                            for &(j_cur, w_k) in &j_barriers {
-                                if j_cur > 0.05 {
-                                    let slope = vdot(w_k, dx);
-                                    if slope < 0.0 {
-                                        alpha = alpha.min(0.9 * (j_cur - 0.02) / (-slope));
-                                    }
-                                }
-                            }
-                            let x_new = vadd(pos_ref[i], vscale(dx, alpha.clamp(0.0, 1.0)));
-                            (v_u32, x_new)
-                        })
-                        .collect_into_vec(&mut self.updates);
-
-                    for &(v_u32, x_new) in &self.updates {
-                        let i = v_u32 as usize;
-                        self.pos[i] = x_new;
+                        for &(v_u32, x_new) in &self.updates {
+                            self.pos[v_u32 as usize] = x_new;
+                        }
                     }
                 }
             }
@@ -738,8 +881,8 @@ impl CpuVbdSolver {
                         continue;
                     }
                     let m_i = self.problem.masses[i];
-                    let k_base = 10.0 * m_i / (h * h);
-                    let k_max = 1.0e3 * m_i / (h * h);
+                    let k_base = (10.0 * m_i / (h * h)).max(self.problem.k_pen_base);
+                    let k_max = (1.0e3 * m_i / (h * h)).max(self.problem.k_pen_max);
                     let lam_max = k_max * margin.max(0.01);
                     let dp = margin - (self.pos[i][2] - floor_z);
                     let kc = self.floor_k_pen[i];
@@ -767,8 +910,8 @@ impl CpuVbdSolver {
                         let kc = self.col_k_pen[slot_idx];
                         let lam = self.col_lambda[slot_idx];
                         let m_i = self.problem.masses[i];
-                        let k_base = 10.0 * m_i / (h * h);
-                        let k_max = 1.0e3 * m_i / (h * h);
+                        let k_base = (10.0 * m_i / (h * h)).max(self.problem.k_pen_base);
+                        let k_max = (1.0e3 * m_i / (h * h)).max(self.problem.k_pen_max);
                         let lam_max = k_max * margin.max(0.01);
 
                         let (phi, n) = eval_collider_sdf(self.pos[i], col);
@@ -812,15 +955,18 @@ impl CpuVbdSolver {
                 }
             }
 
-            if self_col && !sc_list.pairs.is_empty() {
-                let mut max_self_pen = vec![0.0_f64; nv];
-                for p in &sc_list.pairs {
+            if self_col && !self.sc_list.pairs.is_empty() {
+                self.max_self_pen.resize(nv, 0.0);
+                self.max_self_pen.fill(0.0);
+                for p in &self.sc_list.pairs {
                     match *p {
                         SelfContactPair::VertexVertex { a, b, .. } => {
                             let dp = d_hat - vnorm(vsub(self.pos[a as usize], self.pos[b as usize]));
                             if dp > 0.0 {
-                                max_self_pen[a as usize] = max_self_pen[a as usize].max(dp);
-                                max_self_pen[b as usize] = max_self_pen[b as usize].max(dp);
+                                self.max_self_pen[a as usize] =
+                                    self.max_self_pen[a as usize].max(dp);
+                                self.max_self_pen[b as usize] =
+                                    self.max_self_pen[b as usize].max(dp);
                             }
                         }
                         SelfContactPair::SegSeg { v, .. } => {
@@ -833,7 +979,8 @@ impl CpuVbdSolver {
                             let dp = d_hat - dist;
                             if dp > 0.0 {
                                 for &vi in &v {
-                                    max_self_pen[vi as usize] = max_self_pen[vi as usize].max(dp);
+                                    self.max_self_pen[vi as usize] =
+                                        self.max_self_pen[vi as usize].max(dp);
                                 }
                             }
                         }
@@ -844,12 +991,12 @@ impl CpuVbdSolver {
                         continue;
                     }
                     let m_i = self.problem.masses[i];
-                    let k_self_base = 25.0 * m_i / (h * h);
-                    let k_self_max = 1.0e3 * m_i / (h * h);
+                    let k_self_base = (25.0 * m_i / (h * h)).max(self.problem.k_pen_base);
+                    let k_self_max = (1.0e3 * m_i / (h * h)).max(self.problem.k_pen_max);
                     let ks = self.self_k_pen[i];
-                    if max_self_pen[i] > 0.1 * d_hat {
+                    if self.max_self_pen[i] > 0.1 * d_hat {
                         self.self_k_pen[i] = (1.5 * ks).min(k_self_max);
-                    } else if max_self_pen[i] <= 0.0 {
+                    } else if self.max_self_pen[i] <= 0.0 {
                         self.self_k_pen[i] = (0.85 * ks).max(k_self_base);
                     }
                 }

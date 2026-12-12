@@ -77,6 +77,8 @@ pub enum Request {
     GetPositions {
         #[serde(default)]
         id: usize,
+        #[serde(default)]
+        compact: bool,
     },
     Quit,
 }
@@ -131,10 +133,35 @@ struct StateReply {
 }
 
 #[derive(Debug, Serialize)]
-struct PositionsReply {
+struct PositionsReply<'a> {
     ok: bool,
     id: usize,
-    positions: Vec<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positions: Option<Vec<[f32; 4]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positions_b64: Option<&'a str>,
+}
+
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64_into(data: &[u8], out: &mut String) {
+    out.clear();
+    let need = data.len().div_ceil(3) * 4;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    for chunk in data.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(B64_ALPHA[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -162,24 +189,24 @@ impl SolverInstance {
         }
     }
 
-    /// Returns deformed vertex positions paired with displacement magnitude `||x - x0||` [m].
+    /// Returns deformed vertex positions paired with displacement magnitude `||x - x0||` [m],
+    /// computing `[x, y, z, disp]` directly in `f32`.
     fn positions_with_disp(&self) -> Result<Vec<[f32; 4]>, String> {
-        let pos = self.positions()?;
-        let rest = match self {
-            Self::Gpu(s) => &s.problem.rest_pos,
-            Self::Cpu(s) => &s.problem.rest_pos,
-        };
-        Ok(pos
-            .iter()
-            .zip(rest.iter())
-            .map(|(p, r)| {
-                let dx = p[0] - r[0];
-                let dy = p[1] - r[1];
-                let dz = p[2] - r[2];
-                let disp = (dx * dx + dy * dy + dz * dz).sqrt();
-                [p[0] as f32, p[1] as f32, p[2] as f32, disp as f32]
-            })
-            .collect())
+        match self {
+            Self::Gpu(s) => s.read_positions_with_disp(),
+            Self::Cpu(s) => Ok(s
+                .pos
+                .iter()
+                .zip(s.problem.rest_pos.iter())
+                .map(|(p, r)| {
+                    let dx = (p[0] - r[0]) as f32;
+                    let dy = (p[1] - r[1]) as f32;
+                    let dz = (p[2] - r[2]) as f32;
+                    let disp = (dx * dx + dy * dy + dz * dz).sqrt();
+                    [p[0] as f32, p[1] as f32, p[2] as f32, disp]
+                })
+                .collect()),
+        }
     }
 
     fn step(
@@ -227,6 +254,8 @@ pub fn run_stdio_loop() -> io::Result<()> {
 pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Result<()> {
     let mut instances: BTreeMap<usize, SolverInstance> = BTreeMap::new();
     let mut line = String::new();
+    let mut raw_b64_bytes: Vec<u8> = Vec::new();
+    let mut b64_buf = String::new();
 
     loop {
         line.clear();
@@ -433,21 +462,45 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                     },
                 )?;
             }
-            Request::GetPositions { id } => {
+            Request::GetPositions { id, compact } => {
                 let Some(inst) = instances.get(&id) else {
                     write_err(writer, format!("unknown VBD instance id {id}"))?;
                     continue;
                 };
                 match inst.positions_with_disp() {
                     Ok(positions) => {
-                        write_json_line(
-                            writer,
-                            &PositionsReply {
-                                ok: true,
-                                id,
-                                positions,
-                            },
-                        )?;
+                        if compact {
+                            raw_b64_bytes.clear();
+                            let byte_len = positions.len() * 16;
+                            if raw_b64_bytes.capacity() < byte_len {
+                                raw_b64_bytes.reserve(byte_len - raw_b64_bytes.capacity());
+                            }
+                            for p in &positions {
+                                for f in p {
+                                    raw_b64_bytes.extend_from_slice(&f.to_le_bytes());
+                                }
+                            }
+                            encode_base64_into(&raw_b64_bytes, &mut b64_buf);
+                            write_json_line(
+                                writer,
+                                &PositionsReply {
+                                    ok: true,
+                                    id,
+                                    positions: None,
+                                    positions_b64: Some(&b64_buf),
+                                },
+                            )?;
+                        } else {
+                            write_json_line(
+                                writer,
+                                &PositionsReply {
+                                    ok: true,
+                                    id,
+                                    positions: Some(positions),
+                                    positions_b64: None,
+                                },
+                            )?;
+                        }
                     }
                     Err(e) => {
                         write_err(writer, e)?;
@@ -477,13 +530,14 @@ mod tests {
 {\"cmd\":\"step\",\"id\":0,\"dt\":0.01,\"gravity\":[0.0,0.0,-9.81],\"colliders\":[{\"id\":1,\"kind\":\"sphere\",\"pos\":[0.0,0.0,0.95],\"quat\":[1.0,0.0,0.0,0.0],\"vel\":[0.0,0.0,0.0],\"angvel\":[0.0,0.0,0.0],\"dims\":[0.1,0.0,0.0],\"friction\":0.3}],\"want_positions\":true}\n\
 {\"cmd\":\"state\",\"id\":0,\"want_positions\":false}\n\
 {\"cmd\":\"get_positions\",\"id\":0}\n\
+{\"cmd\":\"get_positions\",\"id\":0,\"compact\":true}\n\
 {\"cmd\":\"quit\"}\n";
 
         let mut out = Vec::new();
         run_loop(Cursor::new(input.as_bytes()), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         for l in &lines {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             assert_eq!(v["ok"], serde_json::Value::Bool(true), "line: {l}");
@@ -496,5 +550,9 @@ mod tests {
         let gp_arr = gp_v["positions"].as_array().unwrap();
         assert_eq!(gp_arr.len(), 16);
         assert_eq!(gp_arr[0].as_array().unwrap().len(), 4);
+        let gpb_v: serde_json::Value = serde_json::from_str(lines[5]).unwrap();
+        assert!(gpb_v.get("positions").is_none());
+        let b64_str = gpb_v["positions_b64"].as_str().unwrap();
+        assert_eq!(b64_str.len(), (16usize * 16).div_ceil(3) * 4);
     }
 }

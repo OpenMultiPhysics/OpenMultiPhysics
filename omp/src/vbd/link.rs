@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::solver::{BodyKind, Collider, ColliderKind, CpuVbdSolver, VbdConfig, VbdStepStats};
 use super::{CHANNELS, VBD_BODY, VbdBackendChoice, parse_backend, parse_coupled_bodies, parse_kind, parse_pin_mode};
@@ -73,6 +73,7 @@ struct VbdHelper {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    line_buf: String,
 }
 
 impl std::fmt::Debug for VbdHelper {
@@ -83,11 +84,52 @@ impl std::fmt::Debug for VbdHelper {
     }
 }
 
+#[derive(Serialize)]
+struct HelloReq {
+    cmd: &'static str,
+}
+
+#[derive(Serialize)]
+struct InitReq<'a> {
+    cmd: &'static str,
+    id: usize,
+    backend: &'static str,
+    device: i32,
+    spec: &'a VbdConfig,
+}
+
+#[derive(Serialize)]
+struct StepReq<'a> {
+    cmd: &'static str,
+    id: usize,
+    dt: f64,
+    gravity: [f64; 3],
+    colliders: &'a [Collider],
+    want_positions: bool,
+}
+
+#[derive(Serialize)]
+struct GetPositionsReq {
+    cmd: &'static str,
+    id: usize,
+    compact: bool,
+}
+
 #[derive(Deserialize)]
 struct ProtoHeader {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InitProtoReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
+    stats: Option<VbdStepStats>,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +148,9 @@ struct PositionsProtoReply {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
-    positions: Vec<[f32; 4]>,
+    positions_b64: Option<String>,
+    #[serde(default)]
+    positions: Option<Vec<[f32; 4]>>,
 }
 
 impl VbdHelper {
@@ -139,9 +183,10 @@ impl VbdHelper {
             child,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
+            line_buf: String::with_capacity(1024),
         };
-        let hello = helper.request_value(&serde_json::json!({"cmd": "hello"}))?;
-        let hdr: ProtoHeader = serde_json::from_value(hello)
+        let line = helper.request_line(&HelloReq { cmd: "hello" })?;
+        let hdr: ProtoHeader = serde_json::from_str(line)
             .map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
         if !hdr.ok {
             return Err(hdr.error.unwrap_or_else(|| "omp-vbd hello rejected".into()));
@@ -149,7 +194,7 @@ impl VbdHelper {
         Ok(helper)
     }
 
-    fn request_line<T: serde::Serialize>(&mut self, msg: &T) -> Result<String, String> {
+    fn request_line<T: Serialize>(&mut self, msg: &T) -> Result<&str, String> {
         serde_json::to_writer(&mut self.stdin, msg)
             .map_err(|e| format!("omp-vbd serialize error: {e}"))?;
         self.stdin
@@ -157,47 +202,34 @@ impl VbdHelper {
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("omp-vbd write error: {e}"))?;
 
-        let mut line = String::new();
+        self.line_buf.clear();
         let n = self
             .stdout
-            .read_line(&mut line)
+            .read_line(&mut self.line_buf)
             .map_err(|e| format!("omp-vbd read error: {e}"))?;
         if n == 0 {
             return Err("omp-vbd exited unexpectedly".into());
         }
-        Ok(line)
-    }
-
-    fn request_value<T: serde::Serialize>(&mut self, msg: &T) -> Result<serde_json::Value, String> {
-        let line = self.request_line(msg)?;
-        serde_json::from_str(line.trim()).map_err(|e| format!("omp-vbd JSON parse error: {e}"))
+        Ok(self.line_buf.trim())
     }
 
     fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, VbdStepStats), String> {
-        let reply = self.request_value(&serde_json::json!({
-            "cmd": "init",
-            "id": id,
-            "backend": "gpu",
-            "device": -1,
-            "spec": spec,
-        }))?;
-        let hdr: ProtoHeader = serde_json::from_value(reply.clone())
+        let line = self.request_line(&InitReq {
+            cmd: "init",
+            id,
+            backend: "gpu",
+            device: -1,
+            spec,
+        })?;
+        let reply: InitProtoReply = serde_json::from_str(line)
             .map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
-        if !hdr.ok {
-            return Err(hdr.error.unwrap_or_else(|| "omp-vbd GPU init failed".into()));
+        if !reply.ok {
+            return Err(reply.error.unwrap_or_else(|| "omp-vbd GPU init failed".into()));
         }
-        let dev_name = reply
-            .get("device_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("GPU")
-            .to_string();
-        let stats: VbdStepStats = serde_json::from_value(
-            reply
-                .get("stats")
-                .cloned()
-                .ok_or_else(|| "omp-vbd init reply missing stats".to_string())?,
-        )
-        .map_err(|e| format!("invalid omp-vbd init stats: {e}"))?;
+        let dev_name = reply.device_name.unwrap_or_else(|| "GPU".to_string());
+        let stats = reply
+            .stats
+            .ok_or_else(|| "omp-vbd init reply missing stats".to_string())?;
         Ok((dev_name, stats))
     }
 
@@ -208,15 +240,15 @@ impl VbdHelper {
         gravity: [f64; 3],
         colliders: &[Collider],
     ) -> Result<(VbdStepStats, Vec<[f64; 6]>), String> {
-        let line = self.request_line(&serde_json::json!({
-            "cmd": "step",
-            "id": id,
-            "dt": dt,
-            "gravity": gravity,
-            "colliders": colliders,
-            "want_positions": false,
-        }))?;
-        let reply: StepProtoReply = serde_json::from_str(line.trim())
+        let line = self.request_line(&StepReq {
+            cmd: "step",
+            id,
+            dt,
+            gravity,
+            colliders,
+            want_positions: false,
+        })?;
+        let reply: StepProtoReply = serde_json::from_str(line)
             .map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd step failed".into()));
@@ -228,18 +260,39 @@ impl VbdHelper {
     }
 
     fn get_positions(&mut self, id: usize) -> Result<Vec<[f32; 4]>, String> {
-        let line = self.request_line(&serde_json::json!({
-            "cmd": "get_positions",
-            "id": id,
-        }))?;
-        let reply: PositionsProtoReply = serde_json::from_str(line.trim())
+        let line = self.request_line(&GetPositionsReq {
+            cmd: "get_positions",
+            id,
+            compact: true,
+        })?;
+        let reply: PositionsProtoReply = serde_json::from_str(line)
             .map_err(|e| format!("invalid omp-vbd get_positions reply: {e}"))?;
         if !reply.ok {
             return Err(reply
                 .error
                 .unwrap_or_else(|| "omp-vbd get_positions failed".into()));
         }
-        Ok(reply.positions)
+        if let Some(b64) = reply.positions_b64 {
+            let bytes = crate::model::base64_decode(&b64)
+                .ok_or_else(|| "invalid base64 in omp-vbd positions_b64".to_string())?;
+            if bytes.len() % 16 != 0 {
+                return Err(format!(
+                    "omp-vbd positions_b64 byte length {} is not a multiple of 16",
+                    bytes.len()
+                ));
+            }
+            let mut pts = Vec::with_capacity(bytes.len() / 16);
+            for chunk in bytes.chunks_exact(16) {
+                pts.push([
+                    f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                    f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                    f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                    f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+                ]);
+            }
+            return Ok(pts);
+        }
+        Ok(reply.positions.unwrap_or_default())
     }
 }
 
@@ -291,8 +344,82 @@ pub struct VbdRt {
     instances: Vec<VbdInstance>,
     body_ids: Vec<i32>,
     body_loads: HashMap<i32, [i32; 6]>,
+    colliders_buf: Vec<Collider>,
     out: Vec<f64>,
     buf: Arc<Mutex<Vec<f64>>>,
+}
+
+/// Builds initial rest vertex positions `[[x, y, z, 0.0], ...]` matching `VbdProblem::from_config`,
+/// so `mesh_snapshots()` always returns a valid geometry even at `t = 0` or if helper RPC fails.
+fn build_rest_positions(spec: &VbdConfig) -> Vec<[f32; 4]> {
+    match spec.kind {
+        BodyKind::Cloth => {
+            let nx = spec.nx.max(1);
+            let ny = spec.ny.max(1);
+            let lx = spec.dims[0].abs().max(1e-4);
+            let ly = spec.dims[1].abs().max(1e-4);
+            let mut pts = Vec::with_capacity((nx + 1) * (ny + 1));
+            for j in 0..=ny {
+                let y = spec.pos[1] - 0.5 * ly + (j as f64 / ny as f64) * ly;
+                for i in 0..=nx {
+                    let x = spec.pos[0] - 0.5 * lx + (i as f64 / nx as f64) * lx;
+                    pts.push([x as f32, y as f32, spec.pos[2] as f32, 0.0]);
+                }
+            }
+            pts
+        }
+        BodyKind::SoftTet => {
+            let nx = spec.nx.max(1);
+            let ny = spec.ny.max(1);
+            let nz = spec.nz.max(1);
+            let lx = spec.dims[0].abs().max(1e-4);
+            let ly = spec.dims[1].abs().max(1e-4);
+            let lz = spec.dims[2].abs().max(1e-4);
+            let mut pts = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+            for k in 0..=nz {
+                let z = spec.pos[2] - 0.5 * lz + (k as f64 / nz as f64) * lz;
+                for j in 0..=ny {
+                    let y = spec.pos[1] - 0.5 * ly + (j as f64 / ny as f64) * ly;
+                    for i in 0..=nx {
+                        let x = spec.pos[0] - 0.5 * lx + (i as f64 / nx as f64) * lx;
+                        pts.push([x as f32, y as f32, z as f32, 0.0]);
+                    }
+                }
+            }
+            pts
+        }
+        BodyKind::CableRod => {
+            let n = spec.nx.max(2);
+            let lx = spec.dims[0].abs().max(1e-4);
+            let radius = spec.dims[1].abs().max(1e-4);
+            let axis = if spec.dims[2] >= 1.5 {
+                2usize
+            } else if spec.dims[2] >= 0.5 {
+                1usize
+            } else {
+                0usize
+            };
+            let mut pts = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let s = i as f64 / n as f64;
+                let pt = match axis {
+                    0 => [spec.pos[0] + s * lx, spec.pos[1], spec.pos[2]],
+                    1 => [spec.pos[0], spec.pos[1] + s * lx, spec.pos[2]],
+                    _ => {
+                        let eps_xy = 0.05 * radius;
+                        let ang = 2.0 * std::f64::consts::PI * s;
+                        [
+                            spec.pos[0] + eps_xy * ang.sin(),
+                            spec.pos[1] + eps_xy * (1.0 - ang.cos()),
+                            spec.pos[2] + s * lx,
+                        ]
+                    }
+                };
+                pts.push([pt[0] as f32, pt[1] as f32, pt[2] as f32, 0.0]);
+            }
+            pts
+        }
+    }
 }
 
 /// Builds `Visual::Mesh` topology `(nv, tris, lines, line_radius, color)` and rest AABB bounds
@@ -713,6 +840,7 @@ pub(crate) fn build(
         };
 
         let (nv, tris, lines, line_radius, color, aabb) = build_mesh_viz(&spec);
+        let init_positions = build_rest_positions(&spec);
         cx.add_point(aabb[0]);
         cx.add_point(aabb[1]);
 
@@ -736,7 +864,7 @@ pub(crate) fn build(
             coupled,
             last_stats,
             last_rigid_f: [0.0; 3],
-            last_positions: Vec::new(),
+            last_positions: init_positions,
             backend,
         });
     }
@@ -748,6 +876,7 @@ pub(crate) fn build(
         instances,
         body_ids: body_set.into_iter().collect(),
         body_loads,
+        colliders_buf: Vec::new(),
         out,
         buf,
     }))
@@ -786,7 +915,7 @@ impl VbdRt {
                 color: inst.color,
                 name: inst.name.clone(),
                 stress: None,
-                scalar: false,
+                scalar: true,
                 efield: None,
                 line_radius: inst.line_radius,
             })
@@ -803,7 +932,7 @@ impl VbdRt {
                     if let Some(helper) = self.helper.as_mut() {
                         match helper.get_positions(*proto_id) {
                             Ok(p) => {
-                                inst.last_positions = p.clone();
+                                inst.last_positions.clone_from(&p);
                                 p
                             }
                             Err(_) => inst.last_positions.clone(),
@@ -814,7 +943,7 @@ impl VbdRt {
                 }
                 InstanceBackend::CpuLocal(cpu) => {
                     let p = cpu.positions_with_disp();
-                    inst.last_positions = p.clone();
+                    inst.last_positions.clone_from(&p);
                     p
                 }
             };
@@ -839,26 +968,23 @@ impl VbdRt {
 
         for inst in &mut self.instances {
             if dt > 0.0 && dt.is_finite() {
-                let colliders: Vec<Collider> = inst
-                    .coupled
-                    .iter()
-                    .map(|cb| {
-                        let s = kins.get(&cb.bid).copied().unwrap_or([0.0; 16]);
-                        let quat = [s[3], s[4], s[5], s[6]];
-                        let angvel = [s[10], s[11], s[12]];
-                        let r_off_w = qrot(quat, cb.offset);
-                        Collider {
-                            id: cb.bid,
-                            kind: cb.kind,
-                            pos: vadd([s[0], s[1], s[2]], r_off_w),
-                            quat,
-                            vel: vadd([s[7], s[8], s[9]], vcross(angvel, r_off_w)),
-                            angvel,
-                            dims: cb.dims,
-                            friction: cb.friction,
-                        }
-                    })
-                    .collect();
+                self.colliders_buf.clear();
+                for cb in &inst.coupled {
+                    let s = kins.get(&cb.bid).copied().unwrap_or([0.0; 16]);
+                    let quat = [s[3], s[4], s[5], s[6]];
+                    let angvel = [s[10], s[11], s[12]];
+                    let r_off_w = qrot(quat, cb.offset);
+                    self.colliders_buf.push(Collider {
+                        id: cb.bid,
+                        kind: cb.kind,
+                        pos: vadd([s[0], s[1], s[2]], r_off_w),
+                        quat,
+                        vel: vadd([s[7], s[8], s[9]], vcross(angvel, r_off_w)),
+                        angvel,
+                        dims: cb.dims,
+                        friction: cb.friction,
+                    });
+                }
 
                 let (stats, wrenches) = match &mut inst.backend {
                     InstanceBackend::GpuHelper { proto_id } => {
@@ -867,14 +993,14 @@ impl VbdRt {
                             .as_mut()
                             .ok_or_else(|| format!("{}: omp-vbd helper missing", inst.name))?;
                         helper
-                            .step(*proto_id, dt, self.gravity, &colliders)
+                            .step(*proto_id, dt, self.gravity, &self.colliders_buf)
                             .map_err(|e| format!("{}: {e}", inst.name))?
                     }
                     InstanceBackend::CpuLocal(cpu) => cpu
                         .step(
                             dt,
                             self.gravity,
-                            &colliders,
+                            &self.colliders_buf,
                             Some(inst.substeps),
                             Some(inst.iterations),
                         )

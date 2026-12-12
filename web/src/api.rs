@@ -59,6 +59,26 @@ pub struct Study {
     pub out_dt: f64,
 }
 
+impl Study {
+    /// True when this study kind uses time-stepping fields (`t_end`, `dt`, `out_dt`).
+    pub fn is_time_stepping(&self) -> bool {
+        self.kind.is_empty() || self.kind.eq_ignore_ascii_case("transient")
+    }
+
+    /// Human-readable label for the study kind.
+    pub fn display_kind(&self) -> &str {
+        match self.kind.to_ascii_lowercase().as_str() {
+            "" | "transient" => "Transient (time domain)",
+            "static" => "Static equilibrium",
+            "modal" => "Modal analysis",
+            "frequency" => "Frequency domain",
+            "dcsweep" | "dc_sweep" => "DC sweep",
+            "buckling" => "Linear buckling",
+            _ => &self.kind,
+        }
+    }
+}
+
 pub fn study(v: &Value) -> Option<Study> {
     let s = v.get("study")?;
     let num = |k: &str| s.get(k).and_then(Value::as_f64).unwrap_or(0.0);
@@ -292,6 +312,7 @@ pub fn series(v: &Value) -> Vec<(usize, Series)> {
 #[derive(Clone, Debug)]
 pub struct Issue {
     pub error: bool,
+    #[allow(dead_code)]
     pub component: Option<u64>,
     pub text: String,
 }
@@ -314,7 +335,9 @@ pub struct CurveInfo {
     pub index: usize,
     pub component: String,
     pub name: String,
+    #[allow(dead_code)]
     pub x_name: String,
+    #[allow(dead_code)]
     pub x_unit: String,
     pub unit: String,
 }

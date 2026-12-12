@@ -1,5 +1,5 @@
 //! HTTP and file helpers with one interface for the browser (fetch / Blob download / file input through
-//! rfd) and the native build (ureq on a worker thread / file written to the working directory).
+//! rfd) and the native build (ureq on a worker thread / rfd save dialog).
 //! Every call returns at once and delivers its result through a callback, which should push the result
 //! into a channel and call `Context::request_repaint`.
 
@@ -91,6 +91,8 @@ mod imp {
     }
 
     /// Starts a browser download of `data` as `name`.
+    /// Appends the anchor to `document.body`, clicks it, removes it, and defers
+    /// `URL.revokeObjectURL` so Firefox and Safari complete the download cleanly.
     pub fn save_bytes(name: &str, mime: &str, data: &[u8]) -> Result<String, String> {
         let parts = js_sys::Array::new();
         parts.push(&js_sys::Uint8Array::from(data));
@@ -98,13 +100,29 @@ mod imp {
         bag.set_type(mime);
         let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).map_err(js_err)?;
         let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_err)?;
-        let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
+        let win = web_sys::window().ok_or("no window")?;
+        let doc = win.document().ok_or("no document")?;
         let a: web_sys::HtmlAnchorElement = doc.create_element("a").map_err(js_err)?.dyn_into().map_err(|_| "anchor".to_owned())?;
         a.set_href(&url);
         a.set_download(name);
+        let _ = a.set_attribute("style", "display:none");
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&a);
+        }
         a.click();
-        let _ = web_sys::Url::revoke_object_url(&url);
-        Ok(format!("downloading {name}"))
+        a.remove();
+        let url_to_revoke = url.clone();
+        let revoke = wasm_bindgen::closure::Closure::<dyn FnMut()>::once_into_js(move || {
+            let _ = web_sys::Url::revoke_object_url(&url_to_revoke);
+        });
+        let scheduled = revoke
+            .dyn_ref::<js_sys::Function>()
+            .and_then(|f| win.set_timeout_with_callback_and_timeout_and_arguments_0(f, 1000).ok())
+            .is_some();
+        if !scheduled {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+        Ok(format!("Downloading {name}"))
     }
 }
 
@@ -164,9 +182,14 @@ mod imp {
         });
     }
 
-    /// Writes `data` to `name` in the working directory.
+    /// Opens a native Save dialog and writes `data` to the chosen path.
     pub fn save_bytes(name: &str, _mime: &str, data: &[u8]) -> Result<String, String> {
-        std::fs::write(name, data).map(|_| format!("saved {name}")).map_err(|e| e.to_string())
+        let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() else {
+            return Ok("Save cancelled".to_owned());
+        };
+        std::fs::write(&path, data)
+            .map(|_| format!("Saved {}", path.display()))
+            .map_err(|e| format!("Could not save {}: {e}", path.display()))
     }
 }
 
@@ -193,6 +216,9 @@ pub fn patch(url: String, body: String, cb: impl FnOnce(Reply) + Send + 'static)
 }
 pub fn put(url: String, body: String, cb: impl FnOnce(Reply) + Send + 'static) {
     imp::request("PUT", url, Some(body), cb);
+}
+pub fn delete(url: String, cb: impl FnOnce(Reply) + Send + 'static) {
+    imp::request("DELETE", url, None, cb);
 }
 /// File picker; `None` when cancelled.
 pub fn pick_file(exts: &'static [&'static str], cb: impl FnOnce(Option<(String, Vec<u8>)>) + Send + 'static) {

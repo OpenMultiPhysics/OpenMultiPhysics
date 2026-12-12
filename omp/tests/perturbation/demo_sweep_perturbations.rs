@@ -79,7 +79,22 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
         }
         Perturbation::StiffX10 => {
             const KEYS: &[&str] = &[
-                "E", "k", "k_spring", "k_axial", "kt", "kr", "young", "Ex", "Ey", "Gxy", "e1", "e2",
+                "E",
+                "k",
+                "k_spring",
+                "k_axial",
+                "kt",
+                "kr",
+                "young",
+                "hydro_modulus",
+                "stiffness",
+                "bending",
+                "Ex",
+                "Ey",
+                "Gxy",
+                "e0",
+                "e1",
+                "e2",
             ];
             let has_any = p
                 .components
@@ -110,6 +125,7 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
                 "alpha",
                 "ray_alpha",
                 "damping",
+                "dissipation",
                 "ct",
                 "cr",
                 "c_contact",

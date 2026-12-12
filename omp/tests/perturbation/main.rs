@@ -178,11 +178,25 @@ pub fn zero_param_keys(p: &mut Project, keys: &[&str]) {
     }
 }
 
+/// Sets a single parameter on the first component whose `name` matches `comp_name`.
+pub fn set_comp_attr(p: &mut Project, comp_name: &str, key: &str, v: Value) {
+    let c = p
+        .components
+        .iter_mut()
+        .find(|c| c.name == comp_name)
+        .unwrap_or_else(|| panic!("component '{comp_name}' not found in '{}'", p.name));
+    c.params.insert(key.into(), v);
+}
+
 mod circuit_nonstandard_regimes;
 mod contact_fea_and_mechanics_extremes;
+mod continuum_mpm_vbd_hydroelastic;
 mod demo_sweep_perturbations;
 mod electrochem_fluids_and_verticals;
 mod run_setup_integrators;
 mod run_setup_multirate_adaptive;
 mod run_setup_solvers;
+mod sph_and_liquid_viz;
+mod tendon_robotics_sensors_and_formats;
 mod thermal_and_refrig_extremes;
+mod topopt_perturbations_and_sensitivity;

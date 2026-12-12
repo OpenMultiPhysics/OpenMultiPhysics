@@ -6,8 +6,8 @@ use crate::model::{FnSpec, Project, StudyKind, Value};
 /// Chrono rigid sphere collider via two-way penalty contact and Coulomb friction.
 ///
 /// Analytic / physical references (Chen et al. 2024; Grinspun et al. 2003; Van Gelder 1998):
-/// - Square woven cloth sheet: 0.80 m x 0.80 m x 0.002 m, nx = 12, ny = 12 (169 vertices,
-///   288 triangles), rho = 400 kg/m^3 => areal density 0.80 kg/m^2, total cloth mass
+/// - Square woven cloth sheet: 0.80 m x 0.80 m x 0.002 m, nx = 18, ny = 18 (361 vertices,
+///   648 triangles), rho = 400 kg/m^3 => areal density 0.80 kg/m^2, total cloth mass
 ///   m_cloth = 400 * 0.80 * 0.80 * 0.002 = 0.512 kg, weight W = m_cloth * g = 5.0227 N.
 /// - Released horizontally at z = 0.72 m (4 cm above crown z = 0.68 m of a fixed sphere of
 ///   radius R = 0.18 m centered at [0, 0, 0.50] m): initial contact occurs at
@@ -22,14 +22,14 @@ pub fn build() -> Project {
     let mut b = B::new(
         "VBD cloth sheet drape over a rigid sphere (GPU)",
         "A 0.80 m x 0.80 m woven cloth sheet (thickness 2 mm, rho = 400 kg/m^3, mass m = 0.512 kg, \
-         weight W = 5.023 N, E = 50 kPa, bending rigidity 5e-4 N*m, nx = 12, ny = 12 -> 169 vertices) \
+         weight W = 5.023 N, E = 50 kPa, bending rigidity 5e-4 N*m, nx = 18, ny = 18 -> 361 vertices) \
          is released from z = 0.72 m to drape symmetrically over a fixed Chrono rigid sphere (R = 0.18 m, \
          center z = 0.50 m, crown z = 0.68 m) using primal graph-colored Vertex Block Descent (vbd_body, \
          Chen et al. 2024; Discrete Shells bending, Grinspun et al. 2003) on CubeCL GPU (omp-vbd) or \
          in-process Rayon CPU fallback. Analytic checks: (1) free-fall touchdown on the sphere crown occurs \
          at t_hit = sqrt(2*0.04/9.81) = 0.090 s; (2) the draped skirt stays above floor_z = 0 m \
          (corner z ~= 0.22 m), so static equilibrium transfers 100% of the cloth weight onto the sphere \
-         collider, Cloth | rigid_fz -> -m*g = -5.023 N (downward force on Sphere); (3) all 169 vertices \
+         collider, Cloth | rigid_fz -> -m*g = -5.023 N (downward force on Sphere); (3) all 361 vertices \
          remain smooth and finite with Cloth | com_z settling from 0.72 m to ~0.48-0.52 m and decaying \
          kinetic energy.",
     );
@@ -43,8 +43,8 @@ pub fn build() -> Project {
             ("kind", ch("Cloth Sheet")),
             ("dims", v3(0.80, 0.80, 0.002)),
             ("pos", v3(0.0, 0.0, 0.72)),
-            ("nx", i(12)),
-            ("ny", i(12)),
+            ("nx", i(18)),
+            ("ny", i(18)),
             ("nz", i(1)),
             ("rho", n(400.0)),
             ("young", n(5.0e4)),
@@ -87,7 +87,7 @@ pub fn build() -> Project {
     b.note(
         80.0,
         40.0,
-        "VBD Cloth (12x12, m = 0.512 kg, W = 5.023 N) draping over rigid Sphere (R = 0.18 m): Cloth | rigid_fz -> -5.023 N",
+        "VBD Cloth (18x18, m = 0.512 kg, W = 5.023 N) draping over rigid Sphere (R = 0.18 m): Cloth | rigid_fz -> -5.023 N",
     );
 
     let s = &mut b.p.study;

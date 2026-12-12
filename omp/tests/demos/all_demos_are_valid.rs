@@ -26,6 +26,7 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // demos intentionally run with linearized Euler for fast cable / spring / explicit-SMC-contact / co-simulated motor execution
     ("ancf_slope_clamp", "Euler implicit, linearized"),
     ("cable_mass", "Euler implicit, linearized"),
+    ("cable_y_junction_ancf", "Euler implicit, linearized"),
     ("cables_sparse_direct", "Euler implicit, linearized"),
     ("fowt_15mw_bem_tdpf_moorings", "Euler implicit, linearized"),
     ("spring_chain", "Euler implicit, linearized"),

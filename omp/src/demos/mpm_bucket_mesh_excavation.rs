@@ -103,7 +103,7 @@ pub fn build() -> Project {
         &[
             ("material", ch("Sand (Drucker-Prager)")),
             ("box_min", v3(0.0, 0.0, 0.0)),
-            ("box_max", v3(1.0, 0.60, 0.48)),
+            ("box_max", v3(2.0, 0.60, 0.48)),
             ("dx", n(0.04)),
             ("rho", n(1800.0)),
             ("young", n(2.0e5)),
@@ -163,7 +163,7 @@ pub fn build() -> Project {
     );
     b.set_geom(
         floor,
-        box_asset("Floor", [0.50, 0.30, -0.05], [1.20, 0.80, 0.10], [0.0; 3]),
+        box_asset("Floor", [1.00, 0.30, -0.05], [2.20, 0.80, 0.10], [0.0; 3]),
     );
 
     b.note(

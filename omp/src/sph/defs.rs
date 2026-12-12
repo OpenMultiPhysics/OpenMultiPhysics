@@ -112,8 +112,9 @@ pub fn resolve_region_dx(
 }
 
 /// Resolve an independent immersed-body boundary particle spacing `Δx_b` [m].
-/// Sub-Δx sampling (`Δx_b < domain_dx`) is paired with Akinci et al. (2012) normalized boundary
-/// volumes `ψ_b = ρ₀ / Σ W(||x_b - x_b'||, h)` to capture fine CAD features without density bias.
+/// Multi-layer volumetric shells (`boundary_layers >= 2`) expand inward to cover kernel support
+/// `2h` with exact geometric mass `ψ_b = ρ₀·Δx_b^d`, while single-layer shells (`boundary_layers == 1`
+/// or open surfaces) apply Akinci et al. (2012) volume normalization `ψ_b = ρ₀ / Σ W`.
 pub fn resolve_body_dx(detail: &str, domain_dx: f64, factor: f64, explicit_dx: f64) -> f64 {
     let ddx = domain_dx.max(1e-5);
     let raw = match detail {
@@ -365,9 +366,9 @@ pub fn defs() -> Vec<CompDef> {
                 choice("shape", "Fallback shape (unwired / no asset)", "Geometry", BODY_SHAPES, BODY_SHAPES[1])
                     .help("Primitive solid shape used when no Chrono body visual mesh or Geometry Asset is attached."),
                 vec3("pos", "Position (if unwired)", "Geometry", "m", [0.5, 0.3, 0.3])
-                    .help("Fixed world-space center of the immersed body when 'body' is not wired to a Chrono rigid body."),
+                    .help("Fixed world-space center of the fallback primitive body when 'body' is not wired (ignored when Geometry source = Geometry asset, which uses asset coordinates directly)."),
                 vec3("rot", "Orientation Euler deg (if unwired)", "Geometry", "deg", [0.0, 0.0, 0.0])
-                    .help("Fixed XYZ Euler orientation [deg] of the immersed body when 'body' is not wired."),
+                    .help("Fixed XYZ Euler orientation [deg] of the fallback primitive body when 'body' is not wired (ignored when Geometry source = Geometry asset)."),
                 vec3("size", "Box size (fallback)", "Geometry", "m", [0.16, 0.16, 0.16])
                     .when("shape", &BODY_SHAPES[0..1])
                     .help("Full side lengths [Lx, Ly, Lz] of the fallback box obstacle."),
@@ -378,13 +379,13 @@ pub fn defs() -> Vec<CompDef> {
                     .when("shape", &BODY_SHAPES[2..])
                     .help("Axial height of the fallback cylinder obstacle."),
                 choice("detail", "Boundary sampling detail", "Detail", BODY_DETAIL_LEVELS, BODY_DETAIL_LEVELS[0])
-                    .help("Independent boundary particle resolution on this solid: 'Match domain' samples at domain Δx; finer settings (1.5×, 2.0×, or custom) sample sub-Δx particles with Akinci (2012) normalized volumes ψ_b = ρ₀ / Σ W to capture sharp CAD edges, thin walls, or gear teeth without over-pressurizing fluid."),
+                    .help("Independent boundary particle resolution on this solid: 'Match domain' samples at domain Δx; finer settings (1.5×, 2.0×, or custom) sample sub-Δx particles to capture sharp CAD edges, thin walls, or gear teeth. Multi-layer shells use exact geometric volume mass ψ_b = ρ₀·Δx_b^d covering kernel support 2h; single-layer shells apply Akinci (2012) surface normalization."),
                 num("surface_detail", "Boundary sampling factor (× domain)", "Detail", "-", 1.5)
                     .when("detail", &BODY_DETAIL_LEVELS[4..5])
-                    .help("Boundary sampling density multiplier relative to domain spacing (Δx_b = Δx / factor, clamped to 0.5–2.5). Values > 1 refine curved surfaces and thin features using Akinci volume normalization."),
+                    .help("Boundary sampling density multiplier relative to domain spacing (Δx_b = Δx / factor, clamped to 0.5–2.5). Values > 1 refine curved surfaces and thin features."),
                 num("dx", "Boundary particle spacing Δx", "Detail", "m", 0.015)
                     .when("detail", &BODY_DETAIL_LEVELS[5..6])
-                    .help("Explicit boundary particle spacing Δx_b [m] for this immersed solid (bounded to 0.4×–2.0× domain Δx, paired with Akinci volume normalization)."),
+                    .help("Explicit boundary particle spacing Δx_b [m] for this immersed solid (bounded to 0.4×–2.0× domain Δx)."),
                 int("boundary_layers", "Boundary shell layers", "Detail", 3)
                     .help("Inward thickness (in Δx_b layers, 1–4) of dummy boundary particles sampled inside the solid surface. Use 3 layers for solid walls, or 1–2 layers for very thin blades/plates."),
                 boolean("loads", "Apply fluid forces & torques to body", "Coupling", true)

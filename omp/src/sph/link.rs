@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
+
 use crate::assemble::{Ctx, P, Probe, euler_quat, qrot};
 use crate::cfd::geom as cgeom;
 use crate::cfd::viz::{
@@ -61,15 +63,19 @@ fn packing_shift(packing: u8, seed: u64, ia: isize, ib: isize, ic: isize, dx: f6
     }
 }
 
-/// Akinci et al. (2012, ACM TOG 31(4)) boundary volume normalization:
-/// `ψ_b = ρ₀ / Σ_{b'} W(||x_b - x_{b'}||, h)`, clamped to `[0.1 · mass_b, 2.5 · mass_b]`.
-/// Enables sub-Δx or single-layer CAD/gear boundary sampling without fluid density bias.
+/// Akinci et al. (2012, ACM TOG 31(4)) boundary volume normalization for single-layer surface shells:
+/// `ψ_b = ρ₀ / Σ_{b'} W(||x_b - x_{b'}||, h)`, clamped to `[0.1 · mass_b, max(6.0 · mass_b, 2.5 · fluid_mass)]`.
+///
+/// Applied strictly to true single-layer surface shells (`boundary_layers == 1` or open/zero-volume
+/// fallback surfaces). Multi-layer volumetric shells use exact geometric volume mass `ρ₀ · Δx_b^d`
+/// to avoid the +10–20% outer-face over-pressurization caused by half-space kernel sums.
 fn normalize_akinci_boundary(
     samples: &mut [([f64; 3], f64)],
     kern: &Kernel,
     dim3: bool,
     rho0: f64,
     mass_b: f64,
+    fluid_mass: f64,
 ) {
     if samples.is_empty() {
         return;
@@ -78,14 +84,15 @@ fn normalize_akinci_boundary(
     let mut grid = SpatialGrid::new();
     grid.build(&pts, kern.r_sup, dim3);
     let psi_lo = 0.1 * mass_b;
-    let psi_hi = 2.5 * mass_b;
-    for (i, &q) in pts.iter().enumerate() {
+    let psi_hi = (6.0 * mass_b).max(2.5 * fluid_mass);
+    samples.par_iter_mut().enumerate().for_each(|(i, slot)| {
+        let q = pts[i];
         let mut w_sum = 0.0;
         grid.for_each_neighbor(&pts, q, kern.r_sup2, |_, _, r2| {
             w_sum += kern.w(r2.sqrt());
         });
-        samples[i].1 = (rho0 / w_sum.max(1e-12)).clamp(psi_lo, psi_hi);
-    }
+        slot.1 = (rho0 / w_sum.max(1e-12)).clamp(psi_lo, psi_hi);
+    });
 }
 
 fn qconj(q: [f64; 4]) -> [f64; 4] {
@@ -139,12 +146,19 @@ fn force_world_from_solver(f: [f64; 3], dim3: bool, axes: [usize; 3], depth_n: f
     }
 }
 
+/// Handedness sign of `(axes[0], axes[1], axes[2])`: `+1` for right-handed `x–y` (`z` normal)
+/// and `y–z` (`x` normal), `-1` for `x–z` (`e_x × e_z = -e_y`).
+#[inline]
+fn plane_handedness(axes: [usize; 3]) -> f64 {
+    if axes[2] == 1 { -1.0 } else { 1.0 }
+}
+
 fn torque_world_from_solver(t: [f64; 3], dim3: bool, axes: [usize; 3], depth_n: f64) -> [f64; 3] {
     if dim3 {
         t
     } else {
         let mut w = [0.0; 3];
-        w[axes[2]] = t[2] * depth_n;
+        w[axes[2]] = plane_handedness(axes) * t[2] * depth_n;
         w
     }
 }
@@ -201,43 +215,376 @@ fn point_tri_dist2(p: [f64; 3], tri: [cgeom::V3; 3]) -> f64 {
     cgeom::dot(d, d)
 }
 
-/// Signed point-in-closed-triangle-mesh test via +X ray parity (Möller–Trumbore).
-fn point_in_mesh(p: [f64; 3], tris: &[cgeom::Tri], tri_aabbs: &[([f64; 3], [f64; 3])]) -> bool {
-    let mut hits = 0usize;
-    let eps = 1e-11;
-    // Slight deterministic perturbation avoids grazing edges/vertices cleanly.
-    let py = p[1] + 1.13e-7;
-    let pz = p[2] + 1.71e-7;
-    for (idx, &[v0, v1, v2]) in tris.iter().enumerate() {
-        let (lo, hi) = tri_aabbs[idx];
-        if hi[0] < p[0] || py < lo[1] || py > hi[1] || pz < lo[2] || pz > hi[2] {
-            continue;
+/// Spatial acceleration grids for fast point-in-mesh (+X ray parity) and bounded
+/// point-to-surface distance queries on closed or open triangle meshes.
+struct TriAccel {
+    tris: Vec<cgeom::Tri>,
+    aabbs: Vec<([f64; 3], [f64; 3])>,
+    normals: Vec<[f64; 3]>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    // 2D (y, z) uniform grid for +X ray parity (Möller–Trumbore).
+    ny_ray: usize,
+    nz_ray: usize,
+    inv_dy_ray: f64,
+    inv_dz_ray: f64,
+    ray_offsets: Vec<u32>,
+    ray_tris: Vec<u32>,
+    // 3D uniform grid for bounded point-to-surface distance queries within `pad`.
+    nx_3d: usize,
+    ny_3d: usize,
+    nz_3d: usize,
+    inv_cell_3d: [f64; 3],
+    grid_offsets: Vec<u32>,
+    grid_tris: Vec<u32>,
+}
+
+impl TriAccel {
+    fn build(tris: Vec<cgeom::Tri>) -> Self {
+        if tris.is_empty() {
+            return Self {
+                tris,
+                aabbs: Vec::new(),
+                normals: Vec::new(),
+                lo: [f64::INFINITY; 3],
+                hi: [f64::NEG_INFINITY; 3],
+                ny_ray: 0,
+                nz_ray: 0,
+                inv_dy_ray: 0.0,
+                inv_dz_ray: 0.0,
+                ray_offsets: Vec::new(),
+                ray_tris: Vec::new(),
+                nx_3d: 0,
+                ny_3d: 0,
+                nz_3d: 0,
+                inv_cell_3d: [0.0; 3],
+                grid_offsets: Vec::new(),
+                grid_tris: Vec::new(),
+            };
         }
-        let e1 = cgeom::sub(v1, v0);
-        let e2 = cgeom::sub(v2, v0);
-        // Ray direction D = [1, 0, 0] -> h = D x e2 = [0, -e2[2], e2[1]]
-        let h = [0.0, -e2[2], e2[1]];
-        let a = cgeom::dot(e1, h);
-        if a.abs() < eps {
-            continue;
+        let (aabbs, lo, hi) = tri_aabbs(&tris);
+        let normals: Vec<[f64; 3]> = tris
+            .iter()
+            .map(|&[a, b, c]| {
+                let n = cgeom::cross(cgeom::sub(b, a), cgeom::sub(c, a));
+                let len = vec_norm(n);
+                if len > 1e-18 {
+                    cgeom::scale(n, 1.0 / len)
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
+
+        let spans = [
+            (hi[0] - lo[0]).max(1e-9),
+            (hi[1] - lo[1]).max(1e-9),
+            (hi[2] - lo[2]).max(1e-9),
+        ];
+        let t_f = tris.len().max(1) as f64;
+
+        // 1) 2D (y, z) uniform grid for +X ray parity queries
+        let (ny_ray, nz_ray) = if tris.len() <= 32 {
+            (1usize, 1usize)
+        } else {
+            let cell_yz = ((spans[1] * spans[2]) / (0.5 * t_f)).sqrt().max(1e-9);
+            (
+                (spans[1] / cell_yz).ceil().clamp(1.0, 96.0) as usize,
+                (spans[2] / cell_yz).ceil().clamp(1.0, 96.0) as usize,
+            )
+        };
+        let inv_dy_ray = ny_ray as f64 / spans[1];
+        let inv_dz_ray = nz_ray as f64 / spans[2];
+        let eps_ray = 1e-6;
+        let ray_range = |tlo: [f64; 3], thi: [f64; 3]| -> (usize, usize, usize, usize) {
+            let iy0 = (((tlo[1] - eps_ray - lo[1]) * inv_dy_ray).floor() as isize)
+                .clamp(0, ny_ray as isize - 1) as usize;
+            let iy1 = (((thi[1] + eps_ray - lo[1]) * inv_dy_ray).floor() as isize)
+                .clamp(0, ny_ray as isize - 1) as usize;
+            let iz0 = (((tlo[2] - eps_ray - lo[2]) * inv_dz_ray).floor() as isize)
+                .clamp(0, nz_ray as isize - 1) as usize;
+            let iz1 = (((thi[2] + eps_ray - lo[2]) * inv_dz_ray).floor() as isize)
+                .clamp(0, nz_ray as isize - 1) as usize;
+            (iy0, iy1, iz0, iz1)
+        };
+        let n_ray_cells = ny_ray * nz_ray;
+        let mut ray_counts = vec![0u32; n_ray_cells];
+        for &(tlo, thi) in &aabbs {
+            let (iy0, iy1, iz0, iz1) = ray_range(tlo, thi);
+            for iy in iy0..=iy1 {
+                for iz in iz0..=iz1 {
+                    ray_counts[iy * nz_ray + iz] += 1;
+                }
+            }
         }
-        let f = 1.0 / a;
-        let s = [p[0] - v0[0], py - v0[1], pz - v0[2]];
-        let u = f * cgeom::dot(s, h);
-        if !(0.0..=1.0).contains(&u) {
-            continue;
+        let mut ray_offsets = vec![0u32; n_ray_cells + 1];
+        let mut acc = 0u32;
+        for c in 0..n_ray_cells {
+            ray_offsets[c] = acc;
+            acc += ray_counts[c];
+            ray_counts[c] = ray_offsets[c];
         }
-        let q = cgeom::cross(s, e1);
-        let v = f * q[0];
-        if v < 0.0 || u + v > 1.0 {
-            continue;
+        ray_offsets[n_ray_cells] = acc;
+        let mut ray_tris = vec![0u32; acc as usize];
+        for (idx, &(tlo, thi)) in aabbs.iter().enumerate() {
+            let (iy0, iy1, iz0, iz1) = ray_range(tlo, thi);
+            for iy in iy0..=iy1 {
+                for iz in iz0..=iz1 {
+                    let cell = iy * nz_ray + iz;
+                    let dst = ray_counts[cell] as usize;
+                    ray_counts[cell] = (dst + 1) as u32;
+                    ray_tris[dst] = idx as u32;
+                }
+            }
         }
-        let t = f * cgeom::dot(e2, q);
-        if t > eps {
-            hits += 1;
+
+        // 2) 3D uniform grid for bounded surface distance queries
+        let (mut nx_3d, mut ny_3d, mut nz_3d) = if tris.len() <= 32 {
+            (1usize, 1usize, 1usize)
+        } else {
+            let max_s = spans[0].max(spans[1]).max(spans[2]);
+            let vol = spans[0].max(1e-3 * max_s)
+                * spans[1].max(1e-3 * max_s)
+                * spans[2].max(1e-3 * max_s);
+            let h0 = (vol / (0.5 * t_f)).cbrt().max(max_s / 48.0).max(1e-9);
+            let mut nx = (spans[0] / h0).ceil().clamp(1.0, 48.0) as usize;
+            let mut ny = (spans[1] / h0).ceil().clamp(1.0, 48.0) as usize;
+            let mut nz = (spans[2] / h0).ceil().clamp(1.0, 48.0) as usize;
+            while nx * ny * nz > 32_768 {
+                if nx >= ny && nx >= nz {
+                    nx = (nx / 2).max(1);
+                } else if ny >= nz {
+                    ny = (ny / 2).max(1);
+                } else {
+                    nz = (nz / 2).max(1);
+                }
+            }
+            (nx, ny, nz)
+        };
+        let mut inv_cell_3d = [
+            nx_3d as f64 / spans[0],
+            ny_3d as f64 / spans[1],
+            nz_3d as f64 / spans[2],
+        ];
+        let mut total_refs: usize = 0;
+        for &(tlo, thi) in &aabbs {
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            total_refs = total_refs.saturating_add((ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1));
+        }
+        if total_refs > 16_000_000 {
+            nx_3d = 1;
+            ny_3d = 1;
+            nz_3d = 1;
+            inv_cell_3d = [1.0 / spans[0], 1.0 / spans[1], 1.0 / spans[2]];
+        }
+        let n_3d_cells = nx_3d * ny_3d * nz_3d;
+        let mut grid_counts = vec![0u32; n_3d_cells];
+        for &(tlo, thi) in &aabbs {
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    let row = (ix * ny_3d + iy) * nz_3d;
+                    for iz in iz0..=iz1 {
+                        grid_counts[row + iz] += 1;
+                    }
+                }
+            }
+        }
+        let mut grid_offsets = vec![0u32; n_3d_cells + 1];
+        let mut gacc = 0u32;
+        for c in 0..n_3d_cells {
+            grid_offsets[c] = gacc;
+            gacc += grid_counts[c];
+            grid_counts[c] = grid_offsets[c];
+        }
+        grid_offsets[n_3d_cells] = gacc;
+        let mut grid_tris = vec![0u32; gacc as usize];
+        for (idx, &(tlo, thi)) in aabbs.iter().enumerate() {
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
+                .clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
+                .clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
+                .clamp(0, nz_3d as isize - 1) as usize;
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    let row = (ix * ny_3d + iy) * nz_3d;
+                    for iz in iz0..=iz1 {
+                        let cell = row + iz;
+                        let dst = grid_counts[cell] as usize;
+                        grid_counts[cell] = (dst + 1) as u32;
+                        grid_tris[dst] = idx as u32;
+                    }
+                }
+            }
+        }
+
+        Self {
+            tris,
+            aabbs,
+            normals,
+            lo,
+            hi,
+            ny_ray,
+            nz_ray,
+            inv_dy_ray,
+            inv_dz_ray,
+            ray_offsets,
+            ray_tris,
+            nx_3d,
+            ny_3d,
+            nz_3d,
+            inv_cell_3d,
+            grid_offsets,
+            grid_tris,
         }
     }
-    hits % 2 == 1
+
+    /// Signed point-in-closed-triangle-mesh test via accelerated +X ray parity (Möller–Trumbore).
+    fn contains(&self, p: [f64; 3]) -> bool {
+        if self.tris.is_empty()
+            || p[0] < self.lo[0]
+            || p[0] > self.hi[0]
+            || p[1] < self.lo[1]
+            || p[1] > self.hi[1]
+            || p[2] < self.lo[2]
+            || p[2] > self.hi[2]
+        {
+            return false;
+        }
+        let eps = 1e-11;
+        // Slight deterministic perturbation avoids grazing edges/vertices cleanly.
+        let py = p[1] + 1.13e-7;
+        let pz = p[2] + 1.71e-7;
+        let iy = (((py - self.lo[1]) * self.inv_dy_ray).floor() as isize)
+            .clamp(0, self.ny_ray as isize - 1) as usize;
+        let iz = (((pz - self.lo[2]) * self.inv_dz_ray).floor() as isize)
+            .clamp(0, self.nz_ray as isize - 1) as usize;
+        let cell = iy * self.nz_ray + iz;
+        let start = self.ray_offsets[cell] as usize;
+        let end = self.ray_offsets[cell + 1] as usize;
+        let mut hits = 0usize;
+        for &idx_u32 in &self.ray_tris[start..end] {
+            let idx = idx_u32 as usize;
+            let (tlo, thi) = self.aabbs[idx];
+            if thi[0] < p[0] || py < tlo[1] || py > thi[1] || pz < tlo[2] || pz > thi[2] {
+                continue;
+            }
+            let [v0, v1, v2] = self.tris[idx];
+            let e1 = cgeom::sub(v1, v0);
+            let e2 = cgeom::sub(v2, v0);
+            // Ray direction D = [1, 0, 0] -> h = D x e2 = [0, -e2[2], e2[1]]
+            let h = [0.0, -e2[2], e2[1]];
+            let a = cgeom::dot(e1, h);
+            if a.abs() < eps {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = [p[0] - v0[0], py - v0[1], pz - v0[2]];
+            let u = f * cgeom::dot(s, h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = cgeom::cross(s, e1);
+            let v = f * q[0];
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * cgeom::dot(e2, q);
+            if t > eps {
+                hits += 1;
+            }
+        }
+        hits % 2 == 1
+    }
+
+    /// Returns `true` if `p` lies within distance `r` of any triangle (optionally skipping
+    /// triangles whose unit normal is nearly aligned with `skip_normal_axis`, e.g. 2D extrusion end caps).
+    fn is_within_dist(&self, p: [f64; 3], r: f64, skip_normal_axis: Option<usize>) -> bool {
+        if self.tris.is_empty()
+            || p[0] < self.lo[0] - r
+            || p[0] > self.hi[0] + r
+            || p[1] < self.lo[1] - r
+            || p[1] > self.hi[1] + r
+            || p[2] < self.lo[2] - r
+            || p[2] > self.hi[2] + r
+        {
+            return false;
+        }
+        let ix0 = (((p[0] - r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize)
+            .clamp(0, self.nx_3d as isize - 1) as usize;
+        let ix1 = (((p[0] + r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize)
+            .clamp(0, self.nx_3d as isize - 1) as usize;
+        let iy0 = (((p[1] - r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize)
+            .clamp(0, self.ny_3d as isize - 1) as usize;
+        let iy1 = (((p[1] + r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize)
+            .clamp(0, self.ny_3d as isize - 1) as usize;
+        let iz0 = (((p[2] - r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize)
+            .clamp(0, self.nz_3d as isize - 1) as usize;
+        let iz1 = (((p[2] + r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize)
+            .clamp(0, self.nz_3d as isize - 1) as usize;
+        let r2 = r * r;
+        for ix in ix0..=ix1 {
+            for iy in iy0..=iy1 {
+                let row = (ix * self.ny_3d + iy) * self.nz_3d;
+                for iz in iz0..=iz1 {
+                    let cell = row + iz;
+                    let start = self.grid_offsets[cell] as usize;
+                    let end = self.grid_offsets[cell + 1] as usize;
+                    for &t_idx_u32 in &self.grid_tris[start..end] {
+                        let t_idx = t_idx_u32 as usize;
+                        if let Some(ax) = skip_normal_axis
+                            && self.normals[t_idx][ax].abs() > 0.9
+                        {
+                            continue;
+                        }
+                        let (tlo, thi) = self.aabbs[t_idx];
+                        if p[0] < tlo[0] - r
+                            || p[0] > thi[0] + r
+                            || p[1] < tlo[1] - r
+                            || p[1] > thi[1] + r
+                            || p[2] < tlo[2] - r
+                            || p[2] > thi[2] + r
+                        {
+                            continue;
+                        }
+                        if point_tri_dist2(p, self.tris[t_idx]) <= r2 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// 2D point-in-polygon winding/ray test.
@@ -259,13 +606,59 @@ fn point_in_poly_2d(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Squared distance from 2D point `(px, py)` to segment `[a, b]`.
+#[inline]
+fn point_seg_dist2_2d(px: f64, py: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let apx = px - a[0];
+    let apy = py - a[1];
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 1e-24 {
+        ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - t * abx;
+    let dy = apy - t * aby;
+    dx * dx + dy * dy
+}
+
+/// Squared distance from 2D point `(px, py)` to the boundary of a set of closed 2D polygons.
+fn point_polys_dist2_2d(px: f64, py: f64, polys: &[Vec<[f64; 2]>]) -> f64 {
+    let mut best = f64::INFINITY;
+    for poly in polys {
+        let n = poly.len();
+        if n < 2 {
+            continue;
+        }
+        let mut j = n - 1;
+        for i in 0..n {
+            best = best.min(point_seg_dist2_2d(px, py, poly[j], poly[i]));
+            j = i;
+        }
+    }
+    best
+}
+
+/// Extrude a 2D polygon along `axes[2]` with coordinates `(axes[0], axes[1])`.
+fn extrude_in_plane(poly: &[[f64; 2]], thick: f64, axes: [usize; 3]) -> Vec<cgeom::Tri> {
+    let raw = cgeom::extrude(poly, thick);
+    if axes == [0, 1, 2] {
+        return raw;
+    }
+    let map_v = |v: [f64; 3]| -> [f64; 3] {
+        let mut p = [0.0; 3];
+        p[axes[0]] = v[0];
+        p[axes[1]] = v[1];
+        p[axes[2]] = v[2];
+        p
+    };
+    raw.into_iter().map(|[a, b, c]| [map_v(a), map_v(b), map_v(c)]).collect()
+}
+
 enum VolumeShape {
-    Mesh {
-        tris: Vec<cgeom::Tri>,
-        aabbs: Vec<([f64; 3], [f64; 3])>,
-        lo: [f64; 3],
-        hi: [f64; 3],
-    },
+    Mesh(TriAccel),
     Poly2d {
         polys: Vec<Vec<[f64; 2]>>,
         lo: [f64; 3],
@@ -317,13 +710,11 @@ fn extract_asset_shape(
         match prim {
             EvaluatedPrimitive::Box { center, size, rot_deg } => {
                 let tris = translate_rot_tris(&cgeom::box_mesh(size), center, rot_deg);
-                let (aabbs, lo, hi) = tri_aabbs(&tris);
-                return Ok((VolumeShape::Mesh { tris: tris.clone(), aabbs, lo, hi }, tris));
+                return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
             }
             EvaluatedPrimitive::Sphere { center, radius } => {
                 let tris = translate_rot_tris(&cgeom::sphere_mesh(radius, 24), center, [0.0; 3]);
-                let (aabbs, lo, hi) = tri_aabbs(&tris);
-                return Ok((VolumeShape::Mesh { tris: tris.clone(), aabbs, lo, hi }, tris));
+                return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
             }
             EvaluatedPrimitive::Cylinder { a, b, radius } => {
                 let d = cgeom::sub(b, a);
@@ -335,8 +726,7 @@ fn extract_asset_shape(
                     .into_iter()
                     .map(|[v0, v1, v2]| [cgeom::add(mid, qrot(q, v0)), cgeom::add(mid, qrot(q, v1)), cgeom::add(mid, qrot(q, v2))])
                     .collect();
-                let (aabbs, lo, hi) = tri_aabbs(&tris);
-                return Ok((VolumeShape::Mesh { tris: tris.clone(), aabbs, lo, hi }, tris));
+                return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
             }
             EvaluatedPrimitive::Rect { center, size, angle_deg } if !dim3 => {
                 let rad = angle_deg.to_radians();
@@ -354,7 +744,7 @@ fn extract_asset_shape(
                     corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
                     0.0,
                 ];
-                let tris = cgeom::extrude(&corners, 0.05);
+                let tris = extrude_in_plane(&corners, 0.05, axes);
                 return Ok((VolumeShape::Poly2d { polys: vec![corners.to_vec()], lo, hi }, tris));
             }
             EvaluatedPrimitive::Circle { center, radius } if !dim3 => {
@@ -365,7 +755,7 @@ fn extract_asset_shape(
                 }
                 let lo = [center[0] - radius, center[1] - radius, 0.0];
                 let hi = [center[0] + radius, center[1] + radius, 0.0];
-                let tris = cgeom::extrude(&poly, 0.05);
+                let tris = extrude_in_plane(&poly, 0.05, axes);
                 return Ok((VolumeShape::Poly2d { polys: vec![poly], lo, hi }, tris));
             }
             _ => {}
@@ -386,8 +776,7 @@ fn extract_asset_shape(
                 ])
             })
             .collect();
-        let (aabbs, lo, hi) = tri_aabbs(&tris);
-        return Ok((VolumeShape::Mesh { tris: tris.clone(), aabbs, lo, hi }, tris));
+        return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
     }
     if !dim3
         && let Some(g2) = out.geom2d.as_ref()
@@ -406,7 +795,7 @@ fn extract_asset_shape(
                     hi[0] = hi[0].max(x);
                     hi[1] = hi[1].max(y);
                 }
-                tris.extend(cgeom::extrude(&p2, 0.05));
+                tris.extend(extrude_in_plane(&p2, 0.05, axes));
                 polys.push(p2);
             }
         }
@@ -416,24 +805,12 @@ fn extract_asset_shape(
             return Ok((VolumeShape::Poly2d { polys, lo, hi }, tris));
         }
     }
-    let _ = axes;
     Err(format!("Geometry asset '{}' contains no solid or surface mesh for SPH", asset.name))
 }
 
 fn shape_contains(shape: &VolumeShape, p_world: [f64; 3], axes: [usize; 3]) -> bool {
     match shape {
-        VolumeShape::Mesh { tris, aabbs, lo, hi } => {
-            if p_world[0] < lo[0]
-                || p_world[0] > hi[0]
-                || p_world[1] < lo[1]
-                || p_world[1] > hi[1]
-                || p_world[2] < lo[2]
-                || p_world[2] > hi[2]
-            {
-                return false;
-            }
-            point_in_mesh(p_world, tris, aabbs)
-        }
+        VolumeShape::Mesh(accel) => accel.contains(p_world),
         VolumeShape::Poly2d { polys, lo, hi } => {
             let x = p_world[axes[0]];
             let y = p_world[axes[1]];
@@ -445,107 +822,143 @@ fn shape_contains(shape: &VolumeShape, p_world: [f64; 3], axes: [usize; 3]) -> b
     }
 }
 
-/// Sample an inward `layers`-thick dummy-particle shell inside a closed triangle mesh (or Akinci surface fallback).
+/// Sample an inward `layers`-thick dummy-particle shell inside a closed triangle mesh or 2D polygon
+/// (falling back to single-layer surface sampling for open/zero-volume meshes).
+/// Returns `(samples, is_surface_shell)` where `is_surface_shell` is `true` for true single-layer
+/// shells (`layers == 1` or surface fallback) that require Akinci boundary volume normalization.
 fn sample_body_local_particles(
     tris: &[cgeom::Tri],
+    poly2d: Option<&[Vec<[f64; 2]>]>,
     dx: f64,
     layers: usize,
     dim3: bool,
     axes: [usize; 3],
-    rho0: f64,
     mass: f64,
-) -> Vec<([f64; 3], f64)> {
-    if tris.is_empty() {
-        return Vec::new();
+) -> (Vec<([f64; 3], f64)>, bool) {
+    if tris.is_empty() && poly2d.is_none_or(|p| p.is_empty()) {
+        return (Vec::new(), false);
     }
-    let (aabbs, lo, hi) = tri_aabbs(tris);
-    let shell_r = (layers.clamp(1, 4) as f64) * dx;
+    let clamped_layers = layers.clamp(1, 8);
+    let shell_r = (clamped_layers as f64) * dx;
     let shell_r2 = shell_r * shell_r;
-    let mut pts = Vec::new();
+    let mut pts: Vec<([f64; 3], f64)> = Vec::new();
 
     if dim3 {
-        let nx = ((hi[0] - lo[0]) / dx).ceil().max(1.0) as isize;
-        let ny = ((hi[1] - lo[1]) / dx).ceil().max(1.0) as isize;
-        let nz = ((hi[2] - lo[2]) / dx).ceil().max(1.0) as isize;
-        if nx * ny * nz <= 4_000_000 {
-            for ix in 0..nx {
-                let x = lo[0] + (ix as f64 + 0.5) * dx;
-                for iy in 0..ny {
-                    let y = lo[1] + (iy as f64 + 0.5) * dx;
-                    for iz in 0..nz {
-                        let z = lo[2] + (iz as f64 + 0.5) * dx;
-                        let p = [x, y, z];
-                        if !point_in_mesh(p, tris, &aabbs) {
-                            continue;
-                        }
-                        let mut d2_min = f64::INFINITY;
-                        for (t_idx, &tri) in tris.iter().enumerate() {
-                            let (tlo, thi) = aabbs[t_idx];
-                            if p[0] < tlo[0] - shell_r
-                                || p[0] > thi[0] + shell_r
-                                || p[1] < tlo[1] - shell_r
-                                || p[1] > thi[1] + shell_r
-                                || p[2] < tlo[2] - shell_r
-                                || p[2] > thi[2] + shell_r
-                            {
-                                continue;
+        let accel = TriAccel::build(tris.to_vec());
+        let lo = accel.lo;
+        let hi = accel.hi;
+        let nx = ((hi[0] - lo[0]) / dx - 1e-6).ceil().max(1.0) as isize;
+        let ny = ((hi[1] - lo[1]) / dx - 1e-6).ceil().max(1.0) as isize;
+        let nz = ((hi[2] - lo[2]) / dx - 1e-6).ceil().max(1.0) as isize;
+        if nx.saturating_mul(ny).saturating_mul(nz) <= 4_000_000 {
+            let x0 = 0.5 * (lo[0] + hi[0]) - 0.5 * ((nx - 1) as f64) * dx;
+            let y0 = 0.5 * (lo[1] + hi[1]) - 0.5 * ((ny - 1) as f64) * dx;
+            let z0 = 0.5 * (lo[2] + hi[2]) - 0.5 * ((nz - 1) as f64) * dx;
+            pts = (0..nx)
+                .into_par_iter()
+                .flat_map(|ix| {
+                    let x = x0 + (ix as f64) * dx;
+                    let mut slice = Vec::new();
+                    for iy in 0..ny {
+                        let y = y0 + (iy as f64) * dx;
+                        for iz in 0..nz {
+                            let z = z0 + (iz as f64) * dx;
+                            let p = [x, y, z];
+                            if accel.is_within_dist(p, shell_r, None) && accel.contains(p) {
+                                slice.push((p, mass));
                             }
-                            d2_min = d2_min.min(point_tri_dist2(p, tri));
-                            if d2_min <= shell_r2 {
-                                break;
-                            }
-                        }
-                        if d2_min <= shell_r2 {
-                            pts.push((p, mass));
                         }
                     }
-                }
+                    slice
+                })
+                .collect();
+        }
+    } else if let Some(polys) = poly2d.filter(|p| !p.is_empty()) {
+        let mut alo = f64::INFINITY;
+        let mut ahi = f64::NEG_INFINITY;
+        let mut blo = f64::INFINITY;
+        let mut bhi = f64::NEG_INFINITY;
+        for poly in polys {
+            for &[u, v] in poly {
+                alo = alo.min(u);
+                ahi = ahi.max(u);
+                blo = blo.min(v);
+                bhi = bhi.max(v);
+            }
+        }
+        if alo.is_finite() && blo.is_finite() {
+            let na = ((ahi - alo) / dx - 1e-6).ceil().max(1.0) as isize;
+            let nb = ((bhi - blo) / dx - 1e-6).ceil().max(1.0) as isize;
+            if na.saturating_mul(nb) <= 1_000_000 {
+                let a0 = 0.5 * (alo + ahi) - 0.5 * ((na - 1) as f64) * dx;
+                let b0 = 0.5 * (blo + bhi) - 0.5 * ((nb - 1) as f64) * dx;
+                pts = (0..na)
+                    .into_par_iter()
+                    .flat_map(|ia| {
+                        let pa = a0 + (ia as f64) * dx;
+                        let mut col = Vec::new();
+                        for ib in 0..nb {
+                            let pb = b0 + (ib as f64) * dx;
+                            if point_polys_dist2_2d(pa, pb, polys) <= shell_r2
+                                && polys.iter().any(|poly| point_in_poly_2d(pa, pb, poly))
+                            {
+                                col.push(([pa, pb, 0.0], mass));
+                            }
+                        }
+                        col
+                    })
+                    .collect();
             }
         }
     } else {
-        // 2D cross-section at plane mid-normal coordinate
+        // 2D cross-section of a 3D mesh at plane mid-normal coordinate, skipping extrusion end caps.
+        let accel = TriAccel::build(tris.to_vec());
+        let lo = accel.lo;
+        let hi = accel.hi;
         let mid_n = 0.5 * (lo[axes[2]] + hi[axes[2]]);
-        let na = ((hi[axes[0]] - lo[axes[0]]) / dx).ceil().max(1.0) as isize;
-        let nb = ((hi[axes[1]] - lo[axes[1]]) / dx).ceil().max(1.0) as isize;
-        if na * nb <= 1_000_000 {
-            for ia in 0..na {
-                let pa = lo[axes[0]] + (ia as f64 + 0.5) * dx;
-                for ib in 0..nb {
-                    let pb = lo[axes[1]] + (ib as f64 + 0.5) * dx;
-                    let mut p = [0.0; 3];
-                    p[axes[0]] = pa;
-                    p[axes[1]] = pb;
-                    p[axes[2]] = mid_n;
-                    if !point_in_mesh(p, tris, &aabbs) {
-                        continue;
-                    }
-                    let mut d2_min = f64::INFINITY;
-                    for (t_idx, &tri) in tris.iter().enumerate() {
-                        let (tlo, thi) = aabbs[t_idx];
-                        if p[0] < tlo[0] - shell_r
-                            || p[0] > thi[0] + shell_r
-                            || p[1] < tlo[1] - shell_r
-                            || p[1] > thi[1] + shell_r
-                        {
-                            continue;
-                        }
-                        d2_min = d2_min.min(point_tri_dist2(p, tri));
-                        if d2_min <= shell_r2 {
-                            break;
+        let na = ((hi[axes[0]] - lo[axes[0]]) / dx - 1e-6).ceil().max(1.0) as isize;
+        let nb = ((hi[axes[1]] - lo[axes[1]]) / dx - 1e-6).ceil().max(1.0) as isize;
+        if na.saturating_mul(nb) <= 1_000_000 {
+            let a0 = 0.5 * (lo[axes[0]] + hi[axes[0]]) - 0.5 * ((na - 1) as f64) * dx;
+            let b0 = 0.5 * (lo[axes[1]] + hi[axes[1]]) - 0.5 * ((nb - 1) as f64) * dx;
+            pts = (0..na)
+                .into_par_iter()
+                .flat_map(|ia| {
+                    let pa = a0 + (ia as f64) * dx;
+                    let mut col = Vec::new();
+                    for ib in 0..nb {
+                        let pb = b0 + (ib as f64) * dx;
+                        let mut p = [0.0; 3];
+                        p[axes[0]] = pa;
+                        p[axes[1]] = pb;
+                        p[axes[2]] = mid_n;
+                        if accel.is_within_dist(p, shell_r, Some(axes[2])) && accel.contains(p) {
+                            col.push(([pa, pb, 0.0], mass));
                         }
                     }
-                    if d2_min <= shell_r2 {
-                        pts.push(([pa, pb, 0.0], mass));
-                    }
-                }
-            }
+                    col
+                })
+                .collect();
         }
     }
 
     // Fallback for thin/open surfaces with zero enclosed volume: sample surface triangles directly
     if pts.is_empty() {
         let mut raw = Vec::new();
+        let has_side_2d = !dim3
+            && tris.iter().any(|&[a, b, c]| {
+                let n = cgeom::cross(cgeom::sub(b, a), cgeom::sub(c, a));
+                let len = vec_norm(n);
+                len > 1e-18 && (n[axes[2]] / len).abs() <= 0.9
+            });
         for &[a, b, c] in tris {
+            if has_side_2d {
+                let n = cgeom::cross(cgeom::sub(b, a), cgeom::sub(c, a));
+                let len = vec_norm(n);
+                if len > 1e-18 && (n[axes[2]] / len).abs() > 0.9 {
+                    continue;
+                }
+            }
             let e1 = cgeom::sub(b, a);
             let e2 = cgeom::sub(c, a);
             let nu = (vec_norm(e1) / dx).ceil().max(1.0) as usize;
@@ -577,11 +990,12 @@ fn sample_body_local_particles(
                 if dim3 { (p[2] / cell).round() as i32 } else { 0 },
             );
             if seen.insert(key) {
-                pts.push((p, 0.65 * rho0 * if dim3 { dx * dx * dx } else { dx * dx }));
+                pts.push((p, mass));
             }
         }
+        return (pts, true);
     }
-    pts
+    (pts, clamped_layers == 1)
 }
 
 struct BodyLink {
@@ -592,6 +1006,22 @@ struct BodyLink {
     t_wall_fn: FnSpec,
     initial_pos: [f64; 3],
     initial_quat: [f64; 4],
+    cached_pos: [f64; 3],
+    cached_quat: [f64; 4],
+    cached_vel: [f64; 3],
+    cached_omega: [f64; 3],
+    body_mass: f64,
+    body_inertia: f64,
+    added_mass: f64,
+    f_app: [f64; 3],
+    t_app: [f64; 3],
+    heat_sph_cum: f64,
+    heat_last_th_t: f64,
+    heat_acc_e: f64,
+    heat_acc_g_dt: f64,
+    heat_acc_t_dt: f64,
+    heat_acc_dt: f64,
+    heat_debt: f64,
     ch_start: usize,
 }
 
@@ -683,9 +1113,7 @@ impl SphRt {
             let p = P { comp: dcomp, project, case };
             let dim3 = p.choice("dim").starts_with("3D");
             let plane_str = p.choice("plane");
-            let normal_axis = if !dim3 {
-                2
-            } else if plane_str.starts_with("x–z") {
+            let normal_axis = if plane_str.starts_with("x–z") {
                 1
             } else if plane_str.starts_with("y–z") {
                 0
@@ -735,7 +1163,12 @@ impl SphRt {
             };
             let particles_across = p.int("particles_across").unwrap_or(40) as i64;
             let explicit_dx = p.num("dx").unwrap_or(0.025);
-            let dx_dom = resolve_dx(&detail_str, dim3, size, particles_across, explicit_dx);
+            let size_plane = if dim3 {
+                size
+            } else {
+                [size[axes[0]], size[axes[1]], size[axes[2]]]
+            };
+            let dx_dom = resolve_dx(&detail_str, dim3, size_plane, particles_across, explicit_dx);
 
             let h_ratio = p.num("h_ratio").unwrap_or(1.3).clamp(1.05, 2.0);
             let boundary_layers = p.int("boundary_layers").unwrap_or(3).clamp(1, 4) as isize;
@@ -1029,73 +1462,66 @@ impl SphRt {
             let mut solver = SphSolver::new(sparams, kernel);
 
             // Seed container wall boundary particles
+            let mut wall_samples: Vec<([f64; 3], f64)> = Vec::new();
             match wall_mode {
                 WallMode::OpenAll => {}
                 WallMode::GeometryAsset => {
                     if let Some(shape) = asset_wall_shape.as_ref() {
                         let pad = boundary_layers as f64 * dx;
+                        let pad2 = pad * pad;
+                        let wall_mass = solver.mass;
                         if dim3 {
-                            let nx = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round() as isize;
-                            let ny = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round() as isize;
-                            let nz = ((bounds_max[2] - bounds_min[2] + 2.0 * pad) / dx).round() as isize;
-                            for ix in 0..nx {
-                                let x = bounds_min[0] - pad + (ix as f64 + 0.5) * dx;
-                                for iy in 0..ny {
-                                    let y = bounds_min[1] - pad + (iy as f64 + 0.5) * dx;
-                                    for iz in 0..nz {
-                                        let z = bounds_min[2] - pad + (iz as f64 + 0.5) * dx;
-                                        let pw = [x, y, z];
-                                        if !shape_contains(shape, pw, axes)
-                                            && (x < bounds_min[0] + pad
-                                                || x > bounds_max[0] - pad
-                                                || y < bounds_min[1] + pad
-                                                || y > bounds_max[1] - pad
-                                                || z < bounds_min[2] + pad
-                                                || z > bounds_max[2] - pad)
-                                        {
-                                            // Keep boundary_layers shell just outside container boundary
-                                            if let VolumeShape::Mesh { tris, aabbs, .. } = shape {
-                                                let mut d2m = f64::INFINITY;
-                                                for (ti, &tri) in tris.iter().enumerate() {
-                                                    let (tlo, thi) = aabbs[ti];
-                                                    if x < tlo[0] - pad || x > thi[0] + pad || y < tlo[1] - pad || y > thi[1] + pad || z < tlo[2] - pad || z > thi[2] + pad {
-                                                        continue;
-                                                    }
-                                                    d2m = d2m.min(point_tri_dist2(pw, tri));
-                                                    if d2m <= pad * pad {
-                                                        break;
-                                                    }
-                                                }
-                                                if d2m <= pad * pad {
-                                                    solver.push_static_boundary(pw, solver.mass, u32::MAX);
+                            let nx = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round().max(1.0) as isize;
+                            let ny = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
+                            let nz = ((bounds_max[2] - bounds_min[2] + 2.0 * pad) / dx).round().max(1.0) as isize;
+                            if let VolumeShape::Mesh(accel) = shape {
+                                wall_samples = (0..nx)
+                                    .into_par_iter()
+                                    .flat_map(|ix| {
+                                        let x = bounds_min[0] - pad + (ix as f64 + 0.5) * dx;
+                                        let mut slice = Vec::new();
+                                        for iy in 0..ny {
+                                            let y = bounds_min[1] - pad + (iy as f64 + 0.5) * dx;
+                                            for iz in 0..nz {
+                                                let z = bounds_min[2] - pad + (iz as f64 + 0.5) * dx;
+                                                let pw = [x, y, z];
+                                                // Sample wall shell everywhere within `pad` outside the container surface
+                                                // (no outer-AABB face restriction, so curved/recessed vessels are watertight).
+                                                if accel.is_within_dist(pw, pad, None) && !accel.contains(pw) {
+                                                    slice.push((pw, wall_mass));
                                                 }
                                             }
                                         }
-                                    }
-                                }
+                                        slice
+                                    })
+                                    .collect();
                             }
                         } else {
-                            let na = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round() as isize;
-                            let nb = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round() as isize;
-                            for ia in 0..na {
-                                let pa = bounds_min[0] - pad + (ia as f64 + 0.5) * dx;
-                                for ib in 0..nb {
-                                    let pb = bounds_min[1] - pad + (ib as f64 + 0.5) * dx;
-                                    let pw = world_from_solver([pa, pb, 0.0], false, axes, plane_world);
-                                    if !shape_contains(shape, pw, axes) {
-                                        // Check if close to interior (within boundary_layers * dx of interior sample)
-                                        let near_in = [[-pad, 0.0], [pad, 0.0], [0.0, -pad], [0.0, pad], [-0.5 * pad, -0.5 * pad], [0.5 * pad, 0.5 * pad], [-0.5 * pad, 0.5 * pad], [0.5 * pad, -0.5 * pad]]
-                                            .iter()
-                                            .any(|&[da, db]| {
-                                                let q = world_from_solver([pa + da, pb + db, 0.0], false, axes, plane_world);
-                                                shape_contains(shape, q, axes)
-                                            });
-                                        if near_in {
-                                            solver.push_static_boundary([pa, pb, 0.0], solver.mass, u32::MAX);
+                            let na = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round().max(1.0) as isize;
+                            let nb = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
+                            wall_samples = (0..na)
+                                .into_par_iter()
+                                .flat_map(|ia| {
+                                    let pa = bounds_min[0] - pad + (ia as f64 + 0.5) * dx;
+                                    let mut col = Vec::new();
+                                    for ib in 0..nb {
+                                        let pb = bounds_min[1] - pad + (ib as f64 + 0.5) * dx;
+                                        let pw = world_from_solver([pa, pb, 0.0], false, axes, plane_world);
+                                        let near_surface = match shape {
+                                            VolumeShape::Poly2d { polys, .. } => {
+                                                point_polys_dist2_2d(pa, pb, polys) <= pad2
+                                            }
+                                            VolumeShape::Mesh(accel) => {
+                                                accel.is_within_dist(pw, pad, Some(axes[2]))
+                                            }
+                                        };
+                                        if near_surface && !shape_contains(shape, pw, axes) {
+                                            col.push(([pa, pb, 0.0], wall_mass));
                                         }
                                     }
-                                }
-                            }
+                                    col
+                                })
+                                .collect();
                         }
                     }
                 }
@@ -1146,11 +1572,24 @@ impl SphRt {
                                     bounds_min[1] + (iy as f64 + 0.5) * dx,
                                     if dim3 { bounds_min[2] + (iz as f64 + 0.5) * dx } else { 0.0 },
                                 ];
-                                solver.push_static_boundary(p_s, solver.mass, u32::MAX);
+                                wall_samples.push((p_s, solver.mass));
                             }
                         }
                     }
                 }
+            }
+            if boundary_layers == 1 && !wall_samples.is_empty() {
+                normalize_akinci_boundary(
+                    &mut wall_samples,
+                    &solver.kern,
+                    dim3,
+                    rho0,
+                    solver.mass,
+                    solver.mass,
+                );
+            }
+            for (pw, psi) in wall_samples {
+                solver.push_static_boundary(pw, psi, u32::MAX);
             }
 
             // 1) Seed initial liquid regions with independent per-region detail & packing
@@ -1167,20 +1606,28 @@ impl SphRt {
                         let na = ((smax[0] - smin[0]) / dx_l).ceil().max(1.0) as isize;
                         let nb = ((smax[1] - smin[1]) / dx_l).ceil().max(1.0) as isize;
                         let nc = if dim3 { ((smax[2] - smin[2]) / dx_l).ceil().max(1.0) as isize } else { 1 };
-                        for ia in 0..na {
-                            let a0 = smin[0] + (ia as f64 + 0.5) * dx_l;
-                            for ib in 0..nb {
-                                let b0 = smin[1] + (ib as f64 + 0.5) * dx_l;
-                                for ic in 0..nc {
-                                    let c0 = if dim3 { smin[2] + (ic as f64 + 0.5) * dx_l } else { 0.0 };
-                                    let sh = packing_shift(packing, seed, ia, ib, ic, dx_l, dim3);
-                                    let p_s = [a0 + sh[0], b0 + sh[1], if dim3 { c0 + sh[2] } else { 0.0 }];
-                                    let pw = world_from_solver(p_s, dim3, axes, plane_world);
-                                    if shape_contains(shape, pw, axes) {
-                                        solver.push_fluid_particle_with_mass(p_s, vel0_s, t_init, mass_l);
+                        let seeded: Vec<[f64; 3]> = (0..na)
+                            .into_par_iter()
+                            .flat_map(|ia| {
+                                let a0 = smin[0] + (ia as f64 + 0.5) * dx_l;
+                                let mut slice = Vec::new();
+                                for ib in 0..nb {
+                                    let b0 = smin[1] + (ib as f64 + 0.5) * dx_l;
+                                    for ic in 0..nc {
+                                        let c0 = if dim3 { smin[2] + (ic as f64 + 0.5) * dx_l } else { 0.0 };
+                                        let sh = packing_shift(packing, seed, ia, ib, ic, dx_l, dim3);
+                                        let p_s = [a0 + sh[0], b0 + sh[1], if dim3 { c0 + sh[2] } else { 0.0 }];
+                                        let pw = world_from_solver(p_s, dim3, axes, plane_world);
+                                        if shape_contains(shape, pw, axes) {
+                                            slice.push(p_s);
+                                        }
                                     }
                                 }
-                            }
+                                slice
+                            })
+                            .collect();
+                        for p_s in seeded {
+                            solver.push_fluid_particle_with_mass(p_s, vel0_s, t_init, mass_l);
                         }
                     }
                     PreparedLiquidGeom::Sphere { c_s, r_raw } => {
@@ -1357,16 +1804,75 @@ impl SphRt {
                     None
                 };
 
+                let mut local_poly2d: Option<Vec<Vec<[f64; 2]>>> = None;
                 let (pos_w, quat_w, vel_w, omega_w, local_tris): ([f64; 3], [f64; 4], [f64; 3], [f64; 3], Vec<cgeom::Tri>) =
                     if src.starts_with("Geometry")
                         && let Some(gref) = bc.geom.as_ref()
                     {
-                        let (_, tris) = extract_asset_shape(project, case, gref.asset_id, dim3, axes)?;
+                        let (shape, mut tris) = extract_asset_shape(project, case, gref.asset_id, dim3, axes)?;
+                        let mut poly2d = match shape {
+                            VolumeShape::Poly2d { polys, .. } => Some(polys),
+                            VolumeShape::Mesh(_) => None,
+                        };
+                        let (vol_m, vc_m) = cgeom::volume_centroid(&tris);
+                        let (_, glo, ghi) = tri_aabbs(&tris);
+                        let c_mesh = if vol_m > 1e-18 {
+                            vc_m
+                        } else if glo[0].is_finite() {
+                            [0.5 * (glo[0] + ghi[0]), 0.5 * (glo[1] + ghi[1]), 0.5 * (glo[2] + ghi[2])]
+                        } else {
+                            [0.0; 3]
+                        };
                         if let Some(b) = chrono_body {
                             let s = cx.sim.body_get(b);
-                            ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
+                            let b_pos = [s[0], s[1], s[2]];
+                            let b_quat = [s[3], s[4], s[5], s[6]];
+                            // If the asset was authored in world coordinates near the Chrono body pose
+                            // rather than body-local coordinates around the origin, transform vertices
+                            // cleanly into the Chrono body's local frame so torque lever arms stay exact.
+                            if vec_norm(b_pos) > 1e-6
+                                && vec_norm(cgeom::sub(c_mesh, b_pos)) < vec_norm(c_mesh)
+                            {
+                                let qb_inv = qconj(b_quat);
+                                for tri in &mut tris {
+                                    for v in tri.iter_mut() {
+                                        *v = qrot(qb_inv, cgeom::sub(*v, b_pos));
+                                    }
+                                }
+                                if let Some(polys) = poly2d.as_mut() {
+                                    let (bp2, bq2) = project_pose_to_2d(b_pos, b_quat, axes);
+                                    let q2_inv = qconj(bq2);
+                                    for poly in polys.iter_mut() {
+                                        for pt in poly.iter_mut() {
+                                            let lp = qrot(q2_inv, [pt[0] - bp2[0], pt[1] - bp2[1], 0.0]);
+                                            *pt = [lp[0], lp[1]];
+                                        }
+                                    }
+                                }
+                            }
+                            local_poly2d = poly2d;
+                            (b_pos, b_quat, [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
                         } else {
-                            (bp.vec3("pos")?, euler_quat(bp.vec3("rot")?), [0.0; 3], [0.0; 3], tris)
+                            // Unwired Geometry asset: use world-positioned asset coordinates directly
+                            // without double-translating/rotating by `pos`/`rot`. Shift vertices by
+                            // `-c_mesh` into local frame and set `pos_w = c_mesh` for accurate torques.
+                            for tri in &mut tris {
+                                for v in tri.iter_mut() {
+                                    *v = cgeom::sub(*v, c_mesh);
+                                }
+                            }
+                            let mut pos_asset = c_mesh;
+                            if let Some(polys) = poly2d.as_mut() {
+                                for poly in polys.iter_mut() {
+                                    for pt in poly.iter_mut() {
+                                        pt[0] -= c_mesh[axes[0]];
+                                        pt[1] -= c_mesh[axes[1]];
+                                    }
+                                }
+                                pos_asset[axes[2]] = plane_world;
+                            }
+                            local_poly2d = poly2d;
+                            (pos_asset, [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], tris)
                         }
                     } else if let Some(b) = chrono_body {
                         let s = cx.sim.body_get(b);
@@ -1405,10 +1911,38 @@ impl SphRt {
 
                 let (pos_s, quat_s) = if dim3 { (pos_w, quat_w) } else { project_pose_to_2d(pos_w, quat_w, axes) };
                 let vel_s = solver_from_world(vel_w, dim3, axes);
-                let omega_s = if dim3 { omega_w } else { [0.0, 0.0, omega_w[axes[2]]] };
-                let mut local_samples = sample_body_local_particles(&local_tris, dx_b, b_layers, dim3, axes, rho0, mass_b);
-                if (dx_b - dx).abs() > 1e-3 * dx || b_layers == 1 {
-                    normalize_akinci_boundary(&mut local_samples, &solver.kern, dim3, rho0, mass_b);
+                let omega_s = if dim3 {
+                    omega_w
+                } else {
+                    [0.0, 0.0, plane_handedness(axes) * omega_w[axes[2]]]
+                };
+                // Multi-layer volumetric bodies (`b_layers >= 2`) expand inward shell thickness to
+                // cover kernel support `R = 2h` and keep exact geometric volume mass `rho0 * dx_b^d`
+                // without half-space Akinci division. True single-layer shells (`b_layers == 1` or
+                // open thin surfaces) apply Akinci surface normalization.
+                let eff_layers = if b_layers >= 2 {
+                    b_layers.max((solver.kern.r_sup / dx_b).ceil() as usize).min(8)
+                } else {
+                    1
+                };
+                let (mut local_samples, is_surface_shell) = sample_body_local_particles(
+                    &local_tris,
+                    local_poly2d.as_deref(),
+                    dx_b,
+                    eff_layers,
+                    dim3,
+                    axes,
+                    mass_b,
+                );
+                if is_surface_shell {
+                    normalize_akinci_boundary(
+                        &mut local_samples,
+                        &solver.kern,
+                        dim3,
+                        rho0,
+                        mass_b,
+                        solver.mass,
+                    );
                 }
                 let body_idx = solver.bodies.len();
                 let b_start = solver.b_pos.len();
@@ -1451,6 +1985,7 @@ impl SphRt {
                     force_avg: [0.0; 3],
                     torque_avg: [0.0; 3],
                     heat_to_fluid_avg: 0.0,
+                    wall_conductance_avg: 0.0,
                     contact_count: 0,
                 });
 
@@ -1466,6 +2001,38 @@ impl SphRt {
                     Some(f)
                 } else {
                     None
+                };
+
+                // Rigid-body mass, rotational inertia scale, and displaced-fluid added-mass estimate
+                // for Causin et al. (2005) / Robin FSI stabilization of light bodies.
+                let body_mass = chrono_body.map_or(0.0, |b| cx.sim.body_get_ext(b)[10].max(0.0));
+                let (_, blo, bhi) = tri_aabbs(&local_tris);
+                let r_gyr = if blo[0].is_finite() {
+                    (0.5 * vec_norm(cgeom::sub(bhi, blo))).max(dx_b)
+                } else {
+                    dx_b
+                };
+                let body_inertia = 0.4 * body_mass * r_gyr * r_gyr;
+                let added_mass = if dim3 {
+                    let vol = cgeom::volume_centroid(&local_tris).0;
+                    if vol > 1e-18 {
+                        0.75 * rho0 * vol
+                    } else {
+                        0.25 * rho0 * r_gyr.powi(3)
+                    }
+                } else {
+                    let area_2d = if let Some(polys) = local_poly2d.as_ref() {
+                        polys.iter().map(|poly| cgeom::poly_area_perimeter(poly).0).sum::<f64>()
+                    } else {
+                        let vol = cgeom::volume_centroid(&local_tris).0;
+                        let thick = if blo[0].is_finite() {
+                            (bhi[axes[2]] - blo[axes[2]]).abs().max(1e-6)
+                        } else {
+                            0.05
+                        };
+                        vol / thick
+                    };
+                    rho0 * area_2d.max(0.0) * depth_n
                 };
 
                 let ch_start = rt.out.len();
@@ -1510,6 +2077,22 @@ impl SphRt {
                     t_wall_fn,
                     initial_pos: pos_w,
                     initial_quat: quat_w,
+                    cached_pos: pos_w,
+                    cached_quat: quat_w,
+                    cached_vel: vel_w,
+                    cached_omega: omega_w,
+                    body_mass,
+                    body_inertia,
+                    added_mass,
+                    f_app: [0.0; 3],
+                    t_app: [0.0; 3],
+                    heat_sph_cum: 0.0,
+                    heat_last_th_t: 0.0,
+                    heat_acc_e: 0.0,
+                    heat_acc_g_dt: 0.0,
+                    heat_acc_t_dt: 0.0,
+                    heat_acc_dt: 0.0,
+                    heat_debt: 0.0,
                     ch_start,
                 });
             }
@@ -1575,14 +2158,15 @@ impl SphRt {
 
             // Domain aggregate channels
             let dom_ch_start = rt.out.len();
+            let init_mass = solver.total_mass() * if dim3 { 1.0 } else { depth_n };
             {
                 let idx = rt.out.len();
-                rt.out.push(solver.total_mass() * if dim3 { 1.0 } else { depth_n });
+                rt.out.push(init_mass);
                 cx.ch(&dcomp.name, "liquid mass", "kg", Probe::Sph(idx));
             }
             {
                 let idx = rt.out.len();
-                rt.out.push(solver.total_volume() * if dim3 { 1.0 } else { depth_n });
+                rt.out.push(init_mass / rho0.max(1e-12));
                 cx.ch(&dcomp.name, "liquid volume", "m³", Probe::Sph(idx));
             }
             {
@@ -1688,24 +2272,32 @@ impl SphRt {
     ) -> Result<(), String> {
         let field = std::mem::take(&mut self.want_field);
         let t_mid = t0 + 0.5 * dt;
-        let mut t_bodies: Vec<[f64; 3]> = Vec::new();
 
         for d in &mut self.domains {
+            let hand = plane_handedness(d.axes);
             // Update body kinematics and thermal wall temperatures from Chrono & ThermalNet
-            for bl in &d.body_links {
+            for bl in &mut d.body_links {
                 if let Some(b) = bl.chrono_body {
                     let s = sim.body_get(b);
                     let pos_w = [s[0], s[1], s[2]];
                     let quat_w = [s[3], s[4], s[5], s[6]];
                     let vel_w = [s[7], s[8], s[9]];
                     let omg_w = [s[10], s[11], s[12]];
+                    bl.cached_pos = pos_w;
+                    bl.cached_quat = quat_w;
+                    bl.cached_vel = vel_w;
+                    bl.cached_omega = omg_w;
                     let (pos_s, quat_s) = if d.dim3 {
                         (pos_w, quat_w)
                     } else {
                         project_pose_to_2d(pos_w, quat_w, d.axes)
                     };
                     let vel_s = solver_from_world(vel_w, d.dim3, d.axes);
-                    let omg_s = if d.dim3 { omg_w } else { [0.0, 0.0, omg_w[d.axes[2]]] };
+                    let omg_s = if d.dim3 {
+                        omg_w
+                    } else {
+                        [0.0, 0.0, hand * omg_w[d.axes[2]]]
+                    };
                     d.solver.update_body_kinematics(bl.body_idx, pos_s, quat_s, vel_s, omg_s);
                 }
                 let tw = if let (Some(th), Some(ei)) = (thermal.as_deref(), bl.heat_ext) {
@@ -1728,35 +2320,155 @@ impl SphRt {
 
             d.solver.step_outer(dt);
 
-            // Send FSI forces & torques back to Chrono and heat flux back to ThermalNet
-            for bl in &d.body_links {
+            let scale_d = if d.dim3 { 1.0 } else { d.depth_n };
+
+            // Send FSI forces & torques back to Chrono and Robin heat flux back to ThermalNet
+            for bl in &mut d.body_links {
                 let body_state = &d.solver.bodies[bl.body_idx];
                 let fw = force_world_from_solver(body_state.force_avg, d.dim3, d.axes, d.depth_n);
                 let tw = torque_world_from_solver(body_state.torque_avg, d.dim3, d.axes, d.depth_n);
-                let qw = body_state.heat_to_fluid_avg * if d.dim3 { 1.0 } else { d.depth_n };
+                let qw = body_state.heat_to_fluid_avg * scale_d;
+                let g_eff = body_state.wall_conductance_avg * scale_d;
 
-                if let (Some(fns), Some(b)) = (bl.loads_fns, bl.chrono_body) {
-                    let s = sim.body_get(b);
-                    let bq = [s[3], s[4], s[5], s[6]];
-                    let fl = qrot(qconj(bq), fw);
-                    let tl = qrot(qconj(bq), tw);
+                let (f_out, t_out) = if let Some(fns) = bl.loads_fns {
+                    // Clean-room added-mass under-relaxation (Causin, Gerbeau & Nobile 2005:
+                    // ω·(1 + m_a/m_s) < 2) plus exact exponential Robin drag impedance limiting
+                    // on the velocity-opposing component when dt·d_imp/m_s > 0.25. Inactive
+                    // (ω = 1, α = 1) for heavy, fixed, or prescribed-motion rigid bodies.
+                    let mu_a = if bl.body_mass > 1e-12 {
+                        bl.added_mass / bl.body_mass
+                    } else {
+                        0.0
+                    };
+                    let omega = if mu_a > 0.5 {
+                        (1.5 / (1.0 + mu_a)).clamp(0.15, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let mut f_stab = if omega < 1.0 {
+                        [
+                            omega * fw[0] + (1.0 - omega) * bl.f_app[0],
+                            omega * fw[1] + (1.0 - omega) * bl.f_app[1],
+                            omega * fw[2] + (1.0 - omega) * bl.f_app[2],
+                        ]
+                    } else {
+                        fw
+                    };
+                    let mut t_stab = if omega < 1.0 {
+                        [
+                            omega * tw[0] + (1.0 - omega) * bl.t_app[0],
+                            omega * tw[1] + (1.0 - omega) * bl.t_app[1],
+                            omega * tw[2] + (1.0 - omega) * bl.t_app[2],
+                        ]
+                    } else {
+                        tw
+                    };
+                    if bl.body_mass > 1e-12 && dt > 0.0 {
+                        let v_mag = vec_norm(bl.cached_vel);
+                        if v_mag > 1e-4 {
+                            let f_resist = -cgeom::dot(f_stab, bl.cached_vel) / v_mag;
+                            if f_resist > 0.0 && f_resist.is_finite() {
+                                let ratio = (f_resist / v_mag) * dt / bl.body_mass;
+                                if ratio > 0.25 {
+                                    let alpha = (1.0 - (-ratio.min(50.0)).exp()) / ratio;
+                                    let corr = (1.0 - alpha) * f_resist / v_mag;
+                                    for k in 0..3 {
+                                        f_stab[k] += corr * bl.cached_vel[k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bl.body_inertia > 1e-12 && dt > 0.0 {
+                        let w_mag = vec_norm(bl.cached_omega);
+                        if w_mag > 1e-4 {
+                            let t_resist = -cgeom::dot(t_stab, bl.cached_omega) / w_mag;
+                            if t_resist > 0.0 && t_resist.is_finite() {
+                                let ratio_r = (t_resist / w_mag) * dt / bl.body_inertia;
+                                if ratio_r > 0.25 {
+                                    let alpha_r = (1.0 - (-ratio_r.min(50.0)).exp()) / ratio_r;
+                                    let corr_r = (1.0 - alpha_r) * t_resist / w_mag;
+                                    for k in 0..3 {
+                                        t_stab[k] += corr_r * bl.cached_omega[k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bl.f_app = f_stab;
+                    bl.t_app = t_stab;
+                    let fl = qrot(qconj(bl.cached_quat), f_stab);
+                    let tl = qrot(qconj(bl.cached_quat), t_stab);
                     for k in 0..3 {
                         sim.function_set_const(fns[k], fl[k]);
                         sim.function_set_const(fns[3 + k], tl[k]);
                     }
-                }
+                    (f_stab, t_stab)
+                } else {
+                    (fw, tw)
+                };
+
+                // Robin SPH–ThermalNet boundary coupling with exact multi-rate energy accumulation
+                // and unpaid-debt conservation:
+                //   Q_node(T) = q_bar + g_bar·(T − T_w,bar) + debt / Δt_win
+                //             = g_bar·(T − (T_w,bar − q_bar / g_bar)) + debt / Δt_win
                 if let (Some(th), Some(ei)) = (thermal.as_deref_mut(), bl.heat_ext) {
-                    th.ext_set(ei, 0.0, body_state.t_wall, qw);
+                    let (e_th_cum, t_th_cum, _) = th.ext_energy(ei);
+                    if t_th_cum > bl.heat_last_th_t + 1e-15 {
+                        bl.heat_debt = bl.heat_sph_cum - e_th_cum;
+                        bl.heat_acc_e = 0.0;
+                        bl.heat_acc_g_dt = 0.0;
+                        bl.heat_acc_t_dt = 0.0;
+                        bl.heat_acc_dt = 0.0;
+                        bl.heat_last_th_t = t_th_cum;
+                    }
+                    if dt > 0.0 {
+                        bl.heat_sph_cum += qw * dt;
+                        bl.heat_acc_e += qw * dt;
+                        bl.heat_acc_g_dt += g_eff * dt;
+                        bl.heat_acc_t_dt += body_state.t_wall * dt;
+                        bl.heat_acc_dt += dt;
+                    }
+                    let dt_win = bl.heat_acc_dt.max(1e-30);
+                    let q_bar = bl.heat_acc_e / dt_win;
+                    let g_bar = bl.heat_acc_g_dt / dt_win;
+                    let tw_bar = bl.heat_acc_t_dt / dt_win;
+                    let cap = th.ext_capacity(ei);
+                    // Bound debt correction by the node's own sensible enthalpy scale so a massless
+                    // or very low-heat-capacity node (C -> 0) relaxes smoothly to fluid temperature
+                    // without violating the Second Law or dropping below absolute zero.
+                    let raw_debt_rate = bl.heat_debt / dt_win;
+                    let max_flux = if cap.is_finite() {
+                        0.25 * cap * tw_bar.max(1.0) / dt_win
+                    } else {
+                        f64::INFINITY
+                    };
+                    let debt_rate = if g_bar > 1e-12 && cap.is_finite() {
+                        let stiff_scale = cap / (cap + g_bar * dt_win);
+                        (raw_debt_rate * stiff_scale).clamp(-max_flux, max_flux)
+                    } else {
+                        raw_debt_rate.clamp(-max_flux, max_flux)
+                    };
+                    if cap.is_finite() && bl.heat_debt.abs() > max_flux * dt_win * 4.0 {
+                        bl.heat_debt = bl.heat_debt.clamp(-max_flux * dt_win * 4.0, max_flux * dt_win * 4.0);
+                    }
+                    if g_bar > 1e-12 {
+                        let t_eq = (tw_bar - q_bar / g_bar).clamp(1.0, 1.0e5);
+                        th.ext_set(ei, g_bar, t_eq, debt_rate);
+                    } else {
+                        let q_tot = (q_bar + debt_rate).clamp(-max_flux, max_flux);
+                        th.ext_set(ei, 0.0, tw_bar.clamp(1.0, 1.0e5), q_tot);
+                    }
                 }
 
-                // Update body scalar channels
+                // Update body scalar channels (static, one-way, and two-way bodies)
                 let c0 = bl.ch_start;
-                self.out[c0] = fw[0];
-                self.out[c0 + 1] = fw[1];
-                self.out[c0 + 2] = fw[2];
-                self.out[c0 + 3] = tw[0];
-                self.out[c0 + 4] = tw[1];
-                self.out[c0 + 5] = tw[2];
+                self.out[c0] = f_out[0];
+                self.out[c0 + 1] = f_out[1];
+                self.out[c0 + 2] = f_out[2];
+                self.out[c0 + 3] = t_out[0];
+                self.out[c0 + 4] = t_out[1];
+                self.out[c0 + 5] = t_out[2];
                 self.out[c0 + 6] = qw;
                 self.out[c0 + 7] = body_state.contact_count as f64;
             }
@@ -1780,15 +2492,15 @@ impl SphRt {
 
             // Update domain aggregate channels
             let d0 = d.dom_ch_start;
-            let scale_d = if d.dim3 { 1.0 } else { d.depth_n };
-            self.out[d0] = d.solver.total_mass() * scale_d;
-            self.out[d0 + 1] = d.solver.total_volume() * scale_d;
+            let mass_tot = d.solver.total_mass() * scale_d;
+            self.out[d0] = mass_tot;
+            self.out[d0 + 1] = mass_tot / d.solver.p.rho0.max(1e-12);
             self.out[d0 + 2] = d.solver.pos.len() as f64;
             self.out[d0 + 3] = d.solver.max_speed;
             self.out[d0 + 4] = d.solver.kinetic_energy() * scale_d;
 
             if field {
-                let poses = collect_body_poses(d, sim, &mut t_bodies);
+                let poses = collect_body_poses(d);
                 let fr = build_field_frame(d, t0 + dt, poses);
                 d.viz.frames.push(fr);
             }
@@ -1886,22 +2598,18 @@ impl crate::assemble::Built {
     }
 }
 
-fn collect_body_poses(d: &SphDom, sim: &mut Sim, _scratch: &mut Vec<[f64; 3]>) -> Vec<[f32; 7]> {
+fn collect_body_poses(d: &SphDom) -> Vec<[f32; 7]> {
     d.body_links
         .iter()
         .map(|bl| {
-            let (p, q) = if let Some(b) = bl.chrono_body {
-                let s = sim.body_get(b);
-                ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]])
-            } else {
-                (bl.initial_pos, bl.initial_quat)
-            };
+            let p = bl.cached_pos;
+            let q = bl.cached_quat;
             [p[0] as f32, p[1] as f32, p[2] as f32, q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
         })
         .collect()
 }
 
-fn build_field_frame(d: &SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
+fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
     let ext = d.viz.extent;
     let px = d.frame_px;
     let (w, h) = if ext[0] >= ext[1] {
@@ -1969,6 +2677,9 @@ fn build_field_frame(d: &SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
         None
     };
 
+    // Refresh per-particle splash/surface indicator on demand right before frame export.
+    d.solver.refresh_splash();
+
     // Export particle frames (honor user particle_stride and viz_max_particles cap)
     let nf = d.solver.pos.len();
     let budget_stride = if nf > d.viz_max_particles {
@@ -1981,7 +2692,7 @@ fn build_field_frame(d: &SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
     let mut p_pos = Vec::with_capacity(cap);
     let mut p_vel = Vec::with_capacity(cap);
     let mut p_press = Vec::with_capacity(cap);
-    let mut p_temp = Vec::with_capacity(cap);
+    let mut p_temp = if d.thermal { Vec::with_capacity(cap) } else { Vec::new() };
     let mut p_splash = Vec::with_capacity(cap);
     for idx in (0..nf).step_by(stride) {
         let pw = world_from_solver(d.solver.pos[idx], d.dim3, d.axes, d.plane_world);
@@ -1989,9 +2700,18 @@ fn build_field_frame(d: &SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
         p_pos.push([pw[0] as f32, pw[1] as f32, pw[2] as f32]);
         p_vel.push([vw[0] as f32, vw[1] as f32, vw[2] as f32]);
         p_press.push(d.solver.pressure[idx] as f32);
-        p_temp.push(d.solver.temp[idx] as f32);
+        if d.thermal {
+            p_temp.push(d.solver.temp[idx] as f32);
+        }
         p_splash.push(d.solver.splash[idx] as f32);
     }
+    let eff_dx = if stride > 1 && nf > p_pos.len() {
+        (d.solver.p.dx
+            * (nf as f64 / p_pos.len().max(1) as f64).powf(if d.dim3 { 1.0 / 3.0 } else { 0.5 }))
+            as f32
+    } else {
+        0.0
+    };
 
     FieldFrame {
         t,
@@ -2016,6 +2736,7 @@ fn build_field_frame(d: &SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
             pressure: p_press,
             temp: p_temp,
             splash: p_splash,
+            eff_dx,
         }],
     }
 }
@@ -2033,6 +2754,33 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         p.connections
             .iter()
             .any(|c| (c.a.comp == id && c.a.interface == interface) || (c.b.comp == id && c.b.interface == interface))
+    };
+
+    // Map child SPH component id -> wired parent sph_domain for cross-component checks.
+    let mut parent_dom: HashMap<u32, &Component> = HashMap::new();
+    for conn in &p.connections {
+        let a = p.components.iter().find(|c| c.id == conn.a.comp);
+        let b = p.components.iter().find(|c| c.id == conn.b.comp);
+        if let (Some(ca), Some(cb)) = (a, b) {
+            if ca.kind == "sph_domain" && conn.a.interface == "objects" && is_sph(&cb.kind) {
+                parent_dom.insert(cb.id, ca);
+            } else if cb.kind == "sph_domain" && conn.b.interface == "objects" && is_sph(&ca.kind) {
+                parent_dom.insert(ca.id, cb);
+            }
+        }
+    }
+    let dom_axes = |dom: &Component| -> [usize; 3] {
+        let dp = P { comp: dom, project: p, case: 0 };
+        let plane_str = dp.choice("plane");
+        let normal_axis = if plane_str.starts_with("x–z") {
+            1
+        } else if plane_str.starts_with("y–z") {
+            0
+        } else {
+            2
+        };
+        let (ax0, ax1) = plane_axes(normal_axis);
+        [ax0, ax1, normal_axis]
     };
 
     for c in &sph_comps {
@@ -2094,17 +2842,23 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if let Ok(sz) = pv.vec3("size") {
                     let dim3 = pv.choice("dim").starts_with("3D");
-                    if sz[0].abs() <= 0.0 || sz[1].abs() <= 0.0 || (dim3 && sz[2].abs() <= 0.0) {
+                    let axes = dom_axes(c);
+                    if sz[axes[0]].abs() <= 0.0 || sz[axes[1]].abs() <= 0.0 || (dim3 && sz[axes[2]].abs() <= 0.0) {
                         err(out, c.id, format!("{}: domain box dimensions must be positive", c.name));
                     } else {
                         let explicit_dx = pv.num("dx").unwrap_or(0.025);
                         let n_across = pv.int("particles_across").unwrap_or(40) as i64;
-                        let dx_eff = resolve_dx(&detail_str, dim3, sz, n_across, explicit_dx);
+                        let sz_plane = if dim3 {
+                            sz
+                        } else {
+                            [sz[axes[0]], sz[axes[1]], sz[axes[2]]]
+                        };
+                        let dx_eff = resolve_dx(&detail_str, dim3, sz_plane, n_across, explicit_dx);
                         if dx_eff > 0.0 {
                             let n_est = if dim3 {
                                 (sz[0].abs() / dx_eff) * (sz[1].abs() / dx_eff) * (sz[2].abs() / dx_eff)
                             } else {
-                                (sz[0].abs() / dx_eff) * (sz[1].abs() / dx_eff)
+                                (sz[axes[0]].abs() / dx_eff) * (sz[axes[1]].abs() / dx_eff)
                             };
                             let max_p = pv.int("max_particles").unwrap_or(120_000).max(1) as f64;
                             if n_est > 2.0 * max_p {
@@ -2134,7 +2888,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if pv.choice("source").starts_with("Geometry") && c.geom.is_none() {
                     err(out, c.id, format!("{}: 'Geometry asset' selected, but no Geometry Asset is bound", c.name));
                 }
-                let l_detail = pv.choice("detail");
+                let l_detail = if !c.params.contains_key("detail") && c.params.contains_key("dx") {
+                    REGION_DETAIL_LEVELS[6].to_string()
+                } else {
+                    pv.choice("detail")
+                };
                 if l_detail == REGION_DETAIL_LEVELS[5]
                     && let Ok(na) = pv.int("particles_across")
                     && na < 2
@@ -2160,6 +2918,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 let b_detail = if !c.params.contains_key("detail") && c.params.contains_key("surface_detail") {
                     BODY_DETAIL_LEVELS[4].to_string()
+                } else if !c.params.contains_key("detail") && c.params.contains_key("dx") {
+                    BODY_DETAIL_LEVELS[5].to_string()
                 } else {
                     pv.choice("detail")
                 };
@@ -2188,17 +2948,67 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if !wired(c.id, "domain") {
                     err(out, c.id, format!("{}: 'domain' must be wired to an SPH Fluid Domain", c.name));
                 }
-                if let Ok(d) = pv.vec3("dir")
-                    && vec_norm(d) < 1e-12
-                {
-                    err(out, c.id, format!("{}: inflow direction cannot be zero", c.name));
+                if let Ok(d) = pv.vec3("dir") {
+                    if vec_norm(d) < 1e-12 {
+                        err(out, c.id, format!("{}: inflow direction cannot be zero", c.name));
+                    } else if let Some(&dom) = parent_dom.get(&c.id) {
+                        let dpv = P { comp: dom, project: p, case: 0 };
+                        let dim3 = dpv.choice("dim").starts_with("3D");
+                        if !dim3 {
+                            let axes = dom_axes(dom);
+                            if d[axes[0]].hypot(d[axes[1]]) < 1e-12 {
+                                err(
+                                    out,
+                                    c.id,
+                                    format!(
+                                        "{}: inflow direction is perpendicular to the 2D simulation plane (zero in-plane component)",
+                                        c.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(&dom) = parent_dom.get(&c.id) {
+                    let dpv = P { comp: dom, project: p, case: 0 };
+                    if !dpv.choice("wall_mode").starts_with("Geometry")
+                        && let (Ok(pos), Ok(ctr), Ok(sz)) = (pv.vec3("pos"), dpv.vec3("center"), dpv.vec3("size"))
+                    {
+                        let dim3 = dpv.choice("dim").starts_with("3D");
+                        let axes = dom_axes(dom);
+                        let outside = if dim3 {
+                            (0..3).any(|ax| {
+                                let half = 0.5 * sz[ax].abs();
+                                pos[ax] < ctr[ax] - half - 1e-9 || pos[ax] > ctr[ax] + half + 1e-9
+                            })
+                        } else {
+                            [axes[0], axes[1]].into_iter().any(|ax| {
+                                let half = 0.5 * sz[ax].abs();
+                                pos[ax] < ctr[ax] - half - 1e-9 || pos[ax] > ctr[ax] + half + 1e-9
+                            })
+                        };
+                        if outside {
+                            warn(
+                                out,
+                                c.id,
+                                format!(
+                                    "{}: nozzle position lies outside parent domain '{}' bounds (emitted particles will be drained immediately)",
+                                    c.name, dom.name
+                                ),
+                            );
+                        }
+                    }
                 }
                 if let (Ok(ts), Ok(te)) = (pv.num("t_start"), pv.num("t_end"))
                     && te < ts
                 {
                     err(out, c.id, format!("{}: end time t_end must be >= t_start", c.name));
                 }
-                let e_detail = pv.choice("detail");
+                let e_detail = if !c.params.contains_key("detail") && c.params.contains_key("dx") {
+                    REGION_DETAIL_LEVELS[6].to_string()
+                } else {
+                    pv.choice("detail")
+                };
                 if e_detail == REGION_DETAIL_LEVELS[5]
                     && let Ok(na) = pv.int("particles_across")
                     && na < 2

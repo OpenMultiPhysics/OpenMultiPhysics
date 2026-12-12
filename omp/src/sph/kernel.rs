@@ -21,6 +21,7 @@ pub struct Kernel {
     pub r_sup2: f64,
     alpha: f64,
     inv_h: f64,
+    inv_h2: f64,
     inv_r: f64,
     c_norm: f64,
     a_norm: f64,
@@ -47,6 +48,7 @@ impl Kernel {
             let r2 = r_sup * r_sup;
             (1.0 / (0.01832011 * r2), 1.0 / (1.45618925 * r2))
         };
+        let inv_h = 1.0 / h;
         Self {
             kind,
             dim3,
@@ -54,7 +56,8 @@ impl Kernel {
             r_sup,
             r_sup2: r_sup * r_sup,
             alpha,
-            inv_h: 1.0 / h,
+            inv_h,
+            inv_h2: inv_h * inv_h,
             inv_r: 1.0 / r_sup,
             c_norm,
             a_norm,
@@ -93,20 +96,55 @@ impl Kernel {
         if r >= self.r_sup {
             return 0.0;
         }
-        let inv_h2 = self.inv_h * self.inv_h;
         match self.kind {
             KernelKind::WendlandC2 => {
                 let u = r * self.inv_r;
                 let t = 1.0 - u;
-                -5.0 * self.alpha * inv_h2 * (t * t * t)
+                let t3 = (t * t) * t;
+                -5.0 * self.alpha * self.inv_h2 * t3
             }
             KernelKind::CubicSpline => {
                 let q = r * self.inv_h;
                 if q < 1.0 {
-                    self.alpha * inv_h2 * (-3.0 + 2.25 * q)
+                    self.alpha * self.inv_h2 * (-3.0 + 2.25 * q)
                 } else {
                     let t = 2.0 - q;
-                    -0.75 * self.alpha * inv_h2 * t * t / q.max(1e-12)
+                    let t2 = t * t;
+                    -0.75 * self.alpha * self.inv_h2 * t2 / q.max(1e-12)
+                }
+            }
+        }
+    }
+
+    /// Simultaneously evaluate `(W(r), (1 / r) dW/dr)` sharing intermediate polynomial terms.
+    #[inline]
+    pub fn w_and_grad_factor(&self, r: f64) -> (f64, f64) {
+        if r >= self.r_sup {
+            return (0.0, 0.0);
+        }
+        match self.kind {
+            KernelKind::WendlandC2 => {
+                let u = r * self.inv_r;
+                let t = 1.0 - u;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let w = self.alpha * (t2 * t2) * (1.0 + 4.0 * u);
+                let gf = -5.0 * self.alpha * self.inv_h2 * t3;
+                (w, gf)
+            }
+            KernelKind::CubicSpline => {
+                let q = r * self.inv_h;
+                if q < 1.0 {
+                    let q2 = q * q;
+                    let w = self.alpha * (1.0 - 1.5 * q2 + 0.75 * q2 * q);
+                    let gf = self.alpha * self.inv_h2 * (-3.0 + 2.25 * q);
+                    (w, gf)
+                } else {
+                    let t = 2.0 - q;
+                    let t2 = t * t;
+                    let w = self.alpha * 0.25 * t2 * t;
+                    let gf = -0.75 * self.alpha * self.inv_h2 * t2 / q.max(1e-12);
+                    (w, gf)
                 }
             }
         }
@@ -140,7 +178,7 @@ impl Kernel {
         }
         let u = r * self.inv_r;
         let inner = (-4.0 * u * u + 6.0 * u - 2.0).max(0.0);
-        self.a_norm * inner.powf(0.25)
+        self.a_norm * inner.sqrt().sqrt()
     }
 
     /// Calibrated dimensionless curvature scaling relating Akinci (2013) pairwise normal difference
@@ -242,8 +280,16 @@ mod tests {
                         let fd = (k.w(rp) - k.w(rm)) / (2.0 * eps);
                         let rel = (g_ij[a] - fd).abs() / g_ij[a].abs().max(1.0);
                         assert!(rel < 1e-6, "{kind:?} dim3={dim3} axis={a}: ana={} fd={fd}", g_ij[a]);
+                    }
+                    let (wf, gf) = k.w_and_grad_factor(r);
+                    assert!((wf - k.w(r)).abs() <= 1e-12 * wf.abs().max(1.0));
+                    assert!((gf - k.grad_w_factor(r)).abs() <= 1e-12 * gf.abs().max(1.0));
                 }
-                }
+                let (w0, gf0) = k.w_and_grad_factor(0.0);
+                assert!((w0 - k.w(0.0)).abs() <= 1e-12 * w0.abs().max(1.0));
+                assert!((gf0 - k.grad_w_factor(0.0)).abs() <= 1e-12 * gf0.abs().max(1.0));
+                let (wo, gfo) = k.w_and_grad_factor(2.5 * h);
+                assert_eq!((wo, gfo), (0.0, 0.0));
             }
         }
     }

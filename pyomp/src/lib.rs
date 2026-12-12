@@ -21,7 +21,7 @@ use omp::cosim::CoSim;
 use omp::mcp::tools::{self, Access, Local};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes};
 use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use std::path::PathBuf;
@@ -35,29 +35,136 @@ fn rt_err(e: String) -> PyErr {
 }
 
 fn f64_bytes(values: &[f64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 8);
-    for x in values {
-        out.extend_from_slice(&x.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let n_bytes = std::mem::size_of_val(values);
+        let mut out = vec![0u8; n_bytes];
+        if n_bytes > 0 {
+            // SAFETY: f64 is a plain-old-data primitive with no padding; on little-endian targets
+            // its in-memory bytes match IEEE 754 little-endian representation.
+            unsafe {
+                std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), out.as_mut_ptr(), n_bytes);
+            }
+        }
+        out
     }
-    out
-}
-
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 4);
-    for x in values {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn lidar_f32_bytes(points: &[[f32; 4]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(points.len() * 16);
-    for p in points {
-        for x in p {
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(values.len() * 8);
+        for x in values {
             out.extend_from_slice(&x.to_le_bytes());
         }
+        out
     }
-    out
+}
+
+fn pybytes_from_f64<'py>(py: Python<'py>, values: &[f64]) -> Bound<'py, PyBytes> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f64 has no padding bytes and native byte order is little-endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        PyBytes::new(py, bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        PyBytes::new(py, &f64_bytes(values))
+    }
+}
+
+fn copy_f32_le_into(values: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), std::mem::size_of_val(values));
+    #[cfg(target_endian = "little")]
+    {
+        if !dst.is_empty() {
+            // SAFETY: f32 has no padding bytes and native byte order is little-endian.
+            unsafe {
+                std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, x) in dst.chunks_exact_mut(4).zip(values.iter()) {
+            chunk.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+fn pybytes_from_f32<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has no padding bytes and native byte order is little-endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        PyBytes::new(py, bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = vec![0u8; values.len() * 4];
+        copy_f32_le_into(values, &mut out);
+        PyBytes::new(py, &out)
+    }
+}
+
+fn copy_lidar_le_into(points: &[[f32; 4]], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), std::mem::size_of_val(points));
+    #[cfg(target_endian = "little")]
+    {
+        if !dst.is_empty() {
+            // SAFETY: [f32; 4] is tightly packed with no padding bytes and native order is little-endian.
+            unsafe {
+                std::ptr::copy_nonoverlapping(points.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, p) in dst.chunks_exact_mut(16).zip(points.iter()) {
+            for (c4, x) in chunk.chunks_exact_mut(4).zip(p.iter()) {
+                c4.copy_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn pybytes_from_lidar_f32<'py>(py: Python<'py>, points: &[[f32; 4]]) -> Bound<'py, PyBytes> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: [f32; 4] has no padding bytes and native byte order is little-endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(points.as_ptr().cast::<u8>(), std::mem::size_of_val(points))
+        };
+        PyBytes::new(py, bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = vec![0u8; points.len() * 16];
+        copy_lidar_le_into(points, &mut out);
+        PyBytes::new(py, &out)
+    }
+}
+
+fn read_f64_le_into(bytes: &[u8], dst: &mut Vec<f64>) {
+    let n = bytes.len() / 8;
+    dst.resize(n, 0.0);
+    #[cfg(target_endian = "little")]
+    {
+        if !bytes.is_empty() {
+            // SAFETY: `copy_nonoverlapping` handles arbitrary source alignment; f64 is POD little-endian.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n * 8);
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, c) in dst.iter_mut().zip(bytes.chunks_exact(8)) {
+            *slot = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        }
+    }
 }
 
 fn inputs_json_of(sim: &CoSim) -> String {
@@ -360,47 +467,57 @@ impl Stepper {
     /// All outputs now, little-endian `float64`.
     fn sample<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let y = self.lock().sample();
-        Ok(PyBytes::new(py, &f64_bytes(&y)))
+        Ok(pybytes_from_f64(py, &y))
+    }
+
+    /// Selected outputs `out_indices` now, little-endian `float64` (evaluates only requested channels).
+    fn sample_selected<'py>(&self, py: Python<'py>, out_indices: Vec<usize>) -> PyResult<Bound<'py, PyBytes>> {
+        let mut y = vec![0.0; out_indices.len()];
+        self.lock().sample_selected_into(&out_indices, &mut y).map_err(rt_err)?;
+        Ok(pybytes_from_f64(py, &y))
     }
 
     /// `step(u) -> y`: sets all inputs, takes one step, returns all outputs (little-endian `float64`, GIL released).
     fn step_with<'py>(&self, py: Python<'py>, u: Vec<f64>) -> PyResult<Bound<'py, PyBytes>> {
         let sim = &self.sim;
         let y = py.allow_threads(|| sim.lock().unwrap_or_else(|e| e.into_inner()).step_with(&u)).map_err(rt_err)?;
-        Ok(PyBytes::new(py, &f64_bytes(&y)))
+        Ok(pybytes_from_f64(py, &y))
     }
 
-    /// Sets selected inputs `in_indices`, runs `n` steps and returns selected outputs `out_indices` (little-endian `float64`)
-    /// in a single GIL-released call.
+    /// Sets selected inputs `in_indices` from little-endian `float64` buffer `u_bytes`, runs `n` steps and returns
+    /// `(obs_bytes, time_s)` for selected outputs `out_indices` in a single GIL-released call.
     fn step_selected<'py>(
         &self,
         py: Python<'py>,
         in_indices: Vec<usize>,
-        u: Vec<f64>,
+        u_bytes: &[u8],
         n: usize,
         out_indices: Vec<usize>,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        if in_indices.len() != u.len() {
-            return Err(PyValueError::new_err(format!("{} input value(s) given, {} index(es) expected", u.len(), in_indices.len())));
+    ) -> PyResult<(Bound<'py, PyBytes>, f64)> {
+        if u_bytes.len() % 8 != 0 {
+            return Err(PyValueError::new_err("u_bytes length must be a multiple of 8 (float64)"));
         }
+        let n_u = u_bytes.len() / 8;
+        if in_indices.len() != n_u {
+            return Err(PyValueError::new_err(format!("{n_u} input value(s) given, {} index(es) expected", in_indices.len())));
+        }
+        let mut u = Vec::with_capacity(n_u);
+        read_f64_le_into(u_bytes, &mut u);
         let sim = &self.sim;
-        let y = py
-            .allow_threads(|| -> Result<Vec<f64>, String> {
+        let (y, t) = py
+            .allow_threads(|| -> Result<(Vec<f64>, f64), String> {
                 let mut g = sim.lock().unwrap_or_else(|e| e.into_inner());
                 for (&idx, &v) in in_indices.iter().zip(u.iter()) {
                     g.set_input(idx, v)?;
                 }
                 g.step_n(n)?;
-                let full = g.sample();
-                let mut out = Vec::with_capacity(out_indices.len());
-                for &k in &out_indices {
-                    let val = *full.get(k).ok_or_else(|| format!("output index {k} out of range (model has {})", full.len()))?;
-                    out.push(val);
-                }
-                Ok(out)
+                let mut out = vec![0.0; out_indices.len()];
+                g.sample_selected_into(&out_indices, &mut out)?;
+                let t = g.time();
+                Ok((out, t))
             })
             .map_err(rt_err)?;
-        Ok(PyBytes::new(py, &f64_bytes(&y)))
+        Ok((pybytes_from_f64(py, &y), t))
     }
 
     /// Resets the model to time 0 using fast in-place restore when supported, falling back to full re-assembly otherwise (GIL released).
@@ -428,37 +545,24 @@ impl Stepper {
     }
 
     /// Latest raw RGBA8 frame for color camera `comp`: `(width, height, time_s, rgba_bytes)` or `None`.
-    /// Releases the Python GIL while copying the native frame buffer.
     fn camera_rgba<'py>(&self, py: Python<'py>, comp: &str) -> Option<(u32, u32, f64, Bound<'py, PyBytes>)> {
-        let sim = &self.sim;
-        let raw = py.allow_threads(|| sim.lock().unwrap_or_else(|e| e.into_inner()).camera_rgba(comp));
-        raw.map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, &buf)))
+        let g = self.lock();
+        g.camera_rgba_ref(comp)
+            .map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, buf)))
     }
 
     /// Latest raw depth frame for depth camera `comp`: `(width, height, time_s, depth_f32_le_bytes)` or `None`.
-    /// Releases the Python GIL while packing the native depth buffer.
     fn camera_depth<'py>(&self, py: Python<'py>, comp: &str) -> Option<(u32, u32, f64, Bound<'py, PyBytes>)> {
-        let sim = &self.sim;
-        let raw = py.allow_threads(|| {
-            sim.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .camera_depth(comp)
-                .map(|(w, h, t, d)| (w, h, t, f32_bytes(&d)))
-        });
-        raw.map(|(w, h, t, bytes)| (w, h, t, PyBytes::new(py, &bytes)))
+        let g = self.lock();
+        g.camera_depth_ref(comp)
+            .map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d)))
     }
 
     /// Latest raw LiDAR XYZI point cloud for `comp`: `(time_s, n_points, xyzi_f32_le_bytes)` or `None`.
-    /// Releases the Python GIL while packing the native point cloud buffer.
     fn lidar_points<'py>(&self, py: Python<'py>, comp: &str) -> Option<(f64, usize, Bound<'py, PyBytes>)> {
-        let sim = &self.sim;
-        let raw = py.allow_threads(|| {
-            sim.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lidar_points(comp)
-                .map(|(t, pts)| (t, pts.len(), lidar_f32_bytes(&pts)))
-        });
-        raw.map(|(t, n, bytes)| (t, n, PyBytes::new(py, &bytes)))
+        let g = self.lock();
+        g.lidar_points_ref(comp)
+            .map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts)))
     }
 
     /// Log lines of the solvers since the last call.
@@ -473,6 +577,9 @@ struct VecEnvState {
     out_indices: Vec<usize>,
     action_low: Vec<f64>,
     action_high: Vec<f64>,
+    obs_buf: Vec<f64>,
+    times_buf: Vec<f64>,
+    actions_buf: Vec<f64>,
 }
 
 /// `N` (`1..=256`) independent `CoSim` environments stepped in parallel across CPU cores via Rayon
@@ -566,8 +673,21 @@ impl NativeVecEnv {
         let inputs_json = inputs_json_of(first);
         let outputs_json = outputs_json_of(first);
 
+        let obs_buf = vec![0.0; num_envs * out_idx.len()];
+        let times_buf = vec![0.0; num_envs];
+        let actions_buf = vec![0.0; num_envs * in_idx.len()];
+
         Ok(NativeVecEnv {
-            state: Mutex::new(VecEnvState { envs, in_indices: in_idx, out_indices: out_idx, action_low, action_high }),
+            state: Mutex::new(VecEnvState {
+                envs,
+                in_indices: in_idx,
+                out_indices: out_idx,
+                action_low,
+                action_high,
+                obs_buf,
+                times_buf,
+                actions_buf,
+            }),
             num_envs,
             dt,
             t_end,
@@ -624,6 +744,9 @@ impl NativeVecEnv {
         };
         st.action_low = action_low;
         st.action_high = action_high;
+        st.obs_buf.resize(self.num_envs * out_indices.len(), 0.0);
+        st.obs_buf.fill(0.0);
+        st.actions_buf.resize(self.num_envs * in_indices.len(), 0.0);
         st.in_indices = in_indices;
         st.out_indices = out_indices;
         Ok(())
@@ -631,6 +754,9 @@ impl NativeVecEnv {
 
     /// Resets all environments (`indices=None`) or only the given environment indices in parallel via Rayon
     /// using fast in-place reset (GIL released).
+    ///
+    /// Untouched environments (`mask[i] == false`) are neither reset nor sampled so their internal solver state
+    /// (including circuit max-hold channels) and cached observation rows remain undisturbed.
     ///
     /// Returns `(obs_bytes, times_bytes, in_place_flags)`:
     /// * `obs_bytes`: little-endian `float64` of shape `(num_envs, n_out)`
@@ -652,35 +778,47 @@ impl NativeVecEnv {
         }
         let state = &self.state;
         let num_envs = self.num_envs;
-        let (obs_flat, times, in_place_flags) = py
-            .allow_threads(|| -> Result<(Vec<f64>, Vec<f64>, Vec<bool>), String> {
+        let in_place_flags = py
+            .allow_threads(|| -> Result<Vec<bool>, String> {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                let VecEnvState { envs, out_indices, .. } = &mut *st;
+                let VecEnvState { envs, out_indices, obs_buf, times_buf, .. } = &mut *st;
                 let n_out = out_indices.len();
-                let per_env: Result<Vec<(Vec<f64>, f64, bool)>, String> = envs
-                    .par_iter_mut()
-                    .enumerate()
-                    .map(|(i, env)| {
-                        let in_place = if mask[i] { env.reset_in_place()? } else { false };
-                        let full = env.sample();
-                        let obs: Vec<f64> = out_indices.iter().map(|&k| full[k]).collect();
-                        let t = env.time();
-                        Ok((obs, t, in_place))
-                    })
-                    .collect();
-                let per_env = per_env?;
-                let mut obs_flat = Vec::with_capacity(num_envs * n_out);
-                let mut times = Vec::with_capacity(num_envs);
-                let mut flags = Vec::with_capacity(num_envs);
-                for (o, t, ip) in per_env {
-                    obs_flat.extend_from_slice(&o);
-                    times.push(t);
-                    flags.push(ip);
+                let mut flags = vec![false; num_envs];
+                if n_out > 0 {
+                    envs.par_iter_mut()
+                        .zip(obs_buf.par_chunks_mut(n_out))
+                        .zip(times_buf.par_iter_mut())
+                        .zip(flags.par_iter_mut())
+                        .enumerate()
+                        .try_for_each(|(i, (((env, obs_row), t_slot), ip_slot))| -> Result<(), String> {
+                            if !mask[i] {
+                                return Ok(());
+                            }
+                            *ip_slot = env.reset_in_place()?;
+                            env.sample_selected_into(out_indices, obs_row)?;
+                            *t_slot = env.time();
+                            Ok(())
+                        })?;
+                } else {
+                    envs.par_iter_mut()
+                        .zip(times_buf.par_iter_mut())
+                        .zip(flags.par_iter_mut())
+                        .enumerate()
+                        .try_for_each(|(i, ((env, t_slot), ip_slot))| -> Result<(), String> {
+                            if !mask[i] {
+                                return Ok(());
+                            }
+                            *ip_slot = env.reset_in_place()?;
+                            env.sample_selected_into(out_indices, &mut [])?;
+                            *t_slot = env.time();
+                            Ok(())
+                        })?;
                 }
-                Ok((obs_flat, times, flags))
+                Ok(flags)
             })
             .map_err(rt_err)?;
-        Ok((PyBytes::new(py, &f64_bytes(&obs_flat)), PyBytes::new(py, &f64_bytes(&times)), in_place_flags))
+        let st = self.lock();
+        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf), in_place_flags))
     }
 
     /// Steps all `num_envs` environments in parallel across CPU cores via Rayon (GIL released).
@@ -701,31 +839,31 @@ impl NativeVecEnv {
         if actions_bytes.len() % 8 != 0 {
             return Err(PyValueError::new_err("actions_bytes length must be a multiple of 8 (float64)"));
         }
-        let actions: Vec<f64> = actions_bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-            .collect();
-        let expected = self.num_envs * self.lock().in_indices.len();
-        if actions.len() != expected {
-            return Err(PyValueError::new_err(format!("expected {expected} action value(s), got {}", actions.len())));
-        }
+        let n_vals = actions_bytes.len() / 8;
         let repeat = action_repeat.max(1);
         let state = &self.state;
         let num_envs = self.num_envs;
-        let (obs_flat, times) = py
-            .allow_threads(|| -> Result<(Vec<f64>, Vec<f64>), String> {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                let VecEnvState { envs, in_indices, out_indices, action_low, action_high } = &mut *st;
-                let n_in = in_indices.len();
-                let n_out = out_indices.len();
-                if actions.len() != num_envs * n_in {
-                    return Err(format!("expected {} action value(s), got {}", num_envs * n_in, actions.len()));
-                }
-                let per_env: Result<Vec<(Vec<f64>, f64)>, String> = envs
-                    .par_iter_mut()
+        enum StepErr {
+            Value(String),
+            Runtime(String),
+        }
+        py.allow_threads(|| -> Result<(), StepErr> {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let expected = num_envs * st.in_indices.len();
+            if n_vals != expected {
+                return Err(StepErr::Value(format!("expected {expected} action value(s), got {n_vals}")));
+            }
+            read_f64_le_into(actions_bytes, &mut st.actions_buf);
+            let VecEnvState { envs, in_indices, out_indices, action_low, action_high, obs_buf, times_buf, actions_buf } = &mut *st;
+            let n_in = in_indices.len();
+            let n_out = out_indices.len();
+            if n_out > 0 {
+                envs.par_iter_mut()
+                    .zip(obs_buf.par_chunks_mut(n_out))
+                    .zip(times_buf.par_iter_mut())
                     .enumerate()
-                    .map(|(env_i, env)| {
-                        let row = &actions[env_i * n_in..(env_i + 1) * n_in];
+                    .try_for_each(|(env_i, ((env, obs_row), t_slot))| -> Result<(), String> {
+                        let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
                         for (j, &idx) in in_indices.iter().enumerate() {
                             let mut v = row[j];
                             if !v.is_finite() {
@@ -737,58 +875,84 @@ impl NativeVecEnv {
                             env.set_input(idx, v)?;
                         }
                         env.step_n(repeat)?;
-                        let full = env.sample();
-                        let obs: Vec<f64> = out_indices.iter().map(|&k| full[k]).collect();
-                        let t = env.time();
-                        Ok((obs, t))
+                        env.sample_selected_into(out_indices, obs_row)?;
+                        *t_slot = env.time();
+                        Ok(())
                     })
-                    .collect();
-                let per_env = per_env?;
-                let mut obs_flat = Vec::with_capacity(num_envs * n_out);
-                let mut times = Vec::with_capacity(num_envs);
-                for (o, t) in per_env {
-                    obs_flat.extend_from_slice(&o);
-                    times.push(t);
-                }
-                Ok((obs_flat, times))
-            })
-            .map_err(rt_err)?;
-        Ok((PyBytes::new(py, &f64_bytes(&obs_flat)), PyBytes::new(py, &f64_bytes(&times))))
+                    .map_err(StepErr::Runtime)?;
+            } else {
+                envs.par_iter_mut()
+                    .zip(times_buf.par_iter_mut())
+                    .enumerate()
+                    .try_for_each(|(env_i, (env, t_slot))| -> Result<(), String> {
+                        let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
+                        for (j, &idx) in in_indices.iter().enumerate() {
+                            let mut v = row[j];
+                            if !v.is_finite() {
+                                return Err(format!("env {env_i} input {j}: action is not finite"));
+                            }
+                            if clip_actions {
+                                v = v.clamp(action_low[j], action_high[j]);
+                            }
+                            env.set_input(idx, v)?;
+                        }
+                        env.step_n(repeat)?;
+                        env.sample_selected_into(out_indices, &mut [])?;
+                        *t_slot = env.time();
+                        Ok(())
+                    })
+                    .map_err(StepErr::Runtime)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            StepErr::Value(msg) => PyValueError::new_err(msg),
+            StepErr::Runtime(msg) => PyRuntimeError::new_err(msg),
+        })?;
+        let st = self.lock();
+        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf)))
     }
 
     /// Samples current selected outputs and simulation times across all environments in parallel (GIL released).
     fn sample<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
         let state = &self.state;
-        let num_envs = self.num_envs;
-        let (obs_flat, times) = py.allow_threads(|| {
+        py.allow_threads(|| -> Result<(), String> {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let VecEnvState { envs, out_indices, .. } = &mut *st;
+            let VecEnvState { envs, out_indices, obs_buf, times_buf, .. } = &mut *st;
             let n_out = out_indices.len();
-            let per_env: Vec<(Vec<f64>, f64)> = envs
-                .par_iter_mut()
-                .map(|env| {
-                    let full = env.sample();
-                    let obs: Vec<f64> = out_indices.iter().map(|&k| full[k]).collect();
-                    let t = env.time();
-                    (obs, t)
-                })
-                .collect();
-            let mut obs_flat = Vec::with_capacity(num_envs * n_out);
-            let mut times = Vec::with_capacity(num_envs);
-            for (o, t) in per_env {
-                obs_flat.extend_from_slice(&o);
-                times.push(t);
+            if n_out > 0 {
+                envs.par_iter_mut()
+                    .zip(obs_buf.par_chunks_mut(n_out))
+                    .zip(times_buf.par_iter_mut())
+                    .try_for_each(|((env, obs_row), t_slot)| -> Result<(), String> {
+                        env.sample_selected_into(out_indices, obs_row)?;
+                        *t_slot = env.time();
+                        Ok(())
+                    })?;
+            } else {
+                envs.par_iter_mut()
+                    .zip(times_buf.par_iter_mut())
+                    .try_for_each(|(env, t_slot)| -> Result<(), String> {
+                        env.sample_selected_into(out_indices, &mut [])?;
+                        *t_slot = env.time();
+                        Ok(())
+                    })?;
             }
-            (obs_flat, times)
-        });
-        Ok((PyBytes::new(py, &f64_bytes(&obs_flat)), PyBytes::new(py, &f64_bytes(&times))))
+            Ok(())
+        })
+        .map_err(rt_err)?;
+        let st = self.lock();
+        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf)))
     }
 
     /// Current simulation times [s] of all environments as little-endian `float64[num_envs]`.
     fn times<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let mut st = self.lock();
-        let ts: Vec<f64> = st.envs.iter_mut().map(CoSim::time).collect();
-        PyBytes::new(py, &f64_bytes(&ts))
+        let VecEnvState { envs, times_buf, .. } = &mut *st;
+        for (env, slot) in envs.iter_mut().zip(times_buf.iter_mut()) {
+            *slot = env.time();
+        }
+        pybytes_from_f64(py, times_buf)
     }
 
     /// Updates gravity `[gx, gy, gz]` [m/s²] in-place on environment `env_index`.
@@ -811,49 +975,135 @@ impl NativeVecEnv {
         self.lock().envs[0].sensor_names()
     }
 
-    /// Latest raw RGBA8 frame for color camera `comp` across all environments (GIL released, parallel extraction).
+    /// Latest raw RGBA8 frame for color camera `comp` across all environments (borrowed direct copy).
     fn camera_rgba<'py>(&self, py: Python<'py>, comp: &str) -> Vec<Option<(u32, u32, f64, Bound<'py, PyBytes>)>> {
-        let state = &self.state;
-        let frames: Vec<Option<(u32, u32, f64, Vec<u8>)>> = py.allow_threads(|| {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.envs.par_iter_mut().map(|env| env.camera_rgba(comp)).collect()
-        });
-        frames
-            .into_iter()
-            .map(|opt| opt.map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, &buf))))
+        let st = self.lock();
+        st.envs
+            .iter()
+            .map(|env| env.camera_rgba_ref(comp).map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, buf))))
             .collect()
     }
 
-    /// Latest raw depth frame for depth camera `comp` across all environments (GIL released, parallel packing).
+    /// Single-buffer parallel stacked RGBA8 extraction across all environments when every environment has a
+    /// matching `(width, height)` frame. Returns `Some((width, height, bytearray))` (1x copy, writable in NumPy)
+    /// or `None` if any environment has no frame yet or shapes differ.
+    fn camera_rgba_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
+        let mut st = self.lock();
+        let first = match st.envs.first().and_then(|e| e.camera_rgba_ref(comp)) {
+            Some((w, h, _, buf)) => (w, h, buf.len()),
+            None => return Ok(None),
+        };
+        let (w0, h0, frame_bytes) = first;
+        if frame_bytes != (w0 as usize) * (h0 as usize) * 4 {
+            return Ok(None);
+        }
+        for env in &st.envs[1..] {
+            match env.camera_rgba_ref(comp) {
+                Some((w, h, _, buf)) if w == w0 && h == h0 && buf.len() == frame_bytes => {}
+                _ => return Ok(None),
+            }
+        }
+        let total = st.envs.len() * frame_bytes;
+        let envs = &mut st.envs;
+        let arr = PyByteArray::new_with(py, total, |dst| {
+            if frame_bytes > 0 {
+                envs.par_iter_mut()
+                    .zip(dst.par_chunks_mut(frame_bytes))
+                    .for_each(|(env, slot)| {
+                        if let Some((_, _, _, buf)) = env.camera_rgba_ref(comp) {
+                            slot.copy_from_slice(buf);
+                        }
+                    });
+            }
+            Ok(())
+        })?;
+        Ok(Some((w0, h0, arr)))
+    }
+
+    /// Latest raw depth frame for depth camera `comp` across all environments (borrowed direct copy).
     fn camera_depth<'py>(&self, py: Python<'py>, comp: &str) -> Vec<Option<(u32, u32, f64, Bound<'py, PyBytes>)>> {
-        let state = &self.state;
-        let frames: Vec<Option<(u32, u32, f64, Vec<u8>)>> = py.allow_threads(|| {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.envs
-                .par_iter_mut()
-                .map(|env| env.camera_depth(comp).map(|(w, h, t, d)| (w, h, t, f32_bytes(&d))))
-                .collect()
-        });
-        frames
-            .into_iter()
-            .map(|opt| opt.map(|(w, h, t, bytes)| (w, h, t, PyBytes::new(py, &bytes))))
+        let st = self.lock();
+        st.envs
+            .iter()
+            .map(|env| env.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d))))
             .collect()
     }
 
-    /// Latest raw LiDAR XYZI point cloud for `comp` across all environments (GIL released, parallel packing).
+    /// Single-buffer parallel stacked depth extraction across all environments when every environment has a
+    /// matching `(width, height)` depth frame. Returns `Some((width, height, bytearray))` or `None`.
+    fn camera_depth_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
+        let mut st = self.lock();
+        let first = match st.envs.first().and_then(|e| e.camera_depth_ref(comp)) {
+            Some((w, h, _, d)) => (w, h, d.len()),
+            None => return Ok(None),
+        };
+        let (w0, h0, n_px) = first;
+        if n_px != (w0 as usize) * (h0 as usize) {
+            return Ok(None);
+        }
+        for env in &st.envs[1..] {
+            match env.camera_depth_ref(comp) {
+                Some((w, h, _, d)) if w == w0 && h == h0 && d.len() == n_px => {}
+                _ => return Ok(None),
+            }
+        }
+        let frame_bytes = n_px * 4;
+        let total = st.envs.len() * frame_bytes;
+        let envs = &mut st.envs;
+        let arr = PyByteArray::new_with(py, total, |dst| {
+            if frame_bytes > 0 {
+                envs.par_iter_mut()
+                    .zip(dst.par_chunks_mut(frame_bytes))
+                    .for_each(|(env, slot)| {
+                        if let Some((_, _, _, d)) = env.camera_depth_ref(comp) {
+                            copy_f32_le_into(d, slot);
+                        }
+                    });
+            }
+            Ok(())
+        })?;
+        Ok(Some((w0, h0, arr)))
+    }
+
+    /// Latest raw LiDAR XYZI point cloud for `comp` across all environments (borrowed direct copy).
     fn lidar_points<'py>(&self, py: Python<'py>, comp: &str) -> Vec<Option<(f64, usize, Bound<'py, PyBytes>)>> {
-        let state = &self.state;
-        let scans: Vec<Option<(f64, usize, Vec<u8>)>> = py.allow_threads(|| {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.envs
-                .par_iter_mut()
-                .map(|env| env.lidar_points(comp).map(|(t, pts)| (t, pts.len(), lidar_f32_bytes(&pts))))
-                .collect()
-        });
-        scans
-            .into_iter()
-            .map(|opt| opt.map(|(t, n, bytes)| (t, n, PyBytes::new(py, &bytes))))
+        let st = self.lock();
+        st.envs
+            .iter()
+            .map(|env| env.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts))))
             .collect()
+    }
+
+    /// Single-buffer parallel stacked LiDAR XYZI extraction across all environments when every environment has a
+    /// scan with the same point count `n_pts`. Returns `Some((n_pts, bytearray))` or `None`.
+    fn lidar_points_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(usize, Bound<'py, PyByteArray>)>> {
+        let mut st = self.lock();
+        let n0 = match st.envs.first().and_then(|e| e.lidar_points_ref(comp)) {
+            Some((_, pts)) => pts.len(),
+            None => return Ok(None),
+        };
+        for env in &st.envs[1..] {
+            match env.lidar_points_ref(comp) {
+                Some((_, pts)) if pts.len() == n0 => {}
+                _ => return Ok(None),
+            }
+        }
+        let scan_bytes = n0 * 16;
+        let total = st.envs.len() * scan_bytes;
+        let envs = &mut st.envs;
+        let arr = PyByteArray::new_with(py, total, |dst| {
+            if scan_bytes > 0 {
+                envs.par_iter_mut()
+                    .zip(dst.par_chunks_mut(scan_bytes))
+                    .for_each(|(env, slot)| {
+                        if let Some((_, pts)) = env.lidar_points_ref(comp) {
+                            copy_lidar_le_into(pts, slot);
+                        }
+                    });
+            }
+            Ok(())
+        })?;
+        Ok(Some((n0, arr)))
     }
 
     /// Updates a numeric component attribute on environment `env_index` (takes effect on next reset of that env).

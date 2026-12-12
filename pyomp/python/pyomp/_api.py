@@ -222,13 +222,17 @@ class CpuTensor:
 
     def __init__(self, array: Any) -> None:
         arr = array if isinstance(array, np.ndarray) else np.asarray(array)
-        if arr.dtype.byteorder not in ("=", "|", _NATIVE_BYTEORDER):
-            arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("="))
-        if arr.ndim > 0 and any(s % arr.itemsize != 0 or s < 0 for s in arr.strides):
-            arr = np.ascontiguousarray(arr)
         key_dtype = np.dtype(arr.dtype.newbyteorder("="))
         if key_dtype not in _NP_TO_DL_DTYPE:
             raise TypeError(f"dtype '{arr.dtype}' is not supported by DLPack")
+        needs_copy = (
+            arr.dtype.byteorder not in ("=", "|", _NATIVE_BYTEORDER)
+            or not arr.flags.writeable
+            or (arr.itemsize > 0 and arr.ctypes.data % arr.itemsize != 0)
+            or (arr.ndim > 0 and any(s <= 0 or s % arr.itemsize != 0 for s in arr.strides))
+        )
+        if needs_copy:
+            arr = np.array(arr, dtype=key_dtype, order="C", copy=True)
         self._array = arr
         self._dl_dtype = _NP_TO_DL_DTYPE[key_dtype]
 
@@ -759,8 +763,7 @@ class Stepper:
 
     def outputs(self) -> np.ndarray:
         """The selected outputs now."""
-        y = np.frombuffer(self._s.sample(), dtype="<f8")
-        return y[self._out].copy()
+        return np.frombuffer(self._s.sample_selected(self._out), dtype="<f8").copy()
 
     def reset(self) -> np.ndarray:
         """Back to time 0 (fast in-place restore when supported, full rebuild fallback otherwise); returns the outputs."""
@@ -805,15 +808,23 @@ class Stepper:
         for i, v in zip(self._in, vals):
             self._s.set_input(i, float(v))
 
+    def _step_selected_with_time(
+        self,
+        u: Union[Sequence[Number], np.ndarray],
+        count: int,
+    ) -> Tuple[np.ndarray, float]:
+        vals = np.ascontiguousarray(np.asarray(u, dtype="<f8").reshape(-1), dtype="<f8")
+        if vals.size != len(self._in):
+            raise ValueError(f"{vals.size} input value(s) given, {len(self._in)} expected: {self.input_names}")
+        raw, t = self._s.step_selected(self._in, vals.tobytes(), count, self._out)
+        return np.frombuffer(raw, dtype="<f8").copy(), float(t)
+
     def step(self, u: Union[None, Mapping[str, Number], Sequence[Number], np.ndarray] = None, n: int = 1) -> np.ndarray:
         """Sets the inputs `u` (an array in the order of `input_names`, a dict, or None to keep them), takes `n` steps, returns the outputs."""
         count = max(1, int(n))
         if u is not None and not isinstance(u, Mapping):
-            vals = np.asarray(u, dtype=float).reshape(-1)
-            if vals.size != len(self._in):
-                raise ValueError(f"{vals.size} input value(s) given, {len(self._in)} expected: {self.input_names}")
-            raw = self._s.step_selected(self._in, [float(v) for v in vals], count, self._out)
-            return np.frombuffer(raw, dtype="<f8").copy()
+            obs, _t = self._step_selected_with_time(u, count)
+            return obs
         self._set(u)
         self._s.step_n(count)
         return self.outputs()
@@ -900,9 +911,8 @@ class Env:
         return obs, {"time": 0.0, "in_place_reset": used_in_place}
 
     def step(self, action) -> Tuple[np.ndarray, float, bool, bool, dict]:
-        a = np.clip(np.asarray(action, dtype=float).reshape(-1), self.action_low, self.action_high)
-        obs = self.stepper.step(a, n=self.action_repeat)
-        t = self.stepper.time
+        a = np.clip(np.asarray(action, dtype=np.float64).reshape(-1), self.action_low, self.action_high)
+        obs, t = self.stepper._step_selected_with_time(a, self.action_repeat)
         r = float(self.reward(obs, a, t)) if self.reward is not None else 0.0
         terminated = bool(not np.all(np.isfinite(obs)))
         truncated = bool(t >= self.t_end - 1e-9 * max(1.0, self.t_end))
@@ -1138,8 +1148,10 @@ class VecEnv:
             if done.size > 0:
                 infos["final_observation"] = obs.copy()
                 infos["final_time"] = times.copy()
-                obs, reset_info = self.reset(indices=done.tolist())
-                infos["time"] = reset_info["time"]
+                reset_obs, reset_info = self.reset(indices=done.tolist())
+                obs[done] = reset_obs[done]
+                times[done] = reset_info["time"][done]
+                infos["time"] = times
                 infos["in_place_reset"] = reset_info["in_place_reset"]
         return obs, rewards, terminateds, truncateds, infos
 
@@ -1175,7 +1187,13 @@ class VecEnv:
         Returns a stacked `(num_envs, H, W, 4)` `uint8` array when `stack=True` and every environment has a matching
         frame; otherwise returns a list of length `num_envs` containing `(H, W, 4)` `uint8` arrays or `None`.
         """
-        frames = [_decode_camera_rgba(raw) for raw in self._v.camera_rgba(str(name))]
+        cname = str(name)
+        if stack:
+            stacked = self._v.camera_rgba_stacked(cname)
+            if stacked is not None:
+                w, h, buf = stacked
+                return np.frombuffer(buf, dtype=np.uint8).reshape(self.num_envs, int(h), int(w), 4)
+        frames = [_decode_camera_rgba(raw) for raw in self._v.camera_rgba(cname)]
         return _maybe_stack(frames, stack)
 
     def camera_depth(self, name: str, stack: bool = True) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
@@ -1184,7 +1202,13 @@ class VecEnv:
         Returns a stacked `(num_envs, H, W)` `float32` [m] array when `stack=True` and every environment has a matching
         frame; otherwise returns a list of length `num_envs` containing `(H, W)` `float32` arrays or `None`.
         """
-        frames = [_decode_camera_depth(raw) for raw in self._v.camera_depth(str(name))]
+        cname = str(name)
+        if stack:
+            stacked = self._v.camera_depth_stacked(cname)
+            if stacked is not None:
+                w, h, buf = stacked
+                return np.frombuffer(buf, dtype="<f4").reshape(self.num_envs, int(h), int(w))
+        frames = [_decode_camera_depth(raw) for raw in self._v.camera_depth(cname)]
         return _maybe_stack(frames, stack)
 
     def lidar_points(self, name: str, stack: bool = True) -> Union[np.ndarray, List[Optional[np.ndarray]]]:
@@ -1193,7 +1217,13 @@ class VecEnv:
         Returns a stacked `(num_envs, N, 4)` `float32` array when `stack=True` and every environment has a scan with the
         same point count `N`; otherwise returns a list of length `num_envs` containing `(N_i, 4)` `float32` arrays or `None`.
         """
-        scans = [_decode_lidar_points(raw) for raw in self._v.lidar_points(str(name))]
+        cname = str(name)
+        if stack:
+            stacked = self._v.lidar_points_stacked(cname)
+            if stacked is not None:
+                n_pts, buf = stacked
+                return np.frombuffer(buf, dtype="<f4").reshape(self.num_envs, int(n_pts), 4)
+        scans = [_decode_lidar_points(raw) for raw in self._v.lidar_points(cname)]
         return _maybe_stack(scans, stack)
 
     def close(self) -> None:

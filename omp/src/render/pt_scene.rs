@@ -191,6 +191,8 @@ pub struct PtTri {
     pub mat: u32,
     /// colors are final (not shaded)
     pub unlit: bool,
+    /// never cast direct or indirect shadows (result slice planes)
+    pub no_shadow: bool,
 }
 
 /// An analytic sphere with the rotation that its octant bands follow (`q` = w, x, y, z).
@@ -463,7 +465,7 @@ impl PtGeometry {
                 g.tri_tex.resize(g.tris.len(), None);
                 g.tri_tex.push(Some(tc));
             }
-            g.tris.push(PtTri { v: t.v, n, rgba, val: if mapped { t.val } else { [f32::NAN; 3] }, mat, unlit: !t.shade });
+            g.tris.push(PtTri { v: t.v, n, rgba, val: if mapped { t.val } else { [f32::NAN; 3] }, mat, unlit: !t.shade, no_shadow: t.no_shadow });
         }
         for s in &sc.spheres {
             if !(s.radius > 0.0) || !s.center.iter().all(|x| x.is_finite()) {
@@ -560,27 +562,75 @@ impl PtGeometry {
                 if l.tris.is_empty() {
                     continue;
                 }
-                let (mat_def, rgba) = if l.style == LiquidAppearance::LiquidMetal {
+                let is_metal = l.style == LiquidAppearance::LiquidMetal;
+                let (mat_def, base_rgba, liq_ior) = if is_metal {
                     let c = l.style.shallow_rgb().map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    (PtMaterial::pbr(l.style.metallic(), l.style.roughness()), [[c[0], c[1], c[2], 255]; 3])
+                    (PtMaterial::pbr(l.style.metallic(), l.style.roughness()), [[c[0], c[1], c[2], 255]; 3], l.style.ior())
                 } else if l.style == LiquidAppearance::Water && all_water {
                     let ior = if m.liquid_ior > 1.0 { m.liquid_ior } else { WATER_IOR };
-                    let absorption = if m.liquid_absorption == WATER_ABSORPTION && (scale - 1.0).abs() > 1e-6 {
+                    let absorption = if m.liquid_ior <= 1.0 && m.liquid_absorption == [0.0; 3] {
+                        WATER_ABSORPTION.map(|a| a * scale)
+                    } else if m.liquid_absorption == WATER_ABSORPTION && (scale - 1.0).abs() > 1e-6 {
                         WATER_ABSORPTION.map(|a| a * scale)
                     } else {
                         m.liquid_absorption
                     };
-                    (PtMaterial::absorbing_glass(ior, absorption), [[255; 4]; 3])
+                    (PtMaterial::absorbing_glass(ior, absorption), [[255; 4]; 3], ior)
                 } else {
-                    (PtMaterial::liquid(l.style, scale), [[255; 4]; 3])
+                    (PtMaterial::liquid(l.style, scale), [[255; 4]; 3], l.style.ior())
                 };
-                let mat = self.add_material(mat_def);
+                let mat_liquid = self.add_material(mat_def);
+                let has_foam = l.foam.len() == l.verts.len();
+                let shallow_rgb = l.style.shallow_rgb();
+                let foam_rgb = l.style.foam_rgb();
+                // Lazy whitewater froth material tiers (smoothly blending from clear liquid to rough diffuse crest foam)
+                let mut foam_mats: [Option<u32>; 3] = [None; 3];
+                let corner_foam_rgba = |fk: f32| -> [u8; 4] {
+                    let tc = ((fk - 0.15) / 0.55).clamp(0.0, 1.0);
+                    let w = 0.5 + 0.5 * tc;
+                    let rgb = [0, 1, 2].map(|c| {
+                        let v = shallow_rgb[c] + (foam_rgb[c] - shallow_rgb[c]) * w;
+                        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                    });
+                    [rgb[0], rgb[1], rgb[2], 255]
+                };
                 for t in &l.tris {
                     let idx = t.map(|i| i as usize);
                     if idx.iter().any(|i| *i >= l.verts.len() || *i >= l.normals.len()) {
                         continue;
                     }
-                    self.tris.push(PtTri { v: idx.map(|i| l.verts[i]), n: idx.map(|i| l.normals[i]), rgba, val: [f32::NAN; 3], mat, unlit: false });
+                    let (mat, rgba) = if has_foam {
+                        let f = idx.map(|i| {
+                            let x = l.foam[i];
+                            if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }
+                        });
+                        let f_avg = (f[0] + f[1] + f[2]) * (1.0 / 3.0);
+                        if f_avg >= 0.22 {
+                            let tier = if f_avg >= 0.72 { 2 } else if f_avg >= 0.45 { 1 } else { 0 };
+                            let fmat = *foam_mats[tier].get_or_insert_with(|| {
+                                let fm = if is_metal {
+                                    match tier {
+                                        0 => PtMaterial::pbr(0.65, 0.25).with_diffuse_roughness(0.40),
+                                        1 => PtMaterial::pbr(0.30, 0.48).with_diffuse_roughness(0.55),
+                                        _ => PtMaterial::pbr(0.0, 0.72).with_diffuse_roughness(0.65),
+                                    }
+                                } else {
+                                    match tier {
+                                        0 => PtMaterial::transmissive(0.0, 0.05, 0.65, liq_ior).with_diffuse_roughness(0.55),
+                                        1 => PtMaterial::transmissive(0.0, 0.05, 0.30, liq_ior).with_diffuse_roughness(0.65),
+                                        _ => PtMaterial::pbr(0.0, 0.75).with_diffuse_roughness(0.70),
+                                    }
+                                };
+                                self.add_material(fm)
+                            });
+                            (fmat, f.map(corner_foam_rgba))
+                        } else {
+                            (mat_liquid, base_rgba)
+                        }
+                    } else {
+                        (mat_liquid, base_rgba)
+                    };
+                    self.tris.push(PtTri { v: idx.map(|i| l.verts[i]), n: idx.map(|i| l.normals[i]), rgba, val: [f32::NAN; 3], mat, unlit: false, no_shadow: false });
                 }
             }
         }
@@ -1251,7 +1301,7 @@ impl PtCpu {
         let mut vattr: Vec<[u32; 4]> = vec![[0; 4]; 4 * geom.tris.len()];
         let (rec, _) = geom.tex_records();
         vattr.par_chunks_mut(4).zip(geom.tris.par_iter()).zip(rec.par_iter()).for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
-        has_transparent |= geom.tris.iter().any(|t| t.rgba.iter().any(|c| c[3] < 255));
+        has_transparent |= geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
 
         // sphere and capsule records
         let mut prims: Vec<[f32; 4]> = Vec::with_capacity(3 * (spheres.len() + capsules.len()));
@@ -1423,7 +1473,7 @@ fn fill_tri_attr(out: &mut [[u32; 4]], t: &PtTri, rec: u32) {
         out[0][3] = rec;
     }
     let transparent = t.rgba.iter().any(|c| c[3] < 255);
-    let meta = (t.mat & 0xffff) | (mapped as u32) << 16 | (t.unlit as u32) << 17 | (transparent as u32) << 18 | (transparent as u32) << 19 | (textured as u32) << 20;
+    let meta = (t.mat & 0xffff) | (mapped as u32) << 16 | (t.unlit as u32) << 17 | (transparent as u32) << 18 | (transparent as u32) << 19 | (textured as u32) << 20 | (t.no_shadow as u32) << 21;
     out[3] = [pack_rgba(t.rgba[0]), pack_rgba(t.rgba[1]), pack_rgba(t.rgba[2]), meta];
 }
 

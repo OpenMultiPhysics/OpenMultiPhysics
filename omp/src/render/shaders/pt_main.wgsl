@@ -300,6 +300,13 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             return vol_composite(res, vf_l, vf_tr);
         }
         var s = fetch_surface(h, o, d);
+        // Result slices (no_shadow) are visible to camera rays only: secondary rays pass straight
+        // through so slices never cast indirect/AO shadows or block sky light.
+        if (depth > 0u && s.no_shadow && passes < 64u) {
+            passes += 1u;
+            o = offset_ray(s.p, -s.ng);
+            continue;
+        }
         // a smooth-shading normal that faces away from the viewer (silhouettes of coarse meshes) would make the local wo.z <= 0
         // and kill the path (a black rim): shade with the geometric normal there
         if (dot(-d, s.ns) <= 1.0e-6) {

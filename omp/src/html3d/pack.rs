@@ -80,21 +80,28 @@ pub(crate) fn anchor_point(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
     }
 }
 
+/// World position of FE node `k` (local mesh index) at `snap`, returning `None` if absent or non-finite.
+fn mesh_node_pos_opt(snap: &Snapshot, src: NodeSrc, nodes: &[i32], k: usize) -> Option<[f64; 3]> {
+    let id = nodes.get(k).copied()?.max(0) as usize;
+    let p = match src {
+        NodeSrc::Global => snap.nodes.get(id).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+        NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+    }?;
+    p.iter().all(|v| v.is_finite()).then_some(p)
+}
+
 /// World position of FE node `k` (local mesh index) at `snap` (matches `render::scene::mesh_node`).
 pub(crate) fn mesh_node_pos(snap: &Snapshot, src: NodeSrc, nodes: &[i32], k: usize) -> [f64; 3] {
-    let id = nodes.get(k).copied().unwrap_or(0).max(0) as usize;
-    match src {
-        NodeSrc::Global => snap
-            .nodes
-            .get(id)
-            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-            .unwrap_or([0.0; 3]),
-        NodeSrc::Mp(m) => snap
-            .mp
-            .get(m)
-            .and_then(|v| v.get(id))
-            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-            .unwrap_or([0.0; 3]),
+    mesh_node_pos_opt(snap, src, nodes, k).unwrap_or([0.0; 3])
+}
+
+/// Distinct marker RGB color (0..1) and 3D glyph shape matching `render::scene`.
+fn marker_style(kind: char) -> ([f32; 3], &'static str) {
+    match kind {
+        'c' => ([90.0 / 255.0, 220.0 / 255.0, 120.0 / 255.0], "octahedron"),
+        'p' => ([245.0 / 255.0, 175.0 / 255.0, 55.0 / 255.0], "sphere"),
+        's' => ([75.0 / 255.0, 200.0 / 255.0, 250.0 / 255.0], "cube"),
+        _ => ([120.0 / 255.0, 200.0 / 255.0, 255.0 / 255.0], "octahedron"),
     }
 }
 
@@ -951,19 +958,57 @@ pub(crate) fn build_manifest(
             continue;
         }
         let mat_idx = mats.for_component(*comp, *color, name, true);
+        let base_color: [f32; 4] = if let Some(app) = opts.appearances.get(comp) {
+            let opacity = if app.transmission > 0.0 {
+                1.0
+            } else {
+                app.opacity.clamp(0.0, 1.0).min(app.color[3] as f32 / 255.0)
+            };
+            [
+                app.color[0] as f32 / 255.0,
+                app.color[1] as f32 / 255.0,
+                app.color[2] as f32 / 255.0,
+                opacity,
+            ]
+        } else {
+            [
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+                1.0,
+            ]
+        };
+        let eff_line_r = sanitize_f32(*line_radius).max(0.0);
+        let bound_r = if tris.is_empty() && eff_line_r > 0.0 {
+            eff_line_r as f64
+        } else {
+            0.0
+        };
 
         // Reference positions from frame 0
         let mut ref_pos = Vec::with_capacity(nv * 3);
         let mut center_acc = [0.0f64; 3];
+        let mut n_ref_valid = 0usize;
         for k in 0..nv {
-            let p = mesh_node_pos(ref_snap, *src, nodes, k);
-            bounds.expand(p);
+            let p = if let Some(pt) = mesh_node_pos_opt(ref_snap, *src, nodes, k) {
+                bounds.expand_radius(pt, bound_r);
+                for ax in 0..3 {
+                    center_acc[ax] += pt[ax];
+                }
+                n_ref_valid += 1;
+                pt
+            } else {
+                [0.0; 3]
+            };
             for ax in 0..3 {
-                center_acc[ax] += p[ax];
                 ref_pos.push(sanitize_f32(p[ax] as f32));
             }
         }
-        let anchor0 = scale3(center_acc, 1.0 / nv as f64);
+        let anchor0 = if n_ref_valid > 0 {
+            scale3(center_acc, 1.0 / n_ref_valid as f64)
+        } else {
+            [0.0; 3]
+        };
         record_comp(*comp, name, "fe_mesh", anchor0);
 
         // Per-frame node positions (displacement is computed live in JS from framePos - refPos)
@@ -971,8 +1016,12 @@ pub(crate) fn build_manifest(
         for &fi in &frame_ids {
             let snap = &primary_snaps[fi];
             for k in 0..nv {
-                let p = mesh_node_pos(snap, *src, nodes, k);
-                bounds.expand(p);
+                let p = if let Some(pt) = mesh_node_pos_opt(snap, *src, nodes, k) {
+                    bounds.expand_radius(pt, bound_r);
+                    pt
+                } else {
+                    [0.0; 3]
+                };
                 frame_pos.push(sanitize_f32(p[0] as f32));
                 frame_pos.push(sanitize_f32(p[1] as f32));
                 frame_pos.push(sanitize_f32(p[2] as f32));
@@ -1010,19 +1059,24 @@ pub(crate) fn build_manifest(
                 (s_lo, s_hi) = (0.0, 0.0);
             }
             scalars.push(json!({
+                "key": "stress",
                 "id": "stress",
                 "label": "von Mises Stress",
                 "symbol": "σ_vM",
                 "unit": "Pa",
                 "signed": false,
+                "globalMin": s_lo as f64,
+                "globalMax": s_hi as f64,
                 "min": s_lo as f64,
                 "max": s_hi as f64,
+                "values": s_frames.clone(),
                 "frames": s_frames,
             }));
         }
 
-        // 2b. Temperature (K) on multiphysics parts
+        // 2b. Temperature (K) on multiphysics thermal parts (`scalar == false`)
         if let NodeSrc::Mp(m) = *src
+            && !*scalar
             && frame_ids.iter().any(|&fi| {
                 primary_snaps[fi]
                     .mp
@@ -1056,13 +1110,17 @@ pub(crate) fn build_manifest(
                 (t_lo, t_hi) = (0.0, 0.0);
             }
             scalars.push(json!({
+                "key": "temp",
                 "id": "temp",
                 "label": "Temperature",
                 "symbol": "T",
                 "unit": "K",
                 "signed": false,
+                "globalMin": t_lo as f64,
+                "globalMax": t_hi as f64,
                 "min": t_lo as f64,
                 "max": t_hi as f64,
+                "values": t_frames.clone(),
                 "frames": t_frames,
             }));
         }
@@ -1095,13 +1153,17 @@ pub(crate) fn build_manifest(
                 (e_lo, e_hi) = (0.0, 0.0);
             }
             scalars.push(json!({
+                "key": "efield",
                 "id": "efield",
                 "label": "Electric Field |E|",
                 "symbol": "|E|",
                 "unit": "V/m",
                 "signed": false,
+                "globalMin": e_lo as f64,
+                "globalMax": e_hi as f64,
                 "min": e_lo as f64,
                 "max": e_hi as f64,
+                "values": e_frames.clone(),
                 "frames": e_frames,
             }));
         }
@@ -1134,34 +1196,62 @@ pub(crate) fn build_manifest(
                 (p_lo, p_hi) = (0.0, 0.0);
             }
             scalars.push(json!({
+                "key": "plastic",
                 "id": "plastic",
                 "label": "Plastic Strain",
                 "symbol": "ε_p,eq",
                 "unit": "-",
                 "signed": false,
+                "globalMin": p_lo as f64,
+                "globalMax": p_hi as f64,
                 "min": p_lo as f64,
                 "max": p_hi as f64,
+                "values": p_frames.clone(),
                 "frames": p_frames,
             }));
         }
 
-        // 2e. Global nodal scalar field (Tetra 4_P, thermal/electrostatic potential, etc.)
-        if *scalar
-            && matches!(*src, NodeSrc::Global)
-            && frame_ids.iter().any(|&fi| !primary_snaps[fi].field.is_empty())
-        {
+        // 2e. Nodal scalar field (global `Snapshot::field`, or `NodeSrc::Mp` channel `p[3]` when
+        // `scalar == true`, e.g. VBD displacement [m] or spatial tendon tension [N])
+        let has_scalar_field = *scalar
+            && match *src {
+                NodeSrc::Global => frame_ids.iter().any(|&fi| !primary_snaps[fi].field.is_empty()),
+                NodeSrc::Mp(m) => frame_ids.iter().any(|&fi| {
+                    primary_snaps[fi]
+                        .mp
+                        .get(m)
+                        .is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
+                }),
+            };
+        if has_scalar_field {
             let (lbl, unit) = parse_label_and_unit(&res.field_name, "Scalar Field");
             let mut f_lo = f32::INFINITY;
             let mut f_hi = f32::NEG_INFINITY;
             let mut f_frames = Vec::with_capacity(frame_ids.len());
             for &fi in &frame_ids {
-                let fld = &primary_snaps[fi].field;
-                let vals: Vec<f32> = (0..nv)
-                    .map(|k| {
-                        let id = nodes[k].max(0) as usize;
-                        fld.get(id).copied().map(sanitize_f32).unwrap_or(0.0)
-                    })
-                    .collect();
+                let vals: Vec<f32> = match *src {
+                    NodeSrc::Global => {
+                        let fld = &primary_snaps[fi].field;
+                        (0..nv)
+                            .map(|k| {
+                                let id = nodes[k].max(0) as usize;
+                                fld.get(id).copied().map(sanitize_f32).unwrap_or(0.0)
+                            })
+                            .collect()
+                    }
+                    NodeSrc::Mp(m) => {
+                        let mp_nodes = primary_snaps[fi].mp.get(m);
+                        (0..nv)
+                            .map(|k| {
+                                let id = nodes[k].max(0) as usize;
+                                mp_nodes
+                                    .and_then(|v| v.get(id))
+                                    .map(|p| sanitize_f32(p[3]))
+                                    .unwrap_or(0.0)
+                            })
+                            .collect()
+                    }
+                };
                 for &v in &vals {
                     if v.is_finite() {
                         f_lo = f_lo.min(v);
@@ -1175,13 +1265,17 @@ pub(crate) fn build_manifest(
             }
             let signed = f_lo < 0.0 && f_hi > 0.0;
             scalars.push(json!({
+                "key": "scalar",
                 "id": "scalar",
                 "label": lbl,
                 "symbol": if res.field_name.is_empty() { "φ" } else { &res.field_name },
                 "unit": unit,
                 "signed": signed,
+                "globalMin": f_lo as f64,
+                "globalMax": f_hi as f64,
                 "min": f_lo as f64,
                 "max": f_hi as f64,
+                "values": f_frames.clone(),
                 "frames": f_frames,
             }));
         }
@@ -1212,13 +1306,17 @@ pub(crate) fn build_manifest(
             }
             let signed = p_lo < 0.0 && p_hi > 0.0;
             scalars.push(json!({
+                "key": "fsi_p",
                 "id": "fsi_p",
                 "label": "Fluid Surface Pressure",
                 "symbol": "p_fsi",
                 "unit": "Pa",
                 "signed": signed,
+                "globalMin": p_lo as f64,
+                "globalMax": p_hi as f64,
                 "min": p_lo as f64,
                 "max": p_hi as f64,
+                "values": p_frames.clone(),
                 "frames": p_frames,
             }));
         }
@@ -1227,20 +1325,33 @@ pub(crate) fn build_manifest(
             "compId": *comp,
             "name": name,
             "mat": mat_idx,
+            "color": base_color,
             "nVerts": nv,
-            "lineRadius": sanitize_f32(*line_radius).max(0.0),
+            "lineRadius": eff_line_r,
             "refPos": bin.push_f32(&ref_pos),
             "framePos": bin.push_f32(&frame_pos),
             "scalars": scalars,
         });
         let obj = mesh_obj.as_object_mut().unwrap();
         if !tris.is_empty() {
-            let flat_t: Vec<u32> = tris.iter().flat_map(|t| *t).collect();
-            obj.insert("tris".into(), bin.push_u32(&flat_t));
+            let flat_t: Vec<u32> = tris
+                .iter()
+                .filter(|t| t.iter().all(|&k| (k as usize) < nv))
+                .flat_map(|t| *t)
+                .collect();
+            if !flat_t.is_empty() {
+                obj.insert("tris".into(), bin.push_u32(&flat_t));
+            }
         }
         if !lines.is_empty() {
-            let flat_l: Vec<u32> = lines.iter().flat_map(|l| *l).collect();
-            obj.insert("lines".into(), bin.push_u32(&flat_l));
+            let flat_l: Vec<u32> = lines
+                .iter()
+                .filter(|l| (l[0] as usize) < nv && (l[1] as usize) < nv)
+                .flat_map(|l| *l)
+                .collect();
+            if !flat_l.is_empty() {
+                obj.insert("lines".into(), bin.push_u32(&flat_l));
+            }
         }
         fe_meshes.push(mesh_obj);
         fe_visual_indices.push(vi);
@@ -1583,11 +1694,14 @@ pub(crate) fn build_manifest(
                 sanitize_f32(p[2] as f32),
             ]);
         }
+        let (col, shape) = marker_style(*kind);
         record_comp(*comp, name, "marker", anchor_point(at, ref_snap));
         markers.push(json!({
             "compId": *comp,
             "name": name,
             "kind": kind.to_string(),
+            "shape": shape,
+            "color": col,
             "pos": bin.push_f32(&pos_buf),
         }));
     }
@@ -1601,7 +1715,20 @@ pub(crate) fn build_manifest(
         if frame_ids.is_empty() {
             continue;
         }
-        let r = sanitize_f64(*radius).max(1e-6);
+        let r = sanitize_f64(*radius).abs().max(1e-6);
+        let pt_col = if let Some(app) = opts.appearances.get(comp) {
+            [
+                app.color[0] as f32 / 255.0,
+                app.color[1] as f32 / 255.0,
+                app.color[2] as f32 / 255.0,
+            ]
+        } else {
+            [
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+            ]
+        };
         let mut p_frames = Vec::with_capacity(frame_ids.len());
         let mut first_pt: Option<[f64; 3]> = None;
         for &fi in &frame_ids {
@@ -1612,14 +1739,17 @@ pub(crate) fn build_manifest(
                 .unwrap_or(&[]);
             let mut buf = Vec::with_capacity(pts.len() * 3);
             for p in pts {
+                if !p.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let p64 = [p[0] as f64, p[1] as f64, p[2] as f64];
                 if first_pt.is_none() {
                     first_pt = Some(p64);
                 }
                 bounds.expand_radius(p64, r);
-                buf.push(sanitize_f32(p[0]));
-                buf.push(sanitize_f32(p[1]));
-                buf.push(sanitize_f32(p[2]));
+                buf.push(p[0]);
+                buf.push(p[1]);
+                buf.push(p[2]);
             }
             p_frames.push(json!({ "pos": bin.push_f32(&buf) }));
         }
@@ -1630,7 +1760,7 @@ pub(crate) fn build_manifest(
             "compId": *comp,
             "name": name,
             "radius": r,
-            "color": [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0],
+            "color": pt_col,
             "frames": p_frames,
         }));
     }
@@ -1717,7 +1847,7 @@ pub(crate) fn build_manifest(
     }
 
     // ---- 11. Force/Moment Arrows & Contacts ----
-    let arrows = pack_arrows(res, primary_snaps, &frame_ids, &mut bin);
+    let arrows = pack_arrows(res, primary_snaps, &frame_ids, &mut bin, &mut bounds);
 
     // ---- 12. Domain-Specific 3D Payloads (CFD, Mag3D, Mag2D, MagDevices, Nozzles, WBM Fields) ----
     let cfd = pack_domains::pack_cfd(res, opts, &mut bin, &mut bounds);
@@ -1886,6 +2016,7 @@ fn pack_arrows(
     primary_snaps: &[Snapshot],
     frame_ids: &[usize],
     bin: &mut BinPacker,
+    bounds: &mut BoundsAcc,
 ) -> JsonValue {
     let has_contacts = frame_ids
         .iter()
@@ -1918,6 +2049,7 @@ fn pack_arrows(
         let snap = &primary_snaps[fi];
         for (ai, am) in res.arrows.iter().enumerate() {
             let p = anchor_point(&am.at, snap);
+            bounds.expand(p);
             origins.extend_from_slice(&[
                 sanitize_f32(p[0] as f32),
                 sanitize_f32(p[1] as f32),
@@ -1931,8 +2063,12 @@ fn pack_arrows(
         let mut cpos = Vec::with_capacity(snap.contacts.len() * 3);
         let mut cfrc = Vec::with_capacity(snap.contacts.len() * 3);
         for c in &snap.contacts {
-            cpos.extend_from_slice(&[sanitize_f32(c[0]), sanitize_f32(c[1]), sanitize_f32(c[2])]);
-            cfrc.extend_from_slice(&[sanitize_f32(c[3]), sanitize_f32(c[4]), sanitize_f32(c[5])]);
+            if !c.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            bounds.expand([c[0] as f64, c[1] as f64, c[2] as f64]);
+            cpos.extend_from_slice(&[c[0], c[1], c[2]]);
+            cfrc.extend_from_slice(&[c[3], c[4], c[5]]);
         }
         contacts.push(json!({
             "pos": bin.push_f32(&cpos),
@@ -2103,6 +2239,7 @@ fn pack_harmonics(
             }
 
             if let NodeSrc::Mp(m) = *src
+                && !*scalar
                 && let Some(hm) = h.mp.get(m)
                 && !hm.is_empty()
             {
@@ -2132,6 +2269,21 @@ fn pack_harmonics(
                 }
                 fe_scalar_re.push(bin.push_f32(&sr));
                 fe_scalar_im.push(bin.push_f32(&si_v));
+            } else if *scalar
+                && let NodeSrc::Mp(m) = *src
+                && let Some(hm) = h.mp.get(m)
+                && !hm.is_empty()
+            {
+                let mut sr = Vec::with_capacity(nv);
+                let mut si_v = Vec::with_capacity(nv);
+                for k in 0..nv {
+                    let id = nodes[k].max(0) as usize;
+                    let v = hm.get(id).map(|p| p[3]).unwrap_or([0.0; 2]);
+                    sr.push(sanitize_f32(v[0]));
+                    si_v.push(sanitize_f32(v[1]));
+                }
+                fe_scalar_re.push(bin.push_f32(&sr));
+                fe_scalar_im.push(bin.push_f32(&si_v));
             } else {
                 fe_scalar_re.push(JsonValue::Null);
                 fe_scalar_im.push(JsonValue::Null);
@@ -2156,4 +2308,269 @@ fn pack_harmonics(
         "freqs": freqs,
         "perFreq": per_freq,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assemble::ArrowMeta;
+    use crate::model::Project;
+    use crate::run::empty_result;
+    use std::sync::Arc;
+
+    fn synthetic_html3d_case() -> CaseResult {
+        let mut res = empty_result(&Project::default(), 0);
+        res.case_name = "Html3dParityTest".into();
+        res.field_name = "Tension [N]".into();
+        res.size = 2.0;
+
+        // 1. MPM particle clouds (normal + empty + large >10k)
+        res.visuals.push(Visual::Particles {
+            comp: 10,
+            cloud: 0,
+            radius: 0.015,
+            color: [214, 182, 122],
+            name: "mpm_sand".into(),
+        });
+        res.visuals.push(Visual::Particles {
+            comp: 11,
+            cloud: 1,
+            radius: 0.01,
+            color: [235, 242, 250],
+            name: "mpm_empty".into(),
+        });
+        res.visuals.push(Visual::Particles {
+            comp: 12,
+            cloud: 2,
+            radius: 0.004,
+            color: [85, 165, 215],
+            name: "mpm_large".into(),
+        });
+
+        // 2. VBD cloth (`NodeSrc::Mp(0)`, empty `tri_elem`, `scalar: true`)
+        res.visuals.push(Visual::Mesh {
+            comp: 20,
+            src: NodeSrc::Mp(0),
+            nodes: Arc::new(vec![0, 1, 2, 3]),
+            tris: Arc::new(vec![[0, 1, 2], [0, 2, 3]]),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(vec![]),
+            color: [160, 190, 220],
+            name: "vbd_cloth".into(),
+            stress: None,
+            scalar: true,
+            efield: None,
+            line_radius: 0.0,
+        });
+
+        // 3. Routed spatial tendon / VBD cable rod (`NodeSrc::Mp(1)`, empty `tris` + `tri_elem`,
+        //    `lines` + `line_radius > 0`, `scalar: true`)
+        res.visuals.push(Visual::Mesh {
+            comp: 21,
+            src: NodeSrc::Mp(1),
+            nodes: Arc::new(vec![0, 1, 2]),
+            tris: Arc::new(vec![]),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(vec![[0, 1], [1, 2]]),
+            color: [230, 130, 60],
+            name: "spatial_tendon_cable".into(),
+            stress: None,
+            scalar: true,
+            efield: None,
+            line_radius: 0.01,
+        });
+
+        // 4. Legacy FE thermal multiphysics solid (`NodeSrc::Mp(2)`, `scalar: false`)
+        res.visuals.push(Visual::Mesh {
+            comp: 22,
+            src: NodeSrc::Mp(2),
+            nodes: Arc::new(vec![0, 1, 2]),
+            tris: Arc::new(vec![[0, 1, 2]]),
+            tri_elem: Arc::new(vec![0]),
+            lines: Arc::new(vec![]),
+            color: [170, 170, 200],
+            name: "thermal_solid".into(),
+            stress: None,
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        });
+
+        // 5. Markers (`'s'`, `'c'`, `'p'`)
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.2, 0.2, 0.3] },
+            comp: 30,
+            name: "contact_sensor".into(),
+            kind: 's',
+        });
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.5, 0.2, 0.3] },
+            comp: 31,
+            name: "hydroelastic_contact".into(),
+            kind: 'c',
+        });
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.8, 0.2, 0.3] },
+            comp: 32,
+            name: "tendon_pinhole".into(),
+            kind: 'p',
+        });
+
+        // 6. Mimic joint coupler link (`Visual::Link`)
+        res.visuals.push(Visual::Link {
+            a: Anchor { body: -1, local: [0.0, -0.5, 0.0] },
+            b: Anchor { body: -1, local: [0.6, -0.5, 0.2] },
+            style: LinkStyle::Rod,
+            comp: 40,
+            l0: 0.0,
+            r: 0.0,
+        });
+
+        // 7. Force arrow metadata + snapshot contacts
+        res.arrows.push(ArrowMeta {
+            comp: 31,
+            name: "hydroelastic_wrench".into(),
+            at: Anchor { body: -1, local: [0.5, 0.2, 0.3] },
+            src: ArrowSrc::Contact(0),
+        });
+
+        let large_pts: Vec<[f32; 3]> = (0..10_500)
+            .map(|i| [(i % 100) as f32 * 0.005, ((i / 100) % 100) as f32 * 0.005, (i / 10_000) as f32 * 0.005])
+            .collect();
+
+        let snap0 = Snapshot {
+            t: 0.0,
+            mp: vec![
+                vec![
+                    [0.0, 0.0, 0.5, 0.0],
+                    [0.5, 0.0, 0.5, 0.0],
+                    [0.5, 0.5, 0.5, 0.0],
+                    [0.0, 0.5, 0.5, 0.0],
+                ],
+                vec![
+                    [0.0, 0.0, 0.0, 10.0],
+                    [0.5, 0.0, 0.2, 25.0],
+                    [1.0, 0.0, 0.0, 40.0],
+                ],
+                vec![
+                    [-0.8, 0.0, 0.0, 300.0],
+                    [-0.6, 0.0, 0.0, 350.0],
+                    [-0.7, 0.2, 0.0, 400.0],
+                ],
+            ],
+            particles: vec![
+                vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1]],
+                vec![],
+                large_pts.clone(),
+            ],
+            arrows: vec![[0.0, 0.0, 30.0, 0.0, 0.0, 0.0]],
+            contacts: vec![[0.5, 0.2, 0.3, 5.0, -2.0, 50.0]],
+            ..Default::default()
+        };
+        let snap1 = Snapshot {
+            t: 0.1,
+            mp: vec![
+                vec![
+                    [0.0, 0.0, 0.5, 0.0],
+                    [0.5, 0.0, 0.45, 0.05],
+                    [0.5, 0.5, 0.4, 0.10],
+                    [0.0, 0.5, 0.48, 0.02],
+                ],
+                vec![
+                    [0.0, 0.0, 0.0, 15.0],
+                    [0.5, 0.0, 0.25, 50.0],
+                    [1.0, 0.0, 0.0, 90.0],
+                ],
+                vec![
+                    [-0.8, 0.0, 0.0, 310.0],
+                    [-0.6, 0.0, 0.0, 370.0],
+                    [-0.7, 0.2, 0.0, 420.0],
+                ],
+            ],
+            particles: vec![
+                vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08]],
+                vec![],
+                large_pts,
+            ],
+            arrows: vec![[4.0, 0.0, 60.0, 0.0, 1.0, 0.0]],
+            contacts: vec![[0.5, 0.2, 0.3, 12.0, -4.0, 85.0]],
+            ..Default::default()
+        };
+        res.frames = vec![snap0, snap1];
+        res
+    }
+
+    #[test]
+    fn html3d_pack_parity_vbd_tendon_mpm_markers_contacts() {
+        let res = synthetic_html3d_case();
+        let (manifest, bin) = build_manifest("Parity Test", &res, &Html3dOptions::default())
+            .expect("build_manifest should succeed");
+
+        // Serializes cleanly to valid JSON and non-empty compressed binary payload
+        let encoded = serde_json::to_string(&manifest).expect("manifest must serialize to JSON");
+        let reparsed: JsonValue = serde_json::from_str(&encoded).expect("manifest JSON must round-trip");
+        assert_eq!(reparsed["version"], 1);
+        let b64 = bin.finish_gzip_base64().expect("binary payload should gzip/base64");
+        assert!(!b64.is_empty());
+
+        // FE meshes: cloth (`tris` + scalar), cable (`lines` + `lineRadius > 0` + scalar), thermal (`temp`)
+        let fe = reparsed["feMeshes"].as_array().expect("feMeshes array");
+        assert_eq!(fe.len(), 3);
+
+        let cloth = &fe[0];
+        assert!(cloth.get("tris").is_some());
+        assert_eq!(cloth["scalars"][0]["key"], "scalar");
+        assert!(cloth["scalars"][0].get("values").is_some());
+        assert!(cloth["scalars"][0]["globalMax"].as_f64().unwrap() > 0.0);
+
+        let cable = &fe[1];
+        assert!(cable.get("tris").is_none());
+        assert!(cable.get("lines").is_some());
+        assert!(cable["lineRadius"].as_f64().unwrap() > 0.0);
+        assert!(cable["color"].as_array().is_some_and(|c| c.len() == 4));
+        assert_eq!(cable["scalars"][0]["key"], "scalar");
+        assert_eq!(cable["scalars"][0]["unit"], "N");
+
+        let thermal = &fe[2];
+        assert_eq!(thermal["scalars"][0]["key"], "temp");
+        assert_eq!(thermal["scalars"][0]["unit"], "K");
+
+        // Particles: normal MPM cloud, empty cloud, and >10k cloud all packed cleanly
+        let pts = reparsed["particles"].as_array().expect("particles array");
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0]["frames"][0]["pos"]["n"], 6);
+        assert_eq!(pts[1]["frames"][0]["pos"]["n"], 0);
+        assert_eq!(pts[2]["frames"][0]["pos"]["n"], 10_500 * 3);
+
+        // Markers: 's', 'c', 'p' carry distinct colors and shapes
+        let markers = reparsed["markers"].as_array().expect("markers array");
+        assert_eq!(markers.len(), 3);
+        assert_eq!(markers[0]["kind"], "s");
+        assert_eq!(markers[0]["shape"], "cube");
+        assert_eq!(markers[1]["kind"], "c");
+        assert_eq!(markers[1]["shape"], "octahedron");
+        assert_eq!(markers[2]["kind"], "p");
+        assert_eq!(markers[2]["shape"], "sphere");
+        assert_ne!(markers[0]["color"], markers[1]["color"]);
+        assert_ne!(markers[1]["color"], markers[2]["color"]);
+
+        // Links & Arrows / Contacts
+        let links = reparsed["links"].as_array().expect("links array");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["style"], "rod");
+
+        let arrows = &reparsed["arrows"];
+        assert!(arrows.is_object());
+        assert_eq!(arrows["meta"].as_array().unwrap().len(), 1);
+        let contacts = arrows["contacts"].as_array().expect("contacts per frame");
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[1]["pos"]["n"], 3);
+        assert_eq!(contacts[1]["force"]["n"], 3);
+
+        // Bounds enclose all NodeSrc::Mp vertices and particle clouds
+        let bmin = reparsed["bounds"]["min"].as_array().unwrap();
+        let bmax = reparsed["bounds"]["max"].as_array().unwrap();
+        assert!(bmin[0].as_f64().unwrap() <= -0.8 + 1e-6);
+        assert!(bmax[0].as_f64().unwrap() >= 1.01 - 1e-6);
+    }
 }

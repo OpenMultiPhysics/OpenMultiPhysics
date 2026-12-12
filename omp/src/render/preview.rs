@@ -22,7 +22,7 @@ fn backdrop(g: &mut PtGeometry, z0: f64, y_wall: f64, top: f64) {
     let y_front = y_wall - n as f64 * tile;
     let quad = |g: &mut PtGeometry, c: [[f64; 3]; 4], nrm: [f32; 3], col: [u8; 4]| {
         for idx in [[0usize, 1, 2], [0, 2, 3]] {
-            g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [nrm; 3], rgba: [col; 3], val: [f32::NAN; 3], mat, unlit: false });
+            g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [nrm; 3], rgba: [col; 3], val: [f32::NAN; 3], mat, unlit: false, no_shadow: false });
         }
     };
     for i in 0..n {

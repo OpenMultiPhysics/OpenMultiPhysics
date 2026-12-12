@@ -321,9 +321,16 @@ pub fn corner_normals(pos: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[[f64; 3]; 3]>
 }
 
 pub fn corner_normals_with(pos: &[[f64; 3]], tris: &[[u32; 3]], adj: &Adjacency) -> Vec<[[f64; 3]; 3]> {
-    let face = |t: &[u32; 3]| cross(sub(pos[t[1] as usize], pos[t[0] as usize]), sub(pos[t[2] as usize], pos[t[0] as usize]));
+    let face = |t: &[u32; 3]| {
+        if (t[0] as usize) < pos.len() && (t[1] as usize) < pos.len() && (t[2] as usize) < pos.len() {
+            cross(sub(pos[t[1] as usize], pos[t[0] as usize]), sub(pos[t[2] as usize], pos[t[0] as usize]))
+        } else {
+            [0.0; 3]
+        }
+    };
     let corners = |(i, t): (usize, &[u32; 3]), fnorm: &[[f64; 3]], unit: &[[f64; 3]]| {
         let ni = unit[i];
+        let fallback = if dot(ni, ni) > 0.0 { ni } else { [0.0, 0.0, 1.0] };
         t.map(|k| {
             let mut acc = [0.0; 3];
             if let (Some(a), Some(b)) = (adj.start.get(k as usize), adj.start.get(k as usize + 1)) {
@@ -333,7 +340,7 @@ pub fn corner_normals_with(pos: &[[f64; 3]], tris: &[[u32; 3]], adj: &Adjacency)
                     }
                 }
             }
-            if dot(acc, acc) > 0.0 { norm(acc) } else { ni }
+            if dot(acc, acc) > 0.0 { norm(acc) } else { fallback }
         })
     };
     if tris.len() > 20_000 {
@@ -371,6 +378,8 @@ pub struct WorldTri {
     pub look: u32,
     /// texture coordinates of the corners (index into `RenderScene::tex_corners`, `u32::MAX`: none; only for textured looks)
     pub tex: u32,
+    /// never cast direct or indirect shadows (e.g., result cut/slice planes)
+    pub no_shadow: bool,
 }
 
 /// An analytic sphere (ray-traced per pixel instead of tessellated): center, radius, orientation (octant bands show the
@@ -438,6 +447,7 @@ pub struct RenderScene {
     // state of the builder: what the primitives added next get
     comp: u32,
     blend: bool,
+    no_shadow: bool,
     mat: Option<(f32, f32)>,
     look: u32,
     /// the look of the primitives added next has textures: their corners in `frame` are recorded
@@ -496,6 +506,7 @@ impl RenderScene {
             base_dir: None,
             comp: u32::MAX,
             blend: false,
+            no_shadow: false,
             mat: None,
             look: u32::MAX,
             look_textured: false,
@@ -505,7 +516,7 @@ impl RenderScene {
     /// An empty scene with the same camera, light and builder state.
     /// (The looks are copied, so that the current look index stays valid in the part; `append` maps them back.)
     fn sub(&self) -> RenderScene {
-        RenderScene { comp: self.comp, blend: self.blend, mat: self.mat, look: self.look, look_textured: self.look_textured, frame: self.frame, looks: self.looks.clone(), ..RenderScene::new(&self.camera, self.lod, self.cmap) }
+        RenderScene { comp: self.comp, blend: self.blend, no_shadow: self.no_shadow, mat: self.mat, look: self.look, look_textured: self.look_textured, frame: self.frame, looks: self.looks.clone(), ..RenderScene::new(&self.camera, self.lod, self.cmap) }
     }
     fn append(&mut self, o: RenderScene) {
         // the looks of the part as indices into this scene's looks (added where new)
@@ -554,7 +565,7 @@ impl RenderScene {
             }
             _ => u32::MAX,
         };
-        self.tris.push(WorldTri { v, n, col, val, mat: self.mat, comp: self.comp, shade, raw, blend: self.blend, look: self.look, tex });
+        self.tris.push(WorldTri { v, n, col, val, mat: self.mat, comp: self.comp, shade, raw, blend: self.blend, look: self.look, tex, no_shadow: self.no_shadow });
     }
     fn clear_look(&mut self) {
         self.set_look(None, None);
@@ -639,13 +650,62 @@ impl RenderScene {
     fn seg(&mut self, a: [f64; 3], b: [f64; 3], half: f32, rgba: [u8; 4], id: u32) {
         self.segs.push(WorldSeg { a, b, half, rgba, id });
     }
+    /// Appends world-space contact force arrows from `Snapshot::contacts` (`[px, py, pz, fx, fy, fz]`)
+    /// scaled so the largest contact force has length `max_len` [m]. Drawn as emerald world segments
+    /// (visible in both rasterizers and the path tracer via capsules).
+    pub fn append_contacts(&mut self, contacts: &[[f32; 6]], max_len: f64) {
+        if contacts.is_empty() || !(max_len > 0.0) || !max_len.is_finite() {
+            return;
+        }
+        let mut fmax = 0.0f64;
+        for c in contacts {
+            if !c.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let m = ((c[3] as f64).powi(2) + (c[4] as f64).powi(2) + (c[5] as f64).powi(2)).sqrt();
+            fmax = fmax.max(m);
+        }
+        if !(fmax > 1e-30) {
+            return;
+        }
+        let col = Color32::from_rgb(90, 220, 120);
+        let scale_f = max_len / fmax;
+        for c in contacts {
+            if !c.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+            let fv = [c[3] as f64, c[4] as f64, c[5] as f64];
+            let fm = dot(fv, fv).sqrt();
+            if fm <= 1e-9 * fmax {
+                continue;
+            }
+            let l = fm * scale_f;
+            let dir = scale(fv, 1.0 / fm);
+            let tip = add(p, scale(dir, l));
+            self.line(&[p, p], Stroke::new(5.0, col));
+            self.line(&[p, tip], Stroke::new(2.2, col));
+            let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            let ortho = norm(cross(dir, up));
+            let hl = l * 0.25;
+            let base = sub(tip, scale(dir, hl));
+            self.line(&[tip, add(base, scale(ortho, hl * 0.45))], Stroke::new(1.8, col));
+            self.line(&[tip, sub(base, scale(ortho, hl * 0.45))], Stroke::new(1.8, col));
+        }
+    }
 }
 
-/// A smooth-shaded tube of radius `r` between `a` and `b` (open ends: neighbouring segments overlap).
-fn tube(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col: Color32, ns: usize) {
+/// A smooth-shaded tube of radius `r` between `a` and `b` with per-endpoint colors and optional
+/// normalized field values (`val_a`, `val_b`; `NaN` when not colormapped). Outward radial normals
+/// match the counter-clockwise triangle winding.
+#[allow(clippy::too_many_arguments)]
+fn tube_val(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col_a: Color32, col_b: Color32, val_a: f32, val_b: f32, ns: usize) {
+    if !(r > 0.0) || !r.is_finite() || !a.iter().chain(&b).all(|v| v.is_finite()) || ns < 3 {
+        return;
+    }
     let d = sub(b, a);
     let l = dot(d, d).sqrt();
-    if l < 1e-12 {
+    if !(l > 1e-12) {
         return;
     }
     let e = [d[0] / l, d[1] / l, d[2] / l];
@@ -659,8 +719,15 @@ fn tube(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col: Color32, ns
     let at = |c: [f64; 3], n: [f64; 3]| add(c, scale(n, r));
     for i in 0..ns {
         let (n0, n1) = (ring(i), ring(i + 1));
-        sc.quad_smooth([at(a, n0), at(a, n1), at(b, n1), at(b, n0)], [n0, n1, n1, n0], col);
+        let (a0, a1, b1, b0) = (at(a, n0), at(a, n1), at(b, n1), at(b, n0));
+        sc.tri_smooth_val_obj([a0, a1, b1], [n0, n1, n1], [col_a, col_a, col_b], [val_a, val_a, val_b], None);
+        sc.tri_smooth_val_obj([a0, b1, b0], [n0, n1, n0], [col_a, col_b, col_b], [val_a, val_b, val_b], None);
     }
+}
+
+/// A smooth-shaded tube of radius `r` between `a` and `b` (open ends: neighbouring segments overlap).
+fn tube(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col: Color32, ns: usize) {
+    tube_val(sc, a, b, r, col, col, f32::NAN, f32::NAN, ns);
 }
 
 pub fn anchor_world(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
@@ -717,9 +784,17 @@ pub fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snaps
                     }
                 }
             }
-            Visual::Mesh { src, nodes, .. } => {
-                for k in 0..nodes.len() as u32 {
-                    addp(mesh_node(snap, *src, nodes, k), 0.0);
+            Visual::Mesh { src, nodes, tris, line_radius, .. } => {
+                let r = if tris.is_empty() && line_radius.is_finite() && *line_radius > 0.0 { *line_radius as f64 } else { 0.0 };
+                for &raw_id in nodes.iter() {
+                    let id = raw_id.max(0) as usize;
+                    let pt = match src {
+                        NodeSrc::Global => snap.nodes.get(id).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+                        NodeSrc::Mp(m) => snap.mp.get(*m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+                    };
+                    if let Some(p) = pt {
+                        addp(p, r);
+                    }
                 }
             }
             Visual::Link { a, b, .. } => {
@@ -732,8 +807,9 @@ pub fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snaps
                 addp(anchor_world(first, snap), glyph.r[0].max(glyph.r[1]));
             }
             Visual::Particles { cloud, radius, .. } => {
+                let r = if radius.is_finite() { radius.abs() } else { 0.0 };
                 for q in snap.particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    addp([q[0] as f64, q[1] as f64, q[2] as f64], *radius);
+                    addp([q[0] as f64, q[1] as f64, q[2] as f64], r);
                 }
             }
             Visual::Valvetrain { viz, .. } => {
@@ -799,6 +875,8 @@ pub struct SceneOpts<'a> {
     pub dots: &'a [([f64; 3], Color32, f32)],
     /// spheres of a physical size: center, radius [world units], color
     pub spheres: &'a [([f64; 3], f32, Color32)],
+    /// shared cached batches of physical-size spheres (zero-clone SPH / particle batches)
+    pub sphere_batches: &'a [Arc<Vec<([f64; 3], f32, Color32)>>],
     /// CAD / 1D geometry preview
     pub cad_preview: Option<&'a CadPreview<'a>>,
     /// rigid bodies colored by a field around them
@@ -816,15 +894,16 @@ pub type SurfaceSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool);
 pub type MeshSet = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, Vec<[f64; 3]>);
 
 /// Smooth free-surface liquid mesh with optical appearance and optional field-color tinting.
+/// Buffers are reference-counted (`Arc`) so frozen frames share geometry across repaints without deep clones.
 #[derive(Clone, Debug)]
 pub struct LiquidSurfaceSet {
-    pub verts: Vec<[f64; 3]>,
-    pub tris: Vec<[u32; 3]>,
-    pub normals: Vec<[f32; 3]>,
+    pub verts: Arc<Vec<[f64; 3]>>,
+    pub tris: Arc<Vec<[u32; 3]>>,
+    pub normals: Arc<Vec<[f32; 3]>>,
     /// optional per-vertex crest / splash foam factor in [0, 1]
-    pub foam: Vec<f32>,
+    pub foam: Arc<Vec<f32>>,
     /// optional per-vertex colormap tint when field-colored liquid mode is active
-    pub field_colors: Vec<Color32>,
+    pub field_colors: Arc<Vec<Color32>>,
     pub style: crate::cfd::viz::LiquidAppearance,
     /// user opacity multiplier (default 1.0)
     pub opacity: f32,
@@ -832,22 +911,37 @@ pub struct LiquidSurfaceSet {
     pub foam_strength: f32,
     /// blend between pure optical liquid (0) and field colormap with Fresnel/specular sheen (1)
     pub field_blend: f32,
+    /// revision identifier for O(1) frame-key change detection
+    pub rev: u64,
 }
 
 impl Default for LiquidSurfaceSet {
     fn default() -> Self {
         Self {
-            verts: Vec::new(),
-            tris: Vec::new(),
-            normals: Vec::new(),
-            foam: Vec::new(),
-            field_colors: Vec::new(),
+            verts: Arc::new(Vec::new()),
+            tris: Arc::new(Vec::new()),
+            normals: Arc::new(Vec::new()),
+            foam: Arc::new(Vec::new()),
+            field_colors: Arc::new(Vec::new()),
             style: crate::cfd::viz::LiquidAppearance::Water,
             opacity: 1.0,
             foam_strength: 0.7,
             field_blend: 0.0,
+            rev: 0,
         }
     }
+}
+
+/// Per-mesh optical parameters shared by all projected triangles of one [`LiquidSurfaceSet`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiquidMat {
+    /// deep bulk sRGB (0..1) and base alpha * opacity (0..1)
+    pub deep_alpha: [f32; 4],
+    /// foam highlight sRGB (0..1) and field_blend (0..1)
+    pub foam_col: [f32; 4],
+    /// [ior, roughness, metallic, foam_strength]
+    pub optical: [f32; 4],
 }
 
 /// Projected translucent liquid triangle for per-pixel GPU liquid shading or CPU software shading.
@@ -857,14 +951,19 @@ pub struct LiquidTri {
     pub d: [f32; 3],
     pub cam_p: [[f32; 3]; 3],
     pub cam_n: [[f32; 3]; 3],
-    /// per-vertex shallow / field-blended sRGB (0..1) and crest/splash foam (0..1)
-    pub shallow_foam: [[f32; 4]; 3],
-    /// deep bulk sRGB (0..1) and base alpha * opacity (0..1)
-    pub deep_alpha: [f32; 4],
-    /// foam highlight sRGB (0..1) and field_blend (0..1)
-    pub foam_col: [f32; 4],
-    /// [ior, roughness, metallic, foam_strength]
-    pub optical: [f32; 4],
+    /// per-vertex shallow / field-blended sRGB (0..255) and crest/splash foam (0..255)
+    pub shallow_foam: [[u8; 4]; 3],
+    /// per-vertex spatial shallow-to-deep cue in [0, 1] (0 = shallow puddle / crest, 1 = deep bulk)
+    pub depth_cue: [f32; 3],
+    /// index into [`ProjectedLiquids::mats`]
+    pub mat_idx: u32,
+}
+
+/// Projected liquid triangles paired with their per-mesh optical parameter table.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectedLiquids {
+    pub tris: Vec<LiquidTri>,
+    pub mats: Vec<LiquidMat>,
 }
 
 impl<'a> SceneOpts<'a> {
@@ -895,6 +994,7 @@ impl<'a> SceneOpts<'a> {
             polylines: &[],
             dots: &[],
             spheres: &[],
+            sphere_batches: &[],
             cad_preview: None,
             paint: None,
             mag_3d: None,
@@ -1661,7 +1761,7 @@ impl<'a> Ctx<'a> {
                         _ => None,
                     }
                 };
-                let has_t = matches!(src, NodeSrc::Mp(_)) && self.has_t;
+                let has_t = matches!(src, NodeSrc::Mp(_)) && !*scalar && self.has_t;
                 let ext_val = |k: u32| -> Option<f32> {
                     let nv = o.values?;
                     let v = match src {
@@ -1690,7 +1790,6 @@ impl<'a> Ctx<'a> {
                         _ => (base, f32::NAN),
                     }
                 };
-                let vcol = |k: u32| vcolt(k).0;
                 let node = |k: usize| mesh_node(snap, *src, nodes, k as u32);
                 let pos: Vec<[f64; 3]> = if nodes.len() > 20_000 { (0..nodes.len()).into_par_iter().map(node).collect() } else { (0..nodes.len()).map(node).collect() };
                 let cn = corner_normals_with(&pos, tris, &self.cache.adjacency(tris, pos.len()));
@@ -1724,6 +1823,9 @@ impl<'a> Ctx<'a> {
                 let ref_pos: Option<Vec<[f32; 3]>> = sc.look_textured.then(|| (0..nodes.len()).map(|k| mesh_node(reference, *src, nodes, k as u32).map(|c| c as f32)).collect());
                 par_build(sc, tris.len(), 4096, |sc, ti| {
                     let t = tris[ti];
+                    if t.iter().any(|&k| (k as usize) >= pos.len()) {
+                        return;
+                    }
                     let vw = t.map(|k| pos[k as usize]);
                     let obj = ref_pos.as_ref().map(|r| t.map(|k| r.get(k as usize).copied().unwrap_or([0.0; 3])));
                     let cv: [(Color32, f32); 3] = match &node_stress {
@@ -1741,9 +1843,12 @@ impl<'a> Ctx<'a> {
                 // rod (e.g. a 2D plane-strain or 2D-CFD-coupled beam with unit out-of-plane depth
                 // wz = 1 m and a short span); drawing a circular tube of that radius turns it into
                 // a giant hollow ring wider than the part itself. Fall back to the polyline.
-                let draw_tube = tris.is_empty() && *line_radius > 0.0 && {
+                let draw_tube = tris.is_empty() && line_radius.is_finite() && *line_radius > 0.0 && {
                     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
                     for p in &pos {
+                        if !p.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
                         for k in 0..3 {
                             lo[k] = lo[k].min(p[k]);
                             hi[k] = hi[k].max(p[k]);
@@ -1751,19 +1856,32 @@ impl<'a> Ctx<'a> {
                     }
                     let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
                     let span = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    span.is_finite() && (*line_radius as f64) <= 0.25 * span
+                    span.is_finite() && span > 0.0 && (*line_radius as f64) <= 0.25 * span
                 };
                 par_build(sc, lines.len(), 8192, |sc, li| {
                     let l = lines[li];
-                    let (a, bb) = (pos.get(l[0] as usize).copied().unwrap_or([0.0; 3]), pos.get(l[1] as usize).copied().unwrap_or([0.0; 3]));
-                    let c = if !tris.is_empty() {
-                        Color32::from_black_alpha(90)
-                    } else if o.values.is_some() {
-                        vcol(l[0])
-                    } else if field == Field::Displacement {
-                        self.cm(disp(l[0]).max(disp(l[1])) / dmax)
+                    let (Some(&a), Some(&bb)) = (pos.get(l[0] as usize), pos.get(l[1] as usize)) else { return };
+                    if !a.iter().chain(&bb).all(|v| v.is_finite()) {
+                        return;
+                    }
+                    // 1D parts (beams, cables, trusses, routed tendons): per-endpoint colors and
+                    // field values drive both 3D tube geometry and polyline fallbacks.
+                    let (c0, v0, c1, v1, c_line) = if !tris.is_empty() {
+                        let edge = Color32::from_black_alpha(90);
+                        (edge, f32::NAN, edge, f32::NAN, edge)
                     } else {
-                        base
+                        let (ca, va) = vcolt(l[0]);
+                        let (cb, vb) = vcolt(l[1]);
+                        let cl = if o.values.is_some() {
+                            ca
+                        } else if field == Field::Displacement {
+                            self.cm(disp(l[0]).max(disp(l[1])) / dmax)
+                        } else if va.is_finite() {
+                            ca
+                        } else {
+                            base
+                        };
+                        (ca, va, cb, vb, cl)
                     };
                     // 1D parts (beams, cables, trusses): a tube of the section radius once it is wide enough on screen
                     if draw_tube {
@@ -1773,11 +1891,11 @@ impl<'a> Ctx<'a> {
                         // switch where the tube is as wide as the thin line (so a beam does not thicken zooming out)
                         let px = if !sc.lod { f64::INFINITY } else if cam.ortho { rw * cam.ortho_scale } else if zc > rw { rw / zc * cam.focal } else { f64::INFINITY };
                         if px > lw as f64 * 0.5 {
-                            tube(sc, a, bb, rw, c, 10);
+                            tube_val(sc, a, bb, rw, c0, c1, v0, v1, 10);
                             return;
                         }
                     }
-                    sc.line(&[a, bb], Stroke::new(lw, c));
+                    sc.line(&[a, bb], Stroke::new(lw, c_line));
                 });
                 if o.show_names && !nodes.is_empty() {
                     let p = mesh_node(snap, *src, nodes, (nodes.len() / 2) as u32);
@@ -1938,13 +2056,36 @@ impl<'a> Ctx<'a> {
             }
             Visual::Particles { comp, cloud, radius, color, name } => {
                 sc.comp = *comp;
-                let col = if self.hl(*comp) { HL_COL } else { Color32::from_rgb(color[0], color[1], color[2]) };
+                let fc = self.fixed.get(comp).copied();
+                let app = if fc.is_some() || self.hl(*comp) {
+                    None
+                } else {
+                    o.appearances.and_then(|m| m.get(comp))
+                };
+                let col = if self.hl(*comp) {
+                    HL_COL
+                } else if let Some(c) = fc {
+                    c
+                } else if let Some(a) = app {
+                    let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                    Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                } else {
+                    Color32::from_rgb(color[0], color[1], color[2])
+                };
+                let prev_mat = sc.mat;
+                if let Some(a) = app {
+                    sc.mat = Some((a.metallic, a.roughness));
+                }
+                sc.set_look(app, None);
                 let pts = snap.particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]);
-                let r = radius.max(1e-9);
+                let r = if radius.is_finite() { radius.max(1e-9) } else { 1e-9 };
                 // each particle as an analytic sphere; near the camera as a small octahedron (clipped)
                 par_build(sc, pts.len(), 2048, |sc, k| {
                     let q = pts[k];
                     let c = [q[0] as f64, q[1] as f64, q[2] as f64];
+                    if !c.iter().all(|v| v.is_finite()) {
+                        return;
+                    }
                     if sc.sphere(c, r, [1.0, 0.0, 0.0, 0.0], [col; 2]) {
                         return;
                     }
@@ -1959,21 +2100,76 @@ impl<'a> Ctx<'a> {
                         sc.tri(b, a, nz, col, true);
                     }
                 });
-                if o.show_names
-                    && let Some(q) = pts.first()
-                {
+                if let Some(q) = pts.iter().find(|q| q.iter().all(|v| v.is_finite())) {
                     let p = [q[0] as f64, q[1] as f64, q[2] as f64];
                     if sc.front(p) {
-                        sc.labels.push((p, name.clone(), tc));
+                        sc.anchors.push((*comp, p));
+                        if o.show_names && !name.is_empty() {
+                            sc.labels.push((p, name.clone(), tc));
+                        }
                     }
                 }
+                sc.mat = prev_mat;
+                sc.clear_look();
             }
             Visual::Marker { at, comp, name, kind } => {
                 let p = anchor_world(at, snap);
+                if !p.iter().all(|v| v.is_finite()) {
+                    return;
+                }
+                sc.comp = *comp;
                 let hc = self.hl(*comp);
+                let base_col = match *kind {
+                    // Hydroelastic / contact patch marker: emerald green diamond
+                    'c' => Color32::from_rgb(90, 220, 120),
+                    // Spatial tendon pinhole / pulley waypoint: warm gold sphere
+                    'p' => Color32::from_rgb(245, 175, 55),
+                    // Contact / physical sensor marker: bright cyan cube
+                    's' => Color32::from_rgb(75, 200, 250),
+                    // Legacy boundary condition / probe glyphs: sky-blue label
+                    _ => Color32::from_rgb(120, 200, 255),
+                };
+                let col = if hc {
+                    HL_COL
+                } else {
+                    self.fixed.get(comp).copied().unwrap_or(base_col)
+                };
+                let r = (self.attached_body_size(at, None) * 0.045).max(1e-4);
+                let emit_octa = |sc: &mut RenderScene, c: [f64; 3], rad: f64, col: Color32| {
+                    let px = [c[0] + rad, c[1], c[2]];
+                    let nx = [c[0] - rad, c[1], c[2]];
+                    let py = [c[0], c[1] + rad, c[2]];
+                    let ny = [c[0], c[1] - rad, c[2]];
+                    let pz = [c[0], c[1], c[2] + rad];
+                    let nz = [c[0], c[1], c[2] - rad];
+                    for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
+                        sc.tri(a, b, pz, col, true);
+                        sc.tri(b, a, nz, col, true);
+                    }
+                };
+                match *kind {
+                    'c' => emit_octa(sc, p, r, col),
+                    'p' => {
+                        if !sc.sphere(p, r, [1.0, 0.0, 0.0, 0.0], [col, shade_rgb(col, 0.84)]) {
+                            emit_octa(sc, p, r, col);
+                        }
+                    }
+                    's' => {
+                        let h = r * 0.85;
+                        let c = |sx: f64, sy: f64, sz: f64| [p[0] + sx * h, p[1] + sy * h, p[2] + sz * h];
+                        // Six outward-wound faces
+                        sc.quad(c(-1., -1., -1.), c(-1., 1., -1.), c(1., 1., -1.), c(1., -1., -1.), col);
+                        sc.quad(c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.), col);
+                        sc.quad(c(-1., -1., -1.), c(1., -1., -1.), c(1., -1., 1.), c(-1., -1., 1.), col);
+                        sc.quad(c(-1., 1., -1.), c(-1., 1., 1.), c(1., 1., 1.), c(1., 1., -1.), col);
+                        sc.quad(c(-1., -1., -1.), c(-1., -1., 1.), c(-1., 1., 1.), c(-1., 1., -1.), col);
+                        sc.quad(c(1., -1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(1., -1., 1.), col);
+                    }
+                    _ => {}
+                }
                 if sc.front(p) {
                     sc.anchors.push((*comp, p));
-                    sc.labels.push((p, kind.to_string(), if hc { HL_COL } else { Color32::from_rgb(120, 200, 255) }));
+                    sc.labels.push((p, kind.to_string(), col));
                     if hc || o.show_names {
                         sc.labels.push((p, name.clone(), if hc { HL_COL } else { tc }));
                     }
@@ -2025,8 +2221,33 @@ impl RenderScene {
         let smax = snap.stress.iter().flatten().cloned().fold(1e-12f32, f32::max);
         let emax = snap.efield.iter().flatten().cloned().filter(|v| v.is_finite()).fold(1e-30f32, f32::max);
         let pmax = snap.plastic.iter().flatten().cloned().filter(|v| v.is_finite()).fold(1e-12f32, f32::max);
-        let (flo, fhi) = snap.field.iter().cloned().fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
-        let has_t = snap.mp.iter().flatten().any(|p| p[3] != 0.0);
+        let (mut flo, mut fhi) = snap
+            .field
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
+        for v in visuals {
+            if let Visual::Mesh { src: NodeSrc::Mp(m), nodes, scalar: true, .. } = v
+                && let Some(mp) = snap.mp.get(*m)
+            {
+                for &raw_id in nodes.iter() {
+                    if let Some(p) = mp.get(raw_id.max(0) as usize)
+                        && p[3].is_finite()
+                    {
+                        flo = flo.min(p[3]);
+                        fhi = fhi.max(p[3]);
+                    }
+                }
+            }
+        }
+        let has_t = visuals.iter().any(|v| {
+            matches!(
+                v,
+                Visual::Mesh { src: NodeSrc::Mp(m), scalar: false, .. }
+                    if snap.mp.get(*m).is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
+            )
+        });
         let field = o.field;
 
         // the legend of the field coloring (the last mesh that sets one wins, displacement only if none)
@@ -2034,7 +2255,7 @@ impl RenderScene {
         if o.values.is_none() {
             for v in visuals {
                 if let Visual::Mesh { src, stress, scalar, efield, .. } = v {
-                    let has_t = matches!(src, NodeSrc::Mp(_)) && has_t;
+                    let has_t = matches!(src, NodeSrc::Mp(_)) && !*scalar && has_t;
                     match field {
                         Field::Displacement => {
                             legend.get_or_insert(("|u| [m]", 0.0, dmax));
@@ -2095,6 +2316,8 @@ impl RenderScene {
         sc.comp = u32::MAX;
         sc.blend = true;
         for (verts, tris, cols, shade) in o.surfaces.iter() {
+            // Unshaded surface layers are result cut/slice planes: they never cast shadows.
+            sc.no_shadow = !*shade;
             par_build(&mut sc, tris.len(), 8192, |sc, ti| {
                 let t = tris[ti];
                 let c = t.map(|k| cols.get(k as usize).copied().unwrap_or(Color32::TRANSPARENT));
@@ -2110,6 +2333,7 @@ impl RenderScene {
                 }
             });
         }
+        sc.no_shadow = false;
         sc.blend = false;
         for (verts, tris, cols, nrm) in o.meshes.iter() {
             par_build(&mut sc, tris.len(), 8192, |sc, ti| {
@@ -2136,23 +2360,33 @@ impl RenderScene {
             sc.line(&[*p, *p], Stroke::new(*d, *c));
         });
         // spheres of a physical size: analytic sphere, a small octahedron where it reaches the near plane
-        par_build(&mut sc, o.spheres.len(), 2048, |sc, k| {
-            let (p, rad, col) = &o.spheres[k];
-            let (c, r) = (*p, (*rad as f64).max(1e-9));
-            if sc.sphere(c, r, [1.0, 0.0, 0.0, 0.0], [*col; 2]) {
-                return;
+        let emit_sphere_slice = |sc: &mut RenderScene, slice: &[([f64; 3], f32, Color32)]| {
+            par_build(sc, slice.len(), 2048, |sc, k| {
+                let (p, rad, col) = &slice[k];
+                let (c, r) = (*p, (*rad as f64).max(1e-9));
+                if sc.sphere(c, r, [1.0, 0.0, 0.0, 0.0], [*col; 2]) {
+                    return;
+                }
+                let px = [c[0] + r, c[1], c[2]];
+                let nx = [c[0] - r, c[1], c[2]];
+                let py = [c[0], c[1] + r, c[2]];
+                let ny = [c[0], c[1] - r, c[2]];
+                let pz = [c[0], c[1], c[2] + r];
+                let nz = [c[0], c[1], c[2] - r];
+                for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
+                    sc.tri(a, b, pz, *col, true);
+                    sc.tri(b, a, nz, *col, true);
+                }
+            });
+        };
+        if !o.spheres.is_empty() {
+            emit_sphere_slice(&mut sc, o.spheres);
+        }
+        for batch in o.sphere_batches {
+            if !batch.is_empty() {
+                emit_sphere_slice(&mut sc, batch.as_slice());
             }
-            let px = [c[0] + r, c[1], c[2]];
-            let nx = [c[0] - r, c[1], c[2]];
-            let py = [c[0], c[1] + r, c[2]];
-            let ny = [c[0], c[1] - r, c[2]];
-            let pz = [c[0], c[1], c[2] + r];
-            let nz = [c[0], c[1], c[2] - r];
-            for (a, b) in [(px, py), (py, nx), (nx, ny), (ny, px)] {
-                sc.tri(a, b, pz, *col, true);
-                sc.tri(b, a, nz, *col, true);
-            }
-        });
+        }
         if let Some(cad) = o.cad_preview {
             let m = cad.mesh;
             let pick_faces = matches!(cad.pick_mode, None | Some(PickEntityKind::Face));
@@ -2435,12 +2669,13 @@ fn append_mag3d(
             }
         }
 
-        // 2. Axis-aligned cut slice plane across tets
+        // 2. Axis-aligned cut slice plane across tets (result slice: never casts shadows)
         if mag.show_slice {
             let ax = mag.slice_axis.min(2);
             let cut = dlo[ax] + (mag.slice_pos.clamp(0.01, 0.99) as f64) * (dhi[ax] - dlo[ax]);
             let alpha = (mag.slice_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
             sc.blend = alpha < 255;
+            sc.no_shadow = true;
             let mut normal = [0.0f64; 3];
             normal[ax] = 1.0;
 
@@ -2500,6 +2735,8 @@ fn append_mag3d(
                 }
             }
         }
+
+        sc.no_shadow = false;
 
         // 3. 3D |B| marching-tetrahedra isosurface
         if mag.show_isosurface && b_tet.len() >= dom.tets.len() {
@@ -2952,10 +3189,18 @@ fn append_mag3d(
     Some((field.label(), lo, hi))
 }
 
-/// Projects free-surface liquid meshes into screen-space [`LiquidTri`] primitives with near-plane clipping
-/// and frustum culling, ready for per-pixel GPU liquid shading or CPU software shading.
-pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri> {
-    let mut out = Vec::new();
+/// Projects free-surface liquid meshes into screen-space [`ProjectedLiquids`] primitives with near-plane clipping,
+/// spatial shallow-vs-deep cue, and frustum culling, ready for per-pixel GPU liquid shading or CPU software shading.
+pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> ProjectedLiquids {
+    let mut out = ProjectedLiquids::default();
+    let pack_u8x4 = |v: [f32; 4]| -> [u8; 4] {
+        [
+            (v[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (v[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (v[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (v[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    };
     for ls in liquids {
         if ls.tris.is_empty() || ls.verts.is_empty() {
             continue;
@@ -2969,9 +3214,33 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
         let has_field = field_blend > 1e-4 && ls.field_colors.len() == ls.verts.len();
         let has_nrm = ls.normals.len() == ls.verts.len();
         let has_foam = ls.foam.len() == ls.verts.len();
-        let deep_alpha = [deep[0], deep[1], deep[2], base_alpha];
-        let foam_col = [foam_rgb[0], foam_rgb[1], foam_rgb[2], field_blend];
-        let optical = [style.ior(), style.roughness(), style.metallic(), ls.foam_strength.clamp(0.0, 1.0)];
+        let mat_idx = out.mats.len() as u32;
+        out.mats.push(LiquidMat {
+            deep_alpha: [deep[0], deep[1], deep[2], base_alpha],
+            foam_col: [foam_rgb[0], foam_rgb[1], foam_rgb[2], field_blend],
+            optical: [style.ior(), style.roughness(), style.metallic(), ls.foam_strength.clamp(0.0, 1.0)],
+        });
+
+        // Compute world bounding box of the liquid volume so flat shallow puddles stay translucent/turquoise
+        // even when viewed top-down while deep pools transition smoothly to rich deep tint with elevation.
+        let (mut w_lo, mut w_hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in ls.verts.iter() {
+            for k in 0..3 {
+                if p[k].is_finite() {
+                    w_lo[k] = w_lo[k].min(p[k]);
+                    w_hi[k] = w_hi[k].max(p[k]);
+                }
+            }
+        }
+        let z_span = if w_lo[2].is_finite() && w_hi[2].is_finite() { (w_hi[2] - w_lo[2]).max(0.0) } else { 0.0 };
+        let horiz_span = if w_lo[0].is_finite() && w_hi[0].is_finite() && w_lo[1].is_finite() && w_hi[1].is_finite() {
+            (w_hi[0] - w_lo[0]).max(w_hi[1] - w_lo[1]).max(1e-6)
+        } else {
+            1.0
+        };
+        let aspect_depth = (z_span / (0.25 * horiz_span)).clamp(0.18, 1.0) as f32;
+        let z_top = if w_hi[2].is_finite() { w_hi[2] } else { 0.0 };
+        let inv_z_span = if z_span > 1e-6 { 1.0 / z_span } else { 0.0 };
 
         let project_one = |t: &[u32; 3], dst: &mut Vec<LiquidTri>| {
             let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
@@ -3017,6 +3286,10 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
                 let fm = if has_foam { ls.foam[idx].clamp(0.0, 1.0) } else { 0.0 };
                 [rgb[0], rgb[1], rgb[2], fm]
             });
+            let dc = w.map(|p| {
+                let h_frac = if inv_z_span > 0.0 { ((z_top - p[2]) * inv_z_span).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                (aspect_depth * (0.35 + 0.65 * h_frac)).clamp(0.0, 1.0)
+            });
 
             let proj_pt = |p: [f64; 3]| -> Pos2 {
                 if cam.ortho {
@@ -3025,7 +3298,7 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
                     Pos2::new((cam.c.x as f64 + p[0] / p[2] * cam.focal) as f32, (cam.c.y as f64 - p[1] / p[2] * cam.focal) as f32)
                 }
             };
-            let mut emit = |tp: [[f64; 3]; 3], tn: [[f64; 3]; 3], tsf: [[f32; 4]; 3]| {
+            let mut emit = |tp: [[f64; 3]; 3], tn: [[f64; 3]; 3], tsf: [[f32; 4]; 3], tdc: [f32; 3]| {
                 let sp = tp.map(proj_pt);
                 if !sp.iter().all(|q| q.x.is_finite() && q.y.is_finite()) {
                     return;
@@ -3042,24 +3315,23 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
                     d: tp.map(|q| (q[2] as f32).max(1e-6)),
                     cam_p: tp.map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]),
                     cam_n: tn.map(|q| [q[0] as f32, q[1] as f32, q[2] as f32]),
-                    shallow_foam: tsf,
-                    deep_alpha,
-                    foam_col,
-                    optical,
+                    shallow_foam: tsf.map(pack_u8x4),
+                    depth_cue: tdc,
+                    mat_idx,
                 });
             };
 
             if cp.iter().all(|p| p[2] >= NEAR) {
-                emit(cp, cn, sf);
+                emit(cp, cn, sf, dc);
             } else {
                 // Sutherland-Hodgman clip against z = NEAR in camera space
-                let mut poly: [([f64; 3], [f64; 3], [f32; 4]); 4] = [([0.0; 3], [0.0; 3], [0.0; 4]); 4];
+                let mut poly: [([f64; 3], [f64; 3], [f32; 4], f32); 4] = [([0.0; 3], [0.0; 3], [0.0; 4], 0.0); 4];
                 let mut n_poly = 0usize;
                 for i in 0..3 {
                     let j = (i + 1) % 3;
                     let (zi, zj) = (cp[i][2], cp[j][2]);
                     if zi >= NEAR && n_poly < 4 {
-                        poly[n_poly] = (cp[i], cn[i], sf[i]);
+                        poly[n_poly] = (cp[i], cn[i], sf[i], dc[i]);
                         n_poly += 1;
                     }
                     if (zi >= NEAR) != (zj >= NEAR) && n_poly < 4 {
@@ -3068,24 +3340,31 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
                         let p = [0, 1, 2].map(|k| cp[i][k] + t * (cp[j][k] - cp[i][k]));
                         let n = [0, 1, 2].map(|k| cn[i][k] + t * (cn[j][k] - cn[i][k]));
                         let c = [0, 1, 2, 3].map(|k| sf[i][k] + tf * (sf[j][k] - sf[i][k]));
-                        poly[n_poly] = (p, n, c);
+                        let d_v = dc[i] + tf * (dc[j] - dc[i]);
+                        poly[n_poly] = (p, n, c, d_v);
                         n_poly += 1;
                     }
                 }
                 for k in 1..n_poly.saturating_sub(1) {
-                    emit([poly[0].0, poly[k].0, poly[k + 1].0], [poly[0].1, poly[k].1, poly[k + 1].1], [poly[0].2, poly[k].2, poly[k + 1].2]);
+                    emit(
+                        [poly[0].0, poly[k].0, poly[k + 1].0],
+                        [poly[0].1, poly[k].1, poly[k + 1].1],
+                        [poly[0].2, poly[k].2, poly[k + 1].2],
+                        [poly[0].3, poly[k].3, poly[k + 1].3],
+                    );
                 }
             }
         };
 
         if ls.tris.len() <= 2048 {
-            out.reserve(ls.tris.len());
-            for t in &ls.tris {
-                project_one(t, &mut out);
+            out.tris.reserve(ls.tris.len());
+            for t in ls.tris.iter() {
+                project_one(t, &mut out.tris);
             }
         } else {
             let parts: Vec<Vec<LiquidTri>> = ls
                 .tris
+                .as_slice()
                 .par_chunks(4096)
                 .map(|chunk| {
                     let mut loc = Vec::with_capacity(chunk.len());
@@ -3095,9 +3374,9 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> Vec<LiquidTri
                     loc
                 })
                 .collect();
-            out.reserve(parts.iter().map(Vec::len).sum());
+            out.tris.reserve(parts.iter().map(Vec::len).sum());
             for p in parts {
-                out.extend(p);
+                out.tris.extend(p);
             }
         }
     }
@@ -3184,7 +3463,12 @@ fn eval_ggx_spec_cpu(n: [f32; 3], v: [f32; 3], l: [f32; 3], ndotv: f32, f0: [f32
     })
 }
 
-fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf: [f32; 4], deep_alpha: [f32; 4], foam_col: [f32; 4], optical: [f32; 4], l_key: [f32; 3], ortho: bool) -> Color32 {
+#[allow(clippy::too_many_arguments)]
+fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf_u8: [u8; 4], depth_cue: f32, mat: &LiquidMat, l_key: [f32; 3], ortho: bool) -> Color32 {
+    let sf = sf_u8.map(|u| u as f32 / 255.0);
+    let deep_alpha = mat.deep_alpha;
+    let foam_col = mat.foam_col;
+    let optical = mat.optical;
     let v = if ortho { [0.0, 0.0, -1.0] } else { norm3f([-cam_p[0], -cam_p[1], -cam_p[2]]) };
     let mut n = norm3f(cam_n);
     let facing = dot3f(n, v);
@@ -3212,7 +3496,9 @@ fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf: [f32; 4], deep_
     let fresnel_vec = [0, 1, 2].map(|c| f0[c] + (1.0 - f0[c]) * om5);
     let fresnel = (f0_diel + (1.0 - f0_diel) * om5).clamp(0.0, 1.0);
 
-    let depth_t = ndotv.powf(0.72);
+    let view_depth = ndotv.powf(0.72);
+    let dc = depth_cue.clamp(0.0, 1.0);
+    let depth_t = (dc * 0.55 * 0.25 + view_depth * (0.35 + 0.65 * dc) * 0.75).clamp(0.0, 1.0);
     let body_blend = depth_t * (1.0 - 0.65 * foam);
     let body_col = [0, 1, 2].map(|c| shallow_lin[c] * (1.0 - body_blend) + deep_lin[c] * body_blend);
 
@@ -3235,52 +3521,62 @@ fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf: [f32; 4], deep_
         kd * (diff_albedo[c] * (amb + key_diff[c] * wrap_key * std::f32::consts::FRAC_1_PI) + shallow_lin[c] * (0.42 * sss_back + 0.16 * (1.0 - depth_t) * (1.0 - metallic)))
     });
 
-    let back_weight = if back_face { 0.55 } else { 1.0 };
-    let spec_k = eval_ggx_spec_cpu(n, v, l_key, ndotv, f0, a2, [2.35, 2.28, 2.18]);
-    let spec_f = eval_ggx_spec_cpu(n, v, l_fill, ndotv, f0, a2, [0.65, 0.72, 0.85]);
-    let spec_r = eval_ggx_spec_cpu(n, v, l_rim, ndotv, f0, a2, [0.85, 0.90, 1.00]);
-    let spec_sum = [0, 1, 2].map(|c| (spec_k[c] + spec_f[c] + spec_r[c]) * (1.0 - 0.82 * foam) * back_weight);
-    for c in 0..3 {
-        lin[c] += spec_sum[c];
-    }
+    // Suppress specular and sky-dome reflections on interior back faces so tank bottoms never get double glare.
+    let mut spec_sum = [0.0f32; 3];
+    if !back_face {
+        let spec_k = eval_ggx_spec_cpu(n, v, l_key, ndotv, f0, a2, [2.35, 2.28, 2.18]);
+        let spec_f = eval_ggx_spec_cpu(n, v, l_fill, ndotv, f0, a2, [0.65, 0.72, 0.85]);
+        let spec_r = eval_ggx_spec_cpu(n, v, l_rim, ndotv, f0, a2, [0.85, 0.90, 1.00]);
+        spec_sum = [0, 1, 2].map(|c| (spec_k[c] + spec_f[c] + spec_r[c]) * (1.0 - 0.82 * foam));
+        for c in 0..3 {
+            lin[c] += spec_sum[c];
+        }
 
-    // Studio sky dome + softbox reflections
-    let rv = 2.0 * dot3f(n, v);
-    let refl = [rv * n[0] - v[0], rv * n[1] - v[1], rv * n[2] - v[2]];
-    let horizon = (-refl[1].abs() * 5.0).exp();
-    let e0 = -0.22 - 0.40 * r_eff;
-    let e1 = 0.42 + 0.35 * r_eff;
-    let st = ((refl[1] - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
-    let sky_t = st * st * (3.0 - 2.0 * st);
-    let box1 = norm3f([-0.28, 0.84, -0.46]);
-    let box2 = norm3f([0.72, 0.36, -0.20]);
-    let box3 = norm3f([0.15, 0.55, 0.82]);
-    let lobe1 = dot3f(refl, box1).max(0.0).powf(64.0 * (1.0 - r_eff) + 3.0 * r_eff) * (1.0 - 0.75 * r_eff);
-    let lobe2 = dot3f(refl, box2).max(0.0).powf(36.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
-    let lobe3 = dot3f(refl, box3).max(0.0).powf(24.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
-    let sky_lo = [0.10f32, 0.14, 0.19];
-    let sky_hi = [0.68f32, 0.79, 0.94];
-    let hor_c = [0.24f32, 0.28, 0.34];
-    let b1_c = [1.45f32, 1.44, 1.40];
-    let b2_c = [0.62f32, 0.72, 0.86];
-    let b3_c = [0.45f32, 0.52, 0.64];
-    let refl_scale = (1.0 - 0.78 * foam) * back_weight;
+        // Studio sky dome + softbox reflections
+        let rv = 2.0 * dot3f(n, v);
+        let refl = [rv * n[0] - v[0], rv * n[1] - v[1], rv * n[2] - v[2]];
+        let horizon = (-refl[1].abs() * 5.0).exp();
+        let e0 = -0.22 - 0.40 * r_eff;
+        let e1 = 0.42 + 0.35 * r_eff;
+        let st = ((refl[1] - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
+        let sky_t = st * st * (3.0 - 2.0 * st);
+        let box1 = norm3f([-0.28, 0.84, -0.46]);
+        let box2 = norm3f([0.72, 0.36, -0.20]);
+        let box3 = norm3f([0.15, 0.55, 0.82]);
+        let lobe1 = dot3f(refl, box1).max(0.0).powf(64.0 * (1.0 - r_eff) + 3.0 * r_eff) * (1.0 - 0.75 * r_eff);
+        let lobe2 = dot3f(refl, box2).max(0.0).powf(36.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
+        let lobe3 = dot3f(refl, box3).max(0.0).powf(24.0 * (1.0 - r_eff) + 2.5 * r_eff) * (1.0 - 0.72 * r_eff);
+        let sky_lo = [0.10f32, 0.14, 0.19];
+        let sky_hi = [0.68f32, 0.79, 0.94];
+        let hor_c = [0.24f32, 0.28, 0.34];
+        let b1_c = [1.45f32, 1.44, 1.40];
+        let b2_c = [0.62f32, 0.72, 0.86];
+        let b3_c = [0.45f32, 0.52, 0.64];
+        let refl_scale = 1.0 - 0.78 * foam;
+        for c in 0..3 {
+            let env = sky_lo[c] * (1.0 - sky_t) + sky_hi[c] * sky_t + hor_c[c] * horizon * (1.0 - 0.5 * r_eff) + b1_c[c] * lobe1 + b2_c[c] * lobe2 + b3_c[c] * lobe3;
+            lin[c] += env * fresnel_vec[c] * refl_scale;
+        }
+    }
     let ndotl_fill = dot3f(n, l_fill).max(0.0);
     let ndotl_rim = dot3f(n, l_rim).max(0.0);
     let fill_c = [0.58f32, 0.65, 0.78];
     let rim_c = [0.75f32, 0.80, 0.90];
     for c in 0..3 {
-        let env = sky_lo[c] * (1.0 - sky_t) + sky_hi[c] * sky_t + hor_c[c] * horizon * (1.0 - 0.5 * r_eff) + b1_c[c] * lobe1 + b2_c[c] * lobe2 + b3_c[c] * lobe3;
-        lin[c] += env * fresnel_vec[c] * refl_scale;
         lin[c] += foam * foam_lin[c] * std::f32::consts::FRAC_1_PI * (fill_c[c] * ndotl_fill + rim_c[c] * ndotl_rim);
     }
 
     let srgb = liq_agx_tonemap(lin, 1.15);
     let base_a = deep_alpha[3].clamp(0.05, 0.98);
-    let fresnel_a = base_a + (0.94 - base_a) * (fresnel * 0.85);
-    let alpha = (fresnel_a * (1.0 - foam) + 0.96 * foam).clamp(0.05, 0.98);
-    let spec_lum = ((0.2126 * spec_sum[0] + 0.7152 * spec_sum[1] + 0.0722 * spec_sum[2]) * 0.45).clamp(0.0, 0.45);
-    let out_a = (alpha + spec_lum * (1.0 - alpha)).clamp(0.05, 0.98);
+    let out_a = if back_face {
+        (base_a * 0.22 * (1.0 - metallic)).clamp(0.0, 0.35)
+    } else {
+        let graze_a = base_a.max(0.96);
+        let fresnel_a = base_a + (graze_a - base_a) * (fresnel * 0.85);
+        let alpha = (fresnel_a * (1.0 - foam) + 0.96 * foam).clamp(0.05, 0.98);
+        let spec_lum = ((0.2126 * spec_sum[0] + 0.7152 * spec_sum[1] + 0.0722 * spec_sum[2]) * 0.45).clamp(0.0, 0.45);
+        (alpha + spec_lum * (1.0 - alpha)).clamp(0.05, 0.98)
+    };
     Color32::from_rgba_unmultiplied(
         (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
         (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -3294,21 +3590,305 @@ pub fn append_liquid_cpu_tris(sc: &mut Scene<'_>, liquids: &[LiquidSurfaceSet], 
     if liquids.is_empty() {
         return;
     }
-    let mut ltris = project_liquids(liquids, cam);
-    if ltris.is_empty() {
+    let mut proj = project_liquids(liquids, cam);
+    if proj.tris.is_empty() {
         return;
     }
-    ltris.sort_by(|a, b| (b.d[0] + b.d[1] + b.d[2]).total_cmp(&(a.d[0] + a.d[1] + a.d[2])));
+    proj.tris.par_sort_unstable_by_key(|t| !((t.d[0] + t.d[1] + t.d[2]).max(0.0).to_bits()));
     let l_key = norm3f([dot(cam.r, sc.light) as f32, dot(cam.u, sc.light) as f32, dot(cam.f, sc.light) as f32]);
     let ortho = cam.ortho;
-    let shaded: Vec<Tri> = ltris
+    let mats = &proj.mats;
+    let shaded: Vec<Tri> = proj
+        .tris
         .par_iter()
         .map(|lt| {
-            let colors = [0, 1, 2].map(|k| shade_liquid_vertex_cpu(lt.cam_p[k], lt.cam_n[k], lt.shallow_foam[k], lt.deep_alpha, lt.foam_col, lt.optical, l_key, ortho));
+            let mat = &mats[(lt.mat_idx as usize).min(mats.len().saturating_sub(1))];
+            let colors = [0, 1, 2].map(|k| shade_liquid_vertex_cpu(lt.cam_p[k], lt.cam_n[k], lt.shallow_foam[k], lt.depth_cue[k], mat, l_key, ortho));
             Tri { p: lt.p, d: lt.d, colors, comp: u32::MAX, blend: true }
         })
         .collect();
     sc.tris.extend(shaded);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Project;
+    use crate::render::baseline::{fit_box, orbit_cam};
+    use crate::render::pt_scene::PtGeometry;
+    use crate::run::{CaseResult, empty_result};
+
+    fn synthetic_parity_case() -> CaseResult {
+        let mut res = empty_result(&Project::default(), 0);
+        res.case_name = "RenderParityTest".into();
+        res.size = 2.0;
+
+        // 1. MPM particle cloud (`Visual::Particles`), plus an empty cloud
+        res.visuals.push(Visual::Particles {
+            comp: 10,
+            cloud: 0,
+            radius: 0.015,
+            color: [214, 182, 122],
+            name: "mpm_sand".into(),
+        });
+        res.visuals.push(Visual::Particles {
+            comp: 11,
+            cloud: 1,
+            radius: 0.01,
+            color: [235, 242, 250],
+            name: "mpm_empty".into(),
+        });
+
+        // 2. VBD cloth surface (`NodeSrc::Mp(0)`, empty `tri_elem`, `scalar: true` displacement in p[3])
+        res.visuals.push(Visual::Mesh {
+            comp: 20,
+            src: NodeSrc::Mp(0),
+            nodes: Arc::new(vec![0, 1, 2, 3]),
+            tris: Arc::new(vec![[0, 1, 2], [0, 2, 3]]),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(vec![]),
+            color: [160, 190, 220],
+            name: "vbd_cloth".into(),
+            stress: None,
+            scalar: true,
+            efield: None,
+            line_radius: 0.0,
+        });
+
+        // 3. VBD cable rod / routed spatial tendon (`NodeSrc::Mp(1)`, empty `tris`, empty `tri_elem`,
+        //    non-empty `lines` with `line_radius > 0.0`, `scalar: true` tension in p[3])
+        res.visuals.push(Visual::Mesh {
+            comp: 21,
+            src: NodeSrc::Mp(1),
+            nodes: Arc::new(vec![0, 1, 2]),
+            tris: Arc::new(vec![]),
+            tri_elem: Arc::new(vec![]),
+            lines: Arc::new(vec![[0, 1], [1, 2]]),
+            color: [230, 130, 60],
+            name: "spatial_tendon_cable".into(),
+            stress: None,
+            scalar: true,
+            efield: None,
+            line_radius: 0.015,
+        });
+
+        // 4. Markers (`'s'` contact sensor, `'c'` hydroelastic contact, `'p'` tendon pinhole)
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.2, 0.2, 0.3] },
+            comp: 30,
+            name: "contact_sensor".into(),
+            kind: 's',
+        });
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.5, 0.2, 0.3] },
+            comp: 31,
+            name: "hydroelastic_patch".into(),
+            kind: 'c',
+        });
+        res.visuals.push(Visual::Marker {
+            at: Anchor { body: -1, local: [0.8, 0.2, 0.3] },
+            comp: 32,
+            name: "tendon_pinhole".into(),
+            kind: 'p',
+        });
+
+        // 5. Mimic / coupler link (`Visual::Link`)
+        res.visuals.push(Visual::Link {
+            a: Anchor { body: -1, local: [0.0, -0.5, 0.0] },
+            b: Anchor { body: -1, local: [0.6, -0.5, 0.2] },
+            style: LinkStyle::Rod,
+            comp: 40,
+            l0: 0.0,
+            r: 0.0,
+        });
+
+        let snap0 = Snapshot {
+            t: 0.0,
+            mp: vec![
+                vec![
+                    [0.0, 0.0, 0.5, 0.0],
+                    [0.5, 0.0, 0.5, 0.0],
+                    [0.5, 0.5, 0.5, 0.0],
+                    [0.0, 0.5, 0.5, 0.0],
+                ],
+                vec![
+                    [0.0, 0.0, 0.0, 10.0],
+                    [0.5, 0.0, 0.2, 10.0],
+                    [1.0, 0.0, 0.0, 10.0],
+                ],
+            ],
+            particles: vec![
+                vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1], [-0.35, -0.1, 0.15]],
+                vec![],
+            ],
+            contacts: vec![[0.5, 0.2, 0.3, 0.0, 0.0, 42.0]],
+            ..Default::default()
+        };
+        let snap1 = Snapshot {
+            t: 0.1,
+            mp: vec![
+                vec![
+                    [0.0, 0.0, 0.5, 0.0],
+                    [0.5, 0.0, 0.45, 0.05],
+                    [0.5, 0.5, 0.4, 0.10],
+                    [0.0, 0.5, 0.48, 0.02],
+                ],
+                vec![
+                    [0.0, 0.0, 0.0, 15.0],
+                    [0.5, 0.0, 0.25, 45.0],
+                    [1.0, 0.0, 0.0, 80.0],
+                ],
+            ],
+            particles: vec![
+                vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08], [-0.35, -0.1, 0.12]],
+                vec![],
+            ],
+            contacts: vec![[0.5, 0.2, 0.3, 12.0, -4.0, 85.0]],
+            ..Default::default()
+        };
+        res.frames = vec![snap0, snap1];
+        res
+    }
+
+    #[test]
+    fn scene_extract_parity_vbd_tendon_mpm_markers_contacts() {
+        let res = synthetic_parity_case();
+        let ref_snap = &res.frames[0];
+        let snap = &res.frames[1];
+
+        let (lo, hi) = bbox(&res.visuals, snap);
+        assert!(lo.iter().chain(&hi).all(|v| v.is_finite()));
+        // Must include NodeSrc::Mp cloth/cable vertices and MPM particles with radius
+        assert!(lo[0] <= -0.415 + 1e-6);
+        assert!(hi[0] >= 1.015 - 1e-6);
+        assert!(hi[2] >= 0.5 - 1e-6);
+
+        let (target, dist) = fit_box(lo, hi);
+        let cam = orbit_cam(-0.9, 0.45, dist * 0.62, target, 640, 480);
+        let cache = SceneCache::default();
+
+        // Scalar coloring on NodeSrc::Mp with scalar=true even when has_t (thermal) is false
+        let mut opts = SceneOpts::new(ref_snap);
+        opts.field = Field::Scalar;
+        opts.target = target;
+
+        for lod in [false, true] {
+            let mut sc = RenderScene::extract(&res.visuals, snap, &opts, &cam, lod, &cache);
+            assert!(sc.legend.is_some(), "scalar legend should be populated for NodeSrc::Mp scalar=true");
+
+            // Cloth triangles (comp 20): 2 triangles, finite unit normals, colormapped values
+            let cloth_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 20).collect();
+            assert_eq!(cloth_tris.len(), 2);
+            for t in &cloth_tris {
+                assert!(t.val.iter().all(|v| v.is_finite()), "cloth scalar values must be finite");
+                for n in &t.n {
+                    let l = dot(*n, *n).sqrt();
+                    assert!((l - 1.0).abs() < 1e-6, "cloth normal must be unit length, got {l}");
+                }
+            }
+
+            // Routed cable/tendon 3D tubes (comp 21): 2 segments * 10 sides * 2 tris = 40 tris
+            let tube_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 21).collect();
+            assert_eq!(tube_tris.len(), 40, "1D cable with line_radius > 0 must emit 3D tube tris (lod={lod})");
+            for t in &tube_tris {
+                assert!(t.val.iter().all(|v| v.is_finite()), "tube scalar values must be finite");
+                for n in &t.n {
+                    let l = dot(*n, *n).sqrt();
+                    assert!((l - 1.0).abs() < 1e-6, "tube normal must be unit length, got {l}");
+                }
+            }
+
+            // MPM particles (comp 10): 3 analytic spheres; empty cloud (comp 11): 0 spheres
+            assert_eq!(sc.spheres.iter().filter(|s| s.comp == 10).count(), 3);
+            assert_eq!(sc.spheres.iter().filter(|s| s.comp == 11).count(), 0);
+
+            // Distinct marker shapes & colors for 's' (cube: 12 tris), 'c' (octahedron: 8 tris), 'p' (sphere)
+            let s_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 30).collect();
+            let c_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 31).collect();
+            let p_sphs: Vec<&WorldSphere> = sc.spheres.iter().filter(|s| s.comp == 32).collect();
+            assert_eq!(s_tris.len(), 12);
+            assert_eq!(c_tris.len(), 8);
+            assert_eq!(p_sphs.len(), 1);
+            assert_ne!(s_tris[0].col[0], c_tris[0].col[0]);
+            assert_ne!(c_tris[0].col[0], p_sphs[0].colors[0]);
+            assert_ne!(s_tris[0].col[0], p_sphs[0].colors[0]);
+
+            // Contact arrows appended cleanly
+            let segs_before = sc.segs.len();
+            sc.append_contacts(&snap.contacts, 0.25);
+            assert!(sc.segs.len() > segs_before);
+
+            // Path tracer geometry conversion succeeds with all primitive categories populated
+            if !lod {
+                let pt = PtGeometry::from_render_scene(&sc, &cam);
+                assert!(!pt.tris.is_empty());
+                assert!(pt.spheres.len() >= 4);
+                assert!(!pt.capsules.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn scene_extract_preserves_thermal_mp_and_handles_large_particles() {
+        let mut visuals = vec![
+            Visual::Mesh {
+                comp: 1,
+                src: NodeSrc::Mp(0),
+                nodes: Arc::new(vec![0, 1, 2]),
+                tris: Arc::new(vec![[0, 1, 2]]),
+                tri_elem: Arc::new(vec![0]),
+                lines: Arc::new(vec![]),
+                color: [170, 170, 200],
+                name: "thermal_solid".into(),
+                stress: None,
+                scalar: false,
+                efield: None,
+                line_radius: 0.0,
+            },
+            Visual::Particles {
+                comp: 2,
+                cloud: 0,
+                radius: 0.005,
+                color: [85, 165, 215],
+                name: "mpm_large".into(),
+            },
+        ];
+        let large_pts: Vec<[f32; 3]> = (0..12_000)
+            .map(|i| [(i % 100) as f32 * 0.01, ((i / 100) % 100) as f32 * 0.01, (i / 10_000) as f32 * 0.01])
+            .collect();
+        let snap = Snapshot {
+            t: 0.0,
+            mp: vec![vec![
+                [0.0, 0.0, 0.0, 300.0],
+                [1.0, 0.0, 0.0, 350.0],
+                [0.0, 1.0, 0.0, 400.0],
+            ]],
+            particles: vec![large_pts],
+            ..Default::default()
+        };
+        let (lo, hi) = bbox(&visuals, &snap);
+        let (target, dist) = fit_box(lo, hi);
+        let cam = orbit_cam(-0.9, 0.45, dist * 0.62, target, 320, 240);
+        let mut opts = SceneOpts::new(&snap);
+        opts.field = Field::Temperature;
+        opts.t_range = (300.0, 400.0);
+        opts.target = target;
+        let sc = RenderScene::extract(&visuals, &snap, &opts, &cam, false, &SceneCache::default());
+        assert_eq!(sc.legend, Some(("T [K]", 300.0, 400.0)));
+        assert_eq!(sc.spheres.iter().filter(|s| s.comp == 2).count(), 12_000);
+        let thermal_tri = sc.tris.iter().find(|t| t.comp == 1).expect("thermal triangle");
+        assert!(thermal_tri.val.iter().all(|v| v.is_finite()));
+        // Also ensure empty particle list does not panic
+        visuals.push(Visual::Particles {
+            comp: 3,
+            cloud: 99,
+            radius: 0.01,
+            color: [200, 200, 200],
+            name: "missing_cloud".into(),
+        });
+        let sc2 = RenderScene::extract(&visuals, &snap, &opts, &cam, true, &SceneCache::default());
+        assert_eq!(sc2.spheres.iter().filter(|s| s.comp == 3).count(), 0);
+    }
 }
 
 

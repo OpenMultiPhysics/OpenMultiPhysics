@@ -67,6 +67,7 @@ struct Surf {
     mat: Mat,
     cmap: bool,
     unlit: bool,
+    no_shadow: bool,
     val: f32,           // interpolated field value of a colormapped triangle (0 otherwise)
     mat_id: u32,
 }
@@ -226,6 +227,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
     var mat_id = 0u;
     s.cmap = false;
     s.unlit = false;
+    s.no_shadow = false;
     s.val = 0.0;
     var ti: TexIn;
     var has_tex = false;
@@ -263,6 +265,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         mat_id = pmeta & 0xffffu;
         s.cmap = ((pmeta >> 16u) & 1u) != 0u;
         s.unlit = ((pmeta >> 17u) & 1u) != 0u;
+        s.no_shadow = ((pmeta >> 21u) & 1u) != 0u;
         let c0 = unpack_rgba(pk.x);
         var rgb = srgb_to_linear(c0.xyz);
         var alpha = c0.w;

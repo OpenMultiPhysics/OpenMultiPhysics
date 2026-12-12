@@ -200,7 +200,7 @@ fn plane_geom(h: f64, white_rgba: [u8; 4], val: Option<&dyn Fn(f64) -> f32>) -> 
     let c = [[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]];
     let vv = |p: [f64; 3]| val.map_or(f32::NAN, |f| f(p[0]));
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [white_rgba; 3], val: idx.map(|i| vv(c[i])), mat: 0, unlit: false });
+        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [white_rgba; 3], val: idx.map(|i| vv(c[i])), mat: 0, unlit: false, no_shadow: false });
     }
     g
 }
@@ -228,7 +228,7 @@ fn octasphere(level: u32, q: [f64; 4]) -> PtGeometry {
     let mut g = PtGeometry::default();
     for t in tris {
         let v = t.map(rot);
-        g.tris.push(PtTri { v, n: v.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v, n: v.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
     g
 }
@@ -382,7 +382,7 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
             let o = rng.unit();
             *p = [c[0] + s * o[0], c[1] + s * o[1], c[2] + s * o[2]];
         }
-        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
     for _ in 0..ns {
         let c = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
@@ -755,7 +755,7 @@ fn demo_scene(w: u32, h: u32, diffuse: bool) -> (PtGeometry, PtLighting, PtCamer
     let gs = 6.0;
     let gc = [[-gs, -gs, 0.0], [gs, -gs, 0.0], [gs, gs, 0.0], [-gs, gs, 0.0]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| gc[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [rgba([170, 170, 165]); 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v: idx.map(|i| gc[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [rgba([170, 170, 165]); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
     let sph = |g: &mut PtGeometry, c: [f64; 3], r: f64, col: [u8; 3], m: PtMaterial| {
         let mat = g.add_material(if diffuse { PtMaterial::LAMBERT } else { m });
@@ -1810,7 +1810,7 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             let m = g.add_material(PtMaterial { tex: [0, NONE, NONE, NONE], uv_mode, uv_scale, ..PtMaterial::LAMBERT });
             for idx in [[0usize, 1, 2], [0, 2, 3]] {
                 let v = idx.map(|i| corners[i]);
-                g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: m, unlit: false });
+                g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: m, unlit: false, no_shadow: false });
                 g.tri_tex.push(Some(TexCorners { obj: v.map(|p| p.map(|c| c as f32)), uv: has_uv.then(|| v.map(uv_of)) }));
             }
             let sc = pt.prepare(&g, &light, BuildQuality::Fast)?;

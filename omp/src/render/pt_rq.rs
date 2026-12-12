@@ -258,7 +258,7 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
             let o = rng.unit();
             *p = [c[0] + s * o[0], c[1] + s * o[1], c[2] + s * o[2]];
         }
-        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
     for _ in 0..ns {
         let c = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
@@ -414,7 +414,7 @@ fn camera_for(g: &PtGeometry, eye: [f64; 3], target: [f64; 3], w: u32, h: u32) -
 fn ground(g: &mut PtGeometry, half: f64, rgb: [u8; 3]) {
     let c = [[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[rgb[0], rgb[1], rgb[2], 255]; 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[rgb[0], rgb[1], rgb[2], 255]; 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
 }
 
@@ -465,12 +465,12 @@ fn scene_mesh(w: u32, h: u32) -> (PtGeometry, PtLighting, PtCamera) {
     }
     for t in tris {
         let v = t.map(|p| [p[0], p[1], p[2] + 1.0]);
-        g.tris.push(PtTri { v, n: t.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: v.map(|p| (0.5 * p[2]) as f32), mat: 0, unlit: false });
+        g.tris.push(PtTri { v, n: t.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: v.map(|p| (0.5 * p[2]) as f32), mat: 0, unlit: false, no_shadow: false });
     }
     // translucent square above the sphere
     let c = [[-1.4, -1.4, 2.6], [1.4, -1.4, 2.6], [1.4, 1.4, 2.6], [-1.4, 1.4, 2.6]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[230, 120, 60, 110]; 3], val: [f32::NAN; 3], mat: 0, unlit: false });
+        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[230, 120, 60, 110]; 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
     }
     g.capsules.push(PtCapsule { a: [-3.0, 1.8, 0.2], b: [3.0, 1.2, 0.2], r: 0.2, rgba: [70, 120, 210, 255], mat: 0 });
     g.spheres.push(PtSphere { c: [2.4, -1.2, 0.5], r: 0.5, q: [1.0, 0.0, 0.0, 0.0], rgba: [[240, 200, 80, 255]; 2], mat: 0 });

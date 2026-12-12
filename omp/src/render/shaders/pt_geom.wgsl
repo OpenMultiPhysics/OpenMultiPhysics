@@ -320,9 +320,13 @@ fn intersect_bvh(o: vec3<f32>, d: vec3<f32>) -> Hit {
 
 // ---------------------------------------------------------------------------------------------------- translucent shadows
 
-// Opacity of triangle i0 (index of the original triangle) at barycentrics b: the corner alphas of the vertex colors, as fetch_surface.
+// Shadow opacity of triangle i0 (index of the original triangle) at barycentrics b: 0 when the
+// no-shadow bit (bit 21, result slice planes) is set, else the corner alphas of the vertex colors.
 fn tri_alpha(i0: u32, b: vec3<f32>) -> f32 {
     let pk = vattr[4u * i0 + 3u];
+    if (((pk.w >> 21u) & 1u) != 0u) {
+        return 0.0;
+    }
     return dot(b, vec3<f32>(f32(pk.x >> 24u), f32(pk.y >> 24u), f32(pk.z >> 24u))) / 255.0;
 }
 
@@ -346,6 +350,9 @@ fn capsule_alpha(b: u32) -> f32 {
 // with probability 1 - alpha, so the two agree on average). The draw is a hash of the ray and the primitive: it does not depend on the
 // pixel, sample or tile, and independent hits multiply their transmittances. alpha >= 1 always blocks.
 fn shadow_blocks(o: vec3<f32>, d: vec3<f32>, alpha: f32, key: u32) -> bool {
+    if (alpha <= 0.0) {
+        return false;
+    }
     if (alpha >= 0.9999) {
         return true;
     }

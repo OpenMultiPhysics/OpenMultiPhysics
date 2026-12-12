@@ -1003,7 +1003,8 @@ pub fn render_still(src: &StillSource, req: &StillRequest) -> Result<Still, Stri
 /// The bounds of the scene of frame `frame` as the fit camera sees them: the visuals, the CFD boxes and the 3D magnetics domains.
 fn fit_bounds(src: &StillSource, req: &StillRequest, frame: usize, snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
     let mag = mag_view(src, req, frame, result_field(src));
-    let boxes = cfd_boxes(src, snap.t);
+    let expand_2d = req.preset != Preset::Raster && req.volume.liquid.unwrap_or(true);
+    let boxes = cfd_boxes(src, snap.t, expand_2d);
     let box_bounds = boxes.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, b| {
         Some(match acc {
             None => (b.2, b.3),
@@ -1042,7 +1043,8 @@ pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &St
         CameraSpec::Baseline(v) => return Err(format!("baseline camera {v} does not exist (0 or 1)")),
         spec => {
             // the CFD boxes of the frame join the bounds (flow-only results have no other visuals)
-            let boxes = cfd_boxes(src, snap.t);
+            let expand_2d = req.preset != Preset::Raster && req.volume.liquid.unwrap_or(true);
+            let boxes = cfd_boxes(src, snap.t, expand_2d);
             let (lo, hi) = fit_bounds(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
             let (target, dist) = baseline::fit_box(lo, hi);
             let cam = match spec {
@@ -1077,7 +1079,9 @@ pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &St
 }
 
 /// The CFD domains of `src` with a 3D box at time `t`: (domain, frame, lower corner, upper corner).
-fn cfd_boxes(src: &StillSource, t: f64) -> Vec<(usize, usize, [f64; 3], [f64; 3])> {
+/// When `expand_2d_liquid` is true, 2D free-surface / SPH domains expand along their plane normal to match
+/// the extruded glass-tank slab thickness ([`volume::liquid_slab_thickness`]).
+fn cfd_boxes(src: &StillSource, t: f64, expand_2d_liquid: bool) -> Vec<(usize, usize, [f64; 3], [f64; 3])> {
     let Some(c) = &src.cfd else { return vec![] };
     c.domains
         .iter()
@@ -1085,7 +1089,17 @@ fn cfd_boxes(src: &StillSource, t: f64) -> Vec<(usize, usize, [f64; 3], [f64; 3]
         .filter(|(_, d)| !d.frames.is_empty())
         .filter_map(|(i, d)| {
             let fi = volume::cfd_frame_at(d, t);
-            volume::cfd_box(d, fi).map(|(lo, hi)| (i, fi, lo, hi))
+            volume::cfd_box(d, fi).map(|(mut lo, mut hi)| {
+                let is_liq = d.free_surface || d.is_sph || d.part_sets.iter().any(|p| p.is_liquid);
+                if expand_2d_liquid && !d.dim3 && is_liq {
+                    let thick = volume::liquid_slab_thickness(d);
+                    let ax = d.axes[2];
+                    let center_n = lo[ax] + d.plane_at;
+                    lo[ax] = center_n - 0.5 * thick;
+                    hi[ax] = center_n + 0.5 * thick;
+                }
+                (i, fi, lo, hi)
+            })
         })
         .collect()
 }
@@ -1173,15 +1187,20 @@ fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(us
             if !d.free_surface && !has_sph_parts {
                 continue;
             }
-            let m: LiquidMesh = if with_volume(b.0, b.1)
-                && let Some(phi) = volume::cfd_fill_fraction(d, b.1)
-            {
-                let speed = volume::cfd_volume(d, b.1, &CfdQuantity::Speed).ok();
-                volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, speed.as_ref(), d.liquid_style)
+            let m: LiquidMesh = if !d.dim3 {
+                let Some((phi, speed)) = volume::build_2d_liquid_grids(d, b.1, 96) else {
+                    continue;
+                };
+                volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, Some(&speed), d.liquid_style)
             } else if has_sph_parts
                 && let Some((phi, speed)) = volume::sph_color_field(d, b.1, 96)
             {
                 volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, Some(&speed), d.liquid_style)
+            } else if with_volume(b.0, b.1)
+                && let Some(phi) = volume::cfd_fill_fraction(d, b.1)
+            {
+                let speed = volume::cfd_volume(d, b.1, &CfdQuantity::Speed).ok();
+                volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, speed.as_ref(), d.liquid_style)
             } else {
                 continue;
             };

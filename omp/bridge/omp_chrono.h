@@ -630,6 +630,7 @@ int omp_sensor_get_radar(OmpSys* s, int sid, float* targets_out, int max_targets
 int omp_sensor_get_imu(OmpSys* s, int sid, double out[4]);
 int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]);
 int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]);
+int omp_contact_wrenches_batch(OmpSys* s, int count, const int* bodies, const int* counterpart_bodies, double* out_9n);
 
 // Chrono::FMI (ChExternalFmu model-exchange FMU 2.0 / 3.0 import)
 int omp_fmi_available(void);

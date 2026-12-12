@@ -1177,6 +1177,18 @@ impl GainScheduledPid {
         u
     }
 
+    /// Resets dynamic gains and integrator back to initial state (`t = 0`).
+    pub fn reset(&mut self) {
+        self.integ = 0.0;
+        self.y_prev = None;
+        self.e_prev = 0.0;
+        self.dyf = 0.0;
+        self.last_u = self.bias.clamp(self.u_min, self.u_max);
+        self.last_kp = self.kp_pts.first().copied().unwrap_or(1.0);
+        self.last_ki = self.ki_pts.first().copied().unwrap_or(0.0);
+        self.last_kd = self.kd_pts.first().copied().unwrap_or(0.0);
+    }
+
     pub fn last_gains(&self) -> (f64, f64, f64) {
         (self.last_kp, self.last_ki, self.last_kd)
     }
@@ -1666,8 +1678,17 @@ struct StateSpaceState {
     b: Vec<Vec<f64>>,
     c: Vec<Vec<f64>>,
     d: Vec<Vec<f64>>,
+    x0: Vec<f64>,
     x: Vec<f64>,
     u_prev: Vec<f64>,
+    u_now: Vec<f64>,
+    u_mid: Vec<f64>,
+    k1: Vec<f64>,
+    k2: Vec<f64>,
+    k3: Vec<f64>,
+    k4: Vec<f64>,
+    x_tmp: Vec<f64>,
+    y_buf: Vec<f64>,
     trapezoidal: bool,
     initialized: bool,
 }
@@ -1682,9 +1703,8 @@ impl StateSpaceState {
     fn ny(&self) -> usize {
         self.c.len().max(self.d.len())
     }
-    fn deriv(&self, x: &[f64], u: &[f64]) -> Vec<f64> {
+    fn deriv_into(&self, x: &[f64], u: &[f64], dx: &mut [f64]) {
         let nx = self.nx();
-        let mut dx = vec![0.0; nx];
         for i in 0..nx {
             let mut s = 0.0;
             if let Some(row) = self.a.get(i) {
@@ -1699,11 +1719,10 @@ impl StateSpaceState {
             }
             dx[i] = s;
         }
-        dx
     }
-    fn eval_y(&self, u: &[f64]) -> Vec<f64> {
+    fn eval_y_into(&mut self) {
         let ny = self.ny();
-        let mut y = vec![0.0; ny];
+        self.y_buf.resize(ny, 0.0);
         for i in 0..ny {
             let mut s = 0.0;
             if let Some(row) = self.c.get(i) {
@@ -1713,25 +1732,33 @@ impl StateSpaceState {
             }
             if let Some(row) = self.d.get(i) {
                 for (j, &dij) in row.iter().enumerate() {
-                    s += dij * u.get(j).copied().unwrap_or(0.0);
+                    s += dij * self.u_now.get(j).copied().unwrap_or(0.0);
                 }
             }
-            y[i] = s;
+            self.y_buf[i] = s;
         }
-        y
     }
-    fn step(&mut self, u: &[f64], dt: f64) -> Vec<f64> {
+    fn reset(&mut self) {
+        self.x.copy_from_slice(&self.x0);
+        self.u_prev.clear();
+        self.initialized = false;
+    }
+    fn step_into(&mut self, u: &[f64], dt: f64) -> &[f64] {
         let nu = self.nu();
-        let u_now: Vec<f64> = (0..nu).map(|j| u.get(j).copied().unwrap_or(0.0)).collect();
+        self.u_now.resize(nu, 0.0);
+        for j in 0..nu {
+            self.u_now[j] = u.get(j).copied().unwrap_or(0.0);
+        }
         if !self.initialized {
             self.initialized = true;
-            self.u_prev = u_now.clone();
-            return self.eval_y(&u_now);
+            self.u_prev.clone_from(&self.u_now);
+            self.eval_y_into();
+            return &self.y_buf;
         }
         if dt > 0.0 && !self.x.is_empty() {
+            let nx = self.nx();
             if self.trapezoidal {
                 // (I - dt/2 * A) x_{k+1} = (I + dt/2 * A) x_k + dt/2 * B (u_k + u_{k+1})
-                let nx = self.nx();
                 let half = 0.5 * dt;
                 let mut lhs = vec![vec![0.0; nx]; nx];
                 let mut rhs = vec![0.0; nx];
@@ -1745,7 +1772,7 @@ impl StateSpaceState {
                     if let Some(brow) = self.b.get(i) {
                         for (j, &bij) in brow.iter().enumerate() {
                             let u0 = self.u_prev.get(j).copied().unwrap_or(0.0);
-                            let u1 = u_now.get(j).copied().unwrap_or(0.0);
+                            let u1 = self.u_now.get(j).copied().unwrap_or(0.0);
                             r += half * bij * (u0 + u1);
                         }
                     }
@@ -1756,22 +1783,60 @@ impl StateSpaceState {
                 }
             } else {
                 // RK4 with linear interpolation of u over [t_k, t_{k+1}]
-                let nx = self.nx();
-                let u_mid: Vec<f64> = (0..nu).map(|j| 0.5 * (self.u_prev.get(j).copied().unwrap_or(0.0) + u_now[j])).collect();
-                let k1 = self.deriv(&self.x, &self.u_prev);
-                let x2: Vec<f64> = (0..nx).map(|i| self.x[i] + 0.5 * dt * k1[i]).collect();
-                let k2 = self.deriv(&x2, &u_mid);
-                let x3: Vec<f64> = (0..nx).map(|i| self.x[i] + 0.5 * dt * k2[i]).collect();
-                let k3 = self.deriv(&x3, &u_mid);
-                let x4: Vec<f64> = (0..nx).map(|i| self.x[i] + dt * k3[i]).collect();
-                let k4 = self.deriv(&x4, &u_now);
+                self.u_mid.resize(nu, 0.0);
+                self.k1.resize(nx, 0.0);
+                self.k2.resize(nx, 0.0);
+                self.k3.resize(nx, 0.0);
+                self.k4.resize(nx, 0.0);
+                self.x_tmp.resize(nx, 0.0);
+                for j in 0..nu {
+                    self.u_mid[j] = 0.5 * (self.u_prev.get(j).copied().unwrap_or(0.0) + self.u_now[j]);
+                }
+                Self::deriv_into_parts(&self.a, &self.b, &self.x, &self.u_prev, &mut self.k1);
                 for i in 0..nx {
-                    self.x[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+                    self.x_tmp[i] = self.x[i] + 0.5 * dt * self.k1[i];
+                }
+                Self::deriv_into_parts(&self.a, &self.b, &self.x_tmp, &self.u_mid, &mut self.k2);
+                for i in 0..nx {
+                    self.x_tmp[i] = self.x[i] + 0.5 * dt * self.k2[i];
+                }
+                Self::deriv_into_parts(&self.a, &self.b, &self.x_tmp, &self.u_mid, &mut self.k3);
+                for i in 0..nx {
+                    self.x_tmp[i] = self.x[i] + dt * self.k3[i];
+                }
+                Self::deriv_into_parts(&self.a, &self.b, &self.x_tmp, &self.u_now, &mut self.k4);
+                let h6 = dt / 6.0;
+                for i in 0..nx {
+                    self.x[i] += h6 * (self.k1[i] + 2.0 * self.k2[i] + 2.0 * self.k3[i] + self.k4[i]);
                 }
             }
         }
-        self.u_prev = u_now.clone();
-        self.eval_y(&u_now)
+        self.u_prev.clone_from(&self.u_now);
+        self.eval_y_into();
+        &self.y_buf
+    }
+
+    fn deriv_into_parts(
+        a: &[Vec<f64>],
+        b: &[Vec<f64>],
+        x: &[f64],
+        u: &[f64],
+        dx: &mut [f64],
+    ) {
+        for (i, dxi) in dx.iter_mut().enumerate() {
+            let mut s = 0.0;
+            if let Some(row) = a.get(i) {
+                for (j, &aij) in row.iter().enumerate() {
+                    s += aij * x.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            if let Some(row) = b.get(i) {
+                for (j, &bij) in row.iter().enumerate() {
+                    s += bij * u.get(j).copied().unwrap_or(0.0);
+                }
+            }
+            *dxi = s;
+        }
     }
 }
 
@@ -1829,6 +1894,7 @@ struct PllState {
     v_min: f64,
     w_min: f64,
     w_max: f64,
+    theta0: f64,
     theta: f64,
     omega: f64,
     integ: f64,
@@ -1838,6 +1904,15 @@ struct PllState {
 }
 
 impl PllState {
+    fn reset(&mut self) {
+        self.theta = self.theta0;
+        self.omega = self.w_nom;
+        self.integ = 0.0;
+        self.vd = 0.0;
+        self.vq = 0.0;
+        self.initialized = false;
+    }
+
     fn step(&mut self, va: f64, vb: f64, vc: f64, dt: f64) -> [f64; 5] {
         // Advance VCO phase across [t_{k-1}, t_k] so theta and (va, vb, vc) align at instant t_k.
         if self.initialized && dt > 0.0 {
@@ -1876,15 +1951,32 @@ struct OnnxPolicyBlock {
     delay_steps: usize,
     delay_buf: VecDeque<Vec<f64>>,
     held_out: Vec<f64>,
+    raw_buf: Vec<f64>,
+    act_buf: Vec<f64>,
     next_eval_t: f64,
+    last_eval_t: Option<f64>,
     initialized: bool,
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl OnnxPolicyBlock {
-    fn step(&mut self, t: f64, u: &[f64]) -> Vec<f64> {
+    fn reset(&mut self) {
+        for slot in self.delay_buf.iter_mut() {
+            slot.fill(0.0);
+        }
+        self.held_out.fill(0.0);
+        self.next_eval_t = 0.0;
+        self.last_eval_t = None;
+        self.initialized = false;
+        if let Ok(mut g) = self.error.lock() {
+            *g = None;
+        }
+    }
+
+    fn step_into(&mut self, t: f64, u: &[f64], out: &mut [f64]) {
         if self.error.lock().ok().is_some_and(|g| g.is_some()) {
-            return self.held_out.clone();
+            out[..self.n_out].copy_from_slice(&self.held_out[..self.n_out]);
+            return;
         }
         let due = if !self.initialized {
             self.initialized = true;
@@ -1903,37 +1995,49 @@ impl OnnxPolicyBlock {
         };
 
         if due {
-            match self.session.eval(u) {
-                Ok(raw) => {
-                    if raw.len() < self.n_out {
+            // When rate == 0 (dt_policy <= 0), deduplicate same-timestamp invocations (e.g.
+            // sample(0.0) followed by step(0.0)) so delay_steps = d preserves exact d-tick delay.
+            let advance_delay =
+                self.dt_policy > 0.0 || self.last_eval_t.is_none_or(|lt| t > lt + 1e-15);
+            match self.session.eval_into(u, &mut self.raw_buf) {
+                Ok(()) => {
+                    if self.raw_buf.len() < self.n_out {
                         if let Ok(mut g) = self.error.lock() {
                             *g = Some(format!(
                                 "policy returned {} output(s), expected at least {}",
-                                raw.len(),
+                                self.raw_buf.len(),
                                 self.n_out
                             ));
                         }
-                        return self.held_out.clone();
+                        out[..self.n_out].copy_from_slice(&self.held_out[..self.n_out]);
+                        return;
                     }
-                    let mut act = Vec::with_capacity(self.n_out);
-                    for &a in raw.iter().take(self.n_out) {
+                    self.act_buf.clear();
+                    for &a in self.raw_buf.iter().take(self.n_out) {
                         let scaled = a * self.action_scale;
                         if !scaled.is_finite() {
                             if let Ok(mut g) = self.error.lock() {
                                 *g = Some("policy produced non-finite scaled action".to_string());
                             }
-                            return self.held_out.clone();
+                            out[..self.n_out].copy_from_slice(&self.held_out[..self.n_out]);
+                            return;
                         }
-                        act.push(scaled.clamp(self.action_min, self.action_max));
+                        self.act_buf.push(scaled.clamp(self.action_min, self.action_max));
                     }
                     if self.delay_steps == 0 {
-                        self.held_out = act;
-                    } else {
-                        self.delay_buf.push_back(act);
-                        if let Some(delayed) = self.delay_buf.pop_front() {
-                            self.held_out = delayed;
+                        self.held_out.copy_from_slice(&self.act_buf);
+                    } else if advance_delay {
+                        if let Some(mut oldest) = self.delay_buf.pop_front() {
+                            std::mem::swap(&mut self.held_out, &mut oldest);
+                            oldest.copy_from_slice(&self.act_buf);
+                            self.delay_buf.push_back(oldest);
                         }
+                    } else if self.last_eval_t.is_some_and(|lt| (t - lt).abs() <= 1e-15)
+                        && let Some(back) = self.delay_buf.back_mut()
+                    {
+                        back.copy_from_slice(&self.act_buf);
                     }
+                    self.last_eval_t = Some(t);
                 }
                 Err(e) => {
                     if let Ok(mut g) = self.error.lock() {
@@ -1942,7 +2046,7 @@ impl OnnxPolicyBlock {
                 }
             }
         }
-        self.held_out.clone()
+        out[..self.n_out].copy_from_slice(&self.held_out[..self.n_out]);
     }
 
     fn take_error(&self) -> Option<String> {
@@ -1993,25 +2097,35 @@ struct RoboticsIkBlock {
     chain: crate::robotics::SerialChain,
     cfg: crate::robotics::IkConfig,
     rotvec_mode: bool,
+    q0: Vec<f64>,
     q_state: Vec<f64>,
     q_nom: Vec<f64>,
-    q_meas: Vec<String>,
+    q_sensor_idx: Vec<Option<usize>>,
     default_pos: [f64; 3],
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl RoboticsIkBlock {
-    fn step(
+    fn reset(&mut self) {
+        self.q_state.copy_from_slice(&self.q0);
+        if let Ok(mut g) = self.error.lock() {
+            *g = None;
+        }
+    }
+
+    fn step_into(
         &mut self,
-        in_vals: &BTreeMap<String, f64>,
-        sensor_reads: &BTreeMap<String, f64>,
-    ) -> (Vec<f64>, f64, f64) {
+        in_vals: &[f64; 6],
+        in_present: &[bool; 6],
+        sensor_vals: &[Option<f64>],
+    ) -> (&[f64], f64, f64) {
         let n = self.chain.n_dof();
         if self.error.lock().ok().is_some_and(|g| g.is_some()) {
-            return (self.q_state.clone(), 0.0, 0.0);
+            return (&self.q_state[..n], 0.0, 0.0);
         }
-        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
-            if let Some(&v) = sensor_reads.get(spec.as_str())
+        for (i, si_opt) in self.q_sensor_idx.iter().enumerate().take(n) {
+            if let Some(si) = *si_opt
+                && let Some(v) = sensor_vals[si]
                 && v.is_finite()
             {
                 let j = &self.chain.joints[i];
@@ -2019,15 +2133,15 @@ impl RoboticsIkBlock {
             }
         }
         let target_pos = [
-            in_vals.get("tx").copied().unwrap_or(self.default_pos[0]),
-            in_vals.get("ty").copied().unwrap_or(self.default_pos[1]),
-            in_vals.get("tz").copied().unwrap_or(self.default_pos[2]),
+            if in_present[0] { in_vals[0] } else { self.default_pos[0] },
+            if in_present[1] { in_vals[1] } else { self.default_pos[1] },
+            if in_present[2] { in_vals[2] } else { self.default_pos[2] },
         ];
         let target_rot = if self.cfg.use_orientation {
             let r_in = [
-                in_vals.get("rx").copied().unwrap_or(0.0),
-                in_vals.get("ry").copied().unwrap_or(0.0),
-                in_vals.get("rz").copied().unwrap_or(0.0),
+                if in_present[3] { in_vals[3] } else { 0.0 },
+                if in_present[4] { in_vals[4] } else { 0.0 },
+                if in_present[5] { in_vals[5] } else { 0.0 },
             ];
             Some(if self.rotvec_mode {
                 crate::robotics::rotvec_to_rot(r_in)
@@ -2046,14 +2160,14 @@ impl RoboticsIkBlock {
             &self.cfg,
         ) {
             Ok(res) => {
-                self.q_state = res.q.clone();
-                (res.q, res.pos_err_norm, res.rot_err_norm)
+                self.q_state.copy_from_slice(&res.q);
+                (&self.q_state[..n], res.pos_err_norm, res.rot_err_norm)
             }
             Err(e) => {
                 if let Ok(mut g) = self.error.lock() {
                     *g = Some(e);
                 }
-                (self.q_state.clone(), 0.0, 0.0)
+                (&self.q_state[..n], 0.0, 0.0)
             }
         }
     }
@@ -2067,52 +2181,72 @@ impl RoboticsIkBlock {
 struct RoboticsDiffIkBlock {
     chain: crate::robotics::SerialChain,
     cfg: crate::robotics::DiffIkConfig,
+    q0: Vec<f64>,
     q_state: Vec<f64>,
     q_nom: Vec<f64>,
-    q_meas: Vec<String>,
+    q_sensor_idx: Vec<Option<usize>>,
     last_qd: Vec<f64>,
     initialized: bool,
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl RoboticsDiffIkBlock {
-    fn step(
+    fn reset(&mut self) {
+        self.q_state.copy_from_slice(&self.q0);
+        self.last_qd.fill(0.0);
+        self.initialized = false;
+        if let Ok(mut g) = self.error.lock() {
+            *g = None;
+        }
+    }
+
+    fn step_into(
         &mut self,
         dt: f64,
         twist: &[f64; 6],
-        sensor_reads: &BTreeMap<String, f64>,
-    ) -> Vec<f64> {
+        sensor_vals: &[Option<f64>],
+    ) -> &[f64] {
         let n = self.chain.n_dof();
         if self.error.lock().ok().is_some_and(|g| g.is_some()) {
-            return self.last_qd.clone();
+            return &self.last_qd[..n];
         }
         if self.initialized && dt > 0.0 {
-            for i in self.q_meas.len().min(n)..n {
-                let j = &self.chain.joints[i];
-                self.q_state[i] = (self.q_state[i] + self.last_qd[i] * dt).clamp(j.q_min, j.q_max);
+            for i in 0..n {
+                let has_live = self
+                    .q_sensor_idx
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|si| sensor_vals[si])
+                    .is_some_and(|v| v.is_finite());
+                if !has_live {
+                    let j = &self.chain.joints[i];
+                    self.q_state[i] = (self.q_state[i] + self.last_qd[i] * dt).clamp(j.q_min, j.q_max);
+                }
             }
         }
         self.initialized = true;
-        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
-            if let Some(&v) = sensor_reads.get(spec.as_str())
+        for (i, si_opt) in self.q_sensor_idx.iter().enumerate().take(n) {
+            if let Some(si) = *si_opt
+                && let Some(v) = sensor_vals[si]
                 && v.is_finite()
             {
                 let j = &self.chain.joints[i];
                 self.q_state[i] = v.clamp(j.q_min, j.q_max);
             }
         }
-        match crate::robotics::solve_diff_ik(&self.chain, &self.q_state, twist, Some(&self.q_nom), &self.cfg) {
-            Ok(qd) => {
-                self.last_qd = qd.clone();
-                qd
-            }
-            Err(e) => {
-                if let Ok(mut g) = self.error.lock() {
-                    *g = Some(e);
-                }
-                self.last_qd.clone()
-            }
+        if let Err(e) = crate::robotics::ik::solve_diff_ik_into(
+            &self.chain,
+            &self.q_state,
+            twist,
+            Some(&self.q_nom),
+            &self.cfg,
+            &mut self.last_qd[..n],
+        ) && let Ok(mut g) = self.error.lock()
+        {
+            *g = Some(e);
         }
+        &self.last_qd[..n]
     }
 
     fn take_error(&self) -> Option<String> {
@@ -2126,50 +2260,64 @@ struct RoboticsOscBlock {
     cfg: crate::robotics::OscConfig,
     osc_state: crate::robotics::OscState,
     q0: Vec<f64>,
+    q_buf: Vec<f64>,
+    qd_buf: Vec<f64>,
     default_pos: [f64; 3],
     default_rot: [[f64; 3]; 3],
     default_force: [f64; 3],
-    q_meas: Vec<String>,
-    qd_meas: Vec<String>,
-    f_meas: Vec<String>,
+    q_sensor_idx: Vec<Option<usize>>,
+    qd_sensor_idx: Vec<Option<usize>>,
+    f_sensor_idx: Vec<Option<usize>>,
     last_tau: Vec<f64>,
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl RoboticsOscBlock {
-    fn step(
+    fn reset(&mut self) {
+        self.osc_state = crate::robotics::OscState::default();
+        self.last_tau.fill(0.0);
+        if let Ok(mut g) = self.error.lock() {
+            *g = None;
+        }
+    }
+
+    fn step_into(
         &mut self,
         dt: f64,
-        in_vals: &BTreeMap<String, f64>,
-        sensor_reads: &BTreeMap<String, f64>,
-    ) -> (Vec<f64>, f64, f64) {
+        in_vals: &[f64; 7],
+        in_present: &[bool; 7],
+        sensor_vals: &[Option<f64>],
+    ) -> (&[f64], f64, f64) {
         let n = self.chain.n_dof();
         if self.error.lock().ok().is_some_and(|g| g.is_some()) {
-            return (self.last_tau.clone(), 0.0, 0.0);
+            return (&self.last_tau[..n], 0.0, 0.0);
         }
-        let mut q = self.q0.clone();
-        let mut qd = vec![0.0; n];
-        for (i, spec) in self.q_meas.iter().enumerate().take(n) {
-            if let Some(&v) = sensor_reads.get(spec.as_str())
+        self.q_buf.copy_from_slice(&self.q0);
+        self.qd_buf.fill(0.0);
+        for (i, si_opt) in self.q_sensor_idx.iter().enumerate().take(n) {
+            if let Some(si) = *si_opt
+                && let Some(v) = sensor_vals[si]
                 && v.is_finite()
             {
-                q[i] = v;
+                self.q_buf[i] = v;
             }
         }
-        for (i, spec) in self.qd_meas.iter().enumerate().take(n) {
-            if let Some(&v) = sensor_reads.get(spec.as_str())
+        for (i, si_opt) in self.qd_sensor_idx.iter().enumerate().take(n) {
+            if let Some(si) = *si_opt
+                && let Some(v) = sensor_vals[si]
                 && v.is_finite()
             {
-                qd[i] = v;
+                self.qd_buf[i] = v;
             }
         }
         let pos_d = [
-            in_vals.get("tx").copied().unwrap_or(self.default_pos[0]),
-            in_vals.get("ty").copied().unwrap_or(self.default_pos[1]),
-            in_vals.get("tz").copied().unwrap_or(self.default_pos[2]),
+            if in_present[0] { in_vals[0] } else { self.default_pos[0] },
+            if in_present[1] { in_vals[1] } else { self.default_pos[1] },
+            if in_present[2] { in_vals[2] } else { self.default_pos[2] },
         ];
         let mut force_d = self.default_force;
-        if let Some(fd_val) = in_vals.get("fd").copied() {
+        if in_present[3] {
+            let fd_val = in_vals[3];
             let s = self.cfg.selection;
             let dir = [
                 (1.0 - s[0]) * self.default_force[0],
@@ -2183,16 +2331,16 @@ impl RoboticsOscBlock {
                 force_d = [fd_val * (1.0 - s[0]), fd_val * (1.0 - s[1]), fd_val * (1.0 - s[2])];
             }
         }
-        let read_f = |idx: usize, port: &str| -> f64 {
-            if let Some(&v) = in_vals.get(port) {
-                v
-            } else if let Some(spec) = self.f_meas.get(idx) {
-                sensor_reads.get(spec.as_str()).copied().unwrap_or(0.0)
+        let read_f = |idx: usize, port_slot: usize| -> f64 {
+            if in_present[port_slot] {
+                in_vals[port_slot]
+            } else if let Some(Some(si)) = self.f_sensor_idx.get(idx) {
+                sensor_vals[*si].unwrap_or(0.0)
             } else {
                 0.0
             }
         };
-        let force_meas = [read_f(0, "fx"), read_f(1, "fy"), read_f(2, "fz")];
+        let force_meas = [read_f(0, 4), read_f(1, 5), read_f(2, 6)];
         let target = crate::robotics::OscTarget {
             pos_d,
             rot_d: self.default_rot,
@@ -2200,28 +2348,28 @@ impl RoboticsOscBlock {
             accel_d: [0.0; 6],
             force_d,
         };
-        match crate::robotics::compute_osc_torque(
+        match crate::robotics::osc::compute_osc_torque_into(
             &self.chain,
-            &q,
-            &qd,
+            &self.q_buf,
+            &self.qd_buf,
             &target,
             force_meas,
             Some(&self.q0),
             &self.cfg,
             Some(&mut self.osc_state),
             dt,
+            &mut self.last_tau[..n],
         ) {
-            Ok(out) => {
-                self.last_tau = out.tau.clone();
-                let pe = crate::robotics::featherstone::norm3(out.pos_err);
-                let fe = crate::robotics::featherstone::norm3(out.force_err);
-                (out.tau, pe, fe)
+            Ok((pos_err, _, force_err, _, _)) => {
+                let pe = crate::robotics::featherstone::norm3(pos_err);
+                let fe = crate::robotics::featherstone::norm3(force_err);
+                (&self.last_tau[..n], pe, fe)
             }
             Err(e) => {
                 if let Ok(mut g) = self.error.lock() {
                     *g = Some(e);
                 }
-                (self.last_tau.clone(), 0.0, 0.0)
+                (&self.last_tau[..n], 0.0, 0.0)
             }
         }
     }
@@ -2234,13 +2382,13 @@ impl RoboticsOscBlock {
 #[derive(Clone, Debug)]
 enum BlockImpl {
     Sensor {
-        meas: String,
+        sensor_idx: Option<usize>,
         scale: f64,
         offset: f64,
         default_val: f64,
     },
     Actuator {
-        target: String,
+        target_idx: Option<usize>,
         scale: f64,
         offset: f64,
         u_min: f64,
@@ -2272,6 +2420,7 @@ enum BlockImpl {
     RateLimit {
         du_pos: f64,
         du_neg: f64,
+        y0: f64,
         y: f64,
         init_from_input: bool,
         initialized: bool,
@@ -2286,6 +2435,7 @@ enum BlockImpl {
         off_thresh: f64,
         v_on: f64,
         v_off: f64,
+        init_on: bool,
         on: bool,
     },
     Switch {
@@ -2312,6 +2462,7 @@ enum BlockImpl {
     StateMachine {
         states: Vec<(String, f64)>,
         transitions: Vec<FsmTransition>,
+        init_active: usize,
         active: usize,
         enter_t: f64,
         min_dwell: f64,
@@ -2347,14 +2498,42 @@ enum BlockImpl {
     RoboticsOsc(RoboticsOscBlock),
 }
 
+fn block_in_ports(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "ctl_actuator" | "ctl_gain" | "ctl_filter" | "ctl_delay" | "ctl_rate_limit"
+        | "ctl_saturate" | "ctl_relay" | "ctl_wireless_tx" => &["in"],
+        "ctl_sum" | "ctl_lut3d" | "ctl_state_machine" => &["in1", "in2", "in3"],
+        "ctl_math" | "ctl_lut2d" => &["in1", "in2"],
+        "ctl_lut1d" => &["in1"],
+        "ctl_state_space" => &["in1", "in2", "in3", "in4"],
+        "ctl_fmu" | "ctl_rom" | "ctl_wasm" | "ctl_diff_ik" => {
+            &["in1", "in2", "in3", "in4", "in5", "in6"]
+        }
+        "ctl_onnx" => &["in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8"],
+        "ctl_switch" => &["in_hi", "in_lo", "sel"],
+        "ctl_mux" => &["in1", "in2", "in3", "in4", "sel"],
+        "ctl_pid_gs" => &["sp", "meas", "sched"],
+        "ctl_dq0" => &["in1", "in2", "in3", "theta"],
+        "ctl_pll" => &["va", "vb", "vc"],
+        "ctl_grid_fault" => &["va_in", "vb_in", "vc_in"],
+        "ctl_ik" => &["tx", "ty", "tz", "rx", "ry", "rz"],
+        "ctl_osc" => &["tx", "ty", "tz", "fd", "fx", "fy", "fz"],
+        _ => &[],
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SignalNode {
     comp_id: u32,
     comp_name: String,
-    /// Input port -> source (block_index, source_port_name).
-    inputs: BTreeMap<String, (usize, String)>,
-    /// Current output values per output port name (ZOH memory for back-edges).
-    outputs: BTreeMap<String, f64>,
+    /// Pre-resolved input bindings: `(in_slot, src_node_idx, src_out_slot)`.
+    in_bindings: Vec<(usize, usize, usize)>,
+    /// Output port names aligned with `out_vals`.
+    out_names: Vec<String>,
+    /// Current output values per output port (ZOH memory for back-edges).
+    out_vals: Vec<f64>,
+    /// Initial output values at `t = 0` for [`SignalGraph::reset_state`].
+    init_out_vals: Vec<f64>,
     /// Ordered channel specs for this block: (port_or_channel_name, unit).
     channel_specs: Vec<(String, String)>,
     /// Latest recorded channel values aligned with `channel_specs`.
@@ -2370,6 +2549,16 @@ pub struct SignalGraph {
     order: Vec<usize>,
     /// Named wireless signal bus updated during each [`SignalGraph::step`].
     wireless_bus: BTreeMap<String, f64>,
+    /// Initial wireless bus values at `t = 0` for [`SignalGraph::reset_state`].
+    init_wireless_bus: BTreeMap<String, f64>,
+    /// Deduplicated `'Component | channel'` specs referenced by sensor / robotics blocks.
+    sensor_specs: Vec<String>,
+    /// Deduplicated `'Component | attribute'` targets driven by `ctl_actuator` blocks.
+    actuator_targets: Vec<String>,
+    /// Reusable scratch buffer for `BTreeMap` -> indexed sensor input lookup in [`SignalGraph::step`].
+    scratch_sensor_vals: Vec<Option<f64>>,
+    /// Reusable scratch buffer for indexed actuator writes in [`SignalGraph::step`].
+    scratch_writes: Vec<(usize, f64)>,
     /// Names of blocks participating in an algebraic loop (resolved with 1-step ZOH delay).
     loop_blocks: Vec<String>,
     /// Run warnings raised while stepping (first non-finite custom expression of a block), see [`SignalGraph::take_warnings`].
@@ -2487,24 +2676,56 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
         }
     }
 
-    let mut nodes = Vec::with_capacity(comps.len());
+    let mut nodes = Vec::with_capacity(comps.len() + ext.len());
+    let mut node_kinds: Vec<&str> = Vec::with_capacity(comps.len() + ext.len());
     let mut wireless_bus = BTreeMap::new();
+    let mut sensor_specs: Vec<String> = Vec::new();
+    let mut sensor_map: HashMap<String, usize> = HashMap::new();
+    let mut intern_sensor = |spec: &str| -> Option<usize> {
+        if spec.trim().is_empty() {
+            return None;
+        }
+        if let Some(&idx) = sensor_map.get(spec) {
+            return Some(idx);
+        }
+        let idx = sensor_specs.len();
+        sensor_specs.push(spec.to_string());
+        sensor_map.insert(spec.to_string(), idx);
+        Some(idx)
+    };
+    let mut actuator_targets: Vec<String> = Vec::new();
+    let mut target_map: HashMap<String, usize> = HashMap::new();
+    let mut intern_target = |tgt: &str| -> Option<usize> {
+        if tgt.trim().is_empty() {
+            return None;
+        }
+        if let Some(&idx) = target_map.get(tgt) {
+            return Some(idx);
+        }
+        let idx = actuator_targets.len();
+        actuator_targets.push(tgt.to_string());
+        target_map.insert(tgt.to_string(), idx);
+        Some(idx)
+    };
 
     for (idx, c) in comps.iter().enumerate() {
         let ctx = |e: String| format!("{}: {e}", c.name);
-        let inputs = wired_inputs[idx].clone();
-        let (imp, channel_specs, init_outputs) = match c.kind.as_str() {
+        let inputs = &wired_inputs[idx];
+        let (imp, channel_specs, out_names, out_vals) = match c.kind.as_str() {
             "ctl_sensor" => {
                 let default_val = p_num(c, "default_val", project, case)?;
+                let meas = p_text(c, "meas", project, case);
+                let sensor_idx = intern_sensor(&meas);
                 (
                     BlockImpl::Sensor {
-                        meas: p_text(c, "meas", project, case),
+                        sensor_idx,
                         scale: p_num(c, "scale", project, case)?,
                         offset: p_num(c, "offset", project, case)?,
                         default_val,
                     },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), default_val)]),
+                    vec!["out".into()],
+                    vec![default_val],
                 )
             }
             "ctl_actuator" => {
@@ -2512,16 +2733,19 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 if u_max < u_min {
                     return Err(ctx("u_max is below u_min".into()));
                 }
+                let target = p_text(c, "target", project, case);
+                let target_idx = intern_target(&target);
                 (
                     BlockImpl::Actuator {
-                        target: p_text(c, "target", project, case),
+                        target_idx,
                         scale: p_num(c, "scale", project, case)?,
                         offset: p_num(c, "offset", project, case)?,
                         u_min,
                         u_max,
                     },
                     vec![("command".into(), String::new())],
-                    BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
                 )
             }
             "ctl_gain" => (
@@ -2530,7 +2754,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     bias: p_num(c, "bias", project, case)?,
                 },
                 vec![("out".into(), String::new())],
-                BTreeMap::from([("out".into(), 0.0)]),
+                vec!["out".into()],
+                vec![0.0],
             ),
             "ctl_sum" => (
                 BlockImpl::Sum {
@@ -2542,7 +2767,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     bias: p_num(c, "bias", project, case)?,
                 },
                 vec![("out".into(), String::new())],
-                BTreeMap::from([("out".into(), 0.0)]),
+                vec!["out".into()],
+                vec![0.0],
             ),
             "ctl_math" => (
                 BlockImpl::Math {
@@ -2556,7 +2782,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     warned: false,
                 },
                 vec![("out".into(), String::new())],
-                BTreeMap::from([("out".into(), 0.0)]),
+                vec!["out".into()],
+                vec![0.0],
             ),
             "ctl_filter" => {
                 let ft = p_text(c, "filter_type", project, case);
@@ -2593,7 +2820,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         y2: y0,
                     }),
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), y0)]),
+                    vec!["out".into()],
+                    vec![y0],
                 )
             }
             "ctl_state_space" => {
@@ -2615,12 +2843,12 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 x0.resize(nx, 0.0);
                 let trapezoidal = p_text(c, "method", project, case) == "Trapezoidal";
                 let ny = cm.len().max(d.len()).clamp(1, 4);
-                let mut ch = Vec::new();
-                let mut outs = BTreeMap::new();
+                let mut ch = Vec::with_capacity(ny);
+                let mut onames = Vec::with_capacity(ny);
                 for k in 0..ny {
                     let pn = format!("out{}", k + 1);
                     ch.push((pn.clone(), String::new()));
-                    outs.insert(pn, 0.0);
+                    onames.push(pn);
                 }
                 (
                     BlockImpl::StateSpace(StateSpaceState {
@@ -2628,13 +2856,23 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         b,
                         c: cm,
                         d,
+                        x0: x0.clone(),
                         x: x0,
                         u_prev: vec![],
+                        u_now: vec![],
+                        u_mid: vec![],
+                        k1: vec![],
+                        k2: vec![],
+                        k3: vec![],
+                        k4: vec![],
+                        x_tmp: vec![],
+                        y_buf: vec![0.0; ny],
                         trapezoidal,
                         initialized: false,
                     }),
                     ch,
-                    outs,
+                    onames,
+                    vec![0.0; ny],
                 )
             }
             "ctl_fmu" => {
@@ -2648,14 +2886,15 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     p_num(c, "tol", project, case)?,
                 )
                 .map_err(ctx)?;
-                let mut ch = Vec::new();
-                let mut outs = BTreeMap::new();
-                for k in 0..blk.out_names.len() {
+                let n_out = blk.out_names.len();
+                let mut ch = Vec::with_capacity(n_out);
+                let mut onames = Vec::with_capacity(n_out);
+                for k in 0..n_out {
                     let pn = format!("out{}", k + 1);
                     ch.push((pn.clone(), blk.out_units[k].clone()));
-                    outs.insert(pn, 0.0);
+                    onames.push(pn);
                 }
-                (BlockImpl::Fmu(blk), ch, outs)
+                (BlockImpl::Fmu(blk), ch, onames, vec![0.0; n_out])
             }
             "ctl_rom" => {
                 let (probes, with_std) = (p_text(c, "probes", project, case), p_bool(c, "with_std", project, case));
@@ -2665,28 +2904,30 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     crate::rom::block::RomBlock::load(&p_text(c, "rom", project, case), &probes, with_std)
                 }
                 .map_err(ctx)?;
-                let mut ch = Vec::new();
-                let mut outs = BTreeMap::new();
-                for k in 0..blk.out_names.len() {
+                let n_out = blk.out_names.len();
+                let mut ch = Vec::with_capacity(n_out);
+                let mut onames = Vec::with_capacity(n_out);
+                for k in 0..n_out {
                     let pn = format!("out{}", k + 1);
                     ch.push((pn.clone(), blk.out_units[k].clone()));
-                    outs.insert(pn, 0.0);
+                    onames.push(pn);
                 }
-                (BlockImpl::Rom(blk), ch, outs)
+                (BlockImpl::Rom(blk), ch, onames, vec![0.0; n_out])
             }
             "ctl_wasm" => {
                 let limits = crate::usercode::Limits { fuel_per_call: p_num(c, "fuel", project, case)?.max(1.0) as u64, ..Default::default() };
                 let n_in = p_num(c, "n_in", project, case)?.round().max(0.0) as usize;
                 let n_out = p_num(c, "n_out", project, case)?.round().max(1.0) as usize;
                 let blk = crate::usercode::CtlWasmBlock::new(&p_text(c, "module", project, case), &p_text(c, "params", project, case), n_in, n_out, &limits).map_err(ctx)?;
-                let mut ch = Vec::new();
-                let mut outs = BTreeMap::new();
+                let mut ch = Vec::with_capacity(blk.n_out);
+                let mut onames = Vec::with_capacity(blk.n_out);
                 for k in 0..blk.n_out {
                     let pn = format!("out{}", k + 1);
                     ch.push((pn.clone(), String::new()));
-                    outs.insert(pn, 0.0);
+                    onames.push(pn);
                 }
-                (BlockImpl::Wasm(blk), ch, outs)
+                let n_out_actual = onames.len();
+                (BlockImpl::Wasm(blk), ch, onames, vec![0.0; n_out_actual])
             }
             "ctl_onnx" => {
                 let n_in_raw = p_num(c, "n_in", project, case)?.round() as i64;
@@ -2752,18 +2993,21 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     delay_steps,
                     delay_buf,
                     held_out: vec![0.0; n_out],
+                    raw_buf: Vec::with_capacity(n_out),
+                    act_buf: Vec::with_capacity(n_out),
                     next_eval_t: 0.0,
+                    last_eval_t: None,
                     initialized: false,
                     error: Arc::new(Mutex::new(None)),
                 };
                 let mut ch = Vec::with_capacity(n_out);
-                let mut outs = BTreeMap::new();
+                let mut onames = Vec::with_capacity(n_out);
                 for k in 0..n_out {
                     let pn = format!("out{}", k + 1);
                     ch.push((pn.clone(), String::new()));
-                    outs.insert(pn, 0.0);
+                    onames.push(pn);
                 }
-                (BlockImpl::Onnx(blk), ch, outs)
+                (BlockImpl::Onnx(blk), ch, onames, vec![0.0; n_out])
             }
             "ctl_delay" => {
                 let tau = p_num(c, "tau", project, case)?.max(0.0);
@@ -2771,7 +3015,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::Delay(DelayState { tau, y0, buf: VecDeque::new() }),
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), y0)]),
+                    vec!["out".into()],
+                    vec![y0],
                 )
             }
             "ctl_rate_limit" => {
@@ -2785,12 +3030,14 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     BlockImpl::RateLimit {
                         du_pos,
                         du_neg,
+                        y0,
                         y: y0,
                         init_from_input: p_bool(c, "init_from_input", project, case),
                         initialized: false,
                     },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), y0)]),
+                    vec!["out".into()],
+                    vec![y0],
                 )
             }
             "ctl_saturate" => {
@@ -2803,7 +3050,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::Saturate { u_min, u_max, knee },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), 0.0)]),
+                    vec!["out".into()],
+                    vec![0.0],
                 )
             }
             "ctl_relay" => {
@@ -2814,9 +3062,10 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 let on = p_bool(c, "init_on", project, case);
                 let init_v = if on { v_on } else { v_off };
                 (
-                    BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, on },
+                    BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, init_on: on, on },
                     vec![("out".into(), String::new()), ("state".into(), "-".into())],
-                    BTreeMap::from([("out".into(), init_v)]),
+                    vec!["out".into()],
+                    vec![init_v],
                 )
             }
             "ctl_switch" => (
@@ -2825,7 +3074,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     strict_gt: p_text(c, "mode", project, case) == ">",
                 },
                 vec![("out".into(), String::new())],
-                BTreeMap::from([("out".into(), 0.0)]),
+                vec!["out".into()],
+                vec![0.0],
             ),
             "ctl_mux" => (
                 BlockImpl::Mux {
@@ -2839,7 +3089,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     n_inputs: (p_num(c, "n_inputs", project, case)?.round() as usize).clamp(1, 4),
                 },
                 vec![("out".into(), String::new())],
-                BTreeMap::from([("out".into(), 0.0)]),
+                vec!["out".into()],
+                vec![0.0],
             ),
             "ctl_lut1d" => {
                 let table_name = p_text(c, "table", project, case).trim().to_string();
@@ -2854,7 +3105,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::Lut1d { table_name, inline },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), 0.0)]),
+                    vec!["out".into()],
+                    vec![0.0],
                 )
             }
             "ctl_lut2d" => {
@@ -2872,7 +3124,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::Lut2d { table_name, inline },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), 0.0)]),
+                    vec!["out".into()],
+                    vec![0.0],
                 )
             }
             "ctl_lut3d" => {
@@ -2889,7 +3142,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::Lut3d { table_name, inline },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), 0.0)]),
+                    vec!["out".into()],
+                    vec![0.0],
                 )
             }
             "ctl_state_machine" => {
@@ -2903,6 +3157,7 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     BlockImpl::StateMachine {
                         states,
                         transitions,
+                        init_active: active,
                         active,
                         enter_t: 0.0,
                         min_dwell,
@@ -2915,7 +3170,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         ("dwell_time".into(), "s".into()),
                         ("transitions".into(), "-".into()),
                     ],
-                    BTreeMap::from([("out".into(), init_val), ("state_id".into(), active as f64)]),
+                    vec!["out".into(), "state_id".into()],
+                    vec![init_val, active as f64],
                 )
             }
             "ctl_pid_gs" => {
@@ -2951,7 +3207,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         ("ki_eff".into(), String::new()),
                         ("kd_eff".into(), String::new()),
                     ],
-                    BTreeMap::from([("out".into(), init_u)]),
+                    vec!["out".into()],
+                    vec![init_u],
                 )
             }
             "ctl_dq0" => {
@@ -2964,7 +3221,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         ("out2".into(), String::new()),
                         ("out3".into(), String::new()),
                     ],
-                    BTreeMap::from([("out1".into(), 0.0), ("out2".into(), 0.0), ("out3".into(), 0.0)]),
+                    vec!["out1".into(), "out2".into(), "out3".into()],
+                    vec![0.0; 3],
                 )
             }
             "ctl_pll" => {
@@ -2980,6 +3238,7 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     v_min: p_num(c, "v_min", project, case)?.max(1e-9),
                     w_min: TAU * f_min,
                     w_max: TAU * f_max,
+                    theta0,
                     theta: theta0,
                     omega: TAU * f_nom,
                     integ: 0.0,
@@ -2996,13 +3255,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         ("vd".into(), "V".into()),
                         ("vq".into(), "V".into()),
                     ],
-                    BTreeMap::from([
-                        ("theta".into(), theta0),
-                        ("omega".into(), TAU * f_nom),
-                        ("freq".into(), f_nom),
-                        ("vd".into(), 0.0),
-                        ("vq".into(), 0.0),
-                    ]),
+                    vec!["theta".into(), "omega".into(), "freq".into(), "vd".into(), "vq".into()],
+                    vec![theta0, TAU * f_nom, f_nom, 0.0, 0.0],
                 )
             }
             "ctl_grid_fault" => {
@@ -3025,18 +3279,14 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                         ("vc".into(), "V".into()),
                         ("fault_active".into(), "-".into()),
                     ],
-                    BTreeMap::from([
-                        ("va".into(), 0.0),
-                        ("vb".into(), 0.0),
-                        ("vc".into(), 0.0),
-                        ("fault_active".into(), 0.0),
-                    ]),
+                    vec!["va".into(), "vb".into(), "vc".into(), "fault_active".into()],
+                    vec![0.0; 4],
                 )
             }
             "ctl_wireless_tx" => {
                 let tag = p_text(c, "tag", project, case).trim().to_string();
                 wireless_bus.entry(tag.clone()).or_insert(0.0);
-                (BlockImpl::WirelessTx { tag }, vec![("tx".into(), String::new())], BTreeMap::new())
+                (BlockImpl::WirelessTx { tag }, vec![("tx".into(), String::new())], Vec::new(), Vec::new())
             }
             "ctl_wireless_rx" => {
                 let tag = p_text(c, "tag", project, case).trim().to_string();
@@ -3045,7 +3295,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 (
                     BlockImpl::WirelessRx { tag, default_val },
                     vec![("out".into(), String::new())],
-                    BTreeMap::from([("out".into(), default_val)]),
+                    vec!["out".into()],
+                    vec![default_val],
                 )
             }
             "ctl_ik" => {
@@ -3057,11 +3308,16 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 let preset = p_text(c, "preset", project, case);
                 let chain_json = p_text(c, "chain_json", project, case);
                 let chain = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof).map_err(ctx)?;
-                let q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                let mut q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                for (i, qv) in q0.iter_mut().enumerate() {
+                    let j = &chain.joints[i];
+                    *qv = qv.clamp(j.q_min, j.q_max);
+                }
                 let q_meas = parse_channel_specs(&p_text(c, "q_meas", project, case));
                 if q_meas.len() > n_dof {
                     return Err(ctx(format!("q_meas specifies {} channels for {n_dof}-DOF chain", q_meas.len())));
                 }
+                let q_sensor_idx = q_meas.iter().map(|s| intern_sensor(s)).collect();
                 let fk0 = chain.fk(&q0).map_err(ctx)?;
                 let damping = p_num(c, "damping", project, case)?;
                 let max_iters_raw = p_num(c, "max_iters", project, case)?.round() as i64;
@@ -3080,11 +3336,13 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 };
                 let rotvec_mode = p_text(c, "rot_mode", project, case) == IK_ROT_MODES[1];
                 let mut ch = Vec::with_capacity(n_dof + 2);
-                let mut outs = BTreeMap::new();
+                let mut onames = Vec::with_capacity(crate::robotics::MAX_DOF);
+                let mut ovals = Vec::with_capacity(crate::robotics::MAX_DOF);
                 for k in 0..crate::robotics::MAX_DOF {
                     let pn = format!("out{}", k + 1);
                     let init_v = q0.get(k).copied().unwrap_or(0.0);
-                    outs.insert(pn.clone(), init_v);
+                    onames.push(pn.clone());
+                    ovals.push(init_v);
                     if k < n_dof {
                         ch.push((pn, chain.joints[k].joint_type.unit().into()));
                     }
@@ -3095,13 +3353,14 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     chain,
                     cfg,
                     rotvec_mode,
+                    q0: q0.clone(),
                     q_state: q0.clone(),
                     q_nom: q0,
-                    q_meas,
+                    q_sensor_idx,
                     default_pos: fk0.tcp_pos,
                     error: Arc::new(Mutex::new(None)),
                 };
-                (BlockImpl::RoboticsIk(blk), ch, outs)
+                (BlockImpl::RoboticsIk(blk), ch, onames, ovals)
             }
             "ctl_diff_ik" => {
                 let n_dof_raw = p_num(c, "n_dof", project, case)?.round() as i64;
@@ -3112,11 +3371,16 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 let preset = p_text(c, "preset", project, case);
                 let chain_json = p_text(c, "chain_json", project, case);
                 let chain = crate::robotics::SerialChain::from_preset_or_json(&preset, &chain_json, n_dof).map_err(ctx)?;
-                let q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                let mut q0 = parse_q_vec(&p_text(c, "q0", project, case), n_dof).map_err(ctx)?;
+                for (i, qv) in q0.iter_mut().enumerate() {
+                    let j = &chain.joints[i];
+                    *qv = qv.clamp(j.q_min, j.q_max);
+                }
                 let q_meas = parse_channel_specs(&p_text(c, "q_meas", project, case));
                 if q_meas.len() > n_dof {
                     return Err(ctx(format!("q_meas specifies {} channels for {n_dof}-DOF chain", q_meas.len())));
                 }
+                let q_sensor_idx = q_meas.iter().map(|s| intern_sensor(s)).collect();
                 let damping = p_num(c, "damping", project, case)?;
                 let null_gain = p_num(c, "posture_weight", project, case)?;
                 if !damping.is_finite() || damping < 0.0 || !null_gain.is_finite() {
@@ -3129,10 +3393,10 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     clamp_vel_limits: p_bool(c, "clamp_vel", project, case),
                 };
                 let mut ch = Vec::with_capacity(n_dof);
-                let mut outs = BTreeMap::new();
+                let mut onames = Vec::with_capacity(crate::robotics::MAX_DOF);
                 for k in 0..crate::robotics::MAX_DOF {
                     let pn = format!("out{}", k + 1);
-                    outs.insert(pn.clone(), 0.0);
+                    onames.push(pn.clone());
                     if k < n_dof {
                         ch.push((pn, chain.joints[k].joint_type.vel_unit().into()));
                     }
@@ -3140,14 +3404,15 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 let blk = RoboticsDiffIkBlock {
                     chain,
                     cfg,
+                    q0: q0.clone(),
                     q_state: q0.clone(),
                     q_nom: q0,
-                    q_meas,
+                    q_sensor_idx,
                     last_qd: vec![0.0; n_dof],
                     initialized: false,
                     error: Arc::new(Mutex::new(None)),
                 };
-                (BlockImpl::RoboticsDiffIk(blk), ch, outs)
+                (BlockImpl::RoboticsDiffIk(blk), ch, onames, vec![0.0; crate::robotics::MAX_DOF])
             }
             "ctl_osc" => {
                 let n_dof_raw = p_num(c, "n_dof", project, case)?.round() as i64;
@@ -3170,6 +3435,9 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                 if q_meas.len() > n_dof || qd_meas.len() > n_dof || f_meas.len() > 3 {
                     return Err(ctx("q_meas / qd_meas / f_meas channel count exceeds dimension".into()));
                 }
+                let q_sensor_idx = q_meas.iter().map(|s| intern_sensor(s)).collect();
+                let qd_sensor_idx = qd_meas.iter().map(|s| intern_sensor(s)).collect();
+                let f_sensor_idx = f_meas.iter().map(|s| intern_sensor(s)).collect();
                 let kp_pos = p_num(c, "kp_pos", project, case)?;
                 let kd_pos = p_num(c, "kd_pos", project, case)?;
                 let kp_rot = p_num(c, "kp_rot", project, case)?;
@@ -3203,10 +3471,10 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     tau_limit,
                 };
                 let mut ch = Vec::with_capacity(n_dof + 2);
-                let mut outs = BTreeMap::new();
+                let mut onames = Vec::with_capacity(crate::robotics::MAX_DOF);
                 for k in 0..crate::robotics::MAX_DOF {
                     let pn = format!("out{}", k + 1);
-                    outs.insert(pn.clone(), 0.0);
+                    onames.push(pn.clone());
                     if k < n_dof {
                         ch.push((pn, chain.joints[k].joint_type.effort_unit().into()));
                     }
@@ -3217,27 +3485,32 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
                     chain,
                     cfg,
                     osc_state: crate::robotics::OscState::default(),
-                    q0,
+                    q0: q0.clone(),
+                    q_buf: q0,
+                    qd_buf: vec![0.0; n_dof],
                     default_pos,
                     default_rot: crate::robotics::euler_xyz_to_rot(r_target),
                     default_force,
-                    q_meas,
-                    qd_meas,
-                    f_meas,
+                    q_sensor_idx,
+                    qd_sensor_idx,
+                    f_sensor_idx,
                     last_tau: vec![0.0; n_dof],
                     error: Arc::new(Mutex::new(None)),
                 };
-                (BlockImpl::RoboticsOsc(blk), ch, outs)
+                (BlockImpl::RoboticsOsc(blk), ch, onames, vec![0.0; crate::robotics::MAX_DOF])
             }
             _ => continue,
         };
 
         let nch = channel_specs.len();
+        node_kinds.push(c.kind.as_str());
         nodes.push(SignalNode {
             comp_id: c.id,
             comp_name: c.name.clone(),
-            inputs,
-            outputs: init_outputs,
+            in_bindings: Vec::new(),
+            out_names,
+            init_out_vals: out_vals.clone(),
+            out_vals,
             channel_specs,
             channel_vals: vec![0.0; nch],
             imp,
@@ -3247,15 +3520,33 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
         return Err("control blocks: sensor signal wiring needs one node per block".into());
     }
     for (cid, spec) in &ext {
+        let sensor_idx = intern_sensor(spec);
+        node_kinds.push("ctl_sensor");
         nodes.push(SignalNode {
             comp_id: *cid,
             comp_name: spec.clone(),
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::from([("out".to_string(), 0.0)]),
+            in_bindings: Vec::new(),
+            out_names: vec!["out".to_string()],
+            init_out_vals: vec![0.0],
+            out_vals: vec![0.0],
             channel_specs: vec![],
             channel_vals: vec![],
-            imp: BlockImpl::Sensor { meas: spec.clone(), scale: 1.0, offset: 0.0, default_val: 0.0 },
+            imp: BlockImpl::Sensor { sensor_idx, scale: 1.0, offset: 0.0, default_val: 0.0 },
         });
+    }
+
+    // Resolve wired inputs into pre-indexed (in_slot, src_node_idx, src_out_slot) bindings.
+    for (dst, wired) in wired_inputs.iter().enumerate() {
+        let port_list = block_in_ports(node_kinds[dst]);
+        let mut bindings = Vec::with_capacity(wired.len());
+        for (in_port, (src_idx, src_port)) in wired {
+            if let Some(in_slot) = port_list.iter().position(|&p| p == in_port)
+                && let Some(src_out_slot) = nodes[*src_idx].out_names.iter().position(|p| p == src_port)
+            {
+                bindings.push((in_slot, *src_idx, src_out_slot));
+            }
+        }
+        nodes[dst].in_bindings = bindings;
     }
 
     // Build directed dependency graph (wired + wireless tag hops) for Kahn topological sort.
@@ -3271,8 +3562,7 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
         if breaks_loop {
             continue;
         }
-        for (src, _) in node.inputs.values() {
-            let src = *src;
+        for &(_, src, _) in &node.in_bindings {
             if src != dst && adj[src].insert(dst) {
                 indeg[dst] += 1;
             }
@@ -3324,7 +3614,21 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
         }
     }
 
-    Ok(Some(SignalGraph { nodes, order, wireless_bus, loop_blocks, warnings: Vec::new() }))
+    let scratch_sensor_vals = vec![None; sensor_specs.len()];
+    let scratch_writes = Vec::with_capacity(actuator_targets.len());
+    let init_wireless_bus = wireless_bus.clone();
+    Ok(Some(SignalGraph {
+        nodes,
+        order,
+        wireless_bus,
+        init_wireless_bus,
+        sensor_specs,
+        actuator_targets,
+        scratch_sensor_vals,
+        scratch_writes,
+        loop_blocks,
+        warnings: Vec::new(),
+    }))
 }
 
 impl SignalGraph {
@@ -3342,42 +3646,36 @@ impl SignalGraph {
     /// Snapshot of all current block channel values aligned 1-to-1 with [`SignalGraph::channels`].
     pub fn record_frame(&self) -> Vec<f64> {
         let mut out = Vec::new();
+        self.record_frame_into(&mut out);
+        out
+    }
+
+    /// Writes all current block channel values into `out`, reusing `out`'s allocation.
+    pub fn record_frame_into(&self, out: &mut Vec<f64>) {
+        out.clear();
         for n in &self.nodes {
             out.extend_from_slice(&n.channel_vals);
         }
-        out
     }
 
     /// List of `'Component | channel'` specs required by all `ctl_sensor` and robotics feedback blocks in this graph.
     pub fn sensor_specs(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for n in &self.nodes {
-            match &n.imp {
-                BlockImpl::Sensor { meas, .. } if !meas.trim().is_empty() => {
-                    out.push(meas.clone());
-                }
-                BlockImpl::RoboticsIk(b) => out.extend(b.q_meas.iter().cloned()),
-                BlockImpl::RoboticsDiffIk(b) => out.extend(b.q_meas.iter().cloned()),
-                BlockImpl::RoboticsOsc(b) => {
-                    out.extend(b.q_meas.iter().cloned());
-                    out.extend(b.qd_meas.iter().cloned());
-                    out.extend(b.f_meas.iter().cloned());
-                }
-                _ => {}
-            }
-        }
-        out
+        self.sensor_specs.clone()
+    }
+
+    /// Borrowed slice of deduplicated `'Component | channel'` sensor specs indexed by `step_indexed`.
+    pub fn sensor_specs_slice(&self) -> &[String] {
+        &self.sensor_specs
     }
 
     /// List of `'Component | attribute'` targets driven by `ctl_actuator` blocks in this graph.
     pub fn actuator_targets(&self) -> Vec<String> {
-        self.nodes
-            .iter()
-            .filter_map(|n| match &n.imp {
-                BlockImpl::Actuator { target, .. } if !target.trim().is_empty() => Some(target.clone()),
-                _ => None,
-            })
-            .collect()
+        self.actuator_targets.clone()
+    }
+
+    /// Borrowed slice of deduplicated `'Component | attribute'` targets indexed by `step_indexed`.
+    pub fn actuator_targets_slice(&self) -> &[String] {
+        &self.actuator_targets
     }
 
     /// Run warnings raised since the last call (for the run log).
@@ -3408,7 +3706,22 @@ impl SignalGraph {
 
     /// Latest value of output port `port` on component `comp`.
     pub fn output_of(&self, comp: &str, port: &str) -> Option<f64> {
-        self.nodes.iter().find(|n| n.comp_name == comp)?.outputs.get(port).copied()
+        let node = self.nodes.iter().find(|n| n.comp_name == comp)?;
+        let slot = node.out_names.iter().position(|p| p == port)?;
+        node.out_vals.get(slot).copied()
+    }
+
+    /// Pre-resolves `(node_idx, out_slot)` for `comp` / `port` for O(1) lookup in [`Self::output_at_slot`].
+    pub(crate) fn resolve_output_slot(&self, comp: &str, port: &str) -> Option<(usize, usize)> {
+        let (node_idx, node) = self.nodes.iter().enumerate().find(|(_, n)| n.comp_name == comp)?;
+        let slot = node.out_names.iter().position(|p| p == port)?;
+        Some((node_idx, slot))
+    }
+
+    /// O(1) lookup of an output slot previously resolved with [`Self::resolve_output_slot`].
+    #[inline]
+    pub(crate) fn output_at_slot(&self, node_idx: usize, out_slot: usize) -> Option<f64> {
+        self.nodes.get(node_idx)?.out_vals.get(out_slot).copied()
     }
 
     /// True if any algebraic loop (wired or wireless) was detected and broken with 1-step ZOH delay.
@@ -3421,55 +3734,142 @@ impl SignalGraph {
         &self.loop_blocks
     }
 
-    /// Evaluates every block in topological order at simulation time `t` [s] with step size `dt` [s],
-    /// returning actuator writes (`target_spec -> command_value`).
-    pub fn step(
+    /// Returns `true` if this graph contains external FMU or WASM blocks lacking in-place state reset.
+    pub fn has_unresettable_blocks(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(n.imp, BlockImpl::Fmu(_) | BlockImpl::Wasm(_)))
+    }
+
+    /// Resets all stateful control blocks, delay lines, robotics warm-starts, ONNX latency buffers,
+    /// wireless bus values, and ZOH node outputs back to their `t = 0` initial state.
+    pub fn reset_state(&mut self) {
+        self.warnings.clear();
+        for (tag, val) in self.wireless_bus.iter_mut() {
+            if let Some(&init_v) = self.init_wireless_bus.get(tag) {
+                *val = init_v;
+            }
+        }
+        for node in &mut self.nodes {
+            node.out_vals.copy_from_slice(&node.init_out_vals);
+            node.channel_vals.fill(0.0);
+            match &mut node.imp {
+                BlockImpl::Math { warned, .. } => *warned = false,
+                BlockImpl::Filter(fs) => {
+                    fs.initialized = false;
+                    fs.u1 = 0.0;
+                    fs.u2 = 0.0;
+                    fs.y1 = fs.y0;
+                    fs.y2 = fs.y0;
+                }
+                BlockImpl::StateSpace(ss) => ss.reset(),
+                BlockImpl::Rom(rb) => rb.reset(),
+                BlockImpl::Onnx(ob) => ob.reset(),
+                BlockImpl::Delay(ds) => ds.buf.clear(),
+                BlockImpl::RateLimit { y0, y, initialized, .. } => {
+                    *y = *y0;
+                    *initialized = false;
+                }
+                BlockImpl::Relay { init_on, on, .. } => *on = *init_on,
+                BlockImpl::StateMachine {
+                    init_active,
+                    active,
+                    enter_t,
+                    transition_count,
+                    initialized,
+                    ..
+                } => {
+                    *active = *init_active;
+                    *enter_t = 0.0;
+                    *transition_count = 0;
+                    *initialized = false;
+                }
+                BlockImpl::PidGs(pid) => pid.reset(),
+                BlockImpl::Pll(pll) => pll.reset(),
+                BlockImpl::RoboticsIk(blk) => blk.reset(),
+                BlockImpl::RoboticsDiffIk(blk) => blk.reset(),
+                BlockImpl::RoboticsOsc(blk) => blk.reset(),
+                BlockImpl::Sensor { .. }
+                | BlockImpl::Actuator { .. }
+                | BlockImpl::Gain { .. }
+                | BlockImpl::Sum { .. }
+                | BlockImpl::Fmu(_)
+                | BlockImpl::Wasm(_)
+                | BlockImpl::Saturate { .. }
+                | BlockImpl::Switch { .. }
+                | BlockImpl::Mux { .. }
+                | BlockImpl::Lut1d { .. }
+                | BlockImpl::Lut2d { .. }
+                | BlockImpl::Lut3d { .. }
+                | BlockImpl::Dq0 { .. }
+                | BlockImpl::GridFault { .. }
+                | BlockImpl::WirelessTx { .. }
+                | BlockImpl::WirelessRx { .. } => {}
+            }
+        }
+    }
+
+    /// Evaluates every block in topological order using pre-indexed sensor values (aligned with
+    /// [`Self::sensor_specs_slice`]) and pushes `(actuator_target_idx, command)` into `out_writes`
+    /// with zero heap allocations.
+    pub fn step_indexed(
         &mut self,
         t: f64,
         dt: f64,
-        sensor_reads: &BTreeMap<String, f64>,
+        sensor_vals: &[Option<f64>],
         tables: &BTreeMap<String, TableAsset>,
-    ) -> BTreeMap<String, f64> {
-        let mut actuator_writes = BTreeMap::new();
-        let order = self.order.clone();
+        out_writes: &mut Vec<(usize, f64)>,
+    ) {
+        out_writes.clear();
+        let SignalGraph {
+            nodes,
+            order,
+            wireless_bus,
+            warnings,
+            ..
+        } = self;
 
-        for idx in order {
-            // Read wired inputs for this block from current outputs (previous-step ZOH on back-edges).
-            let mut in_vals: BTreeMap<String, f64> = BTreeMap::new();
-            for (in_port, (src_idx, src_port)) in &self.nodes[idx].inputs {
-                let v = self.nodes[*src_idx].outputs.get(src_port.as_str()).copied().unwrap_or(0.0);
-                in_vals.insert(in_port.clone(), v);
+        for &idx in order.iter() {
+            // Read wired inputs for this block into stack slots (previous-step ZOH on back-edges).
+            let mut in_buf = [0.0f64; 16];
+            let mut in_present = [false; 16];
+            for &(in_slot, src_idx, src_out_slot) in &nodes[idx].in_bindings {
+                in_buf[in_slot] = nodes[src_idx].out_vals[src_out_slot];
+                in_present[in_slot] = true;
             }
-            let get_in = |k: &str| in_vals.get(k).copied().unwrap_or(0.0);
 
-            let node = &mut self.nodes[idx];
+            let node = &mut nodes[idx];
             match &mut node.imp {
-                BlockImpl::Sensor { meas, scale, offset, default_val } => {
-                    let raw = sensor_reads.get(meas.as_str()).copied().unwrap_or(*default_val);
+                BlockImpl::Sensor { sensor_idx, scale, offset, default_val, .. } => {
+                    let raw = sensor_idx
+                        .and_then(|si| sensor_vals.get(si).copied().flatten())
+                        .unwrap_or(*default_val);
                     let y = *scale * raw + *offset;
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
-                }
-                BlockImpl::Actuator { target, scale, offset, u_min, u_max } => {
-                    let y = (*scale * get_in("in") + *offset).clamp(*u_min, *u_max);
-                    if !target.trim().is_empty() {
-                        actuator_writes.insert(target.clone(), y);
+                    node.out_vals[0] = y;
+                    if !node.channel_vals.is_empty() {
+                        node.channel_vals[0] = y;
                     }
-                    node.channel_vals = vec![y];
+                }
+                BlockImpl::Actuator { target_idx, scale, offset, u_min, u_max, .. } => {
+                    let y = (*scale * in_buf[0] + *offset).clamp(*u_min, *u_max);
+                    if let Some(t_idx) = *target_idx {
+                        out_writes.push((t_idx, y));
+                    }
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Gain { gain, bias } => {
-                    let y = *gain * get_in("in") + *bias;
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = *gain * in_buf[0] + *bias;
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Sum { s, bias } => {
-                    let y = s[0] * get_in("in1") + s[1] * get_in("in2") + s[2] * get_in("in3") + *bias;
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = s[0] * in_buf[0] + s[1] * in_buf[1] + s[2] * in_buf[2] + *bias;
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Math { op, custom, eps, warned } => {
-                    let u1 = get_in("in1");
-                    let u2 = get_in("in2");
+                    let u1 = in_buf[0];
+                    let u2 = in_buf[1];
                     let y = match op.as_str() {
                         "Multiply" => u1 * u2,
                         "Divide" => {
@@ -3495,7 +3895,7 @@ impl SignalGraph {
                             Some(Err(why)) => {
                                 if !*warned {
                                     *warned = true;
-                                    self.warnings.push(format!("{}: the custom expression is not finite at t = {t:.4} s ({why}): the output is 0 for such samples", node.comp_name));
+                                    warnings.push(format!("{}: the custom expression is not finite at t = {t:.4} s ({why}): the output is 0 for such samples", node.comp_name));
                                 }
                                 0.0
                             }
@@ -3504,64 +3904,56 @@ impl SignalGraph {
                         _ => u1,
                     };
                     let y = if y.is_finite() { y } else { 0.0 };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Filter(fs) => {
-                    let y = fs.step(get_in("in"), dt);
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = fs.step(in_buf[0], dt);
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::StateSpace(ss) => {
-                    let u = [get_in("in1"), get_in("in2"), get_in("in3"), get_in("in4")];
-                    let ys = ss.step(&u, dt);
-                    let mut ch = Vec::with_capacity(node.channel_specs.len());
-                    for k in 0..node.channel_specs.len() {
+                    let ys = ss.step_into(&in_buf[..4], dt);
+                    for k in 0..node.channel_vals.len() {
                         let yk = ys.get(k).copied().unwrap_or(0.0);
-                        node.outputs.insert(format!("out{}", k + 1), yk);
-                        ch.push(yk);
+                        node.out_vals[k] = yk;
+                        node.channel_vals[k] = yk;
                     }
-                    node.channel_vals = ch;
                 }
                 BlockImpl::Fmu(fb) => {
-                    let u: Vec<f64> = (0..fb.in_names.len()).map(|k| get_in(&format!("in{}", k + 1))).collect();
-                    let ys = fb.step(dt, &u);
-                    for (k, y) in ys.iter().enumerate() {
-                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    let ys = fb.step(dt, &in_buf[..fb.in_names.len()]);
+                    for (k, &y) in ys.iter().enumerate().take(node.out_vals.len()) {
+                        node.out_vals[k] = y;
+                        node.channel_vals[k] = y;
                     }
-                    node.channel_vals = ys;
                 }
                 BlockImpl::Rom(rb) => {
-                    let u: Vec<f64> = (0..rb.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
-                    let ys = rb.step(dt, &u);
-                    for (k, y) in ys.iter().enumerate() {
-                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    let ys = rb.step(dt, &in_buf[..rb.n_in]);
+                    for (k, &y) in ys.iter().enumerate().take(node.out_vals.len()) {
+                        node.out_vals[k] = y;
+                        node.channel_vals[k] = y;
                     }
-                    node.channel_vals = ys;
                 }
                 BlockImpl::Wasm(wb) => {
-                    let u: Vec<f64> = (0..wb.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
-                    let ys = wb.step(t, dt, &u);
-                    for (k, y) in ys.iter().enumerate() {
-                        node.outputs.insert(format!("out{}", k + 1), *y);
+                    let ys = wb.step(t, dt, &in_buf[..wb.n_in]);
+                    for (k, &y) in ys.iter().enumerate().take(node.out_vals.len()) {
+                        node.out_vals[k] = y;
+                        node.channel_vals[k] = y;
                     }
-                    node.channel_vals = ys;
                 }
                 BlockImpl::Onnx(ob) => {
-                    let u: Vec<f64> = (0..ob.n_in).map(|k| get_in(&format!("in{}", k + 1))).collect();
-                    let ys = ob.step(t, &u);
-                    for (k, y) in ys.iter().enumerate() {
-                        node.outputs.insert(format!("out{}", k + 1), *y);
-                    }
-                    node.channel_vals = ys;
+                    let n_in = ob.n_in;
+                    let n_out = ob.n_out;
+                    ob.step_into(t, &in_buf[..n_in], &mut node.out_vals[..n_out]);
+                    node.channel_vals[..n_out].copy_from_slice(&node.out_vals[..n_out]);
                 }
                 BlockImpl::Delay(ds) => {
-                    let y = ds.step(t, get_in("in"));
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = ds.step(t, in_buf[0]);
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
-                BlockImpl::RateLimit { du_pos, du_neg, y, init_from_input, initialized } => {
-                    let u = get_in("in");
+                BlockImpl::RateLimit { du_pos, du_neg, y, init_from_input, initialized, .. } => {
+                    let u = in_buf[0];
                     if !*initialized {
                         *initialized = true;
                         if *init_from_input {
@@ -3572,78 +3964,77 @@ impl SignalGraph {
                         let hi = *y + *du_pos * dt;
                         *y = u.clamp(lo, hi);
                     }
-                    node.outputs.insert("out".into(), *y);
-                    node.channel_vals = vec![*y];
+                    node.out_vals[0] = *y;
+                    node.channel_vals[0] = *y;
                 }
                 BlockImpl::Saturate { u_min, u_max, knee } => {
-                    let u = get_in("in");
-                    let y = smooth_saturate(u, *u_min, *u_max, *knee);
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = smooth_saturate(in_buf[0], *u_min, *u_max, *knee);
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
-                BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, on } => {
-                    let u = get_in("in");
+                BlockImpl::Relay { on_thresh, off_thresh, v_on, v_off, on, .. } => {
+                    let u = in_buf[0];
                     if !*on && u >= *on_thresh {
                         *on = true;
                     } else if *on && u <= *off_thresh {
                         *on = false;
                     }
                     let y = if *on { *v_on } else { *v_off };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y, if *on { 1.0 } else { 0.0 }];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
+                    node.channel_vals[1] = if *on { 1.0 } else { 0.0 };
                 }
                 BlockImpl::Switch { thresh, strict_gt } => {
-                    let sel = get_in("sel");
+                    let sel = in_buf[2];
                     let hi = if *strict_gt { sel > *thresh } else { sel >= *thresh };
-                    let y = if hi { get_in("in_hi") } else { get_in("in_lo") };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    let y = if hi { in_buf[0] } else { in_buf[1] };
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Mux { mode, w, n_inputs } => {
-                    let us = [get_in("in1"), get_in("in2"), get_in("in3"), get_in("in4")];
                     let cnt = (*n_inputs).clamp(1, 4);
                     let y = match mode.as_str() {
                         "Indexed select" => {
-                            let i = (get_in("sel").round() as isize - 1).clamp(0, (cnt - 1) as isize) as usize;
-                            us[i]
+                            let i = (in_buf[4].round() as isize - 1).clamp(0, (cnt - 1) as isize) as usize;
+                            in_buf[i]
                         }
-                        "Average" => us[..cnt].iter().sum::<f64>() / cnt as f64,
-                        "Min" => us[..cnt].iter().copied().fold(f64::INFINITY, f64::min),
-                        "Max" => us[..cnt].iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                        _ => w[0] * us[0] + w[1] * us[1] + w[2] * us[2] + w[3] * us[3],
+                        "Average" => in_buf[..cnt].iter().sum::<f64>() / cnt as f64,
+                        "Min" => in_buf[..cnt].iter().copied().fold(f64::INFINITY, f64::min),
+                        "Max" => in_buf[..cnt].iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        _ => w[0] * in_buf[0] + w[1] * in_buf[1] + w[2] * in_buf[2] + w[3] * in_buf[3],
                     };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Lut1d { table_name, inline } => {
-                    let u1 = get_in("in1");
+                    let u1 = in_buf[0];
                     let y = if !table_name.is_empty() {
                         tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_1d(u1)).unwrap_or(0.0)
                     } else {
                         inline.as_ref().map(|tb| tb.eval_1d(u1)).unwrap_or(0.0)
                     };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Lut2d { table_name, inline } => {
-                    let (u1, u2) = (get_in("in1"), get_in("in2"));
+                    let (u1, u2) = (in_buf[0], in_buf[1]);
                     let y = if !table_name.is_empty() {
                         tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_2d(u1, u2)).unwrap_or(0.0)
                     } else {
                         inline.as_ref().map(|tb| tb.eval_2d(u1, u2)).unwrap_or(0.0)
                     };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::Lut3d { table_name, inline } => {
-                    let (u1, u2, u3) = (get_in("in1"), get_in("in2"), get_in("in3"));
+                    let (u1, u2, u3) = (in_buf[0], in_buf[1], in_buf[2]);
                     let y = if !table_name.is_empty() {
                         tables.get(table_name.as_str()).or(inline.as_ref()).map(|tb| tb.eval_3d(u1, u2, u3)).unwrap_or(0.0)
                     } else {
                         inline.as_ref().map(|tb| tb.eval_3d(u1, u2, u3)).unwrap_or(0.0)
                     };
-                    node.outputs.insert("out".into(), y);
-                    node.channel_vals = vec![y];
+                    node.out_vals[0] = y;
+                    node.channel_vals[0] = y;
                 }
                 BlockImpl::StateMachine {
                     states,
@@ -3653,13 +4044,14 @@ impl SignalGraph {
                     min_dwell,
                     transition_count,
                     initialized,
+                    ..
                 } => {
                     if !*initialized {
                         *initialized = true;
                         *enter_t = t;
                     }
                     let dwell = (t - *enter_t).max(0.0);
-                    let (u1, u2, u3) = (get_in("in1"), get_in("in2"), get_in("in3"));
+                    let (u1, u2, u3) = (in_buf[0], in_buf[1], in_buf[2]);
                     if dwell + 1e-12 >= *min_dwell {
                         for tr in transitions.iter() {
                             if tr.from == *active && tr.guards.iter().all(|g| eval_guard(g, u1, u2, u3, dwell, t)) {
@@ -3673,36 +4065,35 @@ impl SignalGraph {
                     let val = states[*active].1;
                     let sid = *active as f64;
                     let dwell_now = (t - *enter_t).max(0.0);
-                    node.outputs.insert("out".into(), val);
-                    node.outputs.insert("state_id".into(), sid);
-                    node.channel_vals = vec![val, sid, dwell_now, *transition_count as f64];
+                    node.out_vals[0] = val;
+                    node.out_vals[1] = sid;
+                    node.channel_vals[0] = val;
+                    node.channel_vals[1] = sid;
+                    node.channel_vals[2] = dwell_now;
+                    node.channel_vals[3] = *transition_count as f64;
                 }
                 BlockImpl::PidGs(pid) => {
-                    let u = pid.step(get_in("sp"), get_in("meas"), get_in("sched"), dt, tables);
+                    let u = pid.step(in_buf[0], in_buf[1], in_buf[2], dt, tables);
                     let (kp, ki, kd) = pid.last_gains();
-                    node.outputs.insert("out".into(), u);
-                    node.channel_vals = vec![u, kp, ki, kd];
+                    node.out_vals[0] = u;
+                    node.channel_vals[0] = u;
+                    node.channel_vals[1] = kp;
+                    node.channel_vals[2] = ki;
+                    node.channel_vals[3] = kd;
                 }
                 BlockImpl::Dq0 { inverse, power_invariant } => {
-                    let (x1, x2, x3, th) = (get_in("in1"), get_in("in2"), get_in("in3"), get_in("theta"));
                     let y = if *inverse {
-                        clarke_park_dq0_to_abc(x1, x2, x3, th, *power_invariant)
+                        clarke_park_dq0_to_abc(in_buf[0], in_buf[1], in_buf[2], in_buf[3], *power_invariant)
                     } else {
-                        clarke_park_abc_to_dq0(x1, x2, x3, th, *power_invariant)
+                        clarke_park_abc_to_dq0(in_buf[0], in_buf[1], in_buf[2], in_buf[3], *power_invariant)
                     };
-                    node.outputs.insert("out1".into(), y[0]);
-                    node.outputs.insert("out2".into(), y[1]);
-                    node.outputs.insert("out3".into(), y[2]);
-                    node.channel_vals = vec![y[0], y[1], y[2]];
+                    node.out_vals[..3].copy_from_slice(&y);
+                    node.channel_vals[..3].copy_from_slice(&y);
                 }
                 BlockImpl::Pll(pll) => {
-                    let out = pll.step(get_in("va"), get_in("vb"), get_in("vc"), dt);
-                    node.outputs.insert("theta".into(), out[0]);
-                    node.outputs.insert("omega".into(), out[1]);
-                    node.outputs.insert("freq".into(), out[2]);
-                    node.outputs.insert("vd".into(), out[3]);
-                    node.outputs.insert("vq".into(), out[4]);
-                    node.channel_vals = out.to_vec();
+                    let out = pll.step(in_buf[0], in_buf[1], in_buf[2], dt);
+                    node.out_vals[..5].copy_from_slice(&out);
+                    node.channel_vals[..5].copy_from_slice(&out);
                 }
                 BlockImpl::GridFault {
                     v_peak,
@@ -3718,12 +4109,10 @@ impl SignalGraph {
                     let active = t >= *t_fault && t <= *t_clear;
                     let shift = 2.0 * PI / 3.0;
                     let [va, vb, vc] = if *has_wired_input {
-                        let [ia, ib, ic] = [get_in("va_in"), get_in("vb_in"), get_in("vc_in")];
+                        let [ia, ib, ic] = [in_buf[0], in_buf[1], in_buf[2]];
                         if !active {
                             [ia, ib, ic]
                         } else {
-                            // Rotate positive-sequence component in dq0 by phase_jump and scale by v_rem,
-                            // then add negative-sequence component scaled by v_neg.
                             let th = *omega * t + *phase0;
                             let [vd, vq, v0] = clarke_park_abc_to_dq0(ia, ib, ic, th, false);
                             let pos = clarke_park_dq0_to_abc(*v_rem * vd, *v_rem * vq, v0, th + *phase_jump, false);
@@ -3746,76 +4135,81 @@ impl SignalGraph {
                         ]
                     };
                     let fflag = if active { 1.0 } else { 0.0 };
-                    node.outputs.insert("va".into(), va);
-                    node.outputs.insert("vb".into(), vb);
-                    node.outputs.insert("vc".into(), vc);
-                    node.outputs.insert("fault_active".into(), fflag);
-                    node.channel_vals = vec![va, vb, vc, fflag];
+                    let vals = [va, vb, vc, fflag];
+                    node.out_vals[..4].copy_from_slice(&vals);
+                    node.channel_vals[..4].copy_from_slice(&vals);
                 }
                 BlockImpl::WirelessTx { tag } => {
-                    let v = get_in("in");
-                    self.wireless_bus.insert(tag.clone(), v);
-                    node.channel_vals = vec![v];
+                    let v = in_buf[0];
+                    if let Some(slot) = wireless_bus.get_mut(tag.as_str()) {
+                        *slot = v;
+                    } else {
+                        wireless_bus.insert(tag.clone(), v);
+                    }
+                    node.channel_vals[0] = v;
                 }
                 BlockImpl::WirelessRx { tag, default_val } => {
-                    let v = self.wireless_bus.get(tag.as_str()).copied().unwrap_or(*default_val);
-                    node.outputs.insert("out".into(), v);
-                    node.channel_vals = vec![v];
+                    let v = wireless_bus.get(tag.as_str()).copied().unwrap_or(*default_val);
+                    node.out_vals[0] = v;
+                    node.channel_vals[0] = v;
                 }
                 BlockImpl::RoboticsIk(blk) => {
-                    let (q_out, pe, re) = blk.step(&in_vals, sensor_reads);
-                    let n_dof = blk.chain.n_dof();
-                    let mut ch = Vec::with_capacity(n_dof + 2);
-                    for k in 0..crate::robotics::MAX_DOF {
-                        let v = q_out.get(k).copied().unwrap_or(0.0);
-                        node.outputs.insert(format!("out{}", k + 1), v);
-                        if k < n_dof {
-                            ch.push(v);
-                        }
-                    }
-                    ch.push(pe);
-                    ch.push(re);
-                    node.channel_vals = ch;
+                    let in_6: [f64; 6] = [in_buf[0], in_buf[1], in_buf[2], in_buf[3], in_buf[4], in_buf[5]];
+                    let pres_6: [bool; 6] = [in_present[0], in_present[1], in_present[2], in_present[3], in_present[4], in_present[5]];
+                    let (q_out, pe, re) = blk.step_into(&in_6, &pres_6, sensor_vals);
+                    let n_dof = q_out.len();
+                    node.out_vals[..n_dof].copy_from_slice(q_out);
+                    node.out_vals[n_dof..crate::robotics::MAX_DOF].fill(0.0);
+                    node.channel_vals[..n_dof].copy_from_slice(q_out);
+                    node.channel_vals[n_dof] = pe;
+                    node.channel_vals[n_dof + 1] = re;
                 }
                 BlockImpl::RoboticsDiffIk(blk) => {
-                    let twist = [
-                        get_in("in1"),
-                        get_in("in2"),
-                        get_in("in3"),
-                        get_in("in4"),
-                        get_in("in5"),
-                        get_in("in6"),
-                    ];
-                    let qd_out = blk.step(dt, &twist, sensor_reads);
-                    let n_dof = blk.chain.n_dof();
-                    let mut ch = Vec::with_capacity(n_dof);
-                    for k in 0..crate::robotics::MAX_DOF {
-                        let v = qd_out.get(k).copied().unwrap_or(0.0);
-                        node.outputs.insert(format!("out{}", k + 1), v);
-                        if k < n_dof {
-                            ch.push(v);
-                        }
-                    }
-                    node.channel_vals = ch;
+                    let twist = [in_buf[0], in_buf[1], in_buf[2], in_buf[3], in_buf[4], in_buf[5]];
+                    let qd_out = blk.step_into(dt, &twist, sensor_vals);
+                    let n_dof = qd_out.len();
+                    node.out_vals[..n_dof].copy_from_slice(qd_out);
+                    node.out_vals[n_dof..crate::robotics::MAX_DOF].fill(0.0);
+                    node.channel_vals[..n_dof].copy_from_slice(qd_out);
                 }
                 BlockImpl::RoboticsOsc(blk) => {
-                    let (tau_out, pe, fe) = blk.step(dt, &in_vals, sensor_reads);
-                    let n_dof = blk.chain.n_dof();
-                    let mut ch = Vec::with_capacity(n_dof + 2);
-                    for k in 0..crate::robotics::MAX_DOF {
-                        let v = tau_out.get(k).copied().unwrap_or(0.0);
-                        node.outputs.insert(format!("out{}", k + 1), v);
-                        if k < n_dof {
-                            ch.push(v);
-                        }
-                    }
-                    ch.push(pe);
-                    ch.push(fe);
-                    node.channel_vals = ch;
+                    let in_7: [f64; 7] = [in_buf[0], in_buf[1], in_buf[2], in_buf[3], in_buf[4], in_buf[5], in_buf[6]];
+                    let pres_7: [bool; 7] = [in_present[0], in_present[1], in_present[2], in_present[3], in_present[4], in_present[5], in_present[6]];
+                    let (tau_out, pe, fe) = blk.step_into(dt, &in_7, &pres_7, sensor_vals);
+                    let n_dof = tau_out.len();
+                    node.out_vals[..n_dof].copy_from_slice(tau_out);
+                    node.out_vals[n_dof..crate::robotics::MAX_DOF].fill(0.0);
+                    node.channel_vals[..n_dof].copy_from_slice(tau_out);
+                    node.channel_vals[n_dof] = pe;
+                    node.channel_vals[n_dof + 1] = fe;
                 }
             }
         }
+    }
 
+    /// Evaluates every block in topological order at simulation time `t` [s] with step size `dt` [s],
+    /// returning actuator writes (`target_spec -> command_value`).
+    pub fn step(
+        &mut self,
+        t: f64,
+        dt: f64,
+        sensor_reads: &BTreeMap<String, f64>,
+        tables: &BTreeMap<String, TableAsset>,
+    ) -> BTreeMap<String, f64> {
+        self.scratch_sensor_vals.resize(self.sensor_specs.len(), None);
+        for (i, spec) in self.sensor_specs.iter().enumerate() {
+            self.scratch_sensor_vals[i] = sensor_reads.get(spec.as_str()).copied();
+        }
+        let mut writes = std::mem::take(&mut self.scratch_writes);
+        let mut svals = std::mem::take(&mut self.scratch_sensor_vals);
+        self.step_indexed(t, dt, &svals, tables, &mut writes);
+        let mut actuator_writes = BTreeMap::new();
+        for &(t_idx, y) in &writes {
+            actuator_writes.insert(self.actuator_targets[t_idx].clone(), y);
+        }
+        svals.fill(None);
+        self.scratch_sensor_vals = svals;
+        self.scratch_writes = writes;
         actuator_writes
     }
 }
@@ -4856,5 +5250,53 @@ mod tests {
         f_ext[2] = crate::robotics::SerialChain::wrench_at_world_point(fk3.tcp_pos, [0.0, 0.0, 20.0], [0.0; 3]);
         let qdd_eq = chain3.aba_with_ext(&q_osc, &[0.0; 3], &tau_osc, &f_ext).unwrap();
         assert!(qdd_eq.iter().all(|v| v.abs() < 1e-9), "OSC equilibrium failed: {qdd_eq:?}");
+    }
+
+    #[test]
+    fn ctl_onnx_zero_rate_t0_double_tick_preserves_delay_and_resets() {
+        let weights = r#"{
+            "layers": [{
+                "weights": [[1.0]],
+                "bias": [0.0],
+                "activation": "linear"
+            }]
+        }"#;
+        let mut p = Project::default();
+        p.components.push(make_comp(1, "ctl_sensor", "S", vec![("meas", Value::Text("u".into()))]));
+        p.components.push(make_comp(
+            2,
+            "ctl_onnx",
+            "Pol",
+            vec![
+                ("weights_json", Value::Text(weights.into())),
+                ("n_in", Value::Int(1)),
+                ("n_out", Value::Int(1)),
+                ("rate", Value::Num(0.0)),
+                ("delay_steps", Value::Int(2)),
+            ],
+        ));
+        p.connections.push(wire(1, "out", 2, "in1"));
+
+        let mut g = build_signal_graph(&p, 0).unwrap().unwrap();
+        let tables = BTreeMap::new();
+        // Simulate sample(0.0) followed by step(0.0) at t = 0.0
+        g.step(0.0, 0.0, &BTreeMap::from([("u".into(), 10.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 0.0).abs() < 1e-12);
+        g.step(0.0, 0.0, &BTreeMap::from([("u".into(), 10.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 0.0).abs() < 1e-12);
+        g.step(0.01, 0.01, &BTreeMap::from([("u".into(), 20.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 0.0).abs() < 1e-12);
+        // At step 2 (t = 0.02), the action from t = 0.0 (10.0) emerges — exact 2-tick delay!
+        g.step(0.02, 0.01, &BTreeMap::from([("u".into(), 30.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 10.0).abs() < 1e-12);
+
+        // Reset restores exact t = 0 state
+        g.reset_state();
+        g.step(0.0, 0.0, &BTreeMap::from([("u".into(), 5.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 0.0).abs() < 1e-12);
+        g.step(0.01, 0.01, &BTreeMap::from([("u".into(), 6.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 0.0).abs() < 1e-12);
+        g.step(0.02, 0.01, &BTreeMap::from([("u".into(), 7.0)]), &tables);
+        assert!((g.output_of("Pol", "out1").unwrap() - 5.0).abs() < 1e-12);
     }
 }

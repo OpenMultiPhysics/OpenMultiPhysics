@@ -264,14 +264,18 @@ impl Built {
         // Fixed-cadence path: bit-identical for SteppingMode::Fixed and mandatory for TDPF hydrodynamics.
         if !self.substeps.use_adaptive_mech() || self.hydro.is_some() {
             let mut mech_dt = self.substeps.mech_dt;
-            // When explicitly-coupled tendons / mimic joints require a smaller stability step
-            // (e.g. low inertia or high damping) and TDPF does not lock the step size, substep
-            // automatically up to 64 substeps per macro step.
-            if self.hydro.is_none()
-                && let Some(td_dt) = self.tendon.as_ref().and_then(|td| td.max_stable_dt())
-            {
-                let td_dt_capped = td_dt.max(dt / 64.0);
-                mech_dt = if mech_dt > 0.0 { mech_dt.min(td_dt_capped) } else { td_dt_capped };
+            // When explicitly-coupled tendons / mimic joints / hydroelastic contacts require a
+            // smaller stability step (e.g. low inertia or high stiffness) and TDPF does not lock
+            // the step size, substep automatically up to 64 substeps per macro step.
+            if self.hydro.is_none() {
+                let mut explicit_dt = self.tendon.as_ref().and_then(|td| td.max_stable_dt());
+                if let Some(he_dt) = self.hydroelastic.as_ref().and_then(|he| he.max_stable_dt()) {
+                    explicit_dt = Some(explicit_dt.map_or(he_dt, |d| d.min(he_dt)));
+                }
+                if let Some(ex_dt) = explicit_dt {
+                    let ex_dt_capped = ex_dt.max(dt / 64.0);
+                    mech_dt = if mech_dt > 0.0 { mech_dt.min(ex_dt_capped) } else { ex_dt_capped };
+                }
             }
             if mech_dt > 0.0 && mech_dt < dt * (1.0 - 1e-9) {
                 let n = (dt / mech_dt).ceil().clamp(1.0, 10_000.0) as usize;
@@ -343,6 +347,9 @@ impl Built {
         let mut dt_coarse = dt;
         if let Some(td_dt) = self.tendon.as_ref().and_then(|td| td.max_stable_dt()) {
             dt_coarse = dt_coarse.min(td_dt.max(dt / 64.0));
+        }
+        if let Some(he_dt) = self.hydroelastic.as_ref().and_then(|he| he.max_stable_dt()) {
+            dt_coarse = dt_coarse.min(he_dt.max(dt / 64.0));
         }
         let dt_floor = 5e-4_f64.min(dt_coarse);
         let dt_fine = if self.substeps.mech_dt > 0.0 {

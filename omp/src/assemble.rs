@@ -642,7 +642,7 @@ pub struct Ctx {
     pub sim: Sim,
     channels: Vec<Channel>,
     pub(crate) visuals: Vec<Visual>,
-    arrows: Vec<ArrowMeta>,
+    pub(crate) arrows: Vec<ArrowMeta>,
     /// particle clouds: (cloud id, particle count)
     clouds: Vec<(i32, usize)>,
     pub(crate) terrains: Vec<DynTerrain>,
@@ -2716,11 +2716,16 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         he.pre_step(&mut cx.sim, 0.0)?;
     }
     let mut vbd = crate::vbd::link::build(&mut cx, project, case, &targets)?;
+    let mut mp_next = cx.mp_solids.len();
     if let Some(vb) = vbd.as_mut() {
         vb.pre_step(&mut cx.sim, 0.0)?;
-        let mp_base = cx.mp_solids.len();
-        vb.set_mp_base(mp_base);
-        cx.visuals.extend(vb.visuals(mp_base));
+        vb.set_mp_base(mp_next);
+        cx.visuals.extend(vb.visuals(mp_next));
+        mp_next += vb.mesh_count();
+    }
+    if let Some(td) = tendon.as_mut() {
+        td.set_mp_base(mp_next);
+        cx.visuals.extend(td.visuals(mp_next));
     }
     // control blocks (PID) across the solvers
     let control = crate::control::build(&mut cx, project, case)?;

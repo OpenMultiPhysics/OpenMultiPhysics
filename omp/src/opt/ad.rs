@@ -72,13 +72,7 @@ impl<const N: usize> Dual64<N> {
     #[inline]
     pub fn sqrt(self) -> Self {
         let s = self.val.sqrt();
-        let deriv = if s > 0.0 {
-            0.5 / s
-        } else if self.val == 0.0 {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        };
+        let deriv = if self.val > 0.0 { 0.5 / s } else { 0.0 };
         self.chain(s, deriv)
     }
 

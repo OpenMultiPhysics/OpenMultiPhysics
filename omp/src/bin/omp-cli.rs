@@ -1124,7 +1124,7 @@ fn render_command(args: &[String]) {
     let report = run_export(&src, &job, &mut |p: &ExportProgress| {
         if p.last_file != last_reported {
             if let Some(f) = &p.last_file {
-                let eta = p.eta_s.map_or(String::new(), |e| format!(", about {e:.0} s left"));
+                let eta = p.eta_s.map_or(String::new(), |e| format!(", ~{e:.0}s remaining"));
                 eprintln!("render: [{}/{}] {}{eta}", p.done, p.total, f.display());
             }
             last_reported = p.last_file.clone();

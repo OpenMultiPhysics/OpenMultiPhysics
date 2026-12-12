@@ -435,26 +435,37 @@ impl Drop for OrtTensorTypeInfoGuard<'_> {
     }
 }
 
+struct OrtSessionState {
+    session: *mut OrtSession,
+    mem_info: *mut OrtMemoryInfo,
+    buf_f32: Vec<f32>,
+    buf_f64: Vec<f64>,
+}
+
 struct OrtSessionHandle {
     runtime: Arc<OrtRuntime>,
-    session: Mutex<*mut OrtSession>,
+    state: Mutex<OrtSessionState>,
     provider: String,
     input_name: CString,
     output_name: CString,
 }
 
 // SAFETY: `OrtSessionHandle` holds an `Arc<OrtRuntime>` keeping the environment and library alive,
-// and serializes `OrtApi::Run` calls on `session` via `Mutex`.
+// and serializes `OrtApi::Run` calls and scratch buffer reuse via `Mutex`.
 unsafe impl Send for OrtSessionHandle {}
 unsafe impl Sync for OrtSessionHandle {}
 
 impl Drop for OrtSessionHandle {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.session.lock()
-            && !guard.is_null()
-        {
-            unsafe { (self.runtime.api.release_session)(*guard) };
-            *guard = ptr::null_mut();
+        if let Ok(mut guard) = self.state.lock() {
+            if !guard.mem_info.is_null() {
+                unsafe { (self.runtime.api.release_memory_info)(guard.mem_info) };
+                guard.mem_info = ptr::null_mut();
+            }
+            if !guard.session.is_null() {
+                unsafe { (self.runtime.api.release_session)(guard.session) };
+                guard.session = ptr::null_mut();
+            }
         }
     }
 }
@@ -463,33 +474,21 @@ impl OrtSessionHandle {
     fn run_f32(&self, input_f32: &[f32], batch_size: usize, dim: usize) -> Result<Vec<f64>, String> {
         let api = &self.runtime.api;
         let sess_guard = self
-            .session
+            .state
             .lock()
             .map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
-        let session = *sess_guard;
-        if session.is_null() {
+        let session = sess_guard.session;
+        let mem_info = sess_guard.mem_info;
+        if session.is_null() || mem_info.is_null() {
             return Err("ONNX Runtime session handle is null".to_string());
         }
-
-        let mut mem_info_ptr: *mut OrtMemoryInfo = ptr::null_mut();
-        unsafe {
-            api.check_status(
-                (api.create_cpu_memory_info)(
-                    ORT_ARENA_ALLOCATOR,
-                    ORT_MEM_TYPE_DEFAULT,
-                    &mut mem_info_ptr,
-                ),
-                "CreateCpuMemoryInfo",
-            )?;
-        }
-        let mem_info = OrtMemoryInfoGuard { api, ptr: mem_info_ptr };
 
         let shape: [i64; 2] = [batch_size as i64, dim as i64];
         let mut input_val_ptr: *mut OrtValue = ptr::null_mut();
         unsafe {
             api.check_status(
                 (api.create_tensor_with_data)(
-                    mem_info.ptr,
+                    mem_info,
                     input_f32.as_ptr() as *mut c_void,
                     std::mem::size_of_val(input_f32),
                     shape.as_ptr(),
@@ -570,44 +569,44 @@ impl OrtSessionHandle {
         input_is_f64: bool,
         output_is_f64: bool,
     ) -> Result<Vec<f64>, String> {
+        let mut out = Vec::new();
+        self.run_vector_into(inputs, shape, input_is_f64, output_is_f64, &mut out)?;
+        Ok(out)
+    }
+
+    fn run_vector_into(
+        &self,
+        inputs: &[f64],
+        shape: &[i64],
+        input_is_f64: bool,
+        output_is_f64: bool,
+        out: &mut Vec<f64>,
+    ) -> Result<(), String> {
         let api = &self.runtime.api;
-        let sess_guard = self
-            .session
+        let mut sess_guard = self
+            .state
             .lock()
             .map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
-        let session = *sess_guard;
-        if session.is_null() {
+        let state = &mut *sess_guard;
+        if state.session.is_null() || state.mem_info.is_null() {
             return Err("ONNX Runtime session handle is null".to_string());
         }
 
-        let mut mem_info_ptr: *mut OrtMemoryInfo = ptr::null_mut();
-        unsafe {
-            api.check_status(
-                (api.create_cpu_memory_info)(
-                    ORT_ARENA_ALLOCATOR,
-                    ORT_MEM_TYPE_DEFAULT,
-                    &mut mem_info_ptr,
-                ),
-                "CreateCpuMemoryInfo",
-            )?;
-        }
-        let mem_info = OrtMemoryInfoGuard { api, ptr: mem_info_ptr };
-
-        // Keep backing float32 buffer alive until `OrtApi::Run` finishes.
-        let mut buf_f32: Vec<f32> = Vec::new();
-        let mut buf_f64: Vec<f64> = Vec::new();
+        // Reuse cached input conversion buffer while keeping it alive through `OrtApi::Run`.
         let (raw_ptr, byte_len, elem_type) = if input_is_f64 {
-            buf_f64.extend_from_slice(inputs);
+            state.buf_f64.clear();
+            state.buf_f64.extend_from_slice(inputs);
             (
-                buf_f64.as_mut_ptr() as *mut c_void,
-                std::mem::size_of_val(buf_f64.as_slice()),
+                state.buf_f64.as_mut_ptr() as *mut c_void,
+                std::mem::size_of_val(state.buf_f64.as_slice()),
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
             )
         } else {
-            buf_f32.extend(inputs.iter().map(|&v| v as f32));
+            state.buf_f32.clear();
+            state.buf_f32.extend(inputs.iter().map(|&v| v as f32));
             (
-                buf_f32.as_mut_ptr() as *mut c_void,
-                std::mem::size_of_val(buf_f32.as_slice()),
+                state.buf_f32.as_mut_ptr() as *mut c_void,
+                std::mem::size_of_val(state.buf_f32.as_slice()),
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             )
         };
@@ -616,7 +615,7 @@ impl OrtSessionHandle {
         unsafe {
             api.check_status(
                 (api.create_tensor_with_data)(
-                    mem_info.ptr,
+                    state.mem_info,
                     raw_ptr,
                     byte_len,
                     shape.as_ptr(),
@@ -637,7 +636,7 @@ impl OrtSessionHandle {
         unsafe {
             api.check_status(
                 (api.run)(
-                    session,
+                    state.session,
                     ptr::null(),
                     in_names.as_ptr(),
                     in_vals.as_ptr(),
@@ -681,15 +680,17 @@ impl OrtSessionHandle {
         if data_ptr.is_null() {
             return Err("ONNX Runtime output tensor data pointer is null".to_string());
         }
+        out.clear();
         if output_is_f64 {
             let out_slice =
                 unsafe { std::slice::from_raw_parts(data_ptr as *const f64, elem_count) };
-            Ok(out_slice.to_vec())
+            out.extend_from_slice(out_slice);
         } else {
             let out_slice =
                 unsafe { std::slice::from_raw_parts(data_ptr as *const f32, elem_count) };
-            Ok(out_slice.iter().map(|&v| v as f64).collect())
+            out.extend(out_slice.iter().map(|&v| v as f64));
         }
+        Ok(())
     }
 }
 
@@ -1478,6 +1479,24 @@ fn try_create_ort_session_named(
         }
     }
 
+    let c_in = CString::new(input_name)
+        .map_err(|_| format!("ONNX input tensor name '{input_name}' contains an interior NUL"))?;
+    let c_out = CString::new(output_name)
+        .map_err(|_| format!("ONNX output tensor name '{output_name}' contains an interior NUL"))?;
+
+    let mut mem_info_ptr: *mut OrtMemoryInfo = ptr::null_mut();
+    unsafe {
+        api.check_status(
+            (api.create_cpu_memory_info)(
+                ORT_ARENA_ALLOCATOR,
+                ORT_MEM_TYPE_DEFAULT,
+                &mut mem_info_ptr,
+            ),
+            "CreateCpuMemoryInfo",
+        )?;
+    }
+    let mut mem_info_guard = OrtMemoryInfoGuard { api, ptr: mem_info_ptr };
+
     let mut sess_ptr: *mut OrtSession = ptr::null_mut();
     unsafe {
         api.check_status(
@@ -1494,15 +1513,17 @@ fn try_create_ort_session_named(
     if sess_ptr.is_null() {
         return Err("CreateSessionFromArray returned null OrtSession".to_string());
     }
-
-    let c_in = CString::new(input_name)
-        .map_err(|_| format!("ONNX input tensor name '{input_name}' contains an interior NUL"))?;
-    let c_out = CString::new(output_name)
-        .map_err(|_| format!("ONNX output tensor name '{output_name}' contains an interior NUL"))?;
+    let mem_info = mem_info_guard.ptr;
+    mem_info_guard.ptr = ptr::null_mut();
 
     Ok(OrtSessionHandle {
         runtime: Arc::clone(rt),
-        session: Mutex::new(sess_ptr),
+        state: Mutex::new(OrtSessionState {
+            session: sess_ptr,
+            mem_info,
+            buf_f32: Vec::new(),
+            buf_f64: Vec::new(),
+        }),
         provider: candidate.provider_name().to_string(),
         input_name: c_in,
         output_name: c_out,
@@ -1861,6 +1882,13 @@ fn static_feature_dim(dims: &[Option<i64>]) -> Option<usize> {
     if dims.len() == 1 {
         return dims[0].filter(|&d| d > 0).map(|d| d as usize);
     }
+    // Single-sample feature dim only applies when the leading batch dimension is dynamic
+    // (`None`) or fixed to 1 (`Some(1)`); guard fixed static batch sizes > 1 (or <= 0).
+    if let Some(batch) = dims[0]
+        && batch != 1
+    {
+        return None;
+    }
     // For batch-leading shapes like [batch, n] or [1, n], return the product of trailing static dims.
     let mut prod = 1usize;
     for d in &dims[1..] {
@@ -2157,6 +2185,20 @@ impl RustMlpModel {
     }
 
     fn eval(&self, inputs: &[f64]) -> Result<Vec<f64>, String> {
+        let mut cur = Vec::with_capacity(self.in_dim);
+        let mut next = Vec::new();
+        let mut out = Vec::with_capacity(self.out_dim);
+        self.eval_into(inputs, &mut cur, &mut next, &mut out)?;
+        Ok(out)
+    }
+
+    fn eval_into(
+        &self,
+        inputs: &[f64],
+        cur: &mut Vec<f64>,
+        next: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+    ) -> Result<(), String> {
         if inputs.len() != self.in_dim {
             return Err(format!(
                 "MLP policy input length mismatch: expected {}, got {}",
@@ -2168,7 +2210,8 @@ impl RustMlpModel {
             return Err("MLP policy received non-finite input".to_string());
         }
 
-        let mut cur: Vec<f64> = inputs.to_vec();
+        cur.clear();
+        cur.extend_from_slice(inputs);
         if let Some(mean) = &self.obs_mean {
             for (x, &m) in cur.iter_mut().zip(mean.iter()) {
                 *x -= m;
@@ -2180,7 +2223,6 @@ impl RustMlpModel {
             }
         }
 
-        let mut next = Vec::new();
         for layer in &self.layers {
             next.clear();
             next.reserve(layer.out_dim);
@@ -2193,7 +2235,7 @@ impl RustMlpModel {
                 }
                 next.push(eval_policy_activation(acc, layer.activation));
             }
-            std::mem::swap(&mut cur, &mut next);
+            std::mem::swap(cur, next);
         }
 
         if let Some(scale) = &self.act_scale {
@@ -2209,7 +2251,9 @@ impl RustMlpModel {
         if !cur.iter().all(|v| v.is_finite()) {
             return Err("MLP policy produced non-finite output".to_string());
         }
-        Ok(cur)
+        out.clear();
+        out.extend_from_slice(cur);
+        Ok(())
     }
 }
 
@@ -2372,6 +2416,15 @@ struct OrtPolicySession {
     meta: OnnxIoMeta,
     in_dim: Option<usize>,
     out_dim: Option<usize>,
+    fixed_shape: Option<Vec<i64>>,
+    input_is_f64: bool,
+    output_is_f64: bool,
+}
+
+#[derive(Clone, Default)]
+struct MlpScratch {
+    cur: Vec<f64>,
+    next: Vec<f64>,
 }
 
 #[derive(Clone)]
@@ -2388,6 +2441,7 @@ enum SessionBackend {
 #[derive(Clone)]
 pub struct OnnxModelSession {
     backend: SessionBackend,
+    scratch: MlpScratch,
 }
 
 impl fmt::Debug for OnnxModelSession {
@@ -2473,13 +2527,22 @@ impl OnnxModelSession {
                 Ok(handle) => {
                     let in_dim = static_feature_dim(&meta.input.dims);
                     let out_dim = static_feature_dim(&meta.output.dims);
+                    let fixed_shape = in_dim.and_then(|d| resolve_input_shape(&meta.input.dims, d).ok());
+                    let input_is_f64 =
+                        meta.input.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
+                    let output_is_f64 =
+                        meta.output.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
                     return Ok(Self {
                         backend: SessionBackend::Ort(Arc::new(OrtPolicySession {
                             handle,
                             meta,
                             in_dim,
                             out_dim,
+                            fixed_shape,
+                            input_is_f64,
+                            output_is_f64,
                         })),
+                        scratch: MlpScratch::default(),
                     });
                 }
                 Err(e) => last_err = e,
@@ -2500,12 +2563,57 @@ impl OnnxModelSession {
         let model = RustMlpModel::from_spec(spec)?;
         Ok(Self {
             backend: SessionBackend::RustMlp(Arc::new(model)),
+            scratch: MlpScratch {
+                cur: Vec::with_capacity(64),
+                next: Vec::with_capacity(64),
+            },
         })
+    }
+
+    /// Evaluates the model on a 1D input vector `inputs`, writing outputs into `out` and reusing
+    /// cached session scratch buffers (zero heap allocations after warmup).
+    pub fn eval_into(&mut self, inputs: &[f64], out: &mut Vec<f64>) -> Result<(), String> {
+        match &self.backend {
+            SessionBackend::RustMlp(model) => {
+                model.eval_into(inputs, &mut self.scratch.cur, &mut self.scratch.next, out)
+            }
+            SessionBackend::Ort(sess) => {
+                if !inputs.iter().all(|v| v.is_finite()) {
+                    return Err("ONNX policy received non-finite input".to_string());
+                }
+                if let (Some(expected), Some(shape)) = (sess.in_dim, sess.fixed_shape.as_ref())
+                    && inputs.len() == expected
+                {
+                    sess.handle.run_vector_into(
+                        inputs,
+                        shape,
+                        sess.input_is_f64,
+                        sess.output_is_f64,
+                        out,
+                    )?;
+                } else {
+                    let shape = resolve_input_shape(&sess.meta.input.dims, inputs.len())?;
+                    sess.handle.run_vector_into(
+                        inputs,
+                        &shape,
+                        sess.input_is_f64,
+                        sess.output_is_f64,
+                        out,
+                    )?;
+                }
+                if !out.iter().all(|v| v.is_finite()) {
+                    return Err("ONNX policy produced non-finite output".to_string());
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Evaluates the model on a 1D input vector `inputs` and returns the 1D output vector.
     pub fn eval(&mut self, inputs: &[f64]) -> Result<Vec<f64>, String> {
-        self.eval_ref(inputs)
+        let mut out = Vec::new();
+        self.eval_into(inputs, &mut out)?;
+        Ok(out)
     }
 
     /// Shared-reference variant of [`Self::eval`] (ONNX Runtime execution is mutex-synchronized).
@@ -2516,12 +2624,14 @@ impl OnnxModelSession {
                 if !inputs.iter().all(|v| v.is_finite()) {
                     return Err("ONNX policy received non-finite input".to_string());
                 }
-                let shape = resolve_input_shape(&sess.meta.input.dims, inputs.len())?;
-                let in_f64 =
-                    sess.meta.input.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
-                let out_f64 =
-                    sess.meta.output.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
-                let out = sess.handle.run_vector(inputs, &shape, in_f64, out_f64)?;
+                let out = if let (Some(expected), Some(shape)) = (sess.in_dim, sess.fixed_shape.as_ref())
+                    && inputs.len() == expected
+                {
+                    sess.handle.run_vector(inputs, shape, sess.input_is_f64, sess.output_is_f64)?
+                } else {
+                    let shape = resolve_input_shape(&sess.meta.input.dims, inputs.len())?;
+                    sess.handle.run_vector(inputs, &shape, sess.input_is_f64, sess.output_is_f64)?
+                };
                 if !out.iter().all(|v| v.is_finite()) {
                     return Err("ONNX policy produced non-finite output".to_string());
                 }
@@ -2900,6 +3010,9 @@ mod tests {
         assert_eq!(meta.output.name, "action");
         assert_eq!(static_feature_dim(&meta.input.dims), Some(2));
         assert_eq!(static_feature_dim(&meta.output.dims), Some(2));
+        assert_eq!(static_feature_dim(&[Some(1), Some(2)]), Some(2));
+        assert_eq!(static_feature_dim(&[Some(4), Some(2)]), None);
+        assert_eq!(static_feature_dim(&[Some(0), Some(2)]), None);
 
         // If ONNX Runtime is present on host, verify exact parity within f32 tolerance.
         if probe_npu_runtime().available {

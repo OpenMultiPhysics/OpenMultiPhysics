@@ -346,6 +346,13 @@ unsafe extern "C" {
 
     fn omp_sensor_available() -> c_int;
     fn omp_contact_wrench(s: *mut OmpSys, body: c_int, counterpart_body: c_int, out: *mut c_double) -> c_int;
+    fn omp_contact_wrenches_batch(
+        s: *mut OmpSys,
+        count: c_int,
+        bodies: *const c_int,
+        counterpart_bodies: *const c_int,
+        out_9n: *mut c_double,
+    ) -> c_int;
     fn omp_sensor_manager_init(s: *mut OmpSys, max_engines: c_int, verbose: c_int) -> c_int;
     fn omp_sensor_add_point_light(s: *mut OmpSys, pos: D, color: D, max_range: c_double) -> c_int;
     fn omp_sensor_add_camera(
@@ -826,6 +833,30 @@ impl Sim {
         let mut o = [0.0; 9];
         let r = unsafe { omp_contact_wrench(self.p, body as c_int, counterpart as c_int, o.as_mut_ptr()) };
         self.check(r).map(|_| o)
+    }
+
+    /// Batched contact wrench query across `bodies.len()` sensors in a single Chrono contact pass.
+    pub fn contact_wrenches_batch(
+        &self,
+        bodies: &[i32],
+        counterparts: &[i32],
+        out: &mut [[f64; 9]],
+    ) -> R<()> {
+        debug_assert_eq!(bodies.len(), counterparts.len());
+        debug_assert_eq!(bodies.len(), out.len());
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        let r = unsafe {
+            omp_contact_wrenches_batch(
+                self.p,
+                bodies.len() as c_int,
+                bodies.as_ptr() as *const c_int,
+                counterparts.as_ptr() as *const c_int,
+                out.as_mut_ptr() as *mut c_double,
+            )
+        };
+        self.check(r).map(|_| ())
     }
 
     /// kinetic energy of bodies, of shafts, gravitational potential energy, number of contacts

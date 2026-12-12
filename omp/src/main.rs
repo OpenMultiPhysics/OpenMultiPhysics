@@ -30,9 +30,18 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    let win_size = std::env::var("OMP_WINDOW_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+            let w: f32 = w.trim().parse().ok()?;
+            let h: f32 = h.trim().parse().ok()?;
+            (w >= 640.0 && h >= 480.0).then_some([w, h])
+        })
+        .unwrap_or([1600.0, 980.0]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1600.0, 980.0])
+            .with_inner_size(win_size)
             .with_min_inner_size([1000.0, 640.0])
             .with_title("OpenMultiPhysics")
             .with_icon(app_icon())

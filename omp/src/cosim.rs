@@ -19,7 +19,7 @@
 //! thermal networks via state clone, and multi-rate accumulators), falling back cleanly to full re-assembly when an
 //! unsupported domain is present, contacts are active at reset time, or model parameters were mutated.
 
-use crate::assemble::{self, Built, MultiRateState};
+use crate::assemble::{self, Built, EvalCache, MultiRateState, Probe};
 use crate::model::{Project, StudyKind, Value};
 use crate::realtime::{ControlTarget, LiveControl};
 
@@ -96,6 +96,36 @@ fn unique(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Borrowed views of pure-Rust domain output buffers for zero-clone selected channel sampling.
+struct DomainOuts<'a> {
+    circuit: &'a [f64],
+    thermal: &'a [f64],
+    gas: &'a [f64],
+    cfd: &'a [f64],
+    sph: &'a [f64],
+    refrig: &'a [f64],
+    hyd: &'a [f64],
+    mag: &'a [f64],
+}
+
+fn eval_probe_direct(sim: &mut crate::chrono::Sim, cache: &mut EvalCache, dom: &DomainOuts<'_>, p: &Probe) -> f64 {
+    match p {
+        Probe::Circuit(i) => dom.circuit.get(*i).copied().unwrap_or(0.0),
+        Probe::Thermal(i) => dom.thermal.get(*i).copied().unwrap_or(0.0),
+        Probe::Gas(i) => dom.gas.get(*i).copied().unwrap_or(0.0),
+        Probe::Cfd(i) => dom.cfd.get(*i).copied().unwrap_or(0.0),
+        Probe::Sph(i) => dom.sph.get(*i).copied().unwrap_or(0.0),
+        Probe::Refrig(i) => dom.refrig.get(*i).copied().unwrap_or(0.0),
+        Probe::Hyd(i) => dom.hyd.get(*i).copied().unwrap_or(0.0),
+        Probe::Mag(i) => dom.mag.get(*i).copied().unwrap_or(0.0),
+        Probe::Scaled(q, k) => k * eval_probe_direct(sim, cache, dom, q),
+        Probe::Sum(v) => v.iter().map(|q| eval_probe_direct(sim, cache, dom, q)).sum(),
+        Probe::Norm(v) => v.iter().map(|q| eval_probe_direct(sim, cache, dom, q).powi(2)).sum::<f64>().sqrt(),
+        Probe::Prod(a, b) => eval_probe_direct(sim, cache, dom, a) * eval_probe_direct(sim, cache, dom, b),
+        other => assemble::eval_probe(sim, cache, other),
+    }
+}
+
 /// The project as a run sees it: subassemblies flattened for `case`, dropdown case parameters resolved.
 fn resolved_project(project: &Project, case: usize) -> Result<Project, String> {
     let flat = match crate::subassembly::flatten_for_run_case(project, case) {
@@ -112,19 +142,19 @@ impl CoSim {
         Self::open_with_threads(project, case, None)
     }
 
-    /// Like [`CoSim::open`], optionally capping Chrono's OpenMP thread count when `project.study.threads == 0`.
+    /// Like [`CoSim::open`], optionally capping Chrono's OpenMP thread count to `threads.max(1)`.
     ///
     /// Vectorized callers (e.g. Rayon-parallel `VecEnv`) pass a per-environment thread budget so parallel
-    /// environments do not oversubscribe CPU cores with nested Rayon × OpenMP threads.
+    /// environments do not oversubscribe CPU cores with nested Rayon × OpenMP threads even when the
+    /// project specifies `study.threads > 0`.
     pub fn open_with_threads(project: &Project, case: usize, threads: Option<usize>) -> Result<CoSim, String> {
         let mut proj = resolved_project(&project.rooted(), case)?;
         if proj.study.kind != StudyKind::Transient {
             return Err(format!("stepped simulation needs a Transient study (the study is '{}')", proj.study.kind.name()));
         }
-        if let Some(t) = threads
-            && proj.study.threads == 0
-        {
-            proj.study.threads = t.max(1);
+        if let Some(t) = threads {
+            let cap = t.max(1);
+            proj.study.threads = if proj.study.threads == 0 { cap } else { proj.study.threads.min(cap) };
         }
         let (mut b, dt) = Self::build(&proj, case)?;
         let initial_state = Self::capture_initial_state(&mut b);
@@ -165,17 +195,17 @@ impl CoSim {
     /// Returns `true` when every active domain on `b` can be restored cleanly in-place without full re-assembly.
     fn domains_support_in_place(b: &Built) -> bool {
         b.circuit.is_none()
-            && b.control.is_none()
+            && b.thermal.as_ref().is_none_or(|t| t.surfs.is_empty() && t.pumps.is_empty())
+            && b.control.as_ref().is_none_or(|c| c.can_reset_in_place())
             && b.gas.is_none()
             && b.cfd.is_none()
+            && b.sph.is_none()
             && b.refrig.is_none()
             && b.hyd.is_none()
             && b.rom.is_none()
             && b.mag.is_none()
             && b.hydro.is_none()
-            && b.sensors.is_none()
-            && b.tendon.is_none()
-            && b.hydroelastic.is_none()
+            && b.sensors.as_ref().is_none_or(|s| s.can_reset_in_place())
             && b.mpm.is_none()
             && b.vbd.is_none()
             && b.valvetrain.is_none()
@@ -203,6 +233,10 @@ impl CoSim {
             return Err(format!("the model is not valid:\n  - {}", errors.join("\n  - ")));
         }
         let mut b = assemble::assemble_interactive(proj, case)?;
+        if let Some(s) = b.sensors.as_mut() {
+            // Keep only the latest raw camera frame / LiDAR scan per sensor so long RL rollouts do not grow RAM unboundedly.
+            s.set_latest_only(true);
+        }
         crate::control::label_units(&mut b, proj);
         crate::run::apply_study_settings(&mut b, proj, None, &mut |_| {});
         b.sim.initialize()?;
@@ -239,6 +273,21 @@ impl CoSim {
                     self.b.thermal = snap.thermal.clone();
                     self.b.mr = snap.mr.clone();
                 }
+                if let Some(s) = self.b.sensors.as_mut() {
+                    s.reset_state();
+                }
+                if let Some(td) = self.b.tendon.as_mut() {
+                    td.reset_state();
+                    let _ = td.pre_step(&mut self.b.sim, 0.0);
+                }
+                if let Some(he) = self.b.hydroelastic.as_mut() {
+                    he.reset_state();
+                    let _ = he.pre_step(&mut self.b.sim, 0.0);
+                }
+                if let Some(c) = self.b.control.as_mut() {
+                    c.reset_state();
+                }
+                let _ = crate::control::sample(&mut self.b, 0.0);
                 self.b.log.clear();
                 self.u = self.inputs.iter().map(|i| i.initial).collect();
                 self.touched.fill(false);
@@ -458,6 +507,41 @@ impl CoSim {
         crate::run::record_sample(&mut self.b)
     }
 
+    /// Evaluates only the result channels listed in `out_indices` into `dst` without cloning pure-Rust
+    /// domain output vectors or evaluating unselected channels.
+    pub fn sample_selected_into(&mut self, out_indices: &[usize], dst: &mut [f64]) -> Result<(), String> {
+        if dst.len() != out_indices.len() {
+            return Err(format!("output buffer length {} does not match {} requested channel(s)", dst.len(), out_indices.len()));
+        }
+        let n_ch = self.b.channels.len();
+        for &k in out_indices {
+            if k >= n_ch {
+                return Err(format!("output index {k} out of range (model has {n_ch})"));
+            }
+        }
+        {
+            let Built { sim, channels, circuit, thermal, gas, cfd, sph, refrig, hyd, mag, .. } = &mut self.b;
+            let dom = DomainOuts {
+                circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
+                thermal: thermal.as_ref().map_or(&[], |t| t.out.as_slice()),
+                gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
+                cfd: cfd.as_ref().map_or(&[], |c| c.out.as_slice()),
+                sph: sph.as_ref().map_or(&[], |s| s.out.as_slice()),
+                refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
+                hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
+                mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
+            };
+            let mut cache = EvalCache::default();
+            for (slot, &k) in dst.iter_mut().zip(out_indices.iter()) {
+                *slot = eval_probe_direct(sim, &mut cache, &dom, &channels[k].probe);
+            }
+        }
+        if let Some(c) = self.b.circuit.as_mut() {
+            c.circuit.reset_holds();
+        }
+        Ok(())
+    }
+
     /// `step(u) -> y`: sets all inputs, takes one study step and returns all outputs.
     pub fn step_with(&mut self, u: &[f64]) -> Result<Vec<f64>, String> {
         self.set_inputs(u)?;
@@ -483,28 +567,49 @@ impl CoSim {
             .or_else(|| rt.raw_captures().iter().find(|r| r.comp.eq_ignore_ascii_case(t)))
     }
 
+    /// Borrowed view of the latest captured RGBA8 frame for color camera `comp` (`store_raw = true`):
+    /// `(width, height, time_s, rgba_slice)` without cloning the pixel buffer.
+    pub fn camera_rgba_ref(&self, comp: &str) -> Option<(u32, u32, f64, &[u8])> {
+        let frame = self.find_raw_capture(comp)?.latest_rgba()?;
+        Some((frame.width, frame.height, frame.t, &frame.rgba))
+    }
+
+    /// Borrowed view of the latest captured depth frame for depth camera `comp` (`store_raw = true`):
+    /// `(width, height, time_s, depth_m_slice)` without cloning the pixel buffer.
+    pub fn camera_depth_ref(&self, comp: &str) -> Option<(u32, u32, f64, &[f32])> {
+        let frame = self.find_raw_capture(comp)?.latest_depth()?;
+        Some((frame.width, frame.height, frame.t, &frame.depth))
+    }
+
+    /// Borrowed view of the latest captured LiDAR XYZI point cloud for `comp` (`store_raw = true`):
+    /// `(time_s, points_xyzi_slice)` without cloning the point buffer.
+    pub fn lidar_points_ref(&self, comp: &str) -> Option<(f64, &[[f32; 4]])> {
+        let cloud = self.find_raw_capture(comp)?.latest_lidar()?;
+        Some((cloud.t, &cloud.points))
+    }
+
     /// Latest captured RGBA8 frame for color camera `comp` (`store_raw = true`):
     /// `(width, height, time_s, rgba_bytes)` where `rgba_bytes.len() == 4 * width * height`.
     /// Returns `None` if no matching raw-capturing color camera exists or no frame has arrived yet.
     pub fn camera_rgba(&self, comp: &str) -> Option<(u32, u32, f64, Vec<u8>)> {
-        let frame = self.find_raw_capture(comp)?.latest_rgba()?;
-        Some((frame.width, frame.height, frame.t, frame.rgba.clone()))
+        let (w, h, t, buf) = self.camera_rgba_ref(comp)?;
+        Some((w, h, t, buf.to_vec()))
     }
 
     /// Latest captured depth frame for depth camera `comp` (`store_raw = true`):
     /// `(width, height, time_s, depth_m)` where `depth_m.len() == width * height` in meters [m].
     /// Returns `None` if no matching raw-capturing depth camera exists or no frame has arrived yet.
     pub fn camera_depth(&self, comp: &str) -> Option<(u32, u32, f64, Vec<f32>)> {
-        let frame = self.find_raw_capture(comp)?.latest_depth()?;
-        Some((frame.width, frame.height, frame.t, frame.depth.clone()))
+        let (w, h, t, buf) = self.camera_depth_ref(comp)?;
+        Some((w, h, t, buf.to_vec()))
     }
 
     /// Latest captured LiDAR XYZI point cloud for `comp` (`store_raw = true`):
     /// `(time_s, points_xyzi)` where each point is `[x, y, z, intensity]` (`x, y, z` [m] in sensor frame).
     /// Returns `None` if no matching raw-capturing LiDAR exists or no scan has arrived yet.
     pub fn lidar_points(&self, comp: &str) -> Option<(f64, Vec<[f32; 4]>)> {
-        let cloud = self.find_raw_capture(comp)?.latest_lidar()?;
-        Some((cloud.t, cloud.points.clone()))
+        let (t, pts) = self.lidar_points_ref(comp)?;
+        Some((t, pts.to_vec()))
     }
 
     /// Log lines the model produced while running (warnings of the solvers).

@@ -527,6 +527,9 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
     if let Some(vb) = b.vbd.as_mut() {
         mp.extend(vb.mesh_snapshots());
     }
+    if let Some(td) = b.tendon.as_ref() {
+        mp.extend(td.mesh_snapshots(&mut b.sim));
+    }
     let field = if b.has_field { b.sim.nodes_field(0, nn).into_iter().map(|v| v as f32).collect() } else { vec![] };
     let stress = b.stress_parts.clone().iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n).into_iter().map(|v| v as f32).collect()).collect();
     let arrows = b
@@ -578,7 +581,10 @@ pub fn snapshot(b: &mut Built, t: f64) -> Snapshot {
         }
         soil.push(changed);
     }
-    let contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
+    let mut contacts = b.sim.contacts(MAX_CONTACT_VECTORS);
+    if let Some(he) = b.hydroelastic.as_ref() {
+        contacts.extend(he.contact_dots());
+    }
     let posts = b.electro.clone();
     let efield = posts.iter().map(|p| p.elem_field(&mut b.sim)).collect();
     let scalars = b.valvetrain.as_ref().map(|v| v.viz_values()).unwrap_or_default();
@@ -813,6 +819,110 @@ fn violation_warning(max_violation: f64, size: f64) -> Option<String> {
     (max_violation.is_finite() && max_violation > tol).then(|| format!("warning: constraint drift: the largest joint constraint violation at the end of the run is {max_violation:.3e} (limit {tol:.1e}, 1e-3 of the model size {size:.3} m): reduce the time step"))
 }
 
+/// Cumulative CPU time (user + kernel, in seconds) consumed by this process across all threads.
+fn process_cpu_secs() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            let u = ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 * 1e-6;
+            let s = ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 * 1e-6;
+            return (u + s).max(0.0);
+        }
+        0.0
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessTimes(
+                h: *mut core::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let mut c = FileTime { low: 0, high: 0 };
+        let mut e = FileTime { low: 0, high: 0 };
+        let mut k = FileTime { low: 0, high: 0 };
+        let mut u = FileTime { low: 0, high: 0 };
+        if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } != 0 {
+            let kt = ((k.high as u64) << 32) | (k.low as u64);
+            let ut = ((u.high as u64) << 32) | (u.low as u64);
+            return (kt + ut) as f64 * 1e-7;
+        }
+        0.0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0.0
+    }
+}
+
+/// Tracks per-interval CPU and GPU utilization (%) and throughput for simulation progress logs.
+struct PerfMonitor {
+    wall: Instant,
+    cpu_secs: f64,
+    gpu_secs: f64,
+    steps: usize,
+    cores: f64,
+}
+
+impl PerfMonitor {
+    fn new() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu_secs: process_cpu_secs(),
+            gpu_secs: 0.0,
+            steps: 0,
+            cores: std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0).max(1.0),
+        }
+    }
+
+    fn format_interval(&mut self, step_now: usize, cfd: Option<&crate::cfd::link::CfdRt>) -> String {
+        let now = Instant::now();
+        let d_wall = now.duration_since(self.wall).as_secs_f64().max(1e-9);
+        let cpu_now = process_cpu_secs();
+        let d_cpu = (cpu_now - self.cpu_secs).max(0.0);
+        let cpu_pct = (100.0 * d_cpu / (d_wall * self.cores)).clamp(0.0, 100.0);
+        let d_steps = step_now.saturating_sub(self.steps);
+        let sps = d_steps as f64 / d_wall;
+        let cpu_perf = if sps >= 1000.0 {
+            format!("{:.2}k steps/s", sps * 1e-3)
+        } else if sps >= 10.0 {
+            format!("{sps:.0} steps/s")
+        } else {
+            format!("{sps:.2} steps/s")
+        };
+
+        let (gpu_pct, gpu_perf) = if let Some(cfd) = cfd {
+            let (mlups, gpu_now) = cfd.gpu_perf();
+            let d_gpu = (gpu_now - self.gpu_secs).max(0.0);
+            self.gpu_secs = gpu_now;
+            let pct = (100.0 * d_gpu / d_wall).clamp(0.0, 100.0);
+            let perf = if mlups > 0.0 {
+                format!("{mlups:.1} MLUPs")
+            } else {
+                "idle".to_string()
+            };
+            (pct, perf)
+        } else {
+            (0.0, "idle".to_string())
+        };
+
+        self.wall = now;
+        self.cpu_secs = cpu_now;
+        self.steps = step_now;
+        format!("CPU ({cpu_pct:.0}%): {cpu_perf} | GPU ({gpu_pct:.0}%): {gpu_perf}")
+    }
+}
+
 /// Throttle for periodic progress lines: fires when the integer percentage advances or
 /// `secs` seconds passed since the last line.
 struct Tick {
@@ -844,7 +954,7 @@ fn eta(t0: Instant, frac: f64) -> String {
         return String::new();
     }
     let el = t0.elapsed().as_secs_f64();
-    format!(", about {:.1} s left", el * (1.0 - frac) / frac)
+    format!(", ~{:.1}s remaining", el * (1.0 - frac) / frac)
 }
 
 /// [`run_case`] that also streams the log lines to `live` while the case runs.
@@ -1914,6 +2024,7 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                     }
                 };
                 let mut next_out_t = out_dt;
+                let mut perf_mon = PerfMonitor::new();
                 let adaptive_macro = st.substeps.mode != crate::model::SteppingMode::Fixed && !b.has_fixed_grid_domain();
                 if st.substeps.mode != crate::model::SteppingMode::Fixed && b.has_fixed_grid_domain() {
                     lg.say("multi-rate: fixed-grid domain active (MOC wave pipes or TDPF hydrodynamics) — keeping outer macro dt constant".into());
@@ -2004,15 +2115,12 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                         let t_now = b.sim.time();
                         let frac = (t_now / st.t_end.max(1e-12)).clamp(0.0, 1.0);
                         if tick.due(frac) {
-                            let e = b.sim.energy();
+                            let perf = perf_mon.format_interval(step_idx, b.cfd.as_ref());
                             lg.say(format!(
-                                "t = {:.4} s, step {step_idx} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
+                                "t = {:.4} s, step {step_idx} ({:.0} %){} — {perf}",
                                 t_now,
                                 100.0 * frac,
                                 eta(t_step, frac),
-                                crate::model::fmt_num(e[0] + e[1]),
-                                crate::model::fmt_num(e[2]),
-                                e[3] as i64
                             ));
                         }
                         let cycle_crossed = periodic.as_ref().is_some_and(|pt| pt.will_cross(t_now));
@@ -2109,15 +2217,12 @@ fn run_case_impl(project: &Project, case: usize, mode: EvalMode, skip_validate: 
                             rec.sample(&b, k);
                         }
                         if tick.due(k as f64 / nsteps as f64) {
-                            let e = b.sim.energy();
+                            let perf = perf_mon.format_interval(k, b.cfd.as_ref());
                             lg.say(format!(
-                                "t = {:.4} s, step {k}/{nsteps} ({:.0} %){} — kinetic {} J, potential {} J, {} contact(s)",
+                                "t = {:.4} s, step {k}/{nsteps} ({:.0} %){} — {perf}",
                                 b.sim.time(),
                                 100.0 * k as f64 / nsteps as f64,
                                 eta(t_step, k as f64 / nsteps as f64),
-                                crate::model::fmt_num(e[0] + e[1]),
-                                crate::model::fmt_num(e[2]),
-                                e[3] as i64
                             ));
                         }
                         let t_now = b.sim.time();

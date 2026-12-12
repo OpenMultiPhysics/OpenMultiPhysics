@@ -269,6 +269,9 @@ pub struct PartFrame {
     /// optional per-particle surface / splash indicator in [0, 1] (0 = bulk interior, 1 = free-surface crest / isolated spray)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub splash: Vec<f32>,
+    /// Effective spacing represented by each exported particle [m] when strided/subsampled (0 = use PartSetViz.diameter).
+    #[serde(default)]
+    pub eff_dx: f32,
 }
 
 /// Name, unit and grouping of an extra scalar field of a domain (see [`DomainViz::extras`]).

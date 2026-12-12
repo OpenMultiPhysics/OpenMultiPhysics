@@ -453,6 +453,7 @@ struct Dom {
     viz: DomainViz,
     umax: f64,
     mlups: f64,
+    gpu_busy_secs: f64,
     /// far-field velocity relative to the box (seen by the objects) [m/s]
     u_rel: V3,
     /// run-time warnings for the run log (taken with the console lines) and whether the speed warning was given
@@ -2695,6 +2696,7 @@ pub(crate) fn build(
             viz: DomainViz::default(),
             umax: 0.0,
             mlups: 0.0,
+            gpu_busy_secs: 0.0,
             u_rel: sub(scale(dir, u_inf.eval(0.0)), v_frame),
             warnings: vec![],
             fast_warned: false,
@@ -5709,6 +5711,10 @@ impl Dom {
             }
             self.umax = ul * self.dx / self.dt;
             self.mlups = f.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            if self.mlups > 0.0 && nsteps > 0 {
+                let cells = (self.n[0] as f64) * (self.n[1] as f64) * (self.n[2] as f64);
+                self.gpu_busy_secs += (cells * (nsteps as f64)) / (self.mlups * 1e6);
+            }
         }
         // nothing non-finite may reach Chrono or the thermal network
         let bad = |tag: &str| r.all(tag).iter().any(|f| f.iter().skip(1).any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
@@ -6582,6 +6588,13 @@ impl Dom {
 }
 
 impl CfdRt {
+    /// Returns `(total_mlups, cumulative_gpu_busy_secs)` across all active CFD domains.
+    pub fn gpu_perf(&self) -> (f64, f64) {
+        let mlups: f64 = self.domains.iter().map(|d| d.mlups).sum();
+        let busy: f64 = self.domains.iter().map(|d| d.gpu_busy_secs).sum();
+        (mlups, busy)
+    }
+
     /// Whether `comp` has a live-controllable input `key` in the assembled CFD runtime.
     pub(crate) fn has_live_input(&self, comp: &str, key: &str) -> bool {
         match key {

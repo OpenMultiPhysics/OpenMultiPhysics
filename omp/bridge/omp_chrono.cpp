@@ -1351,6 +1351,14 @@ class OmpLoadBody : public ChLoadCustom {
     bool SupportsCheckpoint() const override { return true; }
     OmpLoadBody* Clone() const override { return new OmpLoadBody(*this); }
 
+    void LoadIntLoadResidual_F(ChVectorDynamic<>& R, const double c) override {
+        // Refresh load_Q directly from m_fn before assembling the residual so forces set via
+        // omp_function_set_const / omp_function_set_override take effect on the current step
+        // without invalidating ChSystem::is_updated (which would re-run full OpenMP System::Update).
+        ComputeQ(nullptr, nullptr);
+        ChLoadCustom::LoadIntLoadResidual_F(R, c);
+    }
+
     void ComputeQ(ChState* state_x, ChStateDelta* state_w) override {
         auto mbody = std::dynamic_pointer_cast<ChBody>(this->loadable);
         if (!mbody || !mbody->Variables().IsActive()) {
@@ -1363,13 +1371,14 @@ class OmpLoadBody : public ChLoadCustom {
             bodycoord.rot = ChQuaterniond((*state_x)(3), (*state_x)(4), (*state_x)(5), (*state_x)(6));
         }
 
+        const double scale = m_sys->load_scale * m_fn->GetVal(m_sys->sys.GetChTime());
         if (m_is_torque) {
-            const ChVector3d t_scaled = m_dir * m_scale;
+            const ChVector3d t_scaled = m_dir * scale;
             const ChVector3d loc_torque = m_local ? t_scaled : bodycoord.rot.RotateBack(t_scaled);
             load_Q.segment(0, 3).setZero();
             load_Q.segment(3, 3) = loc_torque.eigen();
         } else {
-            const ChVector3d f_scaled = m_dir * m_scale;
+            const ChVector3d f_scaled = m_dir * scale;
             const ChVector3d abs_force = m_local ? bodycoord.rot.Rotate(f_scaled) : f_scaled;
             const ChVector3d loc_torque =
                 m_local ? Vcross(m_point, f_scaled)

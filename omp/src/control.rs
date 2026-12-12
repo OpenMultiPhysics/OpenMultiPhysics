@@ -164,6 +164,8 @@ struct Pid {
     ch: Option<usize>,
     sp: FnSpec,
     target: String,
+    target_comp: String,
+    target_key: String,
     tgt: Tgt,
     /// set-point function driven in Chrono (Tgt::Chrono)
     fid: i32,
@@ -205,6 +207,24 @@ struct Pid {
     fns: [i32; 6],
 }
 
+impl Pid {
+    fn reset_state(&mut self) {
+        self.next = 0.0;
+        self.integ = 0.0;
+        self.y_prev = None;
+        self.t_prev = 0.0;
+        self.u = 0.0;
+        self.e = 0.0;
+        self.y = 0.0;
+        self.r = 0.0;
+        self.dyf = 0.0;
+        self.v = 0.0;
+        self.on = true;
+        self.t_sw = 0.0;
+        self.warned = false;
+    }
+}
+
 /// Guard comparison tracked for zero-crossing localization on `ctl_state_machine` transitions.
 #[derive(Clone, Debug)]
 struct FsmGuardMon {
@@ -226,14 +246,15 @@ struct FsmTransMon {
 struct FsmMonitor {
     #[allow(dead_code)]
     comp: String,
-    /// Wired upstream `(comp_name, port_name)` for `in1`, `in2`, `in3`.
-    in_src: [Option<(String, String)>; 3],
+    /// Pre-resolved upstream `(node_idx, out_slot)` in `SignalGraph` for `in1`, `in2`, `in3`.
+    in_src_slots: [Option<(usize, usize)>; 3],
     /// Channel indices in `SignalGraph::record_frame()` for `state_id`, `dwell_time`, `transitions`.
     ch_state: Option<usize>,
     ch_dwell: Option<usize>,
     ch_trans: Option<usize>,
     min_dwell: f64,
     transitions: Vec<FsmTransMon>,
+    init_active: usize,
     active: usize,
     enter_t: f64,
     last_transitions: u64,
@@ -246,6 +267,17 @@ struct FsmMonitor {
 }
 
 impl FsmMonitor {
+    fn reset_state(&mut self) {
+        self.active = self.init_active;
+        self.enter_t = 0.0;
+        self.last_transitions = 0;
+        self.last_u = [0.0; 3];
+        self.last_t = 0.0;
+        self.last_dwell = 0.0;
+        self.last_margin = None;
+        self.prev_margin = None;
+        self.last_dt = 0.0;
+    }
     /// Smallest-magnitude signed guard margin `lhs - thresh` across outgoing transitions of the
     /// active state (primarily `u1 - thresh` for signal guards).
     fn signed_margin(&self) -> Option<f64> {
@@ -386,7 +418,15 @@ pub struct CtlRt {
     pub signal_graph: Option<crate::control_blocks::SignalGraph>,
     signal_fns: Vec<i32>,
     signal_t_prev: Option<f64>,
-    signal_targets: std::collections::BTreeMap<String, (Tgt, i32)>,
+    /// Pre-parsed `(tgt, fid, comp, key)` aligned 1-to-1 with `signal_graph.actuator_targets_slice()`.
+    signal_targets: Vec<(Tgt, i32, String, String)>,
+    /// Pre-resolved channel indices aligned 1-to-1 with `signal_graph.sensor_specs_slice()`.
+    signal_sensor_ch: Vec<Option<usize>>,
+    signal_sensors_resolved: bool,
+    /// Reusable scratch buffers for zero-allocation stepping of `signal_graph`.
+    signal_sensor_vals: Vec<Option<f64>>,
+    signal_writes_buf: Vec<(usize, f64)>,
+    signal_frame_buf: Vec<f64>,
     signal_tables: std::collections::BTreeMap<String, crate::control_blocks::TableAsset>,
     /// Static scheduled breakpoints [s] from PID setpoints, grid faults, and time-guarded FSMs.
     breakpoints: Vec<f64>,
@@ -396,7 +436,50 @@ pub struct CtlRt {
     fired_transitions: u64,
 }
 
+fn drive_target(b: &mut Built, tgt: Tgt, fid: i32, comp: &str, key: &str, u: f64) -> bool {
+    match tgt {
+        Tgt::None => true,
+        Tgt::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(comp, key, u)),
+        Tgt::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(comp, u)),
+        Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(comp, u)),
+        Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(comp, u)),
+        Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(comp, u)),
+        Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(comp, key, u)),
+        Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(comp, key, u)),
+        Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(comp, key, u)),
+        Tgt::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(comp, key, u)),
+        Tgt::Chrono => {
+            if fid >= 0 {
+                b.sim.function_set_const(fid, u);
+            }
+            true
+        }
+    }
+}
+
 impl CtlRt {
+    /// Resets all controller states (PID integrators and filters, ONNX delay lines,
+    /// robotics IK/OSC warm states, signal filters/delays, and FSM monitors) back to `t = 0`.
+    pub fn reset_state(&mut self) {
+        for p in &mut self.pids {
+            p.reset_state();
+        }
+        if let Some(sg) = &mut self.signal_graph {
+            sg.reset_state();
+        }
+        self.signal_t_prev = None;
+        self.signal_writes_buf.clear();
+        self.signal_frame_buf.clear();
+        for mon in &mut self.fsm_monitors {
+            mon.reset_state();
+        }
+        self.fired_transitions = 0;
+    }
+
+    /// Returns true when every block in the control runtime supports fast in-place reset.
+    pub fn can_reset_in_place(&self) -> bool {
+        !self.signal_graph.as_ref().is_some_and(|sg| sg.has_unresettable_blocks())
+    }
     /// Earliest scheduled control breakpoint strictly in `(t0, t_max)` [s], covering PID setpoint
     /// steps/pulses/tables, periodic PID sample instants, `ctl_grid_fault` windows, and active
     /// `ctl_state_machine` time/dwell guards.
@@ -591,12 +674,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         if meas.trim().is_empty() {
             cx.log.push(format!("{}: no measured channel: the controller is inactive", c.name));
         }
+        let (target_comp, target_key) = split(&target).unwrap_or_default();
         pids.push(Pid {
             comp: c.name.clone(),
             meas,
             ch: None,
             sp: p.func("sp"),
             target,
+            target_comp,
+            target_key,
             tgt,
             fid,
             sign: if p.choice("action") == ACTIONS[1] { -1.0 } else { 1.0 },
@@ -636,22 +722,27 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         return Ok(None);
     }
     let mut signal_fns = Vec::new();
-    let mut signal_targets = std::collections::BTreeMap::new();
+    let mut signal_targets = Vec::new();
+    let mut signal_sensor_ch = Vec::new();
+    let mut signal_sensor_vals = Vec::new();
     if let Some(sg) = &signal_graph {
         for (comp_name, ch_name, unit) in sg.channels() {
             let fid = cx.sim.function(0, &[0.0])?;
             cx.ch(&comp_name, &ch_name, &unit, Probe::Func(fid, 1.0));
             signal_fns.push(fid);
         }
-        for target_str in sg.actuator_targets() {
-            let tgt = target_of(project, &target_str)?;
+        let sensor_count = sg.sensor_specs_slice().len();
+        signal_sensor_ch.resize(sensor_count, None);
+        signal_sensor_vals.resize(sensor_count, None);
+        for target_str in sg.actuator_targets_slice() {
+            let tgt = target_of(project, target_str)?;
+            let (comp, key) = split(target_str).unwrap_or_default();
             let fid = if tgt == Tgt::Chrono {
-                let (comp, key) = split(&target_str).unwrap_or_default();
-                cx.driven.get(&(comp, key)).copied().unwrap_or(-1)
+                cx.driven.get(&(comp.clone(), key.clone())).copied().unwrap_or(-1)
             } else {
                 -1
             };
-            signal_targets.insert(target_str, (tgt, fid));
+            signal_targets.push((tgt, fid, comp, key));
         }
     }
     let mut signal_tables = std::collections::BTreeMap::new();
@@ -738,7 +829,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
                     }
                 }
             }
-            let mut in_src: [Option<(String, String)>; 3] = [None, None, None];
+            let mut in_src_slots: [Option<(usize, usize)>; 3] = [None, None, None];
             for conn in &project.connections {
                 let (dst_port, other) = if conn.a.comp == c.id {
                     (conn.a.interface.as_str(), &conn.b)
@@ -754,18 +845,19 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
                     _ => continue,
                 };
                 if let Some(src_name) = comp_name_of(other.comp) {
-                    in_src[slot] = Some((src_name, other.interface.clone()));
+                    in_src_slots[slot] = signal_graph.as_ref().and_then(|sg| sg.resolve_output_slot(&src_name, &other.interface));
                 }
             }
             let find_ch = |name: &str| chs.iter().position(|(cn, chn, _)| cn == &c.name && chn == name);
             fsm_monitors.push(FsmMonitor {
                 comp: c.name.clone(),
-                in_src,
+                in_src_slots,
                 ch_state: find_ch("state_id"),
                 ch_dwell: find_ch("dwell_time"),
                 ch_trans: find_ch("transitions"),
                 min_dwell,
                 transitions,
+                init_active: active,
                 active,
                 enter_t: 0.0,
                 last_transitions: 0,
@@ -781,6 +873,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     breakpoints.retain(|v| v.is_finite() && *v > 0.0);
     breakpoints.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    let signal_frame_buf = Vec::with_capacity(signal_fns.len());
     Ok(Some(CtlRt {
         pids,
         saved_sp: std::collections::HashMap::new(),
@@ -788,6 +881,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         signal_fns,
         signal_t_prev: None,
         signal_targets,
+        signal_sensor_ch,
+        signal_sensors_resolved: false,
+        signal_sensor_vals,
+        signal_writes_buf: Vec::new(),
+        signal_frame_buf,
         signal_tables,
         breakpoints,
         fsm_monitors,
@@ -1011,25 +1109,9 @@ impl CtlRt {
                     t
                 };
                 // drive the input
-                let (comp, key) = split(&c.target).unwrap_or_default();
-                let ok = match c.tgt {
-                    Tgt::None => true,
-                    Tgt::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(&comp, &key, u)),
-                    Tgt::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(&comp, u)),
-                    Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(&comp, u)),
-                    Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
-                    Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
-                    Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
-                    Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
-                    Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
-                    Tgt::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(&comp, &key, u)),
-                    Tgt::Chrono => {
-                        b.sim.function_set_const(c.fid, u);
-                        true
-                    }
-                };
+                let ok = drive_target(b, c.tgt, c.fid, &c.target_comp, &c.target_key, u);
                 if !ok {
-                    let hint = match (c.tgt, key.as_str()) {
+                    let hint = match (c.tgt, c.target_key.as_str()) {
                         (Tgt::Valve, _) => " (an expansion valve opening can only be driven on a thermostatic or high-pressure-control valve of a dynamic refrigerant loop: Transient study, compressor model Dynamic)",
                         (Tgt::Thermal, "h") => " (a convection between two lumped thermal nodes, or one node and a fluid temperature, can be driven; one on a painted FE surface cannot)",
                         _ => "",
@@ -1043,54 +1125,45 @@ impl CtlRt {
             }
         }
         if let Some(sg) = self.signal_graph.as_mut() {
-            let mut sensor_reads = std::collections::BTreeMap::new();
-            for spec in sg.sensor_specs() {
-                if let Ok(ch) = find_channel(b, &spec) {
-                    let v = eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe);
-                    sensor_reads.insert(spec, v);
+            if !self.signal_sensors_resolved {
+                let specs = sg.sensor_specs_slice();
+                if self.signal_sensor_ch.len() != specs.len() {
+                    self.signal_sensor_ch.resize(specs.len(), None);
                 }
+                for (i, spec) in specs.iter().enumerate() {
+                    self.signal_sensor_ch[i] = find_channel(b, spec).ok();
+                }
+                self.signal_sensors_resolved = true;
+            }
+            if self.signal_sensor_vals.len() != self.signal_sensor_ch.len() {
+                self.signal_sensor_vals.resize(self.signal_sensor_ch.len(), None);
+            }
+            for (slot, &ch_opt) in self.signal_sensor_vals.iter_mut().zip(self.signal_sensor_ch.iter()) {
+                *slot = ch_opt.map(|ch| eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe));
             }
             let dt = self.signal_t_prev.map(|tp| (t - tp).max(0.0)).unwrap_or(0.0);
             self.signal_t_prev = Some(t);
-            let writes = sg.step(t, dt, &sensor_reads, &self.signal_tables);
+            sg.step_indexed(t, dt, &self.signal_sensor_vals, &self.signal_tables, &mut self.signal_writes_buf);
             // an FMU of a ctl_fmu block that failed holds its outputs; the run stops with its message
             b.log.extend(sg.take_warnings());
             let fmu_errors = sg.take_errors();
             if !fmu_errors.is_empty() {
                 return Err(fmu_errors.join("; "));
             }
-            for (target_str, u) in writes {
-                if let Some(&(tgt, fid)) = self.signal_targets.get(&target_str) {
-                    let (comp, key) = split(&target_str).unwrap_or_default();
-                    let _ = match tgt {
-                        Tgt::None => true,
-                        Tgt::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(&comp, &key, u)),
-                        Tgt::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(&comp, u)),
-                        Tgt::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(&comp, u)),
-                        Tgt::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(&comp, u)),
-                        Tgt::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(&comp, u)),
-                        Tgt::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(&comp, &key, u)),
-                        Tgt::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(&comp, &key, u)),
-                        Tgt::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(&comp, &key, u)),
-                        Tgt::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(&comp, &key, u)),
-                        Tgt::Chrono => {
-                            if fid >= 0 {
-                                b.sim.function_set_const(fid, u);
-                            }
-                            true
-                        }
-                    };
+            for &(target_idx, u) in &self.signal_writes_buf {
+                if let Some((tgt, fid, comp, key)) = self.signal_targets.get(target_idx) {
+                    let _ = drive_target(b, *tgt, *fid, comp, key, u);
                 }
             }
-            let frame = sg.record_frame();
+            sg.record_frame_into(&mut self.signal_frame_buf);
             for mon in self.fsm_monitors.iter_mut() {
-                for (slot, src) in mon.in_src.iter().enumerate() {
-                    if let Some((src_comp, src_port)) = src {
-                        mon.last_u[slot] = sg.output_of(src_comp, src_port).unwrap_or(0.0);
+                for (slot, src) in mon.in_src_slots.iter().enumerate() {
+                    if let Some((ni, oi)) = *src {
+                        mon.last_u[slot] = sg.output_at_slot(ni, oi).unwrap_or(0.0);
                     }
                 }
                 if let Some(i) = mon.ch_state
-                    && let Some(&sid) = frame.get(i)
+                    && let Some(&sid) = self.signal_frame_buf.get(i)
                 {
                     let next_active = sid.round().max(0.0) as usize;
                     if next_active != mon.active {
@@ -1099,12 +1172,12 @@ impl CtlRt {
                     }
                 }
                 if let Some(i) = mon.ch_dwell
-                    && let Some(&dw) = frame.get(i)
+                    && let Some(&dw) = self.signal_frame_buf.get(i)
                 {
                     mon.last_dwell = dw.max(0.0);
                 }
                 if let Some(i) = mon.ch_trans
-                    && let Some(&tc) = frame.get(i)
+                    && let Some(&tc) = self.signal_frame_buf.get(i)
                 {
                     let count = tc.round().max(0.0) as u64;
                     if count > mon.last_transitions {
@@ -1118,7 +1191,7 @@ impl CtlRt {
                 mon.prev_margin = mon.last_margin;
                 mon.last_margin = mon.signed_margin();
             }
-            for (f, val) in self.signal_fns.iter().zip(frame.into_iter()) {
+            for (f, &val) in self.signal_fns.iter().zip(self.signal_frame_buf.iter()) {
                 b.sim.function_set_const(*f, val);
             }
         }
@@ -1180,5 +1253,115 @@ fn pnum(c: &crate::model::Component, key: &str) -> Option<f64> {
         Some(crate::model::Value::Int(i)) => Some(*i as f64),
         None => crate::library::def(&c.kind).and_then(|d| d.param(key)).and_then(|p| if let crate::model::Value::Num(v) = &p.default { Some(*v) } else { None }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_pid() -> Pid {
+        Pid {
+            comp: "pid1".into(),
+            meas: "m | x".into(),
+            ch: Some(3),
+            sp: FnSpec::Const { v: 1.0 },
+            target: "a | b".into(),
+            target_comp: "a".into(),
+            target_key: "b".into(),
+            tgt: Tgt::Thermal,
+            fid: -1,
+            sign: 1.0,
+            kp: 2.0,
+            ki: 1.0,
+            kd: 0.1,
+            bias: 0.0,
+            lo: -10.0,
+            hi: 10.0,
+            aw: true,
+            ts: 0.01,
+            next: 0.25,
+            integ: 4.5,
+            y_prev: Some(0.8),
+            t_prev: 0.24,
+            u: 3.1,
+            e: 0.2,
+            y: 0.8,
+            r: 1.0,
+            kd_tau: 0.02,
+            dyf: -1.5,
+            cut: true,
+            v: 3.1,
+            off_val: 0.0,
+            m_off: 0.1,
+            m_on: 0.2,
+            t_min_off: 0.5,
+            t_min_on: 0.5,
+            on: false,
+            t_sw: 0.12,
+            warned: true,
+            fns: [1, 2, 3, 4, 5, 6],
+        }
+    }
+
+    #[test]
+    fn ctl_rt_reset_state_restores_pid_fsm_and_timestamps() {
+        let fsm = FsmMonitor {
+            comp: "fsm1".into(),
+            in_src_slots: [Some((0, 0)), None, None],
+            ch_state: Some(0),
+            ch_dwell: Some(1),
+            ch_trans: Some(2),
+            min_dwell: 0.1,
+            transitions: Vec::new(),
+            init_active: 1,
+            active: 3,
+            enter_t: 2.5,
+            last_transitions: 4,
+            last_u: [9.0, 8.0, 7.0],
+            last_t: 2.6,
+            last_dwell: 0.1,
+            last_margin: Some(-0.2),
+            prev_margin: Some(-0.4),
+            last_dt: 0.01,
+        };
+        let mut rt = CtlRt {
+            pids: vec![dummy_pid()],
+            saved_sp: std::collections::HashMap::new(),
+            signal_graph: None,
+            signal_fns: Vec::new(),
+            signal_t_prev: Some(2.6),
+            signal_targets: Vec::new(),
+            signal_sensor_ch: vec![Some(1)],
+            signal_sensors_resolved: true,
+            signal_sensor_vals: vec![Some(42.0)],
+            signal_writes_buf: vec![(0, 1.5)],
+            signal_frame_buf: vec![1.0, 2.0],
+            signal_tables: std::collections::BTreeMap::new(),
+            breakpoints: vec![1.0],
+            fsm_monitors: vec![fsm],
+            fired_transitions: 7,
+        };
+        assert!(rt.can_reset_in_place());
+        rt.reset_state();
+        let p = &rt.pids[0];
+        assert_eq!(p.next, 0.0);
+        assert_eq!(p.integ, 0.0);
+        assert_eq!(p.y_prev, None);
+        assert_eq!(p.t_prev, 0.0);
+        assert_eq!(p.dyf, 0.0);
+        assert!(p.on);
+        assert!(!p.warned);
+        assert_eq!(p.ch, Some(3), "resolved channel index preserved across reset");
+        let m = &rt.fsm_monitors[0];
+        assert_eq!(m.active, 1);
+        assert_eq!(m.enter_t, 0.0);
+        assert_eq!(m.last_transitions, 0);
+        assert_eq!(m.last_u, [0.0; 3]);
+        assert_eq!(m.last_margin, None);
+        assert_eq!(rt.signal_t_prev, None);
+        assert_eq!(rt.fired_transitions, 0);
+        assert!(rt.signal_writes_buf.is_empty());
+        assert!(rt.signal_frame_buf.is_empty());
     }
 }

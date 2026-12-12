@@ -1905,24 +1905,9 @@ int omp_sensor_get_gps(OmpSys* s, int, double[4]) { return sensor_unavailable(s)
 //
 // out[9] = [fn, ft, fx, fy, fz, tx, ty, tz, n_contacts]
 
-int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]) {
-    if (out) {
-        for (int i = 0; i < 9; ++i)
-            out[i] = 0.0;
-    }
-    if (!s || !out)
-        return -1;
-    OMP_TRY
-    if (body < 0 || body >= static_cast<int>(s->bodies.size()))
-        throw std::out_of_range("omp_contact_wrench: invalid body id");
-    if (counterpart_body >= static_cast<int>(s->bodies.size()))
-        throw std::out_of_range("omp_contact_wrench: invalid counterpart body id");
-
-    auto cc = s->sys.GetContactContainer();
-    if (!cc)
-        return 0;
-
-    struct ContactWrenchCallback : public ChContactContainer::ReportContactCallback {
+namespace {
+struct BatchContactWrenchCallback : public ChContactContainer::ReportContactCallback {
+    struct Slot {
         const ChContactable* target = nullptr;
         const ChContactable* other = nullptr;
         ChVector3d com = VNULL;
@@ -1931,76 +1916,141 @@ int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9])
         ChVector3d sum_f = VNULL;
         ChVector3d sum_t = VNULL;
         int n_active = 0;
+    };
+    std::vector<Slot> slots;
 
-        bool OnReportContact(const ChVector3d& pA,
-                             const ChVector3d& pB,
-                             const ChMatrix33<>& plane_coord,
-                             double,
-                             double,
-                             const ChVector3d& react_forces,
-                             const ChVector3d& react_torques,
-                             ChContactable* objA,
-                             ChContactable* objB,
-                             int) override {
+    bool OnReportContact(const ChVector3d& pA,
+                         const ChVector3d& pB,
+                         const ChMatrix33<>& plane_coord,
+                         double,
+                         double,
+                         const ChVector3d& react_forces,
+                         const ChVector3d& react_torques,
+                         ChContactable* objA,
+                         ChContactable* objB,
+                         int) override {
+        const double rf2 = react_forces.Length2();
+        const double rt2 = react_torques.Length2();
+        if (rf2 == 0.0 && rt2 == 0.0)
+            return true;
+
+        bool computed = false;
+        double fn = 0.0;
+        double ft = 0.0;
+        ChVector3d f_world_base = VNULL;
+        ChVector3d t_roll_base = VNULL;
+
+        for (auto& sl : slots) {
             double sign = 0.0;
             ChVector3d pt = VNULL;
-            if (other) {
-                if (objA == target && objB == other) {
+            if (sl.other) {
+                if (objA == sl.target && objB == sl.other) {
                     sign = -1.0;
                     pt = pA;
-                } else if (objB == target && objA == other) {
+                } else if (objB == sl.target && objA == sl.other) {
                     sign = 1.0;
                     pt = pB;
                 } else {
-                    return true;
+                    continue;
                 }
             } else {
-                if (objA == target && objB != target) {
+                if (objA == sl.target && objB != sl.target) {
                     sign = -1.0;
                     pt = pA;
-                } else if (objB == target && objA != target) {
+                } else if (objB == sl.target && objA != sl.target) {
                     sign = 1.0;
                     pt = pB;
                 } else {
-                    return true;
+                    continue;
                 }
             }
-            if (react_forces.Length2() == 0.0 && react_torques.Length2() == 0.0)
-                return true;
+            if (!computed) {
+                fn = std::abs(react_forces.x());
+                ft = std::hypot(react_forces.y(), react_forces.z());
+                f_world_base = plane_coord * react_forces;
+                if (rt2 != 0.0)
+                    t_roll_base = plane_coord * react_torques;
+                computed = true;
+            }
+            const ChVector3d f_world = f_world_base * sign;
+            const ChVector3d t_world =
+                rt2 != 0.0 ? (Vcross(pt - sl.com, f_world) + t_roll_base * sign) : Vcross(pt - sl.com, f_world);
 
-            const double fn = std::abs(react_forces.x());
-            const double ft = std::hypot(react_forces.y(), react_forces.z());
-            const ChVector3d f_world = (plane_coord * react_forces) * sign;
-            const ChVector3d t_roll = (plane_coord * react_torques) * sign;
-            const ChVector3d t_world = Vcross(pt - com, f_world) + t_roll;
-
-            sum_fn += fn;
-            sum_ft += ft;
-            sum_f += f_world;
-            sum_t += t_world;
-            ++n_active;
-            return true;
+            sl.sum_fn += fn;
+            sl.sum_ft += ft;
+            sl.sum_f += f_world;
+            sl.sum_t += t_world;
+            ++sl.n_active;
         }
-    };
+        return true;
+    }
+};
+}  // namespace
 
-    auto cb = chrono_types::make_shared<ContactWrenchCallback>();
-    cb->target = static_cast<const ChContactable*>(s->bodies[body].get());
-    cb->com = s->bodies[body]->GetPos();
-    if (counterpart_body >= 0)
-        cb->other = static_cast<const ChContactable*>(s->bodies[counterpart_body].get());
+int omp_contact_wrenches_batch(OmpSys* s,
+                               int count,
+                               const int* bodies,
+                               const int* counterpart_bodies,
+                               double* out_9n) {
+    if (out_9n && count > 0) {
+        std::fill(out_9n, out_9n + static_cast<size_t>(count) * 9, 0.0);
+    }
+    if (!s || count < 0 || (count > 0 && (!bodies || !counterpart_bodies || !out_9n)))
+        return -1;
+    if (count == 0)
+        return 0;
+    OMP_TRY
+    const int nb = static_cast<int>(s->bodies.size());
+    for (int i = 0; i < count; ++i) {
+        if (bodies[i] < 0 || bodies[i] >= nb)
+            throw std::out_of_range("omp_contact_wrenches_batch: invalid body id");
+        if (counterpart_bodies[i] >= nb)
+            throw std::out_of_range("omp_contact_wrenches_batch: invalid counterpart body id");
+    }
+
+    auto cc = s->sys.GetContactContainer();
+    if (!cc)
+        return 0;
+
+    thread_local std::shared_ptr<BatchContactWrenchCallback> cb;
+    if (!cb)
+        cb = chrono_types::make_shared<BatchContactWrenchCallback>();
+    cb->slots.resize(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto& sl = cb->slots[static_cast<size_t>(i)];
+        const auto& b = s->bodies[bodies[i]];
+        sl.target = static_cast<const ChContactable*>(b.get());
+        sl.other = counterpart_bodies[i] >= 0
+                       ? static_cast<const ChContactable*>(s->bodies[counterpart_bodies[i]].get())
+                       : nullptr;
+        sl.com = b->GetPos();
+        sl.sum_fn = 0.0;
+        sl.sum_ft = 0.0;
+        sl.sum_f = VNULL;
+        sl.sum_t = VNULL;
+        sl.n_active = 0;
+    }
 
     cc->ReportAllContacts(cb);
-    out[0] = cb->sum_fn;
-    out[1] = cb->sum_ft;
-    out[2] = cb->sum_f.x();
-    out[3] = cb->sum_f.y();
-    out[4] = cb->sum_f.z();
-    out[5] = cb->sum_t.x();
-    out[6] = cb->sum_t.y();
-    out[7] = cb->sum_t.z();
-    out[8] = static_cast<double>(cb->n_active);
+    for (int i = 0; i < count; ++i) {
+        const auto& sl = cb->slots[static_cast<size_t>(i)];
+        double* dst = out_9n + static_cast<size_t>(i) * 9;
+        dst[0] = sl.sum_fn;
+        dst[1] = sl.sum_ft;
+        dst[2] = sl.sum_f.x();
+        dst[3] = sl.sum_f.y();
+        dst[4] = sl.sum_f.z();
+        dst[5] = sl.sum_t.x();
+        dst[6] = sl.sum_t.y();
+        dst[7] = sl.sum_t.z();
+        dst[8] = static_cast<double>(sl.n_active);
+    }
     return 0;
     OMP_CATCH(-1)
+}
+
+int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]) {
+    return omp_contact_wrenches_batch(s, 1, &body, &counterpart_body, out);
 }
 
 // -----------------------------------------------------------------------------

@@ -6,7 +6,7 @@
 //! | `topopt_ipm_motor` | Cascaded 4-stage IPM rotor optimization ([`CachedStatorMotorHarness`] + [`run_topopt_study`]) | Magnet mass reduction, WLTC efficiency, overspeed von Mises stress, hot demagnetization margin, Pareto front, 2D rotor field & `TopOptStudyResult` |
 //! | `topopt_implicit_housing` | 3D parametric implicit ribbed gearbox housing or graded TPMS panel ([`GearboxHousingTopOpt`], [`GradedTpmsPanelTopOpt`] + [`run_topopt_study`]) | Mass, static compliance, peak von Mises stress, lights-out rebuild & watertightness telemetry, 2D mid-plane preview & `TopOptStudyResult` |
 //! | `topopt_fluid_cht` | 2D staggered-MAC Darcy–Brinkman fluid & conjugate heat transfer ([`solve_fluid_cht_topopt`] or [`ImplicitChannelChtPhysics`]) | Pressure drop, peak heated temperature, dissipation reduction ratio, 2D density/temperature/velocity fields & `TopOptStudyResult` |
-//! | `topopt_solid_adv` | Unstructured 2D `Tri3` continuum MMA optimization ([`MmaSolver`] + [`eval_ks_stress_unstructured`], [`LangelaarAmFilter`], [`eval_compliant_mechanism_unstructured`], [`eval_modal_unstructured`], [`eval_thermal_conduction_unstructured`]) | Initial/final objective, constraint satisfaction, convergence curve, 2D physical density (and physics) field & `TopOptStudyResult` |
+//! | `topopt_solid_adv` | Unstructured 2D `Tri3` continuum MMA optimization ([`MmaSolver`] + [`eval_compliance_and_ks_stress_unstructured`], [`LangelaarAmFilter`], [`eval_compliant_mechanism_unstructured`], [`eval_modal_unstructured`], [`eval_thermal_conduction_unstructured`]) | Initial/final objective, constraint satisfaction, convergence curve, 2D physical density (and physics) field & `TopOptStudyResult` |
 //! | `topopt_wave` | 2D complex-Helmholtz UPML RF & acoustic inverse design ([`solve_rf_topopt`], [`solve_acoustic_topopt`]) | Initial/final $|S_{21}|^2$, $|S_{11}|^2$, acoustic TL / attenuation [dB], convergence curve, 2D permittivity/density field & `TopOptStudyResult` |
 //!
 //! # Governing Equations (SI Units)
@@ -61,6 +61,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use super::eval_assembly::{
     GearboxHousingTopOpt, GradedTpmsPanelTopOpt, run_lights_out_rebuild_benchmark,
 };
@@ -74,8 +76,9 @@ use super::eval_motor::{
 use super::eval_solid::{
     ConductivityInterpolation, LoadCase, MassInterpolation, PortSpring, SolidFemWorkspace,
     SolidSolverCache, SolidSolverOptions, StiffnessInterpolation, StressAggregation,
-    eval_compliance_density, eval_compliant_mechanism_unstructured, eval_ks_stress_unstructured,
-    eval_modal_unstructured, eval_thermal_conduction_unstructured,
+    eval_compliance_and_ks_stress_unstructured, eval_compliance_density,
+    eval_compliant_mechanism_unstructured, eval_modal_unstructured,
+    eval_thermal_conduction_unstructured,
 };
 use super::eval_wave::{
     AcousticTopOptProblem, RfTopOptProblem, SparseComplexCache, WaveFilterKind,
@@ -267,7 +270,8 @@ pub fn defs() -> Vec<CompDef> {
                 num("sigma_allow_mpa", "Allowable von Mises stress", "Constraints", "MPa", 180.0),
                 int("enable_modal", "Enable 3D modal frequency stage (0/1)", "Constraints", 0),
                 num("f1_min_hz", "Minimum fundamental frequency f1", "Constraints", "Hz", 350.0),
-                num("mesh_size_mm", "Target 3D Tet4 mesh size", "Mesh & Benchmark", "mm", 14.0),
+                num("mesh_size_mm", "Target 3D Tet4 mesh size", "Mesh & Benchmark", "mm", 14.0)
+                    .help("Gearbox effective range 9-16 mm; TPMS panels scale by 0.28x into 2.8-4.2 mm."),
                 int("rebuild_bench_samples", "Lights-out rebuild benchmark samples (0: off)", "Mesh & Benchmark", 20),
             ],
         },
@@ -778,7 +782,11 @@ fn select_winner(study: &TopOptStudyResult) -> Option<&TopOptCandidate> {
     study
         .candidates
         .iter()
-        .min_by(|a, b| a.max_violation.total_cmp(&b.max_violation))
+        .min_by(|a, b| {
+            b.highest_stage_reached
+                .cmp(&a.highest_stage_reached)
+                .then_with(|| a.max_violation.total_cmp(&b.max_violation))
+        })
         .or(study.baseline_candidate.as_ref())
 }
 
@@ -996,6 +1004,16 @@ fn run_topopt_ipm_motor(
     };
     let baseline_eff = base_cand.and_then(cand_wltc_eff).unwrap_or(f64::NAN);
     let best_eff = best_cand.and_then(cand_wltc_eff).unwrap_or(f64::NAN);
+    let p99_vm_mpa = best_cand
+        .and_then(|c| {
+            c.metrics.get("p99_von_mises_mpa").copied().or_else(|| {
+                c.constraints
+                    .iter()
+                    .find(|cm| cm.name == "p99_von_mises_mpa")
+                    .map(|cm| cm.measured)
+            })
+        })
+        .unwrap_or(f64::NAN);
     let max_vm_mpa = best_cand
         .and_then(|c| c.metrics.get("max_von_mises_mpa").copied())
         .unwrap_or(f64::NAN);
@@ -1022,6 +1040,7 @@ fn run_topopt_ipm_motor(
     push_metric(res, comp, "magnet_mass_reduction_pct", mass_red_pct, "%");
     push_metric(res, comp, "baseline_wltc_eff_pct", baseline_eff, "%");
     push_metric(res, comp, "best_wltc_eff_pct", best_eff, "%");
+    push_metric(res, comp, "p99_von_mises_mpa", p99_vm_mpa, "MPa");
     push_metric(res, comp, "max_von_mises_mpa", max_vm_mpa, "MPa");
     push_metric(res, comp, "min_demag_margin_pct", min_demag_pct, "%");
     push_metric(res, comp, "feasible_count", feasible_count as f64, "-");
@@ -1031,6 +1050,7 @@ fn run_topopt_ipm_motor(
     push_scalar_channel(res, comp, "best_magnet_mass_kg", "kg", best_mass);
     push_scalar_channel(res, comp, "best_wltc_eff_pct", "%", best_eff);
     push_scalar_channel(res, comp, "magnet_mass_reduction_pct", "%", mass_red_pct);
+    push_scalar_channel(res, comp, "p99_von_mises_mpa", "MPa", p99_vm_mpa);
     push_scalar_channel(res, comp, "max_von_mises_mpa", "MPa", max_vm_mpa);
     push_scalar_channel(res, comp, "min_demag_margin_pct", "%", min_demag_pct);
 
@@ -1115,12 +1135,13 @@ fn run_topopt_ipm_motor(
         }
     };
     log(&format!(
-        "{comp}: {preset_str} [{mode_str}] ({} evals, {feasible_count} feasible, {pareto_count} Pareto): PM mass {} -> {} ({mass_red_pct:+.1}%), WLTC eff {} -> {}, stress {}, demag {}",
+        "{comp}: {preset_str} [{mode_str}] ({} evals, {feasible_count} feasible, {pareto_count} Pareto): PM mass {} -> {} ({mass_red_pct:+.1}%), WLTC eff {} -> {}, stress p99 {} / max {}, demag {}",
         study.total_evals,
         fmt_opt(baseline_mass, 3, " kg"),
         fmt_opt(best_mass, 3, " kg"),
         fmt_opt(baseline_eff, 2, "%"),
         fmt_opt(best_eff, 2, "%"),
+        fmt_opt(p99_vm_mpa, 1, " MPa"),
         fmt_opt(max_vm_mpa, 1, " MPa"),
         fmt_opt(min_demag_pct, 1, "%"),
     ));
@@ -1167,19 +1188,10 @@ fn run_tpms_rebuild_benchmark(
         growth: 1.4,
     };
 
-    let mut done = 0usize;
-    let mut exact_builds = 0usize;
-    let mut watertight_surfaces = 0usize;
-    let mut zero_inverted_tet_meshes = 0usize;
-    let mut sum_rebuild_ms = 0.0_f64;
-    let mut sum_surface_ms = 0.0_f64;
-    let mut sum_tet_ms = 0.0_f64;
-
-    for u in &unit_pts {
+    let eval_sample = |u: &Vec<f64>| -> Option<(bool, bool, bool, f64, f64, f64)> {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return None;
         }
-        done += 1;
         let theta: Vec<f64> = bounds
             .iter()
             .enumerate()
@@ -1188,35 +1200,63 @@ fn run_tpms_rebuild_benchmark(
 
         let tr = Instant::now();
         let built = prob.build_implicit(&theta);
-        sum_rebuild_ms += tr.elapsed().as_secs_f64() * 1e3;
+        let rebuild_ms = tr.elapsed().as_secs_f64() * 1e3;
 
         let Ok((eff_sdf, bbox)) = built else {
-            continue;
+            return Some((false, false, false, rebuild_ms, 0.0, 0.0));
         };
         let far_val = eff_sdf.eval(bbox[1]);
-        if far_val.is_finite() && far_val > 0.0 {
-            exact_builds += 1;
-        }
+        let exact = far_val.is_finite() && far_val > 0.0;
 
         let ts = Instant::now();
         let surf = extract_surface_3d(&eff_sdf, bbox, 20, 12, 8, 0.0, 1);
-        sum_surface_ms += ts.elapsed().as_secs_f64() * 1e3;
+        let surface_ms = ts.elapsed().as_secs_f64() * 1e3;
         let vol_m3 = surf.volume();
-        if surf.is_watertight_manifold() && vol_m3.is_finite() && vol_m3 > 0.0 {
-            watertight_surfaces += 1;
-        }
+        let watertight = surf.is_watertight_manifold() && vol_m3.is_finite() && vol_m3 > 0.0;
 
         let tm = Instant::now();
         let sdf_fn = |pt: [f64; 3]| eff_sdf.eval(pt);
         let regs: [(u32, &(dyn Fn([f64; 3]) -> f64 + Sync)); 1] = [(1u32, &sdf_fn)];
         let mesh_res = mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &mesh_params, 0, None);
-        sum_tet_ms += tm.elapsed().as_secs_f64() * 1e3;
-        if let Ok(mesh) = mesh_res
-            && !mesh.elems.is_empty()
-            && count_inverted_tets(&mesh) == 0
-        {
+        let tet_ms = tm.elapsed().as_secs_f64() * 1e3;
+        let zero_inv = mesh_res
+            .ok()
+            .is_some_and(|mesh| !mesh.elems.is_empty() && count_inverted_tets(&mesh) == 0);
+
+        Some((exact, watertight, zero_inv, rebuild_ms, surface_ms, tet_ms))
+    };
+
+    let sample_results: Vec<Option<(bool, bool, bool, f64, f64, f64)>> =
+        if n > 1 && rayon::current_thread_index().is_none() {
+            unit_pts.par_iter().map(eval_sample).collect()
+        } else {
+            unit_pts.iter().map(eval_sample).collect()
+        };
+
+    let mut done = 0usize;
+    let mut exact_builds = 0usize;
+    let mut watertight_surfaces = 0usize;
+    let mut zero_inverted_tet_meshes = 0usize;
+    let mut sum_rebuild_ms = 0.0_f64;
+    let mut sum_surface_ms = 0.0_f64;
+    let mut sum_tet_ms = 0.0_f64;
+
+    for (exact, watertight, zero_inv, rebuild_ms, surface_ms, tet_ms) in
+        sample_results.into_iter().flatten()
+    {
+        done += 1;
+        if exact {
+            exact_builds += 1;
+        }
+        if watertight {
+            watertight_surfaces += 1;
+        }
+        if zero_inv {
             zero_inverted_tet_meshes += 1;
         }
+        sum_rebuild_ms += rebuild_ms;
+        sum_surface_ms += surface_ms;
+        sum_tet_ms += tet_ms;
     }
 
     let denom = done.max(1) as f64;
@@ -1283,9 +1323,10 @@ fn run_topopt_implicit_housing(
         prob.sigma_allow_pa = sigma_allow_mpa * 1e6;
         prob.enable_modal_stage = enable_modal;
         prob.min_freq_hz = f1_min_hz;
-        prob.mesh_size_m = (mesh_size_mm * 1e-3).clamp(0.010, 0.036);
-        prob.mesh_min_size_m = (0.75 * prob.mesh_size_m).max(0.008);
-        prob.mesh_refine_passes = if mesh_size_mm <= 12.0 { 1 } else { 0 };
+        // Align with GearboxHousingTopOpt::run_stage1 effective clamps ([9, 16] mm size, [6, 0.72*size] mm min_size).
+        prob.mesh_size_m = (mesh_size_mm * 1e-3).clamp(0.009, 0.016);
+        prob.mesh_min_size_m = (0.72 * prob.mesh_size_m).clamp(0.0060, 0.72 * prob.mesh_size_m);
+        prob.mesh_refine_passes = if prob.mesh_size_m <= 0.012 { 1 } else { 0 };
         run_topopt_study(&prob, &cfg, cancel, None)?
     } else {
         let tpms_kind = if kind_str.contains("Schwarz") {
@@ -1299,9 +1340,10 @@ fn run_topopt_implicit_housing(
         prob.name = kind_str.clone();
         prob.tpms_kind = tpms_kind;
         prob.sigma_allow_pa = sigma_allow_mpa * 1e6;
-        // Scale gearbox-nominal mesh_size_mm (14 mm default) to panel-scale (~4.8 mm default).
-        prob.mesh_size_m = (mesh_size_mm * 1e-3 * 0.35).clamp(0.0036, 0.0080);
-        prob.mesh_min_size_m = (0.80 * prob.mesh_size_m).max(0.0028);
+        // Scale gearbox-nominal mesh_size_mm (14 mm default -> 3.92 mm) into GradedTpmsPanelTopOpt::run_stage1
+        // effective clamps ([2.8, 4.2] mm size, [2.0, 0.72*size] mm min_size).
+        prob.mesh_size_m = (mesh_size_mm * 1e-3 * 0.28).clamp(0.0028, 0.0042);
+        prob.mesh_min_size_m = (0.72 * prob.mesh_size_m).clamp(0.0020, 0.72 * prob.mesh_size_m);
         let s = run_topopt_study(&prob, &cfg, cancel, None)?;
         tpms_prob_opt = Some(prob);
         s
@@ -2009,7 +2051,7 @@ fn run_topopt_solid_adv(
         obj_unit = "J";
         let e0 = 200.0e9;
         let nu = 0.30;
-        let ws = SolidFemWorkspace::new(&mesh, nu, PlaneKind::Stress, thickness, 0.0)?;
+        let ws = SolidFemWorkspace::new_elastic_only(&mesh, nu, PlaneKind::Stress, thickness)?;
         let interp = StiffnessInterpolation::Simp {
             p: 3.0,
             e0,
@@ -2050,6 +2092,7 @@ fn run_topopt_solid_adv(
         let mut last_stress_mpa = 0.0_f64;
         let mut last_ks_mpa = 0.0_f64;
         let mut last_vm_cell = vec![0.0; n_cells];
+        let dg0_dcell = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
 
         for it in 0..max_iter {
             if cancel.load(Ordering::Relaxed) {
@@ -2063,20 +2106,7 @@ fn run_topopt_solid_adv(
             rho_phys_cell = proj.forward(&x_tilde);
             let rho_tri = expand_cells_to_tris(&rho_phys_cell);
 
-            let (comp_res, dc_dtri) = eval_compliance_density(
-                &ws,
-                &rho_tri,
-                interp,
-                &fixed,
-                None,
-                &[LoadCase {
-                    forces: &loads,
-                    weight: 1.0,
-                }],
-                &solver_opts,
-                &mut cache,
-            )?;
-            let stress_res = eval_ks_stress_unstructured(
+            let comb = eval_compliance_and_ks_stress_unstructured(
                 &ws,
                 &rho_tri,
                 interp,
@@ -2085,18 +2115,19 @@ fn run_topopt_solid_adv(
                 &fixed,
                 None,
                 &loads,
+                true,
                 &solver_opts,
                 &mut cache,
             )?;
             if it == 0 {
-                c_scale = comp_res.compliance.abs().max(1e-12);
+                c_scale = comb.compliance.abs().max(1e-12);
             }
-            obj_hist.push(comp_res.compliance);
-            last_stress_mpa = stress_res.max_stress_pa * 1e-6;
-            last_ks_mpa = stress_res.aggregated_stress_pa * 1e-6;
+            obj_hist.push(comb.compliance);
+            last_stress_mpa = comb.max_stress_pa * 1e-6;
+            last_ks_mpa = comb.aggregated_stress_pa * 1e-6;
             for c in 0..n_cells {
-                last_vm_cell[c] = stress_res.elem_von_mises_pa[2 * c]
-                    .max(stress_res.elem_von_mises_pa[2 * c + 1])
+                last_vm_cell[c] = comb.elem_von_mises_pa[2 * c]
+                    .max(comb.elem_von_mises_pa[2 * c + 1])
                     * 1e-6;
             }
             if snap_iters.contains(&it) && morph_steps.last().is_none_or(|(id, _, _)| *id != it) {
@@ -2110,11 +2141,11 @@ fn run_topopt_solid_adv(
                         ("volume_fraction".into(), vf_it),
                     ]),
                 );
-                morph_steps.push((it, comp_res.compliance, snap_it));
+                morph_steps.push((it, comb.compliance, snap_it));
             }
 
-            let f0 = comp_res.compliance / c_scale;
-            let df0_dcell: Vec<f64> = reduce_tris_to_cells(&dc_dtri)
+            let f0 = comb.compliance / c_scale;
+            let df0_dcell: Vec<f64> = reduce_tris_to_cells(&comb.d_compliance_d_rho)
                 .into_iter()
                 .map(|v| v / c_scale)
                 .collect();
@@ -2122,11 +2153,10 @@ fn run_topopt_solid_adv(
 
             let vf_cur = rho_phys_cell.iter().sum::<f64>() / n_cells as f64;
             let g0 = vf_cur / vol_frac - 1.0;
-            let dg0_dcell = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
             let dg0_dx = cone.backward(&proj.backward(&x_tilde, &dg0_dcell));
 
-            let g1 = stress_res.aggregated_stress_pa / sigma_allow_pa - 1.0;
-            let dg1_dcell: Vec<f64> = reduce_tris_to_cells(&stress_res.d_stress_d_rho)
+            let g1 = comb.aggregated_stress_pa / sigma_allow_pa - 1.0;
+            let dg1_dcell: Vec<f64> = reduce_tris_to_cells(&comb.d_stress_d_rho)
                 .into_iter()
                 .map(|v| v / sigma_allow_pa)
                 .collect();
@@ -2161,7 +2191,7 @@ fn run_topopt_solid_adv(
         obj_unit = "J";
         let e0 = 200.0e9;
         let nu = 0.30;
-        let ws = SolidFemWorkspace::new(&mesh, nu, PlaneKind::Stress, thickness, 0.0)?;
+        let ws = SolidFemWorkspace::new_elastic_only(&mesh, nu, PlaneKind::Stress, thickness)?;
         let interp = StiffnessInterpolation::Simp {
             p: 3.0,
             e0,
@@ -2182,6 +2212,7 @@ fn run_topopt_solid_adv(
         let mut mma = MmaSolver::new(mma_cfg)?;
         let mut c_scale = 1.0_f64;
         let mut last_am_diff = 0.0_f64;
+        let dg0_dxi = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
 
         for it in 0..max_iter {
             if cancel.load(Ordering::Relaxed) {
@@ -2191,7 +2222,8 @@ fn run_topopt_solid_adv(
                 cb(it as f64 / max_iter as f64, "Langelaar AM overhang MMA iteration");
             }
             let x_tilde = cone.forward(&x);
-            rho_phys_cell = am_filter.forward(&x_tilde);
+            let (xi_cell, am_state) = am_filter.forward_with_state(&x_tilde);
+            rho_phys_cell = xi_cell;
             let rho_tri = expand_cells_to_tris(&rho_phys_cell);
 
             let (comp_res, dc_dtri) = eval_compliance_density(
@@ -2235,12 +2267,11 @@ fn run_topopt_solid_adv(
                 .into_iter()
                 .map(|v| v / c_scale)
                 .collect();
-            let df0_dx = cone.backward(&am_filter.backward(&x_tilde, &df0_dxi));
+            let df0_dx = cone.backward(&am_filter.backward_with_state(&am_state, &df0_dxi));
 
             let vf_cur = rho_phys_cell.iter().sum::<f64>() / n_cells as f64;
             let g0 = vf_cur / vol_frac - 1.0;
-            let dg0_dxi = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
-            let dg0_dx = cone.backward(&am_filter.backward(&x_tilde, &dg0_dxi));
+            let dg0_dx = cone.backward(&am_filter.backward_with_state(&am_state, &dg0_dxi));
 
             let x_new = mma.step(&x, f0, &df0_dx, &[g0], &[dg0_dx])?;
             let chg = x_new
@@ -2262,7 +2293,7 @@ fn run_topopt_solid_adv(
         obj_unit = "m";
         let e0 = 3.0e9;
         let nu = 0.30;
-        let ws = SolidFemWorkspace::new(&mesh, nu, PlaneKind::Stress, thickness, 0.0)?;
+        let ws = SolidFemWorkspace::new_elastic_only(&mesh, nu, PlaneKind::Stress, thickness)?;
         let interp = StiffnessInterpolation::Simp {
             p: 3.0,
             e0,
@@ -2311,6 +2342,11 @@ fn run_topopt_solid_adv(
         let mut u_scale = 1.0_f64;
         let mut last_u_out = 0.0_f64;
         let mut last_vf_dil = vol_frac;
+        let mut cache_e = cache;
+        let mut cache_i = SolidSolverCache::default();
+        let mut cache_d = SolidSolverCache::default();
+        let zeros = vec![0.0; n_cells];
+        let dg0_d = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
 
         let eval_field = |rho_c: &[f64], cache: &mut SolidSolverCache| -> Result<(f64, Vec<f64>), String> {
             let rho_tri = expand_cells_to_tris(rho_c);
@@ -2346,9 +2382,28 @@ fn run_topopt_solid_adv(
             let x_tilde = cone.forward(&x);
             let beta = beta_sched.beta_at(it);
             let (rho_e, rho_i, rho_d) = triplet.forward(beta, &x_tilde);
-            let (u_e, g_e) = eval_field(&rho_e, &mut cache)?;
-            let (u_i, g_i) = eval_field(&rho_i, &mut cache)?;
-            let (u_d, g_d) = eval_field(&rho_d, &mut cache)?;
+            let ((res_e, res_i), res_d) = if rayon::current_thread_index().is_none() {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || eval_field(&rho_e, &mut cache_e),
+                            || eval_field(&rho_i, &mut cache_i),
+                        )
+                    },
+                    || eval_field(&rho_d, &mut cache_d),
+                )
+            } else {
+                (
+                    (
+                        eval_field(&rho_e, &mut cache_e),
+                        eval_field(&rho_i, &mut cache_i),
+                    ),
+                    eval_field(&rho_d, &mut cache_d),
+                )
+            };
+            let (u_e, g_e) = res_e?;
+            let (u_i, g_i) = res_i?;
+            let (u_d, g_d) = res_d?;
 
             // Minimize robust average u_out (< 0 means force/motion inversion to the left)
             let u_comb = 0.4 * u_e + 0.4 * u_i + 0.2 * u_d;
@@ -2378,8 +2433,6 @@ fn run_topopt_solid_adv(
 
             last_vf_dil = rho_d.iter().sum::<f64>() / n_cells as f64;
             let g0 = last_vf_dil / vol_frac - 1.0;
-            let zeros = vec![0.0; n_cells];
-            let dg0_d = vec![1.0 / (n_cells as f64 * vol_frac); n_cells];
             let dg0_dx = cone.backward(&triplet.backward(beta, &x_tilde, &zeros, &zeros, &dg0_d));
 
             let x_new = mma.step(&x, u_comb / u_scale, &df0_dx, &[g0], &[dg0_dx])?;
@@ -2434,6 +2487,7 @@ fn run_topopt_solid_adv(
         let mut lam_scale = 1.0_f64;
         let mut last_f1 = 0.0_f64;
         let mut last_f2 = 0.0_f64;
+        let dg0_dx = cone.backward(&vec![1.0 / (n_cells as f64 * vol_frac); n_cells]);
 
         for it in 0..max_iter {
             if cancel.load(Ordering::Relaxed) {
@@ -2489,9 +2543,8 @@ fn run_topopt_solid_adv(
 
             let vf_cur = rho_phys_cell.iter().sum::<f64>() / n_cells as f64;
             let g0 = vf_cur / vol_frac - 1.0;
-            let dg0_dx = cone.backward(&vec![1.0 / (n_cells as f64 * vol_frac); n_cells]);
 
-            let x_new = mma.step(&x, f0, &df0_dx, &[g0], &[dg0_dx])?;
+            let x_new = mma.step(&x, f0, &df0_dx, &[g0], std::slice::from_ref(&dg0_dx))?;
             let chg = x_new
                 .iter()
                 .zip(&x)
@@ -2539,6 +2592,7 @@ fn run_topopt_solid_adv(
         let mut ct_scale = 1.0_f64;
         let mut last_tmax = T_SINK_K;
         let mut last_temp_cell = vec![T_SINK_K; n_cells];
+        let dg0_dx = cone.backward(&vec![1.0 / (n_cells as f64 * vol_frac); n_cells]);
 
         for it in 0..max_iter {
             if cancel.load(Ordering::Relaxed) {
@@ -2600,9 +2654,8 @@ fn run_topopt_solid_adv(
 
             let vf_cur = rho_phys_cell.iter().sum::<f64>() / n_cells as f64;
             let g0 = vf_cur / vol_frac - 1.0;
-            let dg0_dx = cone.backward(&vec![1.0 / (n_cells as f64 * vol_frac); n_cells]);
 
-            let x_new = mma.step(&x, f0, &df0_dx, &[g0], &[dg0_dx])?;
+            let x_new = mma.step(&x, f0, &df0_dx, &[g0], std::slice::from_ref(&dg0_dx))?;
             let chg = x_new
                 .iter()
                 .zip(&x)
@@ -2796,12 +2849,24 @@ fn run_topopt_wave(
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::run::STOPPED.into());
         }
-        let mut cache = SparseComplexCache::new();
-        let rho_init = vec![prob.opt.init_rho; sol.physical_rho.len()];
-        let init_eval = eval_rf_objective(&prob, &rho_init, false, &mut cache)?;
+        let fallback_eval;
+        let (init_samples, init_obj) = if !sol.initial_samples.is_empty() {
+            (
+                sol.initial_samples.as_slice(),
+                sol.objective_history
+                    .first()
+                    .copied()
+                    .unwrap_or(sol.objective),
+            )
+        } else {
+            let mut cache = SparseComplexCache::new();
+            let rho_init = vec![prob.opt.init_rho; sol.physical_rho.len()];
+            fallback_eval = eval_rf_objective(&prob, &rho_init, false, &mut cache)?;
+            (fallback_eval.samples.as_slice(), fallback_eval.objective)
+        };
 
-        let init_s21_sq = init_eval.samples.first().map(|s| s.s21_sq).unwrap_or(0.0);
-        let init_s11_sq = init_eval.samples.first().map(|s| s.s11_sq).unwrap_or(0.0);
+        let init_s21_sq = init_samples.first().map(|s| s.s21_sq).unwrap_or(0.0);
+        let init_s11_sq = init_samples.first().map(|s| s.s11_sq).unwrap_or(0.0);
         let final_s21_sq = sol.samples.first().map(|s| s.s21_sq).unwrap_or(0.0);
         let final_s11_sq = sol.samples.first().map(|s| s.s11_sq).unwrap_or(0.0);
 
@@ -2821,7 +2886,7 @@ fn run_topopt_wave(
         push_metric(res, comp, "final_s21_sq", final_s21_sq, "-");
         push_metric(res, comp, "initial_s11_sq", init_s11_sq, "-");
         push_metric(res, comp, "final_s11_sq", final_s11_sq, "-");
-        push_metric(res, comp, "initial_objective", init_eval.objective, "-");
+        push_metric(res, comp, "initial_objective", init_obj, "-");
         push_metric(res, comp, "final_objective", sol.objective, "-");
         push_metric(res, comp, "volume_fraction", sol.volume_fraction, "-");
         push_metric(res, comp, "iterations", sol.iterations as f64, "-");
@@ -2946,7 +3011,7 @@ fn run_topopt_wave(
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
         let morph_steps = vec![
-            (0usize, init_eval.objective, init_snap),
+            (0usize, init_obj, init_snap),
             (sol.iterations.max(1), sol.objective, snap),
         ];
         res.topopt = Some(build_continuum_study_result(
@@ -3005,9 +3070,21 @@ fn run_topopt_wave(
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::run::STOPPED.into());
         }
-        let mut cache = SparseComplexCache::new();
-        let rho_init = vec![prob.opt.init_rho; sol.physical_rho.len()];
-        let init_eval = eval_acoustic_objective(&prob, &rho_init, false, &mut cache)?;
+        let fallback_eval;
+        let (init_samples, init_obj) = if !sol.initial_samples.is_empty() {
+            (
+                sol.initial_samples.as_slice(),
+                sol.objective_history
+                    .first()
+                    .copied()
+                    .unwrap_or(sol.objective),
+            )
+        } else {
+            let mut cache = SparseComplexCache::new();
+            let rho_init = vec![prob.opt.init_rho; sol.physical_rho.len()];
+            fallback_eval = eval_acoustic_objective(&prob, &rho_init, false, &mut cache)?;
+            (fallback_eval.samples.as_slice(), fallback_eval.objective)
+        };
 
         let iters: Vec<f64> = (1..=sol.objective_history.len()).map(|i| i as f64).collect();
         push_curve(
@@ -3023,7 +3100,7 @@ fn run_topopt_wave(
 
         let mut summary = BTreeMap::new();
         if is_barrier {
-            let init_spl = init_eval.samples.first().and_then(|s| s.zone_spl_db).unwrap_or(0.0);
+            let init_spl = init_samples.first().and_then(|s| s.zone_spl_db).unwrap_or(0.0);
             let final_spl = sol.samples.first().and_then(|s| s.zone_spl_db).unwrap_or(0.0);
             let atten_db = init_spl - final_spl;
             push_metric(res, comp, "initial_zone_spl_db", init_spl, "dB");
@@ -3036,7 +3113,7 @@ fn run_topopt_wave(
                 sol.iterations
             ));
         } else {
-            let init_tl = init_eval.samples.first().and_then(|s| s.tl_db).unwrap_or(0.0);
+            let init_tl = init_samples.first().and_then(|s| s.tl_db).unwrap_or(0.0);
             let final_tl = sol.samples.first().and_then(|s| s.tl_db).unwrap_or(0.0);
             push_metric(res, comp, "initial_tl_db", init_tl, "dB");
             push_metric(res, comp, "final_tl_db", final_tl, "dB");
@@ -3130,7 +3207,7 @@ fn run_topopt_wave(
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
         let morph_steps = vec![
-            (0usize, init_eval.objective, init_snap),
+            (0usize, init_obj, init_snap),
             (sol.iterations.max(1), sol.objective, snap),
         ];
         res.topopt = Some(build_continuum_study_result(

@@ -50,13 +50,13 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::opt::bo::{cei_log, ehvi_2d, log_ei, suggest_batch};
+use crate::opt::bo::{cei_log, ehvi_2d, log_ei, log_prob_feasible, suggest_batch};
 use crate::opt::cmaes::CmaEsState;
 use crate::opt::copula::norm_inv_cdf;
 use crate::opt::gp::{GaussianProcess, MeanKind};
@@ -191,6 +191,15 @@ impl TopOptCandidate {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToleranceUqReport {
     pub n_samples: usize,
+    /// Number of perturbed LHS samples that survived all cascade gates and produced finite values
+    /// for every objective (may be smaller than `n_samples` under Stage-0 gate rejection; objective
+    /// moments `obj_mean`/`obj_std`/`obj_p95` are conditional on surviving evaluations).
+    #[serde(default)]
+    pub n_obj_samples: usize,
+    /// Per-objective count of perturbed samples that produced a finite objective evaluation,
+    /// aligned with `obj_mean` / `obj_std` / `obj_p95`.
+    #[serde(default)]
+    pub obj_sample_counts: Vec<usize>,
     /// Empirical fraction of perturbed samples satisfying all constraints in `[0, 1]`.
     pub feasible_rate: f64,
     /// Normal reliability index $\beta = \Phi^{-1}(P_{\text{feas}})$ (Laplace-clamped at `0`/`1`).
@@ -740,15 +749,29 @@ impl StudyArchive {
     }
 
     /// Fits ARD Matérn-5/2 GPs to each objective (using genuinely evaluated samples when enough
-    /// exist so penalty cliffs do not distort kernel lengthscales) and each observed constraint.
+    /// exist so penalty cliffs do not distort kernel lengthscales) and each observed constraint
+    /// in parallel inside [`opt_par_install`].
     fn fit_bo_gps(
         &mut self,
         d: usize,
         seed: u64,
     ) -> (Vec<GaussianProcess>, Vec<GaussianProcess>) {
+        struct GpFitTask {
+            is_obj: bool,
+            obj_idx: usize,
+            con_name: String,
+            xs: Vec<Vec<f64>>,
+            ys: Vec<f64>,
+            mk: MeanKind,
+            n_restarts: usize,
+            seed: u64,
+            warm: Option<Vec<f64>>,
+        }
+
         let n_obj = self.n_obj();
-        let mut obj_gps = Vec::with_capacity(n_obj);
         let n_restarts = if self.len() <= 48 { 3 } else { 2 };
+        let con_names = self.constraint_names();
+        let mut tasks = Vec::with_capacity(n_obj + con_names.len());
 
         for k in 0..n_obj {
             let mut xs = Vec::new();
@@ -776,28 +799,25 @@ impl StudyArchive {
                 } else {
                     MeanKind::Ordinary
                 };
-                let warm = self.warm_obj_thetas[k].as_deref();
-                if let Ok(gp) = GaussianProcess::fit_warm(
-                    &xs,
-                    &ys,
+                tasks.push(GpFitTask {
+                    is_obj: true,
+                    obj_idx: k,
+                    con_name: String::new(),
+                    xs,
+                    ys,
                     mk,
                     n_restarts,
-                    seed.wrapping_add(101 * (k as u64 + 1)),
-                    warm,
-                ) {
-                    self.warm_obj_thetas[k] = Some(gp.theta());
-                    obj_gps.push(gp);
-                }
+                    seed: seed.wrapping_add(101 * (k as u64 + 1)),
+                    warm: self.warm_obj_thetas[k].clone(),
+                });
             }
         }
 
-        let con_names = self.constraint_names();
-        let mut con_gps = Vec::new();
-        for (ci, cname) in con_names.iter().enumerate() {
+        for (ci, cname) in con_names.into_iter().enumerate() {
             let mut xs = Vec::new();
             let mut ys = Vec::new();
             for i in 0..self.len() {
-                if let Some(cm) = self.candidates[i].constraints.iter().find(|c| &c.name == cname)
+                if let Some(cm) = self.candidates[i].constraints.iter().find(|c| c.name == cname)
                     && cm.violation.is_finite()
                 {
                     xs.push(self.unit_xs[i].clone());
@@ -810,16 +830,49 @@ impl StudyArchive {
                 } else {
                     MeanKind::Ordinary
                 };
-                let warm = self.warm_con_thetas.get(cname).map(Vec::as_slice);
-                if let Ok(gp) = GaussianProcess::fit_warm(
-                    &xs,
-                    &ys,
+                let warm = self.warm_con_thetas.get(&cname).cloned();
+                tasks.push(GpFitTask {
+                    is_obj: false,
+                    obj_idx: 0,
+                    con_name: cname,
+                    xs,
+                    ys,
                     mk,
-                    2,
-                    seed.wrapping_add(1_009 * (ci as u64 + 1)),
+                    n_restarts: 2,
+                    seed: seed.wrapping_add(1_009 * (ci as u64 + 1)),
                     warm,
-                ) {
-                    self.warm_con_thetas.insert(cname.clone(), gp.theta());
+                });
+            }
+        }
+
+        let run_task = |task: GpFitTask| -> (bool, usize, String, Option<GaussianProcess>) {
+            let gp = GaussianProcess::fit_warm(
+                &task.xs,
+                &task.ys,
+                task.mk,
+                task.n_restarts,
+                task.seed,
+                task.warm.as_deref(),
+            )
+            .ok();
+            (task.is_obj, task.obj_idx, task.con_name, gp)
+        };
+
+        let fitted: Vec<(bool, usize, String, Option<GaussianProcess>)> = if tasks.len() <= 1 {
+            tasks.into_iter().map(run_task).collect()
+        } else {
+            opt_par_install(|| tasks.into_par_iter().map(run_task).collect())
+        };
+
+        let mut obj_gps = Vec::with_capacity(n_obj);
+        let mut con_gps = Vec::new();
+        for (is_obj, obj_idx, con_name, gp_opt) in fitted {
+            if let Some(gp) = gp_opt {
+                if is_obj {
+                    self.warm_obj_thetas[obj_idx] = Some(gp.theta());
+                    obj_gps.push(gp);
+                } else {
+                    self.warm_con_thetas.insert(con_name, gp.theta());
                     con_gps.push(gp);
                 }
             }
@@ -856,6 +909,102 @@ impl StudyArchive {
     }
 }
 
+/// Builds a lightweight [`TopOptCandidate`] view for live progress reporting from worker threads
+/// without mutating [`StudyArchive`].
+fn build_progress_candidate(id: usize, raw: &RawCascadeEval) -> TopOptCandidate {
+    let objectives: Vec<f64> = raw
+        .raw_objectives
+        .iter()
+        .map(|o| match o {
+            Some(v) if v.is_finite() => *v,
+            _ => f64::NAN,
+        })
+        .collect();
+    TopOptCandidate {
+        id,
+        theta: raw.theta.clone(),
+        objectives,
+        constraints: raw.constraints.clone(),
+        feasible: raw.feasible,
+        max_violation: raw.max_violation,
+        highest_stage_reached: raw.highest_stage_reached,
+        metrics: raw.metrics.clone(),
+        elapsed_ms: raw.elapsed_ms,
+        snapshot: raw.snapshot.clone(),
+    }
+}
+
+/// Evaluates a batch of unit-space points `u_batch` in parallel across the bounded optimizer pool,
+/// honoring `cancel` before starting each evaluation, tracking completion count via an
+/// [`AtomicUsize`], optionally streaming live `on_progress` updates, and collecting indexed
+/// results sorted by input index to preserve deterministic archive ordering.
+#[allow(clippy::too_many_arguments)]
+fn eval_batch_parallel_with_progress(
+    physics: &dyn TopOptPhysics,
+    stages: &[EvalStageSpec],
+    obj_specs: &[(String, bool, String)],
+    codec: &DomainCodec,
+    u_batch: &[Vec<f64>],
+    enable_stage0_rejection: bool,
+    store_snapshots: bool,
+    cancel: &AtomicBool,
+    on_progress: Option<&(dyn Fn(&TopOptCandidate) + Sync)>,
+    base_id: usize,
+) -> Vec<RawCascadeEval> {
+    if u_batch.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    if u_batch.len() == 1 {
+        let raw = eval_cascade_one(
+            physics,
+            stages,
+            obj_specs,
+            codec,
+            &u_batch[0],
+            false,
+            enable_stage0_rejection,
+            store_snapshots,
+            cancel,
+        );
+        if let Some(cb) = on_progress {
+            let cand = build_progress_candidate(base_id, &raw);
+            cb(&cand);
+        }
+        return vec![raw];
+    }
+    let completed = AtomicUsize::new(0);
+    let mut indexed: Vec<(usize, RawCascadeEval)> = opt_par_install(|| {
+        u_batch
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, u)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let raw = eval_cascade_one(
+                    physics,
+                    stages,
+                    obj_specs,
+                    codec,
+                    u,
+                    false,
+                    enable_stage0_rejection,
+                    store_snapshots,
+                    cancel,
+                );
+                let done = completed.fetch_add(1, Ordering::Relaxed);
+                if let Some(cb) = on_progress {
+                    let cand = build_progress_candidate(base_id + done, &raw);
+                    cb(&cand);
+                }
+                Some((idx, raw))
+            })
+            .collect()
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, raw)| raw).collect()
+}
+
 /// Evaluates a batch of unit-space points `u_batch` in parallel across the bounded optimizer pool.
 #[allow(clippy::too_many_arguments)]
 fn eval_batch_parallel(
@@ -868,40 +1017,18 @@ fn eval_batch_parallel(
     store_snapshots: bool,
     cancel: &AtomicBool,
 ) -> Vec<RawCascadeEval> {
-    if u_batch.is_empty() {
-        return Vec::new();
-    }
-    if u_batch.len() == 1 {
-        return vec![eval_cascade_one(
-            physics,
-            stages,
-            obj_specs,
-            codec,
-            &u_batch[0],
-            false,
-            enable_stage0_rejection,
-            store_snapshots,
-            cancel,
-        )];
-    }
-    opt_par_install(|| {
-        u_batch
-            .par_iter()
-            .map(|u| {
-                eval_cascade_one(
-                    physics,
-                    stages,
-                    obj_specs,
-                    codec,
-                    u,
-                    false,
-                    enable_stage0_rejection,
-                    store_snapshots,
-                    cancel,
-                )
-            })
-            .collect()
-    })
+    eval_batch_parallel_with_progress(
+        physics,
+        stages,
+        obj_specs,
+        codec,
+        u_batch,
+        enable_stage0_rejection,
+        store_snapshots,
+        cancel,
+        None,
+        0,
+    )
 }
 
 #[inline]
@@ -967,24 +1094,34 @@ fn run_cascade_bo_loop(
                 iter_seed,
             );
 
-            // Guard against exact duplicates or empty return using Sobol + direct cEI / EHVI ranking
+            // Guard against exact duplicates or empty return using Sobol + feasibility-weighted
+            // cEI / cEHVI ranking (log-space sum avoids underflow when P_feas or EHVI is tiny).
             if picks.len() < cur_batch {
                 let pool = sobol_fallback.draw(128);
+                let p2: Vec<(f64, f64)> = if n_obj == 2 {
+                    pareto_min.iter().map(|p| (p[0], p[1])).collect()
+                } else {
+                    Vec::new()
+                };
                 let mut scored: Vec<(usize, f64)> = pool
                     .iter()
                     .enumerate()
                     .map(|(idx, pt)| {
                         let score = if n_obj == 1 {
                             cei_log(&obj_gps[0], &con_gps, pt, f_best_feas)
+                        } else if f_best_feas.is_none() && !con_gps.is_empty() {
+                            // Phase-I feasibility search when no feasible design exists yet.
+                            cei_log(&obj_gps[0], &con_gps, pt, None)
                         } else if n_obj == 2 {
-                            let p2: Vec<(f64, f64)> =
-                                pareto_min.iter().map(|p| (p[0], p[1])).collect();
+                            let lpf = log_prob_feasible(&con_gps, pt);
                             let (m0, s0) = obj_gps[0].predict(pt);
                             let (m1, s1) = obj_gps[1].predict(pt);
-                            ehvi_2d(&p2, (ref_pt[0], ref_pt[1]), (m0, m1), (s0, s1))
+                            let hv_imp = ehvi_2d(&p2, (ref_pt[0], ref_pt[1]), (m0, m1), (s0, s1));
+                            hv_imp.max(1e-300).ln() + lpf
                         } else {
+                            let lpf = log_prob_feasible(&con_gps, pt);
                             let (m0, s0) = obj_gps[0].predict(pt);
-                            log_ei(m0, s0, f_best_feas.unwrap_or(ref_pt[0]))
+                            log_ei(m0, s0, f_best_feas.unwrap_or(ref_pt[0])) + lpf
                         };
                         (idx, score)
                     })
@@ -1106,9 +1243,17 @@ fn run_surrogate_nsga2_loop(
         let cur_batch = batch_size.min(rem);
         let gen_seed = cfg.seed.wrapping_add((generation as u64) * 104_729);
 
-        // Fit fast surrogates (GP when d <= 16 && n <= 80, else Thin-Plate-Spline RBF)
+        // Fit fast surrogates (GP when d <= 16 && n <= 80, else Thin-Plate-Spline RBF) in parallel
+        // across all objectives and constraints inside `opt_par_install`.
         let use_gp = d <= 16 && archive.len() <= 80;
-        let mut obj_surrs: Vec<FastSurrogate> = Vec::new();
+        let con_names = archive.constraint_names();
+        struct NsgaSurrTask {
+            is_obj: bool,
+            xs: Vec<Vec<f64>>,
+            ys: Vec<f64>,
+            seed: u64,
+        }
+        let mut surr_tasks = Vec::with_capacity(n_obj + con_names.len());
         for k in 0..n_obj {
             let mut xs = Vec::new();
             let mut ys = Vec::new();
@@ -1125,24 +1270,14 @@ fn run_surrogate_nsga2_loop(
                     .collect();
             }
             if xs.len() >= 3 {
-                let fitted = if use_gp {
-                    GaussianProcess::fit(&xs, &ys, MeanKind::Ordinary, 1, gen_seed + k as u64)
-                        .map(FastSurrogate::Gp)
-                        .or_else(|_| {
-                            RbfSurrogate::fit(&xs, &ys, RbfKernel::ThinPlateSpline)
-                                .map(FastSurrogate::Rbf)
-                        })
-                } else {
-                    RbfSurrogate::fit(&xs, &ys, RbfKernel::ThinPlateSpline).map(FastSurrogate::Rbf)
-                };
-                if let Ok(s) = fitted {
-                    obj_surrs.push(s);
-                }
+                surr_tasks.push(NsgaSurrTask {
+                    is_obj: true,
+                    xs,
+                    ys,
+                    seed: gen_seed.wrapping_add(k as u64),
+                });
             }
         }
-
-        let con_names = archive.constraint_names();
-        let mut con_surrs: Vec<FastSurrogate> = Vec::new();
         for (ci, cname) in con_names.iter().enumerate() {
             let mut xs = Vec::new();
             let mut ys = Vec::new();
@@ -1155,17 +1290,43 @@ fn run_surrogate_nsga2_loop(
                 }
             }
             if xs.len() >= 4 {
-                let fitted = if use_gp {
-                    GaussianProcess::fit(&xs, &ys, MeanKind::Ordinary, 1, gen_seed + 500 + ci as u64)
-                        .map(FastSurrogate::Gp)
-                        .or_else(|_| {
-                            RbfSurrogate::fit(&xs, &ys, RbfKernel::ThinPlateSpline)
-                                .map(FastSurrogate::Rbf)
-                        })
+                surr_tasks.push(NsgaSurrTask {
+                    is_obj: false,
+                    xs,
+                    ys,
+                    seed: gen_seed.wrapping_add(500 + ci as u64),
+                });
+            }
+        }
+
+        let fit_one = |task: NsgaSurrTask| -> (bool, Option<FastSurrogate>) {
+            let fitted = if use_gp {
+                GaussianProcess::fit(&task.xs, &task.ys, MeanKind::Ordinary, 1, task.seed)
+                    .map(FastSurrogate::Gp)
+                    .or_else(|_| {
+                        RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline)
+                            .map(FastSurrogate::Rbf)
+                    })
+            } else {
+                RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline)
+                    .map(FastSurrogate::Rbf)
+            };
+            (task.is_obj, fitted.ok())
+        };
+
+        let fitted_surrs: Vec<(bool, Option<FastSurrogate>)> = if surr_tasks.len() <= 1 {
+            surr_tasks.into_iter().map(fit_one).collect()
+        } else {
+            opt_par_install(|| surr_tasks.into_par_iter().map(fit_one).collect())
+        };
+
+        let mut obj_surrs: Vec<FastSurrogate> = Vec::with_capacity(n_obj);
+        let mut con_surrs: Vec<FastSurrogate> = Vec::with_capacity(con_names.len());
+        for (is_obj, surr_opt) in fitted_surrs {
+            if let Some(s) = surr_opt {
+                if is_obj {
+                    obj_surrs.push(s);
                 } else {
-                    RbfSurrogate::fit(&xs, &ys, RbfKernel::ThinPlateSpline).map(FastSurrogate::Rbf)
-                };
-                if let Ok(s) = fitted {
                     con_surrs.push(s);
                 }
             }
@@ -1298,7 +1459,7 @@ fn run_cascade_cmaes_loop(
             con_vals.push(cv);
         }
         // Only tell CMA-ES when the full generation completed
-        if take_n == xs.len() {
+        if take_n == xs.len() && f_vals.len() == xs.len() {
             cma.tell(&f_vals, &con_vals);
             if cma.should_restart() && archive.len() + cma.lambda <= cfg.max_evals {
                 cma.restart_ipop(generation * 31);
@@ -1325,6 +1486,35 @@ struct PolishContext<'a> {
     var_spans: Vec<f64>,
     evals_used: usize,
     budget: usize,
+}
+
+struct PolishEval {
+    f: f64,
+    g: Vec<f64>,
+    exact_df: Option<Vec<f64>>,
+    exact_dg: Option<Vec<Vec<f64>>>,
+    /// Whether Stage 0 passed (`true` if single-stage or Stage 0 feasible).
+    stage0_passed: bool,
+    /// Whether every declared objective was genuinely observed (not penalty-substituted).
+    all_objs_observed: bool,
+}
+
+/// Detects whether a finite-difference perturbation crossed a discrete Stage-0 or later stage-gate
+/// cliff relative to the base point (e.g. Stage 0 failed on `x + eps * e_j` while `x` passed).
+#[inline]
+fn hit_gate_cliff(base: &PolishEval, pert: &PolishEval) -> bool {
+    (base.stage0_passed && !pert.stage0_passed)
+        || (base.all_objs_observed && !pert.all_objs_observed)
+}
+
+#[inline]
+fn nan_fg(d: usize, m_con: usize) -> (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
+    (
+        f64::NAN,
+        vec![f64::NAN; d],
+        vec![f64::NAN; m_con],
+        vec![vec![f64::NAN; d]; m_con],
+    )
 }
 
 impl<'a> PolishContext<'a> {
@@ -1356,28 +1546,15 @@ impl<'a> PolishContext<'a> {
             .collect()
     }
 
-    /// Evaluates one point inside Tier-2 polish, committing it to the main archive.
-    fn eval_point(
-        &mut self,
-        u: &[f64],
-        need_grads: bool,
-    ) -> (f64, Vec<f64>, Option<Vec<f64>>, Option<Vec<Vec<f64>>>) {
-        self.evals_used += 1;
-        let raw = eval_cascade_one(
-            self.physics,
-            self.stages,
-            &self.archive.obj_specs,
-            self.codec,
-            u,
-            need_grads,
-            self.cfg.enable_stage0_rejection,
-            self.cfg.store_snapshots,
-            self.cancel,
-        );
-
+    /// Commits a [`RawCascadeEval`] into the main archive and extracts scalarized objective,
+    /// constraints, optional exact sensitivities, and stage-gate survival indicators.
+    fn commit_raw(&mut self, raw: RawCascadeEval, need_grads: bool) -> PolishEval {
         let d = self.codec.dim();
         let n_obj = self.archive.n_obj();
-        let exact_obj_grad = if need_grads
+        let stage0_passed = raw.stages_passed.first().copied().unwrap_or(true);
+        let all_objs_observed = raw.raw_objectives.iter().all(|o| o.is_some());
+
+        let exact_df = if need_grads
             && (0..n_obj).all(|m| raw.obj_grads_phys[m].is_some())
         {
             let mut g_u = vec![0.0f64; d];
@@ -1402,7 +1579,7 @@ impl<'a> PolishContext<'a> {
             None
         };
 
-        let exact_con_jac = if need_grads && !self.con_names.is_empty() {
+        let exact_dg = if need_grads && !self.con_names.is_empty() {
             let mut jac = Vec::with_capacity(self.con_names.len());
             let mut all_ok = true;
             for cname in &self.con_names {
@@ -1428,10 +1605,54 @@ impl<'a> PolishContext<'a> {
         };
 
         let id = self.archive.commit(raw, self.on_progress);
-        let f_val = self.scalarize_min(&self.archive.surrogate_obj_min[id]);
+        let f = self.scalarize_min(&self.archive.surrogate_obj_min[id]);
         let cand = &self.archive.candidates[id];
-        let g_vec = self.extract_con_vec(&cand.constraints, cand.max_violation);
-        (f_val, g_vec, exact_obj_grad, exact_con_jac)
+        let g = self.extract_con_vec(&cand.constraints, cand.max_violation);
+        PolishEval {
+            f,
+            g,
+            exact_df,
+            exact_dg,
+            stage0_passed,
+            all_objs_observed,
+        }
+    }
+
+    /// Evaluates one point inside Tier-2 polish, committing it to the main archive.
+    fn eval_point(&mut self, u: &[f64], need_grads: bool) -> PolishEval {
+        self.evals_used += 1;
+        let raw = eval_cascade_one(
+            self.physics,
+            self.stages,
+            &self.archive.obj_specs,
+            self.codec,
+            u,
+            need_grads,
+            self.cfg.enable_stage0_rejection,
+            self.cfg.store_snapshots,
+            self.cancel,
+        );
+        self.commit_raw(raw, need_grads)
+    }
+
+    /// Evaluates a finite-difference perturbation batch in parallel via [`eval_batch_parallel`]
+    /// and commits results to the main archive in deterministic input order.
+    fn eval_batch(&mut self, pts: &[Vec<f64>]) -> Vec<PolishEval> {
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let raws = eval_batch_parallel(
+            self.physics,
+            self.stages,
+            &self.archive.obj_specs,
+            self.codec,
+            pts,
+            self.cfg.enable_stage0_rejection,
+            self.cfg.store_snapshots,
+            self.cancel,
+        );
+        self.evals_used += raws.len();
+        raws.into_iter().map(|raw| self.commit_raw(raw, false)).collect()
     }
 }
 
@@ -1507,66 +1728,277 @@ fn run_local_polish(
         if c.evals_used >= c.budget || c.cancel.load(Ordering::Relaxed) {
             return (f64::NAN, vec![f64::NAN; c.con_names.len()]);
         }
-        let (fv, gv, _, _) = c.eval_point(pt, false);
-        (fv, gv)
+        let res = c.eval_point(pt, false);
+        (res.f, res.g)
     };
 
     let mut eval_fg = |pt: &[f64]| -> (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
         let mut c = ctx.borrow_mut();
         let m_con = c.con_names.len();
         if c.evals_used >= c.budget || c.cancel.load(Ordering::Relaxed) {
-            return (
-                f64::NAN,
-                vec![0.0; d],
-                vec![f64::NAN; m_con],
-                vec![vec![0.0; d]; m_con],
-            );
+            return nan_fg(d, m_con);
         }
-        let (f0, g0, exact_df, exact_dg) = c.eval_point(pt, true);
-        if let (Some(df), Some(dg)) = (exact_df, exact_dg) {
-            return (f0, df, g0, dg);
+        let mut base = c.eval_point(pt, true);
+        if !base.f.is_finite() || c.cancel.load(Ordering::Relaxed) {
+            return nan_fg(d, m_con);
+        }
+        if let (Some(df), Some(dg)) = (base.exact_df.take(), base.exact_dg.take()) {
+            return (base.f, df, base.g, dg);
         }
 
-        // Finite-difference fallback respecting `polish_max_evals`
+        // Parallel finite-difference fallback respecting `polish_max_evals`.
+        // If remaining budget cannot cover all `d` coordinates, abort cleanly with NaN so
+        // `minimize_box_core` never steps along a corrupted half-zero gradient.
         let eps = 1e-3;
+        let rem = c.budget.saturating_sub(c.evals_used);
+        if rem < d || c.cancel.load(Ordering::Relaxed) {
+            return nan_fg(d, m_con);
+        }
+
         let mut df = vec![0.0; d];
         let mut dg = vec![vec![0.0; d]; m_con];
-        let mut work = pt.to_vec();
-        for j in 0..d {
-            if c.evals_used >= c.budget || c.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let orig = work[j];
-            if use_centered_fd && c.evals_used + 2 <= c.budget {
+        let mut resolved = vec![false; d];
+        // Coordinates whose primary perturbation crossed a Stage-0/stage gate cliff:
+        // `(coord_idx, primary_step_sign, both_sides_already_tried)`.
+        let mut cliff_coords: Vec<(usize, f64, bool)> = Vec::new();
+
+        if use_centered_fd && rem >= 2 * d {
+            let mut batch_pts: Vec<Vec<f64>> = Vec::with_capacity(2 * d);
+            let mut plus_slot: Vec<Option<(usize, f64)>> = vec![None; d];
+            let mut minus_slot: Vec<Option<(usize, f64)>> = vec![None; d];
+            for j in 0..d {
+                let orig = pt[j];
                 let xp = (orig + eps).min(1.0);
                 let xm = (orig - eps).max(0.0);
-                if xp > xm {
-                    work[j] = xp;
-                    let (fp, gp, _, _) = c.eval_point(&work, false);
-                    work[j] = xm;
-                    let (fm, gm, _, _) = c.eval_point(&work, false);
-                    work[j] = orig;
-                    let inv = 1.0 / (xp - xm);
-                    df[j] = (fp - fm) * inv;
-                    for m in 0..m_con {
-                        dg[m][j] = (gp[m] - gm[m]) * inv;
+                if xp - orig > 1e-12 {
+                    let mut w = pt.to_vec();
+                    w[j] = xp;
+                    plus_slot[j] = Some((batch_pts.len(), xp - orig));
+                    batch_pts.push(w);
+                }
+                if orig - xm > 1e-12 {
+                    let mut w = pt.to_vec();
+                    w[j] = xm;
+                    minus_slot[j] = Some((batch_pts.len(), xm - orig));
+                    batch_pts.push(w);
+                }
+            }
+            let evals = c.eval_batch(&batch_pts);
+            if evals.len() != batch_pts.len() || c.cancel.load(Ordering::Relaxed) {
+                return nan_fg(d, m_con);
+            }
+            for j in 0..d {
+                let p_ok = plus_slot[j].and_then(|(idx, step)| {
+                    (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step))
+                });
+                let m_ok = minus_slot[j].and_then(|(idx, step)| {
+                    (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step))
+                });
+                match (p_ok, m_ok) {
+                    (Some((ep, sp)), Some((em, sm))) => {
+                        let inv = 1.0 / (sp - sm);
+                        df[j] = (ep.f - em.f) * inv;
+                        for m in 0..m_con {
+                            dg[m][j] = (ep.g[m] - em.g[m]) * inv;
+                        }
+                        resolved[j] = true;
+                    }
+                    (Some((ep, sp)), None) => {
+                        df[j] = (ep.f - base.f) / sp;
+                        for m in 0..m_con {
+                            dg[m][j] = (ep.g[m] - base.g[m]) / sp;
+                        }
+                        resolved[j] = true;
+                    }
+                    (None, Some((em, sm))) => {
+                        df[j] = (em.f - base.f) / sm;
+                        for m in 0..m_con {
+                            dg[m][j] = (em.g[m] - base.g[m]) / sm;
+                        }
+                        resolved[j] = true;
+                    }
+                    (None, None) => {
+                        if plus_slot[j].is_none() && minus_slot[j].is_none() {
+                            resolved[j] = true;
+                        } else {
+                            let dir = if plus_slot[j].is_some() { 1.0 } else { -1.0 };
+                            cliff_coords.push((j, dir, true));
+                        }
                     }
                 }
-            } else {
-                let x_try = if orig + eps <= 1.0 { orig + eps } else { (orig - eps).max(0.0) };
+            }
+        } else {
+            let mut batch_pts: Vec<Vec<f64>> = Vec::with_capacity(d);
+            let mut slots: Vec<Option<(usize, f64)>> = vec![None; d];
+            for j in 0..d {
+                let orig = pt[j];
+                let x_try = if orig + eps <= 1.0 {
+                    orig + eps
+                } else {
+                    (orig - eps).max(0.0)
+                };
                 let step = x_try - orig;
                 if step.abs() > 1e-12 {
-                    work[j] = x_try;
-                    let (f1, g1, _, _) = c.eval_point(&work, false);
-                    work[j] = orig;
-                    df[j] = (f1 - f0) / step;
-                    for m in 0..m_con {
-                        dg[m][j] = (g1[m] - g0[m]) / step;
+                    let mut w = pt.to_vec();
+                    w[j] = x_try;
+                    slots[j] = Some((batch_pts.len(), step));
+                    batch_pts.push(w);
+                } else {
+                    resolved[j] = true;
+                }
+            }
+            let evals = c.eval_batch(&batch_pts);
+            if evals.len() != batch_pts.len() || c.cancel.load(Ordering::Relaxed) {
+                return nan_fg(d, m_con);
+            }
+            for j in 0..d {
+                if let Some((idx, step)) = slots[j] {
+                    if !hit_gate_cliff(&base, &evals[idx]) {
+                        df[j] = (evals[idx].f - base.f) / step;
+                        for m in 0..m_con {
+                            dg[m][j] = (evals[idx].g[m] - base.g[m]) / step;
+                        }
+                        resolved[j] = true;
+                    } else {
+                        cliff_coords.push((j, step.signum(), false));
                     }
                 }
             }
         }
-        (f0, df, g0, dg)
+
+        // Stage-0 gate cliff recovery Pass 1: try the opposite-direction step `x - dir * eps * e_j`
+        // for one-sided FD coordinates that crossed a gate boundary.
+        if !cliff_coords.is_empty() {
+            let mut opp_pts: Vec<Vec<f64>> = Vec::new();
+            let mut opp_meta: Vec<(usize, f64)> = Vec::new();
+            for &(j, dir, tried_both) in &cliff_coords {
+                if tried_both {
+                    continue;
+                }
+                let orig = pt[j];
+                let x_opp = (orig - dir * eps).clamp(0.0, 1.0);
+                let step = x_opp - orig;
+                if step.abs() > 1e-12 {
+                    let mut w = pt.to_vec();
+                    w[j] = x_opp;
+                    opp_meta.push((j, step));
+                    opp_pts.push(w);
+                }
+            }
+            if !opp_pts.is_empty() {
+                if c.budget.saturating_sub(c.evals_used) < opp_pts.len()
+                    || c.cancel.load(Ordering::Relaxed)
+                {
+                    return nan_fg(d, m_con);
+                }
+                let opp_evals = c.eval_batch(&opp_pts);
+                if opp_evals.len() != opp_pts.len() || c.cancel.load(Ordering::Relaxed) {
+                    return nan_fg(d, m_con);
+                }
+                for ((j, step), ev) in opp_meta.into_iter().zip(opp_evals.iter()) {
+                    if !hit_gate_cliff(&base, ev) {
+                        df[j] = (ev.f - base.f) / step;
+                        for m in 0..m_con {
+                            dg[m][j] = (ev.g[m] - base.g[m]) / step;
+                        }
+                        resolved[j] = true;
+                    }
+                }
+            }
+
+            // Stage-0 gate cliff recovery Pass 2: try a shrunken `0.25 * eps` step inside the
+            // feasible region for any coordinate that still crossed a gate boundary on both sides.
+            let rem_coords: Vec<(usize, f64)> = cliff_coords
+                .iter()
+                .filter(|&&(j, _, _)| !resolved[j])
+                .map(|&(j, dir, _)| (j, dir))
+                .collect();
+            if !rem_coords.is_empty() {
+                let eps_small = 0.25 * eps;
+                let avail = c.budget.saturating_sub(c.evals_used);
+                let try_both_small = avail >= 2 * rem_coords.len();
+                let mut small_pts: Vec<Vec<f64>> = Vec::new();
+                let mut small_meta: Vec<(usize, f64)> = Vec::new();
+                for &(j, dir) in &rem_coords {
+                    let orig = pt[j];
+                    let x_opp = (orig - dir * eps_small).clamp(0.0, 1.0);
+                    let x_same = (orig + dir * eps_small).clamp(0.0, 1.0);
+                    let s_opp = x_opp - orig;
+                    let s_same = x_same - orig;
+                    if try_both_small {
+                        if s_opp.abs() > 1e-12 {
+                            let mut w = pt.to_vec();
+                            w[j] = x_opp;
+                            small_meta.push((j, s_opp));
+                            small_pts.push(w);
+                        }
+                        if s_same.abs() > 1e-12 {
+                            let mut w = pt.to_vec();
+                            w[j] = x_same;
+                            small_meta.push((j, s_same));
+                            small_pts.push(w);
+                        }
+                    } else {
+                        let (x_pick, s_pick) = if s_opp.abs() > 1e-12 {
+                            (x_opp, s_opp)
+                        } else {
+                            (x_same, s_same)
+                        };
+                        if s_pick.abs() > 1e-12 {
+                            let mut w = pt.to_vec();
+                            w[j] = x_pick;
+                            small_meta.push((j, s_pick));
+                            small_pts.push(w);
+                        }
+                    }
+                }
+                if !small_pts.is_empty() {
+                    if c.budget.saturating_sub(c.evals_used) < small_pts.len()
+                        || c.cancel.load(Ordering::Relaxed)
+                    {
+                        return nan_fg(d, m_con);
+                    }
+                    let small_evals = c.eval_batch(&small_pts);
+                    if small_evals.len() != small_pts.len() || c.cancel.load(Ordering::Relaxed) {
+                        return nan_fg(d, m_con);
+                    }
+                    for &(j, _) in &rem_coords {
+                        let ok_probes: Vec<(f64, &PolishEval)> = small_meta
+                            .iter()
+                            .zip(small_evals.iter())
+                            .filter(|&(&(cj, _), ev)| cj == j && !hit_gate_cliff(&base, ev))
+                            .map(|(&(_, step), ev)| (step, ev))
+                            .collect();
+                        if ok_probes.len() == 2 && (ok_probes[0].0 - ok_probes[1].0).abs() > 1e-12 {
+                            let (s0, e0) = ok_probes[0];
+                            let (s1, e1) = ok_probes[1];
+                            let inv = 1.0 / (s0 - s1);
+                            df[j] = (e0.f - e1.f) * inv;
+                            for m in 0..m_con {
+                                dg[m][j] = (e0.g[m] - e1.g[m]) * inv;
+                            }
+                        } else if let Some(&(step, ev)) = ok_probes.first() {
+                            df[j] = (ev.f - base.f) / step;
+                            for m in 0..m_con {
+                                dg[m][j] = (ev.g[m] - base.g[m]) / step;
+                            }
+                        }
+                        // If even +/-0.25*eps crosses a Stage-0 cliff, keep df[j] = 0, dg[m][j] = 0
+                        // rather than injecting an artificial 1e6 penalty-cliff gradient spike.
+                        resolved[j] = true;
+                    }
+                } else {
+                    for &(j, _) in &rem_coords {
+                        resolved[j] = true;
+                    }
+                }
+            }
+        }
+
+        if resolved.iter().any(|&ok| !ok) {
+            return nan_fg(d, m_con);
+        }
+        (base.f, df, base.g, dg)
     };
 
     let _ = slsqp_penalty_split(&x0, &lo, &hi, 3, &inner_cfg, &mut eval_f, &mut eval_fg);
@@ -1621,6 +2053,15 @@ fn run_tolerance_uq(
 
     let n_done = raw_results.len().max(1);
     let n_feas = raw_results.iter().filter(|r| r.feasible).count();
+    let n_obj_samples = raw_results
+        .iter()
+        .filter(|r| {
+            !r.raw_objectives.is_empty()
+                && r.raw_objectives
+                    .iter()
+                    .all(|o| matches!(o, Some(v) if v.is_finite()))
+        })
+        .count();
     let feasible_rate = n_feas as f64 / n_done as f64;
     let p_for_beta = if n_feas == 0 {
         0.5 / (n_done as f64 + 1.0)
@@ -1632,6 +2073,7 @@ fn run_tolerance_uq(
     let reliability_beta = norm_inv_cdf(p_for_beta);
 
     let n_obj = obj_specs.len();
+    let mut obj_sample_counts = Vec::with_capacity(n_obj);
     let mut obj_mean = Vec::with_capacity(n_obj);
     let mut obj_std = Vec::with_capacity(n_obj);
     let mut obj_p95 = Vec::with_capacity(n_obj);
@@ -1641,6 +2083,7 @@ fn run_tolerance_uq(
             .filter_map(|r| r.raw_objectives[m])
             .filter(|v| v.is_finite())
             .collect();
+        obj_sample_counts.push(vals.len());
         if vals.is_empty() {
             obj_mean.push(f64::NAN);
             obj_std.push(0.0);
@@ -1692,6 +2135,8 @@ fn run_tolerance_uq(
 
     ToleranceUqReport {
         n_samples: raw_results.len(),
+        n_obj_samples,
+        obj_sample_counts,
         feasible_rate,
         reliability_beta,
         obj_mean,
@@ -1788,26 +2233,31 @@ pub fn run_topopt_study(
         baseline_candidate = Some(archive.candidates[id].clone());
     }
 
-    // 2. Rejection-augmented scrambled Sobol DOE
+    // 2. Rejection-augmented scrambled Sobol DOE: dispatch all remaining DOE candidates in a
+    //    single parallel batch so fast Stage-0 rejections never idle behind slow later-stage
+    //    stragglers, while indexed collection preserves deterministic archive ordering.
     let mut sobol = SobolSeq::new(d, true, cfg.seed);
     let target_doe = cfg.init_doe.min(cfg.max_evals);
     let batch_size = cfg.batch_size.max(1);
 
-    while archive.len() < target_doe && !cancel.load(Ordering::Relaxed) {
-        let cur = batch_size.min(target_doe - archive.len());
-        let batch = sobol.draw(cur);
-        let results = eval_batch_parallel(
+    let remaining_doe = target_doe.saturating_sub(archive.len());
+    if remaining_doe > 0 && !cancel.load(Ordering::Relaxed) {
+        let doe_batch = sobol.draw(remaining_doe);
+        let base_id = archive.len();
+        let results = eval_batch_parallel_with_progress(
             physics,
             &stages,
             &obj_specs,
             &codec,
-            &batch,
+            &doe_batch,
             cfg.enable_stage0_rejection,
             cfg.store_snapshots,
             cancel,
+            on_progress,
+            base_id,
         );
         for raw in results {
-            archive.commit(raw, on_progress);
+            archive.commit(raw, None);
         }
     }
 
@@ -2174,6 +2624,10 @@ mod tests {
         // 4. Tier-3 Tolerance UQ report accuracy
         let uq = res.uq_report.as_ref().expect("UQ report expected");
         assert_eq!(uq.n_samples, 32);
+        assert!(uq.n_obj_samples <= uq.n_samples);
+        assert_eq!(uq.obj_sample_counts.len(), 2);
+        assert_eq!(uq.obj_sample_counts[0], uq.n_samples);
+        assert_eq!(uq.obj_sample_counts[1], uq.n_obj_samples);
         assert!((0.0..=1.0).contains(&uq.feasible_rate));
         assert!(uq.reliability_beta.is_finite());
         assert_eq!(uq.obj_mean.len(), 2);
@@ -2181,5 +2635,151 @@ mod tests {
         assert!(uq.obj_p95[0] >= uq.obj_mean[0] - 1e-9);
         assert!(!uq.worst_constraint.is_empty());
         assert!(uq.worst_p95_violation.is_finite());
+    }
+
+    /// Analytic 2-stage problem WITHOUT exact gradients where the baseline sits immediately next
+    /// to a Stage-0 gate boundary (`x0 <= 0.5004`), so forward FD `x0 + 1e-3` triggers Stage-0
+    /// rejection while backward FD `x0 - 1e-3` stays inside the feasible region.
+    struct Stage0CliffFdProblem;
+
+    impl TopOptPhysics for Stage0CliffFdProblem {
+        fn name(&self) -> &str {
+            "Stage0 Cliff FD Polish Benchmark"
+        }
+
+        fn stages(&self) -> Vec<EvalStageSpec> {
+            vec![
+                EvalStageSpec {
+                    name: "Stage 0 Gate".to_string(),
+                    nominal_ms: 0.1,
+                    gate: true,
+                },
+                EvalStageSpec {
+                    name: "Stage 1 Physics".to_string(),
+                    nominal_ms: 1.0,
+                    gate: true,
+                },
+            ]
+        }
+
+        fn objective_specs(&self) -> Vec<(String, bool, String)> {
+            vec![("loss".to_string(), true, "-".to_string())]
+        }
+
+        fn var_bounds(&self) -> Vec<(String, f64, f64)> {
+            vec![
+                ("x0".to_string(), 0.0, 1.0),
+                ("x1".to_string(), 0.0, 1.0),
+            ]
+        }
+
+        fn baseline(&self) -> Option<Vec<f64>> {
+            Some(vec![0.5000, 0.8000])
+        }
+
+        fn eval_stage(
+            &self,
+            stage_idx: usize,
+            theta: &[f64],
+            _need_grads: bool,
+            _state: &mut Box<dyn Any + Send>,
+            _cancel: &AtomicBool,
+        ) -> Result<StageOutcome, String> {
+            let (x0, x1) = (theta[0], theta[1]);
+            match stage_idx {
+                0 => {
+                    // Forward step x0 + 1e-3 = 0.501 violates x0 <= 0.5004 and skips Stage 1.
+                    let c0 = ConstraintMargin::le("x0_upper_gate", x0, 0.5004, "-");
+                    Ok(StageOutcome {
+                        objectives: BTreeMap::new(),
+                        objective_grads: BTreeMap::new(),
+                        constraints: vec![c0],
+                        constraint_grads: Vec::new(),
+                        metrics: BTreeMap::new(),
+                        snapshot: None,
+                        elapsed_ms: 0.05,
+                    })
+                }
+                1 => {
+                    // Smooth bowl minimized at (0.30, 0.30) strictly inside the feasible region.
+                    let loss = (x0 - 0.30).powi(2) + (x1 - 0.30).powi(2);
+                    let mut objectives = BTreeMap::new();
+                    objectives.insert("loss".to_string(), loss);
+                    Ok(StageOutcome {
+                        objectives,
+                        objective_grads: BTreeMap::new(),
+                        constraints: Vec::new(),
+                        constraint_grads: Vec::new(),
+                        metrics: BTreeMap::new(),
+                        snapshot: None,
+                        elapsed_ms: 0.2,
+                    })
+                }
+                _ => Err("invalid stage".into()),
+            }
+        }
+    }
+
+    #[test]
+    fn fd_polish_handles_stage0_cliff_and_budget_cutoff_cleanly() {
+        let prob = Stage0CliffFdProblem;
+        let cfg = TopOptStudyConfig {
+            mode: TopOptMode::ImplicitMmv,
+            method: TopOptSearchMethod::HybridBoThenAdjoint,
+            max_evals: 1, // baseline only, then polish directly from the Stage-0 boundary
+            init_doe: 1,
+            batch_size: 4,
+            seed: 7,
+            enable_stage0_rejection: true,
+            polish_best: true,
+            polish_max_evals: 15,
+            run_tolerance_uq: false,
+            uq_samples: 0,
+            uq_rel_sigma: 0.02,
+            store_snapshots: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let res = run_topopt_study(&prob, &cfg, &cancel, None)
+            .expect("FD polish near Stage-0 gate cliff should succeed");
+        let base = res.baseline_candidate.as_ref().expect("baseline expected");
+        assert!(base.feasible);
+        let best_idx = res.best_feasible_index.expect("feasible polished design expected");
+        let best = &res.candidates[best_idx];
+        assert!(
+            best.objectives[0] < base.objectives[0],
+            "expected FD polish to improve objective from {} -> {}",
+            base.objectives[0],
+            best.objectives[0]
+        );
+        // Budget cap must not be exceeded by polish (1 baseline + at most 15 polish evals).
+        assert!(
+            res.total_evals <= 1 + cfg.polish_max_evals,
+            "polish exceeded budget: total_evals = {}",
+            res.total_evals
+        );
+
+        // Tight one-sided FD budget (`7 < 4*d`) exercises Pass-1 backward cliff recovery and
+        // clean NaN abort on mid-polish budget cutoff without corrupting the L-BFGS-B step.
+        let tight_cfg = TopOptStudyConfig {
+            polish_max_evals: 7,
+            ..cfg
+        };
+        let tight_res = run_topopt_study(&prob, &tight_cfg, &cancel, None)
+            .expect("tight-budget FD polish should abort cleanly");
+        let tight_best_idx = tight_res
+            .best_feasible_index
+            .expect("feasible design expected under tight FD budget");
+        let tight_best = &tight_res.candidates[tight_best_idx];
+        assert!(
+            tight_best.objectives[0] < base.objectives[0],
+            "expected one-sided FD cliff recovery to improve objective from {} -> {}",
+            base.objectives[0],
+            tight_best.objectives[0]
+        );
+        assert!(
+            tight_res.total_evals <= 1 + tight_cfg.polish_max_evals,
+            "tight polish exceeded budget: total_evals = {}",
+            tight_res.total_evals
+        );
     }
 }

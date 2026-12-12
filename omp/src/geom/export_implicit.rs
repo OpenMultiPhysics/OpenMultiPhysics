@@ -18,7 +18,7 @@
 use super::implicit::{Implicit2D, Implicit3D};
 use crate::fe::geom::{V2, V3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
 
 // ============================================================================
@@ -439,24 +439,35 @@ pub fn export_svg_2d(contours: &[Contour2D], width_px: f64, stroke_width: f64) -
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.1}\" height=\"{height:.1}\" viewBox=\"{vx:.6} {vy:.6} {vw:.6} {vh:.6}\">"
     );
-    let mut path_d = String::new();
+    let mut closed_d = String::new();
+    let mut open_d = String::new();
     for c in contours {
         if c.points.len() < 2 {
             continue;
         }
+        let target = if c.closed { &mut closed_d } else { &mut open_d };
         for (i, p) in c.points.iter().enumerate() {
             let cmd = if i == 0 { 'M' } else { 'L' };
-            let _ = write!(path_d, "{cmd}{:.6} {:.6} ", p[0], -p[1]);
+            let _ = write!(target, "{cmd}{:.6} {:.6} ", p[0], -p[1]);
         }
         if c.closed {
-            path_d.push_str("Z ");
+            target.push_str("Z ");
         }
     }
-    let _ = writeln!(
-        out,
-        "  <path d=\"{}\" fill=\"#4a90d9\" fill-opacity=\"0.25\" fill-rule=\"evenodd\" stroke=\"#1f3b5c\" stroke-width=\"{sw:.6}\"/>",
-        path_d.trim_end()
-    );
+    if !closed_d.is_empty() {
+        let _ = writeln!(
+            out,
+            "  <path d=\"{}\" fill=\"#4a90d9\" fill-opacity=\"0.25\" fill-rule=\"evenodd\" stroke=\"#1f3b5c\" stroke-width=\"{sw:.6}\"/>",
+            closed_d.trim_end()
+        );
+    }
+    if !open_d.is_empty() {
+        let _ = writeln!(
+            out,
+            "  <path d=\"{}\" fill=\"none\" stroke=\"#1f3b5c\" stroke-width=\"{sw:.6}\"/>",
+            open_d.trim_end()
+        );
+    }
     let _ = writeln!(out, "</svg>");
     out
 }
@@ -560,8 +571,212 @@ impl SurfaceMesh3D {
     }
 }
 
-fn cut_edge_3d(
-    gpos: &[V3],
+/// Reusable regular 3D SDF sample grid shared across 3D DFM queries, volume integration,
+/// island connectivity, and Kuhn Marching Tetrahedra surface extraction.
+///
+/// Stores `nx * ny * nz` node samples covering `bbox = [min, max]` [m] with spacings
+/// `dx = (max[0] - min[0]) / (nx - 1)` (likewise `dy`, `dz`) in row-major `(i * ny + j) * nz + k`
+/// layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SdfGrid3D {
+    pub bbox: [V3; 2],
+    /// Grid node count along X (`>= 3`, corresponding to `nx - 1` cells).
+    pub nx: usize,
+    /// Grid node count along Y (`>= 3`, corresponding to `ny - 1` cells).
+    pub ny: usize,
+    /// Grid node count along Z (`>= 3`, corresponding to `nz - 1` cells).
+    pub nz: usize,
+    /// Node spacing along X [m].
+    pub dx: f64,
+    /// Node spacing along Y [m].
+    pub dy: f64,
+    /// Node spacing along Z [m].
+    pub dz: f64,
+    /// Flattened SDF values `phi[idx(i, j, k)]` [m] (`<= 0` inside solid, `> 0` outside).
+    pub phi: Vec<f64>,
+}
+
+impl SdfGrid3D {
+    /// Samples `sdf` onto an `nx x ny x nz` node grid over `bbox = [min, max]` [m].
+    ///
+    /// Uses `rayon` parallelism over X-slices when not already executing inside a rayon worker
+    /// thread (`rayon::current_thread_index().is_none()`) and the grid has at least 4096 nodes.
+    pub fn sample(
+        sdf: &Implicit3D,
+        bbox: [V3; 2],
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> Self {
+        let nx = nx.max(3);
+        let ny = ny.max(3);
+        let nz = nz.max(3);
+        let dx = (bbox[1][0] - bbox[0][0]) / (nx - 1) as f64;
+        let dy = (bbox[1][1] - bbox[0][1]) / (ny - 1) as f64;
+        let dz = (bbox[1][2] - bbox[0][2]) / (nz - 1) as f64;
+        let total = nx * ny * nz;
+        let stride_i = ny * nz;
+        let mut phi = vec![0.0f64; total];
+
+        let fill_slice = |i: usize, slice: &mut [f64]| {
+            let x = bbox[0][0] + i as f64 * dx;
+            for j in 0..ny {
+                let y = bbox[0][1] + j as f64 * dy;
+                let base = j * nz;
+                for k in 0..nz {
+                    let z = bbox[0][2] + k as f64 * dz;
+                    slice[base + k] = sdf.eval([x, y, z]);
+                }
+            }
+        };
+
+        if rayon::current_thread_index().is_none() && total >= 4096 {
+            use rayon::prelude::*;
+            phi.par_chunks_exact_mut(stride_i)
+                .enumerate()
+                .for_each(|(i, slice)| fill_slice(i, slice));
+        } else {
+            for (i, slice) in phi.chunks_exact_mut(stride_i).enumerate() {
+                fill_slice(i, slice);
+            }
+        }
+
+        Self {
+            bbox,
+            nx,
+            ny,
+            nz,
+            dx,
+            dy,
+            dz,
+            phi,
+        }
+    }
+
+    /// Convenience constructor taking cell counts `(cells_x, cells_y, cells_z)` (`>= 2`),
+    /// sampling `(cells_x + 1) x (cells_y + 1) x (cells_z + 1)` grid vertices.
+    pub fn sample_cells(
+        sdf: &Implicit3D,
+        bbox: [V3; 2],
+        cells_x: usize,
+        cells_y: usize,
+        cells_z: usize,
+    ) -> Self {
+        Self::sample(
+            sdf,
+            bbox,
+            cells_x.max(2) + 1,
+            cells_y.max(2) + 1,
+            cells_z.max(2) + 1,
+        )
+    }
+
+    /// Flat index for node `(i, j, k)`.
+    #[inline]
+    pub fn idx(&self, i: usize, j: usize, k: usize) -> usize {
+        (i * self.ny + j) * self.nz + k
+    }
+
+    /// World-space coordinates [m] of grid node `(i, j, k)`.
+    #[inline]
+    pub fn pos(&self, i: usize, j: usize, k: usize) -> V3 {
+        [
+            self.bbox[0][0] + i as f64 * self.dx,
+            self.bbox[0][1] + j as f64 * self.dy,
+            self.bbox[0][2] + k as f64 * self.dz,
+        ]
+    }
+
+    /// World-space coordinates [m] of flattened node index `id`.
+    #[inline]
+    pub fn pos_from_idx(&self, id: usize) -> V3 {
+        let stride_i = self.ny * self.nz;
+        let i = id / stride_i;
+        let rem = id % stride_i;
+        let j = rem / self.nz;
+        let k = rem % self.nz;
+        self.pos(i, j, k)
+    }
+
+    /// Estimates solid volume $\int_{\phi \le 0} dV$ [m^3] from the pre-sampled grid by evaluating
+    /// trilinear cell-center values across all `(nx - 1) * (ny - 1) * (nz - 1)` cells without
+    /// additional SDF evaluations.
+    pub fn solid_volume(&self) -> f64 {
+        if self.nx < 2 || self.ny < 2 || self.nz < 2 {
+            return 0.0;
+        }
+        let cell_vol = (self.dx * self.dy * self.dz).abs();
+        let mut inside = 0usize;
+        for i in 0..(self.nx - 1) {
+            for j in 0..(self.ny - 1) {
+                for k in 0..(self.nz - 1) {
+                    let sum = self.phi[self.idx(i, j, k)]
+                        + self.phi[self.idx(i + 1, j, k)]
+                        + self.phi[self.idx(i, j + 1, k)]
+                        + self.phi[self.idx(i + 1, j + 1, k)]
+                        + self.phi[self.idx(i, j, k + 1)]
+                        + self.phi[self.idx(i + 1, j, k + 1)]
+                        + self.phi[self.idx(i, j + 1, k + 1)]
+                        + self.phi[self.idx(i + 1, j + 1, k + 1)];
+                    if sum <= 0.0 {
+                        inside += 1;
+                    }
+                }
+            }
+        }
+        inside as f64 * cell_vol
+    }
+
+    /// Counts disconnected floating solid islands (`components.saturating_sub(1)`) on the
+    /// pre-sampled grid using 6-connected BFS with morphological safety threshold
+    /// `phi <= margin_factor * max(|dx|, |dy|, |dz|)` (e.g. `margin_factor = 0.45`).
+    pub fn count_islands_subvoxel(&self, margin_factor: f64) -> usize {
+        let total = self.nx * self.ny * self.nz;
+        if total == 0 || self.phi.len() < total {
+            return 0;
+        }
+        let h_max = self.dx.abs().max(self.dy.abs()).max(self.dz.abs());
+        let thresh = margin_factor.max(0.0) * h_max;
+        let stride_i = self.ny * self.nz;
+        let mut visited = vec![false; total];
+        let mut components = 0usize;
+        let mut queue = VecDeque::new();
+
+        for idx in 0..total {
+            if self.phi[idx] > thresh || visited[idx] {
+                continue;
+            }
+            components += 1;
+            visited[idx] = true;
+            queue.clear();
+            queue.push_back(idx);
+            while let Some(cur) = queue.pop_front() {
+                let ci = cur / stride_i;
+                let rem = cur % stride_i;
+                let cj = rem / self.nz;
+                let ck = rem % self.nz;
+                let nbrs = [
+                    (ci > 0).then(|| cur - stride_i),
+                    (ci + 1 < self.nx).then(|| cur + stride_i),
+                    (cj > 0).then(|| cur - self.nz),
+                    (cj + 1 < self.ny).then(|| cur + self.nz),
+                    (ck > 0).then(|| cur - 1),
+                    (ck + 1 < self.nz).then(|| cur + 1),
+                ];
+                for n_idx in nbrs.into_iter().flatten() {
+                    if self.phi[n_idx] <= thresh && !visited[n_idx] {
+                        visited[n_idx] = true;
+                        queue.push_back(n_idx);
+                    }
+                }
+            }
+        }
+        components.saturating_sub(1)
+    }
+}
+
+fn cut_edge_3d_grid(
+    grid: &SdfGrid3D,
     gf: &[f64],
     verts: &mut Vec<V3>,
     edge_map: &mut HashMap<(u32, u32), u32>,
@@ -572,8 +787,8 @@ fn cut_edge_3d(
     if let Some(&id) = edge_map.get(&key) {
         return id;
     }
-    let pa = gpos[key.0 as usize];
-    let pb = gpos[key.1 as usize];
+    let pa = grid.pos_from_idx(key.0 as usize);
+    let pb = grid.pos_from_idx(key.1 as usize);
     let fa = gf[key.0 as usize];
     let fb = gf[key.1 as usize];
     let denom = fa - fb;
@@ -593,45 +808,43 @@ fn cut_edge_3d(
     id
 }
 
-/// Extracts a watertight manifold triangle mesh of `sdf(p) = iso` over `bbox = [min, max]` [m]
-/// using Kuhn 6-tetrahedron Marching Tetrahedra with optional Newton boundary projection.
-pub fn extract_surface_3d(
-    sdf: &Implicit3D,
-    bbox: [V3; 2],
-    nx: usize,
-    ny: usize,
-    nz: usize,
+/// Extracts a watertight manifold triangle mesh of `phi = iso` from a pre-sampled [`SdfGrid3D`]
+/// using Kuhn 6-tetrahedron Marching Tetrahedra.
+///
+/// When `project_iters > 0` and `sdf` is `Some(field)`, vertices are Newton-projected onto the
+/// exact iso-surface with a local triangle-flip and minimum-area guard so adjacent triangles
+/// never fold or degenerate.
+pub fn extract_surface_3d_from_grid(
+    grid: &SdfGrid3D,
+    sdf: Option<&Implicit3D>,
     iso: f64,
     project_iters: usize,
 ) -> SurfaceMesh3D {
-    let nx = nx.max(2);
-    let ny = ny.max(2);
-    let nz = nz.max(2);
-    let dx = (bbox[1][0] - bbox[0][0]) / nx as f64;
-    let dy = (bbox[1][1] - bbox[0][1]) / ny as f64;
-    let dz = (bbox[1][2] - bbox[0][2]) / nz as f64;
+    if grid.nx < 3 || grid.ny < 3 || grid.nz < 3 {
+        return SurfaceMesh3D::default();
+    }
+    let dx = grid.dx;
+    let dy = grid.dy;
+    let dz = grid.dz;
     if dx.abs() < 1e-15 || dy.abs() < 1e-15 || dz.abs() < 1e-15 {
         return SurfaceMesh3D::default();
     }
-
-    let vid = |i: usize, j: usize, k: usize| ((i * (ny + 1) + j) * (nz + 1) + k) as u32;
-    let total = (nx + 1) * (ny + 1) * (nz + 1);
-    let mut gpos = vec![[0.0; 3]; total];
-    let mut gf = vec![0.0f64; total];
-
-    for i in 0..=nx {
-        let x = bbox[0][0] + i as f64 * dx;
-        for j in 0..=ny {
-            let y = bbox[0][1] + j as f64 * dy;
-            for k in 0..=nz {
-                let z = bbox[0][2] + k as f64 * dz;
-                let id = vid(i, j, k) as usize;
-                gpos[id] = [x, y, z];
-                let v = sdf.eval([x, y, z]) - iso;
-                gf[id] = if v == 0.0 { -1e-15 } else { v };
-            }
-        }
+    let cells_x = grid.nx - 1;
+    let cells_y = grid.ny - 1;
+    let cells_z = grid.nz - 1;
+    let total = grid.nx * grid.ny * grid.nz;
+    if grid.phi.len() < total {
+        return SurfaceMesh3D::default();
     }
+
+    let vid = |i: usize, j: usize, k: usize| grid.idx(i, j, k) as u32;
+    let gf: Vec<f64> = grid.phi[..total]
+        .iter()
+        .map(|&raw| {
+            let v = raw - iso;
+            if v == 0.0 { -1e-15 } else { v }
+        })
+        .collect();
 
     let mut verts: Vec<V3> = Vec::new();
     let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
@@ -663,9 +876,9 @@ pub fn extract_surface_3d(
         [2, 0, 1],
         [2, 1, 0],
     ];
-    for i in 0..nx {
-        for j in 0..ny {
-            for k in 0..nz {
+    for i in 0..cells_x {
+        for j in 0..cells_y {
+            for k in 0..cells_z {
                 for pm in perms {
                     let mut cur = [i, j, k];
                     let mut tet = [vid(i, j, k), 0, 0, 0];
@@ -689,12 +902,12 @@ pub fn extract_surface_3d(
                     match (n_in, n_out) {
                         (1, 3) => {
                             let u = ins[0];
-                            let c0 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, u, outs[0]);
-                            let c1 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, u, outs[1]);
-                            let c2 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, u, outs[2]);
-                            let po0 = gpos[outs[0] as usize];
-                            let po1 = gpos[outs[1] as usize];
-                            let po2 = gpos[outs[2] as usize];
+                            let c0 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, u, outs[0]);
+                            let c1 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, u, outs[1]);
+                            let c2 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, u, outs[2]);
+                            let po0 = grid.pos_from_idx(outs[0] as usize);
+                            let po1 = grid.pos_from_idx(outs[1] as usize);
+                            let po2 = grid.pos_from_idx(outs[2] as usize);
                             let out_ref = [
                                 (po0[0] + po1[0] + po2[0]) / 3.0,
                                 (po0[1] + po1[1] + po2[1]) / 3.0,
@@ -704,18 +917,18 @@ pub fn extract_surface_3d(
                         }
                         (3, 1) => {
                             let v = outs[0];
-                            let c0 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, ins[0], v);
-                            let c1 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, ins[1], v);
-                            let c2 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, ins[2], v);
-                            emit_tri(c0, c1, c2, gpos[v as usize], &verts, &mut tris);
+                            let c0 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, ins[0], v);
+                            let c1 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, ins[1], v);
+                            let c2 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, ins[2], v);
+                            emit_tri(c0, c1, c2, grid.pos_from_idx(v as usize), &verts, &mut tris);
                         }
                         (2, 2) => {
                             let (i0, i1) = (ins[0], ins[1]);
                             let (o0, o1) = (outs[0], outs[1]);
-                            let c00 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, i0, o0);
-                            let c01 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, i0, o1);
-                            let c10 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, i1, o0);
-                            let c11 = cut_edge_3d(&gpos, &gf, &mut verts, &mut edge_map, i1, o1);
+                            let c00 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, i0, o0);
+                            let c01 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, i0, o1);
+                            let c10 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, i1, o0);
+                            let c11 = cut_edge_3d_grid(grid, &gf, &mut verts, &mut edge_map, i1, o1);
                             // Orient both quad triangles consistently with the same flip decision
                             // so they always share the interior diagonal (c00, c11) oppositely.
                             let p00 = verts[c00 as usize];
@@ -725,10 +938,10 @@ pub fn extract_surface_3d(
                             let n1 = cross3(sub3(p01, p00), sub3(p11, p00));
                             let n2 = cross3(sub3(p11, p00), sub3(p10, p00));
                             let nsum = [n1[0] + n2[0], n1[1] + n2[1], n1[2] + n2[2]];
-                            let pi0 = gpos[i0 as usize];
-                            let pi1 = gpos[i1 as usize];
-                            let po0 = gpos[o0 as usize];
-                            let po1 = gpos[o1 as usize];
+                            let pi0 = grid.pos_from_idx(i0 as usize);
+                            let pi1 = grid.pos_from_idx(i1 as usize);
+                            let po0 = grid.pos_from_idx(o0 as usize);
+                            let po1 = grid.pos_from_idx(o1 as usize);
                             let out_dir = [
                                 0.5 * (po0[0] + po1[0] - pi0[0] - pi1[0]),
                                 0.5 * (po0[1] + po1[1] - pi0[1] - pi1[1]),
@@ -749,13 +962,75 @@ pub fn extract_surface_3d(
         }
     }
 
-    // Optional Newton projection onto exact iso-surface (preserves watertight manifold topology)
-    if project_iters > 0 {
+    // Optional Newton projection onto exact iso-surface with local triangle-flip & area guard
+    // so adjacent triangles never fold or collapse while preserving watertight manifold topology.
+    if project_iters > 0
+        && let Some(field) = sdf
+        && !verts.is_empty()
+    {
         let h_min = dx.abs().min(dy.abs()).min(dz.abs());
         let eps = (0.05 * h_min).max(1e-8);
         let max_shift = 0.45 * h_min;
-        for v in &mut verts {
-            *v = sdf.project_to_iso(*v, iso, eps, project_iters, max_shift);
+        let min_area2 = 1e-8 * h_min * h_min;
+
+        let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+        let mut init_normals: Vec<(V3, f64)> = Vec::with_capacity(tris.len());
+        for (ti, t) in tris.iter().enumerate() {
+            v_tris[t[0] as usize].push(ti);
+            v_tris[t[1] as usize].push(ti);
+            v_tris[t[2] as usize].push(ti);
+            let a = verts[t[0] as usize];
+            let b = verts[t[1] as usize];
+            let c = verts[t[2] as usize];
+            let n = cross3(sub3(b, a), sub3(c, a));
+            let l = norm3(n);
+            init_normals.push((n, l));
+        }
+
+        for vi in 0..verts.len() {
+            let orig = verts[vi];
+            let target = field.project_to_iso(orig, iso, eps, project_iters, max_shift);
+            if !target[0].is_finite() || !target[1].is_finite() || !target[2].is_finite() {
+                continue;
+            }
+            let dv = sub3(target, orig);
+            if dot3(dv, dv) <= 1e-30 {
+                continue;
+            }
+            let mut committed = false;
+            for alpha in [1.0, 0.5, 0.25] {
+                let cand = [
+                    orig[0] + alpha * dv[0],
+                    orig[1] + alpha * dv[1],
+                    orig[2] + alpha * dv[2],
+                ];
+                verts[vi] = cand;
+                let mut ok = true;
+                for &ti in &v_tris[vi] {
+                    let t = tris[ti];
+                    let a = verts[t[0] as usize];
+                    let b = verts[t[1] as usize];
+                    let c = verts[t[2] as usize];
+                    let n_new = cross3(sub3(b, a), sub3(c, a));
+                    let l_new = norm3(n_new);
+                    let (n_ref, l_ref) = init_normals[ti];
+                    let area_floor = min_area2.min(0.1 * l_ref);
+                    if !l_new.is_finite()
+                        || l_new < area_floor
+                        || (l_ref > 1e-30 && dot3(n_new, n_ref) <= 0.1 * l_new * l_ref)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    committed = true;
+                    break;
+                }
+            }
+            if !committed {
+                verts[vi] = orig;
+            }
         }
     }
 
@@ -781,6 +1056,21 @@ pub fn extract_surface_3d(
         tris,
         normals,
     }
+}
+
+/// Extracts a watertight manifold triangle mesh of `sdf(p) = iso` over `bbox = [min, max]` [m]
+/// using Kuhn 6-tetrahedron Marching Tetrahedra with optional Newton boundary projection.
+pub fn extract_surface_3d(
+    sdf: &Implicit3D,
+    bbox: [V3; 2],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    iso: f64,
+    project_iters: usize,
+) -> SurfaceMesh3D {
+    let grid = SdfGrid3D::sample_cells(sdf, bbox, nx, ny, nz);
+    extract_surface_3d_from_grid(&grid, Some(sdf), iso, project_iters)
 }
 
 // ============================================================================
@@ -1207,6 +1497,15 @@ mod tests {
         assert!(svg.contains("<svg"));
         assert!(svg.contains("fill-rule=\"evenodd\""));
         assert!(svg.contains("</svg>"));
+
+        // Open polyline emits separate `<path fill="none">` without chord-wedge fill
+        let open_arc = Contour2D {
+            points: vec![[0.0, 0.0], [0.01, 0.01], [0.02, 0.0]],
+            closed: false,
+        };
+        let svg_open = export_svg_2d(&[open_arc], 200.0, 1.0);
+        assert!(svg_open.contains("fill=\"none\""));
+        assert!(!svg_open.contains("fill-rule=\"evenodd\""));
     }
 
     #[test]

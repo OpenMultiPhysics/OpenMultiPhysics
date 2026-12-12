@@ -36,6 +36,7 @@ use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{Mat, Side};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -168,14 +169,66 @@ impl MmaConfig {
 #[derive(Clone, Debug)]
 struct SubproblemModel {
     x_base: Vec<f64>,
+    f0_base: f64,
+    g_base: Vec<f64>,
     alpha: Vec<f64>,
     beta: Vec<f64>,
     p0: Vec<f64>,
     q0: Vec<f64>,
     r0: f64,
-    pi: Vec<f64>, // row-major m x n
-    qi: Vec<f64>, // row-major m x n
+    pi: Vec<f64>, // variable-major n x m: pi[j * m + i]
+    qi: Vec<f64>, // variable-major n x m: qi[j * m + i]
     ri: Vec<f64>,
+}
+
+/// Pre-allocated scratch workspace for the MMA dual interior-point / Newton solver.
+#[derive(Clone, Debug, Default)]
+struct DualScratch {
+    xc: Vec<f64>,
+    free: Vec<bool>,
+    pj_v: Vec<f64>,
+    qj_v: Vec<f64>,
+    lam: Vec<f64>,
+    grad: Vec<f64>,
+    hess: Vec<f64>,
+    vij: Vec<f64>,
+    hb: Vec<f64>,
+    gb: Vec<f64>,
+    cand: Vec<f64>,
+    grad_c: Vec<f64>,
+    hess_c: Vec<f64>,
+    free_idx: Vec<usize>,
+    hf: Vec<f64>,
+    gf: Vec<f64>,
+    dlam: Vec<f64>,
+    df: Vec<f64>,
+    scale: Vec<f64>,
+}
+
+impl DualScratch {
+    fn new(n: usize, m: usize) -> Self {
+        Self {
+            xc: vec![0.0; n],
+            free: vec![false; n],
+            pj_v: vec![0.0; n],
+            qj_v: vec![0.0; n],
+            lam: vec![0.0; m],
+            grad: vec![0.0; m],
+            hess: vec![0.0; m * m],
+            vij: vec![0.0; m],
+            hb: vec![0.0; m * m],
+            gb: vec![0.0; m],
+            cand: vec![0.0; m],
+            grad_c: vec![0.0; m],
+            hess_c: vec![0.0; m * m],
+            free_idx: Vec::with_capacity(m),
+            hf: Vec::with_capacity(m * m),
+            gf: Vec::with_capacity(m),
+            dlam: vec![0.0; m],
+            df: Vec::with_capacity(m),
+            scale: Vec::with_capacity(m),
+        }
+    }
 }
 
 /// Generalized multi-constraint Method of Moving Asymptotes (MMA) and Globally Convergent MMA
@@ -198,6 +251,7 @@ pub struct MmaSolver {
     last_z: f64,
     pending_x0: Option<(Vec<f64>, f64, Vec<f64>, Vec<f64>, Vec<f64>)>,
     last_model: Option<SubproblemModel>,
+    scratch: DualScratch,
 }
 
 impl MmaSolver {
@@ -225,6 +279,7 @@ impl MmaSolver {
             last_z: 0.0,
             pending_x0: None,
             last_model: None,
+            scratch: DualScratch::new(n, m),
         })
     }
 
@@ -406,6 +461,7 @@ impl MmaSolver {
             q0[j] = l2 * (0.001 * dfp + 1.001 * dfm + reg0);
             r0 -= p0[j] / u + q0[j] / l;
 
+            let base = j * m;
             for i in 0..m {
                 let dgi = dg_dx[i].as_ref()[j];
                 let dgp = dgi.max(0.0);
@@ -413,14 +469,16 @@ impl MmaSolver {
                 let regi = rho[i] / span;
                 let pij = u2 * (1.001 * dgp + 0.001 * dgm + regi);
                 let qij = l2 * (0.001 * dgp + 1.001 * dgm + regi);
-                pi[i * n + j] = pij;
-                qi[i * n + j] = qij;
+                pi[base + i] = pij;
+                qi[base + i] = qij;
                 ri[i] -= pij / u + qij / l;
             }
         }
 
         SubproblemModel {
             x_base: x.to_vec(),
+            f0_base: f0,
+            g_base: g.to_vec(),
             alpha,
             beta,
             p0,
@@ -438,18 +496,22 @@ impl MmaSolver {
         let mut f0_app = model.r0;
         let mut g_app = model.ri.clone();
         for j in 0..n {
-            let u = (upp[j] - x_cand[j]).max(1e-15);
-            let l = (x_cand[j] - low[j]).max(1e-15);
-            f0_app += model.p0[j] / u + model.q0[j] / l;
+            let inv_u = 1.0 / (upp[j] - x_cand[j]).max(1e-15);
+            let inv_l = 1.0 / (x_cand[j] - low[j]).max(1e-15);
+            f0_app += model.p0[j] * inv_u + model.q0[j] * inv_l;
+            let base = j * m;
             for i in 0..m {
-                g_app[i] += model.pi[i * n + j] / u + model.qi[i * n + j] / l;
+                g_app[i] += model.pi[base + i] * inv_u + model.qi[base + i] * inv_l;
             }
         }
         (f0_app, g_app)
     }
 
-    fn primal_from_dual(
-        &self,
+    fn primal_from_dual_buf(
+        cfg: &MmaConfig,
+        fixed: &[bool],
+        low: &[f64],
+        upp: &[f64],
         model: &SubproblemModel,
         lam: &[f64],
         xc: &mut [f64],
@@ -457,10 +519,10 @@ impl MmaSolver {
         pj_v: &mut [f64],
         qj_v: &mut [f64],
     ) {
-        let n = self.cfg.n;
-        let m = self.cfg.m;
+        let n = cfg.n;
+        let m = cfg.m;
         for j in 0..n {
-            if self.fixed[j] {
+            if fixed[j] {
                 xc[j] = model.alpha[j];
                 free[j] = false;
                 pj_v[j] = 0.0;
@@ -469,9 +531,10 @@ impl MmaSolver {
             }
             let mut pj = model.p0[j];
             let mut qj = model.q0[j];
+            let base = j * m;
             for i in 0..m {
-                pj += lam[i] * model.pi[i * n + j];
-                qj += lam[i] * model.qi[i * n + j];
+                pj += lam[i] * model.pi[base + i];
+                qj += lam[i] * model.qi[base + i];
             }
             pj = pj.max(0.0);
             qj = qj.max(0.0);
@@ -483,7 +546,7 @@ impl MmaSolver {
             let xhat = if den <= 1e-30 {
                 0.5 * (model.alpha[j] + model.beta[j])
             } else {
-                (sp * self.low[j] + sq * self.upp[j]) / den
+                (sp * low[j] + sq * upp[j]) / den
             };
             if xhat <= model.alpha[j] {
                 xc[j] = model.alpha[j];
@@ -498,8 +561,12 @@ impl MmaSolver {
         }
     }
 
-    fn eval_dual(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dual_buf(
+        cfg: &MmaConfig,
+        fixed: &[bool],
+        low: &[f64],
+        upp: &[f64],
         model: &SubproblemModel,
         lam: &[f64],
         need_hessian: bool,
@@ -509,71 +576,63 @@ impl MmaSolver {
         qj_v: &mut [f64],
         grad: &mut [f64],
         hess: &mut [f64],
+        vij: &mut [f64],
     ) -> f64 {
-        let n = self.cfg.n;
-        let m = self.cfg.m;
-        self.primal_from_dual(model, lam, xc, free, pj_v, qj_v);
+        let n = cfg.n;
+        let m = cfg.m;
+        Self::primal_from_dual_buf(cfg, fixed, low, upp, model, lam, xc, free, pj_v, qj_v);
 
         let mut phi = model.r0;
         for i in 0..m {
             phi += lam[i] * model.ri[i];
             grad[i] = model.ri[i];
         }
+        if need_hessian {
+            hess.fill(0.0);
+        }
         for j in 0..n {
-            if self.fixed[j] {
+            if fixed[j] {
                 continue;
             }
-            let uj = (self.upp[j] - xc[j]).max(1e-15);
-            let lj = (xc[j] - self.low[j]).max(1e-15);
+            let uj = (upp[j] - xc[j]).max(1e-15);
+            let lj = (xc[j] - low[j]).max(1e-15);
             let inv_u = 1.0 / uj;
             let inv_l = 1.0 / lj;
             phi += pj_v[j] * inv_u + qj_v[j] * inv_l;
+            let base = j * m;
             for i in 0..m {
-                grad[i] += model.pi[i * n + j] * inv_u + model.qi[i * n + j] * inv_l;
+                grad[i] += model.pi[base + i] * inv_u + model.qi[base + i] * inv_l;
             }
-        }
-        for i in 0..m {
-            if lam[i] > self.cfg.c[i] {
-                let diff = lam[i] - self.cfg.c[i];
-                let y_i = diff / self.cfg.d[i];
-                phi -= 0.5 * diff * y_i;
-                grad[i] -= y_i;
-            }
-        }
-
-        if need_hessian {
-            hess.fill(0.0);
-            let mut vij = vec![0.0; m];
-            for j in 0..n {
-                if !free[j] {
-                    continue;
-                }
-                let uj = (self.upp[j] - xc[j]).max(1e-15);
-                let lj = (xc[j] - self.low[j]).max(1e-15);
-                let u2 = uj * uj;
-                let l2 = lj * lj;
-                let wj = 2.0 * (pj_v[j] / (u2 * uj) + qj_v[j] / (l2 * lj));
-                if wj <= 1e-30 {
-                    continue;
-                }
-                let inv_w = 1.0 / wj;
-                for i in 0..m {
-                    vij[i] = model.pi[i * n + j] / u2 - model.qi[i * n + j] / l2;
-                }
-                for i in 0..m {
-                    let vi = vij[i] * inv_w;
-                    for k in 0..=i {
-                        let val = vi * vij[k];
-                        hess[i * m + k] += val;
-                        if i != k {
-                            hess[k * m + i] += val;
+            if need_hessian && free[j] {
+                let inv_u2 = inv_u * inv_u;
+                let inv_l2 = inv_l * inv_l;
+                let wj = 2.0 * (pj_v[j] * inv_u2 * inv_u + qj_v[j] * inv_l2 * inv_l);
+                if wj > 1e-30 {
+                    let inv_w = 1.0 / wj;
+                    for i in 0..m {
+                        vij[i] = model.pi[base + i] * inv_u2 - model.qi[base + i] * inv_l2;
+                    }
+                    for i in 0..m {
+                        let vi = vij[i] * inv_w;
+                        for k in 0..=i {
+                            let val = vi * vij[k];
+                            hess[i * m + k] += val;
+                            if i != k {
+                                hess[k * m + i] += val;
+                            }
                         }
                     }
                 }
             }
-            for i in 0..m {
-                if lam[i] > self.cfg.c[i] {
-                    hess[i * m + i] += 1.0 / self.cfg.d[i];
+        }
+        for i in 0..m {
+            if lam[i] > cfg.c[i] {
+                let diff = lam[i] - cfg.c[i];
+                let y_i = diff / cfg.d[i];
+                phi -= 0.5 * diff * y_i;
+                grad[i] -= y_i;
+                if need_hessian {
+                    hess[i * m + i] += 1.0 / cfg.d[i];
                 }
             }
         }
@@ -581,38 +640,80 @@ impl MmaSolver {
     }
 
     fn solve_dual_subproblem(&mut self, model: &SubproblemModel) -> Result<Vec<f64>, String> {
-        let n = self.cfg.n;
-        let m = self.cfg.m;
-        let mut xc = vec![0.0; n];
-        let mut free = vec![false; n];
-        let mut pj_v = vec![0.0; n];
-        let mut qj_v = vec![0.0; n];
+        let cfg = &self.cfg;
+        let fixed = &self.fixed;
+        let low = &self.low;
+        let upp = &self.upp;
+        let sc = &mut self.scratch;
+        let m = cfg.m;
 
         if m == 0 {
-            self.primal_from_dual(model, &[], &mut xc, &mut free, &mut pj_v, &mut qj_v);
+            Self::primal_from_dual_buf(
+                cfg,
+                fixed,
+                low,
+                upp,
+                model,
+                &[],
+                &mut sc.xc,
+                &mut sc.free,
+                &mut sc.pj_v,
+                &mut sc.qj_v,
+            );
             self.last_z = 0.0;
-            return Ok(xc);
+            return Ok(sc.xc.clone());
         }
 
-        let has_a = self.cfg.a.iter().any(|&ai| ai > 0.0);
-        let a_sum: f64 = self.cfg.a.iter().sum();
+        let has_a = cfg.a.iter().any(|&ai| ai > 0.0);
+        let a_sum: f64 = cfg.a.iter().sum();
 
         // Exact safeguarded Newton-bisection for m == 1 (when a_0 = 1, a_1 = 0)
         if m == 1 && !has_a {
             let mut g0 = [0.0];
             let mut h0 = [0.0];
-            self.eval_dual(model, &[0.0], false, &mut xc, &mut free, &mut pj_v, &mut qj_v, &mut g0, &mut h0);
+            let mut v0 = [0.0];
+            Self::eval_dual_buf(
+                cfg,
+                fixed,
+                low,
+                upp,
+                model,
+                &[0.0],
+                false,
+                &mut sc.xc,
+                &mut sc.free,
+                &mut sc.pj_v,
+                &mut sc.qj_v,
+                &mut g0,
+                &mut h0,
+                &mut v0,
+            );
             if g0[0] <= 0.0 {
-                self.last_lam = vec![0.0];
-                self.last_y = vec![0.0];
+                self.last_lam.fill(0.0);
+                self.last_y.fill(0.0);
                 self.last_z = 0.0;
-                return Ok(xc);
+                return Ok(sc.xc.clone());
             }
             let mut lo = 0.0_f64;
             let mut hi = 1.0_f64;
             for _ in 0..100 {
                 let mut gh = [0.0];
-                self.eval_dual(model, &[hi], false, &mut xc, &mut free, &mut pj_v, &mut qj_v, &mut gh, &mut h0);
+                Self::eval_dual_buf(
+                    cfg,
+                    fixed,
+                    low,
+                    upp,
+                    model,
+                    &[hi],
+                    false,
+                    &mut sc.xc,
+                    &mut sc.free,
+                    &mut sc.pj_v,
+                    &mut sc.qj_v,
+                    &mut gh,
+                    &mut h0,
+                    &mut v0,
+                );
                 if gh[0] <= 0.0 || hi > 1e24 {
                     break;
                 }
@@ -624,7 +725,22 @@ impl MmaSolver {
             for _ in 0..80 {
                 let mut gl = [0.0];
                 let mut hl = [0.0];
-                self.eval_dual(model, &[lam], true, &mut xc, &mut free, &mut pj_v, &mut qj_v, &mut gl, &mut hl);
+                Self::eval_dual_buf(
+                    cfg,
+                    fixed,
+                    low,
+                    upp,
+                    model,
+                    &[lam],
+                    true,
+                    &mut sc.xc,
+                    &mut sc.free,
+                    &mut sc.pj_v,
+                    &mut sc.qj_v,
+                    &mut gl,
+                    &mut hl,
+                    &mut v0,
+                );
                 if gl[0].abs() <= 1e-12 * scale_g0 || (hi - lo) <= 1e-13 * lam.max(1.0) {
                     break;
                 }
@@ -641,121 +757,180 @@ impl MmaSolver {
                 lam = if cand > lo && cand < hi { cand } else { 0.5 * (lo + hi) };
             }
             let mut gl = [0.0];
-            self.eval_dual(model, &[lam], false, &mut xc, &mut free, &mut pj_v, &mut qj_v, &mut gl, &mut h0);
-            self.last_lam = vec![lam];
-            self.last_y = vec![((lam - self.cfg.c[0]).max(0.0)) / self.cfg.d[0]];
+            Self::eval_dual_buf(
+                cfg,
+                fixed,
+                low,
+                upp,
+                model,
+                &[lam],
+                false,
+                &mut sc.xc,
+                &mut sc.free,
+                &mut sc.pj_v,
+                &mut sc.qj_v,
+                &mut gl,
+                &mut h0,
+                &mut v0,
+            );
+            self.last_lam[0] = lam;
+            self.last_y[0] = ((lam - cfg.c[0]).max(0.0)) / cfg.d[0];
             self.last_z = 0.0;
-            return Ok(xc);
+            return Ok(sc.xc.clone());
         }
 
         // General m >= 1 (including m >= 2 or nonzero a_i): Dual log-barrier interior-point +
         // active-set projected damped Newton polish using faer dense Cholesky / LU.
-        let mut grad = vec![0.0; m];
-        let mut hess = vec![0.0; m * m];
-        let mut lam = vec![0.0; m];
-        self.eval_dual(model, &lam, false, &mut xc, &mut free, &mut pj_v, &mut qj_v, &mut grad, &mut hess);
-        if grad.iter().all(|&gi| gi <= 0.0) {
-            self.last_lam = lam;
-            self.last_y = vec![0.0; m];
+        sc.lam.fill(0.0);
+        Self::eval_dual_buf(
+            cfg,
+            fixed,
+            low,
+            upp,
+            model,
+            &sc.lam,
+            false,
+            &mut sc.xc,
+            &mut sc.free,
+            &mut sc.pj_v,
+            &mut sc.qj_v,
+            &mut sc.grad,
+            &mut sc.hess,
+            &mut sc.vij,
+        );
+        if sc.grad.iter().all(|&gi| gi <= 0.0) {
+            self.last_lam.fill(0.0);
+            self.last_y.fill(0.0);
             self.last_z = 0.0;
-            return Ok(xc);
+            return Ok(sc.xc.clone());
         }
 
         let lam_init = if has_a {
-            1.0_f64.min(0.5 * self.cfg.a0 / a_sum.max(1e-12))
+            1.0_f64.min(0.5 * cfg.a0 / a_sum.max(1e-12))
         } else {
             1.0
         };
-        lam.fill(lam_init);
+        if self.last_lam.len() == m
+            && self.last_lam.iter().all(|v| v.is_finite())
+            && self.last_lam.iter().any(|&v| v > 0.0)
+        {
+            for i in 0..m {
+                sc.lam[i] = self.last_lam[i].max(1e-6);
+            }
+            if has_a {
+                let a_dot: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
+                if a_dot >= 0.9 * cfg.a0 {
+                    let s = (0.8 * cfg.a0) / a_dot;
+                    for i in 0..m {
+                        sc.lam[i] = (sc.lam[i] * s).max(1e-6);
+                    }
+                    let a_dot_new: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
+                    if a_dot_new >= 0.95 * cfg.a0 {
+                        sc.lam.fill(lam_init);
+                    }
+                }
+            }
+        } else {
+            sc.lam.fill(lam_init);
+        }
 
-        let scale_g = grad.iter().map(|v| v.abs()).fold(1e-12_f64, f64::max);
+        let scale_g = sc.grad.iter().map(|v| v.abs()).fold(1e-12_f64, f64::max);
         let mut mu = 0.5 * scale_g;
-        let mut hb = vec![0.0; m * m];
-        let mut gb = vec![0.0; m];
-        let mut cand = vec![0.0; m];
-        let mut grad_c = vec![0.0; m];
-        let mut hess_c = vec![0.0; m * m];
+        let mut mu_solved = mu;
 
         for _outer in 0..16 {
+            mu_solved = mu;
             for _inner in 0..30 {
-                let phi = self.eval_dual(
+                let phi = Self::eval_dual_buf(
+                    cfg,
+                    fixed,
+                    low,
+                    upp,
                     model,
-                    &lam,
+                    &sc.lam,
                     true,
-                    &mut xc,
-                    &mut free,
-                    &mut pj_v,
-                    &mut qj_v,
-                    &mut grad,
-                    &mut hess,
+                    &mut sc.xc,
+                    &mut sc.free,
+                    &mut sc.pj_v,
+                    &mut sc.qj_v,
+                    &mut sc.grad,
+                    &mut sc.hess,
+                    &mut sc.vij,
                 );
-                let a_dot: f64 = self.cfg.a.iter().zip(&lam).map(|(ai, li)| ai * li).sum();
-                let a_slack = (self.cfg.a0 - a_dot).max(1e-30);
+                let a_dot: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
+                let a_slack = (cfg.a0 - a_dot).max(1e-30);
                 for i in 0..m {
-                    gb[i] = grad[i] + mu / lam[i] - if has_a { mu * self.cfg.a[i] / a_slack } else { 0.0 };
+                    sc.gb[i] = sc.grad[i] + mu / sc.lam[i]
+                        - if has_a { mu * cfg.a[i] / a_slack } else { 0.0 };
                 }
-                let res = gb.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                if res <= 1e-9 * scale_g.max(mu).max(1.0) {
+                let res = sc.gb.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                if res <= 1e-11 * scale_g.max(mu) {
                     break;
                 }
 
-                hb.copy_from_slice(&hess);
+                sc.hb.copy_from_slice(&sc.hess);
                 for i in 0..m {
-                    hb[i * m + i] += mu / (lam[i] * lam[i]) + 1e-14;
+                    sc.hb[i * m + i] += mu / (sc.lam[i] * sc.lam[i]) + 1e-14;
                 }
                 if has_a {
                     let coef = mu / (a_slack * a_slack);
                     for i in 0..m {
                         for k in 0..m {
-                            hb[i * m + k] += coef * self.cfg.a[i] * self.cfg.a[k];
+                            sc.hb[i * m + k] += coef * cfg.a[i] * cfg.a[k];
                         }
                     }
                 }
 
-                let dlam = solve_equilibrated_spd(m, &hb, &gb)?;
+                solve_equilibrated_spd_into(m, &sc.hb, &sc.gb, &mut sc.scale, &mut sc.dlam)?;
                 let mut step_max = 1.0_f64;
                 for i in 0..m {
-                    if dlam[i] < 0.0 {
-                        step_max = step_max.min(-0.99 * lam[i] / dlam[i]);
+                    if sc.dlam[i] < 0.0 {
+                        step_max = step_max.min(-0.99 * sc.lam[i] / sc.dlam[i]);
                     }
                 }
                 if has_a {
-                    let a_d: f64 = self.cfg.a.iter().zip(&dlam).map(|(ai, di)| ai * di).sum();
+                    let a_d: f64 = cfg.a.iter().zip(&sc.dlam).map(|(ai, di)| ai * di).sum();
                     if a_d > 0.0 {
                         step_max = step_max.min(0.99 * a_slack / a_d);
                     }
                 }
 
-                let mut phi_b = phi + mu * lam.iter().map(|li| li.ln()).sum::<f64>();
+                let mut phi_b = phi + mu * sc.lam.iter().map(|li| li.ln()).sum::<f64>();
                 if has_a {
                     phi_b += mu * a_slack.ln();
                 }
-                let slope: f64 = gb.iter().zip(&dlam).map(|(g, d)| g * d).sum();
+                let slope: f64 = sc.gb.iter().zip(&sc.dlam).map(|(g, d)| g * d).sum();
                 let mut step = step_max;
                 let mut accepted = false;
                 for _ls in 0..32 {
                     for i in 0..m {
-                        cand[i] = lam[i] + step * dlam[i];
+                        sc.cand[i] = sc.lam[i] + step * sc.dlam[i];
                     }
-                    let cand_slack = self.cfg.a0 - self.cfg.a.iter().zip(&cand).map(|(ai, li)| ai * li).sum::<f64>();
-                    if cand.iter().all(|&li| li > 0.0) && (!has_a || cand_slack > 0.0) {
-                        let phi_c = self.eval_dual(
+                    let cand_slack =
+                        cfg.a0 - cfg.a.iter().zip(&sc.cand).map(|(ai, li)| ai * li).sum::<f64>();
+                    if sc.cand.iter().all(|&li| li > 0.0) && (!has_a || cand_slack > 0.0) {
+                        let phi_c = Self::eval_dual_buf(
+                            cfg,
+                            fixed,
+                            low,
+                            upp,
                             model,
-                            &cand,
+                            &sc.cand,
                             false,
-                            &mut xc,
-                            &mut free,
-                            &mut pj_v,
-                            &mut qj_v,
-                            &mut grad_c,
-                            &mut hess_c,
+                            &mut sc.xc,
+                            &mut sc.free,
+                            &mut sc.pj_v,
+                            &mut sc.qj_v,
+                            &mut sc.grad_c,
+                            &mut sc.hess_c,
+                            &mut sc.vij,
                         );
-                        let mut phi_bc = phi_c + mu * cand.iter().map(|li| li.ln()).sum::<f64>();
+                        let mut phi_bc = phi_c + mu * sc.cand.iter().map(|li| li.ln()).sum::<f64>();
                         if has_a {
                             phi_bc += mu * cand_slack.ln();
                         }
                         if phi_bc >= phi_b + 1e-4 * step * slope.max(0.0) {
-                            lam.copy_from_slice(&cand);
+                            sc.lam.copy_from_slice(&sc.cand);
                             accepted = true;
                             break;
                         }
@@ -776,66 +951,88 @@ impl MmaSolver {
         if !has_a {
             let eps_act = 1e-10;
             for _polish in 0..16 {
-                let phi = self.eval_dual(
+                let phi = Self::eval_dual_buf(
+                    cfg,
+                    fixed,
+                    low,
+                    upp,
                     model,
-                    &lam,
+                    &sc.lam,
                     true,
-                    &mut xc,
-                    &mut free,
-                    &mut pj_v,
-                    &mut qj_v,
-                    &mut grad,
-                    &mut hess,
+                    &mut sc.xc,
+                    &mut sc.free,
+                    &mut sc.pj_v,
+                    &mut sc.qj_v,
+                    &mut sc.grad,
+                    &mut sc.hess,
+                    &mut sc.vij,
                 );
                 for i in 0..m {
-                    if lam[i] <= eps_act && grad[i] < 0.0 {
-                        lam[i] = 0.0;
+                    if sc.lam[i] <= eps_act && sc.grad[i] < 0.0 {
+                        sc.lam[i] = 0.0;
                     }
                 }
                 let kkt_err = (0..m)
-                    .map(|i| if lam[i] == 0.0 { grad[i].max(0.0) } else { grad[i].abs() })
+                    .map(|i| if sc.lam[i] == 0.0 { sc.grad[i].max(0.0) } else { sc.grad[i].abs() })
                     .fold(0.0_f64, f64::max);
                 if kkt_err <= 1e-10 * scale_g {
                     break;
                 }
-                let free_idx: Vec<usize> = (0..m).filter(|&i| lam[i] > eps_act || grad[i] > 0.0).collect();
-                if free_idx.is_empty() {
-                    break;
-                }
-                let nf = free_idx.len();
-                let mut hf = vec![0.0; nf * nf];
-                let mut gf = vec![0.0; nf];
-                for (r, &ir) in free_idx.iter().enumerate() {
-                    gf[r] = grad[ir];
-                    for (c, &ic) in free_idx.iter().enumerate() {
-                        hf[r * nf + c] = hess[ir * m + ic] + if r == c { 1e-12 } else { 0.0 };
+                sc.free_idx.clear();
+                for i in 0..m {
+                    if sc.lam[i] > eps_act || sc.grad[i] > 0.0 {
+                        sc.free_idx.push(i);
                     }
                 }
-                let df = solve_equilibrated_spd(nf, &hf, &gf)?;
-                let mut dlam = vec![0.0; m];
-                for (r, &ir) in free_idx.iter().enumerate() {
-                    dlam[ir] = df[r];
+                if sc.free_idx.is_empty() {
+                    break;
+                }
+                let nf = sc.free_idx.len();
+                sc.hf.resize(nf * nf, 0.0);
+                sc.gf.resize(nf, 0.0);
+                for (r, &ir) in sc.free_idx.iter().enumerate() {
+                    sc.gf[r] = sc.grad[ir];
+                    for (c, &ic) in sc.free_idx.iter().enumerate() {
+                        sc.hf[r * nf + c] = sc.hess[ir * m + ic] + if r == c { 1e-12 } else { 0.0 };
+                    }
+                }
+                solve_equilibrated_spd_into(nf, &sc.hf, &sc.gf, &mut sc.scale, &mut sc.df)?;
+                sc.dlam.fill(0.0);
+                for (r, &ir) in sc.free_idx.iter().enumerate() {
+                    sc.dlam[ir] = sc.df[r];
                 }
                 let mut step = 1.0_f64;
                 let mut accepted = false;
                 for _ls in 0..25 {
                     for i in 0..m {
-                        cand[i] = (lam[i] + step * dlam[i]).max(0.0);
+                        sc.cand[i] = (sc.lam[i] + step * sc.dlam[i]).max(0.0);
                     }
-                    let phi_c = self.eval_dual(
+                    let phi_c = Self::eval_dual_buf(
+                        cfg,
+                        fixed,
+                        low,
+                        upp,
                         model,
-                        &cand,
+                        &sc.cand,
                         false,
-                        &mut xc,
-                        &mut free,
-                        &mut pj_v,
-                        &mut qj_v,
-                        &mut grad_c,
-                        &mut hess_c,
+                        &mut sc.xc,
+                        &mut sc.free,
+                        &mut sc.pj_v,
+                        &mut sc.qj_v,
+                        &mut sc.grad_c,
+                        &mut sc.hess_c,
+                        &mut sc.vij,
                     );
-                    let diff: f64 = grad.iter().zip(&cand).zip(&lam).map(|((&gi, &ci), &li)| gi * (ci - li)).sum();
-                    if phi_c >= phi + 1e-4 * diff.max(0.0) && phi_c > phi - 1e-15 * phi.abs().max(1.0) {
-                        lam.copy_from_slice(&cand);
+                    let diff: f64 = sc
+                        .grad
+                        .iter()
+                        .zip(&sc.cand)
+                        .zip(&sc.lam)
+                        .map(|((&gi, &ci), &li)| gi * (ci - li))
+                        .sum();
+                    if phi_c >= phi + 1e-4 * diff.max(0.0) && phi_c > phi - 1e-15 * phi.abs().max(1.0)
+                    {
+                        sc.lam.copy_from_slice(&sc.cand);
                         accepted = true;
                         break;
                     }
@@ -847,18 +1044,29 @@ impl MmaSolver {
             }
         }
 
-        self.primal_from_dual(model, &lam, &mut xc, &mut free, &mut pj_v, &mut qj_v);
-        let a_dot: f64 = self.cfg.a.iter().zip(&lam).map(|(ai, li)| ai * li).sum();
+        Self::primal_from_dual_buf(
+            cfg,
+            fixed,
+            low,
+            upp,
+            model,
+            &sc.lam,
+            &mut sc.xc,
+            &mut sc.free,
+            &mut sc.pj_v,
+            &mut sc.qj_v,
+        );
+        let a_dot: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
         self.last_z = if has_a {
-            (mu / (self.cfg.a0 - a_dot).max(1e-30)).max(0.0)
+            (mu_solved / (cfg.a0 - a_dot).max(1e-30)).max(0.0)
         } else {
             0.0
         };
-        self.last_y = (0..m)
-            .map(|i| ((lam[i] - self.cfg.c[i]).max(0.0)) / self.cfg.d[i])
-            .collect();
-        self.last_lam = lam;
-        Ok(xc)
+        for i in 0..m {
+            self.last_y[i] = ((sc.lam[i] - cfg.c[i]).max(0.0)) / cfg.d[i];
+            self.last_lam[i] = sc.lam[i];
+        }
+        Ok(sc.xc.clone())
     }
 
     /// Performs one standard MMA outer step (or one outer proposal with current `rho_0, rho_i` if
@@ -1059,10 +1267,10 @@ impl MmaSolver {
         g_new: &[f64],
     ) -> bool {
         let (f0_app, g_app) = Self::eval_model_at(model, &self.low, &self.upp, x_new);
-        let eps0 = 1e-7 * f0_new.abs().max(1.0);
+        let eps0 = 1e-7 * f0_new.abs().max((f0_app - model.f0_base).abs()).max(1e-30);
         let mut non_cons = f0_app < f0_new - eps0;
         for i in 0..self.cfg.m {
-            let epsi = 1e-7 * g_new[i].abs().max(1.0);
+            let epsi = 1e-7 * g_new[i].abs().max((g_app[i] - model.g_base[i]).abs()).max(1e-30);
             if g_app[i] < g_new[i] - epsi {
                 non_cons = true;
             }
@@ -1100,12 +1308,22 @@ impl MmaSolver {
 }
 
 /// Solves symmetric positive-definite `A x = b` via diagonal Jacobi equilibration + `faer` dense
-/// Cholesky (`Llt`), falling back to `partial_piv_lu` if ill-conditioned.
-fn solve_equilibrated_spd(m: usize, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
+/// Cholesky (`Llt`), falling back to `partial_piv_lu` if ill-conditioned, writing into `out`.
+fn solve_equilibrated_spd_into(
+    m: usize,
+    a: &[f64],
+    b: &[f64],
+    scale: &mut Vec<f64>,
+    out: &mut Vec<f64>,
+) -> Result<(), String> {
     if m == 0 {
-        return Ok(Vec::new());
+        out.clear();
+        return Ok(());
     }
-    let scale: Vec<f64> = (0..m).map(|i| 1.0 / a[i * m + i].abs().max(1e-30).sqrt()).collect();
+    scale.resize(m, 0.0);
+    for i in 0..m {
+        scale[i] = 1.0 / a[i * m + i].abs().max(1e-30).sqrt();
+    }
     let a_mat = Mat::<f64>::from_fn(m, m, |i, j| a[i * m + j] * scale[i] * scale[j]);
     let b_mat = Mat::<f64>::from_fn(m, 1, |i, _| b[i] * scale[i]);
     let sol = if let Ok(llt) = a_mat.llt(Side::Lower) {
@@ -1114,15 +1332,15 @@ fn solve_equilibrated_spd(m: usize, a: &[f64], b: &[f64]) -> Result<Vec<f64>, St
         let lu = a_mat.partial_piv_lu();
         Solve::solve(&lu, &b_mat)
     };
-    let mut out = Vec::with_capacity(m);
+    out.resize(m, 0.0);
     for i in 0..m {
         let val = sol[(i, 0)] * scale[i];
         if !val.is_finite() {
             return Err("non-finite solution in MMA dual linear solve".into());
         }
-        out.push(val);
+        out[i] = val;
     }
-    Ok(out)
+    Ok(())
 }
 
 // ============================================================================
@@ -1242,7 +1460,12 @@ impl ConeFilter {
             .enumerate()
             .map(|(i, &c)| (cell_key(c), i))
             .collect();
-        sorted.sort_unstable_by_key(|entry| entry.0);
+        let use_par = n > 2000 && rayon::current_thread_index().is_none();
+        if use_par {
+            sorted.par_sort_unstable_by_key(|entry| entry.0);
+        } else {
+            sorted.sort_unstable_by_key(|entry| entry.0);
+        }
 
         let mut buckets: HashMap<[i64; 3], (usize, usize)> = HashMap::new();
         let mut start = 0usize;
@@ -1257,52 +1480,115 @@ impl ConeFilter {
         }
 
         let r2 = r_min * r_min;
-        let dz_range = if is_planar_z { 0..=0 } else { -1..=1 };
+        let dz_start = if is_planar_z { 0 } else { -1 };
+        let dz_end = if is_planar_z { 0 } else { 1 };
         let mut row_ptr = Vec::with_capacity(n + 1);
         row_ptr.push(0);
-        let mut cols = Vec::with_capacity(n * 8);
-        let mut weights = Vec::with_capacity(n * 8);
 
-        for i in 0..n {
-            let ci = centroids[i];
-            let ki = cell_key(ci);
-            let row_start = cols.len();
-            let mut w_sum = 0.0_f64;
+        let (cols, weights) = if use_par {
+            let rows: Vec<(Vec<usize>, Vec<f64>)> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let ci = centroids[i];
+                    let ki = cell_key(ci);
+                    let mut r_cols = Vec::with_capacity(16);
+                    let mut r_weights = Vec::with_capacity(16);
+                    let mut w_sum = 0.0_f64;
 
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in dz_range.clone() {
-                        if let Some(&(bs, be)) = buckets.get(&[ki[0] + dx, ki[1] + dy, ki[2] + dz]) {
-                            for &(_, j) in &sorted[bs..be] {
-                                let cj = centroids[j];
-                                let d2 = (ci[0] - cj[0]).powi(2)
-                                    + (ci[1] - cj[1]).powi(2)
-                                    + (ci[2] - cj[2]).powi(2);
-                                if d2 < r2 {
-                                    let w = (r_min - d2.sqrt()) * elem_volumes[j];
-                                    if w > 0.0 {
-                                        cols.push(j);
-                                        weights.push(w);
-                                        w_sum += w;
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in dz_start..=dz_end {
+                                if let Some(&(bs, be)) =
+                                    buckets.get(&[ki[0] + dx, ki[1] + dy, ki[2] + dz])
+                                {
+                                    for &(_, j) in &sorted[bs..be] {
+                                        let cj = centroids[j];
+                                        let d2 = (ci[0] - cj[0]).powi(2)
+                                            + (ci[1] - cj[1]).powi(2)
+                                            + (ci[2] - cj[2]).powi(2);
+                                        if d2 < r2 {
+                                            let w = (r_min - d2.sqrt()) * elem_volumes[j];
+                                            if w > 0.0 {
+                                                r_cols.push(j);
+                                                r_weights.push(w);
+                                                w_sum += w;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if w_sum > 0.0 {
+                        let inv_s = 1.0 / w_sum;
+                        for w in &mut r_weights {
+                            *w *= inv_s;
+                        }
+                    } else {
+                        r_cols.push(i);
+                        r_weights.push(1.0);
+                    }
+                    (r_cols, r_weights)
+                })
+                .collect();
+
+            let total_nnz: usize = rows.iter().map(|(c, _)| c.len()).sum();
+            let mut cols = Vec::with_capacity(total_nnz);
+            let mut weights = Vec::with_capacity(total_nnz);
+            for (rc, rw) in rows {
+                cols.extend_from_slice(&rc);
+                weights.extend_from_slice(&rw);
+                row_ptr.push(cols.len());
+            }
+            (cols, weights)
+        } else {
+            let mut cols = Vec::with_capacity(n * 8);
+            let mut weights = Vec::with_capacity(n * 8);
+
+            for i in 0..n {
+                let ci = centroids[i];
+                let ki = cell_key(ci);
+                let row_start = cols.len();
+                let mut w_sum = 0.0_f64;
+
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in dz_start..=dz_end {
+                            if let Some(&(bs, be)) =
+                                buckets.get(&[ki[0] + dx, ki[1] + dy, ki[2] + dz])
+                            {
+                                for &(_, j) in &sorted[bs..be] {
+                                    let cj = centroids[j];
+                                    let d2 = (ci[0] - cj[0]).powi(2)
+                                        + (ci[1] - cj[1]).powi(2)
+                                        + (ci[2] - cj[2]).powi(2);
+                                    if d2 < r2 {
+                                        let w = (r_min - d2.sqrt()) * elem_volumes[j];
+                                        if w > 0.0 {
+                                            cols.push(j);
+                                            weights.push(w);
+                                            w_sum += w;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if w_sum > 0.0 {
-                let inv_s = 1.0 / w_sum;
-                for w in &mut weights[row_start..] {
-                    *w *= inv_s;
+                if w_sum > 0.0 {
+                    let inv_s = 1.0 / w_sum;
+                    for w in &mut weights[row_start..] {
+                        *w *= inv_s;
+                    }
+                } else {
+                    cols.push(i);
+                    weights.push(1.0);
                 }
-            } else {
-                cols.push(i);
-                weights.push(1.0);
+                row_ptr.push(cols.len());
             }
-            row_ptr.push(cols.len());
-        }
+            (cols, weights)
+        };
 
         Ok(Self {
             n_elems: n,
@@ -1334,15 +1620,28 @@ impl ConeFilter {
     /// Applies the forward density filter $\tilde{\mathbf{x}} = \mathbf{W}\mathbf{x}$.
     pub fn forward(&self, x: &[f64]) -> Vec<f64> {
         assert_eq!(x.len(), self.n_elems, "ConeFilter::forward input length mismatch");
-        let mut out = vec![0.0; self.n_elems];
-        for i in 0..self.n_elems {
-            let mut s = 0.0;
-            for p in self.row_ptr[i]..self.row_ptr[i + 1] {
-                s += self.weights[p] * x[self.cols[p]];
+        if self.n_elems > 2000 && rayon::current_thread_index().is_none() {
+            (0..self.n_elems)
+                .into_par_iter()
+                .map(|i| {
+                    let mut s = 0.0;
+                    for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                        s += self.weights[p] * x[self.cols[p]];
+                    }
+                    s
+                })
+                .collect()
+        } else {
+            let mut out = vec![0.0; self.n_elems];
+            for i in 0..self.n_elems {
+                let mut s = 0.0;
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    s += self.weights[p] * x[self.cols[p]];
+                }
+                out[i] = s;
             }
-            out[i] = s;
+            out
         }
-        out
     }
 
     /// Applies the exact transpose adjoint pullback $\partial J / \partial \mathbf{x} = \mathbf{W}^T (\partial J / \partial \tilde{\mathbf{x}})$.
@@ -1843,9 +2142,23 @@ fn hex8_quadrature(pts: &[[f64; 3]; 8], r2: f64) -> Result<([f64; 8], f64, [f64;
 pub struct HeavisideProjection {
     pub beta: f64,
     pub eta: f64,
+    t0: f64,
+    inv_den: f64,
 }
 
 impl HeavisideProjection {
+    fn from_raw(beta: f64, eta: f64) -> Self {
+        let (t0, inv_den) = if beta <= 1e-8 {
+            (0.0, 0.0)
+        } else {
+            let t0 = (beta * eta).tanh();
+            let den = t0 + (beta * (1.0 - eta)).tanh();
+            let inv_den = if den > 1e-30 { 1.0 / den } else { 0.0 };
+            (t0, inv_den)
+        };
+        Self { beta, eta, t0, inv_den }
+    }
+
     pub fn new(beta: f64, eta: f64) -> Result<Self, String> {
         if !(beta >= 0.0 && beta.is_finite()) {
             return Err(format!("Heaviside beta must be finite and >= 0, got {beta}"));
@@ -1853,25 +2166,20 @@ impl HeavisideProjection {
         if !(0.0..=1.0).contains(&eta) {
             return Err(format!("Heaviside threshold eta must lie in [0, 1], got {eta}"));
         }
-        Ok(Self { beta, eta })
+        Ok(Self::from_raw(beta, eta))
     }
 
     /// Evaluates $(\bar{\rho}, d\bar{\rho}/d\tilde{\rho})$ at scalar filtered density `x_tilde`.
     #[inline]
     pub fn eval_scalar(&self, x_tilde: f64) -> (f64, f64) {
-        if self.beta <= 1e-8 {
-            return (x_tilde, 1.0);
-        }
-        let t0 = (self.beta * self.eta).tanh();
-        let den = t0 + (self.beta * (1.0 - self.eta)).tanh();
-        if den <= 1e-30 {
+        if self.inv_den == 0.0 {
             return (x_tilde, 1.0);
         }
         let u = self.beta * (x_tilde - self.eta);
-        let rho_bar = (t0 + u.tanh()) / den;
+        let rho_bar = (self.t0 + u.tanh()) * self.inv_den;
         let c = u.cosh();
         let sech2 = if c.is_finite() { 1.0 / (c * c) } else { 0.0 };
-        let deriv = (self.beta * sech2) / den;
+        let deriv = (self.beta * sech2) * self.inv_den;
         (rho_bar, deriv)
     }
 
@@ -1980,9 +2288,9 @@ impl RobustTriplet {
 
     pub fn projections(&self, beta: f64) -> [HeavisideProjection; 3] {
         [
-            HeavisideProjection { beta, eta: self.eta_eroded },
-            HeavisideProjection { beta, eta: self.eta_inter },
-            HeavisideProjection { beta, eta: self.eta_dilated },
+            HeavisideProjection::from_raw(beta, self.eta_eroded),
+            HeavisideProjection::from_raw(beta, self.eta_inter),
+            HeavisideProjection::from_raw(beta, self.eta_dilated),
         ]
     }
 
@@ -2126,6 +2434,15 @@ fn smooth_max(a: f64, b: f64, eps: f64) -> (f64, f64, f64) {
     (val, da, db)
 }
 
+/// Cached forward-pass Jacobian data for [`LangelaarAmFilter::backward_with_state`].
+#[derive(Clone, Debug)]
+pub struct LangelaarState {
+    n_elems: usize,
+    da_rho: Vec<f64>,
+    db_smax: Vec<f64>,
+    dsmax_dxi: Vec<[f64; 5]>,
+}
+
 /// Langelaar (2016, 2017) smooth additive manufacturing $45^\circ$ overhang filter on structured 2D
 /// `(nx, ny)` and 3D `(nx, ny, nz)` grids along any cardinal build axis.
 ///
@@ -2139,37 +2456,54 @@ pub struct LangelaarAmFilter {
     pub p: f64,
     pub eps: f64,
     pub xi_0: f64,
+    q_exp: f64,
 }
 
 impl LangelaarAmFilter {
+    #[inline]
+    fn compute_q_exp(dim: usize, p: f64, xi_0: f64) -> f64 {
+        let ns: f64 = if dim == 2 { 3.0 } else { 5.0 };
+        p + ns.ln() / xi_0.ln()
+    }
+
     /// Creates a 2D Langelaar AM filter (3-neighbor support stencil; default `P = 40, eps = 1e-4, xi_0 = 0.5`).
     pub fn new_2d(nx: usize, ny: usize, dir: BuildDirection) -> Result<Self, String> {
-        Ok(Self {
-            grid: StructuredGridLayout::new_2d(nx, ny, dir)?,
-            p: 40.0,
-            eps: 1e-4,
-            xi_0: 0.5,
-        })
+        let grid = StructuredGridLayout::new_2d(nx, ny, dir)?;
+        let (p, eps, xi_0) = (40.0, 1e-4, 0.5);
+        let q_exp = Self::compute_q_exp(grid.dim, p, xi_0);
+        Ok(Self { grid, p, eps, xi_0, q_exp })
     }
 
     /// Creates a 3D Langelaar AM filter (5-neighbor cross stencil; default `P = 40, eps = 1e-4, xi_0 = 0.5`).
     pub fn new_3d(nx: usize, ny: usize, nz: usize, dir: BuildDirection) -> Result<Self, String> {
-        Ok(Self {
-            grid: StructuredGridLayout::new_3d(nx, ny, nz, dir)?,
-            p: 40.0,
-            eps: 1e-4,
-            xi_0: 0.5,
-        })
+        let grid = StructuredGridLayout::new_3d(nx, ny, nz, dir)?;
+        let (p, eps, xi_0) = (40.0, 1e-4, 0.5);
+        let q_exp = Self::compute_q_exp(grid.dim, p, xi_0);
+        Ok(Self { grid, p, eps, xi_0, q_exp })
     }
 
     /// Sets custom smoothing parameters `(p, eps, xi_0)`.
     pub fn with_params(mut self, p: f64, eps: f64, xi_0: f64) -> Result<Self, String> {
-        if !(p > 1.0 && eps > 0.0 && xi_0 > 0.0 && xi_0 < 1.0) {
-            return Err("LangelaarAmFilter requires p > 1, eps > 0, and 0 < xi_0 < 1".into());
+        if !(p.is_finite()
+            && eps.is_finite()
+            && xi_0.is_finite()
+            && p > 1.0
+            && eps > 0.0
+            && xi_0 > 0.0
+            && xi_0 < 1.0)
+        {
+            return Err("LangelaarAmFilter requires finite p > 1, eps > 0, and 0 < xi_0 < 1".into());
+        }
+        let q = Self::compute_q_exp(self.grid.dim, p, xi_0);
+        if !(q > 0.0 && q.is_finite()) {
+            return Err(format!(
+                "LangelaarAmFilter requires q_exp = p + ln(n_s)/ln(xi_0) > 0 (got {q})"
+            ));
         }
         self.p = p;
         self.eps = eps;
         self.xi_0 = xi_0;
+        self.q_exp = q;
         Ok(self)
     }
 
@@ -2177,14 +2511,26 @@ impl LangelaarAmFilter {
         self.grid.n_elems()
     }
 
-    fn q_exp(&self) -> f64 {
-        let ns: f64 = if self.grid.dim == 2 { 3.0 } else { 5.0 };
-        self.p + ns.ln() / self.xi_0.ln()
+    #[inline]
+    fn eval_smax_val(&self, nbrs: &[f64; 5], ns: usize) -> f64 {
+        let q = self.q_exp;
+        let mut shifted = [0.0_f64; 5];
+        let mut m = 0.0_f64;
+        for k in 0..ns {
+            let v = nbrs[k].max(0.0) + self.xi_0;
+            shifted[k] = v;
+            m = m.max(v);
+        }
+        let mut sum = 0.0_f64;
+        for k in 0..ns {
+            sum += (shifted[k] / m).powf(self.p);
+        }
+        m.powf(self.p / q) * sum.powf(1.0 / q) - self.xi_0
     }
 
     /// Evaluates shifted $P$-norm smooth maximum and returns `(s_max, d_smax / d_nbr[..ns])`.
     fn eval_smax(&self, nbrs: &[f64; 5], ns: usize) -> (f64, [f64; 5]) {
-        let q = self.q_exp();
+        let q = self.q_exp;
         let mut shifted = [0.0_f64; 5];
         let mut m = 0.0_f64;
         for k in 0..ns {
@@ -2236,7 +2582,7 @@ impl LangelaarAmFilter {
                             nbrs[k] = xi[self.grid.elem_at(l - 1, uu as usize, vv as usize)];
                         }
                     }
-                    let (smax, _) = self.eval_smax(&nbrs, ns);
+                    let smax = self.eval_smax_val(&nbrs, ns);
                     let e = self.grid.elem_at(l, u, v);
                     let (val, _, _) = smooth_min(rho[e], smax, self.eps);
                     xi[e] = val;
@@ -2246,11 +2592,11 @@ impl LangelaarAmFilter {
         xi
     }
 
-    /// Exact reverse-mode layer-by-layer adjoint sweep $\partial J / \partial \boldsymbol{\rho} = (\partial \boldsymbol{\xi}/\partial \boldsymbol{\rho})^T (\partial J / \partial \boldsymbol{\xi})$.
-    pub fn backward(&self, rho: &[f64], df_dxi: &[f64]) -> Vec<f64> {
+    /// Forward printable density projection returning both $\boldsymbol{\xi}$ and cached local
+    /// derivatives for [`Self::backward_with_state`].
+    pub fn forward_with_state(&self, rho: &[f64]) -> (Vec<f64>, LangelaarState) {
         let n = self.n_elems();
-        assert_eq!(rho.len(), n, "LangelaarAmFilter::backward rho length mismatch");
-        assert_eq!(df_dxi.len(), n, "LangelaarAmFilter::backward df_dxi length mismatch");
+        assert_eq!(rho.len(), n, "LangelaarAmFilter::forward_with_state length mismatch");
         let (nl, nu, nv) = self.grid.layer_dims();
         let ns = if self.grid.dim == 2 { 3 } else { 5 };
         const OFFSETS_2D: [(isize, isize); 5] = [(-1, 0), (0, 0), (1, 0), (0, 0), (0, 0)];
@@ -2290,6 +2636,29 @@ impl LangelaarAmFilter {
             }
         }
 
+        (
+            xi,
+            LangelaarState {
+                n_elems: n,
+                da_rho,
+                db_smax,
+                dsmax_dxi,
+            },
+        )
+    }
+
+    /// Reverse-mode layer-by-layer adjoint sweep reusing [`LangelaarState`] from
+    /// [`Self::forward_with_state`].
+    pub fn backward_with_state(&self, state: &LangelaarState, df_dxi: &[f64]) -> Vec<f64> {
+        let n = self.n_elems();
+        assert_eq!(state.n_elems, n, "LangelaarAmFilter::backward_with_state state mismatch");
+        assert_eq!(df_dxi.len(), n, "LangelaarAmFilter::backward_with_state df_dxi length mismatch");
+        let (nl, nu, nv) = self.grid.layer_dims();
+        let ns = if self.grid.dim == 2 { 3 } else { 5 };
+        const OFFSETS_2D: [(isize, isize); 5] = [(-1, 0), (0, 0), (1, 0), (0, 0), (0, 0)];
+        const OFFSETS_3D: [(isize, isize); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
+        let offsets = if self.grid.dim == 2 { &OFFSETS_2D } else { &OFFSETS_3D };
+
         let mut lam = df_dxi.to_vec();
         let mut df_drho = vec![0.0; n];
         for l in (1..nl).rev() {
@@ -2297,9 +2666,9 @@ impl LangelaarAmFilter {
                 for v in 0..nv {
                     let e = self.grid.elem_at(l, u, v);
                     let le = lam[e];
-                    df_drho[e] = le * da_rho[e];
-                    let dm = le * db_smax[e];
-                    let grads = &dsmax_dxi[e];
+                    df_drho[e] = le * state.da_rho[e];
+                    let dm = le * state.db_smax[e];
+                    let grads = &state.dsmax_dxi[e];
                     for k in 0..ns {
                         let uu = u as isize + offsets[k].0;
                         let vv = v as isize + offsets[k].1;
@@ -2318,6 +2687,15 @@ impl LangelaarAmFilter {
             }
         }
         df_drho
+    }
+
+    /// Exact reverse-mode layer-by-layer adjoint sweep $\partial J / \partial \boldsymbol{\rho} = (\partial \boldsymbol{\xi}/\partial \boldsymbol{\rho})^T (\partial J / \partial \boldsymbol{\xi})$.
+    pub fn backward(&self, rho: &[f64], df_dxi: &[f64]) -> Vec<f64> {
+        let n = self.n_elems();
+        assert_eq!(rho.len(), n, "LangelaarAmFilter::backward rho length mismatch");
+        assert_eq!(df_dxi.len(), n, "LangelaarAmFilter::backward df_dxi length mismatch");
+        let (_, state) = self.forward_with_state(rho);
+        self.backward_with_state(&state, df_dxi)
     }
 }
 
@@ -2568,7 +2946,10 @@ pub enum MaterialLaw {
     /// RAMP interpolation (Stolpe & Svanberg 2001), keeping $E / \rho$ bounded as $\bar{\rho} \to 0$:
     /// $E(\bar{\rho}) = E_{\min} + \frac{\bar{\rho}}{1 + q(1 - \bar{\rho})}(E_0 - E_{\min})$.
     Ramp { e0: f64, e_min: f64, q: f64 },
-    /// $qp$-stress relaxation factor (Bruggi 2008): $\tilde{\sigma} / \sigma = \bar{\rho}^{q_s}$.
+    /// Smoothly regularized $qp$-stress relaxation factor (Bruggi 2008):
+    /// $\frac{(\bar{\rho}+\delta)^{q_s}-\delta^{q_s}}{(1+\delta)^{q_s}-\delta^{q_s}}$ with
+    /// $\delta = 10^{-4}$ for $0 < q_s < 1$, keeping $\eta(0)=0$, $\eta(1)=1$, and bounded
+    /// derivative at $\bar{\rho} = 0$.
     StressQp { q_s: f64 },
     /// Darcy–Brinkman fluid impermeability (Borrvall & Petersson 2003), $\bar{\rho}=1$ fluid, $\bar{\rho}=0$ solid:
     /// $\alpha(\bar{\rho}) = \alpha_{\min} + (\alpha_{\max} - \alpha_{\min})\frac{q(1-\bar{\rho})}{q+\bar{\rho}}$.
@@ -2619,7 +3000,18 @@ impl MaterialLaw {
                 let dval = ((1.0 + q) / (den * den)) * span;
                 (val, dval)
             }
-            MaterialLaw::StressQp { q_s } => pow_val_deriv(x, *q_s),
+            MaterialLaw::StressQp { q_s } => {
+                const DELTA: f64 = 1e-4;
+                if *q_s > 0.0 && *q_s < 1.0 {
+                    let d_q = DELTA.powf(*q_s);
+                    let denom = (1.0 + DELTA).powf(*q_s) - d_q;
+                    let val = ((x + DELTA).powf(*q_s) - d_q) / denom;
+                    let dval = *q_s * (x + DELTA).powf(*q_s - 1.0) / denom;
+                    (val, dval)
+                } else {
+                    pow_val_deriv(x, *q_s)
+                }
+            }
             MaterialLaw::DarcyBrinkman { alpha_min, alpha_max, q } => {
                 let den = (q + x).max(1e-30);
                 let span = alpha_max - alpha_min;
@@ -3085,5 +3477,76 @@ mod tests {
         let (_, dc) = diel.eval_complex(x);
         let fd_c = (diel.eval_complex(x + h).0 - diel.eval_complex(x - h).0) / (2.0 * h);
         assert!((dc - fd_c).norm() / dc.norm().max(1.0) < 1e-8);
+
+        let qp = MaterialLaw::StressQp { q_s: 0.5 };
+        let (v0, dv0) = qp.eval(0.0);
+        assert_eq!(v0, 0.0);
+        assert!(dv0.is_finite() && dv0 > 0.0 && dv0 < 200.0);
+        let (v1, _) = qp.eval(1.0);
+        assert!((v1 - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn mma_minmax_small_scale_gcmma_langelaar_state_and_parallel_cone() {
+        // 1) Min-max slack z (a_i > 0) and tiny-scale (1e-6) IP convergence + GCMMA check
+        let scale = 1e-6;
+        let mut cfg = MmaConfig::with_bounds(vec![0.0, 0.0], vec![1.0, 1.0], 3).unwrap();
+        cfg.a0 = 1.0;
+        cfg.a = vec![1.0, 1.0, 0.0];
+        cfg.conservative = true;
+        cfg.move_limit = 0.3;
+        let mut gcmma = MmaSolver::new(cfg).unwrap();
+        let mut x = vec![0.6, 0.6];
+        let eval_mm = |xc: &[f64]| -> Result<(f64, Vec<f64>), String> {
+            let g0 = scale * xc[0];
+            let g1 = scale * 2.0 * xc[1];
+            let g2 = scale * (1.0 - xc[0] - xc[1]);
+            Ok((0.0, vec![g0, g1, g2]))
+        };
+        for _ in 0..40 {
+            let (f0, g) = eval_mm(&x).unwrap();
+            let df0 = vec![0.0, 0.0];
+            let dg = vec![
+                vec![scale, 0.0],
+                vec![0.0, 2.0 * scale],
+                vec![-scale, -scale],
+            ];
+            x = gcmma.step_gcmma(&x, f0, &df0, &g, &dg, eval_mm).unwrap();
+        }
+        assert!((x[0] - 2.0 / 3.0).abs() < 1e-4 && (x[1] - 1.0 / 3.0).abs() < 1e-4, "got {x:?}");
+        let (_, z) = gcmma.last_slacks();
+        let expected_z = scale * (2.0 / 3.0);
+        assert!(
+            (z - expected_z).abs() / expected_z < 5e-2,
+            "expected last_z ~ {expected_z:.3e}, got {z:.3e}"
+        );
+
+        // 2) LangelaarAmFilter validation of q_exp > 0 and forward_with_state / backward_with_state
+        let bad = LangelaarAmFilter::new_3d(4, 3, 4, BuildDirection::PosZ)
+            .unwrap()
+            .with_params(2.0, 1e-4, 0.7);
+        assert!(bad.is_err(), "expected q_exp <= 0 to be rejected");
+
+        let am = LangelaarAmFilter::new_3d(4, 3, 4, BuildDirection::PosZ).unwrap();
+        let rho = lcg_vec(91, am.n_elems(), 0.0, 1.0);
+        let w = lcg_vec(93, am.n_elems(), -1.0, 1.0);
+        let (xi, st) = am.forward_with_state(&rho);
+        assert_eq!(xi, am.forward(&rho));
+        assert_eq!(am.backward_with_state(&st, &w), am.backward(&rho, &w));
+
+        // 3) Parallel ConeFilter path (n > 2000)
+        let n_big = 2100;
+        let coords = lcg_vec(17, n_big * 3, 0.0, 4.0);
+        let centroids: Vec<[f64; 3]> = coords.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let vols = lcg_vec(29, n_big, 0.5, 1.5);
+        let cf = ConeFilter::new(&centroids, &vols, 0.4).unwrap();
+        let ones = vec![0.71; n_big];
+        let fout = cf.forward(&ones);
+        assert!(fout.iter().all(|&v| (v - 0.71).abs() < 1e-13));
+        let v = lcg_vec(31, n_big, -1.0, 1.0);
+        let w_big = lcg_vec(37, n_big, -1.0, 1.0);
+        let fv = cf.forward(&v);
+        let ftw = cf.backward(&w_big);
+        assert!((dot(&fv, &w_big) - dot(&v, &ftw)).abs() < 1e-11);
     }
 }

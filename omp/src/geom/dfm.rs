@@ -13,7 +13,7 @@
 //! - **Minimum wall / bridge thickness** ($t_{\min}$): opposing-normal inward ray marching from
 //!   projected boundary points $\mathbf{x}_b \in \partial\Omega$ along $-\hat{\mathbf{n}}$ until
 //!   exiting the solid ($\phi(\mathbf{x}_b - s\hat{\mathbf{n}}) \ge 0$) at an opposing face
-//!   ($\hat{\mathbf{n}}_{\text{exit}} \cdot \hat{\mathbf{n}}_b < -0.25$); $g = t_{\min} - t_{\text{meas}}$.
+//!   ($\hat{\mathbf{n}}_{\text{exit}} \cdot \hat{\mathbf{n}}_b < -0.5$); $g = t_{\min} - t_{\text{meas}}$.
 //! - **Maximum member thickness** ($t_{\max}$): inscribed diameter from the minimum interior SDF
 //!   value, $t_{\text{max,meas}} = 2 \max(0, -\min_{\mathbf{x}} \phi(\mathbf{x}))$;
 //!   $g = t_{\text{max,meas}} - t_{\max}$.
@@ -34,6 +34,7 @@
 //! - **Topology checks**: 4-connected (2D) / 6-connected (3D) BFS detection of disconnected
 //!   floating solid islands and enclosed trapped internal voids (powder / casting core traps).
 
+use super::export_implicit::SdfGrid3D;
 use super::implicit::{
     DomainRole, Implicit2D, Implicit3D, MultiRegionImplicit2D, MultiRegionImplicit3D,
 };
@@ -273,110 +274,157 @@ pub fn evaluate_dfm_2d_with_mount(
 
     let max_wall_m = 2.0 * (-min_phi).max(0.0);
 
-    // 2. Collect boundary sample points on sign-change grid edges
-    let mut bpts: Vec<V2> = Vec::with_capacity(nx + ny);
-    let grad_eps = (0.1 * h_min).max(1e-7);
-    let curv_eps = (0.15 * h_min).max(1e-6);
+    let need_wall = spec.min_wall_m.is_some();
+    let need_curv = spec.min_curvature_radius_m.is_some();
+    let need_boundary = need_wall || need_curv;
 
-    for i in 0..nx {
-        let x = bbox[0][0] + i as f64 * dx;
-        for j in 0..ny {
-            let y = bbox[0][1] + j as f64 * dy;
-            let f0 = phi[i * ny + j];
-            if i + 1 < nx {
-                let f1 = phi[(i + 1) * ny + j];
-                if (f0 <= 0.0) != (f1 <= 0.0) {
-                    let denom = f0 - f1;
-                    let t = if denom.abs() > 1e-30 {
-                        (f0 / denom).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    let p0 = [x + t * dx, y];
-                    bpts.push(sdf.project_to_iso(p0, 0.0, grad_eps, 2, 0.5 * dx));
-                }
-            }
-            if j + 1 < ny {
-                let f1 = phi[i * ny + (j + 1)];
-                if (f0 <= 0.0) != (f1 <= 0.0) {
-                    let denom = f0 - f1;
-                    let t = if denom.abs() > 1e-30 {
-                        (f0 / denom).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    let p0 = [x, y + t * dy];
-                    bpts.push(sdf.project_to_iso(p0, 0.0, grad_eps, 2, 0.5 * dy));
-                }
-            }
+    let grad_eps = match spec.min_wall_m {
+        Some(tw) if tw.is_finite() && tw > 0.0 => (0.02 * tw).min(0.1 * h_min).max(1e-7),
+        _ => (0.1 * h_min).max(1e-7),
+    };
+    let curv_eps = match spec.min_curvature_radius_m {
+        Some(r_min) if r_min.is_finite() && r_min > 0.0 => {
+            (0.05 * r_min).clamp(1e-6, (0.15 * h_min).max(1e-6))
         }
-    }
+        _ => (0.15 * h_min).max(1e-6),
+    };
 
-    // 3. Opposing-normal wall thickness & boundary curvature at boundary samples
+    // 2 & 3. Collect projected boundary points and evaluate wall thickness / curvature only when needed
     let mut min_wall_m = f64::INFINITY;
     let mut min_wall_loc: V2 = bbox[0];
     let mut max_abs_kappa = 0.0f64;
     let mut max_kappa_loc: V2 = bbox[0];
 
-    let base_step = match spec.min_wall_m {
-        Some(tw) => (0.25 * tw).min(0.5 * h_min).max(1e-6),
-        None => (0.5 * h_min).max(1e-6),
-    };
-    let s_start = (0.15 * base_step).max(1e-6);
-
-    for &pb in &bpts {
-        let nb = sdf.unit_normal(pb, grad_eps);
-        // Curvature check
-        let k_abs = sdf.curvature_2d(pb, curv_eps).abs();
-        if k_abs.is_finite() && k_abs > max_abs_kappa {
-            max_abs_kappa = k_abs;
-            max_kappa_loc = pb;
-        }
-
-        // Opposing-normal inward ray march for local wall thickness
-        let mut s = s_start;
-        let mut f_cur = sdf.eval([pb[0] - s * nb[0], pb[1] - s * nb[1]]);
-        let mut found = false;
-        if f_cur >= 0.0 {
-            // Very thin wall (< s_start)
-            let p_ex = [pb[0] - s * nb[0], pb[1] - s * nb[1]];
-            let n_ex = sdf.unit_normal(p_ex, grad_eps);
-            if n_ex[0] * nb[0] + n_ex[1] * nb[1] < -0.25 {
-                if s < min_wall_m {
-                    min_wall_m = s;
-                    min_wall_loc = pb;
-                }
-                found = true;
-            }
-        }
-        let mut iter = 0;
-        while !found && s < diag && iter < 128 {
-            iter += 1;
-            let ds = ((-f_cur) * 0.5).max(base_step);
-            let s_prev = s;
-            s = (s + ds).min(diag);
-            f_cur = sdf.eval([pb[0] - s * nb[0], pb[1] - s * nb[1]]);
-            if f_cur >= 0.0 {
-                // Bisect in [s_prev, s]
-                let mut lo = s_prev;
-                let mut hi = s;
-                for _ in 0..6 {
-                    let mid = 0.5 * (lo + hi);
-                    let fm = sdf.eval([pb[0] - mid * nb[0], pb[1] - mid * nb[1]]);
-                    if fm < 0.0 {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+    if need_boundary {
+        let mut bpts: Vec<V2> = Vec::with_capacity(nx + ny);
+        for i in 0..nx {
+            let x = bbox[0][0] + i as f64 * dx;
+            for j in 0..ny {
+                let y = bbox[0][1] + j as f64 * dy;
+                let f0 = phi[i * ny + j];
+                if i + 1 < nx {
+                    let f1 = phi[(i + 1) * ny + j];
+                    if (f0 <= 0.0) != (f1 <= 0.0) {
+                        let denom = f0 - f1;
+                        let t = if denom.abs() > 1e-30 {
+                            (f0 / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let p0 = [x + t * dx, y];
+                        bpts.push(sdf.project_to_iso(p0, 0.0, grad_eps, 2, 0.5 * dx));
                     }
                 }
-                let s_hit = 0.5 * (lo + hi);
-                let p_ex = [pb[0] - s_hit * nb[0], pb[1] - s_hit * nb[1]];
-                let n_ex = sdf.unit_normal(p_ex, grad_eps);
-                if n_ex[0] * nb[0] + n_ex[1] * nb[1] < -0.25 && s_hit < min_wall_m {
-                    min_wall_m = s_hit;
-                    min_wall_loc = pb;
+                if j + 1 < ny {
+                    let f1 = phi[i * ny + (j + 1)];
+                    if (f0 <= 0.0) != (f1 <= 0.0) {
+                        let denom = f0 - f1;
+                        let t = if denom.abs() > 1e-30 {
+                            (f0 / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let p0 = [x, y + t * dy];
+                        bpts.push(sdf.project_to_iso(p0, 0.0, grad_eps, 2, 0.5 * dy));
+                    }
                 }
-                break;
+            }
+        }
+
+        let base_step = match spec.min_wall_m {
+            Some(tw) => (0.25 * tw).min(0.5 * h_min).max(1e-6),
+            None => (0.5 * h_min).max(1e-6),
+        };
+        let s_start = (0.15 * base_step).max(1e-6);
+
+        for &pb in &bpts {
+            let nb = sdf.unit_normal(pb, grad_eps);
+            if need_curv {
+                let k_abs = sdf.curvature_2d(pb, curv_eps).abs();
+                if k_abs.is_finite() && k_abs > max_abs_kappa {
+                    max_abs_kappa = k_abs;
+                    max_kappa_loc = pb;
+                }
+            }
+
+            if need_wall {
+                if sdf.eval(pb).abs() > 0.25 * base_step {
+                    continue;
+                }
+                let max_s = diag.min(min_wall_m);
+                if !(max_s > 0.0) {
+                    continue;
+                }
+                let mut s = s_start.min(max_s);
+                let mut f_cur = sdf.eval([pb[0] - s * nb[0], pb[1] - s * nb[1]]);
+                if f_cur >= 0.0 {
+                    // Verify the ray actually entered solid inside (0, s) before exiting (avoids corner grazing).
+                    let mut entered_s = None;
+                    let mut probe = 0.5 * s;
+                    for _ in 0..4 {
+                        if sdf.eval([pb[0] - probe * nb[0], pb[1] - probe * nb[1]]) < 0.0 {
+                            entered_s = Some(probe);
+                            break;
+                        }
+                        probe *= 0.5;
+                    }
+                    if let Some(mut lo) = entered_s {
+                        let mut hi = s;
+                        for _ in 0..5 {
+                            let mid = 0.5 * (lo + hi);
+                            if sdf.eval([pb[0] - mid * nb[0], pb[1] - mid * nb[1]]) < 0.0 {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let s_hit = 0.5 * (lo + hi);
+                        let p_ex = [pb[0] - s_hit * nb[0], pb[1] - s_hit * nb[1]];
+                        let n_ex = sdf.unit_normal(p_ex, grad_eps);
+                        if n_ex[0] * nb[0] + n_ex[1] * nb[1] < -0.5 && s_hit < min_wall_m {
+                            min_wall_m = s_hit;
+                            min_wall_loc = pb;
+                        }
+                    }
+                } else {
+                    let mut iter = 0;
+                    while s < max_s && iter < 128 {
+                        iter += 1;
+                        let ds = ((-f_cur) * 0.5).max(base_step);
+                        let s_prev = s;
+                        s = (s + ds).min(max_s);
+                        f_cur = sdf.eval([pb[0] - s * nb[0], pb[1] - s * nb[1]]);
+                        if f_cur >= 0.0 {
+                            // Bisect in [s_prev, s]
+                            let mut lo = s_prev;
+                            let mut hi = s;
+                            for _ in 0..6 {
+                                let mid = 0.5 * (lo + hi);
+                                let fm = sdf.eval([pb[0] - mid * nb[0], pb[1] - mid * nb[1]]);
+                                if fm < 0.0 {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            let s_hit = 0.5 * (lo + hi);
+                            let p_mid = [
+                                pb[0] - 0.5 * s_hit * nb[0],
+                                pb[1] - 0.5 * s_hit * nb[1],
+                            ];
+                            let p_ex = [pb[0] - s_hit * nb[0], pb[1] - s_hit * nb[1]];
+                            let n_ex = sdf.unit_normal(p_ex, grad_eps);
+                            if sdf.eval(p_mid) < 0.0
+                                && n_ex[0] * nb[0] + n_ex[1] * nb[1] < -0.5
+                                && s_hit < min_wall_m
+                            {
+                                min_wall_m = s_hit;
+                                min_wall_loc = pb;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -572,21 +620,46 @@ pub fn evaluate_dfm_multi_2d(
 
     let mut report = evaluate_dfm_2d(&eff, bbox, spec);
 
-    // Pairwise clearance between distinct non-void regions
-    let solid_regions: Vec<_> = multi
+    // Pairwise clearance between distinct non-void regions, subtracting any subsequent
+    // PassiveVoid regions in painter's order so carved pockets/slots are respected.
+    let eff_solids: Vec<Implicit2D> = multi
         .regions
         .iter()
-        .filter(|r| !matches!(r.role, DomainRole::PassiveVoid))
+        .enumerate()
+        .filter(|(_, r)| !matches!(r.role, DomainRole::PassiveVoid))
+        .map(|(idx, r)| {
+            let later_voids: Vec<Implicit2D> = multi.regions[(idx + 1)..]
+                .iter()
+                .filter(|v| matches!(v.role, DomainRole::PassiveVoid))
+                .map(|v| v.sdf.clone())
+                .collect();
+            if later_voids.is_empty() {
+                r.sdf.clone()
+            } else {
+                let v_union = if later_voids.len() == 1 {
+                    later_voids.into_iter().next().unwrap()
+                } else {
+                    Implicit2D::SmoothUnionAll {
+                        items: later_voids,
+                        k: 0.0,
+                    }
+                };
+                if blend_k > 0.0 {
+                    r.sdf.clone().smooth_subtract(v_union, blend_k)
+                } else {
+                    r.sdf.clone().subtract(v_union)
+                }
+            }
+        })
         .collect();
-    if solid_regions.len() >= 2 {
+    if eff_solids.len() >= 2 {
         let mut worst_clr = f64::INFINITY;
         let mut worst_loc = bbox[0];
         let nx = spec.grid_res_2d[0].clamp(16, 96);
         let ny = spec.grid_res_2d[1].clamp(16, 96);
-        for a in 0..solid_regions.len() {
-            for b in (a + 1)..solid_regions.len() {
-                let (c, loc) =
-                    min_clearance_2d(&solid_regions[a].sdf, &solid_regions[b].sdf, bbox, nx, ny);
+        for a in 0..eff_solids.len() {
+            for b in (a + 1)..eff_solids.len() {
+                let (c, loc) = min_clearance_2d(&eff_solids[a], &eff_solids[b], bbox, nx, ny);
                 if c < worst_clr {
                     worst_clr = c;
                     worst_loc = loc;
@@ -951,17 +1024,37 @@ pub fn evaluate_dfm_3d_with_mount(
     let nx = spec.grid_res_3d[0].max(6);
     let ny = spec.grid_res_3d[1].max(6);
     let nz = spec.grid_res_3d[2].max(6);
+    let grid = SdfGrid3D::sample(sdf, bbox, nx, ny, nz);
+    evaluate_dfm_3d_on_grid(&grid, sdf, mount, spec)
+}
+
+/// Evaluates 3D DFM / DfAM constraints on a pre-sampled [`SdfGrid3D`] with an optional
+/// keep-in / mount region.
+///
+/// Reuses `grid.phi` for maximum member thickness, boundary crossing detection, island BFS, and
+/// trapped-void BFS without re-evaluating the 3D SDF grid. `sdf` is queried only for boundary
+/// projection, normals, curvature, and wall-thickness ray marching when at least one of
+/// `min_wall_m`, `min_curvature_radius_m`, `max_overhang_deg`, or `min_draft_deg` is `Some(_)`.
+pub fn evaluate_dfm_3d_on_grid(
+    grid: &SdfGrid3D,
+    sdf: &Implicit3D,
+    mount: Option<&Implicit3D>,
+    spec: &DfmSpec,
+) -> DfmReport {
+    let bbox = grid.bbox;
+    let nx = grid.nx;
+    let ny = grid.ny;
+    let nz = grid.nz;
     let sx = (bbox[1][0] - bbox[0][0]).abs().max(1e-9);
     let sy = (bbox[1][1] - bbox[0][1]).abs().max(1e-9);
     let sz = (bbox[1][2] - bbox[0][2]).abs().max(1e-9);
-    let dx = sx / (nx - 1) as f64;
-    let dy = sy / (ny - 1) as f64;
-    let dz = sz / (nz - 1) as f64;
-    let h_min = dx.min(dy).min(dz);
+    let dx = grid.dx;
+    let dy = grid.dy;
+    let dz = grid.dz;
+    let h_min = dx.abs().min(dy.abs()).min(dz.abs()).max(1e-12);
     let diag = (sx * sx + sy * sy + sz * sz).sqrt();
+    let phi = &grid.phi;
 
-    let total = nx * ny * nz;
-    let mut phi = vec![0.0f64; total];
     let mut min_phi = f64::INFINITY;
     let mut min_phi_loc: V3 = bbox[0];
     let mut any_solid = false;
@@ -973,8 +1066,7 @@ pub fn evaluate_dfm_3d_with_mount(
             let y = bbox[0][1] + j as f64 * dy;
             for k in 0..nz {
                 let z = bbox[0][2] + k as f64 * dz;
-                let v = sdf.eval([x, y, z]);
-                phi[idx3(i, j, k)] = v;
+                let v = phi[idx3(i, j, k)];
                 if v <= 0.0 {
                     any_solid = true;
                 }
@@ -987,72 +1079,22 @@ pub fn evaluate_dfm_3d_with_mount(
     }
 
     let max_wall_m = 2.0 * (-min_phi).max(0.0);
-    let grad_eps = (0.1 * h_min).max(1e-7);
-    let curv_eps = (0.15 * h_min).max(1e-6);
+    let need_wall = spec.min_wall_m.is_some();
+    let need_curv = spec.min_curvature_radius_m.is_some();
+    let need_overhang = spec.max_overhang_deg.is_some();
+    let need_draft = spec.min_draft_deg.is_some();
+    let need_boundary = need_wall || need_curv || need_overhang || need_draft;
 
-    // Collect boundary crossing points along grid edges
-    let mut bpts: Vec<V3> = Vec::with_capacity(nx * ny * 2);
-    for i in 0..nx {
-        let x = bbox[0][0] + i as f64 * dx;
-        for j in 0..ny {
-            let y = bbox[0][1] + j as f64 * dy;
-            for k in 0..nz {
-                let z = bbox[0][2] + k as f64 * dz;
-                let f0 = phi[idx3(i, j, k)];
-                if i + 1 < nx {
-                    let f1 = phi[idx3(i + 1, j, k)];
-                    if (f0 <= 0.0) != (f1 <= 0.0) {
-                        let t = if (f0 - f1).abs() > 1e-30 {
-                            (f0 / (f0 - f1)).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        bpts.push(sdf.project_to_iso(
-                            [x + t * dx, y, z],
-                            0.0,
-                            grad_eps,
-                            1,
-                            0.5 * dx,
-                        ));
-                    }
-                }
-                if j + 1 < ny {
-                    let f1 = phi[idx3(i, j + 1, k)];
-                    if (f0 <= 0.0) != (f1 <= 0.0) {
-                        let t = if (f0 - f1).abs() > 1e-30 {
-                            (f0 / (f0 - f1)).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        bpts.push(sdf.project_to_iso(
-                            [x, y + t * dy, z],
-                            0.0,
-                            grad_eps,
-                            1,
-                            0.5 * dy,
-                        ));
-                    }
-                }
-                if k + 1 < nz {
-                    let f1 = phi[idx3(i, j, k + 1)];
-                    if (f0 <= 0.0) != (f1 <= 0.0) {
-                        let t = if (f0 - f1).abs() > 1e-30 {
-                            (f0 / (f0 - f1)).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        bpts.push(sdf.project_to_iso(
-                            [x, y, z + t * dz],
-                            0.0,
-                            grad_eps,
-                            1,
-                            0.5 * dz,
-                        ));
-                    }
-                }
-            }
+    let grad_eps = match spec.min_wall_m {
+        Some(tw) if tw.is_finite() && tw > 0.0 => (0.02 * tw).min(0.1 * h_min).max(1e-7),
+        _ => (0.1 * h_min).max(1e-7),
+    };
+    let curv_eps = match spec.min_curvature_radius_m {
+        Some(r_min) if r_min.is_finite() && r_min > 0.0 => {
+            (0.05 * r_min).clamp(1e-6, (0.15 * h_min).max(1e-6))
         }
-    }
+        _ => (0.15 * h_min).max(1e-6),
+    };
 
     let b_hat = unit3(spec.build_dir);
     let d_hat = unit3(spec.draw_dir);
@@ -1062,98 +1104,166 @@ pub fn evaluate_dfm_3d_with_mount(
     let mut min_wall_loc = bbox[0];
     let mut max_abs_kappa = 0.0f64;
     let mut max_kappa_loc = bbox[0];
-    let mut max_neg_nb = 0.0f64;
+    let mut max_neg_nb = f64::NEG_INFINITY;
     let mut worst_overhang_loc = bbox[0];
     let mut min_dn = 1.0f64;
     let mut worst_draft_loc = bbox[0];
 
-    let need_wall = spec.min_wall_m.is_some();
-    let need_curv = spec.min_curvature_radius_m.is_some();
-    let base_step = match spec.min_wall_m {
-        Some(tw) => (0.3 * tw).min(0.6 * h_min).max(1e-6),
-        None => (0.6 * h_min).max(1e-6),
-    };
-    let s_start = (0.2 * base_step).max(1e-6);
-
-    for &pb in &bpts {
-        let nb = sdf.unit_normal(pb, grad_eps);
-
-        // Overhang check: n · b_hat >= -cos(theta_over)
-        let on_base = spec
-            .baseplate_z
-            .is_some_and(|zb| dot3(pb, b_hat) <= zb + base_tol);
-        if !on_base {
-            let neg_nb = -dot3(nb, b_hat);
-            if neg_nb > max_neg_nb {
-                max_neg_nb = neg_nb;
-                worst_overhang_loc = pb;
+    if need_boundary {
+        // Collect boundary crossing points along grid edges
+        let mut bpts: Vec<V3> = Vec::with_capacity(nx * ny * 2);
+        let proj_iters = if need_wall || need_curv { 2 } else { 1 };
+        for i in 0..nx {
+            let x = bbox[0][0] + i as f64 * dx;
+            for j in 0..ny {
+                let y = bbox[0][1] + j as f64 * dy;
+                for k in 0..nz {
+                    let z = bbox[0][2] + k as f64 * dz;
+                    let f0 = phi[idx3(i, j, k)];
+                    if i + 1 < nx {
+                        let f1 = phi[idx3(i + 1, j, k)];
+                        if (f0 <= 0.0) != (f1 <= 0.0) {
+                            let t = if (f0 - f1).abs() > 1e-30 {
+                                (f0 / (f0 - f1)).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            bpts.push(sdf.project_to_iso(
+                                [x + t * dx, y, z],
+                                0.0,
+                                grad_eps,
+                                proj_iters,
+                                0.5 * dx.abs(),
+                            ));
+                        }
+                    }
+                    if j + 1 < ny {
+                        let f1 = phi[idx3(i, j + 1, k)];
+                        if (f0 <= 0.0) != (f1 <= 0.0) {
+                            let t = if (f0 - f1).abs() > 1e-30 {
+                                (f0 / (f0 - f1)).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            bpts.push(sdf.project_to_iso(
+                                [x, y + t * dy, z],
+                                0.0,
+                                grad_eps,
+                                proj_iters,
+                                0.5 * dy.abs(),
+                            ));
+                        }
+                    }
+                    if k + 1 < nz {
+                        let f1 = phi[idx3(i, j, k + 1)];
+                        if (f0 <= 0.0) != (f1 <= 0.0) {
+                            let t = if (f0 - f1).abs() > 1e-30 {
+                                (f0 / (f0 - f1)).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            bpts.push(sdf.project_to_iso(
+                                [x, y, z + t * dz],
+                                0.0,
+                                grad_eps,
+                                proj_iters,
+                                0.5 * dz.abs(),
+                            ));
+                        }
+                    }
+                }
             }
         }
 
-        // Draft check: n · d_hat >= sin(theta_draft) (or |n · d_hat| for two-part mold)
-        let dn_raw = dot3(nb, d_hat);
-        let dn = if spec.draft_two_part_mold {
-            dn_raw.abs()
-        } else {
-            dn_raw
+        let base_step = match spec.min_wall_m {
+            Some(tw) => (0.3 * tw).min(0.6 * h_min).max(1e-6),
+            None => (0.6 * h_min).max(1e-6),
         };
-        if !on_base && dn < min_dn {
-            min_dn = dn;
-            worst_draft_loc = pb;
-        }
+        let s_start = (0.2 * base_step).max(1e-6);
 
-        // Principal curvature check (only when requested to keep 3D queries fast)
-        if need_curv {
-            let (k1, k2) = sdf.principal_curvatures_3d(pb, curv_eps);
-            let km = k1.abs().max(k2.abs());
-            if km.is_finite() && km > max_abs_kappa {
-                max_abs_kappa = km;
-                max_kappa_loc = pb;
+        for &pb in &bpts {
+            let nb = sdf.unit_normal(pb, grad_eps);
+
+            // Overhang check: n · b_hat >= -cos(theta_over), excluding build-plate contact faces
+            if need_overhang {
+                let on_base = spec
+                    .baseplate_z
+                    .is_some_and(|zb| dot3(pb, b_hat) <= zb + base_tol);
+                if !on_base {
+                    let neg_nb = -dot3(nb, b_hat);
+                    if neg_nb > max_neg_nb {
+                        max_neg_nb = neg_nb;
+                        worst_overhang_loc = pb;
+                    }
+                }
             }
-        }
 
-        // Opposing-normal wall thickness check
-        if need_wall {
-            let mut s = s_start;
-            let mut f_cur = sdf.eval([
-                pb[0] - s * nb[0],
-                pb[1] - s * nb[1],
-                pb[2] - s * nb[2],
-            ]);
-            if f_cur >= 0.0 {
-                let p_ex = [
+            // Draft check: n · d_hat >= sin(theta_draft) (or |n · d_hat| for two-part mold).
+            // Never excluded by AM baseplate_z.
+            if need_draft {
+                let dn_raw = dot3(nb, d_hat);
+                let dn = if spec.draft_two_part_mold {
+                    dn_raw.abs()
+                } else {
+                    dn_raw
+                };
+                if dn < min_dn {
+                    min_dn = dn;
+                    worst_draft_loc = pb;
+                }
+            }
+
+            // Principal curvature check (only when requested to keep 3D queries fast)
+            if need_curv {
+                let (k1, k2) = sdf.principal_curvatures_3d(pb, curv_eps);
+                let km = k1.abs().max(k2.abs());
+                if km.is_finite() && km > max_abs_kappa {
+                    max_abs_kappa = km;
+                    max_kappa_loc = pb;
+                }
+            }
+
+            // Opposing-normal wall thickness check capped at running minimum `min_wall_m`
+            if need_wall {
+                if sdf.eval(pb).abs() > 0.25 * base_step {
+                    continue;
+                }
+                let max_s = diag.min(min_wall_m);
+                if !(max_s > 0.0) {
+                    continue;
+                }
+                let mut s = s_start.min(max_s);
+                let mut f_cur = sdf.eval([
                     pb[0] - s * nb[0],
                     pb[1] - s * nb[1],
                     pb[2] - s * nb[2],
-                ];
-                let n_ex = sdf.unit_normal(p_ex, grad_eps);
-                if dot3(n_ex, nb) < -0.25 && s < min_wall_m {
-                    min_wall_m = s;
-                    min_wall_loc = pb;
-                }
-            } else {
-                let mut iter = 0;
-                while s < diag && iter < 64 {
-                    iter += 1;
-                    let ds = ((-f_cur) * 0.5).max(base_step);
-                    let s_prev = s;
-                    s = (s + ds).min(diag);
-                    f_cur = sdf.eval([
-                        pb[0] - s * nb[0],
-                        pb[1] - s * nb[1],
-                        pb[2] - s * nb[2],
-                    ]);
-                    if f_cur >= 0.0 {
-                        let mut lo = s_prev;
+                ]);
+                if f_cur >= 0.0 {
+                    // Verify the ray genuinely entered solid in (0, s) before exiting (avoids corner grazing).
+                    let mut entered_s = None;
+                    let mut probe = 0.5 * s;
+                    for _ in 0..4 {
+                        if sdf.eval([
+                            pb[0] - probe * nb[0],
+                            pb[1] - probe * nb[1],
+                            pb[2] - probe * nb[2],
+                        ]) < 0.0
+                        {
+                            entered_s = Some(probe);
+                            break;
+                        }
+                        probe *= 0.5;
+                    }
+                    if let Some(mut lo) = entered_s {
                         let mut hi = s;
                         for _ in 0..5 {
                             let mid = 0.5 * (lo + hi);
-                            let fm = sdf.eval([
+                            if sdf.eval([
                                 pb[0] - mid * nb[0],
                                 pb[1] - mid * nb[1],
                                 pb[2] - mid * nb[2],
-                            ]);
-                            if fm < 0.0 {
+                            ]) < 0.0
+                            {
                                 lo = mid;
                             } else {
                                 hi = mid;
@@ -1166,11 +1276,60 @@ pub fn evaluate_dfm_3d_with_mount(
                             pb[2] - s_hit * nb[2],
                         ];
                         let n_ex = sdf.unit_normal(p_ex, grad_eps);
-                        if dot3(n_ex, nb) < -0.25 && s_hit < min_wall_m {
+                        if dot3(n_ex, nb) < -0.5 && s_hit < min_wall_m {
                             min_wall_m = s_hit;
                             min_wall_loc = pb;
                         }
-                        break;
+                    }
+                } else {
+                    let mut iter = 0;
+                    while s < max_s && iter < 64 {
+                        iter += 1;
+                        let ds = ((-f_cur) * 0.5).max(base_step);
+                        let s_prev = s;
+                        s = (s + ds).min(max_s);
+                        f_cur = sdf.eval([
+                            pb[0] - s * nb[0],
+                            pb[1] - s * nb[1],
+                            pb[2] - s * nb[2],
+                        ]);
+                        if f_cur >= 0.0 {
+                            let mut lo = s_prev;
+                            let mut hi = s;
+                            for _ in 0..5 {
+                                let mid = 0.5 * (lo + hi);
+                                let fm = sdf.eval([
+                                    pb[0] - mid * nb[0],
+                                    pb[1] - mid * nb[1],
+                                    pb[2] - mid * nb[2],
+                                ]);
+                                if fm < 0.0 {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            let s_hit = 0.5 * (lo + hi);
+                            let p_mid = [
+                                pb[0] - 0.5 * s_hit * nb[0],
+                                pb[1] - 0.5 * s_hit * nb[1],
+                                pb[2] - 0.5 * s_hit * nb[2],
+                            ];
+                            let p_ex = [
+                                pb[0] - s_hit * nb[0],
+                                pb[1] - s_hit * nb[1],
+                                pb[2] - s_hit * nb[2],
+                            ];
+                            let n_ex = sdf.unit_normal(p_ex, grad_eps);
+                            if sdf.eval(p_mid) < 0.0
+                                && dot3(n_ex, nb) < -0.5
+                                && s_hit < min_wall_m
+                            {
+                                min_wall_m = s_hit;
+                                min_wall_loc = pb;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -1185,17 +1344,22 @@ pub fn evaluate_dfm_3d_with_mount(
     } else {
         f64::INFINITY
     };
-    let max_overhang_deg = max_neg_nb.clamp(0.0, 1.0).asin().to_degrees();
+    let max_neg_nb_eff = if max_neg_nb.is_finite() {
+        max_neg_nb
+    } else {
+        0.0
+    };
+    let max_overhang_deg = max_neg_nb_eff.clamp(0.0, 1.0).asin().to_degrees();
     let min_draft_deg = min_dn.clamp(-1.0, 1.0).asin().to_degrees();
 
     let (disconnected_islands, island_gap, island_loc) = if spec.check_islands {
-        detect_islands_3d(&phi, nx, ny, nz, bbox, dx, dy, dz, mount)
+        detect_islands_3d(phi, nx, ny, nz, bbox, dx, dy, dz, mount)
     } else {
         (0, 0.0, bbox[0])
     };
 
     let (trapped_voids, void_rad, void_loc) = if spec.check_trapped_voids {
-        detect_trapped_voids_3d(&phi, nx, ny, nz, bbox, dx, dy, dz)
+        detect_trapped_voids_3d(phi, nx, ny, nz, bbox, dx, dy, dz)
     } else {
         (0, 0.0, bbox[0])
     };
@@ -1271,7 +1435,7 @@ pub fn evaluate_dfm_3d_with_mount(
         // theta_over = minimum self-supporting angle from horizontal = 90° - max_overhang_deg
         // Constraint: n · b_hat >= -cos(theta_over) <=> (-n · b_hat) - cos(theta_over) <= 0
         let theta_over = (90.0 - max_ov_deg.clamp(0.0, 90.0)).to_radians();
-        let sv = max_neg_nb - theta_over.cos();
+        let sv = max_neg_nb_eff - theta_over.cos();
         record(
             DfmViolationKind::OverhangAngle,
             max_overhang_deg,
@@ -1383,22 +1547,47 @@ pub fn evaluate_dfm_multi_3d(
 
     let mut report = evaluate_dfm_3d(&eff, bbox, spec);
 
-    let solid_regions: Vec<_> = multi
+    let eff_solids: Vec<Implicit3D> = multi
         .regions
         .iter()
-        .filter(|r| !matches!(r.role, DomainRole::PassiveVoid))
+        .enumerate()
+        .filter(|(_, r)| !matches!(r.role, DomainRole::PassiveVoid))
+        .map(|(idx, r)| {
+            let later_voids: Vec<Implicit3D> = multi.regions[(idx + 1)..]
+                .iter()
+                .filter(|v| matches!(v.role, DomainRole::PassiveVoid))
+                .map(|v| v.sdf.clone())
+                .collect();
+            if later_voids.is_empty() {
+                r.sdf.clone()
+            } else {
+                let v_union = if later_voids.len() == 1 {
+                    later_voids.into_iter().next().unwrap()
+                } else {
+                    Implicit3D::SmoothUnionAll {
+                        items: later_voids,
+                        k: 0.0,
+                    }
+                };
+                if blend_k > 0.0 {
+                    r.sdf.clone().smooth_subtract(v_union, blend_k)
+                } else {
+                    r.sdf.clone().subtract(v_union)
+                }
+            }
+        })
         .collect();
-    if solid_regions.len() >= 2 {
+    if eff_solids.len() >= 2 {
         let mut worst_clr = f64::INFINITY;
         let mut worst_loc = bbox[0];
         let nx = spec.grid_res_3d[0].clamp(12, 40);
         let ny = spec.grid_res_3d[1].clamp(12, 40);
         let nz = spec.grid_res_3d[2].clamp(12, 40);
-        for a in 0..solid_regions.len() {
-            for b in (a + 1)..solid_regions.len() {
+        for a in 0..eff_solids.len() {
+            for b in (a + 1)..eff_solids.len() {
                 let (c, loc) = min_clearance_3d(
-                    &solid_regions[a].sdf,
-                    &solid_regions[b].sdf,
+                    &eff_solids[a],
+                    &eff_solids[b],
                     bbox,
                     nx,
                     ny,
@@ -1897,5 +2086,74 @@ mod tests {
         };
         let (clr, _) = min_clearance_2d(&a, &b, [[-0.03, -0.02], [0.03, 0.02]], 64, 48);
         assert!((clr - 0.010).abs() < 1e-3, "clearance={clr}");
+
+        // Multi-region pairwise clearance respects PassiveVoid pocket between iron and magnet
+        let multi = MultiRegionImplicit2D::new(vec![
+            super::super::implicit::ImplicitRegion2D {
+                id: 1,
+                name: "iron".into(),
+                role: DomainRole::DesignZone,
+                sdf: Implicit2D::OrientedRect {
+                    center: [0.0, 0.0],
+                    half_extents: [0.03, 0.02],
+                    angle_rad: 0.0,
+                },
+                bbox: [[-0.03, -0.02], [0.03, 0.02]],
+            },
+            super::super::implicit::ImplicitRegion2D {
+                id: 2,
+                name: "pocket".into(),
+                role: DomainRole::PassiveVoid,
+                sdf: Implicit2D::Circle {
+                    center: [0.0, 0.0],
+                    radius: 0.010,
+                },
+                bbox: [[-0.03, -0.02], [0.03, 0.02]],
+            },
+            super::super::implicit::ImplicitRegion2D {
+                id: 3,
+                name: "magnet".into(),
+                role: DomainRole::ActiveMaterial("NdFeB".into()),
+                sdf: Implicit2D::Circle {
+                    center: [0.0, 0.0],
+                    radius: 0.007,
+                },
+                bbox: [[-0.03, -0.02], [0.03, 0.02]],
+            },
+        ]);
+        let rep_m = evaluate_dfm_multi_2d(
+            &multi,
+            [[-0.035, -0.025], [0.035, 0.025]],
+            &DfmSpec {
+                min_clearance_m: Some(0.002),
+                check_islands: false,
+                check_trapped_voids: false,
+                grid_res_2d: [64, 64],
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(
+            rep_m.passed && (rep_m.min_clearance_m - 0.003).abs() < 1.5e-3,
+            "expected ~0.003 m pocket clearance, got {} ({:?})",
+            rep_m.min_clearance_m,
+            rep_m.violations
+        );
+
+        // DraftAngle is NOT suppressed by baseplate_z: vertical cylinder fails 5 deg draft even with baseplate_z = 0
+        let rep_draft = evaluate_dfm_3d(
+            &cyl,
+            [[-0.025, -0.025, -0.005], [0.025, 0.025, 0.045]],
+            &DfmSpec {
+                min_draft_deg: Some(5.0),
+                draw_dir: [0.0, 0.0, 1.0],
+                baseplate_z: Some(0.0),
+                check_islands: false,
+                check_trapped_voids: false,
+                grid_res_3d: [18, 18, 18],
+                ..Default::default()
+            },
+        );
+        assert!(!rep_draft.passed, "vertical cylinder must fail 5 deg draft even with baseplate_z");
     }
 }

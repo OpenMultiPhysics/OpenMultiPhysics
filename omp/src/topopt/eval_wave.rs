@@ -47,14 +47,17 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::{
+    SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet,
+};
 use faer::{Mat, Side};
+use rayon::prelude::*;
 
 use crate::fe::{ElemShape, Mesh};
 use crate::geom::export_implicit::extract_contours_2d;
@@ -180,6 +183,205 @@ impl SparseComplexCache {
         }
         Ok((u, lambdas))
     }
+
+    fn get_or_build_sym_lu(
+        &mut self,
+        n: usize,
+        epoch: u64,
+        sym_csc: SymbolicSparseColMatRef<'_, usize>,
+    ) -> Result<Arc<SymbolicLu<usize>>, String> {
+        let nnz = sym_csc.row_idx().len();
+        let reuse = matches!(
+            &self.cached,
+            Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
+        );
+        if !reuse {
+            let sym = SymbolicLu::try_new(sym_csc)
+                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            self.cached = Some((n, epoch, nnz, sym));
+        }
+        Ok(Arc::new(
+            self.cached.as_ref().expect("cached symbolic LU").3.clone(),
+        ))
+    }
+
+    fn factor_csc(
+        &mut self,
+        n: usize,
+        epoch: u64,
+        sym_csc: SymbolicSparseColMatRef<'_, usize>,
+        vals: &[C64],
+    ) -> Result<Lu<usize, C64>, String> {
+        let a = SparseColMatRef::new(sym_csc, vals);
+        let nnz = vals.len();
+        let reuse = matches!(
+            &self.cached,
+            Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
+        );
+        if !reuse {
+            let sym = SymbolicLu::try_new(sym_csc)
+                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            self.cached = Some((n, epoch, nnz, sym));
+        }
+        let sym = self.cached.as_ref().expect("cached symbolic LU").3.clone();
+        match Lu::try_new_with_symbolic(sym, a) {
+            Ok(lu) => Ok(lu),
+            Err(_) => {
+                let sym2 = SymbolicLu::try_new(sym_csc)
+                    .map_err(|e| format!("complex symbolic LU retry failed: {e:?}"))?;
+                let lu2 = Lu::try_new_with_symbolic(sym2.clone(), a)
+                    .map_err(|e| format!("complex numeric LU failed: {e:?}"))?;
+                self.cached = Some((n, epoch, nnz, sym2));
+                Ok(lu2)
+            }
+        }
+    }
+}
+
+#[inline]
+fn csc_slot(sym: SymbolicSparseColMatRef<'_, usize>, row: usize, col: usize) -> Option<usize> {
+    let range = sym.col_range(col);
+    let rows = &sym.row_idx()[range.clone()];
+    rows.binary_search(&row).ok().map(|pos| range.start + pos)
+}
+
+fn build_q4_csc_pattern(
+    nx_total: usize,
+    ny_total: usize,
+    nny: usize,
+    ndof: usize,
+    dirichlet_mask: &[bool],
+    design_elems: &[(usize, usize)],
+) -> Result<(SymbolicSparseColMat<usize>, Vec<[usize; 16]>), String> {
+    let mut pattern_trips: Vec<Triplet<usize, usize, C64>> =
+        Vec::with_capacity(nx_total * ny_total * 16 + ndof);
+    let zero_c = C64::new(0.0, 0.0);
+    for ix in 0..nx_total {
+        for iy in 0..ny_total {
+            let nodes = quad_nodes(ix, iy, nny);
+            for r in 0..4 {
+                let row = nodes[r];
+                if dirichlet_mask[row] {
+                    continue;
+                }
+                for c in 0..4 {
+                    let col = nodes[c];
+                    if !dirichlet_mask[col] {
+                        pattern_trips.push(Triplet::new(row, col, zero_c));
+                    }
+                }
+            }
+        }
+    }
+    for d in 0..ndof {
+        if dirichlet_mask[d] {
+            pattern_trips.push(Triplet::new(d, d, C64::new(1.0, 0.0)));
+        }
+    }
+    let pattern_mat = SparseColMat::<usize, C64>::try_new_from_triplets(ndof, ndof, &pattern_trips)
+        .map_err(|e| format!("complex CSC pattern assembly failed: {e:?}"))?;
+    let (sym_csc, _) = pattern_mat.into_parts();
+
+    let mut design_csc_map = Vec::with_capacity(design_elems.len());
+    for &(ix, iy) in design_elems {
+        let nodes = quad_nodes(ix, iy, nny);
+        let mut slots = [usize::MAX; 16];
+        for r in 0..4 {
+            let row = nodes[r];
+            if dirichlet_mask[row] {
+                continue;
+            }
+            for c in 0..4 {
+                let col = nodes[c];
+                if !dirichlet_mask[col] {
+                    slots[r * 4 + c] = csc_slot(sym_csc.as_ref(), row, col)
+                        .ok_or_else(|| "missing design CSC slot".to_string())?;
+                }
+            }
+        }
+        design_csc_map.push(slots);
+    }
+
+    Ok((sym_csc, design_csc_map))
+}
+
+fn factor_csc_with_sym(
+    sym_csc: SymbolicSparseColMatRef<'_, usize>,
+    vals: &[C64],
+    sym_lu: &SymbolicLu<usize>,
+) -> Result<Lu<usize, C64>, String> {
+    let mat = SparseColMatRef::new(sym_csc, vals);
+    match Lu::try_new_with_symbolic(sym_lu.clone(), mat) {
+        Ok(lu) => Ok(lu),
+        Err(_) => {
+            let sym2 = SymbolicLu::try_new(sym_csc)
+                .map_err(|e| format!("complex symbolic LU retry failed: {e:?}"))?;
+            Lu::try_new_with_symbolic(sym2, mat)
+                .map_err(|e| format!("complex numeric LU failed: {e:?}"))
+        }
+    }
+}
+
+fn solve_lu_col(
+    lu: &Lu<usize, C64>,
+    rhs: &[C64],
+    transpose: bool,
+    err_msg: &str,
+) -> Result<Vec<C64>, String> {
+    let n = rhs.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mat = Mat::<C64>::from_fn(n, 1, |i, _| rhs[i]);
+    let sol = if transpose {
+        Solve::solve_transpose(lu, &mat)
+    } else {
+        Solve::solve(lu, &mat)
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = sol[(i, 0)];
+        if !v.re.is_finite() || !v.im.is_finite() {
+            return Err(err_msg.into());
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn solve_lu_multi_cols(
+    lu: &Lu<usize, C64>,
+    cols: &[&[C64]],
+    transpose: bool,
+    err_msg: &str,
+) -> Result<Vec<Vec<C64>>, String> {
+    if cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = cols[0].len();
+    if n == 0 {
+        return Ok(vec![Vec::new(); cols.len()]);
+    }
+    let ncols = cols.len();
+    let mat = Mat::<C64>::from_fn(n, ncols, |i, c| cols[c][i]);
+    let sol = if transpose {
+        Solve::solve_transpose(lu, &mat)
+    } else {
+        Solve::solve(lu, &mat)
+    };
+    let mut out = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let mut col = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = sol[(i, c)];
+            if !v.re.is_finite() || !v.im.is_finite() {
+                return Err(err_msg.into());
+            }
+            col.push(v);
+        }
+        out.push(col);
+    }
+    Ok(out)
 }
 
 /// Solves $\mathbf{A}\mathbf{u} = \mathbf{b}$ and $\mathbf{A}^T\boldsymbol{\lambda} = (\partial J / \partial \mathbf{u})^T$
@@ -646,15 +848,28 @@ fn build_port_projection_vector(
     v
 }
 
-#[inline]
-fn lookup_triplet_sum(entries: &[(usize, usize, C64)], row: usize, col: usize) -> C64 {
-    let mut sum = C64::new(0.0, 0.0);
-    for &(ri, ci, val) in entries {
-        if ri == row && ci == col {
-            sum += val;
+fn build_tfsf_lookup_map(mut entries: Vec<(usize, usize, C64)>) -> Vec<(usize, usize, C64)> {
+    entries.sort_unstable_by_key(|&(r, c, _)| (r, c));
+    let mut merged: Vec<(usize, usize, C64)> = Vec::with_capacity(entries.len());
+    for (r, c, v) in entries {
+        if let Some(last) = merged.last_mut()
+            && last.0 == r
+            && last.1 == c
+        {
+            last.2 += v;
+        } else {
+            merged.push((r, c, v));
         }
     }
-    sum
+    merged
+}
+
+#[inline]
+fn lookup_sorted_entry(entries: &[(usize, usize, C64)], row: usize, col: usize) -> C64 {
+    match entries.binary_search_by_key(&(row, col), |&(r, c, _)| (r, c)) {
+        Ok(idx) => entries[idx].2,
+        Err(_) => C64::new(0.0, 0.0),
+    }
 }
 
 fn aggregate_freq_grads(n_design: usize, per_freq_grads: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
@@ -670,27 +885,6 @@ fn aggregate_freq_grads(n_design: usize, per_freq_grads: &[Vec<f64>], weights: &
 #[inline]
 fn dot_u_c64(a: &[C64], b: &[C64]) -> C64 {
     a.iter().zip(b).fold(C64::new(0.0, 0.0), |acc, (x, y)| acc + (*x) * (*y))
-}
-
-/// Applies homogeneous Dirichlet BCs on `dirichlet_mask` to triplets by filtering off-diagonal
-/// rows/cols for fixed DOFs and setting diagonal `1.0`.
-fn apply_homogeneous_dirichlet_triplets(
-    ndof: usize,
-    dirichlet_mask: &[bool],
-    trips: &mut Vec<(usize, usize, C64)>,
-    rhs: &mut [C64],
-) {
-    for t in trips.iter_mut() {
-        if dirichlet_mask[t.0] || dirichlet_mask[t.1] {
-            t.2 = C64::new(0.0, 0.0);
-        }
-    }
-    for d in 0..ndof {
-        if dirichlet_mask[d] {
-            trips.push((d, d, C64::new(1.0, 0.0)));
-            rhs[d] = C64::new(0.0, 0.0);
-        }
-    }
 }
 
 /// Builds a `DensityFilter` over active 2D Q4 design elements via `ConeFilter` or
@@ -1310,7 +1504,20 @@ impl RfTopOptProblem {
     }
 }
 
-/// Precomputed structured Q4 grid mapping for [`RfTopOptProblem`].
+/// Precomputed per-frequency invariant matrices, port vectors, and UPML factors for [`RfTopOptProblem`].
+struct RfFreqPlan {
+    k0: f64,
+    bg_vals: Vec<C64>,
+    rhs: Vec<C64>,
+    v11: Vec<C64>,
+    v21: Vec<C64>,
+    sy_over_sx: Vec<C64>,
+    sx_over_sy: Vec<C64>,
+    sx_sy: Vec<C64>,
+    sig_loss_design: Vec<C64>,
+}
+
+/// Precomputed structured Q4 grid mapping, CSC pattern, and per-frequency plans for [`RfTopOptProblem`].
 struct RfGridPlan {
     nx_total: usize,
     ny_total: usize,
@@ -1327,10 +1534,19 @@ struct RfGridPlan {
     ix_m1: usize,
     p2_slice: usize,
     p2_is_y: bool,
+    sym_csc: SymbolicSparseColMat<usize>,
+    design_csc_map: Vec<[usize; 16]>,
+    freq_plans: Vec<RfFreqPlan>,
+    sym_lu: Option<Arc<SymbolicLu<usize>>>,
 }
 
 impl RfGridPlan {
+    #[cfg(test)]
     fn build(prob: &RfTopOptProblem) -> Result<Self, String> {
+        Self::build_with_freqs(prob, false)
+    }
+
+    fn build_base(prob: &RfTopOptProblem) -> Result<Self, String> {
         prob.validate()?;
         let dx = prob.length / prob.nx_phys as f64;
         let dy = prob.width / prob.ny_phys as f64;
@@ -1343,7 +1559,9 @@ impl RfGridPlan {
         let ix_p1 = prob.pml_x_cells + prob.port1_offset_cells;
         let ix_m1 = ix_p1 - 2;
         let (p2_slice, p2_is_y) = match prob.port2_placement {
-            RfPort2Placement::RightWall => (prob.pml_x_cells + prob.nx_phys - prob.port2_offset_cells, false),
+            RfPort2Placement::RightWall => {
+                (prob.pml_x_cells + prob.nx_phys - prob.port2_offset_cells, false)
+            }
             RfPort2Placement::TopWall { port2_offset_cells } => {
                 (prob.pml_y_cells + prob.ny_phys - port2_offset_cells, true)
             }
@@ -1399,6 +1617,16 @@ impl RfGridPlan {
                 dirichlet_mask[ix * nny + ny_total] = true;
             }
         }
+
+        let (sym_csc, design_csc_map) = build_q4_csc_pattern(
+            nx_total,
+            ny_total,
+            nny,
+            ndof,
+            &dirichlet_mask,
+            &design_elems,
+        )?;
+
         Ok(Self {
             nx_total,
             ny_total,
@@ -1415,7 +1643,34 @@ impl RfGridPlan {
             ix_m1,
             p2_slice,
             p2_is_y,
+            sym_csc,
+            design_csc_map,
+            freq_plans: Vec::new(),
+            sym_lu: None,
         })
+    }
+
+    fn build_with_freqs(prob: &RfTopOptProblem, build_sym_lu: bool) -> Result<Self, String> {
+        let mut plan = Self::build_base(prob)?;
+        let use_par = prob.frequencies.len() > 1 && rayon::current_thread_index().is_none();
+        let freq_plans = if use_par {
+            prob.frequencies
+                .par_iter()
+                .map(|spec| plan.build_freq_plan(prob, spec.freq_hz))
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            prob.frequencies
+                .iter()
+                .map(|spec| plan.build_freq_plan(prob, spec.freq_hz))
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        plan.freq_plans = freq_plans;
+        if build_sym_lu {
+            let sym = SymbolicLu::try_new(plan.sym_csc.as_ref())
+                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            plan.sym_lu = Some(Arc::new(sym));
+        }
+        Ok(plan)
     }
 
     fn background_props(&self, prob: &RfTopOptProblem, xc: f64, yc: f64) -> (f64, f64, f64) {
@@ -1430,55 +1685,32 @@ impl RfGridPlan {
         (eps_r, mu_r, sigma_e)
     }
 
-    fn assemble_frequency(
-        &self,
-        prob: &RfTopOptProblem,
-        rho_bar: &[f64],
-        freq_hz: f64,
-    ) -> Result<RfFrequencySystem, String> {
-        if rho_bar.len() != self.design_elems.len() {
-            return Err(format!(
-                "rho_bar length {} != design_elems length {}",
-                rho_bar.len(),
-                self.design_elems.len()
-            ));
-        }
+    fn build_freq_plan(&self, prob: &RfTopOptProblem, freq_hz: f64) -> Result<RfFreqPlan, String> {
         let omega = 2.0 * PI * freq_hz;
         let k0 = omega / C0;
-        let law = MaterialLaw::ComplexDielectric {
-            eps_void: prob.eps_void,
-            eps_solid: prob.eps_solid,
-            loss_imag: prob.loss_imag,
-        };
-
         let pml_x_len = prob.pml_x_cells as f64 * self.dx;
         let pml_y_len = prob.pml_y_cells as f64 * self.dy;
 
-        let mut eps_re_grid = vec![1.0_f64; self.nx_total * self.ny_total];
-        let mut design_elem_data = Vec::with_capacity(self.design_elems.len());
-        let mut trips = Vec::with_capacity(self.nx_total * self.ny_total * 16);
-
-        // Keep fast dense stencil entries near ix_p1 for exact discrete TF/SF assembly
-        let mut p1_mat_entries: Vec<(usize, usize, C64)> = Vec::new();
-        let tfsf_ix_lo = self.ix_p1 - 1;
-        let tfsf_ix_hi = self.ix_p1;
-
-        for ix in 0..self.nx_total {
-            let xc = (ix as f64 - prob.pml_x_cells as f64 + 0.5) * self.dx;
-            let sx = upml_stretch(
-                xc,
-                0.0,
-                prob.length,
-                pml_x_len,
-                pml_x_len,
-                self.dx,
-                prob.pml_order,
-                prob.pml_kappa,
-                k0,
-            );
-            for iy in 0..self.ny_total {
-                let yc = (iy as f64 - prob.pml_y_cells as f64 + 0.5) * self.dy;
-                let sy = if prob.pml_y_cells > 0 {
+        let sx_all: Vec<C64> = (0..self.nx_total)
+            .map(|ix| {
+                let xc = (ix as f64 - prob.pml_x_cells as f64 + 0.5) * self.dx;
+                upml_stretch(
+                    xc,
+                    0.0,
+                    prob.length,
+                    pml_x_len,
+                    pml_x_len,
+                    self.dx,
+                    prob.pml_order,
+                    prob.pml_kappa,
+                    k0,
+                )
+            })
+            .collect();
+        let sy_all: Vec<C64> = (0..self.ny_total)
+            .map(|iy| {
+                if prob.pml_y_cells > 0 {
+                    let yc = (iy as f64 - prob.pml_y_cells as f64 + 0.5) * self.dy;
                     upml_stretch(
                         yc,
                         0.0,
@@ -1492,23 +1724,53 @@ impl RfGridPlan {
                     )
                 } else {
                     C64::new(1.0, 0.0)
-                };
+                }
+            })
+            .collect();
 
+        let nnz = self.sym_csc.row_idx().len();
+        let mut bg_vals = vec![C64::new(0.0, 0.0); nnz];
+        for d in 0..self.ndof {
+            if self.dirichlet_mask[d] {
+                let slot = csc_slot(self.sym_csc.as_ref(), d, d)
+                    .ok_or_else(|| "missing RF Dirichlet diagonal CSC slot".to_string())?;
+                bg_vals[slot] = C64::new(1.0, 0.0);
+            }
+        }
+
+        let mut eps_re_grid = vec![1.0_f64; self.nx_total * self.ny_total];
+        let n_design = self.design_elems.len();
+        let mut sy_over_sx = vec![C64::new(0.0, 0.0); n_design];
+        let mut sx_over_sy = vec![C64::new(0.0, 0.0); n_design];
+        let mut sx_sy = vec![C64::new(0.0, 0.0); n_design];
+        let mut sig_loss_design = vec![C64::new(0.0, 0.0); n_design];
+
+        let mut p1_mat_entries: Vec<(usize, usize, C64)> = Vec::new();
+        let tfsf_ix_lo = self.ix_p1 - 1;
+        let tfsf_ix_hi = self.ix_p1;
+
+        for ix in 0..self.nx_total {
+            let xc = (ix as f64 - prob.pml_x_cells as f64 + 0.5) * self.dx;
+            let sx = sx_all[ix];
+            for iy in 0..self.ny_total {
+                let yc = (iy as f64 - prob.pml_y_cells as f64 + 0.5) * self.dy;
+                let sy = sy_all[iy];
                 let (eps_bg, mu_bg, sig_bg) = self.background_props(prob, xc, yc);
-                let (eps_eff, d_eps, mu_r, d_idx) =
-                    if let Some(id) = self.design_id_grid[ix * self.ny_total + iy] {
-                        let (er, der) = law.eval_complex(rho_bar[id]);
-                        let eff = er - C64::new(0.0, sig_bg / (omega * EPS0));
-                        (eff, der, prob.mu_r_design, Some(id))
-                    } else {
-                        let eff = C64::new(eps_bg, -sig_bg / (omega * EPS0));
-                        (eff, C64::new(0.0, 0.0), mu_bg, None)
-                    };
+
+                if let Some(id) = self.design_id_grid[ix * self.ny_total + iy] {
+                    sy_over_sx[id] = sy / sx;
+                    sx_over_sy[id] = sx / sy;
+                    sx_sy[id] = sx * sy;
+                    sig_loss_design[id] = C64::new(0.0, -sig_bg / (omega * EPS0));
+                    continue;
+                }
+
+                let eps_eff = C64::new(eps_bg, -sig_bg / (omega * EPS0));
                 eps_re_grid[ix * self.ny_total + iy] = eps_eff.re;
 
                 let (ax, ay, mc) = match prob.polarization {
                     Polarization::TeEz => {
-                        let inv_mu = C64::new(1.0 / mu_r, 0.0);
+                        let inv_mu = C64::new(1.0 / mu_bg, 0.0);
                         (
                             inv_mu * (sy / sx),
                             inv_mu * (sx / sy),
@@ -1520,30 +1782,29 @@ impl RfGridPlan {
                         (
                             inv_eps * (sy / sx),
                             inv_eps * (sx / sy),
-                            -C64::new(mu_r * k0 * k0, 0.0) * sx * sy,
+                            -C64::new(mu_bg * k0 * k0, 0.0) * sx * sy,
                         )
                     }
                 };
                 let nodes = quad_nodes(ix, iy, self.nny);
                 let record_tfsf = ix >= tfsf_ix_lo && ix <= tfsf_ix_hi;
                 for r in 0..4 {
+                    let row = nodes[r];
+                    let row_dir = self.dirichlet_mask[row];
                     for c in 0..4 {
-                        let val = ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
-                        trips.push((nodes[r], nodes[c], val));
+                        let col = nodes[c];
+                        let val =
+                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                         if record_tfsf {
-                            p1_mat_entries.push((nodes[r], nodes[c], val));
+                            p1_mat_entries.push((row, col, val));
+                        }
+                        if !row_dir
+                            && !self.dirichlet_mask[col]
+                            && let Some(slot) = csc_slot(self.sym_csc.as_ref(), row, col)
+                        {
+                            bg_vals[slot] += val;
                         }
                     }
-                }
-                if let Some(id) = d_idx {
-                    design_elem_data.push(RfDesignElem {
-                        nodes,
-                        sx,
-                        sy,
-                        eps_eff,
-                        d_eps,
-                        d_idx: id,
-                    });
                 }
             }
         }
@@ -1620,7 +1881,8 @@ impl RfGridPlan {
 
         // Discrete TF/SF RHS
         let mut rhs = vec![C64::new(0.0, 0.0); self.ndof];
-        let lookup = |r: usize, c: usize| lookup_triplet_sum(&p1_mat_entries, r, c);
+        let p1_sorted = build_tfsf_lookup_map(p1_mat_entries);
+        let lookup = |r: usize, c: usize| lookup_sorted_entry(&p1_sorted, r, c);
         assemble_tfsf_rhs_x(
             self.nny,
             self.ny_total,
@@ -1632,8 +1894,11 @@ impl RfGridPlan {
             &lookup,
             &mut rhs,
         );
-
-        apply_homogeneous_dirichlet_triplets(self.ndof, &self.dirichlet_mask, &mut trips, &mut rhs);
+        for d in 0..self.ndof {
+            if self.dirichlet_mask[d] {
+                rhs[d] = C64::new(0.0, 0.0);
+            }
+        }
 
         let x_p1 = (self.ix_p1 as f64 - prob.pml_x_cells as f64) * self.dx;
         let x_m1_a = (self.ix_m1 as f64 - prob.pml_x_cells as f64 - 1.0) * self.dx;
@@ -1651,7 +1916,7 @@ impl RfGridPlan {
             true,
             1.0,
         );
-        let g_pow = if !self.p2_is_y && prob.mode_out == prob.mode_in {
+        let g_pow = if (beta_in - beta_out).norm() <= 1e-12 * beta_in.norm().max(1.0) {
             1.0
         } else if beta_in.re > 0.0 && beta_out.re > 0.0 {
             (beta_out.re / beta_in.re).sqrt()
@@ -1673,88 +1938,129 @@ impl RfGridPlan {
             g_pow,
         );
 
-        Ok(RfFrequencySystem {
+        Ok(RfFreqPlan {
             k0,
-            pol: prob.polarization,
-            trips,
+            bg_vals,
             rhs,
             v11,
             v21,
-            design_elem_data,
+            sy_over_sx,
+            sx_over_sy,
+            sx_sy,
+            sig_loss_design,
         })
     }
-}
 
-struct RfDesignElem {
-    nodes: [usize; 4],
-    sx: C64,
-    sy: C64,
-    eps_eff: C64,
-    d_eps: C64,
-    d_idx: usize,
-}
+    fn assemble_design_csc(
+        &self,
+        prob: &RfTopOptProblem,
+        fp: &RfFreqPlan,
+        rho_bar: &[f64],
+    ) -> Result<Vec<C64>, String> {
+        if rho_bar.len() != self.design_elems.len() {
+            return Err(format!(
+                "rho_bar length {} != design_elems length {}",
+                rho_bar.len(),
+                self.design_elems.len()
+            ));
+        }
+        let law = MaterialLaw::ComplexDielectric {
+            eps_void: prob.eps_void,
+            eps_solid: prob.eps_solid,
+            loss_imag: prob.loss_imag,
+        };
+        let k0_sq = fp.k0 * fp.k0;
+        let mut vals = fp.bg_vals.clone();
+        for (k, &rho) in rho_bar.iter().enumerate() {
+            let (er, _) = law.eval_complex(rho);
+            let eps_eff = er + fp.sig_loss_design[k];
+            let (ax, ay, mc) = match prob.polarization {
+                Polarization::TeEz => {
+                    let inv_mu = C64::new(1.0 / prob.mu_r_design, 0.0);
+                    (
+                        inv_mu * fp.sy_over_sx[k],
+                        inv_mu * fp.sx_over_sy[k],
+                        -eps_eff * k0_sq * fp.sx_sy[k],
+                    )
+                }
+                Polarization::TmHz => {
+                    let inv_eps = C64::new(1.0, 0.0) / eps_eff;
+                    (
+                        inv_eps * fp.sy_over_sx[k],
+                        inv_eps * fp.sx_over_sy[k],
+                        -C64::new(prob.mu_r_design * k0_sq, 0.0) * fp.sx_sy[k],
+                    )
+                }
+            };
+            let slots = &self.design_csc_map[k];
+            for r in 0..4 {
+                for c in 0..4 {
+                    let slot = slots[r * 4 + c];
+                    if slot != usize::MAX {
+                        vals[slot] +=
+                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                    }
+                }
+            }
+        }
+        Ok(vals)
+    }
 
-struct RfFrequencySystem {
-    k0: f64,
-    pol: Polarization,
-    trips: Vec<(usize, usize, C64)>,
-    rhs: Vec<C64>,
-    v11: Vec<C64>,
-    v21: Vec<C64>,
-    design_elem_data: Vec<RfDesignElem>,
-}
-
-impl RfFrequencySystem {
     fn accumulate_grad(
         &self,
-        q4: &Q4RefMatrices,
+        prob: &RfTopOptProblem,
+        fp: &RfFreqPlan,
+        rho_bar: &[f64],
         u: &[C64],
         lam: &[C64],
-        scale: f64,
+        c_scale: C64,
         grad_out: &mut [f64],
     ) {
-        let k0_sq = self.k0 * self.k0;
-        for ed in &self.design_elem_data {
-            let ue = [
-                u[ed.nodes[0]],
-                u[ed.nodes[1]],
-                u[ed.nodes[2]],
-                u[ed.nodes[3]],
-            ];
+        let law = MaterialLaw::ComplexDielectric {
+            eps_void: prob.eps_void,
+            eps_solid: prob.eps_solid,
+            loss_imag: prob.loss_imag,
+        };
+        let k0_sq = fp.k0 * fp.k0;
+        for (k, &(ix, iy)) in self.design_elems.iter().enumerate() {
+            let (er, d_eps) = law.eval_complex(rho_bar[k]);
+            let nodes = quad_nodes(ix, iy, self.nny);
+            let ue = [u[nodes[0]], u[nodes[1]], u[nodes[2]], u[nodes[3]]];
             let le = [
-                lam[ed.nodes[0]],
-                lam[ed.nodes[1]],
-                lam[ed.nodes[2]],
-                lam[ed.nodes[3]],
+                c_scale * lam[nodes[0]],
+                c_scale * lam[nodes[1]],
+                c_scale * lam[nodes[2]],
+                c_scale * lam[nodes[3]],
             ];
             let mut dau = [C64::new(0.0, 0.0); 4];
-            match self.pol {
+            match prob.polarization {
                 Polarization::TeEz => {
-                    let c_m = -ed.d_eps * k0_sq * ed.sx * ed.sy;
+                    let c_m = -d_eps * k0_sq * fp.sx_sy[k];
                     for r in 0..4 {
                         let mut s = C64::new(0.0, 0.0);
                         for c in 0..4 {
-                            s += C64::new(q4.m[r][c], 0.0) * ue[c];
+                            s += C64::new(self.q4.m[r][c], 0.0) * ue[c];
                         }
                         dau[r] = c_m * s;
                     }
                 }
                 Polarization::TmHz => {
-                    let d_inv = -ed.d_eps / (ed.eps_eff * ed.eps_eff);
-                    let ax = d_inv * (ed.sy / ed.sx);
-                    let ay = d_inv * (ed.sx / ed.sy);
+                    let eps_eff = er + fp.sig_loss_design[k];
+                    let d_inv = -d_eps / (eps_eff * eps_eff);
+                    let ax = d_inv * fp.sy_over_sx[k];
+                    let ay = d_inv * fp.sx_over_sy[k];
                     for r in 0..4 {
                         let mut sx_u = C64::new(0.0, 0.0);
                         let mut sy_u = C64::new(0.0, 0.0);
                         for c in 0..4 {
-                            sx_u += C64::new(q4.kx[r][c], 0.0) * ue[c];
-                            sy_u += C64::new(q4.ky[r][c], 0.0) * ue[c];
+                            sx_u += C64::new(self.q4.kx[r][c], 0.0) * ue[c];
+                            sy_u += C64::new(self.q4.ky[r][c], 0.0) * ue[c];
                         }
                         dau[r] = ax * sx_u + ay * sy_u;
                     }
                 }
             }
-            grad_out[ed.d_idx] += scale * wirtinger_elem_sensitivity(&le, &dau, 0.0);
+            grad_out[k] += wirtinger_elem_sensitivity(&le, &dau, 0.0);
         }
     }
 }
@@ -1795,38 +2101,42 @@ pub fn eval_rf_single_frequency(
     need_grads: bool,
     cache: &mut SparseComplexCache,
 ) -> Result<RfSingleFreqEval, String> {
-    let plan = RfGridPlan::build(prob)?;
-    let sys = plan.assemble_frequency(prob, rho_bar, freq_hz)?;
+    let plan = RfGridPlan::build_base(prob)?;
+    let fp = plan.build_freq_plan(prob, freq_hz)?;
+    let vals = plan.assemble_design_csc(prob, &fp, rho_bar)?;
     let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
+    let lu = cache.factor_csc(plan.ndof, epoch, plan.sym_csc.as_ref(), &vals)?;
+    let u = solve_lu_col(
+        &lu,
+        &fp.rhs,
+        false,
+        "non-finite complex forward solution (singular wave matrix?)",
+    )?;
 
-    let (u, lams) = if need_grads {
-        let mut r11 = vec![C64::new(0.0, 0.0); plan.ndof];
-        let mut r21 = vec![C64::new(0.0, 0.0); plan.ndof];
-        // Pre-solve forward first to get S11 and S21? Note S11* and S21* only scale the RHS!
-        // Solving A^T lambda_v11 = v11 and A^T lambda_v21 = v21 ONCE allows linear scaling by S11* and S21*!
-        for i in 0..plan.ndof {
-            if !plan.dirichlet_mask[i] {
-                r11[i] = sys.v11[i];
-                r21[i] = sys.v21[i];
-            }
-        }
-        cache.solve_forward_and_adjoint(plan.ndof, epoch, &sys.trips, &sys.rhs, &[&r11, &r21])?
-    } else {
-        cache.solve_forward_and_adjoint(plan.ndof, epoch, &sys.trips, &sys.rhs, &[])?
-    };
-
-    let s11 = dot_u_c64(&sys.v11, &u);
-    let s21 = dot_u_c64(&sys.v21, &u);
+    let s11 = dot_u_c64(&fp.v11, &u);
+    let s21 = dot_u_c64(&fp.v21, &u);
     let s11_sq = s11.norm_sqr();
     let s21_sq = s21.norm_sqr();
     let mut g11 = vec![0.0; plan.design_elems.len()];
     let mut g21 = vec![0.0; plan.design_elems.len()];
 
     if need_grads {
-        let lam11: Vec<C64> = lams[0].iter().map(|&v| s11.conj() * v).collect();
-        let lam21: Vec<C64> = lams[1].iter().map(|&v| s21.conj() * v).collect();
-        sys.accumulate_grad(&plan.q4, &u, &lam11, 1.0, &mut g11);
-        sys.accumulate_grad(&plan.q4, &u, &lam21, 1.0, &mut g21);
+        let mut r11 = vec![C64::new(0.0, 0.0); plan.ndof];
+        let mut r21 = vec![C64::new(0.0, 0.0); plan.ndof];
+        for i in 0..plan.ndof {
+            if !plan.dirichlet_mask[i] {
+                r11[i] = fp.v11[i];
+                r21[i] = fp.v21[i];
+            }
+        }
+        let lams = solve_lu_multi_cols(
+            &lu,
+            &[&r11, &r21],
+            true,
+            "non-finite complex adjoint solution",
+        )?;
+        plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[0], s11.conj(), &mut g11);
+        plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[1], s21.conj(), &mut g21);
     }
 
     Ok(RfSingleFreqEval {
@@ -1903,71 +2213,115 @@ fn rf_loss_and_adj_weights(s11: C64, s21: C64, target: RfFreqTarget) -> (f64, C6
     }
 }
 
+struct RfCachedFreq {
+    lu: Lu<usize, C64>,
+    u: Vec<C64>,
+    c11: C64,
+    c21: C64,
+}
+
+struct RfPrimalCache {
+    rho_bar: Vec<f64>,
+    loss_imag: f64,
+    freqs: Vec<RfCachedFreq>,
+    objective: f64,
+    samples: Vec<RfFreqSample>,
+    mid_field: Vec<C64>,
+}
+
+fn solve_rf_single_adjoint(
+    prob: &RfTopOptProblem,
+    plan: &RfGridPlan,
+    fp: &RfFreqPlan,
+    lu: &Lu<usize, C64>,
+    u: &[C64],
+    rho_bar: &[f64],
+    c11: C64,
+    c21: C64,
+) -> Result<Vec<f64>, String> {
+    let mut gf = vec![0.0; plan.design_elems.len()];
+    if c11 == C64::new(0.0, 0.0) && c21 == C64::new(0.0, 0.0) {
+        return Ok(gf);
+    }
+    let mut adj_rhs = vec![C64::new(0.0, 0.0); plan.ndof];
+    for i in 0..plan.ndof {
+        if !plan.dirichlet_mask[i] {
+            adj_rhs[i] = c11 * fp.v11[i] + c21 * fp.v21[i];
+        }
+    }
+    let lam = solve_lu_col(lu, &adj_rhs, true, "non-finite complex adjoint solution")?;
+    plan.accumulate_grad(prob, fp, rho_bar, u, &lam, C64::new(1.0, 0.0), &mut gf);
+    Ok(gf)
+}
+
 fn eval_rf_with_plan(
     prob: &RfTopOptProblem,
     plan: &RfGridPlan,
     rho_bar: &[f64],
     need_grads: bool,
-    cache: &mut SparseComplexCache,
+    sym_lu: &Arc<SymbolicLu<usize>>,
+    primal_cache: Option<&mut Option<RfPrimalCache>>,
 ) -> Result<RfObjectiveEval, String> {
-    let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
     let nf = prob.frequencies.len();
-    let mut losses = Vec::with_capacity(nf);
-    let mut samples = Vec::with_capacity(nf);
-    let mut per_freq_grads = if need_grads {
-        Vec::with_capacity(nf)
-    } else {
-        Vec::new()
-    };
-    let mut mid_field = Vec::new();
     let mid_idx = nf / 2;
+    let use_par = nf > 1 && rayon::current_thread_index().is_none();
 
-    for (k, spec) in prob.frequencies.iter().enumerate() {
-        let sys = plan.assemble_frequency(prob, rho_bar, spec.freq_hz)?;
-        // Factor + solve forward u first; if need_grads we can reuse the LU or solve in one call!
-        // Note: c11, c21 depend on s11*, s21*, which are linear combinations of u.
-        // To avoid factoring twice, solve A^T lambda_v11 and lambda_v21 in the same factor call if needed,
-        // OR only solve the active port vectors!
-        let has_11 = !matches!(
-            spec.target,
-            RfFreqTarget::MaximizeTransmission { .. }
-                | RfFreqTarget::MinimizeTransmission { .. }
-                | RfFreqTarget::MatchTransmissionPower { .. }
-        );
-        let has_21 = !matches!(
-            spec.target,
-            RfFreqTarget::MinimizeReflection { .. } | RfFreqTarget::MaximizeReflection { .. }
-        );
-        let mut adj_cols: Vec<Vec<C64>> = Vec::new();
-        if need_grads && has_11 {
-            let mut r = vec![C64::new(0.0, 0.0); plan.ndof];
-            for i in 0..plan.ndof {
-                if !plan.dirichlet_mask[i] {
-                    r[i] = sys.v11[i];
-                }
-            }
-            adj_cols.push(r);
+    if let Some(Some(pc)) = primal_cache.as_deref()
+        && pc.rho_bar == rho_bar
+        && pc.loss_imag == prob.loss_imag
+    {
+        if !need_grads {
+            return Ok(RfObjectiveEval {
+                objective: pc.objective,
+                grad_rho_bar: vec![0.0; plan.design_elems.len()],
+                samples: pc.samples.clone(),
+                mid_field: pc.mid_field.clone(),
+            });
         }
-        if need_grads && has_21 {
-            let mut r = vec![C64::new(0.0, 0.0); plan.ndof];
-            for i in 0..plan.ndof {
-                if !plan.dirichlet_mask[i] {
-                    r[i] = sys.v21[i];
-                }
-            }
-            adj_cols.push(r);
-        }
-        let adj_refs: Vec<&[C64]> = adj_cols.iter().map(|v| v.as_slice()).collect();
-        let (u, lams) =
-            cache.solve_forward_and_adjoint(plan.ndof, epoch, &sys.trips, &sys.rhs, &adj_refs)?;
+        let losses: Vec<f64> = pc.samples.iter().map(|s| s.loss).collect();
+        let (objective, agg_w) = aggregate_losses(&losses, prob.aggregation)?;
+        let per_freq_grads = if use_par {
+            plan.freq_plans
+                .par_iter()
+                .zip(&pc.freqs)
+                .map(|(fp, cf)| {
+                    solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            plan.freq_plans
+                .iter()
+                .zip(&pc.freqs)
+                .map(|(fp, cf)| {
+                    solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        let grad_rho_bar = aggregate_freq_grads(plan.design_elems.len(), &per_freq_grads, &agg_w);
+        return Ok(RfObjectiveEval {
+            objective,
+            grad_rho_bar,
+            samples: pc.samples.clone(),
+            mid_field: pc.mid_field.clone(),
+        });
+    }
 
-        let s11 = dot_u_c64(&sys.v11, &u);
-        let s21 = dot_u_c64(&sys.v21, &u);
+    let keep_cache = primal_cache.is_some();
+    let eval_one = |k: usize, fp: &RfFreqPlan, spec: &RfFreqSpec| -> Result<(RfFreqSample, Vec<f64>, Option<Vec<C64>>, Option<RfCachedFreq>), String> {
+        let vals = plan.assemble_design_csc(prob, fp, rho_bar)?;
+        let lu = factor_csc_with_sym(plan.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
+        let u = solve_lu_col(
+            &lu,
+            &fp.rhs,
+            false,
+            "non-finite complex forward solution (singular wave matrix?)",
+        )?;
+        let s11 = dot_u_c64(&fp.v11, &u);
+        let s21 = dot_u_c64(&fp.v21, &u);
         let s11_sq = s11.norm_sqr();
         let s21_sq = s21.norm_sqr();
         let (loss, c11, c21) = rf_loss_and_adj_weights(s11, s21, spec.target);
-        losses.push(loss);
-        samples.push(RfFreqSample {
+        let sample = RfFreqSample {
             freq_hz: spec.freq_hz,
             s11,
             s21,
@@ -1976,27 +2330,73 @@ fn eval_rf_with_plan(
             s11_db: 10.0 * s11_sq.max(1e-300).log10(),
             s21_db: 10.0 * s21_sq.max(1e-300).log10(),
             loss,
-        });
-        if k == mid_idx {
-            mid_field = u.clone();
-        }
+        };
+        let gf = if need_grads {
+            solve_rf_single_adjoint(prob, plan, fp, &lu, &u, rho_bar, c11, c21)?
+        } else {
+            Vec::new()
+        };
+        let field_opt = if !keep_cache && k == mid_idx {
+            Some(u.clone())
+        } else {
+            None
+        };
+        let cached = if keep_cache {
+            Some(RfCachedFreq {
+                lu,
+                u,
+                c11,
+                c21,
+            })
+        } else {
+            None
+        };
+        Ok((sample, gf, field_opt, cached))
+    };
+
+    let items = if use_par {
+        plan.freq_plans
+            .par_iter()
+            .zip(&prob.frequencies)
+            .enumerate()
+            .map(|(k, (fp, spec))| eval_one(k, fp, spec))
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        plan.freq_plans
+            .iter()
+            .zip(&prob.frequencies)
+            .enumerate()
+            .map(|(k, (fp, spec))| eval_one(k, fp, spec))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+
+    let mut losses = Vec::with_capacity(nf);
+    let mut samples = Vec::with_capacity(nf);
+    let mut per_freq_grads = if need_grads {
+        Vec::with_capacity(nf)
+    } else {
+        Vec::new()
+    };
+    let mut mid_field = Vec::new();
+    let mut cached_freqs = if keep_cache {
+        Vec::with_capacity(nf)
+    } else {
+        Vec::new()
+    };
+
+    for (k, (sample, gf, field_opt, cached_opt)) in items.into_iter().enumerate() {
+        losses.push(sample.loss);
+        samples.push(sample);
         if need_grads {
-            let mut lam_comb = vec![C64::new(0.0, 0.0); plan.ndof];
-            let mut col_idx = 0usize;
-            if has_11 {
-                for i in 0..plan.ndof {
-                    lam_comb[i] += c11 * lams[col_idx][i];
-                }
-                col_idx += 1;
-            }
-            if has_21 {
-                for i in 0..plan.ndof {
-                    lam_comb[i] += c21 * lams[col_idx][i];
-                }
-            }
-            let mut gf = vec![0.0; plan.design_elems.len()];
-            sys.accumulate_grad(&plan.q4, &u, &lam_comb, 1.0, &mut gf);
             per_freq_grads.push(gf);
+        }
+        if let Some(cf) = cached_opt {
+            if k == mid_idx {
+                mid_field = cf.u.clone();
+            }
+            cached_freqs.push(cf);
+        } else if let Some(f) = field_opt {
+            mid_field = f;
         }
     }
 
@@ -2006,6 +2406,17 @@ fn eval_rf_with_plan(
     } else {
         vec![0.0; plan.design_elems.len()]
     };
+
+    if let Some(pc_slot) = primal_cache {
+        *pc_slot = Some(RfPrimalCache {
+            rho_bar: rho_bar.to_vec(),
+            loss_imag: prob.loss_imag,
+            freqs: cached_freqs,
+            objective,
+            samples: samples.clone(),
+            mid_field: mid_field.clone(),
+        });
+    }
 
     Ok(RfObjectiveEval {
         objective,
@@ -2022,8 +2433,10 @@ pub fn eval_rf_objective(
     need_grads: bool,
     cache: &mut SparseComplexCache,
 ) -> Result<RfObjectiveEval, String> {
-    let plan = RfGridPlan::build(prob)?;
-    eval_rf_with_plan(prob, &plan, rho_bar, need_grads, cache)
+    let plan = RfGridPlan::build_with_freqs(prob, false)?;
+    let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
+    let sym_lu = cache.get_or_build_sym_lu(plan.ndof, epoch, plan.sym_csc.as_ref())?;
+    eval_rf_with_plan(prob, &plan, rho_bar, need_grads, &sym_lu, None)
 }
 
 /// Output of [`solve_rf_topopt`].
@@ -2037,6 +2450,7 @@ pub struct RfTopOptResult {
     pub objective: f64,
     pub objective_history: Vec<f64>,
     pub volume_fraction: f64,
+    pub initial_samples: Vec<RfFreqSample>,
     pub samples: Vec<RfFreqSample>,
     pub field: Vec<C64>,
     pub nx_total: usize,
@@ -2063,7 +2477,12 @@ fn rf_iter_loss_imag(base_loss_imag: f64, iter: usize, max_iter: usize) -> f64 {
 
 /// Runs density-filtered, Heaviside-projected MMA/GCMMA optimization on [`RfTopOptProblem`].
 pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String> {
-    let plan = RfGridPlan::build(prob)?;
+    let plan = RfGridPlan::build_with_freqs(prob, true)?;
+    let sym_lu = plan
+        .sym_lu
+        .as_ref()
+        .expect("RfGridPlan::build_with_freqs(true) populates sym_lu")
+        .clone();
     let filter = build_q4_design_filter(
         prob.opt.filter,
         plan.nnx,
@@ -2086,7 +2505,8 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
     } else {
         Vec::new()
     };
-    let mut cache = SparseComplexCache::new();
+    let mut primal_cache: Option<RfPrimalCache> = None;
+    let mut initial_samples: Option<Vec<RfFreqSample>> = None;
     let mut iter_prob = prob.clone();
     let max_iter = prob.opt.max_iter;
     let base_loss = prob.loss_imag;
@@ -2103,13 +2523,30 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         |iter| rf_iter_loss_imag(base_loss, iter, max_iter) == 0.0,
         |iter, rb, need_grad| {
             iter_prob.loss_imag = rf_iter_loss_imag(base_loss, iter, max_iter);
-            let ev = eval_rf_with_plan(&iter_prob, &plan, rb, need_grad, &mut cache)?;
+            let ev = eval_rf_with_plan(
+                &iter_prob,
+                &plan,
+                rb,
+                need_grad,
+                &sym_lu,
+                Some(&mut primal_cache),
+            )?;
+            if iter == 0 && initial_samples.is_none() {
+                initial_samples = Some(ev.samples.clone());
+            }
             Ok((ev.objective, ev.grad_rho_bar))
         },
     )?;
     let mut lossless_prob = prob.clone();
     lossless_prob.loss_imag = 0.0;
-    let final_eval = eval_rf_with_plan(&lossless_prob, &plan, &rho_bar, false, &mut cache)?;
+    let final_eval = eval_rf_with_plan(
+        &lossless_prob,
+        &plan,
+        &rho_bar,
+        false,
+        &sym_lu,
+        Some(&mut primal_cache),
+    )?;
     if let Some(last) = history.last_mut() {
         *last = final_eval.objective;
     }
@@ -2133,6 +2570,7 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         objective: final_eval.objective,
         objective_history: history,
         volume_fraction,
+        initial_samples: initial_samples.unwrap_or_default(),
         samples: final_eval.samples,
         field: final_eval.mid_field,
         nx_total: plan.nx_total,
@@ -2416,6 +2854,17 @@ fn point_in_boxes(xc: f64, yc: f64, boxes: &[[f64; 4]]) -> bool {
         .any(|b| xc >= b[0] && xc <= b[1] && yc >= b[2] && yc <= b[3])
 }
 
+struct AcousticFreqPlan {
+    freq_hz: f64,
+    omega: f64,
+    bg_vals: Vec<C64>,
+    rhs: Vec<C64>,
+    duct_vecs: Option<(Vec<C64>, Vec<C64>)>,
+    sy_over_sx: Vec<C64>,
+    sx_over_sy: Vec<C64>,
+    sx_sy: Vec<C64>,
+}
+
 struct AcousticGridPlan {
     nx_total: usize,
     ny_total: usize,
@@ -2432,10 +2881,32 @@ struct AcousticGridPlan {
     zone_elems: Vec<(usize, usize)>,
     zone_area: f64,
     dirichlet_mask: Vec<bool>,
+    sym_csc: SymbolicSparseColMat<usize>,
+    design_csc_map: Vec<[usize; 16]>,
+    freq_plans: Vec<AcousticFreqPlan>,
+    sym_lu: Option<Arc<SymbolicLu<usize>>>,
+}
+
+struct AcousticCachedFreq {
+    lu: Lu<usize, C64>,
+    p: Vec<C64>,
+}
+
+struct AcousticPrimalCache {
+    rho_bar: Vec<f64>,
+    freqs: Vec<AcousticCachedFreq>,
+    objective: f64,
+    samples: Vec<AcousticFreqSample>,
+    mid_field: Vec<C64>,
 }
 
 impl AcousticGridPlan {
+    #[cfg(test)]
     fn build(prob: &AcousticTopOptProblem) -> Result<Self, String> {
+        Self::build_with_freqs(prob, false)
+    }
+
+    fn build_base(prob: &AcousticTopOptProblem) -> Result<Self, String> {
         prob.validate()?;
         let dx = prob.length / prob.nx_phys as f64;
         let dy = prob.height / prob.ny_phys as f64;
@@ -2480,13 +2951,13 @@ impl AcousticGridPlan {
                 if point_in_boxes(xc, yc, &prob.design_boxes)
                     && !point_in_boxes(xc, yc, &prob.passive_air_boxes)
                 {
-                    if let Some((_ix_m1, ix_p1, ix_p2)) = duct_ports {
-                        if ix <= ix_p1 || ix >= ix_p2 - 1 {
-                            return Err(
-                                "AcousticTopOptProblem design region must lie strictly between duct ports"
-                                    .into(),
-                            );
-                        }
+                    if let Some((_ix_m1, ix_p1, ix_p2)) = duct_ports
+                        && (ix <= ix_p1 || ix >= ix_p2 - 1)
+                    {
+                        return Err(
+                            "AcousticTopOptProblem design region must lie strictly between duct ports"
+                                .into(),
+                        );
                     }
                     if let Some((sx, sy)) = src_cell
                         && ix == sx
@@ -2534,6 +3005,16 @@ impl AcousticGridPlan {
                 dirichlet_mask[ix * nny + ny_total] = true;
             }
         }
+
+        let (sym_csc, design_csc_map) = build_q4_csc_pattern(
+            nx_total,
+            ny_total,
+            nny,
+            ndof,
+            &dirichlet_mask,
+            &design_elems,
+        )?;
+
         Ok(Self {
             nx_total,
             ny_total,
@@ -2550,25 +3031,42 @@ impl AcousticGridPlan {
             zone_elems,
             zone_area,
             dirichlet_mask,
+            sym_csc,
+            design_csc_map,
+            freq_plans: Vec::new(),
+            sym_lu: None,
         })
     }
 
-    fn eval_single_frequency(
+    fn build_with_freqs(prob: &AcousticTopOptProblem, build_sym_lu: bool) -> Result<Self, String> {
+        let mut plan = Self::build_base(prob)?;
+        let use_par = prob.frequencies.len() > 1 && rayon::current_thread_index().is_none();
+        let freq_plans = if use_par {
+            prob.frequencies
+                .par_iter()
+                .map(|&spec| plan.build_freq_plan(prob, spec.freq_hz))
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            prob.frequencies
+                .iter()
+                .map(|&spec| plan.build_freq_plan(prob, spec.freq_hz))
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        plan.freq_plans = freq_plans;
+        if build_sym_lu {
+            let sym = SymbolicLu::try_new(plan.sym_csc.as_ref())
+                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            plan.sym_lu = Some(Arc::new(sym));
+        }
+        Ok(plan)
+    }
+
+    fn build_freq_plan(
         &self,
         prob: &AcousticTopOptProblem,
-        rho_bar: &[f64],
-        spec: AcousticFreqSpec,
-        need_grads: bool,
-        cache: &mut SparseComplexCache,
-    ) -> Result<(AcousticFreqSample, Vec<f64>, Vec<C64>), String> {
-        if rho_bar.len() != self.design_elems.len() {
-            return Err(format!(
-                "rho_bar length {} != design_elems length {}",
-                rho_bar.len(),
-                self.design_elems.len()
-            ));
-        }
-        let omega = 2.0 * PI * spec.freq_hz;
+        freq_hz: f64,
+    ) -> Result<AcousticFreqPlan, String> {
+        let omega = 2.0 * PI * freq_hz;
         let k0 = omega / prob.c_air;
         let k_air = prob.rho_air * prob.c_air * prob.c_air;
         let inv_rho_air = 1.0 / prob.rho_air;
@@ -2576,30 +3074,26 @@ impl AcousticGridPlan {
         let pml_x_len = self.pml_x as f64 * self.dx;
         let pml_y_len = self.pml_y_top as f64 * self.dy;
 
-        let mut trips = Vec::with_capacity(self.nx_total * self.ny_total * 16);
-        let mut elem_data = Vec::with_capacity(self.design_elems.len());
-        let mut p1_mat_entries: Vec<(usize, usize, C64)> = Vec::new();
-        let ix_p1_opt = match prob.boundary {
-            AcousticBoundaryConfig::Duct { port1_offset_cells, .. } => Some(self.pml_x + port1_offset_cells),
-            AcousticBoundaryConfig::HalfSpaceBarrier { .. } => None,
-        };
-
-        for ix in 0..self.nx_total {
-            let xc = (ix as f64 - self.pml_x as f64 + 0.5) * self.dx;
-            let sx = upml_stretch(
-                xc,
-                0.0,
-                prob.length,
-                pml_x_len,
-                pml_x_len,
-                self.dx,
-                prob.pml_order,
-                prob.pml_kappa,
-                k0,
-            );
-            for iy in 0..self.ny_total {
-                let yc = (iy as f64 + 0.5) * self.dy;
-                let sy = if self.pml_y_top > 0 {
+        let sx_all: Vec<C64> = (0..self.nx_total)
+            .map(|ix| {
+                let xc = (ix as f64 - self.pml_x as f64 + 0.5) * self.dx;
+                upml_stretch(
+                    xc,
+                    0.0,
+                    prob.length,
+                    pml_x_len,
+                    pml_x_len,
+                    self.dx,
+                    prob.pml_order,
+                    prob.pml_kappa,
+                    k0,
+                )
+            })
+            .collect();
+        let sy_all: Vec<C64> = (0..self.ny_total)
+            .map(|iy| {
+                if self.pml_y_top > 0 {
+                    let yc = (iy as f64 + 0.5) * self.dy;
                     upml_stretch(
                         yc,
                         0.0,
@@ -2613,39 +3107,68 @@ impl AcousticGridPlan {
                     )
                 } else {
                     C64::new(1.0, 0.0)
-                };
-                let (inv_r, d_inv_r, inv_k, d_inv_k, d_idx) =
-                    if let Some(id) = self.design_id_grid[ix * self.ny_total + iy] {
-                        let (ir, dir, ik, dik) = prob.material_law.eval(
-                            rho_bar[id],
-                            prob.rho_air,
-                            k_air,
-                            prob.rho_solid,
-                            prob.k_solid,
-                        );
-                        (ir, dir, ik, dik, Some(id))
-                    } else {
-                        (inv_rho_air, 0.0, inv_k_air, 0.0, None)
-                    };
+                }
+            })
+            .collect();
 
-                let ax = C64::new(inv_r, 0.0) * (sy / sx);
-                let ay = C64::new(inv_r, 0.0) * (sx / sy);
-                let mc = -C64::new(omega * omega * inv_k, 0.0) * sx * sy;
+        let nnz = self.sym_csc.row_idx().len();
+        let mut bg_vals = vec![C64::new(0.0, 0.0); nnz];
+        for d in 0..self.ndof {
+            if self.dirichlet_mask[d] {
+                let slot = csc_slot(self.sym_csc.as_ref(), d, d)
+                    .ok_or_else(|| "missing acoustic Dirichlet diagonal CSC slot".to_string())?;
+                bg_vals[slot] = C64::new(1.0, 0.0);
+            }
+        }
+
+        let n_design = self.design_elems.len();
+        let mut sy_over_sx = vec![C64::new(0.0, 0.0); n_design];
+        let mut sx_over_sy = vec![C64::new(0.0, 0.0); n_design];
+        let mut sx_sy = vec![C64::new(0.0, 0.0); n_design];
+
+        let mut p1_mat_entries: Vec<(usize, usize, C64)> = Vec::new();
+        let ix_p1_opt = match prob.boundary {
+            AcousticBoundaryConfig::Duct {
+                port1_offset_cells, ..
+            } => Some(self.pml_x + port1_offset_cells),
+            AcousticBoundaryConfig::HalfSpaceBarrier { .. } => None,
+        };
+
+        for ix in 0..self.nx_total {
+            let sx = sx_all[ix];
+            for iy in 0..self.ny_total {
+                let sy = sy_all[iy];
+                if let Some(id) = self.design_id_grid[ix * self.ny_total + iy] {
+                    sy_over_sx[id] = sy / sx;
+                    sx_over_sy[id] = sx / sy;
+                    sx_sy[id] = sx * sy;
+                    continue;
+                }
+
+                let ax = C64::new(inv_rho_air, 0.0) * (sy / sx);
+                let ay = C64::new(inv_rho_air, 0.0) * (sx / sy);
+                let mc = -C64::new(omega * omega * inv_k_air, 0.0) * sx * sy;
                 let nodes = quad_nodes(ix, iy, self.nny);
                 let record_tfsf = ix_p1_opt
                     .map(|ip1| ix >= ip1 - 1 && ix <= ip1)
                     .unwrap_or(false);
                 for r in 0..4 {
+                    let row = nodes[r];
+                    let row_dir = self.dirichlet_mask[row];
                     for c in 0..4 {
-                        let val = ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
-                        trips.push((nodes[r], nodes[c], val));
+                        let col = nodes[c];
+                        let val =
+                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                         if record_tfsf {
-                            p1_mat_entries.push((nodes[r], nodes[c], val));
+                            p1_mat_entries.push((row, col, val));
+                        }
+                        if !row_dir
+                            && !self.dirichlet_mask[col]
+                            && let Some(slot) = csc_slot(self.sym_csc.as_ref(), row, col)
+                        {
+                            bg_vals[slot] += val;
                         }
                     }
-                }
-                if let Some(id) = d_idx {
-                    elem_data.push((nodes, sx, sy, d_inv_r, d_inv_k, id));
                 }
             }
         }
@@ -2671,7 +3194,7 @@ impl AcousticGridPlan {
                     false,
                     false,
                 )?;
-                let ( _, m_phi_out, alpha_out) = transverse_wave_mode_1d(
+                let (_, m_phi_out, alpha_out) = transverse_wave_mode_1d(
                     self.ny_total,
                     self.dy,
                     Polarization::TmHz,
@@ -2686,7 +3209,8 @@ impl AcousticGridPlan {
                 let ix_p1 = self.pml_x + port1_offset_cells;
                 let ix_m1 = ix_p1 - 2;
                 let ix_p2 = self.pml_x + prob.nx_phys - port2_offset_cells;
-                let lookup = |r: usize, c: usize| lookup_triplet_sum(&p1_mat_entries, r, c);
+                let p1_sorted = build_tfsf_lookup_map(p1_mat_entries);
+                let lookup = |r: usize, c: usize| lookup_sorted_entry(&p1_sorted, r, c);
                 assemble_tfsf_rhs_x(
                     self.nny,
                     self.ny_total,
@@ -2715,7 +3239,7 @@ impl AcousticGridPlan {
                     true,
                     1.0,
                 );
-                let g_pow = if *mode_out == *mode_in {
+                let g_pow = if (beta_in - beta_out).norm() <= 1e-12 * beta_in.norm().max(1.0) {
                     1.0
                 } else if beta_in.re > 0.0 && beta_out.re > 0.0 {
                     (beta_out.re / beta_in.re).sqrt()
@@ -2745,8 +3269,10 @@ impl AcousticGridPlan {
             } => {
                 let ex = ((source_xy[0] / self.dx).floor() as usize).min(prob.nx_phys - 1);
                 let ey = ((source_xy[1] / self.dy).floor() as usize).min(prob.ny_phys - 1);
-                let xi_s = (2.0 * (source_xy[0] - ex as f64 * self.dx) / self.dx - 1.0).clamp(-1.0, 1.0);
-                let eta_s = (2.0 * (source_xy[1] - ey as f64 * self.dy) / self.dy - 1.0).clamp(-1.0, 1.0);
+                let xi_s =
+                    (2.0 * (source_xy[0] - ex as f64 * self.dx) / self.dx - 1.0).clamp(-1.0, 1.0);
+                let eta_s =
+                    (2.0 * (source_xy[1] - ey as f64 * self.dy) / self.dy - 1.0).clamp(-1.0, 1.0);
                 let ns = [
                     0.25 * (1.0 - xi_s) * (1.0 - eta_s),
                     0.25 * (1.0 + xi_s) * (1.0 - eta_s),
@@ -2761,26 +3287,81 @@ impl AcousticGridPlan {
             }
         }
 
-        apply_homogeneous_dirichlet_triplets(self.ndof, &self.dirichlet_mask, &mut trips, &mut rhs);
-
-        let epoch = ((self.nx_total as u64) << 32) ^ (self.ny_total as u64);
-        let lu = cache.factor(self.ndof, epoch, &trips)?;
-        let b_mat = Mat::<C64>::from_fn(self.ndof, 1, |i, _| rhs[i]);
-        let p_mat = Solve::solve(&lu, &b_mat);
-        let p: Vec<C64> = (0..self.ndof).map(|i| p_mat[(i, 0)]).collect();
-        if p.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
-            return Err("non-finite acoustic pressure solution".into());
+        for d in 0..self.ndof {
+            if self.dirichlet_mask[d] {
+                rhs[d] = C64::new(0.0, 0.0);
+            }
         }
 
-        let mut grad = vec![0.0; self.design_elems.len()];
-        let (sample, adj_rhs) = match (&prob.objective, &duct_vecs) {
+        Ok(AcousticFreqPlan {
+            freq_hz,
+            omega,
+            bg_vals,
+            rhs,
+            duct_vecs,
+            sy_over_sx,
+            sx_over_sy,
+            sx_sy,
+        })
+    }
+
+    fn assemble_design_csc(
+        &self,
+        prob: &AcousticTopOptProblem,
+        fp: &AcousticFreqPlan,
+        rho_bar: &[f64],
+    ) -> Result<Vec<C64>, String> {
+        if rho_bar.len() != self.design_elems.len() {
+            return Err(format!(
+                "rho_bar length {} != design_elems length {}",
+                rho_bar.len(),
+                self.design_elems.len()
+            ));
+        }
+        let k_air = prob.rho_air * prob.c_air * prob.c_air;
+        let om2 = fp.omega * fp.omega;
+        let mut vals = fp.bg_vals.clone();
+        for (k, &rho) in rho_bar.iter().enumerate() {
+            let (ir, _, ik, _) = prob.material_law.eval(
+                rho,
+                prob.rho_air,
+                k_air,
+                prob.rho_solid,
+                prob.k_solid,
+            );
+            let ax = C64::new(ir, 0.0) * fp.sy_over_sx[k];
+            let ay = C64::new(ir, 0.0) * fp.sx_over_sy[k];
+            let mc = -C64::new(om2 * ik, 0.0) * fp.sx_sy[k];
+            let slots = &self.design_csc_map[k];
+            for r in 0..4 {
+                for c in 0..4 {
+                    let slot = slots[r * 4 + c];
+                    if slot != usize::MAX {
+                        vals[slot] +=
+                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                    }
+                }
+            }
+        }
+        Ok(vals)
+    }
+
+    fn sample_and_adj_rhs(
+        &self,
+        prob: &AcousticTopOptProblem,
+        fp: &AcousticFreqPlan,
+        spec: AcousticFreqSpec,
+        p: &[C64],
+        need_grads: bool,
+    ) -> Result<(AcousticFreqSample, Vec<C64>), String> {
+        match (&prob.objective, &fp.duct_vecs) {
             (
                 AcousticObjective::MinimizeTransmittedPower { weight }
                 | AcousticObjective::MaximizeTransmissionLoss { weight, .. },
                 Some((v_r, v_t)),
             ) => {
-                let r_c = dot_u_c64(v_r, &p);
-                let t_c = dot_u_c64(v_t, &p);
+                let r_c = dot_u_c64(v_r, p);
+                let t_c = dot_u_c64(v_t, p);
                 let t2 = t_c.norm_sqr();
                 let tl_db = -10.0 * t2.max(1e-300).log10();
                 let (loss, scale) = match prob.objective {
@@ -2795,7 +3376,11 @@ impl AcousticGridPlan {
                     }
                     _ => unreachable!(),
                 };
-                let mut adj = vec![C64::new(0.0, 0.0); self.ndof];
+                let mut adj = if need_grads {
+                    vec![C64::new(0.0, 0.0); self.ndof]
+                } else {
+                    Vec::new()
+                };
                 if need_grads {
                     let c_adj = C64::new(scale, 0.0) * t_c.conj();
                     for i in 0..self.ndof {
@@ -2804,9 +3389,9 @@ impl AcousticGridPlan {
                         }
                     }
                 }
-                (
+                Ok((
                     AcousticFreqSample {
-                        freq_hz: spec.freq_hz,
+                        freq_hz: fp.freq_hz,
                         reflection: Some(r_c),
                         transmission: Some(t_c),
                         tl_db: Some(tl_db),
@@ -2815,11 +3400,15 @@ impl AcousticGridPlan {
                         loss,
                     },
                     adj,
-                )
+                ))
             }
             (AcousticObjective::MinimizeZonePressureSq { weight }, None) => {
                 let mut p_m_p = 0.0_f64;
-                let mut adj = vec![C64::new(0.0, 0.0); self.ndof];
+                let mut adj = if need_grads {
+                    vec![C64::new(0.0, 0.0); self.ndof]
+                } else {
+                    Vec::new()
+                };
                 let inv_area = 1.0 / self.zone_area.max(1e-30);
                 for &(ix, iy) in &self.zone_elems {
                     let nodes = quad_nodes(ix, iy, self.nny);
@@ -2839,7 +3428,6 @@ impl AcousticGridPlan {
                     }
                 }
                 let p2_mean = p_m_p * inv_area;
-                // RMS pressure p_rms = sqrt(0.5 * mean(|p|^2)); SPL = 10 log10(0.5 * p2_mean / (20e-6)^2)
                 let p_ref2 = 4.0e-10;
                 let spl_db = 10.0 * ((0.5 * p2_mean).max(1e-300) / p_ref2).log10();
                 let factor = spec.weight * weight * inv_area;
@@ -2848,9 +3436,9 @@ impl AcousticGridPlan {
                         *v *= factor;
                     }
                 }
-                (
+                Ok((
                     AcousticFreqSample {
-                        freq_hz: spec.freq_hz,
+                        freq_hz: fp.freq_hz,
                         reflection: None,
                         transmission: None,
                         tl_db: None,
@@ -2859,39 +3447,59 @@ impl AcousticGridPlan {
                         loss: factor * p_m_p,
                     },
                     adj,
-                )
+                ))
             }
-            _ => return Err("incompatible AcousticObjective and AcousticBoundaryConfig".into()),
-        };
-
-        if need_grads {
-            let r_mat = Mat::<C64>::from_fn(self.ndof, 1, |i, _| adj_rhs[i]);
-            let lam_mat = Solve::solve_transpose(&lu, &r_mat);
-            let lam: Vec<C64> = (0..self.ndof).map(|i| lam_mat[(i, 0)]).collect();
-            let om2 = omega * omega;
-            for &(nodes, sx, sy, d_inv_r, d_inv_k, d_idx) in &elem_data {
-                let pe = [p[nodes[0]], p[nodes[1]], p[nodes[2]], p[nodes[3]]];
-                let le = [lam[nodes[0]], lam[nodes[1]], lam[nodes[2]], lam[nodes[3]]];
-                let ax = C64::new(d_inv_r, 0.0) * (sy / sx);
-                let ay = C64::new(d_inv_r, 0.0) * (sx / sy);
-                let mc = -C64::new(om2 * d_inv_k, 0.0) * sx * sy;
-                let mut dau = [C64::new(0.0, 0.0); 4];
-                for r in 0..4 {
-                    let mut sx_p = C64::new(0.0, 0.0);
-                    let mut sy_p = C64::new(0.0, 0.0);
-                    let mut m_p = C64::new(0.0, 0.0);
-                    for c in 0..4 {
-                        sx_p += C64::new(self.q4.kx[r][c], 0.0) * pe[c];
-                        sy_p += C64::new(self.q4.ky[r][c], 0.0) * pe[c];
-                        m_p += C64::new(self.q4.m[r][c], 0.0) * pe[c];
-                    }
-                    dau[r] = ax * sx_p + ay * sy_p + mc * m_p;
-                }
-                grad[d_idx] = wirtinger_elem_sensitivity(&le, &dau, 0.0);
-            }
+            _ => Err("incompatible AcousticObjective and AcousticBoundaryConfig".into()),
         }
+    }
 
-        Ok((sample, grad, p))
+    fn solve_single_adjoint(
+        &self,
+        prob: &AcousticTopOptProblem,
+        fp: &AcousticFreqPlan,
+        lu: &Lu<usize, C64>,
+        p: &[C64],
+        rho_bar: &[f64],
+        adj_rhs: &[C64],
+    ) -> Result<Vec<f64>, String> {
+        let lam = solve_lu_col(
+            lu,
+            adj_rhs,
+            true,
+            "non-finite complex acoustic adjoint solution",
+        )?;
+        let k_air = prob.rho_air * prob.c_air * prob.c_air;
+        let om2 = fp.omega * fp.omega;
+        let mut grad = vec![0.0; self.design_elems.len()];
+        for (d_idx, &(ix, iy)) in self.design_elems.iter().enumerate() {
+            let (_, d_inv_r, _, d_inv_k) = prob.material_law.eval(
+                rho_bar[d_idx],
+                prob.rho_air,
+                k_air,
+                prob.rho_solid,
+                prob.k_solid,
+            );
+            let nodes = quad_nodes(ix, iy, self.nny);
+            let pe = [p[nodes[0]], p[nodes[1]], p[nodes[2]], p[nodes[3]]];
+            let le = [lam[nodes[0]], lam[nodes[1]], lam[nodes[2]], lam[nodes[3]]];
+            let ax = C64::new(d_inv_r, 0.0) * fp.sy_over_sx[d_idx];
+            let ay = C64::new(d_inv_r, 0.0) * fp.sx_over_sy[d_idx];
+            let mc = -C64::new(om2 * d_inv_k, 0.0) * fp.sx_sy[d_idx];
+            let mut dau = [C64::new(0.0, 0.0); 4];
+            for r in 0..4 {
+                let mut sx_p = C64::new(0.0, 0.0);
+                let mut sy_p = C64::new(0.0, 0.0);
+                let mut m_p = C64::new(0.0, 0.0);
+                for c in 0..4 {
+                    sx_p += C64::new(self.q4.kx[r][c], 0.0) * pe[c];
+                    sy_p += C64::new(self.q4.ky[r][c], 0.0) * pe[c];
+                    m_p += C64::new(self.q4.m[r][c], 0.0) * pe[c];
+                }
+                dau[r] = ax * sx_p + ay * sy_p + mc * m_p;
+            }
+            grad[d_idx] = wirtinger_elem_sensitivity(&le, &dau, 0.0);
+        }
+        Ok(grad)
     }
 
     fn eval_objective(
@@ -2899,33 +3507,161 @@ impl AcousticGridPlan {
         prob: &AcousticTopOptProblem,
         rho_bar: &[f64],
         need_grads: bool,
-        cache: &mut SparseComplexCache,
+        sym_lu: &Arc<SymbolicLu<usize>>,
+        primal_cache: Option<&mut Option<AcousticPrimalCache>>,
     ) -> Result<AcousticObjectiveEval, String> {
         let nf = prob.frequencies.len();
+        let mid_idx = nf / 2;
+        let use_par = nf > 1 && rayon::current_thread_index().is_none();
+
+        if let Some(Some(pc)) = primal_cache.as_deref()
+            && pc.rho_bar == rho_bar
+        {
+            if !need_grads {
+                return Ok(AcousticObjectiveEval {
+                    objective: pc.objective,
+                    grad_rho_bar: vec![0.0; self.design_elems.len()],
+                    samples: pc.samples.clone(),
+                    mid_field: pc.mid_field.clone(),
+                });
+            }
+            let losses: Vec<f64> = pc.samples.iter().map(|s| s.loss).collect();
+            let (objective, agg_w) = aggregate_losses(&losses, prob.aggregation)?;
+            let eval_adj = |fp: &AcousticFreqPlan,
+                            spec: &AcousticFreqSpec,
+                            cf: &AcousticCachedFreq|
+             -> Result<Vec<f64>, String> {
+                let (_, adj_rhs) = self.sample_and_adj_rhs(prob, fp, *spec, &cf.p, true)?;
+                self.solve_single_adjoint(prob, fp, &cf.lu, &cf.p, rho_bar, &adj_rhs)
+            };
+            let per_freq_grads = if use_par {
+                self.freq_plans
+                    .par_iter()
+                    .zip(&prob.frequencies)
+                    .zip(&pc.freqs)
+                    .map(|((fp, spec), cf)| eval_adj(fp, spec, cf))
+                    .collect::<Result<Vec<_>, String>>()?
+            } else {
+                self.freq_plans
+                    .iter()
+                    .zip(&prob.frequencies)
+                    .zip(&pc.freqs)
+                    .map(|((fp, spec), cf)| eval_adj(fp, spec, cf))
+                    .collect::<Result<Vec<_>, String>>()?
+            };
+            let grad_rho_bar =
+                aggregate_freq_grads(self.design_elems.len(), &per_freq_grads, &agg_w);
+            return Ok(AcousticObjectiveEval {
+                objective,
+                grad_rho_bar,
+                samples: pc.samples.clone(),
+                mid_field: pc.mid_field.clone(),
+            });
+        }
+
+        let keep_cache = primal_cache.is_some();
+        let eval_one = |k: usize,
+                        fp: &AcousticFreqPlan,
+                        spec: AcousticFreqSpec|
+         -> Result<
+            (
+                AcousticFreqSample,
+                Vec<f64>,
+                Option<Vec<C64>>,
+                Option<AcousticCachedFreq>,
+            ),
+            String,
+        > {
+            let vals = self.assemble_design_csc(prob, fp, rho_bar)?;
+            let lu = factor_csc_with_sym(self.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
+            let p = solve_lu_col(
+                &lu,
+                &fp.rhs,
+                false,
+                "non-finite acoustic pressure solution",
+            )?;
+            let (sample, adj_rhs) = self.sample_and_adj_rhs(prob, fp, spec, &p, need_grads)?;
+            let gf = if need_grads {
+                self.solve_single_adjoint(prob, fp, &lu, &p, rho_bar, &adj_rhs)?
+            } else {
+                Vec::new()
+            };
+            let field_opt = if !keep_cache && k == mid_idx {
+                Some(p.clone())
+            } else {
+                None
+            };
+            let cached = if keep_cache {
+                Some(AcousticCachedFreq { lu, p })
+            } else {
+                None
+            };
+            Ok((sample, gf, field_opt, cached))
+        };
+
+        let items = if use_par {
+            self.freq_plans
+                .par_iter()
+                .zip(&prob.frequencies)
+                .enumerate()
+                .map(|(k, (fp, &spec))| eval_one(k, fp, spec))
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            self.freq_plans
+                .iter()
+                .zip(&prob.frequencies)
+                .enumerate()
+                .map(|(k, (fp, &spec))| eval_one(k, fp, spec))
+                .collect::<Result<Vec<_>, String>>()?
+        };
+
         let mut losses = Vec::with_capacity(nf);
         let mut samples = Vec::with_capacity(nf);
-        let mut per_freq_grads = if need_grads { Vec::with_capacity(nf) } else { Vec::new() };
+        let mut per_freq_grads = if need_grads {
+            Vec::with_capacity(nf)
+        } else {
+            Vec::new()
+        };
         let mut mid_field = Vec::new();
-        let mid_idx = nf / 2;
+        let mut cached_freqs = if keep_cache {
+            Vec::with_capacity(nf)
+        } else {
+            Vec::new()
+        };
 
-        for (k, &spec) in prob.frequencies.iter().enumerate() {
-            let (sample, gf, field) =
-                self.eval_single_frequency(prob, rho_bar, spec, need_grads, cache)?;
+        for (k, (sample, gf, field_opt, cached_opt)) in items.into_iter().enumerate() {
             losses.push(sample.loss);
             samples.push(sample);
-            if k == mid_idx {
-                mid_field = field;
-            }
             if need_grads {
                 per_freq_grads.push(gf);
             }
+            if let Some(cf) = cached_opt {
+                if k == mid_idx {
+                    mid_field = cf.p.clone();
+                }
+                cached_freqs.push(cf);
+            } else if let Some(f) = field_opt {
+                mid_field = f;
+            }
         }
+
         let (objective, agg_w) = aggregate_losses(&losses, prob.aggregation)?;
         let grad_rho_bar = if need_grads {
             aggregate_freq_grads(self.design_elems.len(), &per_freq_grads, &agg_w)
         } else {
             vec![0.0; self.design_elems.len()]
         };
+
+        if let Some(pc_slot) = primal_cache {
+            *pc_slot = Some(AcousticPrimalCache {
+                rho_bar: rho_bar.to_vec(),
+                freqs: cached_freqs,
+                objective,
+                samples: samples.clone(),
+                mid_field: mid_field.clone(),
+            });
+        }
+
         Ok(AcousticObjectiveEval {
             objective,
             grad_rho_bar,
@@ -2963,8 +3699,10 @@ pub fn eval_acoustic_objective(
     need_grads: bool,
     cache: &mut SparseComplexCache,
 ) -> Result<AcousticObjectiveEval, String> {
-    let plan = AcousticGridPlan::build(prob)?;
-    plan.eval_objective(prob, rho_bar, need_grads, cache)
+    let plan = AcousticGridPlan::build_with_freqs(prob, false)?;
+    let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
+    let sym_lu = cache.get_or_build_sym_lu(plan.ndof, epoch, plan.sym_csc.as_ref())?;
+    plan.eval_objective(prob, rho_bar, need_grads, &sym_lu, None)
 }
 
 /// Output of [`solve_acoustic_topopt`].
@@ -2978,6 +3716,7 @@ pub struct AcousticTopOptResult {
     pub objective: f64,
     pub objective_history: Vec<f64>,
     pub volume_fraction: f64,
+    pub initial_samples: Vec<AcousticFreqSample>,
     pub samples: Vec<AcousticFreqSample>,
     pub field: Vec<C64>,
     pub nx_total: usize,
@@ -2990,7 +3729,12 @@ pub struct AcousticTopOptResult {
 
 /// Runs density-filtered, Heaviside-projected MMA/GCMMA optimization on [`AcousticTopOptProblem`].
 pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTopOptResult, String> {
-    let plan = AcousticGridPlan::build(prob)?;
+    let plan = AcousticGridPlan::build_with_freqs(prob, true)?;
+    let sym_lu = plan
+        .sym_lu
+        .as_ref()
+        .expect("AcousticGridPlan::build_with_freqs(true) populates sym_lu")
+        .clone();
     let filter = build_q4_design_filter(
         prob.opt.filter,
         plan.nnx,
@@ -3002,7 +3746,8 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         &plan.design_elems,
     )?;
     let n_design = plan.design_elems.len();
-    let mut cache = SparseComplexCache::new();
+    let mut primal_cache: Option<AcousticPrimalCache> = None;
+    let mut initial_samples: Option<Vec<AcousticFreqSample>> = None;
     let (x, x_tilde, rho_bar, mut history, converged, iterations) = run_mma_wave_loop(
         &prob.opt,
         &filter,
@@ -3010,12 +3755,27 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         &[],
         |_| false,
         |_| true,
-        |_iter, rb, need_grad| {
-            let ev = plan.eval_objective(prob, rb, need_grad, &mut cache)?;
+        |iter, rb, need_grad| {
+            let ev = plan.eval_objective(
+                prob,
+                rb,
+                need_grad,
+                &sym_lu,
+                Some(&mut primal_cache),
+            )?;
+            if iter == 0 && initial_samples.is_none() {
+                initial_samples = Some(ev.samples.clone());
+            }
             Ok((ev.objective, ev.grad_rho_bar))
         },
     )?;
-    let final_eval = plan.eval_objective(prob, &rho_bar, false, &mut cache)?;
+    let final_eval = plan.eval_objective(
+        prob,
+        &rho_bar,
+        false,
+        &sym_lu,
+        Some(&mut primal_cache),
+    )?;
     if let Some(last) = history.last_mut() {
         *last = final_eval.objective;
     }
@@ -3039,6 +3799,7 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         objective: final_eval.objective,
         objective_history: history,
         volume_fraction,
+        initial_samples: initial_samples.unwrap_or_default(),
         samples: final_eval.samples,
         field: final_eval.mid_field,
         nx_total: plan.nx_total,
@@ -3460,7 +4221,6 @@ struct ImplicitWaveCore {
     interface_width: f64,
     max_area_frac: Option<f64>,
     baseline_theta: Vec<f64>,
-    cache_pool: Mutex<Vec<SparseComplexCache>>,
 }
 
 impl ImplicitWaveCore {
@@ -3487,7 +4247,6 @@ impl ImplicitWaveCore {
             interface_width,
             max_area_frac,
             baseline_theta: baseline,
-            cache_pool: Mutex::new(Vec::new()),
         })
     }
 
@@ -3513,20 +4272,6 @@ impl ImplicitWaveCore {
             area_fraction,
             area_grad,
         })
-    }
-
-    fn checkout_cache(&self) -> SparseComplexCache {
-        self.cache_pool
-            .lock()
-            .ok()
-            .and_then(|mut v| v.pop())
-            .unwrap_or_default()
-    }
-
-    fn return_cache(&self, cache: SparseComplexCache) {
-        if let Ok(mut v) = self.cache_pool.lock() {
-            v.push(cache);
-        }
     }
 
     fn eval_stage0(
@@ -3586,7 +4331,7 @@ impl RfWaveguideImplicitPhysics {
         max_area_frac: Option<f64>,
         baseline_theta: Option<Vec<f64>>,
     ) -> Result<Self, String> {
-        let plan = RfGridPlan::build(&prob)?;
+        let plan = RfGridPlan::build_with_freqs(&prob, true)?;
         let centroids: Vec<[f64; 2]> = plan
             .design_elems
             .iter()
@@ -3629,10 +4374,19 @@ impl RfWaveguideImplicitPhysics {
             }
         };
 
-        let mut cache = self.core.checkout_cache();
-        let ev = eval_rf_with_plan(&self.prob, &self.plan, &st.rho_bar, need_grads, &mut cache);
-        self.core.return_cache(cache);
-        let ev = ev?;
+        let sym_lu = self
+            .plan
+            .sym_lu
+            .as_ref()
+            .expect("RfWaveguideImplicitPhysics builds sym_lu");
+        let ev = eval_rf_with_plan(
+            &self.prob,
+            &self.plan,
+            &st.rho_bar,
+            need_grads,
+            sym_lu,
+            None,
+        )?;
 
         let mut objectives = BTreeMap::new();
         objectives.insert("wave_objective".to_string(), ev.objective);
@@ -3752,7 +4506,7 @@ impl AcousticMufflerImplicitPhysics {
         max_area_frac: Option<f64>,
         baseline_theta: Option<Vec<f64>>,
     ) -> Result<Self, String> {
-        let plan = AcousticGridPlan::build(&prob)?;
+        let plan = AcousticGridPlan::build_with_freqs(&prob, true)?;
         let centroids: Vec<[f64; 2]> = plan
             .design_elems
             .iter()
@@ -3802,10 +4556,18 @@ impl AcousticMufflerImplicitPhysics {
             }
         };
 
-        let mut cache = self.core.checkout_cache();
-        let ev = self.plan.eval_objective(&self.prob, &st.rho_bar, need_grads, &mut cache);
-        self.core.return_cache(cache);
-        let ev = ev?;
+        let sym_lu = self
+            .plan
+            .sym_lu
+            .as_ref()
+            .expect("AcousticMufflerImplicitPhysics builds sym_lu");
+        let ev = self.plan.eval_objective(
+            &self.prob,
+            &st.rho_bar,
+            need_grads,
+            sym_lu,
+            None,
+        )?;
 
         let mut objectives = BTreeMap::new();
         objectives.insert("acoustic_objective".to_string(), ev.objective);
@@ -4342,5 +5104,83 @@ mod tests {
                 o1.objective_grads["wave_objective"].clone(),
             )
         });
+    }
+
+    #[test]
+    fn rf_rightwall_inhomogeneous_port_gpow_and_match_sparams_single_adjoint() {
+        // 1) RightWall port with dielectric output waveguide (beta_out != beta_in even for mode 1 -> 1)
+        //    verifies g_pow = sqrt(beta_out.re / beta_in.re) != 1.0 and MatchSParams single adjoint vs FD.
+        let mut prob = RfTopOptProblem::wr90_bandpass_filter(&[10.0e9, 11.0e9], &[]);
+        prob.nx_phys = 28;
+        prob.ny_phys = 10;
+        let dx = prob.length / prob.nx_phys as f64;
+        prob.port1_offset_cells = 3;
+        prob.port2_offset_cells = 3;
+        prob.design_box = [6.0 * dx, 18.0 * dx, 0.0, prob.width];
+        // Dielectric slab in output waveguide section (x >= 20 * dx) -> beta_out > beta_in
+        prob.fixed_regions.push(RfFixedRegion {
+            x_min: 19.0 * dx,
+            x_max: prob.length + 1.0,
+            y_min: 0.0,
+            y_max: prob.width,
+            eps_r: 2.25,
+            mu_r: 1.0,
+            sigma_e: 0.0,
+        });
+        prob.frequencies = vec![
+            RfFreqSpec {
+                freq_hz: 10.0e9,
+                target: RfFreqTarget::MatchSParams {
+                    target_s11: C64::new(0.1, -0.2),
+                    target_s21: C64::new(0.7, 0.3),
+                    w11: 0.6,
+                    w21: 1.0,
+                },
+            },
+            RfFreqSpec {
+                freq_hz: 11.0e9,
+                target: RfFreqTarget::MaximizeTransmission { weight: 0.8 },
+            },
+        ];
+        let plan = RfGridPlan::build_with_freqs(&prob, false).unwrap();
+        let rho = pseudo_rand(101, plan.design_elems.len(), 0.2, 0.8);
+        let mut cache = SparseComplexCache::new();
+        assert_fd_match("RF RightWall MatchSParams + g_pow", &rho, 3e-5, 1e-5, |r| {
+            let ev = eval_rf_objective(&prob, r, true, &mut cache).unwrap();
+            (ev.objective, ev.grad_rho_bar)
+        });
+
+        // Verify g_pow != 1.0 on air -> dielectric output port (uniform air interface gives |S11|^2+|S21|^2 ~ 1)
+        let air = vec![0.0; plan.design_elems.len()];
+        let ev_air = eval_rf_single_frequency(&prob, &air, 10.0e9, false, &mut cache).unwrap();
+        let p_sum = ev_air.sample.s11_sq + ev_air.sample.s21_sq;
+        assert!(
+            (p_sum - 1.0).abs() < 1e-2,
+            "air-to-dielectric RightWall port passivity failed (wrong g_pow?): |S11|^2+|S21|^2 = {p_sum}"
+        );
+    }
+
+    #[test]
+    fn solve_rf_and_acoustic_populate_initial_samples() {
+        let mut prob_rf = RfTopOptProblem::wr90_bandpass_filter(&[10.0e9], &[]);
+        prob_rf.nx_phys = 20;
+        prob_rf.ny_phys = 8;
+        let dx_rf = prob_rf.length / prob_rf.nx_phys as f64;
+        prob_rf.design_box = [6.0 * dx_rf, 14.0 * dx_rf, 0.0, prob_rf.width];
+        prob_rf.opt.max_iter = 4;
+        let res_rf = solve_rf_topopt(&prob_rf).unwrap();
+        assert_eq!(res_rf.initial_samples.len(), 1);
+        assert!(res_rf.initial_samples[0].s21_sq.is_finite());
+
+        let mut prob_ac = AcousticTopOptProblem::duct_muffler_2d(&[600.0, 800.0], 0.5);
+        prob_ac.nx_phys = 20;
+        prob_ac.ny_phys = 8;
+        let dx_ac = prob_ac.length / prob_ac.nx_phys as f64;
+        prob_ac.design_boxes = vec![[6.0 * dx_ac, 14.0 * dx_ac, 0.0, prob_ac.height]];
+        prob_ac.passive_air_boxes = vec![[6.0 * dx_ac, 14.0 * dx_ac, 0.3 * prob_ac.height, 0.7 * prob_ac.height]];
+        prob_ac.opt.max_iter = 4;
+        let res_ac = solve_acoustic_topopt(&prob_ac).unwrap();
+        assert_eq!(res_ac.initial_samples.len(), 2);
+        assert!(res_ac.initial_samples[0].tl_db.is_some());
     }
 }

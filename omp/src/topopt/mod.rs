@@ -55,13 +55,14 @@ pub use eval_motor::{
     eval_wltc_rop_from_map, maxwell_stress_band_normals,
 };
 pub use eval_solid::{
-    ComplianceResult, ConductivityInterpolation, CyclicStaticReduction,
+    ComplianceAndStressResult, ComplianceResult, ConductivityInterpolation, CyclicStaticReduction,
     DEFAULT_CHOLESKY_MAX_FREE_DOFS, LinearSolveSummary, LoadCase, MagnetLoadModel,
     MagnetMaterialSpec, MassInterpolation, MechanismEvalResult, ModalEvalResult, PortSpring,
     RobinFace, RotorMaterialSpec, RotorStressConfig, RotorStressResult, ShaftBoreBc,
     SolidFemWorkspace, SolidLinearSolver, SolidSolverCache, SolidSolverOptions,
     StiffnessInterpolation, StressAggregation, StressEvalResult, ThermalEvalResult,
-    ThermoElasticEvalResult, ThermoElasticObjective, eval_compliance_density,
+    ThermoElasticEvalResult, ThermoElasticObjective, WorkspaceNeeds,
+    eval_compliance_and_ks_stress_unstructured, eval_compliance_density,
     eval_compliance_unstructured, eval_compliant_mechanism_unstructured,
     eval_ks_stress_unstructured, eval_modal_unstructured, eval_thermal_conduction_unstructured,
     eval_thermo_elastic_unstructured, pair_sector_nodes, pair_sector_nodes_at_angle,
@@ -79,8 +80,8 @@ pub use eval_wave::{
 };
 pub use mma::{
     BetaSchedule, BuildDirection, ConeFilter, DensityFilter, DrawDirectionFilter, DrawMode,
-    HeavisideProjection, LangelaarAmFilter, MaterialLaw, MmaConfig, MmaSolver, RobustTriplet,
-    UnstructuredHelmholtzFilter, mesh_centroids_and_volumes,
+    HeavisideProjection, LangelaarAmFilter, LangelaarState, MaterialLaw, MmaConfig, MmaSolver,
+    RobustTriplet, UnstructuredHelmholtzFilter, mesh_centroids_and_volumes,
 };
 pub use orchestrator::{
     ToleranceUqReport, TopOptCandidate, TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult,

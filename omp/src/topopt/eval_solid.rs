@@ -103,17 +103,255 @@ impl Default for SolidSolverOptions {
     }
 }
 
-/// Cached symbolic Cholesky pattern reused across topology optimization iterations on a fixed mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixKind {
+    Stiffness,
+    Thermal,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FixedCscPatternKey {
+    kind: MatrixKind,
+    n_nodes: usize,
+    n_elems: usize,
+    dpn: usize,
+    stride_1d: usize,
+    elems_hash: u64,
+    n_reduced: usize,
+    dof_to_red: Vec<usize>,
+    extra_trips: Vec<(u32, u32, u64)>,
+}
+
+struct FixedCscPattern {
+    key: FixedCscPatternKey,
+    mat: SparseColMat<usize, f64>,
+    sym_llt: Option<SymbolicLlt<usize>>,
+    elem_slots: Vec<u32>,
+    extra_slots: Vec<(u32, f64)>,
+}
+
+impl FixedCscPattern {
+    fn build(
+        key: FixedCscPatternKey,
+        ws: &SolidFemWorkspace,
+        red: &CyclicStaticReduction,
+        extra_trips: &[(u32, u32, f64)],
+    ) -> Result<Self, String> {
+        let n_red = red.n_reduced;
+        let stride_1d = key.stride_1d;
+        if stride_1d > 30 {
+            return Err(format!("FixedCscPattern supports stride_1d <= 30 (got {stride_1d})"));
+        }
+        let stride_2d = stride_1d * stride_1d;
+        let mut col_rows: Vec<Vec<u32>> = vec![Vec::new(); n_red];
+
+        let active_elems = &ws.active_elems;
+        if key.kind == MatrixKind::Stiffness {
+            let mut rd = vec![usize::MAX; stride_1d];
+            for ei in 0..ws.n_elems {
+                if !active_elems.as_ref().is_none_or(|m| m[ei]) {
+                    continue;
+                }
+                let mut p = 0;
+                for &nd in &ws.elems[ei] {
+                    let base = nd as usize * ws.dpn;
+                    for c in 0..ws.dpn {
+                        rd[p] = red.dof_to_red[base + c];
+                        p += 1;
+                    }
+                }
+                for c in 0..stride_1d {
+                    let col = rd[c];
+                    if col == usize::MAX {
+                        continue;
+                    }
+                    let col_vec = &mut col_rows[col];
+                    for r in 0..stride_1d {
+                        let row = rd[r];
+                        if row != usize::MAX {
+                            col_vec.push(row as u32);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut rd = vec![usize::MAX; stride_1d];
+            for ei in 0..ws.n_elems {
+                if !active_elems.as_ref().is_none_or(|m| m[ei]) {
+                    continue;
+                }
+                for (a, &nd) in ws.elems[ei].iter().enumerate() {
+                    rd[a] = red.dof_to_red[nd as usize];
+                }
+                for c in 0..stride_1d {
+                    let col = rd[c];
+                    if col == usize::MAX {
+                        continue;
+                    }
+                    let col_vec = &mut col_rows[col];
+                    for r in 0..stride_1d {
+                        let row = rd[r];
+                        if row != usize::MAX {
+                            col_vec.push(row as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        for &(i, j, _) in extra_trips {
+            let ri = red.dof_to_red[i as usize];
+            let rj = red.dof_to_red[j as usize];
+            if ri != usize::MAX && rj != usize::MAX {
+                col_rows[rj].push(ri as u32);
+            }
+        }
+
+        col_rows.par_iter_mut().for_each(|rows| {
+            rows.sort_unstable();
+            rows.dedup();
+        });
+
+        let nnz_sym: usize = col_rows.iter().map(|v| v.len()).sum();
+        let mut dedup_trips = Vec::with_capacity(nnz_sym);
+        for (col, rows) in col_rows.iter().enumerate() {
+            for &row in rows {
+                dedup_trips.push(Triplet::new(row as usize, col, 0.0));
+            }
+        }
+        drop(col_rows);
+
+        let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_red, n_red, &dedup_trips)
+            .map_err(|e| format!("fixed pattern sparse assembly failed: {e:?}"))?;
+        drop(dedup_trips);
+
+        let elem_slots: Vec<u32> = {
+            let symbolic = mat.symbolic();
+            let raw_rows = symbolic.row_idx();
+            let mut slots = vec![u32::MAX; ws.n_elems * stride_2d];
+            slots
+                .par_chunks_mut(stride_2d)
+                .enumerate()
+                .for_each(|(ei, e_slots)| {
+                    if !active_elems.as_ref().is_none_or(|m| m[ei]) {
+                        return;
+                    }
+                    let mut rd = [usize::MAX; 30];
+                    if key.kind == MatrixKind::Stiffness {
+                        let mut p = 0;
+                        for &nd in &ws.elems[ei] {
+                            let base = nd as usize * ws.dpn;
+                            for c in 0..ws.dpn {
+                                rd[p] = red.dof_to_red[base + c];
+                                p += 1;
+                            }
+                        }
+                    } else {
+                        for (a, &nd) in ws.elems[ei].iter().enumerate() {
+                            rd[a] = red.dof_to_red[nd as usize];
+                        }
+                    }
+                    for c in 0..stride_1d {
+                        let col = rd[c];
+                        if col == usize::MAX {
+                            continue;
+                        }
+                        let range = symbolic.col_range(col);
+                        let rows = &raw_rows[range.clone()];
+                        for r in 0..stride_1d {
+                            let row = rd[r];
+                            if row != usize::MAX {
+                                let pos = rows.binary_search(&row).expect("CSC pattern missing entry");
+                                e_slots[r * stride_1d + c] = (range.start + pos) as u32;
+                            }
+                        }
+                    }
+                });
+            slots
+        };
+
+        let extra_slots: Vec<(u32, f64)> = {
+            let symbolic = mat.symbolic();
+            let raw_rows = symbolic.row_idx();
+            let mut raw: Vec<(u32, f64)> = Vec::new();
+            for &(i, j, v) in extra_trips {
+                if v == 0.0 {
+                    continue;
+                }
+                let ri = red.dof_to_red[i as usize];
+                let rj = red.dof_to_red[j as usize];
+                if ri != usize::MAX && rj != usize::MAX {
+                    let range = symbolic.col_range(rj);
+                    let rows = &raw_rows[range.clone()];
+                    let pos = rows.binary_search(&ri).expect("CSC pattern missing extra entry");
+                    raw.push(((range.start + pos) as u32, v));
+                }
+            }
+            raw.sort_unstable_by_key(|&(slot, _)| slot);
+            let mut merged: Vec<(u32, f64)> = Vec::with_capacity(raw.len());
+            for (slot, val) in raw {
+                if let Some(last) = merged.last_mut()
+                    && last.0 == slot
+                {
+                    last.1 += val;
+                } else {
+                    merged.push((slot, val));
+                }
+            }
+            merged
+        };
+
+        Ok(Self {
+            key,
+            mat,
+            sym_llt: None,
+            elem_slots,
+            extra_slots,
+        })
+    }
+
+    fn assemble_into(&mut self, unit_mats: &[Vec<f64>], elem_scales: &[f64]) {
+        let stride_2d = self.key.stride_1d * self.key.stride_1d;
+        let vals = self.mat.val_mut();
+        vals.fill(0.0);
+        for ei in 0..self.key.n_elems {
+            let s_e = elem_scales[ei];
+            let u_mat = &unit_mats[ei];
+            if u_mat.is_empty() {
+                continue;
+            }
+            let slots = &self.elem_slots[ei * stride_2d..(ei + 1) * stride_2d];
+            for p in 0..stride_2d {
+                let slot = slots[p];
+                if slot != u32::MAX {
+                    vals[slot as usize] += s_e * u_mat[p];
+                }
+            }
+        }
+        for &(slot, val) in &self.extra_slots {
+            vals[slot as usize] += val;
+        }
+    }
+}
+
+/// Cached symbolic Cholesky and fixed-mesh CSC scatter patterns reused across topology
+/// optimization iterations.
 #[derive(Default)]
 pub struct SolidSolverCache {
     symbolic_llt: Option<(usize, usize, SymbolicLlt<usize>)>,
+    stiffness_pattern: Option<FixedCscPattern>,
+    thermal_pattern: Option<FixedCscPattern>,
 }
 
 impl fmt::Debug for SolidSolverCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cached = self.symbolic_llt.as_ref().map(|(n, nnz, _)| (*n, *nnz));
+        let stiff = self.stiffness_pattern.as_ref().map(|p| (p.key.n_reduced, p.mat.compute_nnz()));
+        let therm = self.thermal_pattern.as_ref().map(|p| (p.key.n_reduced, p.mat.compute_nnz()));
         f.debug_struct("SolidSolverCache")
             .field("symbolic_llt_dims", &cached)
+            .field("stiffness_pattern_dims", &stiff)
+            .field("thermal_pattern_dims", &therm)
             .finish()
     }
 }
@@ -144,18 +382,9 @@ enum FactorizedSpd {
 }
 
 impl FactorizedSpd {
-    fn build(
-        n: usize,
-        trips: &[(usize, usize, f64)],
-        dpn: usize,
-        near_nullspace: Option<Vec<Vec<f64>>>,
-        opts: &SolidSolverOptions,
-        cache: &mut SolidSolverCache,
-    ) -> Result<Self, String> {
-        if n == 0 {
-            return Ok(Self::Empty);
-        }
-        let effective = match opts.solver {
+    #[inline]
+    fn resolve_solver(n: usize, opts: &SolidSolverOptions) -> SolidLinearSolver {
+        match opts.solver {
             SolidLinearSolver::Auto => {
                 if n <= opts.cholesky_threshold {
                     SolidLinearSolver::SparseCholesky
@@ -164,7 +393,96 @@ impl FactorizedSpd {
                 }
             }
             s => s,
+        }
+    }
+
+    fn build_cg_from_csr(
+        csr: CsrMatrix<f64>,
+        dpn: usize,
+        rbm_src: Option<(&CyclicStaticReduction, &[[f64; 3]])>,
+        opts: &SolidSolverOptions,
+        use_amg: bool,
+    ) -> Result<Self, String> {
+        let cg_opts = SolverOptions {
+            rtol: opts.cg_rtol,
+            atol: 0.0,
+            max_iter: opts.cg_max_iter.max(100),
+            restart: 50,
+            history: false,
         };
+        if !use_amg {
+            let pre = Jacobi::new(&csr)?;
+            return Ok(Self::JacobiCg {
+                csr,
+                pre,
+                opts: cg_opts,
+                info: LinearSolveSummary {
+                    backend: "jacobi+cg".into(),
+                    iterations: 0,
+                    relative_residual: 0.0,
+                },
+            });
+        }
+        let amg_res = if dpn == 1 {
+            Amg::ruge_stuben(&csr, &RsOptions::default()).or_else(|_| {
+                let amg_opts = AmgOptions::default();
+                Amg::new(&csr, &amg_opts)
+            })
+        } else {
+            let near_nullspace = rbm_src.map(|(red, nodes)| red.rigid_body_near_nullspace(nodes));
+            let amg_opts = AmgOptions {
+                theta: 0.08,
+                max_levels: 25,
+                coarse_size: 400,
+                smoother: Smoother::GaussSeidel,
+                pre_sweeps: 1,
+                post_sweeps: 1,
+                cycle: Cycle::V,
+                prolongation: Prolongation::Auto,
+                near_nullspace,
+                coarsening: Coarsening::Aggregation,
+            };
+            Amg::new(&csr, &amg_opts)
+        };
+        match amg_res {
+            Ok(pre) => Ok(Self::AmgCg {
+                csr,
+                pre,
+                opts: cg_opts,
+                info: LinearSolveSummary {
+                    backend: if dpn == 1 { "rsamg+cg".into() } else { "sa-amg+cg".into() },
+                    iterations: 0,
+                    relative_residual: 0.0,
+                },
+            }),
+            Err(_) => {
+                let pre = Jacobi::new(&csr)?;
+                Ok(Self::JacobiCg {
+                    csr,
+                    pre,
+                    opts: cg_opts,
+                    info: LinearSolveSummary {
+                        backend: "jacobi+cg(fallback)".into(),
+                        iterations: 0,
+                        relative_residual: 0.0,
+                    },
+                })
+            }
+        }
+    }
+
+    fn build(
+        n: usize,
+        trips: &[(usize, usize, f64)],
+        dpn: usize,
+        rbm_src: Option<(&CyclicStaticReduction, &[[f64; 3]])>,
+        opts: &SolidSolverOptions,
+        cache: &mut SolidSolverCache,
+    ) -> Result<Self, String> {
+        if n == 0 {
+            return Ok(Self::Empty);
+        }
+        let effective = Self::resolve_solver(n, opts);
 
         match effective {
             SolidLinearSolver::SparseCholesky => {
@@ -202,79 +520,64 @@ impl FactorizedSpd {
             }
             SolidLinearSolver::AmgCg => {
                 let csr = CsrMatrix::<f64>::from_triplets(n, n, trips)?;
-                let cg_opts = SolverOptions {
-                    rtol: opts.cg_rtol,
-                    atol: 0.0,
-                    max_iter: opts.cg_max_iter.max(100),
-                    restart: 50,
-                    history: false,
-                };
-                let amg_res = if dpn == 1 {
-                    Amg::ruge_stuben(&csr, &RsOptions::default()).or_else(|_| {
-                        let amg_opts = AmgOptions::default();
-                        Amg::new(&csr, &amg_opts)
-                    })
-                } else {
-                    let amg_opts = AmgOptions {
-                        theta: 0.08,
-                        max_levels: 25,
-                        coarse_size: 400,
-                        smoother: Smoother::GaussSeidel,
-                        pre_sweeps: 1,
-                        post_sweeps: 1,
-                        cycle: Cycle::V,
-                        prolongation: Prolongation::Auto,
-                        near_nullspace,
-                        coarsening: Coarsening::Aggregation,
-                    };
-                    Amg::new(&csr, &amg_opts)
-                };
-                match amg_res {
-                    Ok(pre) => Ok(Self::AmgCg {
-                        csr,
-                        pre,
-                        opts: cg_opts,
-                        info: LinearSolveSummary {
-                            backend: if dpn == 1 { "rsamg+cg".into() } else { "sa-amg+cg".into() },
-                            iterations: 0,
-                            relative_residual: 0.0,
-                        },
-                    }),
-                    Err(_) => {
-                        let pre = Jacobi::new(&csr)?;
-                        Ok(Self::JacobiCg {
-                            csr,
-                            pre,
-                            opts: cg_opts,
-                            info: LinearSolveSummary {
-                                backend: "jacobi+cg(fallback)".into(),
-                                iterations: 0,
-                                relative_residual: 0.0,
-                            },
-                        })
-                    }
-                }
+                Self::build_cg_from_csr(csr, dpn, rbm_src, opts, true)
             }
             SolidLinearSolver::JacobiCg => {
                 let csr = CsrMatrix::<f64>::from_triplets(n, n, trips)?;
-                let cg_opts = SolverOptions {
-                    rtol: opts.cg_rtol,
-                    atol: 0.0,
-                    max_iter: opts.cg_max_iter.max(100),
-                    restart: 50,
-                    history: false,
-                };
-                let pre = Jacobi::new(&csr)?;
-                Ok(Self::JacobiCg {
+                Self::build_cg_from_csr(csr, dpn, rbm_src, opts, false)
+            }
+            SolidLinearSolver::Auto => unreachable!(),
+        }
+    }
+
+    fn build_from_pattern(
+        pat: &mut FixedCscPattern,
+        dpn: usize,
+        rbm_src: Option<(&CyclicStaticReduction, &[[f64; 3]])>,
+        opts: &SolidSolverOptions,
+    ) -> Result<Self, String> {
+        let n = pat.key.n_reduced;
+        if n == 0 {
+            return Ok(Self::Empty);
+        }
+        let effective = Self::resolve_solver(n, opts);
+        match effective {
+            SolidLinearSolver::SparseCholesky => {
+                if pat.sym_llt.is_none() {
+                    let sym = SymbolicLlt::try_new(pat.mat.symbolic(), Side::Lower)
+                        .map_err(|e| format!("symbolic Cholesky failed: {e:?}"))?;
+                    pat.sym_llt = Some(sym);
+                }
+                let sym = pat.sym_llt.as_ref().unwrap().clone();
+                let llt = Llt::try_new_with_symbolic(sym, pat.mat.as_ref(), Side::Lower).map_err(
+                    |e| format!("numeric Cholesky failed (indefinite or singular system?): {e:?}"),
+                )?;
+                Ok(Self::Cholesky(llt, n))
+            }
+            SolidLinearSolver::AmgCg | SolidLinearSolver::JacobiCg => {
+                // Symmetric matrix: CSC columns match CSR rows directly.
+                let symbolic = pat.mat.symbolic();
+                let nnz = pat.mat.compute_nnz();
+                let mut row_ptr = Vec::with_capacity(n + 1);
+                row_ptr.push(0usize);
+                let mut col_idx = Vec::with_capacity(nnz);
+                let mut vals = Vec::with_capacity(nnz);
+                let raw_rows = symbolic.row_idx();
+                let raw_vals = pat.mat.val();
+                for col in 0..n {
+                    let r = symbolic.col_range(col);
+                    col_idx.extend_from_slice(&raw_rows[r.clone()]);
+                    vals.extend_from_slice(&raw_vals[r]);
+                    row_ptr.push(col_idx.len());
+                }
+                let csr = CsrMatrix::<f64>::new(n, n, row_ptr, col_idx, vals)?;
+                Self::build_cg_from_csr(
                     csr,
-                    pre,
-                    opts: cg_opts,
-                    info: LinearSolveSummary {
-                        backend: "jacobi+cg".into(),
-                        iterations: 0,
-                        relative_residual: 0.0,
-                    },
-                })
+                    dpn,
+                    rbm_src,
+                    opts,
+                    effective == SolidLinearSolver::AmgCg,
+                )
             }
             SolidLinearSolver::Auto => unreachable!(),
         }
@@ -550,12 +853,17 @@ pub struct CyclicStaticReduction {
     pub is_fixed: Vec<bool>,
     pub u_fixed: Vec<f64>,
     t_rows: Vec<Vec<(usize, f64)>>,
+    dof_to_red: Vec<usize>,
+    pure_dirichlet: bool,
+    zero_u_fixed: bool,
 }
 
 impl CyclicStaticReduction {
     /// Builds the combined Dirichlet + $k=0$ cyclic reduction operator.
     ///
     /// When `cyclic` is `None`, reduces strictly by eliminating `fixed_dofs`.
+    /// Scalar fields (`dpn == 1`) pair high/low sector nodes with unit weight (`T_hi = T_lo`),
+    /// while vector fields (`dpn == 2` or `3`) apply the $z$-axis sector rotation $\mathbf{R}(\alpha)$.
     pub fn new(
         n_nodes: usize,
         dpn: usize,
@@ -580,6 +888,13 @@ impl CyclicStaticReduction {
         let mut alpha_rad = 0.0;
         let mut ca = 1.0;
         let mut sa = 0.0;
+        let link_entry = |a: usize, b: usize, ca: f64, sa: f64| -> f64 {
+            if dpn == 1 {
+                if a == 0 && b == 0 { 1.0 } else { 0.0 }
+            } else {
+                rot_entry(a, b, ca, sa)
+            }
+        };
 
         if let Some(cyc) = cyclic {
             if cyc.n_sectors < 2 {
@@ -590,9 +905,6 @@ impl CyclicStaticReduction {
                     "CyclicSymmetry dofs_per_node ({}) differs from analysis dofs_per_node ({dpn})",
                     cyc.dofs_per_node
                 ));
-            }
-            if dpn < 2 {
-                return Err("vector cyclic symmetry requires dofs_per_node >= 2".into());
             }
             alpha_rad = 2.0 * PI / cyc.n_sectors as f64;
             (ca, sa) = (alpha_rad.cos(), alpha_rad.sin());
@@ -614,7 +926,7 @@ impl CyclicStaticReduction {
                         is_fixed[hi * dpn + a] = true;
                         let mut v = 0.0;
                         for b in 0..dpn {
-                            v += rot_entry(a, b, ca, sa) * u_fixed[lo * dpn + b];
+                            v += link_entry(a, b, ca, sa) * u_fixed[lo * dpn + b];
                         }
                         u_fixed[hi * dpn + a] = v;
                     }
@@ -623,7 +935,7 @@ impl CyclicStaticReduction {
                         is_fixed[lo * dpn + a] = true;
                         let mut v = 0.0;
                         for b in 0..dpn {
-                            v += rot_entry(b, a, ca, sa) * u_fixed[hi * dpn + b];
+                            v += link_entry(b, a, ca, sa) * u_fixed[hi * dpn + b];
                         }
                         u_fixed[lo * dpn + a] = v;
                     }
@@ -653,13 +965,26 @@ impl CyclicStaticReduction {
             }
             let a = d % dpn;
             for b in 0..dpn {
-                let r = rot_entry(a, b, ca, sa);
+                let r = link_entry(a, b, ca, sa);
                 let ld = lo * dpn + b;
                 if r != 0.0 && red[ld] != usize::MAX {
                     t_rows[d].push((red[ld], r));
                 }
             }
         }
+
+        let pure_dirichlet = t_rows
+            .iter()
+            .all(|row| row.is_empty() || (row.len() == 1 && row[0].1 == 1.0));
+        let dof_to_red = if pure_dirichlet {
+            t_rows
+                .iter()
+                .map(|row| if row.is_empty() { usize::MAX } else { row[0].0 })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let zero_u_fixed = u_fixed.iter().all(|&v| v == 0.0);
 
         Ok(Self {
             ndof,
@@ -669,6 +994,9 @@ impl CyclicStaticReduction {
             is_fixed,
             u_fixed,
             t_rows,
+            dof_to_red,
+            pure_dirichlet,
+            zero_u_fixed,
         })
     }
 
@@ -1183,6 +1511,29 @@ struct PrecomputedElem {
     b_centroid: Vec<f64>,
 }
 
+/// Controls which element operator matrices [`SolidFemWorkspace`] precomputes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceNeeds {
+    pub mass: bool,
+    pub thermal: bool,
+    pub thermo_elastic: bool,
+}
+
+impl WorkspaceNeeds {
+    /// Precomputes stiffness, consistent/lumped mass, thermal conductivity, scalar load, and thermo-elastic coupling.
+    pub const ALL: Self = Self {
+        mass: true,
+        thermal: true,
+        thermo_elastic: true,
+    };
+    /// Precomputes elastic stiffness and strain-displacement kinematics only (skips mass, thermal, and thermo-elastic matrices).
+    pub const ELASTIC_ONLY: Self = Self {
+        mass: false,
+        thermal: false,
+        thermo_elastic: false,
+    };
+}
+
 /// Precomputed unit-property finite element workspace for unstructured `Tri3`, `Tri6`, `Tet4`, or
 /// `Tet10` meshes ([`Mesh`]), reused across topology optimization iterations.
 #[derive(Clone, Debug)]
@@ -1214,6 +1565,8 @@ pub struct SolidFemWorkspace {
     pub gp_n: Vec<Vec<Vec<f64>>>,
     pub gp_weights: Vec<Vec<f64>>,
     pub b_centroid: Vec<Vec<f64>>,
+    elems_hash: u64,
+    active_elems: Option<Vec<bool>>,
 }
 
 impl SolidFemWorkspace {
@@ -1226,6 +1579,39 @@ impl SolidFemWorkspace {
         thickness: f64,
         alpha_th: f64,
     ) -> Result<Self, String> {
+        Self::new_with_needs(mesh, nu, plane, thickness, alpha_th, WorkspaceNeeds::ALL, None)
+    }
+
+    /// Precomputes elastic stiffness and Gauss-point $\mathbf{B}$ matrices only, skipping mass,
+    /// thermal conductivity, scalar heat load, and thermo-elastic coupling precomputation.
+    pub fn new_elastic_only(
+        mesh: &Mesh,
+        nu: f64,
+        plane: PlaneKind,
+        thickness: f64,
+    ) -> Result<Self, String> {
+        Self::new_with_needs(
+            mesh,
+            nu,
+            plane,
+            thickness,
+            0.0,
+            WorkspaceNeeds::ELASTIC_ONLY,
+            None,
+        )
+    }
+
+    /// Precomputes requested element operators in parallel on `mesh`, optionally skipping
+    /// elements where `active_elems[ei] == false`.
+    pub fn new_with_needs(
+        mesh: &Mesh,
+        nu: f64,
+        plane: PlaneKind,
+        thickness: f64,
+        alpha_th: f64,
+        needs: WorkspaceNeeds,
+        active_elems: Option<&[bool]>,
+    ) -> Result<Self, String> {
         let dim = match mesh.shape {
             ElemShape::Tri3 | ElemShape::Tri6 => 2,
             ElemShape::Tet4 | ElemShape::Tet10 => 3,
@@ -1237,6 +1623,15 @@ impl SolidFemWorkspace {
         };
         if mesh.elems.is_empty() {
             return Err("SolidFemWorkspace: mesh has no elements".into());
+        }
+        if let Some(mask) = active_elems
+            && mask.len() != mesh.elems.len()
+        {
+            return Err(format!(
+                "SolidFemWorkspace active_elems length {} != n_elems {}",
+                mask.len(),
+                mesh.elems.len()
+            ));
         }
         if !(thickness > 0.0) || !thickness.is_finite() {
             return Err(format!("thickness must be positive (got {thickness})"));
@@ -1264,6 +1659,21 @@ impl SolidFemWorkspace {
         let n_edof = nn * dpn;
         let n_voigt = if dim == 2 { 3 } else { 6 };
         let eff_thick = if dim == 2 { thickness } else { 1.0 };
+
+        let mut elems_hash: u64 = 0xcbf29ce484222325;
+        for &val in &[n_nodes as u64, mesh.elems.len() as u64, nn as u64, dpn as u64] {
+            elems_hash ^= val;
+            elems_hash = elems_hash.wrapping_mul(0x100000001b3);
+        }
+        for (ei, el) in mesh.elems.iter().enumerate() {
+            let act = active_elems.is_none_or(|m| m[ei]);
+            elems_hash ^= act as u64;
+            elems_hash = elems_hash.wrapping_mul(0x100000001b3);
+            for &nd in el {
+                elems_hash ^= nd as u64;
+                elems_hash = elems_hash.wrapping_mul(0x100000001b3);
+            }
+        }
 
         let d2 = unit_constitutive_2d(nu, plane);
         let d3 = unit_constitutive_3d(nu);
@@ -1299,6 +1709,10 @@ impl SolidFemWorkspace {
         };
         let q_m_tet4 = quad::tetrahedron(2);
         let (q_m_tet10_pts, q_m_tet10_w) = tet_quad_deg5();
+        let need_scalar_load = needs.thermal || needs.thermo_elastic;
+        let need_high_quad_2d = needs.mass || need_scalar_load;
+        let need_high_quad_3d =
+            needs.mass || need_scalar_load || mesh.shape == ElemShape::Tet10;
 
         let pre_elems: Vec<PrecomputedElem> = (0..mesh.elems.len())
             .into_par_iter()
@@ -1318,22 +1732,52 @@ impl SolidFemWorkspace {
                 cen[1] *= inv_nn;
                 cen[2] *= inv_nn;
 
+                if let Some(mask) = active_elems
+                    && !mask[ei]
+                {
+                    return Ok(PrecomputedElem {
+                        volume: 0.0,
+                        centroid: cen,
+                        ke_unit: Vec::new(),
+                        me_unit: Vec::new(),
+                        me_lumped_diag: Vec::new(),
+                        kt_unit: Vec::new(),
+                        cth_unit: Vec::new(),
+                        m_scalar_load: Vec::new(),
+                        gp_b: Vec::new(),
+                        gp_n: Vec::new(),
+                        gp_weights: Vec::new(),
+                        b_centroid: Vec::new(),
+                    });
+                }
+
                 let mut ke = vec![0.0; n_edof * n_edof];
-                let mut me = vec![0.0; n_edof * n_edof];
-                let mut kt = vec![0.0; nn * nn];
-                let mut cth = vec![0.0; n_edof * nn];
-                let mut m_sc = vec![0.0; nn];
+                let mut me = if needs.mass { vec![0.0; n_edof * n_edof] } else { Vec::new() };
+                let mut kt = if needs.thermal { vec![0.0; nn * nn] } else { Vec::new() };
+                let mut cth = if needs.thermo_elastic {
+                    vec![0.0; n_edof * nn]
+                } else {
+                    Vec::new()
+                };
+                let mut m_sc = if need_scalar_load { vec![0.0; nn] } else { Vec::new() };
                 let mut volume = 0.0;
 
                 if dim == 2 {
                     let n_gp = q_k_tri.pts.len();
                     let mut gp_b = Vec::with_capacity(n_gp);
-                    let mut gp_n = Vec::with_capacity(n_gp);
+                    let mut gp_n = if needs.thermo_elastic {
+                        Vec::with_capacity(n_gp)
+                    } else {
+                        Vec::new()
+                    };
                     let mut gp_weights = Vec::with_capacity(n_gp);
 
                     for (xi, &w) in q_k_tri.pts.iter().zip(&q_k_tri.w) {
                         let (n, dn, _, det) = eval_jacobian_2d(mesh.shape, &coords[..nn], *xi)?;
                         let wt = w * det * eff_thick;
+                        if !need_high_quad_2d {
+                            volume += wt;
+                        }
                         let mut bmat = vec![0.0; 3 * n_edof];
                         for a in 0..nn {
                             bmat[2 * a] = dn[a][0];
@@ -1352,31 +1796,55 @@ impl SolidFemWorkspace {
                                 ke[i * n_edof + j] += wt
                                     * (db0 * bmat[j] + db1 * bmat[n_edof + j] + db2 * bmat[2 * n_edof + j]);
                             }
-                            let bt_da = b0i * d_alpha_2[0] + b1i * d_alpha_2[1] + b2i * d_alpha_2[2];
-                            for a in 0..nn {
-                                cth[i * nn + a] += wt * bt_da * n[a];
-                            }
                         }
-                        for a in 0..nn {
-                            for b in 0..nn {
-                                kt[a * nn + b] += wt * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1]);
+                        if needs.thermal {
+                            for a in 0..nn {
+                                for b in 0..nn {
+                                    kt[a * nn + b] += wt * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1]);
+                                }
                             }
                         }
                         gp_b.push(bmat);
-                        gp_n.push(n[..nn].to_vec());
+                        if needs.thermo_elastic {
+                            gp_n.push(n[..nn].to_vec());
+                        }
                         gp_weights.push(wt);
                     }
 
-                    for (xi, &w) in q_m_tri.pts.iter().zip(&q_m_tri.w) {
-                        let (n, _, _, det) = eval_jacobian_2d(mesh.shape, &coords[..nn], *xi)?;
-                        let wt = w * det * eff_thick;
-                        volume += wt;
-                        for a in 0..nn {
-                            m_sc[a] += wt * n[a];
-                            for b in 0..nn {
-                                let v = wt * n[a] * n[b];
-                                me[(2 * a) * n_edof + 2 * b] += v;
-                                me[(2 * a + 1) * n_edof + 2 * b + 1] += v;
+                    if need_high_quad_2d {
+                        for (xi, &w) in q_m_tri.pts.iter().zip(&q_m_tri.w) {
+                            let (n, dn, _, det) = eval_jacobian_2d(mesh.shape, &coords[..nn], *xi)?;
+                            let wt = w * det * eff_thick;
+                            volume += wt;
+                            if needs.mass || need_scalar_load {
+                                for a in 0..nn {
+                                    if need_scalar_load {
+                                        m_sc[a] += wt * n[a];
+                                    }
+                                    if needs.mass {
+                                        for b in 0..nn {
+                                            let v = wt * n[a] * n[b];
+                                            me[(2 * a) * n_edof + 2 * b] += v;
+                                            me[(2 * a + 1) * n_edof + 2 * b + 1] += v;
+                                        }
+                                    }
+                                }
+                            }
+                            if needs.thermo_elastic {
+                                // Integrate B^T D_hat 1 N on degree-4 (Tri6) / degree-2 (Tri3) rule
+                                // so cubic thermo-elastic coupling is exact.
+                                for c in 0..nn {
+                                    let (dx, dy) = (dn[c][0], dn[c][1]);
+                                    let bt_da_x = dx * d_alpha_2[0] + dy * d_alpha_2[2];
+                                    let bt_da_y = dy * d_alpha_2[1] + dx * d_alpha_2[2];
+                                    let row_x = (2 * c) * nn;
+                                    let row_y = (2 * c + 1) * nn;
+                                    for a in 0..nn {
+                                        let wna = wt * n[a];
+                                        cth[row_x + a] += wna * bt_da_x;
+                                        cth[row_y + a] += wna * bt_da_y;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1391,7 +1859,11 @@ impl SolidFemWorkspace {
                         b_cen[2 * n_edof + 2 * a + 1] = dn_c[a][0];
                     }
 
-                    let me_lumped_diag = hrz_lump(&me, n_edof, dpn, volume);
+                    let me_lumped_diag = if needs.mass {
+                        hrz_lump(&me, n_edof, dpn, volume)
+                    } else {
+                        Vec::new()
+                    };
                     Ok(PrecomputedElem {
                         volume,
                         centroid: cen,
@@ -1409,12 +1881,19 @@ impl SolidFemWorkspace {
                 } else {
                     let n_gp = q_k_tet.pts.len();
                     let mut gp_b = Vec::with_capacity(n_gp);
-                    let mut gp_n = Vec::with_capacity(n_gp);
+                    let mut gp_n = if needs.thermo_elastic {
+                        Vec::with_capacity(n_gp)
+                    } else {
+                        Vec::new()
+                    };
                     let mut gp_weights = Vec::with_capacity(n_gp);
 
                     for (xi, &w) in q_k_tet.pts.iter().zip(&q_k_tet.w) {
                         let (n, dn, _, det) = eval_jacobian_3d(mesh.shape, &coords[..nn], *xi)?;
                         let wt = w * det;
+                        if !need_high_quad_3d {
+                            volume += wt;
+                        }
                         let mut bmat = vec![0.0; 6 * n_edof];
                         for a in 0..nn {
                             let (dx, dy, dz) = (dn[a][0], dn[a][1], dn[a][2]);
@@ -1445,39 +1924,66 @@ impl SolidFemWorkspace {
                                 }
                                 ke[i * n_edof + j] += wt * sum;
                             }
-                            let bt_da: f64 = (0..6).map(|r| bmat[r * n_edof + i] * d_alpha_3[r]).sum();
-                            for a in 0..nn {
-                                cth[i * nn + a] += wt * bt_da * n[a];
-                            }
                         }
-                        for a in 0..nn {
-                            for b in 0..nn {
-                                kt[a * nn + b] += wt
-                                    * (dn[a][0] * dn[b][0]
-                                        + dn[a][1] * dn[b][1]
-                                        + dn[a][2] * dn[b][2]);
+                        if needs.thermal {
+                            for a in 0..nn {
+                                for b in 0..nn {
+                                    kt[a * nn + b] += wt
+                                        * (dn[a][0] * dn[b][0]
+                                            + dn[a][1] * dn[b][1]
+                                            + dn[a][2] * dn[b][2]);
+                                }
                             }
                         }
                         gp_b.push(bmat);
-                        gp_n.push(n[..nn].to_vec());
+                        if needs.thermo_elastic {
+                            gp_n.push(n[..nn].to_vec());
+                        }
                         gp_weights.push(wt);
                     }
 
-                    let (m_pts, m_ws): (&[[f64; 3]], &[f64]) = if mesh.shape == ElemShape::Tet4 {
-                        (&q_m_tet4.pts, &q_m_tet4.w)
-                    } else {
-                        (&q_m_tet10_pts, &q_m_tet10_w)
-                    };
-                    for (xi, &w) in m_pts.iter().zip(m_ws) {
-                        let (n, _, _, det) = eval_jacobian_3d(mesh.shape, &coords[..nn], *xi)?;
-                        let wt = w * det;
-                        volume += wt;
-                        for a in 0..nn {
-                            m_sc[a] += wt * n[a];
-                            for b in 0..nn {
-                                let v = wt * n[a] * n[b];
-                                for r in 0..3 {
-                                    me[(3 * a + r) * n_edof + 3 * b + r] += v;
+                    if need_high_quad_3d {
+                        let (m_pts, m_ws): (&[[f64; 3]], &[f64]) = if mesh.shape == ElemShape::Tet4 {
+                            (&q_m_tet4.pts, &q_m_tet4.w)
+                        } else {
+                            (&q_m_tet10_pts, &q_m_tet10_w)
+                        };
+                        for (xi, &w) in m_pts.iter().zip(m_ws) {
+                            let (n, dn, _, det) = eval_jacobian_3d(mesh.shape, &coords[..nn], *xi)?;
+                            let wt = w * det;
+                            volume += wt;
+                            if needs.mass || need_scalar_load {
+                                for a in 0..nn {
+                                    if need_scalar_load {
+                                        m_sc[a] += wt * n[a];
+                                    }
+                                    if needs.mass {
+                                        for b in 0..nn {
+                                            let v = wt * n[a] * n[b];
+                                            for r in 0..3 {
+                                                me[(3 * a + r) * n_edof + 3 * b + r] += v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if needs.thermo_elastic {
+                                // Integrate B^T D_hat 1 N on degree-5 15-pt (Tet10) / degree-2 (Tet4)
+                                // rule so cubic thermo-elastic coupling is exact.
+                                for c in 0..nn {
+                                    let (dx, dy, dz) = (dn[c][0], dn[c][1], dn[c][2]);
+                                    let bt_da_x = dx * d_alpha_3[0] + dz * d_alpha_3[4] + dy * d_alpha_3[5];
+                                    let bt_da_y = dy * d_alpha_3[1] + dz * d_alpha_3[3] + dx * d_alpha_3[5];
+                                    let bt_da_z = dz * d_alpha_3[2] + dy * d_alpha_3[3] + dx * d_alpha_3[4];
+                                    let row_x = (3 * c) * nn;
+                                    let row_y = (3 * c + 1) * nn;
+                                    let row_z = (3 * c + 2) * nn;
+                                    for a in 0..nn {
+                                        let wna = wt * n[a];
+                                        cth[row_x + a] += wna * bt_da_x;
+                                        cth[row_y + a] += wna * bt_da_y;
+                                        cth[row_z + a] += wna * bt_da_z;
+                                    }
                                 }
                             }
                         }
@@ -1500,7 +2006,11 @@ impl SolidFemWorkspace {
                         b_cen[5 * n_edof + col + 1] = dx;
                     }
 
-                    let me_lumped_diag = hrz_lump(&me, n_edof, dpn, volume);
+                    let me_lumped_diag = if needs.mass {
+                        hrz_lump(&me, n_edof, dpn, volume)
+                    } else {
+                        Vec::new()
+                    };
                     Ok(PrecomputedElem {
                         volume,
                         centroid: cen,
@@ -1577,6 +2087,8 @@ impl SolidFemWorkspace {
             gp_n,
             gp_weights,
             b_centroid,
+            elems_hash,
+            active_elems: active_elems.map(|m| m.to_vec()),
         })
     }
 
@@ -1662,9 +2174,12 @@ impl SolidFemWorkspace {
         let per_elem: Vec<Vec<(u32, u32, f64)>> = (0..self.n_elems)
             .into_par_iter()
             .map(|ei| {
+                let ke = &self.ke_unit[ei];
+                if ke.is_empty() {
+                    return Vec::new();
+                }
                 let mod_e = elem_moduli[ei];
                 let dofs = self.elem_dofs(ei);
-                let ke = &self.ke_unit[ei];
                 let mut local = Vec::with_capacity(self.n_edof * self.n_edof);
                 for r in 0..self.n_edof {
                     let dr = dofs[r] as u32;
@@ -1693,9 +2208,12 @@ impl SolidFemWorkspace {
             .into_par_iter()
             .map(|ei| {
                 let rho_e = elem_densities[ei];
-                let dofs = self.elem_dofs(ei);
                 if lumped {
                     let md = &self.me_lumped_diag[ei];
+                    if md.is_empty() {
+                        return Vec::new();
+                    }
+                    let dofs = self.elem_dofs(ei);
                     let mut local = Vec::with_capacity(self.n_edof);
                     for r in 0..self.n_edof {
                         local.push((dofs[r] as u32, dofs[r] as u32, rho_e * md[r]));
@@ -1703,6 +2221,10 @@ impl SolidFemWorkspace {
                     local
                 } else {
                     let me = &self.me_unit[ei];
+                    if me.is_empty() {
+                        return Vec::new();
+                    }
+                    let dofs = self.elem_dofs(ei);
                     let mut local = Vec::with_capacity(self.n_edof * self.n_edof);
                     for r in 0..self.n_edof {
                         let dr = dofs[r] as u32;
@@ -1727,9 +2249,12 @@ impl SolidFemWorkspace {
         let per_elem: Vec<Vec<(u32, u32, f64)>> = (0..self.n_elems)
             .into_par_iter()
             .map(|ei| {
+                let kt = &self.kt_unit[ei];
+                if kt.is_empty() {
+                    return Vec::new();
+                }
                 let k_e = elem_k[ei];
                 let el = &self.elems[ei];
-                let kt = &self.kt_unit[ei];
                 let mut local = Vec::with_capacity(nn * nn);
                 for r in 0..nn {
                     let dr = el[r];
@@ -1975,23 +2500,96 @@ pub fn solve_rotor_centrifugal_stress(
         return Err("lamination thickness must be positive".into());
     }
 
-    let ws_iron = SolidFemWorkspace::new(
-        mesh,
-        cfg.lamination.nu,
-        cfg.lamination.plane,
-        thick,
-        0.0,
-    )?;
-    let ws_mag = if !mag_set.is_empty() {
-        Some(SolidFemWorkspace::new(
-            mesh,
-            cfg.magnet.nu,
-            cfg.lamination.plane,
-            thick,
-            0.0,
-        )?)
-    } else {
-        None
+    let mut iron_mask = vec![false; n_elems];
+    let mut mag_mask = vec![false; n_elems];
+    let mut any_mag = false;
+    for ei in 0..n_elems {
+        let reg = mesh.elem_region_of(ei);
+        let is_iron = iron_set.contains(&reg);
+        let is_mag = mag_set.contains(&reg);
+        iron_mask[ei] = is_iron;
+        if is_mag && !is_iron {
+            mag_mask[ei] = true;
+            any_mag = true;
+        }
+    }
+
+    let (ws_iron, ws_mag) = match cfg.load_model {
+        MagnetLoadModel::NoTensionRadialTransfer => {
+            let ws_i = SolidFemWorkspace::new_with_needs(
+                mesh,
+                cfg.lamination.nu,
+                cfg.lamination.plane,
+                thick,
+                0.0,
+                WorkspaceNeeds::ELASTIC_ONLY,
+                Some(&iron_mask),
+            )?;
+            (ws_i, None)
+        }
+        MagnetLoadModel::Bonded => {
+            if !any_mag || (cfg.magnet.nu - cfg.lamination.nu).abs() < 1e-14 {
+                let mut combined_mask = iron_mask;
+                for (ei, &m) in mag_mask.iter().enumerate() {
+                    combined_mask[ei] |= m;
+                }
+                let ws_i = SolidFemWorkspace::new_with_needs(
+                    mesh,
+                    cfg.lamination.nu,
+                    cfg.lamination.plane,
+                    thick,
+                    0.0,
+                    WorkspaceNeeds::ELASTIC_ONLY,
+                    Some(&combined_mask),
+                )?;
+                (ws_i, None)
+            } else {
+                let ws_i = SolidFemWorkspace::new_with_needs(
+                    mesh,
+                    cfg.lamination.nu,
+                    cfg.lamination.plane,
+                    thick,
+                    0.0,
+                    WorkspaceNeeds::ELASTIC_ONLY,
+                    Some(&iron_mask),
+                )?;
+                let ws_m = SolidFemWorkspace::new_with_needs(
+                    mesh,
+                    cfg.magnet.nu,
+                    cfg.lamination.plane,
+                    thick,
+                    0.0,
+                    WorkspaceNeeds::ELASTIC_ONLY,
+                    Some(&mag_mask),
+                )?;
+                (ws_i, Some(ws_m))
+            }
+        }
+        MagnetLoadModel::ActiveSetGapContact { .. } => {
+            let ws_i = SolidFemWorkspace::new_with_needs(
+                mesh,
+                cfg.lamination.nu,
+                cfg.lamination.plane,
+                thick,
+                0.0,
+                WorkspaceNeeds::ELASTIC_ONLY,
+                Some(&iron_mask),
+            )?;
+            let ws_m = if any_mag {
+                Some(SolidFemWorkspace::new_with_needs(
+                    mesh,
+                    cfg.magnet.nu,
+                    cfg.lamination.plane,
+                    thick,
+                    0.0,
+                    WorkspaceNeeds::ELASTIC_ONLY,
+                    Some(&mag_mask),
+                )?)
+            } else {
+                None
+            };
+            (ws_i, ws_m)
+        }
     };
 
     let bore_fixed = build_bore_dofs(&mesh.nodes, &cfg.bore_bc)?;
@@ -2021,7 +2619,11 @@ pub fn solve_rotor_centrifugal_stress(
                 let (e_mod, rho, ws_ref) = if is_iron {
                     (cfg.lamination.e_pa, cfg.lamination.rho_kg_m3, &ws_iron)
                 } else {
-                    (cfg.magnet.e_pa, cfg.magnet.rho_kg_m3, ws_mag.as_ref().unwrap())
+                    (
+                        cfg.magnet.e_pa,
+                        cfg.magnet.rho_kg_m3,
+                        ws_mag.as_ref().unwrap_or(&ws_iron),
+                    )
                 };
                 let dofs = ws_ref.elem_dofs(ei);
                 let ke = &ws_ref.ke_unit[ei];
@@ -2043,12 +2645,11 @@ pub fn solve_rotor_centrifugal_stress(
             let red = CyclicStaticReduction::new(n_nodes, 2, &fixed, cfg.cyclic)?;
             let k_red = red.restrict_triplets(&trips);
             let rhs_red = red.lifted_rhs(&trips, &f);
-            let rbm = red.rigid_body_near_nullspace(&mesh.nodes);
             let fac = FactorizedSpd::build(
                 red.n_reduced,
                 &k_red,
                 2,
-                Some(rbm),
+                Some((&red, &mesh.nodes)),
                 &cfg.solver,
                 &mut cache,
             )?;
@@ -2113,12 +2714,11 @@ pub fn solve_rotor_centrifugal_stress(
             let red = CyclicStaticReduction::new(n_nodes, 2, &fixed, cfg.cyclic)?;
             let k_red = red.restrict_triplets(&trips);
             let rhs_red = red.lifted_rhs(&trips, &f);
-            let rbm = red.rigid_body_near_nullspace(&mesh.nodes);
             let fac = FactorizedSpd::build(
                 red.n_reduced,
                 &k_red,
                 2,
-                Some(rbm),
+                Some((&red, &mesh.nodes)),
                 &cfg.solver,
                 &mut cache,
             )?;
@@ -2158,7 +2758,11 @@ pub fn solve_rotor_centrifugal_stress(
             continue;
         }
         let e_mod = if is_iron { cfg.lamination.e_pa } else { cfg.magnet.e_pa };
-        let ws_ref = if is_iron { &ws_iron } else { ws_mag.as_ref().unwrap() };
+        let ws_ref = if is_iron {
+            &ws_iron
+        } else {
+            ws_mag.as_ref().unwrap_or(&ws_iron)
+        };
         ws_ref.gather_elem_u(ei, &u_full, &mut ue);
         let sig_cen = ws_ref.eval_stress_voigt_with_b(&ws_ref.b_centroid[ei], &ue, e_mod);
         elem_stress_voigt[ei] = [sig_cen[0], sig_cen[1], sig_cen[2]];
@@ -2676,12 +3280,18 @@ fn solve_rotor_active_set_gap_contact(
         let mi = dup_map[&ni];
         let l_trib = node_len.get(&ni).copied().unwrap_or(h_avg);
         let kw = 1e-5 * cfg.magnet.e_pa * thick * l_trib / h_avg;
-        for c in 0..2 {
-            let (di, dm) = ((2 * ni + c) as u32, (2 * mi + c) as u32);
-            base_trips.push((di, di, kw));
-            base_trips.push((dm, dm, kw));
-            base_trips.push((di, dm, -kw));
-            base_trips.push((dm, di, -kw));
+        let d_ir = [2 * ni, 2 * ni + 1];
+        let d_pm = [2 * mi, 2 * mi + 1];
+        for a in 0..2 {
+            for b in 0..2 {
+                // Pre-populate 0.0 cross-component (x, y) slots so the sparsity pattern
+                // stays invariant across active-set passes even as contact nodes switch.
+                let (v_self, v_cross) = if a == b { (kw, -kw) } else { (0.0, 0.0) };
+                base_trips.push((d_ir[a] as u32, d_ir[b] as u32, v_self));
+                base_trips.push((d_pm[a] as u32, d_pm[b] as u32, v_self));
+                base_trips.push((d_ir[a] as u32, d_pm[b] as u32, v_cross));
+                base_trips.push((d_pm[a] as u32, d_ir[b] as u32, v_cross));
+            }
         }
     }
 
@@ -2703,7 +3313,6 @@ fn solve_rotor_active_set_gap_contact(
         CyclicSymmetry { n_sectors: cyc.n_sectors, pairs, dofs_per_node: 2 }
     });
     let red = CyclicStaticReduction::new(n_split, 2, &fixed, ext_cyclic.as_ref())?;
-    let rbm = red.rigid_body_near_nullspace(&split_nodes);
 
     let mut active_contact: HashSet<usize> = iface_nodes
         .iter()
@@ -2749,7 +3358,7 @@ fn solve_rotor_active_set_gap_contact(
             red.n_reduced,
             &k_red,
             2,
-            Some(rbm.clone()),
+            Some((&red, &split_nodes)),
             &cfg.solver,
             cache,
         )?;
@@ -2824,8 +3433,179 @@ pub struct ComplianceResult {
     pub solve_info: LinearSolveSummary,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn assemble_and_factor_fixed_or_cyclic(
+    ws: &SolidFemWorkspace,
+    kind: MatrixKind,
+    elem_scales: &[f64],
+    extra_trips: &[(u32, u32, f64)],
+    red: &CyclicStaticReduction,
+    rhs_vectors: &[&[f64]],
+    solver_opts: &SolidSolverOptions,
+    cache: &mut SolidSolverCache,
+) -> Result<(FactorizedSpd, Vec<Vec<f64>>), String> {
+    if red.n_reduced == 0 {
+        return Ok((FactorizedSpd::Empty, vec![vec![]; rhs_vectors.len()]));
+    }
+    let (unit_mats, dpn, stride_1d, ndof) = match kind {
+        MatrixKind::Stiffness => (&ws.ke_unit, ws.dpn, ws.n_edof, ws.ndof()),
+        MatrixKind::Thermal => {
+            if ws.kt_unit.iter().all(|v| v.is_empty()) {
+                return Err(
+                    "thermal evaluation requires SolidFemWorkspace built with thermal operators"
+                        .into(),
+                );
+            }
+            (&ws.kt_unit, 1usize, ws.n_elem_nodes, ws.n_nodes)
+        }
+    };
+
+    if red.pure_dirichlet {
+        let extra_key: Vec<(u32, u32, u64)> = extra_trips
+            .iter()
+            .filter(|&&(_, _, v)| v != 0.0)
+            .map(|&(i, j, v)| (i, j, v.to_bits()))
+            .collect();
+
+        let slot = match kind {
+            MatrixKind::Stiffness => &mut cache.stiffness_pattern,
+            MatrixKind::Thermal => &mut cache.thermal_pattern,
+        };
+        let needs_build = !matches!(
+            slot.as_ref(),
+            Some(pat)
+                if pat.key.kind == kind
+                    && pat.key.n_nodes == ws.n_nodes
+                    && pat.key.n_elems == ws.n_elems
+                    && pat.key.dpn == dpn
+                    && pat.key.stride_1d == stride_1d
+                    && pat.key.elems_hash == ws.elems_hash
+                    && pat.key.n_reduced == red.n_reduced
+                    && pat.key.dof_to_red == red.dof_to_red
+                    && pat.key.extra_trips == extra_key
+        );
+        if needs_build {
+            let key = FixedCscPatternKey {
+                kind,
+                n_nodes: ws.n_nodes,
+                n_elems: ws.n_elems,
+                dpn,
+                stride_1d,
+                elems_hash: ws.elems_hash,
+                n_reduced: red.n_reduced,
+                dof_to_red: red.dof_to_red.clone(),
+                extra_trips: extra_key,
+            };
+            *slot = Some(FixedCscPattern::build(key, ws, red, extra_trips)?);
+        }
+        let pat = slot.as_mut().unwrap();
+        pat.assemble_into(unit_mats, elem_scales);
+
+        let rhs_list: Vec<Vec<f64>> = if red.zero_u_fixed {
+            rhs_vectors.iter().map(|f| red.project_vector(f)).collect()
+        } else {
+            let mut k_u0 = vec![0.0; ndof];
+            let mut ue0 = vec![0.0; stride_1d];
+            let mut fe0 = vec![0.0; stride_1d];
+            for ei in 0..ws.n_elems {
+                let u_mat = &unit_mats[ei];
+                if u_mat.is_empty() {
+                    continue;
+                }
+                let mut any_nz = false;
+                if kind == MatrixKind::Stiffness {
+                    let mut p = 0;
+                    for &nd in &ws.elems[ei] {
+                        let base = nd as usize * ws.dpn;
+                        for c in 0..ws.dpn {
+                            let d = base + c;
+                            let v = if red.is_fixed[d] { red.u_fixed[d] } else { 0.0 };
+                            if v != 0.0 {
+                                any_nz = true;
+                            }
+                            ue0[p] = v;
+                            p += 1;
+                        }
+                    }
+                } else {
+                    for (a, &nd) in ws.elems[ei].iter().enumerate() {
+                        let d = nd as usize;
+                        let v = if red.is_fixed[d] { red.u_fixed[d] } else { 0.0 };
+                        if v != 0.0 {
+                            any_nz = true;
+                        }
+                        ue0[a] = v;
+                    }
+                }
+                if !any_nz {
+                    continue;
+                }
+                let s_e = elem_scales[ei];
+                for r in 0..stride_1d {
+                    let row = &u_mat[r * stride_1d..(r + 1) * stride_1d];
+                    let mut sum = 0.0;
+                    for c in 0..stride_1d {
+                        sum += row[c] * ue0[c];
+                    }
+                    fe0[r] = s_e * sum;
+                }
+                if kind == MatrixKind::Stiffness {
+                    ws.scatter_add_elem_u(ei, &fe0, &mut k_u0);
+                } else {
+                    for (a, &nd) in ws.elems[ei].iter().enumerate() {
+                        k_u0[nd as usize] += fe0[a];
+                    }
+                }
+            }
+            for &(i, j, v) in extra_trips {
+                let ju = j as usize;
+                if red.is_fixed[ju] && red.u_fixed[ju] != 0.0 {
+                    k_u0[i as usize] += v * red.u_fixed[ju];
+                }
+            }
+            let mut f_eff = vec![0.0; ndof];
+            rhs_vectors
+                .iter()
+                .map(|f| {
+                    for d in 0..ndof {
+                        f_eff[d] = f[d] - k_u0[d];
+                    }
+                    red.project_vector(&f_eff)
+                })
+                .collect()
+        };
+
+        let rbm_src = (dpn > 1).then_some((red, ws.nodes.as_slice()));
+        let fac = FactorizedSpd::build_from_pattern(pat, dpn, rbm_src, solver_opts)?;
+        return Ok((fac, rhs_list));
+    }
+
+    let mut trips = match kind {
+        MatrixKind::Stiffness => ws.assemble_scaled_stiffness_triplets(elem_scales),
+        MatrixKind::Thermal => ws.assemble_scaled_conductivity_triplets(elem_scales),
+    };
+    if !extra_trips.is_empty() {
+        trips.extend_from_slice(extra_trips);
+    }
+    let k_red = red.restrict_triplets(&trips);
+    let rhs_list: Vec<Vec<f64>> = if red.zero_u_fixed {
+        rhs_vectors.iter().map(|f| red.project_vector(f)).collect()
+    } else {
+        rhs_vectors
+            .iter()
+            .map(|f| red.lifted_rhs(&trips, f))
+            .collect()
+    };
+    let rbm_src = (dpn > 1).then_some((red, ws.nodes.as_slice()));
+    let fac = FactorizedSpd::build(red.n_reduced, &k_red, dpn, rbm_src, solver_opts, cache)?;
+    Ok((fac, rhs_list))
+}
+
 /// Evaluates multi-load-case weighted structural compliance $c = \sum_l w_l \mathbf{f}_l^T \mathbf{u}_l$
-/// and exact self-adjoint sensitivity $\partial c / \partial E_e = -\sum_l w_l \mathbf{u}_{l,e}^T \hat{\mathbf{K}}_e \mathbf{u}_{l,e}$.
+/// and exact discrete sensitivity $\partial c / \partial E_e = -\sum_l w_l \boldsymbol{\lambda}_{l,e}^T \hat{\mathbf{K}}_e \mathbf{u}_{l,e}$
+/// (using the self-adjoint shortcut $\boldsymbol{\lambda}_l = \mathbf{u}_l$ when all Dirichlet
+/// displacements are zero, and solving separate adjoints $\mathbf{K}_r \boldsymbol{\lambda}_{r,l} = \mathbf{T}^T \mathbf{f}_l$
+/// when any prescribed Dirichlet displacement is nonzero).
 pub fn eval_compliance_unstructured(
     ws: &SolidFemWorkspace,
     elem_moduli: &[f64],
@@ -2848,16 +3628,19 @@ pub fn eval_compliance_unstructured(
         }
     }
 
-    let trips = ws.assemble_scaled_stiffness_triplets(elem_moduli);
     let red = CyclicStaticReduction::new(ws.n_nodes, ws.dpn, fixed_dofs, cyclic)?;
-    let k_red = red.restrict_triplets(&trips);
-    let rhs_list: Vec<Vec<f64>> = load_cases
-        .iter()
-        .map(|lc| red.lifted_rhs(&trips, lc.forces))
-        .collect();
-    let rbm = red.rigid_body_near_nullspace(&ws.nodes);
-    let fac = FactorizedSpd::build(red.n_reduced, &k_red, ws.dpn, Some(rbm), solver_opts, cache)?;
-    let (q_list, solve_info) = fac.solve_multi(&rhs_list)?;
+    let f_refs: Vec<&[f64]> = load_cases.iter().map(|lc| lc.forces).collect();
+    let (fac, rhs_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Stiffness,
+        elem_moduli,
+        &[],
+        &red,
+        &f_refs,
+        solver_opts,
+        cache,
+    )?;
+    let (q_list, mut solve_info) = fac.solve_multi(&rhs_list)?;
 
     let mut displacements = Vec::with_capacity(load_cases.len());
     let mut case_compliances = Vec::with_capacity(load_cases.len());
@@ -2870,15 +3653,45 @@ pub fn eval_compliance_unstructured(
         displacements.push(u);
     }
 
+    let adjoints_opt = if red.zero_u_fixed {
+        None
+    } else {
+        let adj_rhs: Vec<Vec<f64>> = load_cases
+            .iter()
+            .map(|lc| red.project_vector(lc.forces))
+            .collect();
+        let (adj_q_list, adj_info) = fac.solve_multi(&adj_rhs)?;
+        solve_info.iterations += adj_info.iterations;
+        solve_info.relative_residual = solve_info.relative_residual.max(adj_info.relative_residual);
+        Some(
+            adj_q_list
+                .iter()
+                .map(|qa| red.scatter_adjoint(qa))
+                .collect::<Vec<_>>(),
+        )
+    };
+
     let d_compliance_de: Vec<f64> = (0..ws.n_elems)
         .into_par_iter()
         .map(|ei| {
             let mut ue = vec![0.0; ws.n_edof];
+            let mut le = vec![0.0; ws.n_edof];
             let ke = &ws.ke_unit[ei];
             let mut sum = 0.0;
-            for (lc, u) in load_cases.iter().zip(&displacements) {
-                ws.gather_elem_u(ei, u, &mut ue);
-                sum -= lc.weight * quad_dot_sym(ke, &ue, &ue);
+            match &adjoints_opt {
+                None => {
+                    for (lc, u) in load_cases.iter().zip(&displacements) {
+                        ws.gather_elem_u(ei, u, &mut ue);
+                        sum -= lc.weight * quad_dot_sym(ke, &ue, &ue);
+                    }
+                }
+                Some(adjs) => {
+                    for ((lc, u), lam) in load_cases.iter().zip(&displacements).zip(adjs) {
+                        ws.gather_elem_u(ei, u, &mut ue);
+                        ws.gather_elem_u(ei, lam, &mut le);
+                        sum -= lc.weight * quad_dot_sym(ke, &le, &ue);
+                    }
+                }
             }
             sum
         })
@@ -2949,11 +3762,24 @@ pub struct StressEvalResult {
     pub solve_info: LinearSolveSummary,
 }
 
-/// Evaluates $qp$-relaxed von Mises stress $\tilde{\sigma}_{e,q} = \bar{\rho}_e^{q_s} \sigma_{\text{vM},0,e,q}$
-/// with smooth overflow-safe KS or $P$-norm aggregation and exact discrete adjoint
-/// $\mathbf{K}^T\boldsymbol{\lambda} = (\partial\sigma_{\text{agg}}/\partial\mathbf{u})^T$.
+/// Combined output of [`eval_compliance_and_ks_stress_unstructured`].
+#[derive(Clone, Debug)]
+pub struct ComplianceAndStressResult {
+    pub compliance: f64,
+    pub aggregated_stress_pa: f64,
+    pub max_stress_pa: f64,
+    /// Peak $qp$-relaxed von Mises stress per element [Pa].
+    pub elem_von_mises_pa: Vec<f64>,
+    pub displacements: Vec<f64>,
+    /// Exact compliance sensitivity $dc / d\bar{\rho}_e$ [J] (empty when `need_grads == false`).
+    pub d_compliance_d_rho: Vec<f64>,
+    /// Exact discrete adjoint derivative $d\sigma_{\text{agg}} / d\bar{\rho}_e$ [Pa] (empty when `need_grads == false`).
+    pub d_stress_d_rho: Vec<f64>,
+    pub solve_info: LinearSolveSummary,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn eval_ks_stress_unstructured(
+fn eval_compliance_and_ks_stress_impl(
     ws: &SolidFemWorkspace,
     rho_phys: &[f64],
     interp: StiffnessInterpolation,
@@ -2962,9 +3788,11 @@ pub fn eval_ks_stress_unstructured(
     fixed_dofs: &[(usize, f64)],
     cyclic: Option<&CyclicSymmetry>,
     loads: &[f64],
+    need_compliance_grad: bool,
+    need_grads: bool,
     solver_opts: &SolidSolverOptions,
     cache: &mut SolidSolverCache,
-) -> Result<StressEvalResult, String> {
+) -> Result<ComplianceAndStressResult, String> {
     if rho_phys.len() != ws.n_elems {
         return Err(format!("rho_phys length {} != n_elems {}", rho_phys.len(), ws.n_elems));
     }
@@ -2977,21 +3805,33 @@ pub fn eval_ks_stress_unstructured(
     };
 
     let mut moduli = Vec::with_capacity(ws.n_elems);
-    let mut dmod = Vec::with_capacity(ws.n_elems);
+    let mut dmod = if need_grads {
+        Vec::with_capacity(ws.n_elems)
+    } else {
+        Vec::new()
+    };
     for &r in rho_phys {
         let (e, de) = interp.eval(r);
         moduli.push(e);
-        dmod.push(de);
+        if need_grads {
+            dmod.push(de);
+        }
     }
 
-    let trips = ws.assemble_scaled_stiffness_triplets(&moduli);
     let red = CyclicStaticReduction::new(ws.n_nodes, ws.dpn, fixed_dofs, cyclic)?;
-    let k_red = red.restrict_triplets(&trips);
-    let rhs_red = red.lifted_rhs(&trips, loads);
-    let rbm = red.rigid_body_near_nullspace(&ws.nodes);
-    let fac = FactorizedSpd::build(red.n_reduced, &k_red, ws.dpn, Some(rbm), solver_opts, cache)?;
-    let (q, info_fwd) = fac.solve(&rhs_red)?;
+    let (fac, rhs_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Stiffness,
+        &moduli,
+        &[],
+        &red,
+        &[loads],
+        solver_opts,
+        cache,
+    )?;
+    let (q, info_fwd) = fac.solve(&rhs_list[0])?;
     let u = red.scatter(&q);
+    let compliance: f64 = loads.iter().zip(&u).map(|(f, ui)| f * ui).sum();
 
     let eps0 = 1e-12;
     let plane_opt = (ws.dim == 2).then_some(ws.plane);
@@ -3002,8 +3842,13 @@ pub fn eval_ks_stress_unstructured(
         eta: f64,
         d_eta: f64,
     }
-    let mut gp_samples: Vec<Vec<GpStressSample>> = Vec::with_capacity(ws.n_elems);
+    let mut gp_samples: Vec<Vec<GpStressSample>> = if need_grads {
+        Vec::with_capacity(ws.n_elems)
+    } else {
+        Vec::new()
+    };
     let mut all_stilde = Vec::new();
+    let need_vols = matches!(agg, StressAggregation::PNorm { volume_weighted: true, .. });
     let mut all_vols = Vec::new();
     let mut elem_von_mises_pa = vec![0.0; ws.n_elems];
     let mut max_stress_pa = 0.0_f64;
@@ -3014,7 +3859,11 @@ pub fn eval_ks_stress_unstructured(
         let (eta, d_eta) = qp_relax_factor(r, q_stress);
         ws.gather_elem_u(ei, &u, &mut ue);
         let n_gp = ws.gp_b[ei].len();
-        let mut e_samples = Vec::with_capacity(n_gp);
+        let mut e_samples = if need_grads {
+            Vec::with_capacity(n_gp)
+        } else {
+            Vec::new()
+        };
         let mut elem_max = 0.0_f64;
         for (q_idx, bmat) in ws.gp_b[ei].iter().enumerate() {
             let sig0 = ws.eval_stress_voigt_with_b(bmat, &ue, e0_ref);
@@ -3024,11 +3873,17 @@ pub fn eval_ks_stress_unstructured(
             elem_max = elem_max.max(stilde);
             max_stress_pa = max_stress_pa.max(stilde);
             all_stilde.push(stilde);
-            all_vols.push(ws.gp_weights[ei][q_idx]);
-            e_samples.push(GpStressSample { sig0, svm0, eta, d_eta });
+            if need_vols {
+                all_vols.push(ws.gp_weights[ei][q_idx]);
+            }
+            if need_grads {
+                e_samples.push(GpStressSample { sig0, svm0, eta, d_eta });
+            }
         }
         elem_von_mises_pa[ei] = elem_max;
-        gp_samples.push(e_samples);
+        if need_grads {
+            gp_samples.push(e_samples);
+        }
     }
 
     let (aggregated_stress_pa, gp_weights_agg) = match agg {
@@ -3039,14 +3894,28 @@ pub fn eval_ks_stress_unstructured(
         }
     };
 
+    if !need_grads {
+        return Ok(ComplianceAndStressResult {
+            compliance,
+            aggregated_stress_pa,
+            max_stress_pa,
+            elem_von_mises_pa,
+            displacements: u,
+            d_compliance_d_rho: Vec::new(),
+            d_stress_d_rho: Vec::new(),
+            solve_info: info_fwd,
+        });
+    }
+
     let mut f_adj = vec![0.0; ndof];
     let mut d_explicit = vec![0.0; ws.n_elems];
     let mut gp_cursor = 0usize;
     let d2 = unit_constitutive_2d(ws.nu, ws.plane);
     let d3 = unit_constitutive_3d(ws.nu);
+    let mut fe_adj = vec![0.0; ws.n_edof];
 
     for ei in 0..ws.n_elems {
-        let mut fe_adj = vec![0.0; ws.n_edof];
+        fe_adj.fill(0.0);
         for (q_idx, sample) in gp_samples[ei].iter().enumerate() {
             let w = gp_weights_agg[gp_cursor];
             gp_cursor += 1;
@@ -3084,9 +3953,19 @@ pub fn eval_ks_stress_unstructured(
         ws.scatter_add_elem_u(ei, &fe_adj, &mut f_adj);
     }
 
-    let rhs_adj_red = red.project_vector(&f_adj);
-    let (q_adj, info_adj) = fac.solve(&rhs_adj_red)?;
-    let lam = red.scatter_adjoint(&q_adj);
+    let rhs_adj_stress = red.project_vector(&f_adj);
+    let (lam_stress, lam_comp_opt, info_adj) = if need_compliance_grad && !red.zero_u_fixed {
+        let rhs_adj_comp = red.project_vector(loads);
+        let (sols, info_a) = fac.solve_multi(&[rhs_adj_stress, rhs_adj_comp])?;
+        (
+            red.scatter_adjoint(&sols[0]),
+            Some(red.scatter_adjoint(&sols[1])),
+            info_a,
+        )
+    } else {
+        let (q_adj, info_a) = fac.solve(&rhs_adj_stress)?;
+        (red.scatter_adjoint(&q_adj), None, info_a)
+    };
 
     let d_stress_d_rho: Vec<f64> = (0..ws.n_elems)
         .into_par_iter()
@@ -3094,17 +3973,40 @@ pub fn eval_ks_stress_unstructured(
             let mut ue_l = vec![0.0; ws.n_edof];
             let mut le_l = vec![0.0; ws.n_edof];
             ws.gather_elem_u(ei, &u, &mut ue_l);
-            ws.gather_elem_u(ei, &lam, &mut le_l);
+            ws.gather_elem_u(ei, &lam_stress, &mut le_l);
             let implicit = -dmod[ei] * quad_dot_sym(&ws.ke_unit[ei], &le_l, &ue_l);
             d_explicit[ei] + implicit
         })
         .collect();
 
-    Ok(StressEvalResult {
+    let d_compliance_d_rho = if need_compliance_grad {
+        (0..ws.n_elems)
+            .into_par_iter()
+            .map(|ei| {
+                let mut ue_l = vec![0.0; ws.n_edof];
+                ws.gather_elem_u(ei, &u, &mut ue_l);
+                let uku = match &lam_comp_opt {
+                    None => quad_dot_sym(&ws.ke_unit[ei], &ue_l, &ue_l),
+                    Some(lam_c) => {
+                        let mut le_l = vec![0.0; ws.n_edof];
+                        ws.gather_elem_u(ei, lam_c, &mut le_l);
+                        quad_dot_sym(&ws.ke_unit[ei], &le_l, &ue_l)
+                    }
+                };
+                -dmod[ei] * uku
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(ComplianceAndStressResult {
+        compliance,
         aggregated_stress_pa,
         max_stress_pa,
         elem_von_mises_pa,
         displacements: u,
+        d_compliance_d_rho,
         d_stress_d_rho,
         solve_info: LinearSolveSummary {
             backend: info_fwd.backend,
@@ -3114,18 +4016,100 @@ pub fn eval_ks_stress_unstructured(
     })
 }
 
+/// Evaluates $qp$-relaxed von Mises stress $\tilde{\sigma}_{e,q} = \eta(\bar{\rho}_e) \sigma_{\text{vM},0,e,q}$
+/// with smooth overflow-safe KS or $P$-norm aggregation and exact discrete adjoint
+/// $\mathbf{K}^T\boldsymbol{\lambda} = (\partial\sigma_{\text{agg}}/\partial\mathbf{u})^T$.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_ks_stress_unstructured(
+    ws: &SolidFemWorkspace,
+    rho_phys: &[f64],
+    interp: StiffnessInterpolation,
+    q_stress: f64,
+    agg: StressAggregation,
+    fixed_dofs: &[(usize, f64)],
+    cyclic: Option<&CyclicSymmetry>,
+    loads: &[f64],
+    solver_opts: &SolidSolverOptions,
+    cache: &mut SolidSolverCache,
+) -> Result<StressEvalResult, String> {
+    let res = eval_compliance_and_ks_stress_impl(
+        ws,
+        rho_phys,
+        interp,
+        q_stress,
+        agg,
+        fixed_dofs,
+        cyclic,
+        loads,
+        false,
+        true,
+        solver_opts,
+        cache,
+    )?;
+    Ok(StressEvalResult {
+        aggregated_stress_pa: res.aggregated_stress_pa,
+        max_stress_pa: res.max_stress_pa,
+        elem_von_mises_pa: res.elem_von_mises_pa,
+        displacements: res.displacements,
+        d_stress_d_rho: res.d_stress_d_rho,
+        solve_info: res.solve_info,
+    })
+}
+
+/// Evaluates structural compliance and $qp$-relaxed KS/$P$-norm von Mises stress from a single
+/// stiffness assembly, factorization, and forward displacement solve, optionally computing both
+/// exact discrete sensitivities when `need_grads == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_compliance_and_ks_stress_unstructured(
+    ws: &SolidFemWorkspace,
+    rho_phys: &[f64],
+    interp: StiffnessInterpolation,
+    q_stress: f64,
+    agg: StressAggregation,
+    fixed_dofs: &[(usize, f64)],
+    cyclic: Option<&CyclicSymmetry>,
+    loads: &[f64],
+    need_grads: bool,
+    solver_opts: &SolidSolverOptions,
+    cache: &mut SolidSolverCache,
+) -> Result<ComplianceAndStressResult, String> {
+    eval_compliance_and_ks_stress_impl(
+        ws,
+        rho_phys,
+        interp,
+        q_stress,
+        agg,
+        fixed_dofs,
+        cyclic,
+        loads,
+        true,
+        need_grads,
+        solver_opts,
+        cache,
+    )
+}
+
 #[inline]
 fn qp_relax_factor(rho: f64, q_s: f64) -> (f64, f64) {
+    const DELTA: f64 = 1e-4;
+    let r = rho.clamp(0.0, 1.0);
     if q_s == 0.0 {
         return (1.0, 0.0);
     }
-    if rho <= 0.0 {
+    if q_s > 0.0 && q_s < 1.0 {
+        let d_q = DELTA.powf(q_s);
+        let denom = (1.0 + DELTA).powf(q_s) - d_q;
+        let val = ((r + DELTA).powf(q_s) - d_q) / denom;
+        let deriv = q_s * (r + DELTA).powf(q_s - 1.0) / denom;
+        return (val, deriv);
+    }
+    if r <= 0.0 {
         return (0.0, 0.0);
     }
-    if q_s == 1.0 {
-        (rho, 1.0)
+    if (q_s - 1.0).abs() < 1e-15 {
+        (r, 1.0)
     } else {
-        (rho.powf(q_s), q_s * rho.powf(q_s - 1.0))
+        (r.powf(q_s), q_s * r.powf(q_s - 1.0))
     }
 }
 
@@ -3175,27 +4159,33 @@ pub fn eval_compliant_mechanism_unstructured(
         return Err("input_loads and output_extract lengths must equal ndof".into());
     }
 
-    let mut trips = ws.assemble_scaled_stiffness_triplets(elem_moduli);
+    let mut extra_trips = Vec::with_capacity(port_springs.len());
     for ps in port_springs {
         if ps.dof >= ndof {
             return Err(format!("port spring DOF {} out of range (ndof = {ndof})", ps.dof));
         }
         if ps.stiffness != 0.0 {
-            trips.push((ps.dof as u32, ps.dof as u32, ps.stiffness));
+            extra_trips.push((ps.dof as u32, ps.dof as u32, ps.stiffness));
         }
     }
 
     let red = CyclicStaticReduction::new(ws.n_nodes, ws.dpn, fixed_dofs, cyclic)?;
-    let k_red = red.restrict_triplets(&trips);
-    let rhs_fwd = red.lifted_rhs(&trips, input_loads);
+    let (fac, mut rhs_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Stiffness,
+        elem_moduli,
+        &extra_trips,
+        &red,
+        &[input_loads],
+        solver_opts,
+        cache,
+    )?;
+    let rhs_fwd = rhs_list.pop().unwrap();
     let rhs_adj = red.project_vector(output_extract);
-    let rbm = red.rigid_body_near_nullspace(&ws.nodes);
-    let fac = FactorizedSpd::build(red.n_reduced, &k_red, ws.dpn, Some(rbm), solver_opts, cache)?;
-    let (q_fwd, info_fwd) = fac.solve(&rhs_fwd)?;
-    let (q_adj, info_adj) = fac.solve(&rhs_adj)?;
+    let (sols, solve_info) = fac.solve_multi(&[rhs_fwd, rhs_adj])?;
 
-    let u = red.scatter(&q_fwd);
-    let lam = red.scatter_adjoint(&q_adj);
+    let u = red.scatter(&sols[0]);
+    let lam = red.scatter_adjoint(&sols[1]);
     let u_out: f64 = output_extract.iter().zip(&u).map(|(l, ui)| l * ui).sum();
     let input_compliance: f64 = input_loads.iter().zip(&u).map(|(f, ui)| f * ui).sum();
 
@@ -3216,11 +4206,7 @@ pub fn eval_compliant_mechanism_unstructured(
         displacements: u,
         adjoint: lam,
         d_u_out_d_e,
-        solve_info: LinearSolveSummary {
-            backend: info_fwd.backend,
-            iterations: info_fwd.iterations + info_adj.iterations,
-            relative_residual: info_fwd.relative_residual.max(info_adj.relative_residual),
-        },
+        solve_info,
     })
 }
 
@@ -3580,9 +4566,12 @@ pub fn eval_thermal_conduction_unstructured(
         dks_cond.push(dk);
     }
 
-    let mut trips = ws.assemble_scaled_conductivity_triplets(&ks_cond);
+    let mut robin_trips = Vec::new();
     let mut q_tot = nodal_heat_w.to_vec();
     if let Some(hg) = elem_heat_gen_w_m3 {
+        if ws.m_scalar_load.iter().all(|v| v.is_empty()) {
+            return Err("elem_heat_gen requires SolidFemWorkspace built with thermal operators".into());
+        }
         for (ei, &(q_e, _)) in hg.iter().enumerate() {
             if q_e == 0.0 {
                 continue;
@@ -3592,13 +4581,20 @@ pub fn eval_thermal_conduction_unstructured(
             }
         }
     }
-    assemble_robin_faces(ws, robin_faces, &mut trips, &mut q_tot)?;
+    assemble_robin_faces(ws, robin_faces, &mut robin_trips, &mut q_tot)?;
 
     let red = CyclicStaticReduction::new(ws.n_nodes, 1, fixed_temps, None)?;
-    let k_red = red.restrict_triplets(&trips);
-    let rhs_red = red.lifted_rhs(&trips, &q_tot);
-    let fac = FactorizedSpd::build(red.n_reduced, &k_red, 1, None, solver_opts, cache)?;
-    let (t_red, info_fwd) = fac.solve(&rhs_red)?;
+    let (fac, rhs_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Thermal,
+        &ks_cond,
+        &robin_trips,
+        &red,
+        &[&q_tot],
+        solver_opts,
+        cache,
+    )?;
+    let (t_red, info_fwd) = fac.solve(&rhs_list[0])?;
     let temps = red.scatter(&t_red);
 
     let thermal_compliance: f64 = q_tot.iter().zip(&temps).map(|(q, t)| q * t).sum();
@@ -3746,9 +4742,19 @@ pub fn eval_thermo_elastic_unstructured(
         dmod.push(de);
     }
 
-    let mut kt_trips = ws.assemble_scaled_conductivity_triplets(&ks_cond);
+    if ws.alpha_th != 0.0 && ws.cth_unit.iter().all(|v| v.is_empty()) {
+        return Err(
+            "eval_thermo_elastic_unstructured requires SolidFemWorkspace built with thermo-elastic operators"
+                .into(),
+        );
+    }
+
+    let mut robin_trips = Vec::new();
     let mut q_tot = nodal_heat_w.to_vec();
     if let Some(hg) = elem_heat_gen_w_m3 {
+        if ws.m_scalar_load.iter().all(|v| v.is_empty()) {
+            return Err("elem_heat_gen requires SolidFemWorkspace built with thermal operators".into());
+        }
         for (ei, &(q_e, _)) in hg.iter().enumerate() {
             if q_e != 0.0 {
                 for (a, &nd) in ws.elems[ei].iter().enumerate() {
@@ -3757,12 +4763,24 @@ pub fn eval_thermo_elastic_unstructured(
             }
         }
     }
-    assemble_robin_faces(ws, robin_faces, &mut kt_trips, &mut q_tot)?;
-    let red_t = CyclicStaticReduction::new(ws.n_nodes, 1, fixed_temps, None)?;
-    let kt_red = red_t.restrict_triplets(&kt_trips);
-    let rhs_t_red = red_t.lifted_rhs(&kt_trips, &q_tot);
-    let fac_t = FactorizedSpd::build(red_t.n_reduced, &kt_red, 1, None, solver_opts, thermal_cache)?;
-    let (t_red, info_t_fwd) = fac_t.solve(&rhs_t_red)?;
+    assemble_robin_faces(ws, robin_faces, &mut robin_trips, &mut q_tot)?;
+    let thermal_cyclic = cyclic.map(|cyc| CyclicSymmetry {
+        n_sectors: cyc.n_sectors,
+        pairs: cyc.pairs.clone(),
+        dofs_per_node: 1,
+    });
+    let red_t = CyclicStaticReduction::new(ws.n_nodes, 1, fixed_temps, thermal_cyclic.as_ref())?;
+    let (fac_t, rhs_t_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Thermal,
+        &ks_cond,
+        &robin_trips,
+        &red_t,
+        &[&q_tot],
+        solver_opts,
+        thermal_cache,
+    )?;
+    let (t_red, info_t_fwd) = fac_t.solve(&rhs_t_list[0])?;
     let temps = red_t.scatter(&t_red);
     let max_temp_k = temps.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     let delta_t: Vec<f64> = temps.iter().map(|&t| t - t_ref_k).collect();
@@ -3788,20 +4806,18 @@ pub fn eval_thermo_elastic_unstructured(
         ws.scatter_add_elem_u(ei, &fe_th, &mut f_tot);
     }
 
-    let ku_trips = ws.assemble_scaled_stiffness_triplets(&moduli);
     let red_u = CyclicStaticReduction::new(ws.n_nodes, ws.dpn, fixed_disps, cyclic)?;
-    let ku_red = red_u.restrict_triplets(&ku_trips);
-    let rhs_u_red = red_u.lifted_rhs(&ku_trips, &f_tot);
-    let rbm = red_u.rigid_body_near_nullspace(&ws.nodes);
-    let fac_u = FactorizedSpd::build(
-        red_u.n_reduced,
-        &ku_red,
-        ws.dpn,
-        Some(rbm),
+    let (fac_u, rhs_u_list) = assemble_and_factor_fixed_or_cyclic(
+        ws,
+        MatrixKind::Stiffness,
+        &moduli,
+        &[],
+        &red_u,
+        &[&f_tot],
         solver_opts,
         mech_cache,
     )?;
-    let (q_u, info_u_fwd) = fac_u.solve(&rhs_u_red)?;
+    let (q_u, info_u_fwd) = fac_u.solve(&rhs_u_list[0])?;
     let u = red_u.scatter(&q_u);
 
     let e0_ref = match stiff_interp {
@@ -4438,7 +5454,7 @@ mod tests {
         (mesh, fixed, loads)
     }
 
-    fn assert_fd_match(name: &str, rho: &[f64], eps: f64, f: impl Fn(&[f64]) -> (f64, Vec<f64>)) {
+    fn assert_fd_match(name: &str, rho: &[f64], eps: f64, mut f: impl FnMut(&[f64]) -> (f64, Vec<f64>)) {
         let (_, grad) = f(rho);
         let mut max_err = 0.0_f64;
         for i in 0..rho.len() {
@@ -4773,5 +5789,290 @@ mod tests {
         .unwrap();
         assert!(free_res.max_stress_pa < 1.0, "got {}", free_res.max_stress_pa);
         assert!((free_res.displacements[3 * nx] - alpha * dt).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nonzero_dirichlet_compliance_and_combined_stress_cache() {
+        let (mesh, mut fixed, loads) = build_2d_cantilever_tri6();
+        // Prescribe nonzero Dirichlet displacements on the clamped edge.
+        fixed[0].1 = 1.5e-4;
+        fixed[1].1 = -0.8e-4;
+        fixed[2].1 = 0.9e-4;
+        let ws = SolidFemWorkspace::new_elastic_only(&mesh, 0.3, PlaneKind::Stress, 0.05).unwrap();
+        assert!(ws.me_unit[0].is_empty() && ws.kt_unit[0].is_empty() && ws.cth_unit[0].is_empty());
+        let rho = [0.85, 0.65, 0.55, 0.75];
+        let interp = StiffnessInterpolation::Simp { p: 3.0, e0: 100e9, e_min: 1e8 };
+        let opts = SolidSolverOptions::default();
+
+        let mut loads2 = vec![0.0; ws.ndof()];
+        loads2[2 * 2] = 8.0e3;
+        let mut shared_cache = SolidSolverCache::default();
+        assert_fd_match("2D Tri6 nonzero Dirichlet multi-load compliance", &rho, 1e-6, |r| {
+            let (res, dc) = eval_compliance_density(
+                &ws,
+                r,
+                interp,
+                &fixed,
+                None,
+                &[
+                    LoadCase { forces: &loads, weight: 1.0 },
+                    LoadCase { forces: &loads2, weight: 0.5 },
+                ],
+                &opts,
+                &mut shared_cache,
+            )
+            .unwrap();
+            (res.compliance, dc)
+        });
+
+        let agg = StressAggregation::Ks { rho_ks: 10.0, sigma_ref: 100e6 };
+        let mut c_sep = SolidSolverCache::default();
+        let (comp_sep, dc_sep) = eval_compliance_density(
+            &ws,
+            &rho,
+            interp,
+            &fixed,
+            None,
+            &[LoadCase { forces: &loads, weight: 1.0 }],
+            &opts,
+            &mut c_sep,
+        )
+        .unwrap();
+        let stress_sep = eval_ks_stress_unstructured(
+            &ws,
+            &rho,
+            interp,
+            0.5,
+            agg,
+            &fixed,
+            None,
+            &loads,
+            &opts,
+            &mut c_sep,
+        )
+        .unwrap();
+
+        let mut c_comb = SolidSolverCache::default();
+        let comb_no_grad = eval_compliance_and_ks_stress_unstructured(
+            &ws,
+            &rho,
+            interp,
+            0.5,
+            agg,
+            &fixed,
+            None,
+            &loads,
+            false,
+            &opts,
+            &mut c_comb,
+        )
+        .unwrap();
+        assert!(comb_no_grad.d_compliance_d_rho.is_empty());
+        assert!(comb_no_grad.d_stress_d_rho.is_empty());
+        assert!((comb_no_grad.compliance - comp_sep.compliance).abs() < 1e-10);
+        assert!((comb_no_grad.aggregated_stress_pa - stress_sep.aggregated_stress_pa).abs() < 1e-6);
+
+        let comb_grad = eval_compliance_and_ks_stress_unstructured(
+            &ws,
+            &rho,
+            interp,
+            0.5,
+            agg,
+            &fixed,
+            None,
+            &loads,
+            true,
+            &opts,
+            &mut c_comb,
+        )
+        .unwrap();
+        assert!((comb_grad.compliance - comp_sep.compliance).abs() < 1e-10);
+        assert!((comb_grad.aggregated_stress_pa - stress_sep.aggregated_stress_pa).abs() < 1e-6);
+        for ei in 0..ws.n_elems {
+            assert!((comb_grad.d_compliance_d_rho[ei] - dc_sep[ei]).abs() < 1e-8);
+            assert!((comb_grad.d_stress_d_rho[ei] - stress_sep.d_stress_d_rho[ei]).abs() < 1e-4);
+        }
+
+        // FixedCscPattern cache reuse under AmgCg vs fresh cache
+        let (mesh3d, fixed3d, loads3d) = build_3d_cube_tet10();
+        let ws3d = SolidFemWorkspace::new_elastic_only(&mesh3d, 0.33, PlaneKind::Stress, 1.0).unwrap();
+        let rho3d_a = [0.8, 0.6, 0.9, 0.5, 0.7, 0.75];
+        let rho3d_b = [0.7, 0.85, 0.4, 0.9, 0.6, 0.5];
+        let interp3d = StiffnessInterpolation::Simp { p: 3.0, e0: 70e9, e_min: 70e6 };
+        let amg_opts = SolidSolverOptions { solver: SolidLinearSolver::AmgCg, ..Default::default() };
+        let mut amg_cache = SolidSolverCache::default();
+        let _ = eval_compliance_density(
+            &ws3d,
+            &rho3d_a,
+            interp3d,
+            &fixed3d,
+            None,
+            &[LoadCase { forces: &loads3d, weight: 1.0 }],
+            &amg_opts,
+            &mut amg_cache,
+        )
+        .unwrap();
+        let (r_cached, _) = eval_compliance_density(
+            &ws3d,
+            &rho3d_b,
+            interp3d,
+            &fixed3d,
+            None,
+            &[LoadCase { forces: &loads3d, weight: 1.0 }],
+            &amg_opts,
+            &mut amg_cache,
+        )
+        .unwrap();
+        let mut fresh_cache = SolidSolverCache::default();
+        let (r_fresh, _) = eval_compliance_density(
+            &ws3d,
+            &rho3d_b,
+            interp3d,
+            &fixed3d,
+            None,
+            &[LoadCase { forces: &loads3d, weight: 1.0 }],
+            &amg_opts,
+            &mut fresh_cache,
+        )
+        .unwrap();
+        assert!((r_cached.compliance - r_fresh.compliance).abs() / r_fresh.compliance < 1e-10);
+    }
+
+    #[test]
+    fn qp_relax_smooth_and_scalar_cyclic_thermo_elastic() {
+        let (v0, dv0) = qp_relax_factor(0.0, 0.5);
+        assert_eq!(v0, 0.0);
+        assert!(dv0.is_finite() && dv0 > 0.0 && dv0 < 200.0);
+        let (v1, dv1) = qp_relax_factor(1.0, 0.5);
+        assert!((v1 - 1.0).abs() < 1e-14 && dv1.is_finite());
+
+        // Scalar cyclic reduction (dpn == 1) and thermo-elastic cyclic symmetry
+        let (mesh, pairs, _) = build_annular_sector_mesh(0.04, 0.10, 8, 4, 4, true);
+        let red1 = CyclicStaticReduction::new(
+            mesh.nodes.len(),
+            1,
+            &[],
+            Some(&CyclicSymmetry {
+                n_sectors: 8,
+                pairs: pairs.clone(),
+                dofs_per_node: 1,
+            }),
+        )
+        .unwrap();
+        for &(lo, hi) in &pairs {
+            let mut q = vec![0.0; red1.n_reduced];
+            for (k, v) in q.iter_mut().enumerate() {
+                *v = (k + 1) as f64;
+            }
+            let t = red1.scatter(&q);
+            assert!((t[lo] - t[hi]).abs() < 1e-12);
+        }
+
+        let ws = SolidFemWorkspace::new(&mesh, 0.3, PlaneKind::Stress, 0.01, 1.2e-5).unwrap();
+        let rho: Vec<f64> = (0..ws.n_elems)
+            .map(|e| 0.4 + 0.5 * ((e as f64 * 0.7).sin().abs()))
+            .collect();
+        let interp = StiffnessInterpolation::Simp { p: 3.0, e0: 200e9, e_min: 200e6 };
+        let cond = ConductivityInterpolation::Simp { p: 3.0, k0: 50.0, k_min: 0.05 };
+        let mut fixed_t = Vec::new();
+        let mut fixed_u = Vec::new();
+        for (ni, p) in mesh.nodes.iter().enumerate() {
+            let r = p[0].hypot(p[1]);
+            if r < 0.0401 {
+                fixed_t.push((ni, 350.0));
+                fixed_u.push((2 * ni, 0.0));
+                fixed_u.push((2 * ni + 1, 0.0));
+            } else if r > 0.0999 {
+                fixed_t.push((ni, 300.0));
+            }
+        }
+        let q_zero = vec![0.0; ws.n_nodes];
+        let f_zero = vec![0.0; ws.ndof()];
+        let cyc = CyclicSymmetry { n_sectors: 8, pairs, dofs_per_node: 2 };
+        let mut tc = SolidSolverCache::default();
+        let mut mc = SolidSolverCache::default();
+        let res = eval_thermo_elastic_unstructured(
+            &ws,
+            &rho,
+            interp,
+            cond,
+            293.15,
+            &q_zero,
+            None,
+            &[],
+            &fixed_t,
+            &f_zero,
+            &fixed_u,
+            Some(&cyc),
+            ThermoElasticObjective::Stress(
+                StressAggregation::Ks { rho_ks: 8.0, sigma_ref: 100e6 },
+                0.5,
+            ),
+            &SolidSolverOptions::default(),
+            &mut tc,
+            &mut mc,
+        )
+        .unwrap();
+        for &(lo, hi) in &cyc.pairs {
+            assert!((res.temperatures[lo] - res.temperatures[hi]).abs() < 1e-10);
+        }
+        // Centered FD check on first 4 elements for coupled cyclic thermo-elasticity
+        let h = 1e-6;
+        for ei in 0..4 {
+            let mut rp = rho.clone();
+            let mut rm = rho.clone();
+            rp[ei] += h;
+            rm[ei] -= h;
+            let fp = eval_thermo_elastic_unstructured(
+                &ws,
+                &rp,
+                interp,
+                cond,
+                293.15,
+                &q_zero,
+                None,
+                &[],
+                &fixed_t,
+                &f_zero,
+                &fixed_u,
+                Some(&cyc),
+                ThermoElasticObjective::Stress(
+                    StressAggregation::Ks { rho_ks: 8.0, sigma_ref: 100e6 },
+                    0.5,
+                ),
+                &SolidSolverOptions::default(),
+                &mut tc,
+                &mut mc,
+            )
+            .unwrap()
+            .objective;
+            let fm = eval_thermo_elastic_unstructured(
+                &ws,
+                &rm,
+                interp,
+                cond,
+                293.15,
+                &q_zero,
+                None,
+                &[],
+                &fixed_t,
+                &f_zero,
+                &fixed_u,
+                Some(&cyc),
+                ThermoElasticObjective::Stress(
+                    StressAggregation::Ks { rho_ks: 8.0, sigma_ref: 100e6 },
+                    0.5,
+                ),
+                &SolidSolverOptions::default(),
+                &mut tc,
+                &mut mc,
+            )
+            .unwrap()
+            .objective;
+            let fd = (fp - fm) / (2.0 * h);
+            let adj = res.d_objective_d_rho[ei];
+            let denom = adj.abs().max(fd.abs()).max(1e-6);
+            assert!((adj - fd).abs() / denom < 1e-5, "cyclic TE FD mismatch at {ei}: adj={adj}, fd={fd}");
+        }
     }
 }

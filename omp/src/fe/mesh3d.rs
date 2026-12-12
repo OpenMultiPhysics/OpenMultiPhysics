@@ -4581,7 +4581,7 @@ fn smooth_multiregion_3d<S: SdfEval<V3>>(verts: &mut [V3], tets: &[[u32; 4]], re
                 for &ti in star {
                     let p = tets[ti].map(|k| vs[k as usize]);
                     let vol = tet_volume(p[0], p[1], p[2], p[3]);
-                    if !vol.is_finite() || vol <= 0.0 {
+                    if !vol.is_finite() || vol <= 1e-18 {
                         return None;
                     }
                     let q = tet_quality(p[0], p[1], p[2], p[3]);
@@ -4597,8 +4597,19 @@ fn smooth_multiregion_3d<S: SdfEval<V3>>(verts: &mut [V3], tets: &[[u32; 4]], re
             let Some(q0) = star_q_strict(verts, &vt[vu]) else {
                 continue;
             };
-            verts[vu] = target;
-            if !star_q_strict(verts, &vt[vu]).is_some_and(|q1| q1 > q0) {
+            let mut accepted = false;
+            for alpha in [1.0, 0.5, 0.25] {
+                verts[vu] = if alpha == 1.0 {
+                    target
+                } else {
+                    add(x0, scale(sub(target, x0), alpha))
+                };
+                if star_q_strict(verts, &vt[vu]).is_some_and(|q1| q1 > q0) {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
                 verts[vu] = x0;
             }
         }

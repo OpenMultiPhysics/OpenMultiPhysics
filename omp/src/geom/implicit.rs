@@ -20,7 +20,7 @@ use crate::fe::geom::{V2, V3};
 use crate::opt::ad::Dual64;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{LN_2, PI, TAU};
 
 // ============================================================================
 // Smooth boolean & Dual64 differentiable helpers
@@ -63,6 +63,131 @@ pub fn smin_dual<const N: usize>(a: Dual64<N>, b: Dual64<N>, k: f64) -> Dual64<N
 #[inline]
 pub fn smax_dual<const N: usize>(a: Dual64<N>, b: Dual64<N>, k: f64) -> Dual64<N> {
     -smin_dual(-a, -b, k)
+}
+
+/// Associative, permutation-invariant $C^\infty$ log-sum-exp N-ary smooth minimum (`k > 0`).
+///
+/// Uses temperature scale $s = k / (6 \ln 2)$ so that for two equal inputs $a = b$,
+/// $\mathrm{smin}_{\mathrm{lse}}(a, a; k) = a - k/6$, matching [`smin_cubic`] at the tie while
+/// remaining strictly associative and order-independent for arbitrary $n \ge 2$:
+/// $$\mathrm{smin}_{\mathrm{lse}}(v_1, \dots, v_n; k)
+///   = m - s \ln\!\left(\sum_{i=1}^{n} \exp\!\left(-\frac{v_i - m}{s}\right)\right),
+///   \qquad m = \min_i v_i.$$
+/// Reduces to exact $\min_i v_i$ when `k <= 0.0` or `n <= 1`, and returns `+inf` for empty input.
+#[inline]
+pub fn smin_lse_iter<I: IntoIterator<Item = f64>>(vals: I, k: f64) -> f64 {
+    if k <= 0.0 {
+        let mut m = f64::INFINITY;
+        for v in vals {
+            if v.is_nan() {
+                return f64::NAN;
+            }
+            if v < m {
+                m = v;
+            }
+        }
+        return m;
+    }
+    let s = k / (6.0 * LN_2);
+    let inv_s = 1.0 / s;
+    const EXP_CUTOFF: f64 = 37.0;
+    let mut m = f64::INFINITY;
+    let mut sum_exp = 0.0;
+    let mut count = 0usize;
+    for v in vals {
+        count += 1;
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v.is_infinite() && v > 0.0 {
+            continue;
+        }
+        if !m.is_finite() {
+            m = v;
+            sum_exp = 1.0;
+        } else if v < m {
+            let d = (m - v) * inv_s;
+            sum_exp = if d <= EXP_CUTOFF {
+                sum_exp * (-d).exp() + 1.0
+            } else {
+                1.0
+            };
+            m = v;
+        } else {
+            let d = (v - m) * inv_s;
+            if d <= EXP_CUTOFF {
+                sum_exp += (-d).exp();
+            }
+        }
+    }
+    if count <= 1 || !m.is_finite() || sum_exp <= 1.0 {
+        m
+    } else {
+        m - s * sum_exp.ln()
+    }
+}
+
+/// Associative, permutation-invariant $C^\infty$ log-sum-exp N-ary smooth minimum over a slice.
+#[inline]
+pub fn smin_lse_slice(vals: &[f64], k: f64) -> f64 {
+    smin_lse_iter(vals.iter().copied(), k)
+}
+
+/// Forward-mode AD (`Dual64`) associative, permutation-invariant $C^\infty$ log-sum-exp N-ary
+/// smooth minimum (`k > 0`) with scale $s = k / (6 \ln 2)$.
+///
+/// Exact first derivatives follow the softmax weights
+/// $w_i = \exp(-(v_i - m)/s) / \sum_j \exp(-(v_j - m)/s)$, matching [`smin_lse_slice`]
+/// everywhere and reducing to exact `min` when `k <= 0.0`.
+#[inline]
+pub fn smin_lse_dual<const N: usize>(vals: &[Dual64<N>], k: f64) -> Dual64<N> {
+    if vals.is_empty() {
+        return Dual64::constant(f64::INFINITY);
+    }
+    if vals.len() == 1 {
+        return vals[0];
+    }
+    if k <= 0.0 {
+        let mut best = vals[0];
+        for &v in &vals[1..] {
+            best = best.min(v);
+        }
+        return best;
+    }
+    let mut m = f64::INFINITY;
+    for &v in vals {
+        if v.val.is_nan() {
+            return Dual64::constant(f64::NAN);
+        }
+        if v.val < m {
+            m = v.val;
+        }
+    }
+    if !m.is_finite() {
+        return Dual64::constant(m);
+    }
+    let s = k / (6.0 * LN_2);
+    let inv_s = 1.0 / s;
+    let mut sum_w = 0.0;
+    let mut grad = [0.0; N];
+    for &v in vals {
+        if v.val.is_infinite() && v.val > 0.0 {
+            continue;
+        }
+        let w = (-(v.val - m) * inv_s).exp();
+        sum_w += w;
+        for d in 0..N {
+            grad[d] += w * v.grad[d];
+        }
+    }
+    let inv_sum = 1.0 / sum_w;
+    for g in &mut grad {
+        *g *= inv_sum;
+    }
+    Dual64 {
+        val: m - s * sum_w.ln(),
+        grad,
+    }
 }
 
 /// Forward-mode AD (`Dual64`) exact 2D capsule signed distance from point `p` to segment `a..b`
@@ -607,6 +732,11 @@ impl Implicit2D {
                 let q0 = rot2_inv([p[0] - center[0], p[1] - center[1]], *angle_rad);
                 let q = [q0[0], q0[1].abs()];
                 let alpha = half_angle_rad.clamp(0.0, PI);
+                if alpha <= 1e-12 {
+                    let ex = q[0] - *radius;
+                    let ey = q[1];
+                    return (ex * ex + ey * ey).sqrt() - half_width;
+                }
                 let (sa, ca) = alpha.sin_cos();
                 let dist = if q[0] * sa >= q[1] * ca {
                     ((q[0] * q[0] + q[1] * q[1]).sqrt() - *radius).abs()
@@ -706,9 +836,10 @@ impl Implicit2D {
                 }
                 let max_x = origin[0] + (*nx - 1) as f64 * dx;
                 let max_y = origin[1] + (*ny - 1) as f64 * dy;
-                let ex = (origin[0] - p[0]).max(p[0] - max_x).max(0.0);
-                let ey = (origin[1] - p[1]).max(p[1] - max_y).max(0.0);
-                let outside_dist = (ex * ex + ey * ey).sqrt();
+                let box_sdf = sd_box_2d(
+                    [p[0] - 0.5 * (origin[0] + max_x), p[1] - 0.5 * (origin[1] + max_y)],
+                    [0.5 * (max_x - origin[0]), 0.5 * (max_y - origin[1])],
+                );
 
                 let fx = ((p[0] - origin[0]) / dx).clamp(0.0, (*nx - 1) as f64);
                 let fy = ((p[1] - origin[1]) / dy).clamp(0.0, (*ny - 1) as f64);
@@ -725,10 +856,10 @@ impl Implicit2D {
                 let r1 = r01 + tx * (r11 - r01);
                 let r_val = r0 + ty * (r1 - r0);
                 let val = iso - r_val;
-                if outside_dist > 0.0 {
-                    val.max(0.0) + outside_dist
+                if box_sdf > 0.0 {
+                    val.max(0.0) + box_sdf
                 } else {
-                    val
+                    val.max(box_sdf)
                 }
             }
             Implicit2D::Union { a, b } => a.eval(p).min(b.eval(p)),
@@ -738,16 +869,7 @@ impl Implicit2D {
             Implicit2D::SmoothIntersect { a, b, k } => smax_cubic(a.eval(p), b.eval(p), *k),
             Implicit2D::SmoothSubtract { a, b, k } => smax_cubic(a.eval(p), -b.eval(p), *k),
             Implicit2D::SmoothUnionAll { items, k } => {
-                let mut acc = f64::INFINITY;
-                for item in items {
-                    let v = item.eval(p);
-                    acc = if acc.is_infinite() {
-                        v
-                    } else {
-                        smin_cubic(acc, v, *k)
-                    };
-                }
-                acc
+                smin_lse_iter(items.iter().map(|item| item.eval(p)), *k)
             }
             Implicit2D::Offset { inner, d } => inner.eval(p) - d,
             Implicit2D::Shell { inner, thickness } => inner.eval(p).abs() - 0.5 * thickness.abs(),
@@ -1370,10 +1492,18 @@ impl Implicit3D {
                 let max_x = origin[0] + (*nx - 1) as f64 * dx;
                 let max_y = origin[1] + (*ny - 1) as f64 * dy;
                 let max_z = origin[2] + (*nz - 1) as f64 * dz;
-                let ex = (origin[0] - p[0]).max(p[0] - max_x).max(0.0);
-                let ey = (origin[1] - p[1]).max(p[1] - max_y).max(0.0);
-                let ez = (origin[2] - p[2]).max(p[2] - max_z).max(0.0);
-                let outside_dist = (ex * ex + ey * ey + ez * ez).sqrt();
+                let box_sdf = sd_box_3d(
+                    [
+                        p[0] - 0.5 * (origin[0] + max_x),
+                        p[1] - 0.5 * (origin[1] + max_y),
+                        p[2] - 0.5 * (origin[2] + max_z),
+                    ],
+                    [
+                        0.5 * (max_x - origin[0]),
+                        0.5 * (max_y - origin[1]),
+                        0.5 * (max_z - origin[2]),
+                    ],
+                );
 
                 let fx = ((p[0] - origin[0]) / dx).clamp(0.0, (*nx - 1) as f64);
                 let fy = ((p[1] - origin[1]) / dy).clamp(0.0, (*ny - 1) as f64);
@@ -1397,10 +1527,10 @@ impl Implicit3D {
                 let c1 = c01 * (1.0 - ty) + c11 * ty;
                 let r_val = c0 * (1.0 - tz) + c1 * tz;
                 let val = iso - r_val;
-                if outside_dist > 0.0 {
-                    val.max(0.0) + outside_dist
+                if box_sdf > 0.0 {
+                    val.max(0.0) + box_sdf
                 } else {
-                    val
+                    val.max(box_sdf)
                 }
             }
             Implicit3D::Union { a, b } => a.eval(p).min(b.eval(p)),
@@ -1410,16 +1540,7 @@ impl Implicit3D {
             Implicit3D::SmoothIntersect { a, b, k } => smax_cubic(a.eval(p), b.eval(p), *k),
             Implicit3D::SmoothSubtract { a, b, k } => smax_cubic(a.eval(p), -b.eval(p), *k),
             Implicit3D::SmoothUnionAll { items, k } => {
-                let mut acc = f64::INFINITY;
-                for item in items {
-                    let v = item.eval(p);
-                    acc = if acc.is_infinite() {
-                        v
-                    } else {
-                        smin_cubic(acc, v, *k)
-                    };
-                }
-                acc
+                smin_lse_iter(items.iter().map(|item| item.eval(p)), *k)
             }
             Implicit3D::Offset { inner, d } => inner.eval(p) - d,
             Implicit3D::Shell { inner, thickness } => inner.eval(p).abs() - 0.5 * thickness.abs(),
@@ -2812,6 +2933,58 @@ mod tests {
         let json = serde_json::to_string(&folded).expect("serialize Implicit2D");
         let back: Implicit2D = serde_json::from_str(&json).expect("deserialize Implicit2D");
         assert_eq!(folded, back);
+
+        // SmoothUnionAll permutation invariance, associativity, k/6 tie match, and Dual64 AD match
+        let k = 0.012;
+        let vals = [0.005, -0.002, 0.001, 0.009];
+        let perm1 = [0.009, 0.001, 0.005, -0.002];
+        let perm2 = [-0.002, 0.009, 0.001, 0.005];
+        let v0_lse = smin_lse_slice(&vals, k);
+        assert!((v0_lse - smin_lse_slice(&perm1, k)).abs() < 1e-14);
+        assert!((v0_lse - smin_lse_slice(&perm2, k)).abs() < 1e-14);
+        assert!((smin_lse_slice(&[0.01, 0.01], k) - (0.01 - k / 6.0)).abs() < 1e-15);
+        assert!((smin_lse_slice(&vals, 0.0) - (-0.002)).abs() < 1e-15);
+        let dvars = Dual64::<4>::vars(vals);
+        let dlse = smin_lse_dual(&dvars, k);
+        assert!((dlse.val - v0_lse).abs() < 1e-14);
+        let h_fd = 1e-7;
+        for ax in 0..4 {
+            let mut vp = vals;
+            let mut vm = vals;
+            vp[ax] += h_fd;
+            vm[ax] -= h_fd;
+            let fd = (smin_lse_slice(&vp, k) - smin_lse_slice(&vm, k)) / (2.0 * h_fd);
+            assert!((dlse.grad[ax] - fd).abs() < 1e-7);
+        }
+
+        // DensityGrid2D continuity across bbox boundary when solid touches face
+        let grid2 = Implicit2D::DensityGrid2D {
+            origin: [0.0, 0.0],
+            dx: 0.01,
+            dy: 0.01,
+            nx: 3,
+            ny: 3,
+            rho: vec![1.0; 9],
+            iso: 0.5,
+        };
+        let eps_b = 1e-6;
+        let f_in = grid2.eval([0.02 - eps_b, 0.01]);
+        let f_on = grid2.eval([0.02, 0.01]);
+        let f_out = grid2.eval([0.02 + eps_b, 0.01]);
+        assert!((f_in - (-eps_b)).abs() < 1e-12);
+        assert!(f_on.abs() < 1e-12);
+        assert!((f_out - eps_b).abs() < 1e-12);
+
+        // ArcSlot degenerate zero half_angle_rad returns exact distance to [r, 0] minus half_width
+        let slot = Implicit2D::ArcSlot {
+            center: [0.0, 0.0],
+            radius: 0.02,
+            half_angle_rad: 0.0,
+            half_width: 0.002,
+            angle_rad: 0.0,
+        };
+        assert!((slot.eval([-0.02, 0.0]) - (0.04 - 0.002)).abs() < 1e-12);
+        assert!((slot.eval([0.02, 0.0]) - (-0.002)).abs() < 1e-12);
     }
 
     #[test]

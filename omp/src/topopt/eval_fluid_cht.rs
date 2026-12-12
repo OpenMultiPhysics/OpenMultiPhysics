@@ -886,6 +886,40 @@ fn lu_solve(lu: &Lu<usize, f64>, rhs: &[f64], transpose: bool) -> Result<Vec<f64
     Ok(out)
 }
 
+fn lu_solve_multi(
+    lu: &Lu<usize, f64>,
+    cols: &[&[f64]],
+    transpose: bool,
+) -> Result<Vec<Vec<f64>>, String> {
+    if cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = cols[0].len();
+    if n == 0 {
+        return Ok(vec![Vec::new(); cols.len()]);
+    }
+    let ncols = cols.len();
+    let bm = Mat::<f64>::from_fn(n, ncols, |i, c| cols[c][i]);
+    let sol = if transpose {
+        Solve::solve_transpose(lu, &bm)
+    } else {
+        Solve::solve(lu, &bm)
+    };
+    let mut out = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let mut col = Vec::with_capacity(n);
+        for i in 0..n {
+            let val = sol[(i, c)];
+            if !val.is_finite() {
+                return Err("non-finite solution from sparse LU solve".into());
+            }
+            col.push(val);
+        }
+        out.push(col);
+    }
+    Ok(out)
+}
+
 fn eval_alpha_and_faces(
     prob: &FluidChtProblem,
     lay: &MacLayout,
@@ -1644,12 +1678,24 @@ fn run_newton_at(
     tol: f64,
     max_iter: usize,
     max_ls: usize,
+    r_base: f64,
+    need_final_lu: bool,
     sym_ns: &mut Option<(usize, usize, SymbolicLu<usize>)>,
     total_iters: &mut usize,
-) -> Result<(Vec<f64>, Lu<usize, f64>, f64, bool, usize), String> {
+) -> Result<(Vec<f64>, Option<Lu<usize, f64>>, f64, bool, usize), String> {
     let mut wk = w_init.to_vec();
-    let (r_init, _) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, false);
-    let r_ref = l2_norm(&r_init).max(1.0);
+    let (rk0, _) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, false);
+    let mut nr = l2_norm(&rk0);
+    let r_ref = nr.max(r_base);
+    if r_ref == 0.0 {
+        let lu_opt = if need_final_lu {
+            let (_, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
+            Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+        } else {
+            None
+        };
+        return Ok((wk, lu_opt, nr, true, 0));
+    }
     let abs_cap = if tol <= 1e-10 {
         1e-10_f64.max(1e-14 * r_ref)
     } else {
@@ -1658,14 +1704,19 @@ fn run_newton_at(
     let target = (tol * r_ref).min(abs_cap);
     let mut iters_used = 0usize;
     for _ in 0..max_iter {
-        let (rk, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-        let nr = l2_norm(&rk);
-        if nr <= target || nr <= 1e-12 {
-            let lu_k = factor_sparse_lu(lay.nw, &jk, sym_ns)?;
-            return Ok((wk, lu_k, nr, true, iters_used));
+        if nr <= target || nr <= 1e-14 * r_ref {
+            let lu_opt = if need_final_lu {
+                let (_, jk) =
+                    eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
+                Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+            } else {
+                None
+            };
+            return Ok((wk, lu_opt, nr, true, iters_used));
         }
+        let (rk_j, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
         let lu_k = factor_sparse_lu(lay.nw, &jk, sym_ns)?;
-        let dw = lu_solve(&lu_k, &rk, false)?;
+        let dw = lu_solve(&lu_k, &rk_j, false)?;
         *total_iters += 1;
         iters_used += 1;
 
@@ -1680,24 +1731,40 @@ fn run_newton_at(
             let nrc = l2_norm(&rc);
             if nrc.is_finite() && nrc < (1.0 - 1e-4 * step) * nr {
                 wk.copy_from_slice(&w_cand);
+                nr = nrc;
                 accepted = true;
                 break;
             }
             step *= 0.5;
         }
         if !accepted {
-            return Ok((wk, lu_k, nr, false, iters_used));
+            let ok_stall = if (conv_scale - 1.0).abs() < 1e-12 {
+                nr <= (tol * 10.0).max(1e-9) * r_ref
+            } else {
+                nr <= 1e-7 * r_ref
+            };
+            let lu_opt = if need_final_lu && ok_stall {
+                let (_, jk) =
+                    eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
+                Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+            } else {
+                None
+            };
+            return Ok((wk, lu_opt, nr, ok_stall, iters_used));
         }
     }
-    let (rk, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-    let nr = l2_norm(&rk);
-    let lu_k = factor_sparse_lu(lay.nw, &jk, sym_ns)?;
     let ok_fin = if (conv_scale - 1.0).abs() < 1e-12 {
-        nr <= target || nr <= 1e-10
+        nr <= target || nr <= 1e-10 * r_ref
     } else {
-        nr <= 1e-7 * r_ref || nr <= 1e-9
+        nr <= 1e-7 * r_ref
     };
-    Ok((wk, lu_k, nr, ok_fin, iters_used))
+    let lu_opt = if need_final_lu && ok_fin {
+        let (_, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
+        Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+    } else {
+        None
+    };
+    Ok((wk, lu_opt, nr, ok_fin, iters_used))
 }
 
 fn solve_primal_flow(
@@ -1705,27 +1772,31 @@ fn solve_primal_flow(
     lay: &MacLayout,
     au: &[f64],
     av: &[f64],
+    need_flow_lu: bool,
     cache: &mut FluidChtSolverCache,
-) -> Result<(Vec<f64>, Lu<usize, f64>, usize, f64), String> {
-    let mut w = vec![0.0; lay.nw];
-    let (r0, j0) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, true);
-    let lu0 = factor_sparse_lu(lay.nw, &j0, &mut cache.sym_stokes)?;
-    let dw0 = lu_solve(&lu0, &r0, false)?;
-    for k in 0..lay.nw {
-        w[k] -= dw0[k];
-    }
+) -> Result<(Vec<f64>, Option<Lu<usize, f64>>, usize, f64), String> {
+    let zeros = vec![0.0; lay.nw];
 
     if !prob.include_convection || prob.rho_fluid_kg_m3 <= 0.0 {
+        let mut w = zeros;
+        let (r0, j0) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, true);
+        let lu0 = factor_sparse_lu(lay.nw, &j0, &mut cache.sym_stokes)?;
+        let dw0 = lu_solve(&lu0, &r0, false)?;
+        for k in 0..lay.nw {
+            w[k] -= dw0[k];
+        }
         let (r_fin, _) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, false);
         cache.warm_w = Some(w.clone());
-        return Ok((w, lu0, 1, l2_norm(&r_fin)));
+        return Ok((w, need_flow_lu.then_some(lu0), 1, l2_norm(&r_fin)));
     }
 
+    let (r_zero, _) = eval_flow_residual_and_jac(prob, lay, &zeros, au, av, 0.0, false);
+    let r_base = l2_norm(&r_zero);
     let tol = prob.solver_opts.newton_tol.max(1e-13);
     let max_iter = prob.solver_opts.newton_max_iter.max(5);
-    let mut total_iters = 1usize;
+    let mut total_iters = 0usize;
 
-    // Try warm-start if available and matching dimension, else Stokes initial guess.
+    // Try warm-start first before assembling/factoring Stokes.
     if let Some(warm_w) = cache.warm_w.clone()
         && warm_w.len() == lay.nw
     {
@@ -1739,6 +1810,8 @@ fn solve_primal_flow(
             tol,
             max_iter,
             8,
+            r_base,
+            need_flow_lu,
             &mut cache.sym_ns,
             &mut total_iters,
         ) {
@@ -1746,6 +1819,15 @@ fn solve_primal_flow(
             return Ok((w_ok, lu_ok, total_iters, nr));
         }
     }
+
+    let mut w = zeros;
+    let (r0, j0) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, true);
+    let lu0 = factor_sparse_lu(lay.nw, &j0, &mut cache.sym_stokes)?;
+    let dw0 = lu_solve(&lu0, &r0, false)?;
+    for k in 0..lay.nw {
+        w[k] -= dw0[k];
+    }
+    total_iters += 1;
 
     let (w_st, lu_st, nr_st, ok_st, _) = run_newton_at(
         prob,
@@ -1757,6 +1839,8 @@ fn solve_primal_flow(
         tol,
         max_iter,
         8,
+        r_base,
+        need_flow_lu,
         &mut cache.sym_ns,
         &mut total_iters,
     )?;
@@ -1772,6 +1856,7 @@ fn solve_primal_flow(
     let min_step = 1e-3_f64;
     while cs_cur < 1.0 - 1e-12 {
         let cs_next = (cs_cur + step).min(1.0);
+        let is_final_stage = (cs_next - 1.0).abs() < 1e-12;
         // Use compact backtracking [1, 0.5, 0.25, 0.125, 0.0625] for continuation steps,
         // expanding line-search depth only when already at min_step.
         let max_ls = if step > 1.5 * min_step { 5 } else { 14 };
@@ -1785,13 +1870,15 @@ fn solve_primal_flow(
             tol,
             max_iter,
             max_ls,
+            r_base,
+            need_flow_lu && is_final_stage,
             &mut cache.sym_ns,
             &mut total_iters,
         )?;
         if ok {
             w_prev = wn;
             cs_cur = cs_next;
-            if (cs_cur - 1.0).abs() < 1e-12 {
+            if is_final_stage {
                 cache.warm_w = Some(w_prev.clone());
                 return Ok((w_prev, lun, total_iters, nr));
             }
@@ -1816,11 +1903,46 @@ fn solve_primal_flow(
 
 struct EnergyAssembly {
     t_cell: Vec<f64>,
-    lu_t: Lu<usize, f64>,
+    theta_t: Vec<f64>,
+    lu_t: Option<Lu<usize, f64>>,
     kc: Vec<f64>,
     dkc: Vec<f64>,
     dq_vol: Vec<f64>,
     energy_imbalance_rel: f64,
+}
+
+#[inline]
+fn objective_depends_on_temp(obj: FluidChtObjective) -> bool {
+    match obj {
+        FluidChtObjective::PowerDissipation
+        | FluidChtObjective::PressureDrop
+        | FluidChtObjective::OutletUniformity => false,
+        FluidChtObjective::WeightedPareto { w_tks, .. } => w_tks != 0.0,
+        FluidChtObjective::MeanHeatedTemp
+        | FluidChtObjective::KsPeakTemp
+        | FluidChtObjective::ThermalCompliance => true,
+    }
+}
+
+fn is_problem_isothermal(prob: &FluidChtProblem) -> bool {
+    let t_ref = prob.t_inlet_ref_k;
+    let no_sources = prob.q_base_w_m2.iter().all(|&q| q == 0.0)
+        && prob.q_solid_w_m3.iter().all(|&q| q == 0.0)
+        && prob.q_fluid_w_m3.iter().all(|&q| q == 0.0);
+    if !no_sources {
+        return false;
+    }
+    prob.west_tbc
+        .iter()
+        .chain(&prob.east_tbc)
+        .chain(&prob.south_tbc)
+        .chain(&prob.north_tbc)
+        .all(|&tbc| match tbc {
+            ThermalBoundaryBc::Adiabatic => true,
+            ThermalBoundaryBc::FixedTemp { temp_k } => temp_k == t_ref,
+            ThermalBoundaryBc::HeatFlux { q_in_w_m2 } => q_in_w_m2 == 0.0,
+            ThermalBoundaryBc::Robin { h_w_m2k, t_amb_k } => h_w_m2k <= 0.0 || t_amb_k == t_ref,
+        })
 }
 
 fn solve_primal_energy(
@@ -2031,7 +2153,8 @@ fn solve_primal_energy(
 
     Ok(EnergyAssembly {
         t_cell,
-        lu_t,
+        theta_t,
+        lu_t: Some(lu_t),
         kc,
         dkc,
         dq_vol,
@@ -2039,18 +2162,56 @@ fn solve_primal_energy(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvalGradMode {
+    None,
+    ObjectiveOnly,
+    AllSensitivities,
+    DpAndTks,
+}
+
+struct CachedFluidChtPrimal {
+    rho_phys: Vec<f64>,
+    q_brinkman: f64,
+    energy_solved: bool,
+    dalpha_c: Vec<f64>,
+    au: Vec<f64>,
+    av: Vec<f64>,
+    w: Vec<f64>,
+    lu_flow: Option<Lu<usize, f64>>,
+    newton_iters: usize,
+    flow_residual_norm: f64,
+    energy: EnergyAssembly,
+}
+
 // =================================================================================================
 // Primal Evaluation + Exact Coupled Discrete Adjoint
 // =================================================================================================
 
 /// Evaluates steady 2D MAC Darcy–Brinkman fluid flow and CHT energy equations on `rho_phys`,
-/// optionally solving the exact coupled discrete adjoints (`d_objective_drho` and all individual
+/// optionally solving the exact coupled discrete adjoints (`d_objective_drho` and individual
 /// functional sensitivities).
 pub fn eval_fluid_cht(
     prob: &FluidChtProblem,
     rho_phys: &[f64],
     need_grads: bool,
     cache: &mut FluidChtSolverCache,
+) -> Result<FluidChtEval, String> {
+    let mode = if need_grads {
+        EvalGradMode::ObjectiveOnly
+    } else {
+        EvalGradMode::None
+    };
+    eval_fluid_cht_inner(prob, rho_phys, mode, false, cache, None)
+}
+
+fn eval_fluid_cht_inner(
+    prob: &FluidChtProblem,
+    rho_phys: &[f64],
+    mode: EvalGradMode,
+    force_flow_lu: bool,
+    cache: &mut FluidChtSolverCache,
+    primal_cache: Option<&mut Option<CachedFluidChtPrimal>>,
 ) -> Result<FluidChtEval, String> {
     prob.validate()?;
     let nc = prob.n_cells();
@@ -2073,10 +2234,72 @@ pub fn eval_fluid_cht(
     let ay = dx * tz;
     let vcell = dx * dy * tz;
 
-    let (_alpha_c, dalpha_c, au, av) = eval_alpha_and_faces(prob, &lay, rho_phys);
-    let (w, lu_flow, newton_iters, flow_residual_norm) =
-        solve_primal_flow(prob, &lay, &au, &av, cache)?;
-    let energy = solve_primal_energy(prob, &lay, &w, rho_phys, cache)?;
+    let need_grads = mode != EvalGradMode::None;
+    let need_energy_solve = matches!(
+        mode,
+        EvalGradMode::AllSensitivities | EvalGradMode::DpAndTks
+    ) || objective_depends_on_temp(prob.objective)
+        || !is_problem_isothermal(prob);
+
+    let mut local_slot: Option<CachedFluidChtPrimal> = None;
+    let slot = primal_cache.unwrap_or(&mut local_slot);
+    let cache_hit = slot.as_ref().is_some_and(|cp| {
+        cp.q_brinkman == prob.q_brinkman
+            && cp.rho_phys == rho_phys
+            && (!need_energy_solve || cp.energy_solved)
+    });
+
+    if !cache_hit {
+        let (_alpha_c, dalpha_c, au, av) = eval_alpha_and_faces(prob, &lay, rho_phys);
+        let (w, lu_flow, newton_iters, flow_residual_norm) =
+            solve_primal_flow(prob, &lay, &au, &av, need_grads || force_flow_lu, cache)?;
+        let energy = if need_energy_solve {
+            solve_primal_energy(prob, &lay, &w, rho_phys, cache)?
+        } else {
+            EnergyAssembly {
+                t_cell: vec![prob.t_inlet_ref_k; nc],
+                theta_t: vec![0.0; nc],
+                lu_t: None,
+                kc: Vec::new(),
+                dkc: Vec::new(),
+                dq_vol: vec![0.0; nc],
+                energy_imbalance_rel: 0.0,
+            }
+        };
+        *slot = Some(CachedFluidChtPrimal {
+            rho_phys: rho_phys.to_vec(),
+            q_brinkman: prob.q_brinkman,
+            energy_solved: need_energy_solve,
+            dalpha_c,
+            au,
+            av,
+            w,
+            lu_flow,
+            newton_iters,
+            flow_residual_norm,
+            energy,
+        });
+    }
+
+    let cp = slot.as_mut().expect("primal cache populated");
+    if (need_grads || force_flow_lu) && cp.lu_flow.is_none() {
+        let (_, j_fin) =
+            eval_flow_residual_and_jac(prob, &lay, &cp.w, &cp.au, &cp.av, 1.0, true);
+        let sym_slot = if !prob.include_convection || prob.rho_fluid_kg_m3 <= 0.0 {
+            &mut cache.sym_stokes
+        } else {
+            &mut cache.sym_ns
+        };
+        cp.lu_flow = Some(factor_sparse_lu(lay.nw, &j_fin, sym_slot)?);
+    }
+
+    let w = &cp.w;
+    let au = &cp.au;
+    let av = &cp.av;
+    let dalpha_c = &cp.dalpha_c;
+    let energy = &cp.energy;
+    let newton_iters = cp.newton_iters;
+    let flow_residual_norm = cp.flow_residual_norm;
 
     let u_faces = w[0..lay.nu].to_vec();
     let v_faces = w[lay.nu..lay.nu + lay.nv].to_vec();
@@ -2473,7 +2696,7 @@ pub fn eval_fluid_cht(
         let r = rho_phys[c];
         let qv = prob.q_solid_w_m3[c] + (prob.q_fluid_w_m3[c] - prob.q_solid_w_m3[c]) * r;
         let qc = qv * vcell + prob.q_base_w_m2[c] * (dx * dy);
-        let dtemp = energy.t_cell[c] - prob.t_inlet_ref_k;
+        let dtemp = energy.theta_t[c];
         thermal_compliance_wk += qc * dtemp;
         dcomp_dt[c] = qc;
         dcomp_drho_direct[c] = energy.dq_vol[c] * vcell * dtemp;
@@ -2532,7 +2755,7 @@ pub fn eval_fluid_cht(
             u_cell,
             v_cell,
             p_cell,
-            t_cell: energy.t_cell,
+            t_cell: energy.t_cell.clone(),
             power_dissipation_w,
             pressure_drop_pa,
             mean_heated_temp_k,
@@ -2558,7 +2781,7 @@ pub fn eval_fluid_cht(
         });
     }
 
-    // ---- Coupled Discrete Adjoint Helper ----
+    // ---- Coupled Discrete Adjoint Batch Helper ----
     let rcp = if prob.include_convection {
         prob.rho_fluid_kg_m3 * prob.cp_j_kgk
     } else {
@@ -2566,245 +2789,384 @@ pub fn eval_fluid_cht(
     };
     let eps_u = prob.solver_opts.smooth_upwind_eps * prob.u_scale_ref();
     let t_shift = prob.t_inlet_ref_k;
+    let lu_flow_ref = cp
+        .lu_flow
+        .as_ref()
+        .ok_or_else(|| "internal error: flow LU missing for adjoint solve".to_string())?;
 
-    let compute_coupled_sensitivity = |dj_dw: &[f64],
-                                       dj_dt: &[f64],
-                                       dj_drho_direct: &[f64]|
-     -> Result<Vec<f64>, String> {
-        let has_t_rhs = dj_dt.iter().any(|&v| v != 0.0);
-        let lam_t = if has_t_rhs {
-            lu_solve(&energy.lu_t, dj_dt, true)?
-        } else {
-            vec![0.0; nc]
-        };
-
-        let mut rhs_w = dj_dw.to_vec();
-        if has_t_rhs && rcp > 0.0 {
-            // Subtract (dR_T / dw)^T lam_T
-            for i in 1..nx {
-                for j in 0..ny {
-                    let cl = lay.cid(i - 1, j);
-                    let cr = lay.cid(i, j);
-                    let idx = lay.uid(i, j);
-                    let c_adv = rcp * ax * w[idx];
-                    let eps_c = rcp * ax * eps_u;
-                    let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
-                    let dcp_du = 0.5 * rcp * ax * (1.0 + ds);
-                    let dcm_du = 0.5 * rcp * ax * (1.0 - ds);
-                    let df_du = dcp_du * energy.t_cell[cl] + dcm_du * energy.t_cell[cr];
-                    rhs_w[idx] -= (lam_t[cl] - lam_t[cr]) * df_du;
-                }
-            }
-            for i in 0..nx {
-                for j in 1..ny {
-                    let cb = lay.cid(i, j - 1);
-                    let ct = lay.cid(i, j);
-                    let idx = lay.vid(i, j);
-                    let c_adv = rcp * ay * w[idx];
-                    let eps_c = rcp * ay * eps_u;
-                    let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
-                    let dcp_dv = 0.5 * rcp * ay * (1.0 + ds);
-                    let dcm_dv = 0.5 * rcp * ay * (1.0 - ds);
-                    let df_dv = dcp_dv * energy.t_cell[cb] + dcm_dv * energy.t_cell[ct];
-                    rhs_w[idx] -= (lam_t[cb] - lam_t[ct]) * df_dv;
-                }
-            }
-
-            let mut add_bt_w =
-                |c: usize, tbc: ThermalBoundaryBc, idx: usize, sign_out: f64, area_f: f64| {
-                    let t_ref_b = match tbc {
-                        ThermalBoundaryBc::FixedTemp { temp_k } => temp_k,
-                        _ => t_shift,
-                    };
-                    let vel_out = sign_out * w[idx];
-                    let c_adv = rcp * area_f * vel_out;
-                    let eps_c = rcp * area_f * eps_u;
-                    let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
-                    let dcp = sign_out * 0.5 * rcp * area_f * (1.0 + ds);
-                    let dcm = sign_out * 0.5 * rcp * area_f * (1.0 - ds);
-                    rhs_w[idx] -= lam_t[c] * (dcp * energy.t_cell[c] + dcm * t_ref_b);
-                };
-
-            for j in 0..ny {
-                if matches!(prob.west_bc[j], FlowBoundaryBc::Outlet { .. }) {
-                    add_bt_w(lay.cid(0, j), prob.west_tbc[j], lay.uid(0, j), -1.0, ax);
-                }
-                if matches!(prob.east_bc[j], FlowBoundaryBc::Outlet { .. }) {
-                    add_bt_w(
-                        lay.cid(nx - 1, j),
-                        prob.east_tbc[j],
-                        lay.uid(nx, j),
-                        1.0,
-                        ax,
-                    );
-                }
-            }
-            for i in 0..nx {
-                if matches!(prob.south_bc[i], FlowBoundaryBc::Outlet { .. }) {
-                    add_bt_w(lay.cid(i, 0), prob.south_tbc[i], lay.vid(i, 0), -1.0, ay);
-                }
-                if matches!(prob.north_bc[i], FlowBoundaryBc::Outlet { .. }) {
-                    add_bt_w(
-                        lay.cid(i, ny - 1),
-                        prob.north_tbc[i],
-                        lay.vid(i, ny),
-                        1.0,
-                        ay,
-                    );
-                }
-            }
-        }
-
-        let lam_w = lu_solve(&lu_flow, &rhs_w, true)?;
-        let mut grad = dj_drho_direct.to_vec();
-
-        // -lam_w^T * dR_flow / drho (only active momentum Brinkman DOFs)
-        for i in 0..=nx {
-            for j in 0..ny {
-                if (i == 0 && !matches!(prob.west_bc[j], FlowBoundaryBc::Outlet { .. }))
-                    || (i == nx && !matches!(prob.east_bc[j], FlowBoundaryBc::Outlet { .. }))
-                {
-                    continue;
-                }
-                let idx = lay.uid(i, j);
-                let term = -lam_w[idx] * w[idx];
-                if i > 0 && i < nx {
-                    let c0 = lay.cid(i - 1, j);
-                    let c1 = lay.cid(i, j);
-                    grad[c0] += 0.5 * term * dalpha_c[c0];
-                    grad[c1] += 0.5 * term * dalpha_c[c1];
-                } else if i == 0 {
-                    let c0 = lay.cid(0, j);
-                    grad[c0] += term * dalpha_c[c0];
-                } else {
-                    let c0 = lay.cid(nx - 1, j);
-                    grad[c0] += term * dalpha_c[c0];
-                }
-            }
-        }
-        for i in 0..nx {
-            for j in 0..=ny {
-                if (j == 0 && !matches!(prob.south_bc[i], FlowBoundaryBc::Outlet { .. }))
-                    || (j == ny && !matches!(prob.north_bc[i], FlowBoundaryBc::Outlet { .. }))
-                {
-                    continue;
-                }
-                let idx = lay.vid(i, j);
-                let term = -lam_w[idx] * w[idx];
-                if j > 0 && j < ny {
-                    let c0 = lay.cid(i, j - 1);
-                    let c1 = lay.cid(i, j);
-                    grad[c0] += 0.5 * term * dalpha_c[c0];
-                    grad[c1] += 0.5 * term * dalpha_c[c1];
-                } else if j == 0 {
-                    let c0 = lay.cid(i, 0);
-                    grad[c0] += term * dalpha_c[c0];
-                } else {
-                    let c0 = lay.cid(i, ny - 1);
-                    grad[c0] += term * dalpha_c[c0];
-                }
-            }
-        }
-
-        // -lam_T^T * dR_T / drho
-        if has_t_rhs {
-            for i in 1..nx {
-                for j in 0..ny {
-                    let cl = lay.cid(i - 1, j);
-                    let cr = lay.cid(i, j);
-                    let den = (energy.kc[cl] + energy.kc[cr]).max(1e-30);
-                    let dkf_dkl = 2.0 * energy.kc[cr] * energy.kc[cr] / (den * den);
-                    let dkf_dkr = 2.0 * energy.kc[cl] * energy.kc[cl] / (den * den);
-                    let factor = -(lam_t[cl] - lam_t[cr])
-                        * (energy.t_cell[cl] - energy.t_cell[cr])
-                        * (ax / dx);
-                    grad[cl] += factor * dkf_dkl * energy.dkc[cl];
-                    grad[cr] += factor * dkf_dkr * energy.dkc[cr];
-                }
-            }
-            for i in 0..nx {
-                for j in 1..ny {
-                    let cb = lay.cid(i, j - 1);
-                    let ct = lay.cid(i, j);
-                    let den = (energy.kc[cb] + energy.kc[ct]).max(1e-30);
-                    let dkf_dkb = 2.0 * energy.kc[ct] * energy.kc[ct] / (den * den);
-                    let dkf_dkt = 2.0 * energy.kc[cb] * energy.kc[cb] / (den * den);
-                    let factor = -(lam_t[cb] - lam_t[ct])
-                        * (energy.t_cell[cb] - energy.t_cell[ct])
-                        * (ay / dy);
-                    grad[cb] += factor * dkf_dkb * energy.dkc[cb];
-                    grad[ct] += factor * dkf_dkt * energy.dkc[ct];
-                }
-            }
-
-            let mut bface_sens = |c: usize, tbc: ThermalBoundaryBc, area_f: f64, dn: f64| match tbc {
-                ThermalBoundaryBc::FixedTemp { temp_k } => {
-                    grad[c] += -lam_t[c]
-                        * (energy.t_cell[c] - temp_k)
-                        * (2.0 * area_f / dn)
-                        * energy.dkc[c];
-                }
-                ThermalBoundaryBc::Robin { h_w_m2k, t_amb_k } => {
-                    if h_w_m2k > 0.0 {
-                        let gw = 2.0 * energy.kc[c] / dn;
-                        let du_dk = (h_w_m2k * h_w_m2k)
-                            / (h_w_m2k + gw).powi(2).max(1e-30)
-                            * (2.0 / dn);
-                        grad[c] += -lam_t[c]
-                            * (energy.t_cell[c] - t_amb_k)
-                            * area_f
-                            * du_dk
-                            * energy.dkc[c];
+    let compute_coupled_sensitivities_batch =
+        |specs: &[(&[f64], &[f64], &[f64])]| -> Result<Vec<Vec<f64>>, String> {
+            let n_specs = specs.len();
+            let mut t_rhs_cols: Vec<&[f64]> = Vec::new();
+            let mut t_slot_for_spec: Vec<Option<usize>> = vec![None; n_specs];
+            if let Some(ref _lu_t) = energy.lu_t {
+                for (si, &(_dj_dw, dj_dt, _dj_drho_direct)) in specs.iter().enumerate() {
+                    if dj_dt.iter().any(|&v| v != 0.0) {
+                        t_slot_for_spec[si] = Some(t_rhs_cols.len());
+                        t_rhs_cols.push(dj_dt);
                     }
                 }
-                ThermalBoundaryBc::Adiabatic | ThermalBoundaryBc::HeatFlux { .. } => {}
+            }
+            let lam_t_cols = if let Some(ref lu_t) = energy.lu_t {
+                lu_solve_multi(lu_t, &t_rhs_cols, true)?
+            } else {
+                Vec::new()
             };
 
-            for j in 0..ny {
-                bface_sens(lay.cid(0, j), prob.west_tbc[j], ax, dx);
-                bface_sens(lay.cid(nx - 1, j), prob.east_tbc[j], ax, dx);
-            }
-            for i in 0..nx {
-                bface_sens(lay.cid(i, 0), prob.south_tbc[i], ay, dy);
-                bface_sens(lay.cid(i, ny - 1), prob.north_tbc[i], ay, dy);
+            let mut rhs_w_cols: Vec<Vec<f64>> = Vec::with_capacity(n_specs);
+            for (si, &(dj_dw, _dj_dt, _dj_drho_direct)) in specs.iter().enumerate() {
+                let mut rhs_w = dj_dw.to_vec();
+                if let Some(t_idx) = t_slot_for_spec[si]
+                    && rcp > 0.0
+                {
+                    let lam_t = &lam_t_cols[t_idx];
+                    // Subtract (dR_T / dw)^T lam_T using shifted temperature theta_T = T - t_shift
+                    // so O(rho cp T_shift) modes do not degrade low-delta-T adjoint conditioning.
+                    for i in 1..nx {
+                        for j in 0..ny {
+                            let cl = lay.cid(i - 1, j);
+                            let cr = lay.cid(i, j);
+                            let idx = lay.uid(i, j);
+                            let c_adv = rcp * ax * w[idx];
+                            let eps_c = rcp * ax * eps_u;
+                            let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
+                            let dcp_du = 0.5 * rcp * ax * (1.0 + ds);
+                            let dcm_du = 0.5 * rcp * ax * (1.0 - ds);
+                            let df_du =
+                                dcp_du * energy.theta_t[cl] + dcm_du * energy.theta_t[cr];
+                            rhs_w[idx] -= (lam_t[cl] - lam_t[cr]) * df_du;
+                        }
+                    }
+                    for i in 0..nx {
+                        for j in 1..ny {
+                            let cb = lay.cid(i, j - 1);
+                            let ct = lay.cid(i, j);
+                            let idx = lay.vid(i, j);
+                            let c_adv = rcp * ay * w[idx];
+                            let eps_c = rcp * ay * eps_u;
+                            let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
+                            let dcp_dv = 0.5 * rcp * ay * (1.0 + ds);
+                            let dcm_dv = 0.5 * rcp * ay * (1.0 - ds);
+                            let df_dv =
+                                dcp_dv * energy.theta_t[cb] + dcm_dv * energy.theta_t[ct];
+                            rhs_w[idx] -= (lam_t[cb] - lam_t[ct]) * df_dv;
+                        }
+                    }
+
+                    let mut add_bt_w =
+                        |c: usize, tbc: ThermalBoundaryBc, idx: usize, sign_out: f64, area_f: f64| {
+                            let dtheta_b = match tbc {
+                                ThermalBoundaryBc::FixedTemp { temp_k } => temp_k - t_shift,
+                                _ => 0.0,
+                            };
+                            let vel_out = sign_out * w[idx];
+                            let c_adv = rcp * area_f * vel_out;
+                            let eps_c = rcp * area_f * eps_u;
+                            let (_, ds) = smooth_abs_and_deriv(c_adv, eps_c);
+                            let dcp = sign_out * 0.5 * rcp * area_f * (1.0 + ds);
+                            let dcm = sign_out * 0.5 * rcp * area_f * (1.0 - ds);
+                            rhs_w[idx] -=
+                                lam_t[c] * (dcp * energy.theta_t[c] + dcm * dtheta_b);
+                        };
+
+                    for j in 0..ny {
+                        if matches!(prob.west_bc[j], FlowBoundaryBc::Outlet { .. }) {
+                            add_bt_w(lay.cid(0, j), prob.west_tbc[j], lay.uid(0, j), -1.0, ax);
+                        }
+                        if matches!(prob.east_bc[j], FlowBoundaryBc::Outlet { .. }) {
+                            add_bt_w(
+                                lay.cid(nx - 1, j),
+                                prob.east_tbc[j],
+                                lay.uid(nx, j),
+                                1.0,
+                                ax,
+                            );
+                        }
+                    }
+                    for i in 0..nx {
+                        if matches!(prob.south_bc[i], FlowBoundaryBc::Outlet { .. }) {
+                            add_bt_w(lay.cid(i, 0), prob.south_tbc[i], lay.vid(i, 0), -1.0, ay);
+                        }
+                        if matches!(prob.north_bc[i], FlowBoundaryBc::Outlet { .. }) {
+                            add_bt_w(
+                                lay.cid(i, ny - 1),
+                                prob.north_tbc[i],
+                                lay.vid(i, ny),
+                                1.0,
+                                ay,
+                            );
+                        }
+                    }
+                }
+                rhs_w_cols.push(rhs_w);
             }
 
-            for c in 0..nc {
-                grad[c] += lam_t[c] * energy.dq_vol[c] * vcell;
-            }
-        }
+            let w_rhs_refs: Vec<&[f64]> = rhs_w_cols.iter().map(|v| v.as_slice()).collect();
+            let lam_w_cols = lu_solve_multi(lu_flow_ref, &w_rhs_refs, true)?;
 
-        Ok(grad)
-    };
+            let mut grads_out = Vec::with_capacity(n_specs);
+            for (si, &(_dj_dw, _dj_dt, dj_drho_direct)) in specs.iter().enumerate() {
+                let lam_w = &lam_w_cols[si];
+                let mut grad = dj_drho_direct.to_vec();
+
+                // -lam_w^T * dR_flow / drho (only active momentum Brinkman DOFs)
+                for i in 0..=nx {
+                    for j in 0..ny {
+                        if (i == 0 && !matches!(prob.west_bc[j], FlowBoundaryBc::Outlet { .. }))
+                            || (i == nx
+                                && !matches!(prob.east_bc[j], FlowBoundaryBc::Outlet { .. }))
+                        {
+                            continue;
+                        }
+                        let idx = lay.uid(i, j);
+                        let term = -lam_w[idx] * w[idx];
+                        if i > 0 && i < nx {
+                            let c0 = lay.cid(i - 1, j);
+                            let c1 = lay.cid(i, j);
+                            grad[c0] += 0.5 * term * dalpha_c[c0];
+                            grad[c1] += 0.5 * term * dalpha_c[c1];
+                        } else if i == 0 {
+                            let c0 = lay.cid(0, j);
+                            grad[c0] += term * dalpha_c[c0];
+                        } else {
+                            let c0 = lay.cid(nx - 1, j);
+                            grad[c0] += term * dalpha_c[c0];
+                        }
+                    }
+                }
+                for i in 0..nx {
+                    for j in 0..=ny {
+                        if (j == 0 && !matches!(prob.south_bc[i], FlowBoundaryBc::Outlet { .. }))
+                            || (j == ny
+                                && !matches!(prob.north_bc[i], FlowBoundaryBc::Outlet { .. }))
+                        {
+                            continue;
+                        }
+                        let idx = lay.vid(i, j);
+                        let term = -lam_w[idx] * w[idx];
+                        if j > 0 && j < ny {
+                            let c0 = lay.cid(i, j - 1);
+                            let c1 = lay.cid(i, j);
+                            grad[c0] += 0.5 * term * dalpha_c[c0];
+                            grad[c1] += 0.5 * term * dalpha_c[c1];
+                        } else if j == 0 {
+                            let c0 = lay.cid(i, 0);
+                            grad[c0] += term * dalpha_c[c0];
+                        } else {
+                            let c0 = lay.cid(i, ny - 1);
+                            grad[c0] += term * dalpha_c[c0];
+                        }
+                    }
+                }
+
+                // -lam_T^T * dR_T / drho
+                if let Some(t_idx) = t_slot_for_spec[si] {
+                    let lam_t = &lam_t_cols[t_idx];
+                    for i in 1..nx {
+                        for j in 0..ny {
+                            let cl = lay.cid(i - 1, j);
+                            let cr = lay.cid(i, j);
+                            let den = (energy.kc[cl] + energy.kc[cr]).max(1e-30);
+                            let dkf_dkl = 2.0 * energy.kc[cr] * energy.kc[cr] / (den * den);
+                            let dkf_dkr = 2.0 * energy.kc[cl] * energy.kc[cl] / (den * den);
+                            let factor = -(lam_t[cl] - lam_t[cr])
+                                * (energy.theta_t[cl] - energy.theta_t[cr])
+                                * (ax / dx);
+                            grad[cl] += factor * dkf_dkl * energy.dkc[cl];
+                            grad[cr] += factor * dkf_dkr * energy.dkc[cr];
+                        }
+                    }
+                    for i in 0..nx {
+                        for j in 1..ny {
+                            let cb = lay.cid(i, j - 1);
+                            let ct = lay.cid(i, j);
+                            let den = (energy.kc[cb] + energy.kc[ct]).max(1e-30);
+                            let dkf_dkb = 2.0 * energy.kc[ct] * energy.kc[ct] / (den * den);
+                            let dkf_dkt = 2.0 * energy.kc[cb] * energy.kc[cb] / (den * den);
+                            let factor = -(lam_t[cb] - lam_t[ct])
+                                * (energy.theta_t[cb] - energy.theta_t[ct])
+                                * (ay / dy);
+                            grad[cb] += factor * dkf_dkb * energy.dkc[cb];
+                            grad[ct] += factor * dkf_dkt * energy.dkc[ct];
+                        }
+                    }
+
+                    let mut bface_sens =
+                        |c: usize, tbc: ThermalBoundaryBc, area_f: f64, dn: f64| match tbc {
+                            ThermalBoundaryBc::FixedTemp { temp_k } => {
+                                grad[c] += -lam_t[c]
+                                    * (energy.theta_t[c] - (temp_k - t_shift))
+                                    * (2.0 * area_f / dn)
+                                    * energy.dkc[c];
+                            }
+                            ThermalBoundaryBc::Robin { h_w_m2k, t_amb_k } => {
+                                if h_w_m2k > 0.0 {
+                                    let gw = 2.0 * energy.kc[c] / dn;
+                                    let du_dk = (h_w_m2k * h_w_m2k)
+                                        / (h_w_m2k + gw).powi(2).max(1e-30)
+                                        * (2.0 / dn);
+                                    grad[c] += -lam_t[c]
+                                        * (energy.theta_t[c] - (t_amb_k - t_shift))
+                                        * area_f
+                                        * du_dk
+                                        * energy.dkc[c];
+                                }
+                            }
+                            ThermalBoundaryBc::Adiabatic | ThermalBoundaryBc::HeatFlux { .. } => {}
+                        };
+
+                    for j in 0..ny {
+                        bface_sens(lay.cid(0, j), prob.west_tbc[j], ax, dx);
+                        bface_sens(lay.cid(nx - 1, j), prob.east_tbc[j], ax, dx);
+                    }
+                    for i in 0..nx {
+                        bface_sens(lay.cid(i, 0), prob.south_tbc[i], ay, dy);
+                        bface_sens(lay.cid(i, ny - 1), prob.north_tbc[i], ay, dy);
+                    }
+
+                    for c in 0..nc {
+                        grad[c] += lam_t[c] * energy.dq_vol[c] * vcell;
+                    }
+                }
+
+                grads_out.push(grad);
+            }
+            Ok(grads_out)
+        };
 
     let zeros_t = vec![0.0; nc];
     let zeros_w = vec![0.0; lay.nw];
     let zeros_r = vec![0.0; nc];
 
-    let (d_phi_drho, d_dp_drho, d_tmean_drho, d_tks_drho, d_thermal_compliance_drho, d_unif_drho, d_objective_drho) =
-        match prob.objective {
+    let (
+        d_phi_drho,
+        d_dp_drho,
+        d_tmean_drho,
+        d_tks_drho,
+        d_thermal_compliance_drho,
+        d_unif_drho,
+        d_objective_drho,
+    ) = match mode {
+        EvalGradMode::None => unreachable!(),
+        EvalGradMode::DpAndTks => {
+            let mut grads = compute_coupled_sensitivities_batch(&[
+                (&ddp_dw, &zeros_t, &zeros_r),
+                (&zeros_w, &dtks_dt, &zeros_r),
+            ])?;
+            let g_tks = grads.pop().unwrap();
+            let g_dp = grads.pop().unwrap();
+            let g_obj = match prob.objective {
+                FluidChtObjective::WeightedPareto {
+                    w_dp,
+                    w_tks,
+                    dp_ref_pa,
+                    dt_ref_k,
+                    ..
+                } => {
+                    let dpr = dp_ref_pa.abs().max(1e-12);
+                    let dtr = dt_ref_k.abs().max(1e-12);
+                    (0..nc)
+                        .map(|c| (w_dp / dpr) * g_dp[c] + (w_tks / dtr) * g_tks[c])
+                        .collect()
+                }
+                FluidChtObjective::PressureDrop => g_dp.clone(),
+                FluidChtObjective::KsPeakTemp => g_tks.clone(),
+                _ => Vec::new(),
+            };
+            (vec![], g_dp, vec![], g_tks, vec![], vec![], g_obj)
+        }
+        EvalGradMode::AllSensitivities => {
+            let mut grads = compute_coupled_sensitivities_batch(&[
+                (&dphi_dw, &zeros_t, &dphi_drho_direct),
+                (&ddp_dw, &zeros_t, &zeros_r),
+                (&zeros_w, &dtmean_dt, &zeros_r),
+                (&zeros_w, &dtks_dt, &zeros_r),
+                (&zeros_w, &dcomp_dt, &dcomp_drho_direct),
+                (&dunif_dw, &zeros_t, &zeros_r),
+            ])?;
+            let g_unif = grads.pop().unwrap();
+            let g_comp = grads.pop().unwrap();
+            let g_tks = grads.pop().unwrap();
+            let g_tmean = grads.pop().unwrap();
+            let g_dp = grads.pop().unwrap();
+            let g_phi = grads.pop().unwrap();
+            let g_obj = match prob.objective {
+                FluidChtObjective::PowerDissipation => g_phi.clone(),
+                FluidChtObjective::PressureDrop => g_dp.clone(),
+                FluidChtObjective::MeanHeatedTemp => g_tmean.clone(),
+                FluidChtObjective::KsPeakTemp => g_tks.clone(),
+                FluidChtObjective::ThermalCompliance => g_comp.clone(),
+                FluidChtObjective::OutletUniformity => g_unif.clone(),
+                FluidChtObjective::WeightedPareto {
+                    w_dp,
+                    w_tks,
+                    dp_ref_pa,
+                    dt_ref_k,
+                    w_phi,
+                    phi_ref_w,
+                    w_unif,
+                    unif_ref,
+                    ..
+                } => {
+                    let dpr = dp_ref_pa.abs().max(1e-12);
+                    let dtr = dt_ref_k.abs().max(1e-12);
+                    let phr = phi_ref_w.abs().max(1e-12);
+                    let ur = unif_ref.abs().max(1e-24);
+                    (0..nc)
+                        .map(|c| {
+                            (w_dp / dpr) * g_dp[c]
+                                + (w_tks / dtr) * g_tks[c]
+                                + (w_phi / phr) * g_phi[c]
+                                + (w_unif / ur) * g_unif[c]
+                        })
+                        .collect()
+                }
+            };
+            (g_phi, g_dp, g_tmean, g_tks, g_comp, g_unif, g_obj)
+        }
+        EvalGradMode::ObjectiveOnly => match prob.objective {
             FluidChtObjective::PowerDissipation => {
-                let g = compute_coupled_sensitivity(&dphi_dw, &zeros_t, &dphi_drho_direct)?;
+                let g = compute_coupled_sensitivities_batch(&[(
+                    &dphi_dw,
+                    &zeros_t,
+                    &dphi_drho_direct,
+                )])?
+                .pop()
+                .unwrap();
                 (g.clone(), vec![], vec![], vec![], vec![], vec![], g)
             }
             FluidChtObjective::PressureDrop => {
-                let g = compute_coupled_sensitivity(&ddp_dw, &zeros_t, &zeros_r)?;
+                let g = compute_coupled_sensitivities_batch(&[(&ddp_dw, &zeros_t, &zeros_r)])?
+                    .pop()
+                    .unwrap();
                 (vec![], g.clone(), vec![], vec![], vec![], vec![], g)
             }
             FluidChtObjective::MeanHeatedTemp => {
-                let g = compute_coupled_sensitivity(&zeros_w, &dtmean_dt, &zeros_r)?;
+                let g = compute_coupled_sensitivities_batch(&[(&zeros_w, &dtmean_dt, &zeros_r)])?
+                    .pop()
+                    .unwrap();
                 (vec![], vec![], g.clone(), vec![], vec![], vec![], g)
             }
             FluidChtObjective::KsPeakTemp => {
-                let g = compute_coupled_sensitivity(&zeros_w, &dtks_dt, &zeros_r)?;
+                let g = compute_coupled_sensitivities_batch(&[(&zeros_w, &dtks_dt, &zeros_r)])?
+                    .pop()
+                    .unwrap();
                 (vec![], vec![], vec![], g.clone(), vec![], vec![], g)
             }
             FluidChtObjective::ThermalCompliance => {
-                let g = compute_coupled_sensitivity(&zeros_w, &dcomp_dt, &dcomp_drho_direct)?;
+                let g = compute_coupled_sensitivities_batch(&[(
+                    &zeros_w,
+                    &dcomp_dt,
+                    &dcomp_drho_direct,
+                )])?
+                .pop()
+                .unwrap();
                 (vec![], vec![], vec![], vec![], g.clone(), vec![], g)
             }
             FluidChtObjective::OutletUniformity => {
-                let g = compute_coupled_sensitivity(&dunif_dw, &zeros_t, &zeros_r)?;
+                let g = compute_coupled_sensitivities_batch(&[(&dunif_dw, &zeros_t, &zeros_r)])?
+                    .pop()
+                    .unwrap();
                 (vec![], vec![], vec![], vec![], vec![], g.clone(), g)
             }
             FluidChtObjective::WeightedPareto {
@@ -2823,44 +3185,53 @@ pub fn eval_fluid_cht(
                 let phr = phi_ref_w.abs().max(1e-12);
                 let ur = unif_ref.abs().max(1e-24);
 
-                let g_dp = if w_dp != 0.0 {
-                    compute_coupled_sensitivity(&ddp_dw, &zeros_t, &zeros_r)?
-                } else {
-                    vec![]
-                };
-                let g_tks = if w_tks != 0.0 {
-                    compute_coupled_sensitivity(&zeros_w, &dtks_dt, &zeros_r)?
-                } else {
-                    vec![]
-                };
-                let g_phi = if w_phi != 0.0 {
-                    compute_coupled_sensitivity(&dphi_dw, &zeros_t, &dphi_drho_direct)?
-                } else {
-                    vec![]
-                };
-                let g_unif = if w_unif != 0.0 {
-                    compute_coupled_sensitivity(&dunif_dw, &zeros_t, &zeros_r)?
-                } else {
-                    vec![]
-                };
-                let mut g_obj = vec![0.0; nc];
-                for c in 0..nc {
-                    if !g_dp.is_empty() {
-                        g_obj[c] += (w_dp / dpr) * g_dp[c];
-                    }
-                    if !g_tks.is_empty() {
-                        g_obj[c] += (w_tks / dtr) * g_tks[c];
-                    }
-                    if !g_phi.is_empty() {
-                        g_obj[c] += (w_phi / phr) * g_phi[c];
-                    }
-                    if !g_unif.is_empty() {
-                        g_obj[c] += (w_unif / ur) * g_unif[c];
+                let mut dj_dw = vec![0.0; lay.nw];
+                if w_dp != 0.0 {
+                    let s = w_dp / dpr;
+                    for k in 0..lay.nw {
+                        dj_dw[k] += s * ddp_dw[k];
                     }
                 }
-                (g_phi, g_dp, vec![], g_tks, vec![], g_unif, g_obj)
+                if w_phi != 0.0 {
+                    let s = w_phi / phr;
+                    for k in 0..lay.nw {
+                        dj_dw[k] += s * dphi_dw[k];
+                    }
+                }
+                if w_unif != 0.0 {
+                    let s = w_unif / ur;
+                    for k in 0..lay.nw {
+                        dj_dw[k] += s * dunif_dw[k];
+                    }
+                }
+
+                let mut dj_dt = vec![0.0; nc];
+                if w_tks != 0.0 {
+                    let s = w_tks / dtr;
+                    for c in 0..nc {
+                        dj_dt[c] += s * dtks_dt[c];
+                    }
+                }
+
+                let mut dj_drho_direct = vec![0.0; nc];
+                if w_phi != 0.0 {
+                    let s = w_phi / phr;
+                    for c in 0..nc {
+                        dj_drho_direct[c] += s * dphi_drho_direct[c];
+                    }
+                }
+
+                let g_obj = compute_coupled_sensitivities_batch(&[(
+                    &dj_dw,
+                    &dj_dt,
+                    &dj_drho_direct,
+                )])?
+                .pop()
+                .unwrap();
+                (vec![], vec![], vec![], vec![], vec![], vec![], g_obj)
             }
-        };
+        },
+    };
 
     Ok(FluidChtEval {
         u_faces,
@@ -2868,7 +3239,7 @@ pub fn eval_fluid_cht(
         u_cell,
         v_cell,
         p_cell,
-        t_cell: energy.t_cell,
+        t_cell: energy.t_cell.clone(),
         power_dissipation_w,
         pressure_drop_pa,
         mean_heated_temp_k,
@@ -2901,55 +3272,7 @@ pub fn eval_fluid_cht_all_sensitivities(
     rho_phys: &[f64],
     cache: &mut FluidChtSolverCache,
 ) -> Result<FluidChtEval, String> {
-    let mut p_copy = prob.clone();
-    // Temporarily force WeightedPareto with unit weights across all terms so every gradient vector is populated.
-    p_copy.objective = FluidChtObjective::WeightedPareto {
-        w_dp: 1.0,
-        w_tks: 1.0,
-        dp_ref_pa: 1.0,
-        dt_ref_k: 1.0,
-        t_ref_k: prob.t_inlet_ref_k,
-        w_phi: 1.0,
-        phi_ref_w: 1.0,
-        w_unif: 1.0,
-        unif_ref: 1.0,
-    };
-    let mut out = eval_fluid_cht(&p_copy, rho_phys, true, cache)?;
-
-    // Also compute T_mean and C_T gradients using a single extra pair of transpose solves
-    // by evaluating those objectives individually with the cached symbolic + warm state.
-    p_copy.objective = FluidChtObjective::MeanHeatedTemp;
-    let ev_tm = eval_fluid_cht(&p_copy, rho_phys, true, cache)?;
-    p_copy.objective = FluidChtObjective::ThermalCompliance;
-    let ev_tc = eval_fluid_cht(&p_copy, rho_phys, true, cache)?;
-
-    out.d_tmean_drho = ev_tm.d_tmean_drho;
-    out.d_thermal_compliance_drho = ev_tc.d_thermal_compliance_drho;
-    out.objective_value = match prob.objective {
-        FluidChtObjective::PowerDissipation => out.power_dissipation_w,
-        FluidChtObjective::PressureDrop => out.pressure_drop_pa,
-        FluidChtObjective::MeanHeatedTemp => out.mean_heated_temp_k,
-        FluidChtObjective::KsPeakTemp => out.ks_peak_temp_k,
-        FluidChtObjective::ThermalCompliance => out.thermal_compliance_wk,
-        FluidChtObjective::OutletUniformity => out.outlet_uniformity,
-        FluidChtObjective::WeightedPareto {
-            w_dp,
-            w_tks,
-            dp_ref_pa,
-            dt_ref_k,
-            t_ref_k,
-            w_phi,
-            phi_ref_w,
-            w_unif,
-            unif_ref,
-        } => {
-            w_dp * (out.pressure_drop_pa / dp_ref_pa.abs().max(1e-12))
-                + w_tks * ((out.ks_peak_temp_k - t_ref_k) / dt_ref_k.abs().max(1e-12))
-                + w_phi * (out.power_dissipation_w / phi_ref_w.abs().max(1e-12))
-                + w_unif * (out.outlet_uniformity / unif_ref.abs().max(1e-24))
-        }
-    };
-    Ok(out)
+    eval_fluid_cht_inner(prob, rho_phys, EvalGradMode::AllSensitivities, false, cache, None)
 }
 
 // =================================================================================================
@@ -3101,9 +3424,33 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
     }
 
     let mut cache = FluidChtSolverCache::default();
+    let mut primal_cache: Option<CachedFluidChtPrimal> = None;
 
-    // Auto-populate zero reference scales in WeightedPareto from initial uniform design
-    let init_eval = eval_fluid_cht(&work_prob, &x, false, &mut cache)?;
+    let beta0 = if !work_prob.topopt_cfg.use_heaviside
+        || 0 < work_prob.topopt_cfg.beta_schedule.start_iter
+    {
+        0.0
+    } else {
+        work_prob.topopt_cfg.beta_schedule.beta_at(0)
+    };
+    let (_xt0, rb0) = project_fluid_density(
+        filter.as_ref(),
+        &work_prob.topopt_cfg,
+        &work_prob.fixed_density,
+        &x,
+        beta0,
+    );
+    let init_matches_iter0 = work_prob.topopt_cfg.max_iter > 0 && rb0 == x;
+
+    // Auto-populate zero reference scales in WeightedPareto (and reuse primal state for iter 0 + obj_scale)
+    let init_eval = eval_fluid_cht_inner(
+        &work_prob,
+        &x,
+        EvalGradMode::None,
+        init_matches_iter0,
+        &mut cache,
+        Some(&mut primal_cache),
+    )?;
     if let FluidChtObjective::WeightedPareto {
         ref mut dp_ref_pa,
         ref mut dt_ref_k,
@@ -3129,15 +3476,13 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
     let obj_scale = if matches!(work_prob.objective, FluidChtObjective::WeightedPareto { .. }) {
         1.0
     } else {
-        eval_fluid_cht(&work_prob, &x, false, &mut cache)?
-            .objective_value
-            .abs()
-            .max(1e-9)
+        init_eval.objective_value.abs().max(1e-9)
     };
 
     let mut objective_history = Vec::with_capacity(work_prob.topopt_cfg.max_iter);
     let mut vol_frac_history = Vec::with_capacity(work_prob.topopt_cfg.max_iter);
     let mut converged = false;
+    let mut last_iter_ev: Option<(Vec<f64>, f64, FluidChtEval)> = None;
 
     let mut active_beta = 0.0_f64;
     for it in 0..work_prob.topopt_cfg.max_iter {
@@ -3181,7 +3526,14 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
             &x,
             active_beta,
         );
-        let ev = eval_fluid_cht(&work_prob, &rho_bar, true, &mut cache)?;
+        let ev = eval_fluid_cht_inner(
+            &work_prob,
+            &rho_bar,
+            EvalGradMode::ObjectiveOnly,
+            false,
+            &mut cache,
+            Some(&mut primal_cache),
+        )?;
 
         let vf: f64 = design_idx.iter().map(|&c| rho_bar[c]).sum::<f64>() / n_des;
         objective_history.push(ev.objective_value);
@@ -3225,10 +3577,18 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
             let prob_ref = &work_prob;
             let design_ref = &design_idx;
             let cache_mut = &mut cache;
+            let primal_cache_mut = &mut primal_cache;
             mma.step_gcmma(&x, f0, &df0, &g_vals, &dg_vecs, |x_cand| {
                 let (_xt_c, rb_c) =
                     project_fluid_density(filter_ref, cfg_ref, fixed_ref, x_cand, active_beta);
-                let ev_c = eval_fluid_cht(prob_ref, &rb_c, false, cache_mut)?;
+                let ev_c = eval_fluid_cht_inner(
+                    prob_ref,
+                    &rb_c,
+                    EvalGradMode::None,
+                    false,
+                    cache_mut,
+                    Some(primal_cache_mut),
+                )?;
                 let vf_c: f64 =
                     design_ref.iter().map(|&c| rb_c[c]).sum::<f64>() / n_des;
                 let mut g_c = vec![vf_c - prob_ref.vol_frac_max];
@@ -3254,8 +3614,14 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
             && dx_max <= work_prob.topopt_cfg.tol_change
             && g_vals.iter().all(|&gv| gv <= 1e-4)
         {
+            if dx_max == 0.0 {
+                last_iter_ev = Some((rho_bar, work_prob.q_brinkman, ev));
+            }
             converged = true;
             break;
+        }
+        if it + 1 == work_prob.topopt_cfg.max_iter && dx_max == 0.0 {
+            last_iter_ev = Some((rho_bar, work_prob.q_brinkman, ev));
         }
     }
 
@@ -3266,7 +3632,17 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
         &x,
         active_beta,
     );
-    let eval = eval_fluid_cht(&work_prob, &rho_phys, true, &mut cache)?;
+    let eval = match last_iter_ev {
+        Some((rb, qb, ev)) if qb == work_prob.q_brinkman && rb == rho_phys => ev,
+        _ => eval_fluid_cht_inner(
+            &work_prob,
+            &rho_phys,
+            EvalGradMode::ObjectiveOnly,
+            false,
+            &mut cache,
+            Some(&mut primal_cache),
+        )?,
+    };
     let final_vol_frac: f64 = design_idx.iter().map(|&c| rho_phys[c]).sum::<f64>() / n_des;
 
     let iterations = objective_history.len();
@@ -3994,23 +4370,18 @@ impl TopOptPhysics for ImplicitChannelChtPhysics {
                     cached.drho_dtheta = dg;
                 }
 
-                let mut p_eval = self.problem.clone();
-                p_eval.objective = FluidChtObjective::WeightedPareto {
-                    w_dp: 1.0,
-                    w_tks: 1.0,
-                    dp_ref_pa: 1.0,
-                    dt_ref_k: 1.0,
-                    t_ref_k: p_eval.t_inlet_ref_k,
-                    w_phi: 0.0,
-                    phi_ref_w: 1.0,
-                    w_unif: 0.0,
-                    unif_ref: 1.0,
+                let grad_mode = if need_grads {
+                    EvalGradMode::DpAndTks
+                } else {
+                    EvalGradMode::None
                 };
-                let ev = eval_fluid_cht(
-                    &p_eval,
+                let ev = eval_fluid_cht_inner(
+                    &self.problem,
                     &cached.rho_bar,
-                    need_grads,
+                    grad_mode,
+                    false,
                     &mut cached.solver_cache,
+                    None,
                 )?;
 
                 let mut objectives = BTreeMap::new();
@@ -4505,6 +4876,65 @@ mod tests {
             let rel_tk = (fd_tk - gb_tk[k]).abs() / fd_tk.abs().max(gb_tk[k].abs()).max(1e-12);
             assert!(rel_dp < 1e-5, "Mode B theta[{k}] dP FD mismatch: {rel_dp:.3e}");
             assert!(rel_tk < 1e-5, "Mode B theta[{k}] T_KS FD mismatch: {rel_tk:.3e}");
+        }
+    }
+
+    #[test]
+    fn tiny_velocity_low_delta_t_isothermal_and_pareto_adjoint_accuracy() {
+        // 1. Tiny velocity: ensure Newton residual scaling does not stop at zero initial guess.
+        let mut p_tiny = FluidChtProblem::new(8, 6, 0.08, 0.06);
+        p_tiny.include_convection = true;
+        p_tiny.alpha_min = 0.0;
+        let u_max = 1.0e-13_f64;
+        for j in 0..p_tiny.ny {
+            let s = (j as f64 + 0.5) / p_tiny.ny as f64;
+            p_tiny.west_bc[j] = FlowBoundaryBc::Inlet {
+                u_n: 4.0 * u_max * s * (1.0 - s),
+                u_t: 0.0,
+            };
+            p_tiny.east_bc[j] = FlowBoundaryBc::Outlet { p_out_pa: 0.0, group: 0 };
+        }
+        let mut cache = FluidChtSolverCache::default();
+        let ev_tiny = eval_fluid_cht(&p_tiny, &vec![1.0; p_tiny.n_cells()], true, &mut cache).unwrap();
+        let dp_exact = 8.0 * p_tiny.mu_pa_s * u_max * p_tiny.lx_m / (p_tiny.ly_m * p_tiny.ly_m);
+        let dp_rel = (ev_tiny.pressure_drop_pa - dp_exact).abs() / dp_exact;
+        assert!(dp_rel < 0.05, "tiny-velocity Poiseuille dP={:.3e} vs exact={:.3e}", ev_tiny.pressure_drop_pa, dp_exact);
+        assert!(ev_tiny.t_cell.iter().all(|&t| t == p_tiny.t_inlet_ref_k));
+        assert_eq!(ev_tiny.energy_imbalance_rel, 0.0);
+
+        // 2. Low-Delta-T coupled CHT + combined WeightedPareto adjoint vs centered FD.
+        let mut p_low = FluidChtProblem::cold_plate_cht_2d(8, 6, 0.50);
+        for q in &mut p_low.q_base_w_m2 {
+            *q *= 1.0e-3; // Delta T ~ 1e-3 K at T_ref = 300 K (O(rho cp T_shift) >> dT)
+        }
+        p_low.objective = FluidChtObjective::WeightedPareto {
+            w_dp: 0.4,
+            w_tks: 0.5,
+            dp_ref_pa: 1.0,
+            dt_ref_k: 1.0e-3,
+            t_ref_k: p_low.t_inlet_ref_k,
+            w_phi: 0.1,
+            phi_ref_w: 1.0e-6,
+            w_unif: 0.0,
+            unif_ref: 1.0,
+        };
+        let mut rho = vec![0.45; p_low.n_cells()];
+        rho[10] = 0.65;
+        rho[21] = 0.30;
+        cache.clear();
+        let base = eval_fluid_cht(&p_low, &rho, true, &mut cache).unwrap();
+        let h = 1.0e-4_f64;
+        for &c in &[9usize, 15, 22, 31] {
+            let mut rp = rho.clone();
+            let mut rm = rho.clone();
+            rp[c] += h;
+            rm[c] -= h;
+            let ep = eval_fluid_cht(&p_low, &rp, false, &mut cache).unwrap();
+            let em = eval_fluid_cht(&p_low, &rm, false, &mut cache).unwrap();
+            let fd = (ep.objective_value - em.objective_value) / (2.0 * h);
+            let adj = base.d_objective_drho[c];
+            let rel = (fd - adj).abs() / fd.abs().max(adj.abs()).max(1e-15);
+            assert!(rel < 1e-5, "low-dT WeightedPareto cell {c}: adj={adj:.6e}, fd={fd:.6e}, rel={rel:.2e}");
         }
     }
 }

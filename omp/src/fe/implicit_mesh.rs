@@ -449,74 +449,75 @@ fn build_polar_background(
 
 /// Rivara longest-edge bisection starting at `e0` that never bisects any edge in `locked`.
 ///
-/// Performs a read-only LEPP walk first; if the propagation chain hits a locked boundary edge,
-/// `e0` is skipped without mutating `tm`. During execution, every individual edge bisection splits
-/// all triangles sharing that edge so conformity is strictly preserved even if an unexpected
-/// locked edge causes early return.
+/// Uses an $O(1)$ membership `HashSet` and stack-buffered triangle incidence to avoid heap
+/// allocation per edge. When an incident triangle's longest edge is locked, propagation stops at
+/// that triangle instead of aborting so free incident edges can still be refined conformingly
+/// without splitting any locked boundary edge.
 fn refine_edge_respecting_locks(tm: &mut TriMesh, e0: (u32, u32), locked: &HashSet<(u32, u32)>) {
     if locked.contains(&e0) {
         return;
     }
-    // Read-only LEPP check
-    {
-        let mut probe = vec![e0];
-        let mut guard = 0usize;
-        while let Some(&e) = probe.last() {
-            guard += 1;
-            if guard > 4096 {
-                return;
-            }
-            if locked.contains(&e) {
-                return;
-            }
-            let Some(ts) = tm.et.get(&e) else {
-                break;
-            };
-            if ts.is_empty() {
-                break;
-            }
-            if let Some(&t) = ts.iter().find(|t| tm.longest(**t) != e) {
-                let l = tm.longest(t);
-                if locked.contains(&l) {
-                    return;
-                }
-                if !probe.contains(&l) {
-                    probe.push(l);
-                    continue;
-                }
-            }
-            break;
-        }
-    }
 
     let mut stack = vec![e0];
+    let mut stack_set: HashSet<(u32, u32)> = HashSet::with_capacity(16);
+    stack_set.insert(e0);
     let mut guard = 0usize;
+    let mut overflow: Vec<u32> = Vec::new();
+
     while let Some(&e) = stack.last() {
         guard += 1;
         if guard > 1_000_000 || locked.contains(&e) {
             return;
         }
-        let ts = tm.et.get(&e).cloned().unwrap_or_default();
-        if ts.is_empty() {
-            stack.pop();
-            continue;
-        }
-        if let Some(&t) = ts.iter().find(|t| tm.longest(**t) != e) {
-            let l = tm.longest(t);
-            if locked.contains(&l) {
-                // Every prior bisection already split all triangles incident to its edge,
-                // so aborting here leaves a strictly conforming mesh.
-                return;
+        let mut ts_buf = [0u32; 4];
+        let ts_len: usize;
+        let use_overflow: bool;
+        match tm.et.get(&e) {
+            Some(ts) if !ts.is_empty() => {
+                ts_len = ts.len();
+                if ts_len <= 4 {
+                    ts_buf[..ts_len].copy_from_slice(ts);
+                    use_overflow = false;
+                } else {
+                    overflow.clear();
+                    overflow.extend_from_slice(ts);
+                    use_overflow = true;
+                }
             }
-            if !stack.contains(&l) {
-                stack.push(l);
+            _ => {
+                if let Some(popped) = stack.pop() {
+                    stack_set.remove(&popped);
+                }
                 continue;
             }
         }
+        let ts_slice: &[u32] = if use_overflow {
+            &overflow
+        } else {
+            &ts_buf[..ts_len]
+        };
+
+        // Propagate to the longest unlocked edge of any incident triangle whose longest edge is
+        // longer than `e` and unlocked; triangles whose longest edge is locked are bisected
+        // directly along `e`, strictly preserving mesh conformity and locked edges.
+        let mut next_edge: Option<(u32, u32)> = None;
+        for &t in ts_slice {
+            let l = tm.longest(t);
+            if l != e && !locked.contains(&l) && !stack_set.contains(&l) {
+                next_edge = Some(l);
+                break;
+            }
+        }
+        if let Some(l) = next_edge {
+            stack_set.insert(l);
+            stack.push(l);
+            continue;
+        }
+
         let m = tm.v.len() as u32;
         let (a, b) = (tm.v[e.0 as usize], tm.v[e.1 as usize]);
         tm.v.push([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
-        for t in ts {
+        for &t in ts_slice {
             let old = tm.t[t as usize];
             tm.kill(t);
             let mut x = old;
@@ -532,7 +533,9 @@ fn refine_edge_respecting_locks(tm: &mut TriMesh, e0: (u32, u32), locked: &HashS
             tm.add(x);
             tm.add(y);
         }
-        stack.pop();
+        if let Some(popped) = stack.pop() {
+            stack_set.remove(&popped);
+        }
     }
 }
 
@@ -584,6 +587,68 @@ fn tri6_min_jacobian_ratio(pts: &[V2; 6]) -> f64 {
             ys += dns[k] * pts[k][1];
         }
         let det = xr * ys - yr * xs;
+        worst = worst.min(det / det0);
+    }
+    worst
+}
+
+/// Minimum ratio of curved 8-node Serendipity `Quad8` Jacobian determinant to the mean straight
+/// `Quad4` Jacobian (`Area / 4`) across the 4 corners and all 9 points of the 3x3 Gauss rule.
+///
+/// Node ordering matches [`ElemShape::Quad8`]: corners `0..4` CCW `(-1,-1), (1,-1), (1,1), (-1,1)`,
+/// followed by mid-edges `4..8` on `0-1, 1-2, 2-3, 3-0`.
+fn quad8_min_jacobian_ratio(pts: &[V2; 8]) -> f64 {
+    let quad_area = area(pts[0], pts[1], pts[2]) + area(pts[0], pts[2], pts[3]);
+    let det0 = 0.25 * quad_area;
+    if !(det0 > 1e-300) {
+        return 0.0;
+    }
+    const G: f64 = 0.7745966692414834; // sqrt(3 / 5)
+    const SAMPLES: [(f64, f64); 13] = [
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+        (-G, -G),
+        (0.0, -G),
+        (G, -G),
+        (-G, 0.0),
+        (0.0, 0.0),
+        (G, 0.0),
+        (-G, G),
+        (0.0, G),
+        (G, G),
+    ];
+    let mut worst = f64::INFINITY;
+    for (xi, eta) in SAMPLES {
+        let dxi = [
+            0.25 * (1.0 - eta) * (2.0 * xi + eta),
+            0.25 * (1.0 - eta) * (2.0 * xi - eta),
+            0.25 * (1.0 + eta) * (2.0 * xi + eta),
+            0.25 * (1.0 + eta) * (2.0 * xi - eta),
+            -xi * (1.0 - eta),
+            0.5 * (1.0 - eta * eta),
+            -xi * (1.0 + eta),
+            -0.5 * (1.0 - eta * eta),
+        ];
+        let deta = [
+            0.25 * (1.0 - xi) * (xi + 2.0 * eta),
+            0.25 * (1.0 + xi) * (-xi + 2.0 * eta),
+            0.25 * (1.0 + xi) * (xi + 2.0 * eta),
+            0.25 * (1.0 - xi) * (-xi + 2.0 * eta),
+            -0.5 * (1.0 - xi * xi),
+            -eta * (1.0 + xi),
+            0.5 * (1.0 - xi * xi),
+            -eta * (1.0 - xi),
+        ];
+        let (mut x_xi, mut y_xi, mut x_eta, mut y_eta) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..8 {
+            x_xi += dxi[k] * pts[k][0];
+            y_xi += dxi[k] * pts[k][1];
+            x_eta += deta[k] * pts[k][0];
+            y_eta += deta[k] * pts[k][1];
+        }
+        let det = x_xi * y_eta - y_xi * x_eta;
         worst = worst.min(det / det0);
     }
     worst
@@ -699,18 +764,41 @@ pub fn mesh_implicit_multiregion_2d(
                 tm.v.push([ox + i as f64 * h, oy + j as f64 * h]);
             }
         }
+        let mut corner_sdf = vec![f64::NAN; tm.v.len()];
+        let mut get_corner_sdf = |k: u32, verts: &[V2]| -> f64 {
+            let ku = k as usize;
+            let v = corner_sdf[ku];
+            if v.is_nan() {
+                let s = dom.union_sdf(verts[ku]);
+                corner_sdf[ku] = s;
+                s
+            } else {
+                v
+            }
+        };
         for i in 0..nx {
             for j in 0..ny {
                 let c = [ox + (i as f64 + 0.5) * h, oy + (j as f64 + 0.5) * h];
-                if dom.union_sdf(c) > 1.5 * h {
+                let c00 = id(i, j);
+                let c10 = id(i + 1, j);
+                let c11 = id(i + 1, j + 1);
+                let c01 = id(i, j + 1);
+                // Require both the cell center and all 4 cell corners to lie strictly outside
+                // so non-Eikonal SDFs are never accidentally culled.
+                if dom.union_sdf(c) > 1.5 * h
+                    && get_corner_sdf(c00, &tm.v) > 0.0
+                    && get_corner_sdf(c10, &tm.v) > 0.0
+                    && get_corner_sdf(c11, &tm.v) > 0.0
+                    && get_corner_sdf(c01, &tm.v) > 0.0
+                {
                     continue;
                 }
                 if (i + j) % 2 == 0 {
-                    tm.add([id(i, j), id(i + 1, j), id(i + 1, j + 1)]);
-                    tm.add([id(i, j), id(i + 1, j + 1), id(i, j + 1)]);
+                    tm.add([c00, c10, c11]);
+                    tm.add([c00, c11, c01]);
                 } else {
-                    tm.add([id(i, j), id(i + 1, j), id(i, j + 1)]);
-                    tm.add([id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]);
+                    tm.add([c00, c10, c01]);
+                    tm.add([c10, c11, c01]);
                 }
             }
         }
@@ -736,6 +824,7 @@ pub fn mesh_implicit_multiregion_2d(
             }
             let end = tm.t.len();
             let mut todo = Vec::new();
+            let mut queued: HashSet<(u32, u32)> = HashSet::new();
             for idt in start..end {
                 if !tm.alive[idt] {
                     continue;
@@ -745,11 +834,28 @@ pub fn mesh_implicit_multiregion_2d(
                     (tm.v[t[0] as usize][0] + tm.v[t[1] as usize][0] + tm.v[t[2] as usize][0]) / 3.0,
                     (tm.v[t[0] as usize][1] + tm.v[t[1] as usize][1] + tm.v[t[2] as usize][1]) / 3.0,
                 ];
-                let e = tm.longest(idt as u32);
-                if !locked_edges.is_empty() && locked_edges.contains(&e) {
-                    continue;
-                }
-                let l = d2(tm.v[e.0 as usize], tm.v[e.1 as usize]);
+                // Select the longest unlocked edge so triangles incident to locked boundary
+                // curves can still refine their free edges near thin features.
+                let (e, l) = if locked_edges.is_empty() {
+                    let e = tm.longest(idt as u32);
+                    (e, d2(tm.v[e.0 as usize], tm.v[e.1 as usize]))
+                } else {
+                    let mut best: Option<((u32, u32), f64)> = None;
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                        let edge = ek(a, b);
+                        if locked_edges.contains(&edge) {
+                            continue;
+                        }
+                        let len = d2(tm.v[edge.0 as usize], tm.v[edge.1 as usize]);
+                        if best.is_none_or(|(_, bl)| len > bl) {
+                            best = Some((edge, len));
+                        }
+                    }
+                    let Some(pair) = best else {
+                        continue;
+                    };
+                    pair
+                };
                 let (ud, sd) = dom.union_and_iface_dist(c);
                 if opts.sector_pin.is_none() && ud > l {
                     continue;
@@ -761,7 +867,7 @@ pub fn mesh_implicit_multiregion_2d(
                 {
                     target = target.min(hmin);
                 }
-                if l > 1.5 * target {
+                if l > 1.5 * target && queued.insert(e) {
                     todo.push(e);
                 }
             }
@@ -952,7 +1058,8 @@ pub fn mesh_implicit_multiregion_2d(
                 verts[t[1] as usize],
                 verts[t[2] as usize],
             ];
-            if tri_quality(p[0], p[1], p[2]) <= 1e-3 {
+            let ar = area(p[0], p[1], p[2]);
+            if !ar.is_finite() || ar <= 1e-18 || tri_quality(p[0], p[1], p[2]) <= 1e-3 {
                 ok = false;
                 break;
             }
@@ -1070,24 +1177,29 @@ pub fn mesh_implicit_multiregion_2d(
     };
 
     for t in cand {
-        let z_vs: Vec<u32> = t
-            .iter()
-            .copied()
-            .filter(|&k| zero_pair[k as usize].is_some())
-            .collect();
-        if !z_vs.is_empty() {
+        let mut z_vs = [0u32; 3];
+        let mut nz = 0usize;
+        for &k in &t {
+            if zero_pair[k as usize].is_some() {
+                z_vs[nz] = k;
+                nz += 1;
+            }
+        }
+        if nz > 0 {
             let (a, b) = zero_pair[z_vs[0] as usize].unwrap();
-            let a_vs: Vec<u32> = t
-                .iter()
-                .copied()
-                .filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == a)
-                .collect();
-            let b_vs: Vec<u32> = t
-                .iter()
-                .copied()
-                .filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == b)
-                .collect();
-            if a_vs.is_empty() && b_vs.is_empty() {
+            let mut na = 0usize;
+            let mut nb_c = 0usize;
+            for &k in &t {
+                if zero_pair[k as usize].is_none() {
+                    let lk = labels[k as usize];
+                    if lk == a {
+                        na += 1;
+                    } else if lk == b {
+                        nb_c += 1;
+                    }
+                }
+            }
+            if na == 0 && nb_c == 0 {
                 let cen = [
                     (verts[t[0] as usize][0] + verts[t[1] as usize][0] + verts[t[2] as usize][0])
                         / 3.0,
@@ -1096,11 +1208,11 @@ pub fn mesh_implicit_multiregion_2d(
                 ];
                 let l = dom.label(cen);
                 emit(t, l, &verts, &mut out_tris, &mut out_regs, &mut rejected);
-            } else if b_vs.is_empty() {
+            } else if nb_c == 0 {
                 emit(t, a, &verts, &mut out_tris, &mut out_regs, &mut rejected);
-            } else if a_vs.is_empty() {
+            } else if na == 0 {
                 emit(t, b, &verts, &mut out_tris, &mut out_regs, &mut rejected);
-            } else if a_vs.len() == 1 && b_vs.len() == 1 && z_vs.len() == 1 {
+            } else if na == 1 && nb_c == 1 && nz == 1 {
                 let zi = t.iter().position(|&k| k == z_vs[0]).unwrap();
                 let (z, u, w) = (t[zi], t[(zi + 1) % 3], t[(zi + 2) % 3]);
                 let c = get_edge_cut(u, w, &mut verts, &mut pin_tags, &mut edge_cut_id);
@@ -1129,12 +1241,17 @@ pub fn mesh_implicit_multiregion_2d(
             labels[t[1] as usize],
             labels[t[2] as usize],
         ];
-        let mut uniq: Vec<usize> = ls.to_vec();
-        uniq.sort_unstable();
-        uniq.dedup();
-        if uniq.len() == 1 {
+        let mut uniq = [0usize; 3];
+        let mut n_uniq = 0usize;
+        for &l in &ls {
+            if !uniq[..n_uniq].contains(&l) {
+                uniq[n_uniq] = l;
+                n_uniq += 1;
+            }
+        }
+        if n_uniq == 1 {
             emit(t, uniq[0], &verts, &mut out_tris, &mut out_regs, &mut rejected);
-        } else if uniq.len() == 2 {
+        } else if n_uniq == 2 {
             let c0 = ls.iter().filter(|&&l| l == uniq[0]).count();
             let (maj, mn) = if c0 == 2 {
                 (uniq[0], uniq[1])
@@ -1330,20 +1447,33 @@ pub fn mesh_implicit_multiregion_2d(
             }
         }
 
-        // Revert any soft-curved mid-edge node that would degrade a Tri6 Jacobian below 5%.
-        if target_shape == ElemShape::Tri6 {
+        // Revert any soft-curved mid-edge node that would degrade a Tri6 or Quad8 Jacobian below 5%.
+        if target_shape == ElemShape::Tri6 || target_shape == ElemShape::Quad8 {
             for _ in 0..4 {
                 let mut any = false;
                 for e in &m.elems {
-                    let pts: [V2; 6] = std::array::from_fn(|k| {
-                        let n = m.nodes[e[k] as usize];
-                        [n[0], n[1]]
-                    });
-                    if tri6_min_jacobian_ratio(&pts) > 0.05 {
+                    let ok = match target_shape {
+                        ElemShape::Tri6 => {
+                            let pts: [V2; 6] = std::array::from_fn(|k| {
+                                let n = m.nodes[e[k] as usize];
+                                [n[0], n[1]]
+                            });
+                            tri6_min_jacobian_ratio(&pts) > 0.05
+                        }
+                        ElemShape::Quad8 => {
+                            let pts: [V2; 8] = std::array::from_fn(|k| {
+                                let n = m.nodes[e[k] as usize];
+                                [n[0], n[1]]
+                            });
+                            quad8_min_jacobian_ratio(&pts) > 0.05
+                        }
+                        _ => true,
+                    };
+                    if ok {
                         continue;
                     }
-                    for mi in 0..3 {
-                        let mid_id = e[3 + mi] as usize;
+                    for mi in 0..mids.len() {
+                        let mid_id = e[n_lin + mi] as usize;
                         if let Some(ch) = moved_soft[mid_id].take() {
                             m.nodes[mid_id] = ch;
                             any = true;
@@ -1425,20 +1555,27 @@ pub fn extract_sector_boundary_sets(
     lo_wall.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     hi_wall.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
-    // Pair low-angle and high-angle radial boundary nodes by matching radius within `tol`.
+    // Pair low-angle and high-angle radial boundary nodes by matching radius within `tol`
+    // using an O(N) two-pointer sweep over the radius-sorted walls.
     let mut periodic_pairs = Vec::new();
-    if !full {
+    if !full && !lo_wall.is_empty() && !hi_wall.is_empty() {
         let mut used_hi = vec![false; hi_wall.len()];
+        let mut hi_start = 0usize;
         for &(r_lo, id_lo) in &lo_wall {
+            while hi_start < hi_wall.len() && hi_wall[hi_start].0 < r_lo - tol {
+                hi_start += 1;
+            }
             let mut best: Option<(f64, usize, usize)> = None;
-            for (hi_pos, &(r_hi, id_hi)) in hi_wall.iter().enumerate() {
-                if used_hi[hi_pos] || id_hi == id_lo {
-                    continue;
+            let mut j = hi_start;
+            while j < hi_wall.len() && hi_wall[j].0 <= r_lo + tol {
+                let (r_hi, id_hi) = hi_wall[j];
+                if !used_hi[j] && id_hi != id_lo {
+                    let dr = (r_hi - r_lo).abs();
+                    if best.is_none_or(|b| dr < b.0) {
+                        best = Some((dr, j, id_hi));
+                    }
                 }
-                let dr = (r_hi - r_lo).abs();
-                if dr <= tol && best.is_none_or(|b| dr < b.0) {
-                    best = Some((dr, hi_pos, id_hi));
-                }
+                j += 1;
             }
             if let Some((_, hi_pos, id_hi)) = best {
                 used_hi[hi_pos] = true;
@@ -1602,10 +1739,38 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+/// Canonical sorted face key and cyclic orientation parity (`true` iff `f` is an even
+/// permutation of its sorted ascending vertex triple).
+#[inline]
+fn face_key_and_parity(f: [u32; 3]) -> ([u32; 3], bool) {
+    let mut k = f;
+    k.sort_unstable();
+    let even = (f[0] == k[0] && f[1] == k[1])
+        || (f[0] == k[1] && f[1] == k[2])
+        || (f[0] == k[2] && f[1] == k[0]);
+    (k, even)
+}
+
+/// Outward-oriented corner faces of a positively oriented `Tet4` element (`tet_volume > 0`),
+/// matching [`ElemShape::faces`] for [`ElemShape::Tet4`].
+#[inline]
+fn oriented_tet_faces(el: &[u32]) -> [[u32; 3]; 4] {
+    [
+        [el[1], el[2], el[3]],
+        [el[0], el[3], el[2]],
+        [el[0], el[1], el[3]],
+        [el[0], el[2], el[1]],
+    ]
+}
+
 /// Final post-pass on 3D implicit `Tet4`/`Tet10` meshes:
-/// 1. Drops degenerate/zero-volume or non-finite sliver tetrahedra (`|vol| <= 1e-18`), and
-///    manifold-safely repairs orientation if a single-region tet was emitted inverted.
-/// 2. For single-region implicit solids, removes tiny disconnected floating islands and tiny
+/// 1. Drops true zero-volume degenerate boundary/coplanar slivers (`|vol| <= 1e-18` or non-finite).
+/// 2. Repairs orientation (`swap(1, 2)`) on a negative-volume tet ONLY when flipping strictly
+///    restores opposing shared-face winding relative to all face-adjacent positive neighbors
+///    (proving it is an orientation-parity flip rather than a folded/overlapping tet).
+///    Never silently drops non-degenerate inverted interior tets; returns an `Err` if any
+///    unrepairable non-degenerate inverted tetrahedron remains.
+/// 3. For single-region implicit solids, removes tiny disconnected floating islands and tiny
 ///    vertex/edge-hinged 1–2 tet dangling slivers (`< 0.5%` of total solid volume) so downstream
 ///    3D FEA never encounters unconstrained rigid-body singularities.
 fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result<(), String> {
@@ -1617,30 +1782,18 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
     }
 
     let sorted_tet_faces = |el: &[u32]| -> [[u32; 3]; 4] {
-        [
-            [el[0], el[1], el[2]],
-            [el[0], el[1], el[3]],
-            [el[0], el[2], el[3]],
-            [el[1], el[2], el[3]],
-        ]
-        .map(|mut f| {
-            f.sort_unstable();
-            f
-        })
+        oriented_tet_faces(el).map(|f| face_key_and_parity(f).0)
     };
 
-    let mut face_cnt: HashMap<[u32; 3], usize> = HashMap::with_capacity(mesh.elems.len() * 2);
-    for el in &mesh.elems {
-        if el.len() >= 4 {
-            for f in sorted_tet_faces(el) {
-                *face_cnt.entry(f).or_insert(0) += 1;
-            }
-        }
-    }
-
+    // Pass 1: classify elements, record face incidence across non-degenerate tets, and collect
+    // outward face winding parities of all initially positive-volume tetrahedra.
+    let mut non_degen_face_cnt: HashMap<[u32; 3], usize> = HashMap::with_capacity(mesh.elems.len() * 2);
+    let mut kept_face_parities: HashMap<[u32; 3], Vec<bool>> =
+        HashMap::with_capacity(mesh.elems.len() * 2);
     let mut kept_elems: Vec<Vec<u32>> = Vec::with_capacity(mesh.elems.len());
     let mut kept_regs: Vec<u32> = Vec::with_capacity(mesh.elems.len());
     let mut kept_vols: Vec<f64> = Vec::with_capacity(mesh.elems.len());
+    let mut inverted_indices: Vec<usize> = Vec::new();
     let mut dropped_slivers = 0usize;
     let mut repaired_orient = 0usize;
 
@@ -1666,40 +1819,69 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
             dropped_slivers += 1;
             continue;
         }
-        let reg = mesh.elem_region.get(ei).copied().unwrap_or(0);
-        if vol < -MIN_TET_VOL {
-            let manifold_safe = is_single_region
-                && sorted_tet_faces(el)
-                    .iter()
-                    .all(|f| face_cnt.get(f).copied().unwrap_or(0) <= 2);
-            if manifold_safe {
-                let mut fixed = el.clone();
-                fixed.swap(1, 2);
-                if mesh.shape == ElemShape::Tet10 && fixed.len() >= 10 {
-                    // Preserve Tet10 mid-edge ordering when swapping corners 1 <-> 2.
-                    fixed.swap(4, 6);
-                    fixed.swap(8, 9);
-                }
-                let v_fixed = tet_volume(
-                    mesh.nodes[fixed[0] as usize],
-                    mesh.nodes[fixed[1] as usize],
-                    mesh.nodes[fixed[2] as usize],
-                    mesh.nodes[fixed[3] as usize],
-                );
-                if v_fixed.is_finite() && v_fixed > MIN_TET_VOL {
-                    kept_elems.push(fixed);
-                    kept_regs.push(reg);
-                    kept_vols.push(v_fixed);
-                    repaired_orient += 1;
-                    continue;
-                }
+        for f in oriented_tet_faces(el) {
+            let (key, parity) = face_key_and_parity(f);
+            *non_degen_face_cnt.entry(key).or_insert(0) += 1;
+            if vol > MIN_TET_VOL {
+                kept_face_parities.entry(key).or_default().push(parity);
             }
-            dropped_slivers += 1;
-            continue;
         }
-        kept_elems.push(el.clone());
-        kept_regs.push(reg);
-        kept_vols.push(vol);
+        if vol > MIN_TET_VOL {
+            let reg = mesh.elem_region.get(ei).copied().unwrap_or(0);
+            kept_elems.push(el.clone());
+            kept_regs.push(reg);
+            kept_vols.push(vol);
+        } else {
+            inverted_indices.push(ei);
+        }
+    }
+
+    // Pass 2: attempt strictly parity-verified orientation repair on non-degenerate inverted tets.
+    // Never silently drop a non-degenerate inverted tet (which would punch an interior void).
+    let mut unrepairable_inverted = 0usize;
+    for ei in inverted_indices {
+        let el = &mesh.elems[ei];
+        let reg = mesh.elem_region.get(ei).copied().unwrap_or(0);
+        let mut fixed = el.clone();
+        fixed.swap(1, 2);
+        if mesh.shape == ElemShape::Tet10 && fixed.len() >= 10 {
+            // Preserve Tet10 mid-edge ordering when swapping corners 1 <-> 2.
+            fixed.swap(4, 6);
+            fixed.swap(8, 9);
+        }
+        let v_fixed = tet_volume(
+            mesh.nodes[fixed[0] as usize],
+            mesh.nodes[fixed[1] as usize],
+            mesh.nodes[fixed[2] as usize],
+            mesh.nodes[fixed[3] as usize],
+        );
+        let fixed_faces = oriented_tet_faces(&fixed).map(face_key_and_parity);
+        let parity_safe = v_fixed.is_finite()
+            && v_fixed > MIN_TET_VOL
+            && fixed_faces.iter().all(|&(key, parity)| {
+                let cnt_ok = non_degen_face_cnt.get(&key).copied().unwrap_or(0) <= 2;
+                let winding_ok = kept_face_parities
+                    .get(&key)
+                    .is_none_or(|ps| ps.iter().all(|&nbr_p| nbr_p != parity));
+                cnt_ok && winding_ok
+            });
+        if parity_safe {
+            for (key, parity) in fixed_faces {
+                kept_face_parities.entry(key).or_default().push(parity);
+            }
+            kept_elems.push(fixed);
+            kept_regs.push(reg);
+            kept_vols.push(v_fixed);
+            repaired_orient += 1;
+        } else {
+            unrepairable_inverted += 1;
+        }
+    }
+
+    if unrepairable_inverted > 0 {
+        return Err(format!(
+            "implicit 3D mesh contains {unrepairable_inverted} unrepairable non-degenerate inverted tetrahedron(s) (flipping would create overlapping shared-face winding)"
+        ));
     }
 
     if kept_elems.is_empty() {
@@ -1910,6 +2092,20 @@ mod tests {
                         "inverted Quad4 element"
                     );
                 }
+                ElemShape::Quad8 => {
+                    let pts: [V2; 8] = std::array::from_fn(|k| {
+                        let n = mesh.nodes[e[k] as usize];
+                        [n[0], n[1]]
+                    });
+                    assert!(
+                        area(pts[0], pts[1], pts[2]) > 0.0 && area(pts[0], pts[2], pts[3]) > 0.0,
+                        "inverted Quad8 corner quad"
+                    );
+                    assert!(
+                        quad8_min_jacobian_ratio(&pts) > 0.0,
+                        "folded Quad8 quadratic Jacobian"
+                    );
+                }
                 other => panic!("unexpected 2D shape {other:?}"),
             }
         }
@@ -1949,7 +2145,7 @@ mod tests {
             sector_pin: Some(spec),
         };
 
-        for shape in [ElemShape::Tri3, ElemShape::Tri6, ElemShape::Quad4] {
+        for shape in [ElemShape::Tri3, ElemShape::Tri6, ElemShape::Quad4, ElemShape::Quad8] {
             let params = MeshParams {
                 shape,
                 size: 0.005,
@@ -1962,7 +2158,7 @@ mod tests {
             assert_eq!(mesh.regions_present(), vec![1, 2]);
 
             let sets = extract_sector_boundary_sets(&mesh, &spec, 1e-6);
-            let expected_edges = if shape == ElemShape::Quad4 {
+            let expected_edges = if matches!(shape, ElemShape::Quad4 | ElemShape::Quad8) {
                 2 * spec.n_arc
             } else {
                 spec.n_arc
@@ -1972,10 +2168,11 @@ mod tests {
                 expected_edges,
                 "outer arc edge count mismatch for {shape:?}"
             );
-            let expected_arc_nodes = if shape == ElemShape::Tri3 {
-                spec.n_arc + 1
-            } else {
-                2 * spec.n_arc + 1
+            let expected_arc_nodes = match shape {
+                ElemShape::Tri3 => spec.n_arc + 1,
+                ElemShape::Tri6 | ElemShape::Quad4 => 2 * spec.n_arc + 1,
+                ElemShape::Quad8 => 4 * spec.n_arc + 1,
+                _ => unreachable!(),
             };
             assert_eq!(sets.outer_arc_nodes.len(), expected_arc_nodes);
             assert_eq!(sets.inner_arc_nodes.len(), expected_arc_nodes);
@@ -1999,8 +2196,8 @@ mod tests {
                 );
             }
             for ed in &sets.outer_arc_edges {
-                if shape == ElemShape::Tri6 {
-                    assert_ne!(ed[2], u32::MAX, "Tri6 outer arc edge must carry mid-node");
+                if matches!(shape, ElemShape::Tri6 | ElemShape::Quad8) {
+                    assert_ne!(ed[2], u32::MAX, "{shape:?} outer arc edge must carry mid-node");
                 } else {
                     assert_eq!(ed[2], u32::MAX, "linear outer arc edge must use u32::MAX");
                 }
@@ -2293,5 +2490,30 @@ mod tests {
             );
             assert!(v > 1e-18, "sanitized tet must have strictly positive volume, got {v}");
         }
+
+        // Verify a genuinely folded/overlapping inverted tet (whose (1, 2) flip would create
+        // same-winding shared-face overlap with its neighbor) is rejected with an Err rather
+        // than being silently flipped or dropped.
+        let mut folded = Mesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.1, 0.1, 0.1], // folded onto the SAME side of face {1,2,3} as node 0
+            ],
+            elems: vec![
+                vec![0, 1, 2, 3], // positive main tet
+                vec![1, 2, 3, 4], // originally opposing face winding, now folded negative
+            ],
+            shape: ElemShape::Tet4,
+            elem_region: vec![1, 1],
+            ..Default::default()
+        };
+        folded.finalize();
+        assert!(
+            sanitize_implicit_tet_mesh(&mut folded, true).is_err(),
+            "folded overlapping inverted tet must return Err instead of flipping or dropping"
+        );
     }
 }

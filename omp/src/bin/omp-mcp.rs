@@ -13,7 +13,7 @@ fn main() {
     omp::platform::preload();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_CONFIG_DIR");
+        println!("omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --compact         expose core tools with compact schemas + omp_help/omp_call (fits <16 KB eager MCP budgets)\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_MCP_COMPACT, OMP_CONFIG_DIR");
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -25,6 +25,8 @@ fn main() {
         return;
     }
     let headless = args.iter().any(|a| a == "--headless");
+    let compact = args.iter().any(|a| a == "--compact")
+        || std::env::var("OMP_MCP_COMPACT").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let explicit = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).map(|v| {
         // accept PORT or HOST:PORT (the app only listens on loopback)
         let port = v.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or_else(|| {
@@ -50,7 +52,7 @@ fn main() {
     }
     eprintln!("omp-mcp {}: serving MCP on stdio ({})", omp::VERSION, if headless { "headless" } else { "the running app when available" });
     let stdin = std::io::stdin();
-    if let Err(e) = server::serve(backend, stdin.lock(), std::io::stdout()) {
+    if let Err(e) = server::serve_with_compact(backend, stdin.lock(), std::io::stdout(), compact) {
         eprintln!("omp-mcp: {e}");
         std::process::exit(1);
     }

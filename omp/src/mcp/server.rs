@@ -65,10 +65,159 @@ pub fn server_info() -> Json {
     json!({"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": crate::VERSION})
 }
 
-fn initialize(params: &Json, backend: &dyn Backend) -> Json {
+const COMPACT_TOOLS: &[&str] = &[
+    "model_summary",
+    "list_components",
+    "describe_component",
+    "get_component",
+    "add_component",
+    "remove_component",
+    "rename_component",
+    "move_component",
+    "set_param",
+    "set_params",
+    "connect",
+    "disconnect",
+    "set_study",
+    "validate_model",
+    "run_study",
+    "get_results",
+    "list_geometries",
+    "get_geometry",
+    "create_geometry",
+    "add_geometry_feature",
+    "define_geometry_interface",
+    "mesh_geometry",
+    "bind_component_geometry",
+    "arrange_layout",
+    "list_examples",
+    "load_example",
+];
+
+fn short_desc(s: &str, max_len: usize) -> String {
+    let first = s.split(". ").next().unwrap_or(s).trim();
+    if first.len() <= max_len {
+        first.to_string()
+    } else {
+        let mut end = max_len.saturating_sub(1);
+        while end > 0 && !first.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &first[..end])
+    }
+}
+
+fn strip_prop_descriptions(schema: &Json) -> Json {
+    let mut out = schema.clone();
+    if let Some(props) = out.get_mut("properties").and_then(Json::as_object_mut) {
+        for v in props.values_mut() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("description");
+                if let Some(items) = obj.get_mut("items").and_then(Json::as_object_mut) {
+                    items.remove("description");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compact_tool_list() -> Vec<Json> {
+    let mut list = Vec::with_capacity(COMPACT_TOOLS.len() + 2);
+    for &name in COMPACT_TOOLS {
+        let Some(d) = tools::tool_def(name) else { continue };
+        let ro = d.effect == tools::Effect::ReadOnly;
+        let desc = if name == "set_study" {
+            "Configure study kind, time step, end time, integrator, gravity, and solver. Call omp_help(tool='set_study') for all options.".to_string()
+        } else {
+            short_desc(d.description, 120)
+        };
+        let schema = if name == "set_study" {
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "t_end": {"type": "number"},
+                    "dt": {"type": "number"},
+                    "out_dt": {"type": "number"},
+                    "integrator": {"type": "string"},
+                    "gravity": {"type": "array", "items": {"type": "number"}}
+                },
+                "additionalProperties": true
+            })
+        } else {
+            strip_prop_descriptions(&d.schema)
+        };
+        list.push(json!({
+            "name": d.name,
+            "title": d.name.replace('_', " "),
+            "description": desc,
+            "inputSchema": schema,
+            "annotations": {"readOnlyHint": ro, "destructiveHint": matches!(d.effect, tools::Effect::Replaces | tools::Effect::Files), "idempotentHint": ro, "openWorldHint": false},
+        }));
+    }
+    list.push(json!({
+        "name": "omp_help",
+        "title": "omp help",
+        "description": "List all OpenMultiPhysics tools (optional substring filter) or return the full description and JSON schema for a named tool.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "filter": {"type": "string"}
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    }));
+    list.push(json!({
+        "name": "omp_call",
+        "title": "omp call",
+        "description": "Invoke any OpenMultiPhysics tool by name (use omp_help to discover all tools and their schemas, e.g. CAD, PCB, ROM, optimization, rendering, export, subassemblies, materials, tables).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "arguments": {"type": "object"}
+            },
+            "required": ["tool"],
+            "additionalProperties": false
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+    }));
+    list
+}
+
+fn handle_omp_help(args: &Json) -> Result<String, String> {
+    if let Some(name) = args.get("tool").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(d) = tools::tool_def(name) else {
+            return Err(format!("unknown tool '{name}'; call omp_help with no arguments to list all tools"));
+        };
+        let schema = serde_json::to_string_pretty(&d.schema).unwrap_or_default();
+        return Ok(format!("{} — {}\n\ninputSchema:\n{}", d.name, d.description, schema));
+    }
+    let filter = args.get("filter").and_then(Json::as_str).unwrap_or("").trim().to_lowercase();
+    let mut lines = Vec::new();
+    for d in tools::tool_defs() {
+        if !filter.is_empty() && !d.name.to_lowercase().contains(&filter) && !d.description.to_lowercase().contains(&filter) {
+            continue;
+        }
+        lines.push(format!("{}: {}", d.name, short_desc(d.description, 110)));
+    }
+    if lines.is_empty() {
+        Ok(format!("no tools matching '{filter}'"))
+    } else {
+        Ok(format!("{} tool(s) (call omp_help(tool=...) for full schema; invoke non-core tools via omp_call):\n{}", lines.len(), lines.join("\n")))
+    }
+}
+
+fn initialize(params: &Json, backend: &dyn Backend, compact: bool) -> Json {
     let asked = params.get("protocolVersion").and_then(Json::as_str).unwrap_or(PROTOCOL_VERSION);
     let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
     let mut instructions = super::prompt::SERVER_INSTRUCTIONS.to_string();
+    if compact {
+        instructions += "\n\nCompact tool mode is active: the 26 core modeling, geometry, study, and results tools are exposed directly. Use omp_help to list all OpenMultiPhysics tools or inspect any tool's full schema (including all set_study / add_geometry_feature options), and use omp_call(tool, arguments) to invoke any additional tool.";
+    }
     let d = backend.describe();
     if !d.is_empty() {
         instructions += &format!("\n\n{d}");
@@ -77,7 +226,7 @@ fn initialize(params: &Json, backend: &dyn Backend) -> Json {
 }
 
 /// Handles everything but `tools/call`; `None` for notifications.
-fn handle_sync(msg: &Json, backend: &dyn Backend) -> Option<Json> {
+fn handle_sync(msg: &Json, backend: &dyn Backend, compact: bool) -> Option<Json> {
     let Some(o) = msg.as_object() else { return Some(error(Json::Null, INVALID_REQUEST, "message must be an object")) };
     let id = o.get("id").cloned();
     let Some(method) = o.get("method").and_then(Json::as_str) else {
@@ -87,9 +236,16 @@ fn handle_sync(msg: &Json, backend: &dyn Backend) -> Option<Json> {
     let params = o.get("params").cloned().unwrap_or(Json::Null);
     let id = id?;
     Some(match method {
-        "initialize" => result(id, initialize(&params, backend)),
+        "initialize" => result(id, initialize(&params, backend, compact)),
         "ping" | "logging/setLevel" => result(id, json!({})),
-        "tools/list" => result(id, json!({"tools": tools::tool_defs().iter().map(|d| d.mcp()).collect::<Vec<_>>()})),
+        "tools/list" => {
+            let list = if compact {
+                compact_tool_list()
+            } else {
+                tools::tool_defs().iter().map(|d| d.mcp()).collect::<Vec<_>>()
+            };
+            result(id, json!({"tools": list}))
+        }
         "resources/list" => result(id, json!({"resources": []})),
         "resources/templates/list" => result(id, json!({"resourceTemplates": []})),
         "prompts/list" => result(id, json!({"prompts": []})),
@@ -106,7 +262,18 @@ fn send<W: Write>(out: &Out<W>, msg: &Json) {
 }
 
 /// Serves newline-delimited JSON-RPC until `input` closes. Only protocol messages go to `output`.
-pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, mut input: R, output: W) -> std::io::Result<()> {
+pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, input: R, output: W) -> std::io::Result<()> {
+    serve_with_compact(backend, input, output, false)
+}
+
+/// Like [`serve`], optionally advertising a compact tool list (`--compact`, < 16 KB) plus
+/// `omp_help` / `omp_call` dispatchers for clients with a small eager-tool schema budget.
+pub fn serve_with_compact<R: BufRead, W: Write + Send + 'static>(
+    backend: Arc<dyn Backend>,
+    mut input: R,
+    output: W,
+    compact: bool,
+) -> std::io::Result<()> {
     let out: Out<W> = Arc::new(Mutex::new(output));
     let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     // tool calls run one after another, in the order they arrived (a client may pipeline them)
@@ -116,7 +283,21 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, m
         std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
             for (id, name, args, cancel) in queue {
                 let key = id.to_string();
-                let r = if cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { backend.call(&name, &args, &cancel) };
+                let r = if cancel.load(Ordering::Relaxed) {
+                    Err("cancelled".to_string())
+                } else if name == "omp_help" {
+                    handle_omp_help(&args)
+                } else if name == "omp_call" {
+                    match args.get("tool").and_then(Json::as_str) {
+                        Some(target) => {
+                            let inner = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                            backend.call(target, &inner, &cancel)
+                        }
+                        None => Err("omp_call requires `tool` (string)".to_string()),
+                    }
+                } else {
+                    backend.call(&name, &args, &cancel)
+                };
                 inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 if !cancel.load(Ordering::Relaxed) || r.is_ok() {
                     send(&out, &result(id, tool_result(r)));
@@ -175,7 +356,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, m
                         send(&out, &error(id, INVALID_PARAMS, "missing tool `name`"));
                         continue;
                     };
-                    if tools::tool_def(&name).is_none() {
+                    if name != "omp_help" && name != "omp_call" && tools::tool_def(&name).is_none() {
                         send(&out, &error(id, INVALID_PARAMS, format!("unknown tool `{name}`")));
                         continue;
                     }
@@ -186,7 +367,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, m
                     let _ = jobs.send((id, name, args, cancel));
                 }
                 _ => {
-                    if let Some(reply) = handle_sync(&msg, backend.as_ref()) {
+                    if let Some(reply) = handle_sync(&msg, backend.as_ref(), compact) {
                         send(&out, &reply);
                     }
                 }

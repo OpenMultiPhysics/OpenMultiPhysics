@@ -726,10 +726,13 @@ impl Conn {
         c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
         let mcp_exe = setup::mcp_exe();
         prewarm_mcp_exe(&mcp_exe, cancel);
+        // Antigravity ACP has a ~16 KB eager-tool budget and does not enable lazy tools from
+        // session/new mcpServers; --compact keeps all core tools eager and exposes omp_help/omp_call.
+        let mcp_args: Vec<&str> = if cfg.agent == AcpAgent::Antigravity { vec!["--compact"] } else { vec![] };
         let params = json!({
             "cwd": config::config_dir().join("acp").display().to_string(),
             // OMP_APP_PID: omp-mcp ends itself when this app is gone, even if the agent outlives it
-            "mcpServers": [{"name": MCP_NAME, "command": mcp_exe, "args": [], "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}, {"name": "OMP_APP_PID", "value": std::process::id().to_string()}]}],
+            "mcpServers": [{"name": MCP_NAME, "command": mcp_exe, "args": mcp_args, "env": [{"name": "OMP_CONFIG_DIR", "value": config::config_dir().display().to_string()}, {"name": "OMP_APP_PID", "value": std::process::id().to_string()}]}],
         });
         let mut r = c.call("session/new", params.clone(), run, cancel, Some(Duration::from_secs(60)));
         // not signed in yet: let the agent use an account login it already has

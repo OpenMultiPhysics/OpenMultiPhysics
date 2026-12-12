@@ -8,6 +8,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+const PARALLEL_THRESHOLD: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct ActiveCell {
+    mass: f64,
+    corners: [usize; 8],
+}
+
+const CORNER_SIGNS: [[f64; 7]; 8] = [
+    [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0],
+    [-1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0],
+    [-1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0],
+    [1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0],
+    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+];
+
 /// Constitutive material selection matching `mpm::materials::MaterialKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaterialKind {
@@ -257,6 +276,35 @@ fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
+fn advance_quat(q: [f64; 4], angvel: [f64; 3], dt: f64) -> [f64; 4] {
+    let w2 = angvel[0] * angvel[0] + angvel[1] * angvel[1] + angvel[2] * angvel[2];
+    if dt == 0.0 || w2 <= 1e-30 {
+        return q;
+    }
+    let wn = w2.sqrt();
+    let half_th = 0.5 * wn * dt;
+    let (c, s_over_w) = if half_th < 1e-4 {
+        (1.0 - 0.5 * half_th * half_th, 0.5 * dt * (1.0 - half_th * half_th / 6.0))
+    } else {
+        (half_th.cos(), half_th.sin() / wn)
+    };
+    let dq = [c, s_over_w * angvel[0], s_over_w * angvel[1], s_over_w * angvel[2]];
+    let out = [
+        dq[0] * q[0] - dq[1] * q[1] - dq[2] * q[2] - dq[3] * q[3],
+        dq[0] * q[1] + dq[1] * q[0] + dq[2] * q[3] - dq[3] * q[2],
+        dq[0] * q[2] - dq[1] * q[3] + dq[2] * q[0] + dq[3] * q[1],
+        dq[0] * q[3] + dq[1] * q[2] - dq[2] * q[1] + dq[3] * q[0],
+    ];
+    let n = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if n > 1e-12 {
+        let inv = 1.0 / n;
+        [out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv]
+    } else {
+        q
+    }
+}
+
+#[inline]
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -489,11 +537,13 @@ pub struct CpuFallbackSolver {
     alpha_dp: f64,
     wall_mu: f64,
     c_wave: f64,
-    implicit_wave_speed_sq: f64,
+    implicit_shear_speed_sq: f64,
+    implicit_lame_speed_sq: f64,
     x: Vec<[f64; 3]>,
     v: Vec<[f64; 3]>,
     c: Vec<[[f64; 3]; 3]>,
     f: Vec<[[f64; 3]; 3]>,
+    tau: Vec<[f64; 6]>,
     jp: Vec<f64>,
     m: Vec<f64>,
     vol0: f64,
@@ -506,6 +556,20 @@ pub struct CpuFallbackSolver {
     gvx: Vec<f64>,
     gvy: Vec<f64>,
     gvz: Vec<f64>,
+    pcg_node_to_active: Vec<i32>,
+    pcg_cell_to_active: Vec<i32>,
+    pcg_active_nodes: Vec<usize>,
+    pcg_active_cells: Vec<ActiveCell>,
+    pcg_inc_cells: Vec<[(usize, u8); 8]>,
+    pcg_m_act: Vec<f64>,
+    pcg_v_act: Vec<[f64; 3]>,
+    pcg_diag: Vec<f64>,
+    pcg_r: Vec<[f64; 3]>,
+    pcg_z: Vec<[f64; 3]>,
+    pcg_p: Vec<[f64; 3]>,
+    pcg_q: Vec<[f64; 3]>,
+    pcg_cell_stress: Vec<[f64; 6]>,
+    pcg_cell_hg: Vec<[[f64; 3]; 4]>,
 }
 
 impl CpuFallbackSolver {
@@ -534,9 +598,9 @@ impl CpuFallbackSolver {
         let step = cfg.dx / (sub as f64);
         let vol0 = step * step * step;
         let mut x = Vec::new();
-        let nx = (((hi[0] - lo[0]) / step).floor() as usize).max(1);
-        let ny = (((hi[1] - lo[1]) / step).floor() as usize).max(1);
-        let nz = (((hi[2] - lo[2]) / step).floor() as usize).max(1);
+        let nx = ((((hi[0] - lo[0]) / step) + 1e-9).floor() as usize).max(1);
+        let ny = ((((hi[1] - lo[1]) / step) + 1e-9).floor() as usize).max(1);
+        let nz = ((((hi[2] - lo[2]) / step) + 1e-9).floor() as usize).max(1);
         for ix in 0..nx {
             let px = lo[0] + (ix as f64 + 0.5) * step;
             if px >= hi[0] {
@@ -582,14 +646,14 @@ impl CpuFallbackSolver {
             _ => 1.0,
         };
         let c_wave = ((stiff * (lam0 + 2.0 * mu0)) / cfg.rho).sqrt();
-        let eff_mod = match cfg.material {
-            MaterialKind::Viscous => bulk,
-            _ => stiff * (lam0 + 2.0 * mu0).max(1.5 * bulk),
+        let (implicit_shear_speed_sq, implicit_lame_speed_sq) = match cfg.material {
+            MaterialKind::Viscous => (0.0, bulk / cfg.rho),
+            _ => (stiff * mu0 / cfg.rho, stiff * lam0 / cfg.rho),
         };
-        let implicit_wave_speed_sq = eff_mod / cfg.rho;
         let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let v0 = cfg.init_vel;
         let last_max_speed = (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]).sqrt();
+        let imp_len = if cfg.solver_mode == SolverMode::Implicit { n_nodes } else { 0 };
         let mk = || (0..n_nodes).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
 
         Ok(Self {
@@ -602,11 +666,13 @@ impl CpuFallbackSolver {
             alpha_dp,
             wall_mu,
             c_wave,
-            implicit_wave_speed_sq,
+            implicit_shear_speed_sq,
+            implicit_lame_speed_sq,
             x,
             v: vec![v0; n],
             c: vec![[[0.0; 3]; 3]; n],
             f: vec![eye; n],
+            tau: vec![[0.0; 6]; n],
             jp: vec![1.0; n],
             m: vec![mp; n],
             vol0,
@@ -619,6 +685,20 @@ impl CpuFallbackSolver {
             gvx: vec![0.0; n_nodes],
             gvy: vec![0.0; n_nodes],
             gvz: vec![0.0; n_nodes],
+            pcg_node_to_active: vec![-1; imp_len],
+            pcg_cell_to_active: vec![-1; imp_len],
+            pcg_active_nodes: Vec::new(),
+            pcg_active_cells: Vec::new(),
+            pcg_inc_cells: Vec::new(),
+            pcg_m_act: Vec::new(),
+            pcg_v_act: Vec::new(),
+            pcg_diag: Vec::new(),
+            pcg_r: Vec::new(),
+            pcg_z: Vec::new(),
+            pcg_p: Vec::new(),
+            pcg_q: Vec::new(),
+            pcg_cell_stress: Vec::new(),
+            pcg_cell_hg: Vec::new(),
         })
     }
 
@@ -644,28 +724,41 @@ impl CpuFallbackSolver {
     }
 
     pub fn stats(&self) -> FallbackStats {
-        let (tm, ke, mx, my, mz, mv2) = self
-            .x
-            .par_iter()
-            .zip(self.v.par_iter())
-            .zip(self.m.par_iter())
-            .fold(
-                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64),
-                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2), ((xp, vp), &mp)| {
-                    let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
-                    tm += mp;
-                    ke += 0.5 * mp * v2;
-                    mx += mp * xp[0];
-                    my += mp * xp[1];
-                    mz += mp * xp[2];
-                    mv2 = mv2.max(v2);
-                    (tm, ke, mx, my, mz, mv2)
-                },
-            )
-            .reduce(
-                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5.max(b.5)),
-            );
+        let (tm, ke, mx, my, mz, mv2) = if self.x.len() >= PARALLEL_THRESHOLD {
+            self.x
+                .par_iter()
+                .zip(self.v.par_iter())
+                .zip(self.m.par_iter())
+                .fold(
+                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64),
+                    |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2), ((xp, vp), &mp)| {
+                        let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
+                        tm += mp;
+                        ke += 0.5 * mp * v2;
+                        mx += mp * xp[0];
+                        my += mp * xp[1];
+                        mz += mp * xp[2];
+                        mv2 = mv2.max(v2);
+                        (tm, ke, mx, my, mz, mv2)
+                    },
+                )
+                .reduce(
+                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5.max(b.5)),
+                )
+        } else {
+            let (mut tm, mut ke, mut mx, mut my, mut mz, mut mv2) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64);
+            for ((xp, vp), &mp) in self.x.iter().zip(self.v.iter()).zip(self.m.iter()) {
+                let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
+                tm += mp;
+                ke += 0.5 * mp * v2;
+                mx += mp * xp[0];
+                my += mp * xp[1];
+                mz += mp * xp[2];
+                mv2 = mv2.max(v2);
+            }
+            (tm, ke, mx, my, mz, mv2)
+        };
         let inv_m = if tm > 0.0 { 1.0 / tm } else { 0.0 };
         FallbackStats {
             particle_count: self.x.len(),
@@ -712,6 +805,7 @@ impl CpuFallbackSolver {
                     b.pos[0] += dt_sub * b.vel[0];
                     b.pos[1] += dt_sub * b.vel[1];
                     b.pos[2] += dt_sub * b.vel[2];
+                    b.quat = advance_quat(b.quat, b.angvel, dt_sub);
                 }
             }
         }
@@ -733,22 +827,32 @@ impl CpuFallbackSolver {
 
     fn step_sub(&mut self, dt: f64, bodies: &[BodyKinState], imp_acc: &mut [([f64; 3], [f64; 3])]) {
         let [nx, ny, nz] = self.dims;
+        let n_nodes = nx * ny * nz;
         let dx = self.cfg.dx;
         let inv_dx = 1.0 / dx;
         let origin = self.origin;
         let n_p = self.x.len();
 
-        self.gm
-            .par_iter()
-            .zip(self.gpx.par_iter())
-            .zip(self.gpy.par_iter())
-            .zip(self.gpz.par_iter())
-            .for_each(|(((m, px), py), pz)| {
-                m.store(0, Ordering::Relaxed);
-                px.store(0, Ordering::Relaxed);
-                py.store(0, Ordering::Relaxed);
-                pz.store(0, Ordering::Relaxed);
-            });
+        if n_nodes >= PARALLEL_THRESHOLD {
+            self.gm
+                .par_iter()
+                .zip(self.gpx.par_iter())
+                .zip(self.gpy.par_iter())
+                .zip(self.gpz.par_iter())
+                .for_each(|(((m, px), py), pz)| {
+                    m.store(0, Ordering::Relaxed);
+                    px.store(0, Ordering::Relaxed);
+                    py.store(0, Ordering::Relaxed);
+                    pz.store(0, Ordering::Relaxed);
+                });
+        } else {
+            for i in 0..n_nodes {
+                self.gm[i].store(0, Ordering::Relaxed);
+                self.gpx[i].store(0, Ordering::Relaxed);
+                self.gpy[i].store(0, Ordering::Relaxed);
+                self.gpz[i].store(0, Ordering::Relaxed);
+            }
+        }
 
         let material = self.cfg.material;
         let (mu0, lam0, bulk, hardening, viscosity, vol0) = (
@@ -761,10 +865,15 @@ impl CpuFallbackSolver {
         );
         let stress_scale = 4.0 * dt * inv_dx * inv_dx * vol0;
 
-        (0..n_p).into_par_iter().for_each(|p| {
-            let (xp, vp, cp, fp, mp, jpp) = (self.x[p], self.v[p], self.c[p], self.f[p], self.m[p], self.jp[p]);
+        let p2g_particle = |p: usize| {
+            let (xp, vp, cp, mp) = (self.x[p], self.v[p], self.c[p], self.m[p]);
             let tau = match material {
+                MaterialKind::Sand | MaterialKind::Snow => {
+                    let t = self.tau[p];
+                    [[t[0], t[3], t[4]], [t[3], t[1], t[5]], [t[4], t[5], t[2]]]
+                }
                 MaterialKind::SoftSolid => {
+                    let fp = self.f[p];
                     let j = mat3_det(fp).max(0.05);
                     let lnj = lam0 * j.ln();
                     let mut t = [[0.0; 3]; 3];
@@ -777,40 +886,8 @@ impl CpuFallbackSolver {
                     }
                     t
                 }
-                MaterialKind::Snow => {
-                    let (u, sig, _) = svd3(fp);
-                    let h_fac = (hardening * (1.0 - jpp)).exp().min(20.0);
-                    let (mu_e, lam_e) = (mu0 * h_fac, lam0 * h_fac);
-                    let je = (sig[0] * sig[1] * sig[2]).max(0.05);
-                    let vt = lam_e * (je - 1.0) * je;
-                    let diag = [
-                        2.0 * mu_e * sig[0] * (sig[0] - 1.0) + vt,
-                        2.0 * mu_e * sig[1] * (sig[1] - 1.0) + vt,
-                        2.0 * mu_e * sig[2] * (sig[2] - 1.0) + vt,
-                    ];
-                    let mut t = [[0.0; 3]; 3];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            t[i][j] = u[i][0] * diag[0] * u[j][0] + u[i][1] * diag[1] * u[j][1] + u[i][2] * diag[2] * u[j][2];
-                        }
-                    }
-                    t
-                }
-                MaterialKind::Sand => {
-                    let (u, sig, _) = svd3(fp);
-                    let eps = [sig[0].max(1e-4).ln(), sig[1].max(1e-4).ln(), sig[2].max(1e-4).ln()];
-                    let tre = eps[0] + eps[1] + eps[2];
-                    let diag = [2.0 * mu0 * eps[0] + lam0 * tre, 2.0 * mu0 * eps[1] + lam0 * tre, 2.0 * mu0 * eps[2] + lam0 * tre];
-                    let mut t = [[0.0; 3]; 3];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            t[i][j] = u[i][0] * diag[0] * u[j][0] + u[i][1] * diag[1] * u[j][1] + u[i][2] * diag[2] * u[j][2];
-                        }
-                    }
-                    t
-                }
                 MaterialKind::Viscous => {
-                    let jp = jpp.max(0.1);
+                    let jp = self.jp[p].max(0.1);
                     let press = ((bulk / 7.0) * (jp.powi(-7) - 1.0)).max(0.0);
                     let trd = cp[0][0] + cp[1][1] + cp[2][2];
                     let mut t = [[0.0; 3]; 3];
@@ -837,6 +914,11 @@ impl CpuFallbackSolver {
             let wx = [0.5 * (1.5 - fx[0]).powi(2), 0.75 - (fx[0] - 1.0).powi(2), 0.5 * (fx[0] - 0.5).powi(2)];
             let wy = [0.5 * (1.5 - fx[1]).powi(2), 0.75 - (fx[1] - 1.0).powi(2), 0.5 * (fx[1] - 0.5).powi(2)];
             let wz = [0.5 * (1.5 - fx[2]).powi(2), 0.75 - (fx[2] - 1.0).powi(2), 0.5 * (fx[2] - 0.5).powi(2)];
+            let dpz_arr = [
+                (bz as f64 - up[2]) * dx,
+                ((bz + 1) as f64 - up[2]) * dx,
+                ((bz + 2) as f64 - up[2]) * dx,
+            ];
 
             for i in 0..3isize {
                 let ix = bx + i;
@@ -844,6 +926,9 @@ impl CpuFallbackSolver {
                     continue;
                 }
                 let dpx = (ix as f64 - up[0]) * dx;
+                let bx0 = mv[0] + q[0][0] * dpx;
+                let bx1 = mv[1] + q[1][0] * dpx;
+                let bx2 = mv[2] + q[2][0] * dpx;
                 for j in 0..3isize {
                     let iy = by + j;
                     if iy < 0 || iy >= ny as isize {
@@ -851,23 +936,34 @@ impl CpuFallbackSolver {
                     }
                     let dpy = (iy as f64 - up[1]) * dx;
                     let wij = wx[i as usize] * wy[j as usize];
+                    let bxy0 = bx0 + q[0][1] * dpy;
+                    let bxy1 = bx1 + q[1][1] * dpy;
+                    let bxy2 = bx2 + q[2][1] * dpy;
                     let base = (ix as usize * ny + iy as usize) * nz;
                     for k in 0..3isize {
                         let iz = bz + k;
                         if iz < 0 || iz >= nz as isize {
                             continue;
                         }
-                        let dpz = (iz as f64 - up[2]) * dx;
+                        let dpz = dpz_arr[k as usize];
                         let w = wij * wz[k as usize];
                         let nidx = base + iz as usize;
                         atomic_add_f64(&self.gm[nidx], w * mp);
-                        atomic_add_f64(&self.gpx[nidx], w * (mv[0] + q[0][0] * dpx + q[0][1] * dpy + q[0][2] * dpz));
-                        atomic_add_f64(&self.gpy[nidx], w * (mv[1] + q[1][0] * dpx + q[1][1] * dpy + q[1][2] * dpz));
-                        atomic_add_f64(&self.gpz[nidx], w * (mv[2] + q[2][0] * dpx + q[2][1] * dpy + q[2][2] * dpz));
+                        atomic_add_f64(&self.gpx[nidx], w * (bxy0 + q[0][2] * dpz));
+                        atomic_add_f64(&self.gpy[nidx], w * (bxy1 + q[1][2] * dpz));
+                        atomic_add_f64(&self.gpz[nidx], w * (bxy2 + q[2][2] * dpz));
                     }
                 }
             }
-        });
+        };
+
+        if n_p >= PARALLEL_THRESHOLD {
+            (0..n_p).into_par_iter().for_each(p2g_particle);
+        } else {
+            for p in 0..n_p {
+                p2g_particle(p);
+            }
+        }
 
         let nb = bodies.len();
         let (gravity, box_max, wall_mu) = (self.cfg.gravity, self.cfg.box_max, self.wall_mu);
@@ -895,6 +991,33 @@ impl CpuFallbackSolver {
             });
 
         if self.cfg.solver_mode == SolverMode::Implicit {
+            // Pre-clamp incoming domain-wall normal velocity before the implicit solve so the
+            // volumetric stiffness sees wall impacts and distributes lateral Poisson expansion
+            // instead of jamming single-step compression into boundary cells.
+            for nidx in 0..n_nodes {
+                if self.gm_val[nidx] <= 1e-18 {
+                    continue;
+                }
+                let iz = nidx % nz;
+                let tmp = nidx / nz;
+                let iy = tmp % ny;
+                let ix = tmp / ny;
+                if ix <= 3 && self.gvx[nidx] < 0.0 {
+                    self.gvx[nidx] = 0.0;
+                } else if origin[0] + (ix as f64) * dx >= box_max[0] - 1e-9 * dx && self.gvx[nidx] > 0.0 {
+                    self.gvx[nidx] = 0.0;
+                }
+                if iy <= 3 && self.gvy[nidx] < 0.0 {
+                    self.gvy[nidx] = 0.0;
+                } else if origin[1] + (iy as f64) * dx >= box_max[1] - 1e-9 * dx && self.gvy[nidx] > 0.0 {
+                    self.gvy[nidx] = 0.0;
+                }
+                if iz <= 3 && self.gvz[nidx] < 0.0 {
+                    self.gvz[nidx] = 0.0;
+                } else if origin[2] + (iz as f64) * dx >= box_max[2] - 1e-9 * dx && self.gvz[nidx] > 0.0 {
+                    self.gvz[nidx] = 0.0;
+                }
+            }
             self.solve_implicit_grid_momentum(dt);
         }
 
@@ -1010,281 +1133,821 @@ impl CpuFallbackSolver {
         let pad = 1e-5 * dx;
         let (gvx, gvy, gvz) = (&self.gvx, &self.gvy, &self.gvz);
 
-        self.x
-            .par_iter_mut()
-            .zip(self.v.par_iter_mut())
-            .zip(self.c.par_iter_mut())
-            .zip(self.f.par_iter_mut())
-            .zip(self.jp.par_iter_mut())
-            .for_each(|((((xp, vp), cp), fp), jpp)| {
-                let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
-                let (bx, by, bz) = ((up[0] - 0.5).floor() as isize, (up[1] - 0.5).floor() as isize, (up[2] - 0.5).floor() as isize);
-                let fx = [up[0] - bx as f64, up[1] - by as f64, up[2] - bz as f64];
-                let wx = [0.5 * (1.5 - fx[0]).powi(2), 0.75 - (fx[0] - 1.0).powi(2), 0.5 * (fx[0] - 0.5).powi(2)];
-                let wy = [0.5 * (1.5 - fx[1]).powi(2), 0.75 - (fx[1] - 1.0).powi(2), 0.5 * (fx[1] - 0.5).powi(2)];
-                let wz = [0.5 * (1.5 - fx[2]).powi(2), 0.75 - (fx[2] - 1.0).powi(2), 0.5 * (fx[2] - 0.5).powi(2)];
-                let mut vn = [0.0; 3];
-                let mut cn = [[0.0; 3]; 3];
+        let g2p_particle = |((((xp, vp), cp), fp), (jpp, taup)): (
+            (((&mut [f64; 3], &mut [f64; 3]), &mut [[f64; 3]; 3]), &mut [[f64; 3]; 3]),
+            (&mut f64, &mut [f64; 6]),
+        )| {
+            let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
+            let (bx, by, bz) = ((up[0] - 0.5).floor() as isize, (up[1] - 0.5).floor() as isize, (up[2] - 0.5).floor() as isize);
+            let fx = [up[0] - bx as f64, up[1] - by as f64, up[2] - bz as f64];
+            let wx = [0.5 * (1.5 - fx[0]).powi(2), 0.75 - (fx[0] - 1.0).powi(2), 0.5 * (fx[0] - 0.5).powi(2)];
+            let wy = [0.5 * (1.5 - fx[1]).powi(2), 0.75 - (fx[1] - 1.0).powi(2), 0.5 * (fx[1] - 0.5).powi(2)];
+            let wz = [0.5 * (1.5 - fx[2]).powi(2), 0.75 - (fx[2] - 1.0).powi(2), 0.5 * (fx[2] - 0.5).powi(2)];
+            let wz_dz = [
+                wz[0] * (bz as f64 - up[2]) * dx,
+                wz[1] * ((bz + 1) as f64 - up[2]) * dx,
+                wz[2] * ((bz + 2) as f64 - up[2]) * dx,
+            ];
+            let mut vn = [0.0; 3];
+            let mut cn = [[0.0; 3]; 3];
 
-                for i in 0..3isize {
-                    let ix = bx + i;
-                    if ix < 0 || ix >= nx as isize {
+            for i in 0..3isize {
+                let ix = bx + i;
+                if ix < 0 || ix >= nx as isize {
+                    continue;
+                }
+                let dpx = (ix as f64 - up[0]) * dx;
+                let mut sj_v = [0.0; 3];
+                let mut sj_vy = [0.0; 3];
+                let mut sj_vz = [0.0; 3];
+                for j in 0..3isize {
+                    let iy = by + j;
+                    if iy < 0 || iy >= ny as isize {
                         continue;
                     }
-                    let dpx = (ix as f64 - up[0]) * dx;
-                    for j in 0..3isize {
-                        let iy = by + j;
-                        if iy < 0 || iy >= ny as isize {
+                    let dpy = (iy as f64 - up[1]) * dx;
+                    let base = (ix as usize * ny + iy as usize) * nz;
+                    let mut sk_v = [0.0; 3];
+                    let mut sk_vz = [0.0; 3];
+                    for k in 0..3isize {
+                        let iz = bz + k;
+                        if iz < 0 || iz >= nz as isize {
                             continue;
                         }
-                        let dpy = (iy as f64 - up[1]) * dx;
-                        let wij = wx[i as usize] * wy[j as usize];
-                        let base = (ix as usize * ny + iy as usize) * nz;
-                        for k in 0..3isize {
-                            let iz = bz + k;
-                            if iz < 0 || iz >= nz as isize {
-                                continue;
-                            }
-                            let dpz = (iz as f64 - up[2]) * dx;
-                            let w = wij * wz[k as usize];
-                            let nidx = base + iz as usize;
-                            let (vxi, vyi, vzi) = (gvx[nidx], gvy[nidx], gvz[nidx]);
-                            vn[0] += w * vxi;
-                            vn[1] += w * vyi;
-                            vn[2] += w * vzi;
-                            let wc = c_scale * w;
-                            cn[0][0] += wc * vxi * dpx;
-                            cn[0][1] += wc * vxi * dpy;
-                            cn[0][2] += wc * vxi * dpz;
-                            cn[1][0] += wc * vyi * dpx;
-                            cn[1][1] += wc * vyi * dpy;
-                            cn[1][2] += wc * vyi * dpz;
-                            cn[2][0] += wc * vzi * dpx;
-                            cn[2][1] += wc * vzi * dpy;
-                            cn[2][2] += wc * vzi * dpz;
-                        }
+                        let wk = wz[k as usize];
+                        let wzk = wz_dz[k as usize];
+                        let nidx = base + iz as usize;
+                        let (vxi, vyi, vzi) = (gvx[nidx], gvy[nidx], gvz[nidx]);
+                        sk_v[0] += wk * vxi;
+                        sk_v[1] += wk * vyi;
+                        sk_v[2] += wk * vzi;
+                        sk_vz[0] += wzk * vxi;
+                        sk_vz[1] += wzk * vyi;
+                        sk_vz[2] += wzk * vzi;
                     }
+                    let wj = wy[j as usize];
+                    let wjd = wj * dpy;
+                    sj_v[0] += wj * sk_v[0];
+                    sj_v[1] += wj * sk_v[1];
+                    sj_v[2] += wj * sk_v[2];
+                    sj_vy[0] += wjd * sk_v[0];
+                    sj_vy[1] += wjd * sk_v[1];
+                    sj_vy[2] += wjd * sk_v[2];
+                    sj_vz[0] += wj * sk_vz[0];
+                    sj_vz[1] += wj * sk_vz[1];
+                    sj_vz[2] += wj * sk_vz[2];
                 }
-                for a in 0..3 {
-                    xp[a] = (xp[a] + dt * vn[a]).clamp(box_min[a] + pad, box_max[a] - pad);
+                let wi = wx[i as usize];
+                let wid = wi * dpx;
+                vn[0] += wi * sj_v[0];
+                vn[1] += wi * sj_v[1];
+                vn[2] += wi * sj_v[2];
+                cn[0][0] += wid * sj_v[0];
+                cn[1][0] += wid * sj_v[1];
+                cn[2][0] += wid * sj_v[2];
+                cn[0][1] += wi * sj_vy[0];
+                cn[1][1] += wi * sj_vy[1];
+                cn[2][1] += wi * sj_vy[2];
+                cn[0][2] += wi * sj_vz[0];
+                cn[1][2] += wi * sj_vz[1];
+                cn[2][2] += wi * sj_vz[2];
+            }
+            for r in 0..3 {
+                for c in 0..3 {
+                    cn[r][c] *= c_scale;
                 }
-                *vp = vn;
-                *cp = cn;
+            }
+            for a in 0..3 {
+                xp[a] = (xp[a] + dt * vn[a]).clamp(box_min[a] + pad, box_max[a] - pad);
+            }
+            *vp = vn;
+            *cp = cn;
 
-                let inc = [
-                    [1.0 + dt * cn[0][0], dt * cn[0][1], dt * cn[0][2]],
-                    [dt * cn[1][0], 1.0 + dt * cn[1][1], dt * cn[1][2]],
-                    [dt * cn[2][0], dt * cn[2][1], 1.0 + dt * cn[2][2]],
-                ];
-                let f_tr = mat3_mul(inc, *fp);
-                match material {
-                    MaterialKind::SoftSolid => *fp = f_tr,
-                    MaterialKind::Snow => {
-                        let (u, sig, v_m) = svd3(f_tr);
-                        let sc = [sig[0].clamp(0.975, 1.0075), sig[1].clamp(0.975, 1.0075), sig[2].clamp(0.975, 1.0075)];
-                        let det_tr = (sig[0] * sig[1] * sig[2]).max(1e-6);
-                        let det_c = (sc[0] * sc[1] * sc[2]).max(1e-6);
-                        *jpp = (*jpp * (det_tr / det_c)).clamp(0.05, 20.0);
-                        for i in 0..3 {
-                            for j in 0..3 {
-                                fp[i][j] = u[i][0] * sc[0] * v_m[j][0] + u[i][1] * sc[1] * v_m[j][1] + u[i][2] * sc[2] * v_m[j][2];
-                            }
+            let inc = [
+                [1.0 + dt * cn[0][0], dt * cn[0][1], dt * cn[0][2]],
+                [dt * cn[1][0], 1.0 + dt * cn[1][1], dt * cn[1][2]],
+                [dt * cn[2][0], dt * cn[2][1], 1.0 + dt * cn[2][2]],
+            ];
+            let f_tr = mat3_mul(inc, *fp);
+            match material {
+                MaterialKind::SoftSolid => *fp = f_tr,
+                MaterialKind::Snow => {
+                    let (u, sig, v_m) = svd3(f_tr);
+                    let sc = [sig[0].clamp(0.975, 1.0075), sig[1].clamp(0.975, 1.0075), sig[2].clamp(0.975, 1.0075)];
+                    let det_tr = (sig[0] * sig[1] * sig[2]).max(1e-6);
+                    let det_c = (sc[0] * sc[1] * sc[2]).max(1e-6);
+                    let jp_new = (*jpp * (det_tr / det_c)).clamp(0.05, 20.0);
+                    *jpp = jp_new;
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            fp[i][j] = u[i][0] * sc[0] * v_m[j][0] + u[i][1] * sc[1] * v_m[j][1] + u[i][2] * sc[2] * v_m[j][2];
                         }
                     }
-                    MaterialKind::Sand => {
-                        let (u, sig, v_m) = svd3(f_tr);
-                        let eps = [sig[0].max(1e-4).ln(), sig[1].max(1e-4).ln(), sig[2].max(1e-4).ln()];
-                        let tre = eps[0] + eps[1] + eps[2];
-                        let en = if tre > 0.0 {
-                            [0.0; 3]
+                    let h_fac = (hardening * (1.0 - jp_new)).exp().min(20.0);
+                    let (mu_e, lam_e) = (mu0 * h_fac, lam0 * h_fac);
+                    let je = det_c.max(0.05);
+                    let vt = lam_e * (je - 1.0) * je;
+                    let diag = [
+                        2.0 * mu_e * sc[0] * (sc[0] - 1.0) + vt,
+                        2.0 * mu_e * sc[1] * (sc[1] - 1.0) + vt,
+                        2.0 * mu_e * sc[2] * (sc[2] - 1.0) + vt,
+                    ];
+                    *taup = u_diag_ut_sym(u, diag);
+                }
+                MaterialKind::Sand => {
+                    let (u, sig, v_m) = svd3(f_tr);
+                    let eps = [sig[0].max(1e-4).ln(), sig[1].max(1e-4).ln(), sig[2].max(1e-4).ln()];
+                    let tre = eps[0] + eps[1] + eps[2];
+                    let en = if tre > 0.0 {
+                        [0.0; 3]
+                    } else {
+                        let eb = tre / 3.0;
+                        let eh = [eps[0] - eb, eps[1] - eb, eps[2] - eb];
+                        let nh = (eh[0] * eh[0] + eh[1] * eh[1] + eh[2] * eh[2]).sqrt();
+                        let dg = nh + ((3.0 * lam0 + 2.0 * mu0) / (2.0 * mu0)) * alpha_dp * tre;
+                        if dg <= 0.0 {
+                            eps
+                        } else if nh > 1e-12 {
+                            let s = dg / nh;
+                            [eps[0] - s * eh[0], eps[1] - s * eh[1], eps[2] - s * eh[2]]
                         } else {
-                            let eb = tre / 3.0;
-                            let eh = [eps[0] - eb, eps[1] - eb, eps[2] - eb];
-                            let nh = (eh[0] * eh[0] + eh[1] * eh[1] + eh[2] * eh[2]).sqrt();
-                            let dg = nh + ((3.0 * lam0 + 2.0 * mu0) / (2.0 * mu0)) * alpha_dp * tre;
-                            if dg <= 0.0 {
-                                eps
-                            } else if nh > 1e-12 {
-                                let s = dg / nh;
-                                [eps[0] - s * eh[0], eps[1] - s * eh[1], eps[2] - s * eh[2]]
-                            } else {
-                                [0.0; 3]
-                            }
-                        };
-                        let sc = [en[0].exp(), en[1].exp(), en[2].exp()];
-                        for i in 0..3 {
-                            for j in 0..3 {
-                                fp[i][j] = u[i][0] * sc[0] * v_m[j][0] + u[i][1] * sc[1] * v_m[j][1] + u[i][2] * sc[2] * v_m[j][2];
-                            }
+                            [0.0; 3]
+                        }
+                    };
+                    let sc = [en[0].exp(), en[1].exp(), en[2].exp()];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            fp[i][j] = u[i][0] * sc[0] * v_m[j][0] + u[i][1] * sc[1] * v_m[j][1] + u[i][2] * sc[2] * v_m[j][2];
                         }
                     }
-                    MaterialKind::Viscous => {
-                        let j_new = (mat3_det(inc) * *jpp).clamp(0.2, 5.0);
-                        *jpp = j_new;
-                        let s = j_new.cbrt();
-                        *fp = [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]];
+                    let tr_en = en[0] + en[1] + en[2];
+                    let diag = [
+                        2.0 * mu0 * en[0] + lam0 * tr_en,
+                        2.0 * mu0 * en[1] + lam0 * tr_en,
+                        2.0 * mu0 * en[2] + lam0 * tr_en,
+                    ];
+                    *taup = u_diag_ut_sym(u, diag);
+                }
+                MaterialKind::Viscous => {
+                    let j_new = (mat3_det(inc) * *jpp).clamp(0.2, 5.0);
+                    *jpp = j_new;
+                    let s = j_new.cbrt();
+                    *fp = [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]];
+                }
+            }
+        };
+
+        if n_p >= PARALLEL_THRESHOLD {
+            self.x
+                .par_iter_mut()
+                .zip(self.v.par_iter_mut())
+                .zip(self.c.par_iter_mut())
+                .zip(self.f.par_iter_mut())
+                .zip(self.jp.par_iter_mut().zip(self.tau.par_iter_mut()))
+                .for_each(g2p_particle);
+        } else {
+            self.x
+                .iter_mut()
+                .zip(self.v.iter_mut())
+                .zip(self.c.iter_mut())
+                .zip(self.f.iter_mut())
+                .zip(self.jp.iter_mut().zip(self.tau.iter_mut()))
+                .for_each(g2p_particle);
+        }
+
+        // Particle-level rigid-body SDF non-penetration & Coulomb friction projection at end-of-substep
+        // pose: prevents thin blades (thickness <= dx) from tunneling between Eulerian grid nodes while
+        // preserving exact Newton's 3rd-law impulse balance on coupled rigid bodies.
+        if !bodies.is_empty() {
+            let mut bodies_next = bodies.to_vec();
+            for b in &mut bodies_next {
+                b.pos[0] += dt * b.vel[0];
+                b.pos[1] += dt * b.vel[1];
+                b.pos[2] += dt * b.vel[2];
+                b.quat = advance_quat(b.quat, b.angvel, dt);
+            }
+            let eps_surf = 1e-4 * dx;
+            let box_max_p = self.cfg.box_max;
+            let project_particle = |loc: &mut Vec<([f64; 3], [f64; 3])>, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
+                let mut xn = *xp;
+                let mut vn = *vp;
+                let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
+                let mut hit_any = false;
+                for (bi, (b_old, b_next)) in bodies.iter().zip(bodies_next.iter()).enumerate() {
+                    let (phi_new, n_new) = eval_body_sdf(b_next, xn);
+                    if phi_new < 0.0 {
+                        hit_any = true;
+                        let (phi_old, n_old) = eval_body_sdf(b_old, xo);
+                        let dot_n = n_new[0] * n_old[0] + n_new[1] * n_old[1] + n_new[2] * n_old[2];
+                        let n_push = if phi_old >= -eps_surf && dot_n < 0.0 {
+                            let r_old = [xo[0] - b_old.pos[0], xo[1] - b_old.pos[1], xo[2] - b_old.pos[2]];
+                            let wcr_old = cross(b_old.angvel, r_old);
+                            let vb_old = [
+                                b_old.vel[0] + wcr_old[0],
+                                b_old.vel[1] + wcr_old[1],
+                                b_old.vel[2] + wcr_old[2],
+                            ];
+                            xn = [
+                                xo[0] + dt * vb_old[0] + eps_surf * n_old[0],
+                                xo[1] + dt * vb_old[1] + eps_surf * n_old[1],
+                                xo[2] + dt * vb_old[2] + eps_surf * n_old[2],
+                            ];
+                            n_old
+                        } else {
+                            let push = -phi_new + eps_surf;
+                            xn[0] += push * n_new[0];
+                            xn[1] += push * n_new[1];
+                            xn[2] += push * n_new[2];
+                            n_new
+                        };
+                        let r_arm = [xn[0] - b_next.pos[0], xn[1] - b_next.pos[1], xn[2] - b_next.pos[2]];
+                        let wcr = cross(b_next.angvel, r_arm);
+                        let vb = [b_next.vel[0] + wcr[0], b_next.vel[1] + wcr[1], b_next.vel[2] + wcr[2]];
+                        let vrel = [vn[0] - vb[0], vn[1] - vb[1], vn[2] - vb[2]];
+                        let vn_n = vrel[0] * n_push[0] + vrel[1] * n_push[1] + vrel[2] * n_push[2];
+                        if vn_n < 0.0 {
+                            let vt = [
+                                vrel[0] - vn_n * n_push[0],
+                                vrel[1] - vn_n * n_push[1],
+                                vrel[2] - vn_n * n_push[2],
+                            ];
+                            let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
+                            let mu_b = b_next.mu.max(0.0);
+                            let vrn = if vt_n <= -mu_b * vn_n || vt_n < 1e-12 {
+                                [0.0; 3]
+                            } else {
+                                let s = mu_b * vn_n / vt_n;
+                                [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
+                            };
+                            let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
+                            let dp = [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
+                            vn = v_after;
+                            let tq = cross(r_arm, dp);
+                            for a in 0..3 {
+                                loc[bi].0[a] -= dp[a];
+                                loc[bi].1[a] -= tq[a];
+                            }
+                        }
                     }
                 }
-            });
+                if hit_any {
+                    for a in 0..3 {
+                        xn[a] = xn[a].clamp(box_min[a] + pad, box_max_p[a] - pad);
+                    }
+                    *xp = xn;
+                    *vp = vn;
+                }
+            };
+            let part_imp = if n_p >= PARALLEL_THRESHOLD {
+                self.x
+                    .par_iter_mut()
+                    .zip(self.v.par_iter_mut())
+                    .zip(self.m.par_iter())
+                    .fold(
+                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
+                        |mut loc, item| {
+                            project_particle(&mut loc, item);
+                            loc
+                        },
+                    )
+                    .reduce(
+                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
+                        |mut a, b| {
+                            for k in 0..nb {
+                                for j in 0..3 {
+                                    a[k].0[j] += b[k].0[j];
+                                    a[k].1[j] += b[k].1[j];
+                                }
+                            }
+                            a
+                        },
+                    )
+            } else {
+                let mut loc = vec![([0.0_f64; 3], [0.0_f64; 3]); nb];
+                for item in self.x.iter_mut().zip(self.v.iter_mut()).zip(self.m.iter()) {
+                    project_particle(&mut loc, item);
+                }
+                loc
+            };
+            for k in 0..nb {
+                for j in 0..3 {
+                    imp_acc[k].0[j] += part_imp[k].0[j];
+                    imp_acc[k].1[j] += part_imp[k].1[j];
+                }
+            }
+        }
     }
 
-    /// Matrix-free Jacobi-preconditioned Conjugate Gradient (PCG) solve for the linearized
-    /// backward-Euler implicit grid momentum system `(M + dt^2 * alpha * K) v^{n+1} = M v*`.
+    /// Matrix-free Jacobi-preconditioned Conjugate Gradient (PCG) solve for the rotationally-
+    /// invariant linearized backward-Euler implicit grid momentum system `(M + dt^2 * K) v^{n+1} = M v*`.
     fn solve_implicit_grid_momentum(&mut self, dt: f64) {
         let [nx, ny, nz] = self.dims;
         let n_nodes = nx * ny * nz;
         let dx = self.cfg.dx;
         let inv_dx2 = 1.0 / (dx * dx);
-        let visc_coeff = if self.cfg.material == MaterialKind::Viscous && self.cfg.viscosity > 0.0 {
+        let visc_alpha = if self.cfg.material == MaterialKind::Viscous && self.cfg.viscosity > 0.0 {
             dt * self.cfg.viscosity * inv_dx2 / self.cfg.rho
         } else {
             0.0
         };
-        let coeff = dt * dt * self.implicit_wave_speed_sq * inv_dx2 + visc_coeff;
-        if coeff <= 0.0 {
+        let alpha_mu = dt * dt * self.implicit_shear_speed_sq * inv_dx2 + visc_alpha;
+        let alpha_lam = dt * dt * self.implicit_lame_speed_sq * inv_dx2;
+        let alpha_hg = 0.25 * (2.0 * alpha_mu + alpha_lam);
+        if alpha_mu <= 0.0 && alpha_lam <= 0.0 {
             return;
+        }
+
+        if self.pcg_node_to_active.len() != n_nodes {
+            self.pcg_node_to_active.resize(n_nodes, -1);
+            self.pcg_cell_to_active.resize(n_nodes, -1);
         }
 
         let stride_x = ny * nz;
         let stride_y = nz;
         let gm = &self.gm_val;
-        let active: Vec<usize> = (0..n_nodes).filter(|&i| gm[i] > 1e-18).collect();
-        if active.is_empty() {
+
+        self.pcg_active_nodes.clear();
+        self.pcg_m_act.clear();
+        self.pcg_v_act.clear();
+        for nidx in 0..n_nodes {
+            let mi = gm[nidx];
+            if mi > 1e-18 {
+                let aidx = self.pcg_active_nodes.len();
+                self.pcg_node_to_active[nidx] = aidx as i32;
+                self.pcg_active_nodes.push(nidx);
+                self.pcg_m_act.push(mi);
+                self.pcg_v_act.push([self.gvx[nidx], self.gvy[nidx], self.gvz[nidx]]);
+            }
+        }
+        let n_act = self.pcg_active_nodes.len();
+        if n_act == 0 {
             return;
         }
 
-        let mut diag = vec![0.0_f64; n_nodes];
-        let mut r = vec![[0.0_f64; 3]; n_nodes];
-        let mut z = vec![[0.0_f64; 3]; n_nodes];
-        let mut p = vec![[0.0_f64; 3]; n_nodes];
-        let mut q = vec![[0.0_f64; 3]; n_nodes];
-
-        let mut rhs_norm2 = 0.0_f64;
-        let mut r_norm2 = 0.0_f64;
-        for &nidx in &active {
-            let mi = gm[nidx];
-            let vi = [self.gvx[nidx], self.gvy[nidx], self.gvz[nidx]];
-            let bi = [mi * vi[0], mi * vi[1], mi * vi[2]];
-            rhs_norm2 += bi[0] * bi[0] + bi[1] * bi[1] + bi[2] * bi[2];
-
+        self.pcg_active_cells.clear();
+        for &nidx in &self.pcg_active_nodes {
             let iz = nidx % nz;
             let tmp = nidx / nz;
             let iy = tmp % ny;
             let ix = tmp / ny;
-
-            let mut w_sum = 0.0_f64;
-            let mut kv = [0.0_f64; 3];
-            let mut accum_nb = |nb: usize| {
-                let mj = gm[nb];
-                if mj > 1e-18 {
-                    let wij = coeff * (2.0 * mi * mj) / (mi + mj);
-                    w_sum += wij;
-                    kv[0] += wij * (vi[0] - self.gvx[nb]);
-                    kv[1] += wij * (vi[1] - self.gvy[nb]);
-                    kv[2] += wij * (vi[2] - self.gvz[nb]);
+            if ix + 1 >= nx || iy + 1 >= ny || iz + 1 >= nz {
+                continue;
+            }
+            let c_n = [
+                nidx,
+                nidx + 1,
+                nidx + stride_y,
+                nidx + stride_y + 1,
+                nidx + stride_x,
+                nidx + stride_x + 1,
+                nidx + stride_x + stride_y,
+                nidx + stride_x + stride_y + 1,
+            ];
+            let mut corners = [0usize; 8];
+            let mut ok = true;
+            let mut m_sum = 0.0_f64;
+            for m in 0..8 {
+                let a = self.pcg_node_to_active[c_n[m]];
+                if a < 0 {
+                    ok = false;
+                    break;
                 }
-            };
-            if ix > 0 { accum_nb(nidx - stride_x); }
-            if ix + 1 < nx { accum_nb(nidx + stride_x); }
-            if iy > 0 { accum_nb(nidx - stride_y); }
-            if iy + 1 < ny { accum_nb(nidx + stride_y); }
-            if iz > 0 { accum_nb(nidx - 1); }
-            if iz + 1 < nz { accum_nb(nidx + 1); }
-
-            let d = mi + w_sum;
-            diag[nidx] = d;
-            let ri = [-kv[0], -kv[1], -kv[2]];
-            r[nidx] = ri;
-            r_norm2 += ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2];
-            let inv_d = 1.0 / d;
-            let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
-            z[nidx] = zi;
-            p[nidx] = zi;
+                let au = a as usize;
+                corners[m] = au;
+                m_sum += self.pcg_m_act[au];
+            }
+            if ok {
+                let c_dense = self.pcg_active_cells.len();
+                self.pcg_cell_to_active[nidx] = c_dense as i32;
+                self.pcg_active_cells.push(ActiveCell {
+                    mass: 0.125 * m_sum,
+                    corners,
+                });
+            }
         }
-
-        let tol2 = 1e-20 * rhs_norm2.max(1e-24);
-        if r_norm2 <= tol2 {
+        let n_ac = self.pcg_active_cells.len();
+        if n_ac == 0 {
+            for &nidx in &self.pcg_active_nodes {
+                self.pcg_node_to_active[nidx] = -1;
+            }
             return;
         }
 
-        let mut rz = 0.0_f64;
-        for &nidx in &active {
-            rz += r[nidx][0] * z[nidx][0] + r[nidx][1] * z[nidx][1] + r[nidx][2] * z[nidx][2];
+        self.pcg_inc_cells.resize(n_act, [(usize::MAX, 0); 8]);
+        for aidx in 0..n_act {
+            let nidx = self.pcg_active_nodes[aidx];
+            let iz = nidx % nz;
+            let tmp = nidx / nz;
+            let iy = tmp % ny;
+            let ix = tmp / ny;
+            let mut inc = [(usize::MAX, 0u8); 8];
+            for m in 0..8 {
+                let a = (m >> 2) & 1;
+                let b = (m >> 1) & 1;
+                let c = m & 1;
+                if ix >= a && iy >= b && iz >= c {
+                    let cnidx = nidx - a * stride_x - b * stride_y - c;
+                    let cd = self.pcg_cell_to_active[cnidx];
+                    if cd >= 0 {
+                        inc[m] = (cd as usize, m as u8);
+                    }
+                }
+            }
+            self.pcg_inc_cells[aidx] = inc;
         }
 
-        for _ in 0..64 {
-            let mut pq = 0.0_f64;
-            for &nidx in &active {
-                let mi = gm[nidx];
-                let pi = p[nidx];
-                let iz = nidx % nz;
-                let tmp = nidx / nz;
-                let iy = tmp % ny;
-                let ix = tmp / ny;
+        self.pcg_diag.resize(n_act, 0.0);
+        self.pcg_r.resize(n_act, [0.0; 3]);
+        self.pcg_z.resize(n_act, [0.0; 3]);
+        self.pcg_p.resize(n_act, [0.0; 3]);
+        self.pcg_q.resize(n_act, [0.0; 3]);
+        self.pcg_cell_stress.resize(n_ac, [0.0; 6]);
+        self.pcg_cell_hg.resize(n_ac, [[0.0; 3]; 4]);
 
-                let mut qi = [diag[nidx] * pi[0], diag[nidx] * pi[1], diag[nidx] * pi[2]];
-                let mut sub_nb = |nb: usize| {
-                    let mj = gm[nb];
-                    if mj > 1e-18 {
-                        let wij = coeff * (2.0 * mi * mj) / (mi + mj);
-                        let pj = p[nb];
-                        qi[0] -= wij * pj[0];
-                        qi[1] -= wij * pj[1];
-                        qi[2] -= wij * pj[2];
+        let d_unit = (4.0 * alpha_mu + alpha_lam) / 16.0 + 0.5 * alpha_hg;
+        self.pcg_p.copy_from_slice(&self.pcg_v_act);
+        eval_cells(
+            &self.pcg_active_cells,
+            &self.pcg_p,
+            alpha_mu,
+            alpha_lam,
+            alpha_hg,
+            &mut self.pcg_cell_stress,
+            &mut self.pcg_cell_hg,
+        );
+        eval_nodes_kv(
+            &self.pcg_inc_cells,
+            &self.pcg_cell_stress,
+            &self.pcg_cell_hg,
+            &mut self.pcg_q,
+        );
+
+        let (rhs_norm2, r_norm2, mut rz) = if n_act >= PARALLEL_THRESHOLD {
+            let active_cells = &self.pcg_active_cells;
+            let inc_cells = &self.pcg_inc_cells;
+            let m_act = &self.pcg_m_act;
+            let v_act = &self.pcg_v_act;
+            let q_vec = &self.pcg_q;
+            self.pcg_diag
+                .par_iter_mut()
+                .zip(self.pcg_r.par_iter_mut())
+                .zip(self.pcg_z.par_iter_mut())
+                .zip(self.pcg_p.par_iter_mut())
+                .enumerate()
+                .map(|(aidx, (((d_o, r_o), z_o), p_o))| {
+                    let mi = m_act[aidx];
+                    let vi = v_act[aidx];
+                    let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
+                    let mut cm_sum = 0.0_f64;
+                    for &(cd, _) in &inc_cells[aidx] {
+                        if cd != usize::MAX {
+                            cm_sum += active_cells[cd].mass;
+                        }
                     }
-                };
-                if ix > 0 { sub_nb(nidx - stride_x); }
-                if ix + 1 < nx { sub_nb(nidx + stride_x); }
-                if iy > 0 { sub_nb(nidx - stride_y); }
-                if iy + 1 < ny { sub_nb(nidx + stride_y); }
-                if iz > 0 { sub_nb(nidx - 1); }
-                if iz + 1 < nz { sub_nb(nidx + 1); }
-                q[nidx] = qi;
-                pq += pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2];
-            }
-
-            if pq <= 1e-30 {
-                break;
-            }
-            let alpha_cg = rz / pq;
-
-            let mut r_norm2_new = 0.0_f64;
-            let mut rz_new = 0.0_f64;
-            for &nidx in &active {
-                let pi = p[nidx];
-                self.gvx[nidx] += alpha_cg * pi[0];
-                self.gvy[nidx] += alpha_cg * pi[1];
-                self.gvz[nidx] += alpha_cg * pi[2];
-
-                let qi = q[nidx];
-                let ri = [
-                    r[nidx][0] - alpha_cg * qi[0],
-                    r[nidx][1] - alpha_cg * qi[1],
-                    r[nidx][2] - alpha_cg * qi[2],
-                ];
-                r[nidx] = ri;
-                r_norm2_new += ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2];
-
-                let inv_d = 1.0 / diag[nidx];
+                    let d = mi + d_unit * cm_sum;
+                    *d_o = d;
+                    let inv_d = 1.0 / d;
+                    let qi = q_vec[aidx];
+                    let ri = [-qi[0], -qi[1], -qi[2]];
+                    let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
+                    *r_o = ri;
+                    *z_o = zi;
+                    *p_o = zi;
+                    (
+                        rhs2,
+                        ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2],
+                        ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2],
+                    )
+                })
+                .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+        } else {
+            let (mut rhs2_s, mut r2_s, mut rz_s) = (0.0, 0.0, 0.0);
+            for aidx in 0..n_act {
+                let mi = self.pcg_m_act[aidx];
+                let vi = self.pcg_v_act[aidx];
+                let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
+                let mut cm_sum = 0.0_f64;
+                for &(cd, _) in &self.pcg_inc_cells[aidx] {
+                    if cd != usize::MAX {
+                        cm_sum += self.pcg_active_cells[cd].mass;
+                    }
+                }
+                let d = mi + d_unit * cm_sum;
+                let inv_d = 1.0 / d;
+                let qi = self.pcg_q[aidx];
+                let ri = [-qi[0], -qi[1], -qi[2]];
                 let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
-                z[nidx] = zi;
-                rz_new += ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2];
+                self.pcg_diag[aidx] = d;
+                self.pcg_r[aidx] = ri;
+                self.pcg_z[aidx] = zi;
+                self.pcg_p[aidx] = zi;
+                rhs2_s += rhs2;
+                r2_s += ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2];
+                rz_s += ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2];
             }
+            (rhs2_s, r2_s, rz_s)
+        };
 
-            if r_norm2_new <= tol2 || rz_new <= 1e-30 {
-                break;
+        let tol2 = 1e-20 * rhs_norm2.max(1e-30);
+        if r_norm2 > tol2 && rz > 1e-300 {
+            for _ in 0..64 {
+                eval_cells(
+                    &self.pcg_active_cells,
+                    &self.pcg_p,
+                    alpha_mu,
+                    alpha_lam,
+                    alpha_hg,
+                    &mut self.pcg_cell_stress,
+                    &mut self.pcg_cell_hg,
+                );
+                let pq: f64 = if n_act >= PARALLEL_THRESHOLD {
+                    let inc_cells = &self.pcg_inc_cells;
+                    let c_stress = &self.pcg_cell_stress;
+                    let c_hg = &self.pcg_cell_hg;
+                    let m_act = &self.pcg_m_act;
+                    let p_vec = &self.pcg_p;
+                    self.pcg_q
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(aidx, q_o)| {
+                            let kv = gather_node_kv(&inc_cells[aidx], c_stress, c_hg);
+                            let mi = m_act[aidx];
+                            let pi = p_vec[aidx];
+                            let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                            *q_o = qi;
+                            pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2]
+                        })
+                        .sum()
+                } else {
+                    let mut pq_s = 0.0_f64;
+                    for aidx in 0..n_act {
+                        let kv = gather_node_kv(
+                            &self.pcg_inc_cells[aidx],
+                            &self.pcg_cell_stress,
+                            &self.pcg_cell_hg,
+                        );
+                        let mi = self.pcg_m_act[aidx];
+                        let pi = self.pcg_p[aidx];
+                        let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                        self.pcg_q[aidx] = qi;
+                        pq_s += pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2];
+                    }
+                    pq_s
+                };
+
+                if !pq.is_finite() || pq <= 1e-300 {
+                    break;
+                }
+                let alpha_cg = rz / pq;
+
+                let (r_norm2_new, rz_new) = if n_act >= PARALLEL_THRESHOLD {
+                    let p_vec = &self.pcg_p;
+                    let q_vec = &self.pcg_q;
+                    let diag_vec = &self.pcg_diag;
+                    self.pcg_v_act
+                        .par_iter_mut()
+                        .zip(self.pcg_r.par_iter_mut())
+                        .zip(self.pcg_z.par_iter_mut())
+                        .enumerate()
+                        .map(|(aidx, ((v_o, r_o), z_o))| {
+                            let pi = p_vec[aidx];
+                            v_o[0] += alpha_cg * pi[0];
+                            v_o[1] += alpha_cg * pi[1];
+                            v_o[2] += alpha_cg * pi[2];
+                            let qi = q_vec[aidx];
+                            let ri = [
+                                r_o[0] - alpha_cg * qi[0],
+                                r_o[1] - alpha_cg * qi[1],
+                                r_o[2] - alpha_cg * qi[2],
+                            ];
+                            *r_o = ri;
+                            let inv_d = 1.0 / diag_vec[aidx];
+                            let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
+                            *z_o = zi;
+                            (
+                                ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2],
+                                ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2],
+                            )
+                        })
+                        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+                } else {
+                    let (mut r2_s, mut rz_s) = (0.0_f64, 0.0_f64);
+                    for aidx in 0..n_act {
+                        let pi = self.pcg_p[aidx];
+                        self.pcg_v_act[aidx][0] += alpha_cg * pi[0];
+                        self.pcg_v_act[aidx][1] += alpha_cg * pi[1];
+                        self.pcg_v_act[aidx][2] += alpha_cg * pi[2];
+                        let qi = self.pcg_q[aidx];
+                        let ri = [
+                            self.pcg_r[aidx][0] - alpha_cg * qi[0],
+                            self.pcg_r[aidx][1] - alpha_cg * qi[1],
+                            self.pcg_r[aidx][2] - alpha_cg * qi[2],
+                        ];
+                        self.pcg_r[aidx] = ri;
+                        let inv_d = 1.0 / self.pcg_diag[aidx];
+                        let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
+                        self.pcg_z[aidx] = zi;
+                        r2_s += ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2];
+                        rz_s += ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2];
+                    }
+                    (r2_s, rz_s)
+                };
+
+                if r_norm2_new <= tol2 || !rz_new.is_finite() || rz_new <= 1e-300 {
+                    break;
+                }
+                let beta_cg = rz_new / rz;
+                if n_act >= PARALLEL_THRESHOLD {
+                    let z_vec = &self.pcg_z;
+                    self.pcg_p
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(aidx, p_o)| {
+                            let zi = z_vec[aidx];
+                            p_o[0] = zi[0] + beta_cg * p_o[0];
+                            p_o[1] = zi[1] + beta_cg * p_o[1];
+                            p_o[2] = zi[2] + beta_cg * p_o[2];
+                        });
+                } else {
+                    for aidx in 0..n_act {
+                        let zi = self.pcg_z[aidx];
+                        let po = &mut self.pcg_p[aidx];
+                        po[0] = zi[0] + beta_cg * po[0];
+                        po[1] = zi[1] + beta_cg * po[1];
+                        po[2] = zi[2] + beta_cg * po[2];
+                    }
+                }
+                rz = rz_new;
             }
-            let beta_cg = rz_new / rz;
-            for &nidx in &active {
-                let zi = z[nidx];
-                let pi = p[nidx];
-                p[nidx] = [
-                    zi[0] + beta_cg * pi[0],
-                    zi[1] + beta_cg * pi[1],
-                    zi[2] + beta_cg * pi[2],
-                ];
-            }
-            rz = rz_new;
+        }
+
+        for aidx in 0..n_act {
+            let nidx = self.pcg_active_nodes[aidx];
+            let v = self.pcg_v_act[aidx];
+            self.gvx[nidx] = v[0];
+            self.gvy[nidx] = v[1];
+            self.gvz[nidx] = v[2];
+            self.pcg_node_to_active[nidx] = -1;
+            self.pcg_cell_to_active[nidx] = -1;
+        }
+    }
+}
+
+#[inline]
+fn u_diag_ut_sym(u: [[f64; 3]; 3], d: [f64; 3]) -> [f64; 6] {
+    [
+        u[0][0] * d[0] * u[0][0] + u[0][1] * d[1] * u[0][1] + u[0][2] * d[2] * u[0][2],
+        u[1][0] * d[0] * u[1][0] + u[1][1] * d[1] * u[1][1] + u[1][2] * d[2] * u[1][2],
+        u[2][0] * d[0] * u[2][0] + u[2][1] * d[1] * u[2][1] + u[2][2] * d[2] * u[2][2],
+        u[0][0] * d[0] * u[1][0] + u[0][1] * d[1] * u[1][1] + u[0][2] * d[2] * u[1][2],
+        u[0][0] * d[0] * u[2][0] + u[0][1] * d[1] * u[2][1] + u[0][2] * d[2] * u[2][2],
+        u[1][0] * d[0] * u[2][0] + u[1][1] * d[1] * u[2][1] + u[1][2] * d[2] * u[2][2],
+    ]
+}
+
+#[inline]
+fn eval_one_cell(
+    cell: &ActiveCell,
+    p_vec: &[[f64; 3]],
+    alpha_mu: f64,
+    alpha_lam: f64,
+    alpha_hg: f64,
+) -> ([f64; 6], [[f64; 3]; 4]) {
+    let mut g = [[0.0_f64; 3]; 3];
+    let mut hg = [[0.0_f64; 3]; 4];
+    for c in 0..3 {
+        let v000 = p_vec[cell.corners[0]][c];
+        let v001 = p_vec[cell.corners[1]][c];
+        let v010 = p_vec[cell.corners[2]][c];
+        let v011 = p_vec[cell.corners[3]][c];
+        let v100 = p_vec[cell.corners[4]][c];
+        let v101 = p_vec[cell.corners[5]][c];
+        let v110 = p_vec[cell.corners[6]][c];
+        let v111 = p_vec[cell.corners[7]][c];
+
+        let s00 = v000 + v001;
+        let d00 = v001 - v000;
+        let s01 = v010 + v011;
+        let d01 = v011 - v010;
+        let s10 = v100 + v101;
+        let d10 = v101 - v100;
+        let s11 = v110 + v111;
+        let d11 = v111 - v110;
+
+        let ss0 = s00 + s01;
+        let sd0 = s01 - s00;
+        let ss1 = s10 + s11;
+        let sd1 = s11 - s10;
+        let ds0 = d00 + d01;
+        let dd0 = d01 - d00;
+        let ds1 = d10 + d11;
+        let dd1 = d11 - d10;
+
+        g[c][0] = 0.25 * (ss1 - ss0);
+        g[c][1] = 0.25 * (sd0 + sd1);
+        g[c][2] = 0.25 * (ds0 + ds1);
+        hg[0][c] = 0.125 * (sd1 - sd0);
+        hg[1][c] = 0.125 * (dd0 + dd1);
+        hg[2][c] = 0.125 * (ds1 - ds0);
+        hg[3][c] = 0.125 * (dd1 - dd0);
+    }
+    let dxx = g[0][0];
+    let dyy = g[1][1];
+    let dzz = g[2][2];
+    let dxy = 0.5 * (g[0][1] + g[1][0]);
+    let dyz = 0.5 * (g[1][2] + g[2][1]);
+    let dzx = 0.5 * (g[2][0] + g[0][2]);
+    let tr_d = dxx + dyy + dzz;
+    let sc = 0.25 * cell.mass;
+    let stress = [
+        sc * (2.0 * alpha_mu * dxx + alpha_lam * tr_d),
+        sc * (2.0 * alpha_mu * dyy + alpha_lam * tr_d),
+        sc * (2.0 * alpha_mu * dzz + alpha_lam * tr_d),
+        sc * (2.0 * alpha_mu * dxy),
+        sc * (2.0 * alpha_mu * dyz),
+        sc * (2.0 * alpha_mu * dzx),
+    ];
+    let hg_sc = cell.mass * alpha_hg;
+    for m in 0..4 {
+        for c in 0..3 {
+            hg[m][c] *= hg_sc;
+        }
+    }
+    (stress, hg)
+}
+
+fn eval_cells(
+    active_cells: &[ActiveCell],
+    p_vec: &[[f64; 3]],
+    alpha_mu: f64,
+    alpha_lam: f64,
+    alpha_hg: f64,
+    cell_stress: &mut [[f64; 6]],
+    cell_hg: &mut [[[f64; 3]; 4]],
+) {
+    if active_cells.len() >= PARALLEL_THRESHOLD {
+        active_cells
+            .par_iter()
+            .zip(cell_stress.par_iter_mut())
+            .zip(cell_hg.par_iter_mut())
+            .for_each(|((cell, s_o), hg_o)| {
+                let (s, hg) = eval_one_cell(cell, p_vec, alpha_mu, alpha_lam, alpha_hg);
+                *s_o = s;
+                *hg_o = hg;
+            });
+    } else {
+        for ((cell, s_o), hg_o) in active_cells
+            .iter()
+            .zip(cell_stress.iter_mut())
+            .zip(cell_hg.iter_mut())
+        {
+            let (s, hg) = eval_one_cell(cell, p_vec, alpha_mu, alpha_lam, alpha_hg);
+            *s_o = s;
+            *hg_o = hg;
+        }
+    }
+}
+
+#[inline]
+fn gather_node_kv(
+    inc: &[(usize, u8); 8],
+    cell_stress: &[[f64; 6]],
+    cell_hg: &[[[f64; 3]; 4]],
+) -> [f64; 3] {
+    let mut kv = [0.0_f64; 3];
+    for &(cd, corner_m) in inc {
+        if cd == usize::MAX {
+            continue;
+        }
+        let s = CORNER_SIGNS[corner_m as usize];
+        let st = cell_stress[cd];
+        kv[0] += st[0] * s[0] + st[3] * s[1] + st[5] * s[2];
+        kv[1] += st[3] * s[0] + st[1] * s[1] + st[4] * s[2];
+        kv[2] += st[5] * s[0] + st[4] * s[1] + st[2] * s[2];
+        let hg = cell_hg[cd];
+        kv[0] += s[3] * hg[0][0] + s[4] * hg[1][0] + s[5] * hg[2][0] + s[6] * hg[3][0];
+        kv[1] += s[3] * hg[0][1] + s[4] * hg[1][1] + s[5] * hg[2][1] + s[6] * hg[3][1];
+        kv[2] += s[3] * hg[0][2] + s[4] * hg[1][2] + s[5] * hg[2][2] + s[6] * hg[3][2];
+    }
+    kv
+}
+
+fn eval_nodes_kv(
+    inc_cells: &[[(usize, u8); 8]],
+    cell_stress: &[[f64; 6]],
+    cell_hg: &[[[f64; 3]; 4]],
+    q_vec: &mut [[f64; 3]],
+) {
+    if inc_cells.len() >= PARALLEL_THRESHOLD {
+        inc_cells
+            .par_iter()
+            .zip(q_vec.par_iter_mut())
+            .for_each(|(inc, q_o)| {
+                *q_o = gather_node_kv(inc, cell_stress, cell_hg);
+            });
+    } else {
+        for (inc, q_o) in inc_cells.iter().zip(q_vec.iter_mut()) {
+            *q_o = gather_node_kv(inc, cell_stress, cell_hg);
         }
     }
 }

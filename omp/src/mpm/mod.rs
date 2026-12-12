@@ -171,6 +171,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         {
             err(out, c, "hardening must be >= 0".into());
         }
+        if let Ok(visc) = pv.num("viscosity")
+            && !(visc.is_finite() && visc >= 0.0)
+        {
+            err(out, c, "viscosity must be finite and >= 0 Pa·s".into());
+        }
         if let Ok(cfl) = pv.num("cfl")
             && !(cfl.is_finite() && cfl > 0.0 && cfl <= 1.0)
         {

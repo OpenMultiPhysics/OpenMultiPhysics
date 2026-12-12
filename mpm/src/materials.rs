@@ -35,9 +35,11 @@ pub enum SolverMode {
     #[serde(alias = "Explicit")]
     Explicit,
     /// Linearized backward-Euler implicit grid momentum solve:
-    /// `(M + dt^2 * alpha * K) v^{n+1} = M v*` via matrix-free PCG (CPU) or damped Jacobi (GPU).
-    /// Conserves linear momentum identically (zero row-sum symmetric graph Laplacian `K`) and
-    /// provides unconditional stability for stiff Neo-Hookean elastomers at large `dt`.
+    /// `(M + dt^2 * alpha * K) v^{n+1} = M v*` via matrix-free Jacobi-PCG on both CPU and GPU,
+    /// where `K` is the rotationally-invariant Q1 symmetric strain-rate stiffness operator
+    /// (`D(v) = 0.5 * (grad v + grad v^T)` + orthogonal hourglass stabilization).
+    /// Its nullspace contains all rigid translations and rotations `v = v0 + omega x r`,
+    /// preserving both linear and angular momentum while stabilizing stiff elastomers at large `dt`.
     #[serde(alias = "Implicit")]
     Implicit,
 }
@@ -344,6 +346,10 @@ pub struct DerivedConfig {
     pub p_wave_speed: f64,
     /// Squared wave speed `c_imp^2` [m^2/s^2] for the linearized implicit grid stiffness operator.
     pub implicit_wave_speed_sq: f64,
+    /// Effective squared shear wave speed `mu_eff / rho` [m^2/s^2] for the symmetric strain-rate operator.
+    pub implicit_shear_speed_sq: f64,
+    /// Effective squared Lamé first-parameter speed `lam_eff / rho` [m^2/s^2] for the symmetric strain-rate operator.
+    pub implicit_lame_speed_sq: f64,
 }
 
 impl MpmParams {
@@ -440,6 +446,10 @@ impl MpmParams {
             _ => stiff_mult * (lam0 + 2.0 * mu0).max(1.5 * bulk),
         };
         let implicit_wave_speed_sq = eff_mod / self.rho;
+        let (implicit_shear_speed_sq, implicit_lame_speed_sq) = match self.material {
+            MaterialKind::Viscous => (0.0, bulk / self.rho),
+            _ => (stiff_mult * mu0 / self.rho, stiff_mult * lam0 / self.rho),
+        };
 
         Ok(DerivedConfig {
             origin,
@@ -452,6 +462,8 @@ impl MpmParams {
             wall_friction,
             p_wave_speed,
             implicit_wave_speed_sq,
+            implicit_shear_speed_sq,
+            implicit_lame_speed_sq,
         })
     }
 
@@ -498,9 +510,9 @@ impl MpmParams {
         let step = self.dx / (sub as f64);
         let vol0 = step * step * step;
         let mut pts = Vec::new();
-        let nx = (((hi[0] - lo[0]) / step).floor() as usize).max(1);
-        let ny = (((hi[1] - lo[1]) / step).floor() as usize).max(1);
-        let nz = (((hi[2] - lo[2]) / step).floor() as usize).max(1);
+        let nx = ((((hi[0] - lo[0]) / step) + 1e-9).floor() as usize).max(1);
+        let ny = ((((hi[1] - lo[1]) / step) + 1e-9).floor() as usize).max(1);
+        let nz = ((((hi[2] - lo[2]) / step) + 1e-9).floor() as usize).max(1);
         if nx.saturating_mul(ny).saturating_mul(nz) > 5_000_000 {
             return Err("seeded particle count exceeds 5M safety cap".into());
         }
@@ -553,6 +565,37 @@ pub fn qrot_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 #[inline]
 pub fn qconj_rot_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     qrot_f64([q[0], -q[1], -q[2], -q[3]], v)
+}
+
+/// Advances unit quaternion `q = [w, x, y, z]` across `dt` [s] under world-frame angular velocity
+/// `angvel` [rad/s] via exact exponential-map left multiplication `exp(0.5 * dt * omega) * q`.
+#[inline]
+pub fn advance_quat_f64(q: [f64; 4], angvel: [f64; 3], dt: f64) -> [f64; 4] {
+    let w2 = angvel[0] * angvel[0] + angvel[1] * angvel[1] + angvel[2] * angvel[2];
+    if dt == 0.0 || w2 <= 1e-30 {
+        return q;
+    }
+    let wn = w2.sqrt();
+    let half_th = 0.5 * wn * dt;
+    let (c, s_over_w) = if half_th < 1e-4 {
+        (1.0 - 0.5 * half_th * half_th, 0.5 * dt * (1.0 - half_th * half_th / 6.0))
+    } else {
+        (half_th.cos(), half_th.sin() / wn)
+    };
+    let dq = [c, s_over_w * angvel[0], s_over_w * angvel[1], s_over_w * angvel[2]];
+    let out = [
+        dq[0] * q[0] - dq[1] * q[1] - dq[2] * q[2] - dq[3] * q[3],
+        dq[0] * q[1] + dq[1] * q[0] + dq[2] * q[3] - dq[3] * q[2],
+        dq[0] * q[2] - dq[1] * q[3] + dq[2] * q[0] + dq[3] * q[1],
+        dq[0] * q[3] + dq[1] * q[2] - dq[2] * q[1] + dq[3] * q[0],
+    ];
+    let n = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if n > 1e-12 {
+        let inv = 1.0 / n;
+        [out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv]
+    } else {
+        q
+    }
 }
 
 #[inline]

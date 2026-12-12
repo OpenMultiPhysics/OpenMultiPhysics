@@ -99,16 +99,17 @@ impl MpmSolver {
         }
     }
 
-    pub fn init_summary(&self) -> (usize, f64, [usize; 3], f64) {
+    pub fn init_summary(&self) -> Result<(StepStats, [usize; 3], f64), String> {
         match self {
             Self::Gpu(g) => {
                 let (_n, dt_sub) = g.params.substeps_for(&g.cfg, 1e-2, g.last_max_speed);
-                let total_mass = g.params.rho * f64::from(g.vol0) * (g.np as f64);
-                (g.np, total_mass, g.cfg.dims, dt_sub)
+                let stats = g.read_stats(0)?;
+                Ok((stats, g.cfg.dims, dt_sub))
             }
             Self::Cpu(c) => {
                 let (_n, dt_sub) = c.params.substeps_for(&c.cfg, 1e-2, c.last_max_speed);
-                (c.particle_count(), c.total_mass, c.cfg.dims, dt_sub)
+                let stats = c.stats(0);
+                Ok((stats, c.cfg.dims, dt_sub))
             }
         }
     }
@@ -138,6 +139,8 @@ enum Request {
     GetParticles {
         #[serde(default)]
         max_particles: Option<usize>,
+        #[serde(default)]
+        encoding: Option<String>,
     },
     Quit,
 }
@@ -197,6 +200,9 @@ struct InitReply {
     device_name: String,
     particle_count: usize,
     total_mass: f64,
+    kinetic_energy: f64,
+    com: [f64; 3],
+    max_speed: f64,
     grid_dims: [usize; 3],
     dt_sub: f64,
 }
@@ -225,7 +231,10 @@ struct ParticlesReply {
 #[derive(Serialize)]
 struct GetParticlesReply {
     ok: bool,
-    particles: Vec<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positions_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    particles: Option<Vec<[f32; 3]>>,
     total_count: usize,
 }
 
@@ -299,15 +308,24 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                             write_json(&mut writer, &ErrorReply { ok: false, error: &e })?;
                             continue;
                         }
-                        let (particle_count, total_mass, grid_dims, dt_sub) = s.init_summary();
+                        let (stats, grid_dims, dt_sub) = match s.init_summary() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                write_json(&mut writer, &ErrorReply { ok: false, error: &e })?;
+                                continue;
+                            }
+                        };
                         let reply = InitReply {
                             ok: true,
                             backend: s.backend_label(),
                             runtime: s.runtime_label(),
                             device_backend: s.device_backend_label(),
                             device_name: s.device_name(),
-                            particle_count,
-                            total_mass,
+                            particle_count: stats.particle_count,
+                            total_mass: stats.total_mass,
+                            kinetic_energy: stats.kinetic_energy,
+                            com: stats.com,
+                            max_speed: stats.max_speed,
                             grid_dims,
                             dt_sub,
                         };
@@ -372,7 +390,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                     }
                 }
             }
-            Request::GetParticles { max_particles } => {
+            Request::GetParticles { max_particles, encoding } => {
                 let Some(s) = solver.as_ref() else {
                     write_json(&mut writer, &ErrorReply { ok: false, error: "get_particles requires init first" })?;
                     continue;
@@ -382,15 +400,29 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                     .unwrap_or(MAX_SNAPSHOT_PARTICLES)
                     .min(MAX_SNAPSHOT_PARTICLES);
                 match s.export_positions(cap) {
-                    Ok((particles, total_count)) => {
-                        write_json(
-                            &mut writer,
-                            &GetParticlesReply {
+                    Ok((pts, total_count)) => {
+                        let reply = if encoding.as_deref() == Some("json") {
+                            GetParticlesReply {
                                 ok: true,
-                                particles,
+                                positions_b64: None,
+                                particles: Some(pts),
                                 total_count,
-                            },
-                        )?;
+                            }
+                        } else {
+                            let mut bytes = Vec::with_capacity(pts.len() * 12);
+                            for p in &pts {
+                                bytes.extend_from_slice(&p[0].to_le_bytes());
+                                bytes.extend_from_slice(&p[1].to_le_bytes());
+                                bytes.extend_from_slice(&p[2].to_le_bytes());
+                            }
+                            GetParticlesReply {
+                                ok: true,
+                                positions_b64: Some(base64_encode(&bytes)),
+                                particles: None,
+                                total_count,
+                            }
+                        };
+                        write_json(&mut writer, &reply)?;
                     }
                     Err(e) => {
                         write_json(&mut writer, &ErrorReply { ok: false, error: &e })?;
@@ -405,4 +437,22 @@ fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<(
     serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(B64[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }

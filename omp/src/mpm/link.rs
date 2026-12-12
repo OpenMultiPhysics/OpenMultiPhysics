@@ -2,7 +2,7 @@
 //! (or the in-process pure-Rust Rayon CPU fallback), synchronizes coupled Chrono rigid-body
 //! poses/velocities and reaction wrenches, and publishes result channels via [`Probe::Vt`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use super::cpu_fallback::{
     BodyKinState, CpuFallbackSolver, MaterialKind, MeshSdfGrid, MpmDomainCfg, RigidKind, SolverMode,
@@ -19,7 +19,7 @@ use super::{CHANNELS, KIND};
 use crate::assemble::{Ctx, P, Probe, Target, TriSurf, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::hydroelastic::sdf::SparseVoxelSdf;
-use crate::model::Project;
+use crate::model::{Project, base64_decode};
 
 const T_CMD: Duration = Duration::from_secs(120);
 const T_STEP: Duration = Duration::from_secs(3600);
@@ -53,6 +53,181 @@ enum HelperMsg {
     Eof,
 }
 
+trait HelperReply {
+    fn ok(&self) -> bool;
+    fn error(&self) -> Option<&str>;
+}
+
+#[derive(Deserialize)]
+struct ReplyStatus {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HelloReq {
+    cmd: &'static str,
+}
+
+#[derive(Deserialize)]
+struct HelloReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl HelperReply for HelloReply {
+    fn ok(&self) -> bool { self.ok }
+    fn error(&self) -> Option<&str> { self.error.as_deref() }
+}
+
+#[derive(Serialize)]
+struct InitParamsReq {
+    material: &'static str,
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+    seed_min: [f64; 3],
+    seed_max: [f64; 3],
+    dx: f64,
+    rho: f64,
+    young: f64,
+    nu: f64,
+    friction_angle: f64,
+    hardening: f64,
+    viscosity: f64,
+    wall_friction: f64,
+    ppc: usize,
+    cfl: f64,
+    gravity: [f64; 3],
+    init_vel: [f64; 3],
+    solver_mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct MeshSdfReq<'a> {
+    origin: [f64; 3],
+    h: f64,
+    dims: [usize; 3],
+    values: &'a [f32],
+}
+
+#[derive(Serialize)]
+struct InitReq<'a> {
+    cmd: &'static str,
+    backend: &'static str,
+    device: i32,
+    params: InitParamsReq,
+    mesh_sdfs: Vec<MeshSdfReq<'a>>,
+}
+
+#[derive(Deserialize)]
+struct InitReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    runtime: String,
+    #[serde(default)]
+    device_backend: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    particle_count: usize,
+    #[serde(default)]
+    total_mass: f64,
+    #[serde(default)]
+    kinetic_energy: f64,
+    #[serde(default)]
+    com: Option<[f64; 3]>,
+    #[serde(default)]
+    max_speed: f64,
+}
+
+impl HelperReply for InitReply {
+    fn ok(&self) -> bool { self.ok }
+    fn error(&self) -> Option<&str> { self.error.as_deref() }
+}
+
+#[derive(Serialize)]
+struct StepBodyReq {
+    id: i32,
+    kind: &'static str,
+    pos: [f64; 3],
+    quat: [f64; 4],
+    vel: [f64; 3],
+    angvel: [f64; 3],
+    dims: [f64; 3],
+    offset: [f64; 3],
+    mu: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh_sdf_id: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct StepReq {
+    cmd: &'static str,
+    dt: f64,
+    include_particles: bool,
+    bodies: Vec<StepBodyReq>,
+}
+
+#[derive(Deserialize)]
+struct WrenchReply {
+    #[serde(default)]
+    force: [f64; 3],
+    #[serde(default)]
+    torque: [f64; 3],
+}
+
+#[derive(Deserialize)]
+struct StepReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    particle_count: usize,
+    #[serde(default)]
+    total_mass: f64,
+    #[serde(default)]
+    kinetic_energy: f64,
+    #[serde(default)]
+    com: [f64; 3],
+    #[serde(default)]
+    max_speed: f64,
+    #[serde(default)]
+    wrenches: Vec<WrenchReply>,
+}
+
+impl HelperReply for StepReply {
+    fn ok(&self) -> bool { self.ok }
+    fn error(&self) -> Option<&str> { self.error.as_deref() }
+}
+
+#[derive(Serialize)]
+struct GetParticlesReq {
+    cmd: &'static str,
+    max_particles: usize,
+}
+
+#[derive(Deserialize)]
+struct GetParticlesReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    positions_b64: Option<String>,
+    #[serde(default)]
+    particles: Option<Vec<[f32; 3]>>,
+    #[serde(default)]
+    positions: Option<Vec<[f32; 3]>>,
+}
+
+impl HelperReply for GetParticlesReply {
+    fn ok(&self) -> bool { self.ok }
+    fn error(&self) -> Option<&str> { self.error.as_deref() }
+}
+
 struct MpmHelper {
     child: Child,
     stdin: std::io::BufWriter<ChildStdin>,
@@ -62,7 +237,7 @@ struct MpmHelper {
 }
 
 impl MpmHelper {
-    fn spawn() -> Result<(Self, Value), String> {
+    fn spawn() -> Result<(Self, HelloReply), String> {
         let path = locate_mpm().ok_or_else(|| {
             let dirs: Vec<String> = mpm_search_dirs().iter().map(|d| d.display().to_string()).collect();
             format!(
@@ -71,7 +246,7 @@ impl MpmHelper {
             )
         })?;
         let mut h = Self::spawn_path(&path)?;
-        let hello = h.call(&json!({"cmd": "hello"}), Duration::from_secs(30))?;
+        let hello: HelloReply = h.call(&HelloReq { cmd: "hello" }, Duration::from_secs(30))?;
         Ok((h, hello))
     }
 
@@ -162,7 +337,11 @@ impl MpmHelper {
         }
     }
 
-    fn call(&mut self, req: &Value, timeout: Duration) -> Result<Value, String> {
+    fn call<Req: Serialize, Resp: for<'de> Deserialize<'de> + HelperReply>(
+        &mut self,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, String> {
         if self.dead {
             return Err("omp-mpm helper is not running".into());
         }
@@ -171,18 +350,24 @@ impl MpmHelper {
             return Err(self.fail("stopped"));
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(HelperMsg::Line(resp)) => {
-                let v: Value = serde_json::from_str(&resp)
-                    .map_err(|e| format!("omp-mpm invalid JSON reply '{resp}': {e}"))?;
-                if v["ok"].as_bool() == Some(true) {
-                    Ok(v)
-                } else {
-                    Err(format!(
-                        "omp-mpm: {}",
-                        v["error"].as_str().unwrap_or("unknown helper error")
-                    ))
+            Ok(HelperMsg::Line(resp)) => match serde_json::from_str::<Resp>(&resp) {
+                Ok(v) if v.ok() => Ok(v),
+                Ok(v) => Err(format!(
+                    "omp-mpm: {}",
+                    v.error().unwrap_or("unknown helper error")
+                )),
+                Err(parse_err) => {
+                    if let Ok(st) = serde_json::from_str::<ReplyStatus>(&resp)
+                        && !st.ok
+                    {
+                        return Err(format!(
+                            "omp-mpm: {}",
+                            st.error.as_deref().unwrap_or("unknown helper error")
+                        ));
+                    }
+                    Err(format!("omp-mpm invalid JSON reply '{resp}': {parse_err}"))
                 }
-            }
+            },
             Ok(HelperMsg::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 Err(self.fail("ended unexpectedly"))
             }
@@ -279,15 +464,15 @@ fn sample_tri_surf_sdf(surf: &TriSurf, dx_fallback: f64) -> Result<MeshSdfGrid, 
         .max(hi[1] - lo[1])
         .max(hi[2] - lo[2])
         .max(1e-6);
-    let target_h = (0.4 * dx_fallback.max(1e-3)).max(span / 40.0);
-    let res = (span / target_h).ceil().clamp(24.0, 40.0) as usize;
+    let target_h = (0.2 * dx_fallback.max(1e-3)).max(span / 64.0);
+    let res = (span / target_h).ceil().clamp(32.0, 64.0) as usize;
     let vg = SparseVoxelSdf::from_tri_surf(surf, res, None)?;
     let h = vg.voxel_size().max(1e-6);
     let pad = 2.0 * h;
     let origin = [lo[0] - pad, lo[1] - pad, lo[2] - pad];
     let mut dims = [0usize; 3];
     for k in 0..3 {
-        dims[k] = (((hi[k] - origin[k]) / h).ceil() as usize + 3).clamp(4, 64);
+        dims[k] = (((hi[k] - origin[k]) / h).ceil() as usize + 3).clamp(4, 96);
     }
     let total = dims[0] * dims[1] * dims[2];
     let mut values = Vec::with_capacity(total);
@@ -535,22 +720,22 @@ pub(crate) fn build(
         let particle_radius = (0.45 * cfg.dx / sub_per_axis).max(0.002);
 
         let mut bodies = Vec::new();
-        let mut mesh_sdfs_json = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        let mut next_sdf_id = 0u32;
         for raw in p.text("coupled_bodies").split(';') {
             let bname = raw.trim();
-            if bname.is_empty() {
+            if bname.is_empty() || !seen_names.insert(bname.to_string()) {
                 continue;
             }
             let mut cb = resolve_body(cx, project, case, targets, bname, cfg.dx).map_err(ctx_err)?;
-            if let Some(ref g) = cb.mesh_sdf {
-                let id = mesh_sdfs_json.len() as u32;
-                mesh_sdfs_json.push(json!({
-                    "origin": g.origin,
-                    "h": g.h,
-                    "dims": g.dims,
-                    "values": g.values,
-                }));
-                cb.mesh_sdf_id = Some(id);
+            if !seen_ids.insert(cb.chrono_id) {
+                warnings.push(format!("{}: duplicate coupled body '{}' ignored", c.name, bname));
+                continue;
+            }
+            if cb.mesh_sdf.is_some() {
+                cb.mesh_sdf_id = Some(next_sdf_id);
+                next_sdf_id += 1;
             }
             body_set.insert(cb.chrono_id);
             ensure_body_loads(cx, &mut body_loads, cb.chrono_id).map_err(ctx_err)?;
@@ -564,46 +749,74 @@ pub(crate) fn build(
         let (backend, init_stats, backend_desc) = if want_helper {
             match MpmHelper::spawn() {
                 Ok((mut helper, _hello)) => {
-                    let req = json!({
-                        "cmd": "init",
-                        "backend": if require_gpu { "gpu" } else { "auto" },
-                        "device": -1,
-                        "params": {
-                            "material": cfg.material.protocol_str(),
-                            "box_min": cfg.box_min,
-                            "box_max": cfg.box_max,
-                            "seed_min": cfg.seed_min,
-                            "seed_max": cfg.seed_max,
-                            "dx": cfg.dx,
-                            "rho": cfg.rho,
-                            "young": cfg.young,
-                            "nu": cfg.nu,
-                            "friction_angle": cfg.friction_angle,
-                            "hardening": cfg.hardening,
-                            "viscosity": cfg.viscosity,
-                            "wall_friction": cfg.wall_friction,
-                            "ppc": cfg.ppc,
-                            "cfl": cfg.cfl,
-                            "gravity": cfg.gravity,
-                            "init_vel": cfg.init_vel,
-                            "solver_mode": cfg.solver_mode.protocol_str(),
+                    let mesh_sdfs: Vec<MeshSdfReq<'_>> = bodies
+                        .iter()
+                        .filter_map(|cb| {
+                            cb.mesh_sdf.as_ref().map(|g| MeshSdfReq {
+                                origin: g.origin,
+                                h: g.h,
+                                dims: g.dims,
+                                values: &g.values,
+                            })
+                        })
+                        .collect();
+                    let req = InitReq {
+                        cmd: "init",
+                        backend: if require_gpu { "gpu" } else { "auto" },
+                        device: -1,
+                        params: InitParamsReq {
+                            material: cfg.material.protocol_str(),
+                            box_min: cfg.box_min,
+                            box_max: cfg.box_max,
+                            seed_min: cfg.seed_min,
+                            seed_max: cfg.seed_max,
+                            dx: cfg.dx,
+                            rho: cfg.rho,
+                            young: cfg.young,
+                            nu: cfg.nu,
+                            friction_angle: cfg.friction_angle,
+                            hardening: cfg.hardening,
+                            viscosity: cfg.viscosity,
+                            wall_friction: cfg.wall_friction,
+                            ppc: cfg.ppc,
+                            cfl: cfg.cfl,
+                            gravity: cfg.gravity,
+                            init_vel: cfg.init_vel,
+                            solver_mode: cfg.solver_mode.protocol_str(),
                         },
-                        "mesh_sdfs": mesh_sdfs_json,
-                    });
-                    match helper.call(&req, T_CMD) {
+                        mesh_sdfs,
+                    };
+                    match helper.call::<_, InitReply>(&req, T_CMD) {
                         Ok(reply) => {
-                            let np = reply["particle_count"].as_u64().unwrap_or(0) as f64;
-                            let tm = reply["total_mass"].as_f64().unwrap_or(0.0);
-                            let dev = reply["device_name"].as_str().unwrap_or("unknown");
-                            let rt = reply["runtime"].as_str().unwrap_or("cpu");
-                            let db = reply["device_backend"].as_str().unwrap_or("cpu");
+                            let dev = if reply.device_name.is_empty() {
+                                "unknown"
+                            } else {
+                                reply.device_name.as_str()
+                            };
+                            let rt = if reply.runtime.is_empty() {
+                                "cpu"
+                            } else {
+                                reply.runtime.as_str()
+                            };
+                            let db = if reply.device_backend.is_empty() {
+                                "cpu"
+                            } else {
+                                reply.device_backend.as_str()
+                            };
                             let desc = format!("{rt}/{db} ({dev})");
+                            let com = reply.com.unwrap_or([
+                                0.5 * (cfg.seed_min[0] + cfg.seed_max[0]),
+                                0.5 * (cfg.seed_min[1] + cfg.seed_max[1]),
+                                0.5 * (cfg.seed_min[2] + cfg.seed_max[2]),
+                            ]);
                             let mut init_ch = vec![0.0; CHANNELS.len()];
-                            init_ch[0] = np;
-                            init_ch[1] = tm;
-                            init_ch[3] = 0.5 * (cfg.seed_min[0] + cfg.seed_max[0]);
-                            init_ch[4] = 0.5 * (cfg.seed_min[1] + cfg.seed_max[1]);
-                            init_ch[5] = 0.5 * (cfg.seed_min[2] + cfg.seed_max[2]);
+                            init_ch[0] = reply.particle_count as f64;
+                            init_ch[1] = reply.total_mass;
+                            init_ch[2] = reply.kinetic_energy;
+                            init_ch[3] = com[0];
+                            init_ch[4] = com[1];
+                            init_ch[5] = com[2];
+                            init_ch[6] = reply.max_speed;
                             (DomainBackend::Helper(helper), init_ch, desc)
                         }
                         Err(e) => {
@@ -774,68 +987,53 @@ impl MpmRt {
                     o[9] = rigid_f_sum[2];
                 }
                 DomainBackend::Helper(helper) => {
-                    let bodies_json: Vec<Value> = kin_list
+                    let bodies_req: Vec<StepBodyReq> = kin_list
                         .iter()
                         .zip(dom.bodies.iter())
-                        .map(|(b, cb)| {
-                            let mut obj = json!({
-                                "id": b.id,
-                                "kind": b.kind.protocol_str(),
-                                "pos": b.pos,
-                                "quat": b.quat,
-                                "vel": b.vel,
-                                "angvel": b.angvel,
-                                "dims": b.dims,
-                                "offset": b.offset,
-                                "mu": b.mu,
-                            });
-                            if let Some(sdf_id) = cb.mesh_sdf_id {
-                                obj["mesh_sdf_id"] = json!(sdf_id);
-                            }
-                            obj
+                        .map(|(b, cb)| StepBodyReq {
+                            id: b.id,
+                            kind: b.kind.protocol_str(),
+                            pos: b.pos,
+                            quat: b.quat,
+                            vel: b.vel,
+                            angvel: b.angvel,
+                            dims: b.dims,
+                            offset: b.offset,
+                            mu: b.mu,
+                            mesh_sdf_id: cb.mesh_sdf_id,
                         })
                         .collect();
-                    let req = json!({
-                        "cmd": "step",
-                        "dt": dt,
-                        "include_particles": false,
-                        "bodies": bodies_json,
-                    });
-                    let rep = helper
+                    let req = StepReq {
+                        cmd: "step",
+                        dt,
+                        include_particles: false,
+                        bodies: bodies_req,
+                    };
+                    let rep: StepReply = helper
                         .call(&req, T_STEP)
                         .map_err(|e| format!("{}: {e}", dom.name))?;
-                    if let Some(ws) = rep["wrenches"].as_array() {
-                        for (bi, wv) in ws.iter().enumerate() {
-                            let Some(cb) = dom.bodies.get(bi) else { continue };
-                            let f = [
-                                wv["force"][0].as_f64().unwrap_or(0.0),
-                                wv["force"][1].as_f64().unwrap_or(0.0),
-                                wv["force"][2].as_f64().unwrap_or(0.0),
-                            ];
-                            let tq = [
-                                wv["torque"][0].as_f64().unwrap_or(0.0),
-                                wv["torque"][1].as_f64().unwrap_or(0.0),
-                                wv["torque"][2].as_f64().unwrap_or(0.0),
-                            ];
+                    for (bi, wv) in rep.wrenches.iter().enumerate() {
+                        let Some(cb) = dom.bodies.get(bi) else { continue };
+                        let f = wv.force;
+                        let tq = wv.torque;
+                        for k in 0..3 {
+                            rigid_f_sum[k] += f[k];
+                        }
+                        if let Some(entry) = accum.get_mut(&cb.chrono_id) {
                             for k in 0..3 {
-                                rigid_f_sum[k] += f[k];
-                            }
-                            if let Some(entry) = accum.get_mut(&cb.chrono_id) {
-                                for k in 0..3 {
-                                    entry.0[k] += f[k];
-                                    entry.1[k] += tq[k];
-                                }
+                                entry.0[k] += f[k];
+                                entry.1[k] += tq[k];
                             }
                         }
                     }
                     let o = &mut self.out[dom.base..dom.base + CHANNELS.len()];
-                    o[0] = rep["particle_count"].as_u64().unwrap_or(0) as f64;
-                    o[1] = rep["total_mass"].as_f64().unwrap_or(0.0);
-                    o[2] = rep["kinetic_energy"].as_f64().unwrap_or(0.0);
-                    o[3] = rep["com"][0].as_f64().unwrap_or(0.0);
-                    o[4] = rep["com"][1].as_f64().unwrap_or(0.0);
-                    o[5] = rep["com"][2].as_f64().unwrap_or(0.0);
-                    o[6] = rep["max_speed"].as_f64().unwrap_or(0.0);
+                    o[0] = rep.particle_count as f64;
+                    o[1] = rep.total_mass;
+                    o[2] = rep.kinetic_energy;
+                    o[3] = rep.com[0];
+                    o[4] = rep.com[1];
+                    o[5] = rep.com[2];
+                    o[6] = rep.max_speed;
                     o[7] = rigid_f_sum[0];
                     o[8] = rigid_f_sum[1];
                     o[9] = rigid_f_sum[2];
@@ -900,24 +1098,37 @@ impl MpmRt {
             let pts = match &mut dom.backend {
                 DomainBackend::CpuFallback(cpu) => cpu.particle_positions(MAX_SNAPSHOT_PARTICLES),
                 DomainBackend::Helper(helper) => {
-                    let req = json!({
-                        "cmd": "get_particles",
-                        "max_particles": MAX_SNAPSHOT_PARTICLES,
-                    });
-                    match helper.call(&req, T_CMD) {
-                        Ok(reply) => reply["particles"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|p| {
-                                        let x = p.get(0)?.as_f64()? as f32;
-                                        let y = p.get(1)?.as_f64()? as f32;
-                                        let z = p.get(2)?.as_f64()? as f32;
-                                        Some([x, y, z])
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                    let req = GetParticlesReq {
+                        cmd: "get_particles",
+                        max_particles: MAX_SNAPSHOT_PARTICLES,
+                    };
+                    match helper.call::<_, GetParticlesReply>(&req, T_CMD) {
+                        Ok(reply) => {
+                            if let Some(b64) = reply.positions_b64 {
+                                match base64_decode(&b64) {
+                                    Some(bytes) => {
+                                        let mut pts = Vec::with_capacity(bytes.len() / 12);
+                                        for c in bytes.chunks_exact(12) {
+                                            pts.push([
+                                                f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                                                f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                                                f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                                            ]);
+                                        }
+                                        pts
+                                    }
+                                    None => {
+                                        self.warnings.push(format!(
+                                            "{}: invalid base64 payload in get_particles",
+                                            dom.name
+                                        ));
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                reply.particles.or(reply.positions).unwrap_or_default()
+                            }
+                        }
                         Err(e) => {
                             self.warnings
                                 .push(format!("{}: get_particles failed: {e}", dom.name));

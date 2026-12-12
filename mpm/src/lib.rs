@@ -27,7 +27,7 @@ mod tests {
     use crate::cpu::MpmCpuEngine;
     use crate::materials::{
         MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, SolverMode,
-        cross_f64, mat3_det_f64, svd3_f64, u_diag_vt_f64,
+        advance_quat_f64, cross_f64, mat3_det_f64, qrot_f64, svd3_f64, u_diag_vt_f64,
     };
     use crate::protocol::run_loop;
 
@@ -450,16 +450,51 @@ mod tests {
         );
     }
 
+    fn decode_b64_test(s: &str) -> Vec<u8> {
+        const B64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut val = [255u8; 256];
+        for (i, &c) in B64.iter().enumerate() {
+            val[c as usize] = i as u8;
+        }
+        let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        for c in bytes.chunks_exact(4) {
+            let mut n = 0u32;
+            let mut pad = 0usize;
+            for (k, &b) in c.iter().enumerate() {
+                let v = if b == b'=' {
+                    pad += 1;
+                    0
+                } else {
+                    val[b as usize]
+                };
+                n = (n << 6) | u32::from(v);
+                let _ = k;
+            }
+            out.push(((n >> 16) & 0xFF) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            if pad < 1 {
+                out.push((n & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
     #[test]
     fn protocol_json_roundtrip_cpu() {
         let reqs = concat!(
             r#"{"cmd":"hello"}"#,
             "\n",
-            r#"{"cmd":"init","backend":"cpu","params":{"material":"soft_solid","solver_mode":"implicit","box_min":[0,0,0],"box_max":[1,1,1],"seed_min":[0.3,0.3,0.3],"seed_max":[0.7,0.7,0.7],"dx":0.1,"rho":1000,"young":50000,"nu":0.3}}"#,
+            r#"{"cmd":"init","backend":"cpu","params":{"material":"soft_solid","solver_mode":"implicit","box_min":[0,0,0],"box_max":[1,1,1],"seed_min":[0.3,0.3,0.3],"seed_max":[0.7,0.7,0.7],"dx":0.1,"rho":1000,"young":50000,"nu":0.3,"init_vel":[1.0,2.0,-2.0]}}"#,
             "\n",
             r#"{"cmd":"step","dt":0.01,"bodies":[]}"#,
             "\n",
             r#"{"cmd":"get_particles","max_particles":64}"#,
+            "\n",
+            r#"{"cmd":"get_particles","max_particles":64,"encoding":"json"}"#,
             "\n",
             r#"{"cmd":"quit"}"#,
             "\n"
@@ -468,14 +503,174 @@ mod tests {
         run_loop(Cursor::new(reqs.as_bytes()), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
         for l in &lines {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             assert_eq!(v["ok"], true, "unexpected reply: {l}");
         }
-        let gp: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
-        let pts = gp["particles"].as_array().unwrap();
+
+        // Check t=0 InitReply includes exact kinetic_energy, com, max_speed for non-zero init_vel
+        let init: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let tm = init["total_mass"].as_f64().unwrap();
+        let ke = init["kinetic_energy"].as_f64().unwrap();
+        let spd = init["max_speed"].as_f64().unwrap();
+        assert!((spd - 3.0).abs() < 1e-12, "expected max_speed=3.0, got {spd}");
+        assert!((ke - 0.5 * tm * 9.0).abs() < 1e-10, "expected KE={}, got {ke}", 0.5 * tm * 9.0);
+        assert!((init["com"][0].as_f64().unwrap() - 0.5).abs() < 1e-12);
+
+        // Default get_particles emits compact base64 LE f32 positions_b64
+        let gp_b64: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        let raw = decode_b64_test(gp_b64["positions_b64"].as_str().unwrap());
+        assert_eq!(raw.len(), 64 * 12, "expected 64*12 bytes in positions_b64");
+        assert!(gp_b64["total_count"].as_u64().unwrap() == 512);
+
+        // Legacy json encoding fallback
+        let gp_json: serde_json::Value = serde_json::from_str(lines[4]).unwrap();
+        let pts = gp_json["particles"].as_array().unwrap();
         assert_eq!(pts.len(), 64, "expected deterministic downsampling to 64 particles");
-        assert!(gp["total_count"].as_u64().unwrap() > 64);
+        assert!(gp_json["total_count"].as_u64().unwrap() > 64);
+    }
+
+    #[test]
+    fn seed_box_exact_boundary_fractions() {
+        let mut p = base_params(MaterialKind::SoftSolid);
+        p.dx = 0.05;
+        p.ppc = 8; // step = 0.025; (0.6 - 0.4) / 0.025 = 8 exact (IEEE-754 ~7.999999999999998)
+        p.seed_min = [0.4, 0.4, 0.4];
+        p.seed_max = [0.6, 0.6, 0.6];
+        let (pts, vol0) = p.seed_box_particles().unwrap();
+        assert_eq!(pts.len(), 8 * 8 * 8, "expected 512 particles, got {}", pts.len());
+        assert!((vol0 - 0.025_f64.powi(3)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn implicit_free_rigid_rotation_preserves_angular_momentum() {
+        let mut p = base_params(MaterialKind::SoftSolid);
+        p.dx = 0.05;
+        p.young = 2.0e6;
+        p.nu = 0.35;
+        p.seed_min = [0.35, 0.35, 0.35];
+        p.seed_max = [0.65, 0.65, 0.65];
+        p.gravity = [0.0; 3];
+        p.solver_mode = SolverMode::Implicit;
+
+        let mut sim = MpmCpuEngine::new(p).unwrap();
+        let omega = [0.0, 0.0, 2.0];
+        let c0 = [[0.0, -2.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        for i in 0..sim.x.len() {
+            let r = [sim.x[i][0] - 0.5, sim.x[i][1] - 0.5, sim.x[i][2] - 0.5];
+            sim.v[i] = cross_f64(omega, r);
+            sim.c[i] = c0;
+        }
+        let ang_mom = |s: &MpmCpuEngine| -> [f64; 3] {
+            let mut l = [0.0; 3];
+            let d = 0.25 * s.params.dx * s.params.dx;
+            for i in 0..s.x.len() {
+                let r = [s.x[i][0] - 0.5, s.x[i][1] - 0.5, s.x[i][2] - 0.5];
+                let rxv = cross_f64(r, s.v[i]);
+                let c_ax = [
+                    s.c[i][2][1] - s.c[i][1][2],
+                    s.c[i][0][2] - s.c[i][2][0],
+                    s.c[i][1][0] - s.c[i][0][1],
+                ];
+                for a in 0..3 {
+                    l[a] += s.m[i] * (rxv[a] + d * c_ax[a]);
+                }
+            }
+            l
+        };
+
+        let l0 = ang_mom(&sim);
+        let l0_norm = (l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]).sqrt();
+        for _ in 0..20 {
+            sim.step_sub(5.0e-3, &[], &mut []);
+        }
+        let l1 = ang_mom(&sim);
+        let l_err = ((l1[0] - l0[0]).powi(2) + (l1[1] - l0[1]).powi(2) + (l1[2] - l0[2]).powi(2))
+            .sqrt()
+            / l0_norm;
+        assert!(
+            l_err < 1e-11,
+            "implicit free rigid rotation destroyed angular momentum: rel_err={l_err}, L0={l0:?}, L1={l1:?}"
+        );
+    }
+
+    #[test]
+    fn implicit_viscous_spin_and_high_nu_elastomer() {
+        // 1. Viscous fluid rigid rotation must not lose angular momentum
+        let mut pv = base_params(MaterialKind::Viscous);
+        pv.dx = 0.05;
+        pv.viscosity = 10.0;
+        pv.seed_min = [0.35, 0.35, 0.35];
+        pv.seed_max = [0.65, 0.65, 0.65];
+        pv.gravity = [0.0; 3];
+        pv.solver_mode = SolverMode::Implicit;
+        let mut sv = MpmCpuEngine::new(pv).unwrap();
+        let omega = [0.0, 0.0, 2.0];
+        let c0 = [[0.0, -2.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        for i in 0..sv.x.len() {
+            let r = [sv.x[i][0] - 0.5, sv.x[i][1] - 0.5, sv.x[i][2] - 0.5];
+            sv.v[i] = cross_f64(omega, r);
+            sv.c[i] = c0;
+        }
+        let ang_mom = |s: &MpmCpuEngine| -> [f64; 3] {
+            let mut l = [0.0; 3];
+            let d = 0.25 * s.params.dx * s.params.dx;
+            for i in 0..s.x.len() {
+                let r = [s.x[i][0] - 0.5, s.x[i][1] - 0.5, s.x[i][2] - 0.5];
+                let rxv = cross_f64(r, s.v[i]);
+                let c_ax = [
+                    s.c[i][2][1] - s.c[i][1][2],
+                    s.c[i][0][2] - s.c[i][2][0],
+                    s.c[i][1][0] - s.c[i][0][1],
+                ];
+                for a in 0..3 {
+                    l[a] += s.m[i] * (rxv[a] + d * c_ax[a]);
+                }
+            }
+            l
+        };
+        let lv0 = ang_mom(&sv);
+        let lv0_n = (lv0[0] * lv0[0] + lv0[1] * lv0[1] + lv0[2] * lv0[2]).sqrt();
+        for _ in 0..20 {
+            sv.step_sub(5.0e-3, &[], &mut []);
+        }
+        let lv1 = ang_mom(&sv);
+        let lv_err = ((lv1[0] - lv0[0]).powi(2) + (lv1[1] - lv0[1]).powi(2) + (lv1[2] - lv0[2]).powi(2))
+            .sqrt()
+            / lv0_n;
+        assert!(lv_err < 1e-8, "viscous implicit spin error {lv_err}");
+
+        // 2. Near-incompressible elastomer (nu = 0.48) impact stability at dt = 3e-3 s
+        let mut pe = base_params(MaterialKind::SoftSolid);
+        pe.dx = 0.05;
+        pe.young = 2.0e6;
+        pe.nu = 0.48;
+        pe.seed_min = [0.4, 0.4, 0.15];
+        pe.seed_max = [0.6, 0.6, 0.35];
+        pe.init_vel = [0.0, 0.0, -1.0];
+        pe.solver_mode = SolverMode::Implicit;
+        let mut se = MpmCpuEngine::new(pe).unwrap();
+        let m0 = se.total_mass;
+        let e0 = 0.5 * m0
+            + se.m.iter().zip(se.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>();
+        for _ in 0..40 {
+            se.step_sub(3.0e-3, &[], &mut []);
+        }
+        let st = se.stats(40);
+        let e_end = st.kinetic_energy
+            + se.m.iter().zip(se.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>()
+            + se.elastic_energy();
+        assert!(st.max_speed.is_finite() && st.max_speed < 25.0);
+        assert!(e_end.is_finite() && e_end < 1.5 * e0, "nu=0.48 implicit E0={e0}, E1={e_end}");
+    }
+
+    #[test]
+    fn substep_body_quaternion_integration() {
+        let q0 = [1.0, 0.0, 0.0, 0.0];
+        let omega = [0.0, 0.0, std::f64::consts::PI];
+        let q1 = advance_quat_f64(q0, omega, 0.5);
+        let v = qrot_f64(q1, [1.0, 0.0, 0.0]);
+        assert!(v[0].abs() < 1e-12 && (v[1] - 1.0).abs() < 1e-12 && v[2].abs() < 1e-12);
     }
 }

@@ -120,6 +120,23 @@ pub struct TaskJacobian {
     pub cols: [[f64; 6]; MAX_DOF],
 }
 
+/// Stack-allocated derivatives of RNEA inverse dynamics for `n <= MAX_DOF`.
+#[derive(Clone, Debug)]
+pub(crate) struct RneaDerivativesStack {
+    pub dtau_dq: [[f64; MAX_DOF]; MAX_DOF],
+    pub dtau_dqd: [[f64; MAX_DOF]; MAX_DOF],
+    pub dtau_dqdd: [[f64; MAX_DOF]; MAX_DOF],
+}
+
+/// Stack-allocated derivatives of ABA forward dynamics for `n <= MAX_DOF`.
+#[derive(Clone, Debug)]
+pub(crate) struct AbaDerivativesStack {
+    pub qdd: [f64; MAX_DOF],
+    pub dqdd_dq: [[f64; MAX_DOF]; MAX_DOF],
+    pub dqdd_dqd: [[f64; MAX_DOF]; MAX_DOF],
+    pub dqdd_dtau: [[f64; MAX_DOF]; MAX_DOF],
+}
+
 /// Analytical partial derivatives of RNEA inverse dynamics $\tau = \mathrm{RNEA}(q, \dot{q}, \ddot{q})$
 /// (Carpentier & Mansard 2018).
 #[derive(Clone, Debug, PartialEq)]
@@ -535,16 +552,141 @@ pub fn spatial_inertia(mass: f64, com: [f64; 3], i_com: [[f64; 3]; 3]) -> [[f64;
     out
 }
 
+/// Computes spatial motion cross product $\mathbf{v} \times \mathbf{w} = \mathrm{crm}(\mathbf{v})\mathbf{w}$
+/// directly via 3D cross products without allocating a 6×6 matrix.
+#[inline]
+pub(crate) fn crm_vec(v: [f64; 6], w: [f64; 6]) -> [f64; 6] {
+    let vw = [v[0], v[1], v[2]];
+    let vv = [v[3], v[4], v[5]];
+    let ww = [w[0], w[1], w[2]];
+    let wv = [w[3], w[4], w[5]];
+    let top = cross3(vw, ww);
+    let bot = add3(cross3(vv, ww), cross3(vw, wv));
+    [top[0], top[1], top[2], bot[0], bot[1], bot[2]]
+}
+
+/// Computes spatial force cross product $\mathbf{v} \times^* \mathbf{f} = \mathrm{crf}(\mathbf{v})\mathbf{f}$
+/// directly via 3D cross products without allocating a 6×6 matrix.
+#[inline]
+pub(crate) fn crf_vec(v: [f64; 6], f: [f64; 6]) -> [f64; 6] {
+    let vw = [v[0], v[1], v[2]];
+    let vv = [v[3], v[4], v[5]];
+    let fn_ = [f[0], f[1], f[2]];
+    let ff = [f[3], f[4], f[5]];
+    let top = add3(cross3(vw, fn_), cross3(vv, ff));
+    let bot = cross3(vw, ff);
+    [top[0], top[1], top[2], bot[0], bot[1], bot[2]]
+}
+
+/// Applies block-triangular Plücker motion transform $X = \begin{bmatrix} E & 0 \\ B & E \end{bmatrix}$
+/// to a 6D motion vector in 27 multiplies instead of 36.
+#[inline]
+pub(crate) fn xform_motion_vec(x: &[[f64; 6]; 6], v: [f64; 6]) -> [f64; 6] {
+    let mut out = [0.0; 6];
+    for r in 0..3 {
+        out[r] = x[r][0] * v[0] + x[r][1] * v[1] + x[r][2] * v[2];
+        out[r + 3] = x[r + 3][0] * v[0]
+            + x[r + 3][1] * v[1]
+            + x[r + 3][2] * v[2]
+            + x[r][0] * v[3]
+            + x[r][1] * v[4]
+            + x[r][2] * v[5];
+    }
+    out
+}
+
+/// Applies transpose of block-triangular Plücker motion transform
+/// $X^T = \begin{bmatrix} E^T & B^T \\ 0 & E^T \end{bmatrix}$ to a 6D force vector in 27 multiplies.
+#[inline]
+pub(crate) fn xform_force_vec(x: &[[f64; 6]; 6], f: [f64; 6]) -> [f64; 6] {
+    let mut out = [0.0; 6];
+    for c in 0..3 {
+        out[c] = x[0][c] * f[0]
+            + x[1][c] * f[1]
+            + x[2][c] * f[2]
+            + x[3][c] * f[3]
+            + x[4][c] * f[4]
+            + x[5][c] * f[5];
+        out[c + 3] = x[0][c] * f[3] + x[1][c] * f[4] + x[2][c] * f[5];
+    }
+    out
+}
+
+/// Maps a world-frame spatial wrench `[moment_about_origin; force]` to link frame `(r_world, p_world)`
+/// via $({}^0 X_i)^T \mathbf{f}_w$.
+#[inline]
+fn xform_world_wrench_to_local(r_world: [[f64; 3]; 3], p_world: [f64; 3], f_w: [f64; 6]) -> [f64; 6] {
+    let fw_n = [f_w[0], f_w[1], f_w[2]];
+    let fw_f = [f_w[3], f_w[4], f_w[5]];
+    let n_about_p = sub3(fw_n, cross3(p_world, fw_f));
+    let mut out = [0.0; 6];
+    for j in 0..3 {
+        out[j] = r_world[0][j] * n_about_p[0] + r_world[1][j] * n_about_p[1] + r_world[2][j] * n_about_p[2];
+        out[j + 3] = r_world[0][j] * fw_f[0] + r_world[1][j] * fw_f[1] + r_world[2][j] * fw_f[2];
+    }
+    out
+}
+
+/// Computes $Z = X^T I X$ for a symmetric 6×6 inertia $I$ and block-triangular Plücker motion
+/// transform $X = \begin{bmatrix} E & 0 \\ B & E \end{bmatrix}$ exploiting both block sparsity and
+/// symmetry (Featherstone 2008, Eq. 2.66).
+#[inline]
+pub(crate) fn transform_spatial_inertia(x: &[[f64; 6]; 6], i_mat: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
+    let mut y00 = [[0.0; 3]; 3];
+    let mut y10 = [[0.0; 3]; 3];
+    let mut y11 = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            let mut s00 = 0.0;
+            let mut s10 = 0.0;
+            let mut s11 = 0.0;
+            for k in 0..3 {
+                let ekc = x[k][c];
+                let bkc = x[k + 3][c];
+                s00 += i_mat[r][k] * ekc + i_mat[r][k + 3] * bkc;
+                s10 += i_mat[r + 3][k] * ekc + i_mat[r + 3][k + 3] * bkc;
+                s11 += i_mat[r + 3][k + 3] * ekc;
+            }
+            y00[r][c] = s00;
+            y10[r][c] = s10;
+            y11[r][c] = s11;
+        }
+    }
+
+    let mut z = [[0.0; 6]; 6];
+    for r in 0..3 {
+        for c in 0..=r {
+            let mut s00 = 0.0;
+            let mut s11 = 0.0;
+            for k in 0..3 {
+                let ekr = x[k][r];
+                let bkr = x[k + 3][r];
+                s00 += ekr * y00[k][c] + bkr * y10[k][c];
+                s11 += ekr * y11[k][c];
+            }
+            z[r][c] = s00;
+            z[c][r] = s00;
+            z[r + 3][c + 3] = s11;
+            z[c + 3][r + 3] = s11;
+        }
+        for c in 0..3 {
+            let s10 = x[0][r] * y10[0][c] + x[1][r] * y10[1][c] + x[2][r] * y10[2][c];
+            z[r + 3][c] = s10;
+            z[c][r + 3] = s10;
+        }
+    }
+    z
+}
+
 // ------------------------------------------------------------------------------------------------
 // Stack-allocated SPD linear algebra for n <= MAX_DOF
 // ------------------------------------------------------------------------------------------------
 
-/// Solves symmetric positive-definite $A x = b$ ($n \le \text{MAX\_DOF}$) via Cholesky $L L^T$.
-pub(crate) fn solve_spd<const N: usize>(
+/// Computes lower-triangular Cholesky factor $L$ ($A = L L^T$) for an SPD matrix ($dim \le N$).
+pub(crate) fn cholesky_spd<const N: usize>(
     a: &[[f64; N]; N],
-    b: &[f64; N],
     dim: usize,
-) -> Result<[f64; N], String> {
+) -> Result<[[f64; N]; N], String> {
     let mut l = [[0.0; N]; N];
     for i in 0..dim {
         for j in 0..=i {
@@ -562,6 +704,15 @@ pub(crate) fn solve_spd<const N: usize>(
             }
         }
     }
+    Ok(l)
+}
+
+/// Solves $(L L^T) x = b$ given lower-triangular Cholesky factor $L$ ($dim \le N$).
+pub(crate) fn cholesky_solve<const N: usize>(
+    l: &[[f64; N]; N],
+    b: &[f64; N],
+    dim: usize,
+) -> [f64; N] {
     let mut y = [0.0; N];
     for i in 0..dim {
         let mut s = b[i];
@@ -578,31 +729,14 @@ pub(crate) fn solve_spd<const N: usize>(
         }
         x[i] = s / l[i][i];
     }
-    Ok(x)
+    x
 }
 
-/// Inverts an SPD matrix $A$ ($dim \times dim$, $dim \le N$) via Cholesky $L L^T$.
-pub(crate) fn invert_spd<const N: usize>(
-    a: &[[f64; N]; N],
+/// Computes $(L L^T)^{-1}$ given lower-triangular Cholesky factor $L$ ($dim \le N$).
+pub(crate) fn invert_spd_from_chol<const N: usize>(
+    l: &[[f64; N]; N],
     dim: usize,
-) -> Result<[[f64; N]; N], String> {
-    let mut l = [[0.0; N]; N];
-    for i in 0..dim {
-        for j in 0..=i {
-            let mut sum = a[i][j];
-            for k in 0..j {
-                sum -= l[i][k] * l[j][k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-18 {
-                    return Err("SPD matrix inversion failed (singular or indefinite matrix)".into());
-                }
-                l[i][j] = sum.sqrt();
-            } else {
-                l[i][j] = sum / l[j][j];
-            }
-        }
-    }
+) -> [[f64; N]; N] {
     let mut inv = [[0.0; N]; N];
     for col in 0..dim {
         let mut y = [0.0; N];
@@ -621,7 +755,17 @@ pub(crate) fn invert_spd<const N: usize>(
             inv[i][col] = s / l[i][i];
         }
     }
-    Ok(inv)
+    inv
+}
+
+/// Solves symmetric positive-definite $A x = b$ ($n \le \text{MAX\_DOF}$) via Cholesky $L L^T$.
+pub(crate) fn solve_spd<const N: usize>(
+    a: &[[f64; N]; N],
+    b: &[f64; N],
+    dim: usize,
+) -> Result<[f64; N], String> {
+    let l = cholesky_spd(a, dim)?;
+    Ok(cholesky_solve(&l, b, dim))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -673,11 +817,35 @@ impl SerialChain {
             if !j.qd_max.is_finite() || j.qd_max <= 0.0 || !j.tau_max.is_finite() || j.tau_max <= 0.0 {
                 return Err(format!("joint {} velocity/torque limit must be > 0", idx + 1));
             }
-            // Enforce positive rotational inertia on principal diagonal
+            // Validate 3x3 symmetry and positive-definiteness (Sylvester leading principal minors > 0)
+            for r in 0..3 {
+                for c in (r + 1)..3 {
+                    if (j.inertia_com[r][c] - j.inertia_com[c][r]).abs() >= 1e-10 {
+                        return Err(format!(
+                            "joint {} CoM inertia tensor is not symmetric (I[{r},{c}] != I[{c},{r}])",
+                            idx + 1
+                        ));
+                    }
+                    let avg = 0.5 * (j.inertia_com[r][c] + j.inertia_com[c][r]);
+                    j.inertia_com[r][c] = avg;
+                    j.inertia_com[c][r] = avg;
+                }
+            }
             for d in 0..3 {
                 if j.inertia_com[d][d] <= 0.0 {
                     return Err(format!("joint {} CoM inertia diagonal I[{d},{d}] must be > 0", idx + 1));
                 }
+            }
+            let ic = &j.inertia_com;
+            let minor2 = ic[0][0] * ic[1][1] - ic[0][1] * ic[0][1];
+            let minor3 = ic[0][0] * (ic[1][1] * ic[2][2] - ic[1][2] * ic[1][2])
+                - ic[0][1] * (ic[0][1] * ic[2][2] - ic[1][2] * ic[0][2])
+                + ic[0][2] * (ic[0][1] * ic[1][2] - ic[1][1] * ic[0][2]);
+            if minor2 <= 0.0 || minor3 <= 0.0 {
+                return Err(format!(
+                    "joint {} CoM inertia tensor is not positive-definite (Sylvester minors <= 0)",
+                    idx + 1
+                ));
             }
             spatial_inertias.push(spatial_inertia(j.mass, j.com, j.inertia_com));
             normalized_joints.push(j);
@@ -972,9 +1140,10 @@ impl SerialChain {
             let s = fk.s_axis[i];
             let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
             let ap = if i > 0 { a[i - 1] } else { [0.0; 6] };
-            v[i] = add6(mat6_vec(x, vp), scale6(s, qd[i]));
-            let c_v = mat6_vec(&crm(v[i]), scale6(s, qd[i]));
-            a[i] = add6(mat6_vec(x, ap), c_v);
+            let sqd = scale6(s, qd[i]);
+            v[i] = add6(xform_motion_vec(x, vp), sqd);
+            let c_v = crm_vec(v[i], sqd);
+            a[i] = add6(xform_motion_vec(x, ap), c_v);
         }
         let rn = fk.r_world[n - 1];
         let r_tcp_w = mat3_vec(rn, self.tcp_pos);
@@ -986,11 +1155,106 @@ impl SerialChain {
         [a_cl_w[0], a_cl_w[1], a_cl_w[2], alpha_w[0], alpha_w[1], alpha_w[2]]
     }
 
+    /// Computes both zero-accel RNEA bias torque $C(q,\dot{q})\dot{q} + \mathbf{g}(q)$ and
+    /// classical TCP drift acceleration $\dot{J}(q,\dot{q})\dot{q}$ in a single kinematics/velocity pass.
+    pub(crate) fn rnea_bias_and_tcp_drift_from_fk(
+        &self,
+        fk: &FkState,
+        qd: &[f64],
+    ) -> ([f64; MAX_DOF], [f64; 6]) {
+        let n = fk.n_dof;
+        let mut v = [[0.0; 6]; MAX_DOF];
+        let mut a_drift = [[0.0; 6]; MAX_DOF];
+        let mut f = [[0.0; 6]; MAX_DOF];
+        let neg_g = [-self.gravity[0], -self.gravity[1], -self.gravity[2]];
+
+        for i in 0..n {
+            let x = &fk.x_i_p[i];
+            let s = fk.s_axis[i];
+            let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
+            let ap = if i > 0 { a_drift[i - 1] } else { [0.0; 6] };
+            let sqd = scale6(s, qd[i]);
+            v[i] = add6(xform_motion_vec(x, vp), sqd);
+            let c_v = crm_vec(v[i], sqd);
+            let a_d = add6(xform_motion_vec(x, ap), c_v);
+            a_drift[i] = a_d;
+            // Gravity enters link i's pure linear acceleration as R_0_i^T (-g) since a0 has zero angular part.
+            let r = &fk.r_world[i];
+            let g_loc = [
+                r[0][0] * neg_g[0] + r[1][0] * neg_g[1] + r[2][0] * neg_g[2],
+                r[0][1] * neg_g[0] + r[1][1] * neg_g[1] + r[2][1] * neg_g[2],
+                r[0][2] * neg_g[0] + r[1][2] * neg_g[1] + r[2][2] * neg_g[2],
+            ];
+            let a_rnea = [a_d[0], a_d[1], a_d[2], a_d[3] + g_loc[0], a_d[4] + g_loc[1], a_d[5] + g_loc[2]];
+            let inertia = &self.spatial_inertias[i];
+            let iv = mat6_vec(inertia, v[i]);
+            f[i] = add6(mat6_vec(inertia, a_rnea), crf_vec(v[i], iv));
+        }
+
+        let mut tau = [0.0; MAX_DOF];
+        for i in (0..n).rev() {
+            tau[i] = dot6(fk.s_axis[i], f[i]);
+            if i > 0 {
+                f[i - 1] = add6(f[i - 1], xform_force_vec(&fk.x_i_p[i], f[i]));
+            }
+        }
+
+        let rn = fk.r_world[n - 1];
+        let r_tcp_w = mat3_vec(rn, self.tcp_pos);
+        let w_w = mat3_vec(rn, [v[n - 1][0], v[n - 1][1], v[n - 1][2]]);
+        let v_w = add3(mat3_vec(rn, [v[n - 1][3], v[n - 1][4], v[n - 1][5]]), cross3(w_w, r_tcp_w));
+        let alpha_w = mat3_vec(rn, [a_drift[n - 1][0], a_drift[n - 1][1], a_drift[n - 1][2]]);
+        let a_sp_w = add3(mat3_vec(rn, [a_drift[n - 1][3], a_drift[n - 1][4], a_drift[n - 1][5]]), cross3(alpha_w, r_tcp_w));
+        let a_cl_w = add3(a_sp_w, cross3(w_w, v_w));
+        (tau, [a_cl_w[0], a_cl_w[1], a_cl_w[2], alpha_w[0], alpha_w[1], alpha_w[2]])
+    }
+
     /// Converts a world force/torque pair `(force, torque)` applied at world point `point` into a
     /// spatial wrench `[moment_about_world_origin; force]` suitable for `rnea_with_ext` / `aba_with_ext`.
     pub fn wrench_at_world_point(point: [f64; 3], force: [f64; 3], torque: [f64; 3]) -> [f64; 6] {
         let n0 = add3(torque, cross3(point, force));
         [n0[0], n0[1], n0[2], force[0], force[1], force[2]]
+    }
+
+    /// Stack-allocated RNEA inverse dynamics reusing a precomputed [`FkState`].
+    pub(crate) fn rnea_from_fk(
+        &self,
+        fk: &FkState,
+        qd: &[f64],
+        qdd: &[f64],
+        f_ext_world: &[[f64; 6]],
+    ) -> [f64; MAX_DOF] {
+        let n = fk.n_dof;
+        let mut v = [[0.0; 6]; MAX_DOF];
+        let mut a = [[0.0; 6]; MAX_DOF];
+        let mut f = [[0.0; 6]; MAX_DOF];
+        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
+
+        for i in 0..n {
+            let x = &fk.x_i_p[i];
+            let s = fk.s_axis[i];
+            let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
+            let ap = if i > 0 { a[i - 1] } else { a0 };
+            let sqd = scale6(s, qd[i]);
+            v[i] = add6(xform_motion_vec(x, vp), sqd);
+            let c_v = crm_vec(v[i], sqd);
+            a[i] = add6(add6(xform_motion_vec(x, ap), scale6(s, qdd[i])), c_v);
+            let inertia = &self.spatial_inertias[i];
+            let iv = mat6_vec(inertia, v[i]);
+            f[i] = add6(mat6_vec(inertia, a[i]), crf_vec(v[i], iv));
+            if let Some(f_w) = f_ext_world.get(i) {
+                f[i] = sub6(f[i], xform_world_wrench_to_local(fk.r_world[i], fk.p_world[i], *f_w));
+            }
+        }
+
+        let mut tau = [0.0; MAX_DOF];
+        for i in (0..n).rev() {
+            tau[i] = dot6(fk.s_axis[i], f[i]);
+            if i > 0 {
+                f[i - 1] = add6(f[i - 1], xform_force_vec(&fk.x_i_p[i], f[i]));
+            }
+        }
+        tau
     }
 
     /// Recursive Newton–Euler Algorithm (Featherstone 2008, Table 5.1):
@@ -1016,37 +1280,8 @@ impl SerialChain {
         if !f_ext_world.is_empty() && f_ext_world.len() != n {
             return Err(format!("f_ext_world length ({}) must be 0 or {n}", f_ext_world.len()));
         }
-        let mut v = [[0.0; 6]; MAX_DOF];
-        let mut a = [[0.0; 6]; MAX_DOF];
-        let mut f = [[0.0; 6]; MAX_DOF];
-        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
-
-        for i in 0..n {
-            let x = &fk.x_i_p[i];
-            let s = fk.s_axis[i];
-            let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
-            let ap = if i > 0 { a[i - 1] } else { a0 };
-            v[i] = add6(mat6_vec(x, vp), scale6(s, qd[i]));
-            let c_v = mat6_vec(&crm(v[i]), scale6(s, qd[i]));
-            a[i] = add6(add6(mat6_vec(x, ap), scale6(s, qdd[i])), c_v);
-            let inertia = &self.spatial_inertias[i];
-            let iv = mat6_vec(inertia, v[i]);
-            f[i] = add6(mat6_vec(inertia, a[i]), mat6_vec(&crf(v[i]), iv));
-            if let Some(f_w) = f_ext_world.get(i) {
-                let x_0_i = spatial_xform_inv_motion(fk.r_world[i], fk.p_world[i]);
-                f[i] = sub6(f[i], mat6_t_vec(&x_0_i, *f_w));
-            }
-        }
-
-        let mut tau = vec![0.0; n];
-        for i in (0..n).rev() {
-            tau[i] = dot6(fk.s_axis[i], f[i]);
-            if i > 0 {
-                let fp = mat6_t_vec(&fk.x_i_p[i], f[i]);
-                f[i - 1] = add6(f[i - 1], fp);
-            }
-        }
-        Ok(tau)
+        let tau = self.rnea_from_fk(&fk, qd, qdd, f_ext_world);
+        Ok(tau[..n].to_vec())
     }
 
     /// Composite Rigid Body Algorithm (Featherstone 2008, Table 6.2) stack-allocated variant.
@@ -1057,9 +1292,7 @@ impl SerialChain {
             ic[i] = self.spatial_inertias[i];
         }
         for i in (1..n).rev() {
-            let x = &fk.x_i_p[i];
-            let xt = mat6_t(x);
-            let tmp = mat6_mul(&xt, &mat6_mul(&ic[i], x));
+            let tmp = transform_spatial_inertia(&fk.x_i_p[i], &ic[i]);
             for r in 0..6 {
                 for c in 0..6 {
                     ic[i - 1][r][c] += tmp[r][c];
@@ -1072,7 +1305,7 @@ impl SerialChain {
             m[i][i] = dot6(fk.s_axis[i], f_vec);
             let mut j = i;
             while j > 0 {
-                f_vec = mat6_t_vec(&fk.x_i_p[j], f_vec);
+                f_vec = xform_force_vec(&fk.x_i_p[j], f_vec);
                 j -= 1;
                 let val = dot6(f_vec, fk.s_axis[j]);
                 m[i][j] = val;
@@ -1088,6 +1321,88 @@ impl SerialChain {
         let m = self.crba_from_fk(&fk);
         let n = fk.n_dof;
         Ok((0..n).map(|i| m[i][..n].to_vec()).collect())
+    }
+
+    /// Stack-allocated ABA forward dynamics reusing a precomputed [`FkState`] (zero heap allocations).
+    pub(crate) fn aba_from_fk_stack(
+        &self,
+        fk: &FkState,
+        qd: &[f64],
+        tau: &[f64],
+        f_ext_world: &[[f64; 6]],
+    ) -> Result<[f64; MAX_DOF], String> {
+        let n = fk.n_dof;
+        let mut v = [[0.0; 6]; MAX_DOF];
+        let mut c = [[0.0; 6]; MAX_DOF];
+        let mut ia = [[[0.0; 6]; 6]; MAX_DOF];
+        let mut pa = [[0.0; 6]; MAX_DOF];
+
+        for i in 0..n {
+            let x = &fk.x_i_p[i];
+            let s = fk.s_axis[i];
+            let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
+            let sqd = scale6(s, qd[i]);
+            v[i] = add6(xform_motion_vec(x, vp), sqd);
+            c[i] = crm_vec(v[i], sqd);
+            ia[i] = self.spatial_inertias[i];
+            pa[i] = crf_vec(v[i], mat6_vec(&ia[i], v[i]));
+            if let Some(f_w) = f_ext_world.get(i) {
+                pa[i] = sub6(pa[i], xform_world_wrench_to_local(fk.r_world[i], fk.p_world[i], *f_w));
+            }
+        }
+
+        let mut u_vec = [[0.0; 6]; MAX_DOF];
+        let mut d = [0.0; MAX_DOF];
+        let mut u = [0.0; MAX_DOF];
+
+        for i in (0..n).rev() {
+            let s = fk.s_axis[i];
+            u_vec[i] = mat6_vec(&ia[i], s);
+            d[i] = dot6(s, u_vec[i]);
+            if !d[i].is_finite() || d[i] <= 1e-15 {
+                return Err(format!("ABA singular articulated inertia at joint {}", i + 1));
+            }
+            u[i] = tau[i] - dot6(s, pa[i]);
+            if i > 0 {
+                let inv_d = 1.0 / d[i];
+                let mut i_a = ia[i];
+                for r in 0..6 {
+                    let ur = u_vec[i][r] * inv_d;
+                    for col in 0..6 {
+                        i_a[r][col] -= ur * u_vec[i][col];
+                    }
+                }
+                let p_a = add6(add6(pa[i], mat6_vec(&i_a, c[i])), scale6(u_vec[i], u[i] * inv_d));
+                let x = &fk.x_i_p[i];
+                let i_parent = transform_spatial_inertia(x, &i_a);
+                for r in 0..6 {
+                    for col in 0..6 {
+                        ia[i - 1][r][col] += i_parent[r][col];
+                    }
+                }
+                pa[i - 1] = add6(pa[i - 1], xform_force_vec(x, p_a));
+            }
+        }
+
+        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
+        let mut a = [[0.0; 6]; MAX_DOF];
+        let mut qdd = [0.0; MAX_DOF];
+        for i in 0..n {
+            let ap = if i > 0 { a[i - 1] } else { a0 };
+            let a_prime = add6(xform_motion_vec(&fk.x_i_p[i], ap), c[i]);
+            qdd[i] = (u[i] - dot6(u_vec[i], a_prime)) / d[i];
+            a[i] = add6(a_prime, scale6(fk.s_axis[i], qdd[i]));
+        }
+        Ok(qdd)
+    }
+
+    /// Stack-allocated ABA forward dynamics (zero heap allocations).
+    pub(crate) fn aba_stack(&self, q: &[f64], qd: &[f64], tau: &[f64]) -> Result<[f64; MAX_DOF], String> {
+        self.check_q_len(q, "q")?;
+        self.check_q_len(qd, "qd")?;
+        self.check_q_len(tau, "tau")?;
+        let fk = self.fk(q)?;
+        self.aba_from_fk_stack(&fk, qd, tau, &[])
     }
 
     /// Articulated Body Algorithm (Featherstone 2008, Table 7.1) forward dynamics
@@ -1112,69 +1427,118 @@ impl SerialChain {
         if !f_ext_world.is_empty() && f_ext_world.len() != n {
             return Err(format!("f_ext_world length ({}) must be 0 or {n}", f_ext_world.len()));
         }
+        let qdd = self.aba_from_fk_stack(&fk, qd, tau, f_ext_world)?;
+        Ok(qdd[..n].to_vec())
+    }
+
+    /// Stack-allocated analytical RNEA derivatives reusing a precomputed [`FkState`] with contiguous
+    /// `[i][k][r]` 6D vectors and zero heap allocations (Carpentier & Mansard 2018).
+    pub(crate) fn rnea_derivatives_from_fk_stack(
+        &self,
+        fk: &FkState,
+        qd: &[f64],
+        qdd: &[f64],
+    ) -> RneaDerivativesStack {
+        let n = fk.n_dof;
+        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
 
         let mut v = [[0.0; 6]; MAX_DOF];
-        let mut c = [[0.0; 6]; MAX_DOF];
-        let mut ia = [[[0.0; 6]; 6]; MAX_DOF];
-        let mut pa = [[0.0; 6]; MAX_DOF];
+        let mut a = [[0.0; 6]; MAX_DOF];
+        let mut f = [[0.0; 6]; MAX_DOF];
+
+        let mut dv_dq = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
+        let mut da_dq = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
+        let mut dv_dqd = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
+        let mut da_dqd = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
+        let mut df_dq = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
+        let mut df_dqd = [[[0.0; 6]; MAX_DOF]; MAX_DOF];
 
         for i in 0..n {
             let x = &fk.x_i_p[i];
             let s = fk.s_axis[i];
             let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
-            v[i] = add6(mat6_vec(x, vp), scale6(s, qd[i]));
-            c[i] = mat6_vec(&crm(v[i]), scale6(s, qd[i]));
-            ia[i] = self.spatial_inertias[i];
-            pa[i] = mat6_vec(&crf(v[i]), mat6_vec(&ia[i], v[i]));
-            if let Some(f_w) = f_ext_world.get(i) {
-                let x_0_i = spatial_xform_inv_motion(fk.r_world[i], fk.p_world[i]);
-                pa[i] = sub6(pa[i], mat6_t_vec(&x_0_i, *f_w));
+            let ap = if i > 0 { a[i - 1] } else { a0 };
+            let x_vp = xform_motion_vec(x, vp);
+            let x_ap = xform_motion_vec(x, ap);
+            let sqd = scale6(s, qd[i]);
+            v[i] = add6(x_vp, sqd);
+            a[i] = add6(add6(x_ap, scale6(s, qdd[i])), crm_vec(v[i], sqd));
+
+            let inertia = &self.spatial_inertias[i];
+            let iv = mat6_vec(inertia, v[i]);
+            f[i] = add6(mat6_vec(inertia, a[i]), crf_vec(v[i], iv));
+
+            if i > 0 {
+                for k in 0..i {
+                    dv_dq[i][k] = xform_motion_vec(x, dv_dq[i - 1][k]);
+                    da_dq[i][k] = xform_motion_vec(x, da_dq[i - 1][k]);
+                    dv_dqd[i][k] = xform_motion_vec(x, dv_dqd[i - 1][k]);
+                    da_dqd[i][k] = xform_motion_vec(x, da_dqd[i - 1][k]);
+                }
+            }
+
+            dv_dq[i][i] = crm_vec(x_vp, s);
+            da_dq[i][i] = crm_vec(x_ap, s);
+
+            for k in 0..=i {
+                da_dq[i][k] = sub6(da_dq[i][k], crm_vec(sqd, dv_dq[i][k]));
+            }
+
+            dv_dqd[i][i] = s;
+            da_dqd[i][i] = crm_vec(v[i], s);
+            for k in 0..i {
+                da_dqd[i][k] = sub6(da_dqd[i][k], crm_vec(sqd, dv_dqd[i][k]));
+            }
+
+            // B_i = crf(v_i)*I_i + crf_bar(I_i*v_i)
+            let crf_v = crf(v[i]);
+            let crf_i = mat6_mul(&crf_v, inertia);
+            let cb = crf_bar(iv);
+            let mut b_i = [[0.0; 6]; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    b_i[r][c] = crf_i[r][c] + cb[r][c];
+                }
+            }
+
+            for k in 0..=i {
+                df_dq[i][k] = add6(mat6_vec(inertia, da_dq[i][k]), mat6_vec(&b_i, dv_dq[i][k]));
+                df_dqd[i][k] = add6(mat6_vec(inertia, da_dqd[i][k]), mat6_vec(&b_i, dv_dqd[i][k]));
             }
         }
 
-        let mut u_vec = [[0.0; 6]; MAX_DOF];
-        let mut d = [0.0; MAX_DOF];
-        let mut u = [0.0; MAX_DOF];
+        let mut dtau_dq = [[0.0; MAX_DOF]; MAX_DOF];
+        let mut dtau_dqd = [[0.0; MAX_DOF]; MAX_DOF];
+        let mut f_net = f[n - 1];
+        let mut f_net_dq = df_dq[n - 1];
+        let mut f_net_dqd = df_dqd[n - 1];
 
         for i in (0..n).rev() {
             let s = fk.s_axis[i];
-            u_vec[i] = mat6_vec(&ia[i], s);
-            d[i] = dot6(s, u_vec[i]);
-            if !d[i].is_finite() || d[i] <= 1e-15 {
-                return Err(format!("ABA singular articulated inertia at joint {}", i + 1));
+            for k in 0..n {
+                dtau_dq[i][k] = dot6(s, f_net_dq[k]);
+                dtau_dqd[i][k] = dot6(s, f_net_dqd[k]);
             }
-            u[i] = tau[i] - dot6(s, pa[i]);
             if i > 0 {
-                let inv_d = 1.0 / d[i];
-                let mut i_a = ia[i];
-                for r in 0..6 {
-                    for col in 0..6 {
-                        i_a[r][col] -= u_vec[i][r] * u_vec[i][col] * inv_d;
-                    }
-                }
-                let p_a = add6(add6(pa[i], mat6_vec(&i_a, c[i])), scale6(u_vec[i], u[i] * inv_d));
                 let x = &fk.x_i_p[i];
-                let xt = mat6_t(x);
-                let i_parent = mat6_mul(&xt, &mat6_mul(&i_a, x));
-                for r in 0..6 {
-                    for col in 0..6 {
-                        ia[i - 1][r][col] += i_parent[r][col];
+                let extra = xform_force_vec(x, crf_vec(s, f_net));
+                f_net = add6(f[i - 1], xform_force_vec(x, f_net));
+                for k in 0..n {
+                    let mut fq = xform_force_vec(x, f_net_dq[k]);
+                    let mut fqd = xform_force_vec(x, f_net_dqd[k]);
+                    if k < i {
+                        fq = add6(fq, df_dq[i - 1][k]);
+                        fqd = add6(fqd, df_dqd[i - 1][k]);
                     }
+                    f_net_dq[k] = fq;
+                    f_net_dqd[k] = fqd;
                 }
-                pa[i - 1] = add6(pa[i - 1], mat6_t_vec(x, p_a));
+                f_net_dq[i] = add6(f_net_dq[i], extra);
             }
         }
 
-        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
-        let mut a = [[0.0; 6]; MAX_DOF];
-        let mut qdd = vec![0.0; n];
-        for i in 0..n {
-            let ap = if i > 0 { a[i - 1] } else { a0 };
-            let a_prime = add6(mat6_vec(&fk.x_i_p[i], ap), c[i]);
-            qdd[i] = (u[i] - dot6(u_vec[i], a_prime)) / d[i];
-            a[i] = add6(a_prime, scale6(fk.s_axis[i], qdd[i]));
-        }
-        Ok(qdd)
+        let dtau_dqdd = self.crba_from_fk(fk);
+        RneaDerivativesStack { dtau_dq, dtau_dqd, dtau_dqdd }
     }
 
     /// Analytical derivatives of RNEA inverse dynamics (Carpentier & Mansard 2018):
@@ -1190,146 +1554,48 @@ impl SerialChain {
         self.check_q_len(qdd, "qdd")?;
         let fk = self.fk(q)?;
         let n = fk.n_dof;
-        let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
+        let d = self.rnea_derivatives_from_fk_stack(&fk, qd, qdd);
+        Ok(RneaDerivatives {
+            dtau_dq: (0..n).map(|i| d.dtau_dq[i][..n].to_vec()).collect(),
+            dtau_dqd: (0..n).map(|i| d.dtau_dqd[i][..n].to_vec()).collect(),
+            dtau_dqdd: (0..n).map(|i| d.dtau_dqdd[i][..n].to_vec()).collect(),
+        })
+    }
 
-        let mut v = [[0.0; 6]; MAX_DOF];
-        let mut a = [[0.0; 6]; MAX_DOF];
-        let mut f = [[0.0; 6]; MAX_DOF];
+    /// Stack-allocated analytical derivatives of ABA forward dynamics in a single `fk` pass
+    /// with zero heap allocations.
+    pub(crate) fn aba_derivatives_stack(
+        &self,
+        q: &[f64],
+        qd: &[f64],
+        tau: &[f64],
+    ) -> Result<AbaDerivativesStack, String> {
+        self.check_q_len(q, "q")?;
+        self.check_q_len(qd, "qd")?;
+        self.check_q_len(tau, "tau")?;
+        let fk = self.fk(q)?;
+        let n = fk.n_dof;
+        let qdd = self.aba_from_fk_stack(&fk, qd, tau, &[])?;
+        let rnea_d = self.rnea_derivatives_from_fk_stack(&fk, qd, &qdd[..n]);
+        let l_chol = cholesky_spd(&rnea_d.dtau_dqdd, n)?;
+        let m_inv = invert_spd_from_chol(&l_chol, n);
 
-        let mut dv_dq = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-        let mut da_dq = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-        let mut dv_dqd = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-        let mut da_dqd = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-        let mut df_dq = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-        let mut df_dqd = [[[0.0; MAX_DOF]; 6]; MAX_DOF];
-
+        let mut dqdd_dq = [[0.0; MAX_DOF]; MAX_DOF];
+        let mut dqdd_dqd = [[0.0; MAX_DOF]; MAX_DOF];
         for i in 0..n {
-            let x = &fk.x_i_p[i];
-            let s = fk.s_axis[i];
-            let vp = if i > 0 { v[i - 1] } else { [0.0; 6] };
-            let ap = if i > 0 { a[i - 1] } else { a0 };
-            let x_vp = mat6_vec(x, vp);
-            let x_ap = mat6_vec(x, ap);
-            v[i] = add6(x_vp, scale6(s, qd[i]));
-            let sqd = scale6(s, qd[i]);
-            let crm_v = crm(v[i]);
-            a[i] = add6(add6(x_ap, scale6(s, qdd[i])), mat6_vec(&crm_v, sqd));
-
-            let inertia = &self.spatial_inertias[i];
-            let iv = mat6_vec(inertia, v[i]);
-            let crf_v = crf(v[i]);
-            f[i] = add6(mat6_vec(inertia, a[i]), mat6_vec(&crf_v, iv));
-
-            if i > 0 {
-                for k in 0..i {
-                    let prev_vq = [0, 1, 2, 3, 4, 5].map(|r| dv_dq[i - 1][r][k]);
-                    let prev_aq = [0, 1, 2, 3, 4, 5].map(|r| da_dq[i - 1][r][k]);
-                    let prev_vqd = [0, 1, 2, 3, 4, 5].map(|r| dv_dqd[i - 1][r][k]);
-                    let prev_aqd = [0, 1, 2, 3, 4, 5].map(|r| da_dqd[i - 1][r][k]);
-                    let xvq = mat6_vec(x, prev_vq);
-                    let xaq = mat6_vec(x, prev_aq);
-                    let xvqd = mat6_vec(x, prev_vqd);
-                    let xaqd = mat6_vec(x, prev_aqd);
-                    for r in 0..6 {
-                        dv_dq[i][r][k] = xvq[r];
-                        da_dq[i][r][k] = xaq[r];
-                        dv_dqd[i][r][k] = xvqd[r];
-                        da_dqd[i][r][k] = xaqd[r];
-                    }
-                }
-            }
-
-            let col_vq = mat6_vec(&crm(x_vp), s);
-            let col_aq = mat6_vec(&crm(x_ap), s);
-            for r in 0..6 {
-                dv_dq[i][r][i] = col_vq[r];
-                da_dq[i][r][i] = col_aq[r];
-            }
-
-            let crm_sqd = crm(sqd);
-            for k in 0..=i {
-                let dvk = [0, 1, 2, 3, 4, 5].map(|r| dv_dq[i][r][k]);
-                let corr = mat6_vec(&crm_sqd, dvk);
-                for r in 0..6 {
-                    da_dq[i][r][k] -= corr[r];
-                }
-            }
-
-            let col_ad = mat6_vec(&crm_v, s);
-            for r in 0..6 {
-                dv_dqd[i][r][i] = s[r];
-                da_dqd[i][r][i] = col_ad[r];
-            }
-            for k in 0..i {
-                let dvdk = [0, 1, 2, 3, 4, 5].map(|r| dv_dqd[i][r][k]);
-                let corr = mat6_vec(&crm_sqd, dvdk);
-                for r in 0..6 {
-                    da_dqd[i][r][k] -= corr[r];
-                }
-            }
-
-            // B_i = crf(v_i)*I_i + crf_bar(I_i*v_i)
-            let crf_i = mat6_mul(&crf_v, inertia);
-            let cb = crf_bar(iv);
-            let mut b_i = [[0.0; 6]; 6];
-            for r in 0..6 {
-                for c in 0..6 {
-                    b_i[r][c] = crf_i[r][c] + cb[r][c];
-                }
-            }
-
-            for k in 0..=i {
-                let dvk = [0, 1, 2, 3, 4, 5].map(|r| dv_dq[i][r][k]);
-                let dak = [0, 1, 2, 3, 4, 5].map(|r| da_dq[i][r][k]);
-                let dfq = add6(mat6_vec(inertia, dak), mat6_vec(&b_i, dvk));
-                let dvdk = [0, 1, 2, 3, 4, 5].map(|r| dv_dqd[i][r][k]);
-                let dadk = [0, 1, 2, 3, 4, 5].map(|r| da_dqd[i][r][k]);
-                let dfqd = add6(mat6_vec(inertia, dadk), mat6_vec(&b_i, dvdk));
-                for r in 0..6 {
-                    df_dq[i][r][k] = dfq[r];
-                    df_dqd[i][r][k] = dfqd[r];
-                }
-            }
-        }
-
-        let mut dtau_dq = vec![vec![0.0; n]; n];
-        let mut dtau_dqd = vec![vec![0.0; n]; n];
-        let mut f_net = f;
-        let mut df_net_dq = df_dq;
-        let mut df_net_dqd = df_dqd;
-
-        for i in (0..n).rev() {
-            let s = fk.s_axis[i];
-            for k in 0..n {
-                let col_q = [0, 1, 2, 3, 4, 5].map(|r| df_net_dq[i][r][k]);
-                let col_qd = [0, 1, 2, 3, 4, 5].map(|r| df_net_dqd[i][r][k]);
-                dtau_dq[i][k] = dot6(s, col_q);
-                dtau_dqd[i][k] = dot6(s, col_qd);
-            }
-            if i > 0 {
-                let x = &fk.x_i_p[i];
-                f_net[i - 1] = add6(f_net[i - 1], mat6_t_vec(x, f_net[i]));
+            for j in 0..n {
+                let mut sq = 0.0;
+                let mut sqd = 0.0;
                 for k in 0..n {
-                    let col_q = [0, 1, 2, 3, 4, 5].map(|r| df_net_dq[i][r][k]);
-                    let col_qd = [0, 1, 2, 3, 4, 5].map(|r| df_net_dqd[i][r][k]);
-                    let xq = mat6_t_vec(x, col_q);
-                    let xqd = mat6_t_vec(x, col_qd);
-                    for r in 0..6 {
-                        df_net_dq[i - 1][r][k] += xq[r];
-                        df_net_dqd[i - 1][r][k] += xqd[r];
-                    }
+                    let mik = m_inv[i][k];
+                    sq -= mik * rnea_d.dtau_dq[k][j];
+                    sqd -= mik * rnea_d.dtau_dqd[k][j];
                 }
-                // Extra term in column i from d(X^T f_net_i)/dq_i = X^T (S_i x* f_net_i)
-                let extra = mat6_t_vec(x, mat6_vec(&crf(s), f_net[i]));
-                for r in 0..6 {
-                    df_net_dq[i - 1][r][i] += extra[r];
-                }
+                dqdd_dq[i][j] = sq;
+                dqdd_dqd[i][j] = sqd;
             }
         }
-
-        let m_mat = self.crba_from_fk(&fk);
-        let dtau_dqdd = (0..n).map(|i| m_mat[i][..n].to_vec()).collect();
-        Ok(RneaDerivatives { dtau_dq, dtau_dqd, dtau_dqdd })
+        Ok(AbaDerivativesStack { qdd, dqdd_dq, dqdd_dqd, dqdd_dtau: m_inv })
     }
 
     /// Analytical derivatives of ABA forward dynamics (Carpentier & Mansard 2018, Sec. IV):
@@ -1342,33 +1608,14 @@ impl SerialChain {
         qd: &[f64],
         tau: &[f64],
     ) -> Result<AbaDerivatives, String> {
-        let qdd = self.aba(q, qd, tau)?;
-        let rnea_d = self.rnea_derivatives(q, qd, &qdd)?;
+        let d = self.aba_derivatives_stack(q, qd, tau)?;
         let n = self.joints.len();
-        let mut m = [[0.0; MAX_DOF]; MAX_DOF];
-        for i in 0..n {
-            for j in 0..n {
-                m[i][j] = rnea_d.dtau_dqdd[i][j];
-            }
-        }
-        let m_inv = invert_spd(&m, n)?;
-        let mut dqdd_dq = vec![vec![0.0; n]; n];
-        let mut dqdd_dqd = vec![vec![0.0; n]; n];
-        let mut dqdd_dtau = vec![vec![0.0; n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                dqdd_dtau[i][j] = m_inv[i][j];
-                let mut sq = 0.0;
-                let mut sqd = 0.0;
-                for k in 0..n {
-                    sq -= m_inv[i][k] * rnea_d.dtau_dq[k][j];
-                    sqd -= m_inv[i][k] * rnea_d.dtau_dqd[k][j];
-                }
-                dqdd_dq[i][j] = sq;
-                dqdd_dqd[i][j] = sqd;
-            }
-        }
-        Ok(AbaDerivatives { qdd, dqdd_dq, dqdd_dqd, dqdd_dtau })
+        Ok(AbaDerivatives {
+            qdd: d.qdd[..n].to_vec(),
+            dqdd_dq: (0..n).map(|i| d.dqdd_dq[i][..n].to_vec()).collect(),
+            dqdd_dqd: (0..n).map(|i| d.dqdd_dqd[i][..n].to_vec()).collect(),
+            dqdd_dtau: (0..n).map(|i| d.dqdd_dtau[i][..n].to_vec()).collect(),
+        })
     }
 }
 
@@ -1529,6 +1776,47 @@ mod tests {
         for r in 0..6 {
             let fd: f64 = (0..6).map(|k| ((jp.cols[k][r] - jm.cols[k][r]) / (2.0 * eps)) * qd[k]).sum();
             assert!((jdot_qd[r] - fd).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn inertia_validation_rejects_asymmetric_or_indefinite() {
+        let base = SerialChain::preset("Planar 2R", 2).unwrap();
+        let mut asym = base.joints.clone();
+        asym[0].inertia_com[0][1] = 0.01;
+        asym[0].inertia_com[1][0] = -0.01;
+        assert!(SerialChain::new(asym, I3, [0.4, 0.0, 0.0], [0.0, 0.0, -9.81], vec![0.0; 2]).is_err());
+
+        let mut indef = base.joints.clone();
+        indef[0].inertia_com = [[0.01, 0.03, 0.0], [0.03, 0.05, 0.0], [0.0, 0.0, 0.05]];
+        assert!(SerialChain::new(indef, I3, [0.4, 0.0, 0.0], [0.0, 0.0, -9.81], vec![0.0; 2]).is_err());
+    }
+
+    #[test]
+    fn transform_spatial_inertia_and_bias_drift_match_reference() {
+        let chain = sample_chain_6dof();
+        let q = [0.25, -0.45, 0.12, 0.52, -0.28, 0.71];
+        let qd = [0.9, -0.7, 0.3, -1.1, 0.6, -0.4];
+        let fk = chain.fk(&q).unwrap();
+
+        for i in 1..6 {
+            let x = &fk.x_i_p[i];
+            let im = &chain.spatial_inertias[i];
+            let fast = transform_spatial_inertia(x, im);
+            let ref_m = mat6_mul(&mat6_t(x), &mat6_mul(im, x));
+            for r in 0..6 {
+                for c in 0..6 {
+                    assert!((fast[r][c] - ref_m[r][c]).abs() < 1e-13);
+                }
+            }
+        }
+
+        let (tau_fast, drift_fast) = chain.rnea_bias_and_tcp_drift_from_fk(&fk, &qd);
+        let tau_ref = chain.rnea(&q, &qd, &[0.0; 6]).unwrap();
+        let drift_ref = chain.classical_tcp_drift_accel_from_fk(&fk, &qd);
+        for i in 0..6 {
+            assert!((tau_fast[i] - tau_ref[i]).abs() < 1e-12);
+            assert!((drift_fast[i] - drift_ref[i]).abs() < 1e-12);
         }
     }
 }

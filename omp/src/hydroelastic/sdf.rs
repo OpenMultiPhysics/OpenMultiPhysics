@@ -87,6 +87,16 @@ pub fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
+pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+#[inline]
 pub fn qnorm(q: [f64; 4]) -> [f64; 4] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if n > 1e-15 {
@@ -127,7 +137,7 @@ const BVH_LEAF: usize = 4;
 const DIPOLE_BETA: f64 = 2.5;
 
 #[inline]
-fn box_dist2(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+pub(crate) fn box_dist2(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
     let mut d2 = 0.0;
     for k in 0..3 {
         let e = (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0);
@@ -310,6 +320,62 @@ impl TriBvh {
         best2.sqrt()
     }
 
+    /// Returns `(dist, closest_point, closest_triangle_outward_normal)` via BVH traversal.
+    fn closest_point(&self, verts: &[[f64; 3]], tris: &[[u32; 3]], p: [f64; 3]) -> (f64, [f64; 3], [f64; 3]) {
+        if self.nodes.is_empty() {
+            return (0.0, p, [0.0, 0.0, 1.0]);
+        }
+        let mut best2 = f64::INFINITY;
+        let mut best_q = p;
+        let mut best_tri = 0u32;
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            if box_dist2(nd.lo, nd.hi, p) >= best2 {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    let ti = self.order[(nd.a + k) as usize];
+                    let t = tris[ti as usize];
+                    let q = closest_on_tri(
+                        p,
+                        verts[t[0] as usize],
+                        verts[t[1] as usize],
+                        verts[t[2] as usize],
+                    );
+                    let d = sub3(p, q);
+                    let d2 = dot3(d, d);
+                    if d2 < best2 {
+                        best2 = d2;
+                        best_q = q;
+                        best_tri = ti;
+                    }
+                }
+            } else {
+                let l = id + 1;
+                let r = nd.a as usize;
+                let dl = box_dist2(self.nodes[l].lo, self.nodes[l].hi, p);
+                let dr = box_dist2(self.nodes[r].lo, self.nodes[r].hi, p);
+                let (first, second) = if dl <= dr { (l, r) } else { (r, l) };
+                if sp + 2 <= stack.len() {
+                    stack[sp] = second as u32;
+                    stack[sp + 1] = first as u32;
+                    sp += 2;
+                }
+            }
+        }
+        let t = tris[best_tri as usize];
+        let va = verts[t[0] as usize];
+        let vb = verts[t[1] as usize];
+        let vc = verts[t[2] as usize];
+        let tri_n = unit3(cross3(sub3(vb, va), sub3(vc, va)));
+        (best2.sqrt(), best_q, tri_n)
+    }
+
     fn winding_number(&self, verts: &[[f64; 3]], tris: &[[u32; 3]], p: [f64; 3]) -> f64 {
         if self.nodes.is_empty() {
             return 0.0;
@@ -353,9 +419,10 @@ const BRICK_CELLS: usize = 4;
 const BRICK_STRIDE: usize = BRICK_CELLS + 1;
 const BRICK_LEN: usize = BRICK_STRIDE * BRICK_STRIDE * BRICK_STRIDE;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum BrickDirEntry {
-    Exterior,
+    /// Conservative 1-Lipschitz lower-bound unsigned distance `(dc - half_b_diag) as f32` (> 0).
+    Exterior(f32),
     Interior,
     Data(u32),
 }
@@ -364,7 +431,8 @@ enum BrickDirEntry {
 ///
 /// Uses $4\times 4\times 4$ cell bricks storing $5\times 5\times 5$ corner SDF values for $O(1)$
 /// cache-local trilinear $\phi(\mathbf{x})$ interpolation and exact analytical trilinear
-/// gradient $\nabla\phi(\mathbf{x})$. Also retains the boundary surface mesh for quadrature.
+/// gradient $\nabla\phi(\mathbf{x})$, retaining [`TriBvh`] for exact interior evaluation and
+/// thin/high-aspect-ratio fallback. Also retains the boundary surface mesh for quadrature.
 #[derive(Clone, Debug)]
 pub struct SparseVoxelSdf {
     origin: [f64; 3],
@@ -374,8 +442,10 @@ pub struct SparseVoxelSdf {
     band: f64,
     dir: Vec<BrickDirEntry>,
     bricks: Vec<[f64; BRICK_LEN]>,
-    lo: [f64; 3],
-    hi: [f64; 3],
+    bvh: TriBvh,
+    exact_bvh: bool,
+    pub(crate) lo: [f64; 3],
+    pub(crate) hi: [f64; 3],
     verts: Vec<[f64; 3]>,
     tris: Vec<[u32; 3]>,
 }
@@ -417,11 +487,51 @@ impl SparseVoxelSdf {
                 hi[k] = hi[k].max(v[k]);
             }
         }
-        let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-6);
+        let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let span = ext[0].max(ext[1]).max(ext[2]).max(1e-6);
+        let min_extent = ext[0].min(ext[1]).min(ext[2]).max(0.0);
         let diag = norm3(sub3(hi, lo)).max(1e-6);
-        let res = resolution.clamp(8, 256);
         let pad_cells = 2usize;
-        let h = span / (res - 2 * pad_cells).max(4) as f64;
+        let res = resolution.clamp(8, 256);
+        let mut h = span / (res - 2 * pad_cells).max(4) as f64;
+
+        let bvh = TriBvh::build(verts, tris);
+
+        // Guard thin/high-aspect-ratio meshes against vanishing in coarse voxels: tighten
+        // resolution up to 96 if sufficient, else evaluate exact signed distance via TriBvh.
+        let mut exact_bvh = false;
+        if min_extent < 2.5 * h {
+            if min_extent > 1e-9 {
+                let req_res = ((2.5 * span / min_extent).ceil() as usize + 2 * pad_cells).clamp(res, 96);
+                let h_tight = span / (req_res - 2 * pad_cells).max(4) as f64;
+                if min_extent >= 2.5 * h_tight {
+                    h = h_tight;
+                } else {
+                    exact_bvh = true;
+                }
+            } else {
+                exact_bvh = true;
+            }
+        }
+
+        if exact_bvh {
+            return Ok(Self {
+                origin: lo,
+                h,
+                nb: [0; 3],
+                dims: [0; 3],
+                band: 0.0,
+                dir: Vec::new(),
+                bricks: Vec::new(),
+                bvh,
+                exact_bvh: true,
+                lo,
+                hi,
+                verts: verts.to_vec(),
+                tris: tris.to_vec(),
+            });
+        }
+
         let origin = [
             lo[0] - (pad_cells as f64) * h,
             lo[1] - (pad_cells as f64) * h,
@@ -437,7 +547,6 @@ impl SparseVoxelSdf {
         }
         let band = band_width.unwrap_or(0.55 * diag).max(2.0 * h);
 
-        let bvh = TriBvh::build(verts, tris);
         let half_b_diag = 0.5 * (3.0f64).sqrt() * (BRICK_CELLS as f64) * h;
 
         let n_bricks = nb[0] * nb[1] * nb[2];
@@ -452,7 +561,7 @@ impl SparseVoxelSdf {
             .collect();
 
         // Parallel evaluation of narrow-band bricks using BVH + generalized winding numbers
-        let results: Vec<Result<[f64; BRICK_LEN], bool>> = brick_coords
+        let results: Vec<Result<[f64; BRICK_LEN], Option<f32>>> = brick_coords
             .par_iter()
             .map(|&(bx, by, bz)| {
                 let pc = [
@@ -463,7 +572,12 @@ impl SparseVoxelSdf {
                 let dc = bvh.closest_dist(verts, tris, pc);
                 if dc > half_b_diag + band {
                     let inside = bvh.winding_number(verts, tris, pc) >= 0.5;
-                    return Err(inside);
+                    if inside {
+                        return Err(None);
+                    }
+                    // Shrink by 1e-6 so f32 rounding remains a strict 1-Lipschitz lower bound.
+                    let lb = ((dc - half_b_diag) * (1.0 - 1e-6)).max(0.0) as f32;
+                    return Err(Some(lb));
                 }
                 let mut arr = [0.0f64; BRICK_LEN];
                 for li in 0..BRICK_STRIDE {
@@ -493,8 +607,8 @@ impl SparseVoxelSdf {
                     bricks.push(arr);
                     dir.push(BrickDirEntry::Data(id));
                 }
-                Err(true) => dir.push(BrickDirEntry::Interior),
-                Err(false) => dir.push(BrickDirEntry::Exterior),
+                Err(None) => dir.push(BrickDirEntry::Interior),
+                Err(Some(lb)) => dir.push(BrickDirEntry::Exterior(lb)),
             }
         }
 
@@ -506,6 +620,8 @@ impl SparseVoxelSdf {
             band,
             dir,
             bricks,
+            bvh,
+            exact_bvh: false,
             lo,
             hi,
             verts: verts.to_vec(),
@@ -513,8 +629,8 @@ impl SparseVoxelSdf {
         })
     }
 
-    /// Evaluates trilinearly interpolated $\phi(\mathbf{x})$ and analytical gradient $\nabla\phi(\mathbf{x})$.
-    pub fn eval_grad(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
+    #[inline]
+    fn grid_coords(&self, p: [f64; 3]) -> ([usize; 3], [f64; 3], [f64; 3], f64) {
         let mut uc = [0.0; 3];
         let mut idx = [0usize; 3];
         let mut s = [0.0; 3];
@@ -531,20 +647,33 @@ impl SparseVoxelSdf {
 
         let diff = sub3(p, p_clamped);
         let dn = norm3(diff);
+        (idx, s, diff, dn)
+    }
 
+    /// Evaluates trilinearly interpolated (or exact BVH) $\phi(\mathbf{x})$ [m] without computing gradients.
+    pub fn eval_val(&self, p: [f64; 3]) -> f64 {
+        if self.exact_bvh {
+            let d = self.bvh.closest_dist(&self.verts, &self.tris, p);
+            if box_dist2(self.lo, self.hi, p) > 0.0 {
+                return d;
+            }
+            return if self.bvh.winding_number(&self.verts, &self.tris, p) >= 0.5 { -d } else { d };
+        }
+
+        let (idx, s, _diff, dn) = self.grid_coords(p);
         let bx = idx[0] / BRICK_CELLS;
         let by = idx[1] / BRICK_CELLS;
         let bz = idx[2] / BRICK_CELLS;
         let didx = (bx * self.nb[1] + by) * self.nb[2] + bz;
 
         match self.dir[didx] {
-            BrickDirEntry::Exterior => {
-                let g = if dn > 1e-12 { scale3(diff, 1.0 / dn) } else { [0.0, 0.0, 1.0] };
-                (self.band + dn, g)
+            BrickDirEntry::Exterior(lb) => {
+                let lb = lb as f64;
+                if dn > 1e-12 { lb.hypot(dn) } else { lb }
             }
             BrickDirEntry::Interior => {
-                let g = if dn > 1e-12 { scale3(diff, 1.0 / dn) } else { [0.0, 0.0, 1.0] };
-                (-self.band + dn, g)
+                let d = self.bvh.closest_dist(&self.verts, &self.tris, p);
+                if dn > 1e-12 { d } else { -d }
             }
             BrickDirEntry::Data(bi) => {
                 let brick = &self.bricks[bi as usize];
@@ -566,6 +695,79 @@ impl SparseVoxelSdf {
                         }
                     }
                 }
+                if dn > 1e-12 {
+                    if val > 0.0 { val.hypot(dn) } else { val + dn }
+                } else {
+                    val
+                }
+            }
+        }
+    }
+
+    /// Evaluates trilinearly interpolated (or exact BVH) $\phi(\mathbf{x})$ and outward unit gradient $\nabla\phi(\mathbf{x})/\|\nabla\phi\|$.
+    pub fn eval_grad(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
+        if self.exact_bvh {
+            let (d, q, tri_n) = self.bvh.closest_point(&self.verts, &self.tris, p);
+            let inside = box_dist2(self.lo, self.hi, p) == 0.0
+                && self.bvh.winding_number(&self.verts, &self.tris, p) >= 0.5;
+            if inside {
+                let g = if d > 1e-15 { scale3(sub3(q, p), 1.0 / d) } else { tri_n };
+                return (-d, g);
+            } else {
+                let g = if d > 1e-15 { scale3(sub3(p, q), 1.0 / d) } else { tri_n };
+                return (d, g);
+            }
+        }
+
+        let (idx, s, diff, dn) = self.grid_coords(p);
+        let bx = idx[0] / BRICK_CELLS;
+        let by = idx[1] / BRICK_CELLS;
+        let bz = idx[2] / BRICK_CELLS;
+        let didx = (bx * self.nb[1] + by) * self.nb[2] + bz;
+
+        match self.dir[didx] {
+            BrickDirEntry::Exterior(lb) => {
+                let lb = lb as f64;
+                if dn > 1e-12 {
+                    (lb.hypot(dn), scale3(diff, 1.0 / dn))
+                } else {
+                    (lb, [0.0, 0.0, 1.0])
+                }
+            }
+            BrickDirEntry::Interior => {
+                let (d, q, tri_n) = self.bvh.closest_point(&self.verts, &self.tris, p);
+                if dn > 1e-12 {
+                    let g = if d > 1e-15 { scale3(sub3(p, q), 1.0 / d) } else { tri_n };
+                    (d, g)
+                } else {
+                    let g = if d > 1e-15 { scale3(sub3(q, p), 1.0 / d) } else { tri_n };
+                    (-d, g)
+                }
+            }
+            BrickDirEntry::Data(bi) => {
+                let brick = &self.bricks[bi as usize];
+                let li = idx[0] - bx * BRICK_CELLS;
+                let lj = idx[1] - by * BRICK_CELLS;
+                let lk = idx[2] - bz * BRICK_CELLS;
+                let c = |a: usize, b: usize, d: usize| -> f64 {
+                    brick[((li + a) * BRICK_STRIDE + (lj + b)) * BRICK_STRIDE + (lk + d)]
+                };
+                let wx = [1.0 - s[0], s[0]];
+                let wy = [1.0 - s[1], s[1]];
+                let wz = [1.0 - s[2], s[2]];
+
+                let mut val = 0.0;
+                for a in 0..2 {
+                    for b in 0..2 {
+                        for d in 0..2 {
+                            val += c(a, b, d) * wx[a] * wy[b] * wz[d];
+                        }
+                    }
+                }
+                if dn > 1e-12 {
+                    let phi = if val > 0.0 { val.hypot(dn) } else { val + dn };
+                    return (phi, scale3(diff, 1.0 / dn));
+                }
                 let mut gx = 0.0;
                 for b in 0..2 {
                     for d in 0..2 {
@@ -586,19 +788,15 @@ impl SparseVoxelSdf {
                 }
                 let inv_h = 1.0 / self.h;
                 let grad = [gx * inv_h, gy * inv_h, gz * inv_h];
-                if dn > 1e-12 {
-                    (val + dn, scale3(diff, 1.0 / dn))
-                } else {
-                    (val, unit3(grad))
-                }
+                (val, unit3(grad))
             }
         }
     }
 
-    /// Evaluates trilinearly interpolated $\phi(\mathbf{x})$ [m].
+    /// Evaluates $\phi(\mathbf{x})$ [m] using the value-only query path.
     #[inline]
     pub fn eval(&self, p: [f64; 3]) -> f64 {
-        self.eval_grad(p).0
+        self.eval_val(p)
     }
 
     /// Number of allocated narrow-band bricks vs total grid bricks.
@@ -664,7 +862,7 @@ fn wrap_period(x: f64, period: f64) -> f64 {
 }
 
 #[inline]
-fn dist_point_seg2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+fn closest_point_seg2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> (f64, f64, f64) {
     let vx = bx - ax;
     let vy = by - ay;
     let wx = px - ax;
@@ -675,7 +873,14 @@ fn dist_point_seg2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64
     } else {
         0.0
     };
-    (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    let dx = px - (ax + t * vx);
+    let dy = py - (ay + t * vy);
+    (dx.hypot(dy), dx, dy)
+}
+
+#[inline]
+fn dist_point_seg2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    closest_point_seg2d(px, py, ax, ay, bx, by).0
 }
 
 #[inline]
@@ -705,7 +910,144 @@ fn screw_envelope_r(ua: f64, major_r: f64, minor_r: f64, pitch: f64) -> f64 {
     }
 }
 
-/// Evaluates the exact analytical helical ISO-metric 60° thread SDF at local point `p` [m].
+/// Evaluates analytical $(\phi(\mathbf{x}),\, \hat{\mathbf{n}}(\mathbf{x}))$ of the helical
+/// ISO-metric 60° thread SDF in a single evaluation using the cylindrical basis
+/// $(\hat{\mathbf{e}}_r,\, \hat{\mathbf{e}}_\theta,\, \hat{\mathbf{e}}_z)$:
+/// $\nabla r = \hat{\mathbf{e}}_r$, $\nabla z_{\mathrm{hel}} = \hat{\mathbf{e}}_z - \frac{P}{2\pi r}\hat{\mathbf{e}}_\theta$.
+fn eval_threaded_screw_grad(
+    p: [f64; 3],
+    major_r: f64,
+    minor_r: f64,
+    pitch: f64,
+    length: f64,
+    is_internal: bool,
+) -> (f64, [f64; 3]) {
+    let [x, y, z] = p;
+    let r = x.hypot(y);
+    if r < 1e-12 {
+        let val = eval_threaded_screw_sdf(p, major_r, minor_r, pitch, length, is_internal);
+        let phi_z = z.abs() - 0.5 * length;
+        let phi_rad = if !is_internal { -minor_r } else { minor_r };
+        let g = if phi_z >= phi_rad {
+            [0.0, 0.0, if z >= 0.0 { 1.0 } else { -1.0 }]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        return (val, g);
+    }
+
+    let inv_r = 1.0 / r;
+    let er = [x * inv_r, y * inv_r, 0.0];
+    let etheta = [-y * inv_r, x * inv_r, 0.0];
+    let theta = y.atan2(x);
+    let z_hel = z - (pitch / TAU) * theta;
+    let u = wrap_period(z_hel, pitch);
+    let ua = u.abs();
+    let sigma_u = if u > 1e-15 {
+        1.0
+    } else if u < -1e-15 {
+        -1.0
+    } else {
+        0.0
+    };
+
+    let h = (major_r - minor_r).max(1e-9);
+    let (w_c, w_r, half_p) = screw_profile_params(major_r, minor_r, pitch);
+
+    let r_floor = 0.25 * minor_r.max(1e-6);
+    let r_eff = r.max(r_floor);
+    let tan_lam = pitch / (TAU * r_eff);
+    let inv_sec2 = 1.0 / (1.0 + tan_lam * tan_lam);
+    let cos_lam = inv_sec2.sqrt();
+    let sin2_lam = (tan_lam * tan_lam) * inv_sec2;
+
+    let s = ua * cos_lam;
+    let s_c = w_c * cos_lam;
+    let s_r = w_r * cos_lam;
+    let s_p = half_p * cos_lam;
+
+    let segs = [
+        (0.0, major_r, s_c, major_r),
+        (s_c, major_r, s_r, minor_r),
+        (s_r, minor_r, s_p, minor_r),
+    ];
+    let mut best_k = 0usize;
+    let mut d_unsigned = f64::INFINITY;
+    let mut best_ds = 0.0;
+    let mut best_dr = 0.0;
+    for (k, &(ax, ay, bx, by)) in segs.iter().enumerate() {
+        let (dk, ds, dr) = closest_point_seg2d(s, r, ax, ay, bx, by);
+        if dk < d_unsigned {
+            d_unsigned = dk;
+            best_ds = ds;
+            best_dr = dr;
+            best_k = k;
+        }
+    }
+
+    let r_env = screw_envelope_r(ua, major_r, minor_r, pitch);
+
+    let (d_du, d_dr) = if d_unsigned > 1e-15 {
+        let dcos_dr_term = if r > r_floor { best_ds * best_ds * sin2_lam / r_eff } else { 0.0 };
+        ((best_ds * cos_lam) / d_unsigned, (best_dr + dcos_dr_term) / d_unsigned)
+    } else {
+        match best_k {
+            1 => {
+                let ns = major_r - minor_r;
+                let nr = s_r - s_c;
+                let nl = ns.hypot(nr).max(1e-15);
+                ((ns / nl) * cos_lam, nr / nl)
+            }
+            _ => (0.0, 1.0),
+        }
+    };
+
+    let (phi_rad, g_u, g_r) = if !is_internal {
+        let sign_rad = if d_unsigned > 1e-15 {
+            if r >= r_env { 1.0 } else { -1.0 }
+        } else {
+            1.0
+        };
+        (sign_rad * d_unsigned, sign_rad * sigma_u * d_du, sign_rad * d_dr)
+    } else {
+        let r_outer = major_r + (0.5 * major_r).max(2.0 * h);
+        let sign_inner = if d_unsigned > 1e-15 {
+            if r >= r_env { -1.0 } else { 1.0 }
+        } else {
+            -1.0
+        };
+        let phi_inner = sign_inner * d_unsigned;
+        let phi_outer = r - r_outer;
+        if phi_outer > phi_inner {
+            (phi_outer, 0.0, 1.0)
+        } else {
+            (phi_inner, sign_inner * sigma_u * d_du, sign_inner * d_dr)
+        }
+    };
+
+    let coeff_theta = -g_u * (pitch * inv_r / TAU);
+    let grad_rad = [
+        g_r * er[0] + coeff_theta * etheta[0],
+        g_r * er[1] + coeff_theta * etheta[1],
+        g_u,
+    ];
+
+    let phi_z = z.abs() - 0.5 * length;
+    let sz = if z >= 0.0 { 1.0 } else { -1.0 };
+    let grad_z = [0.0, 0.0, sz];
+    let or = phi_rad.max(0.0);
+    let oz = phi_z.max(0.0);
+    let on = or.hypot(oz);
+    let phi = phi_rad.max(phi_z).min(0.0) + on;
+    let grad = if on > 1e-15 {
+        add3(scale3(grad_rad, or / on), scale3(grad_z, oz / on))
+    } else if phi_rad >= phi_z {
+        grad_rad
+    } else {
+        grad_z
+    };
+    (phi, unit3(grad))
+}
 fn eval_threaded_screw_sdf(
     p: [f64; 3],
     major_r: f64,
@@ -872,57 +1214,7 @@ impl HydroSdf {
                 pitch,
                 length,
                 is_internal,
-            } => {
-                let val = eval_threaded_screw_sdf(p, *major_r, *minor_r, *pitch, *length, *is_internal);
-                let eps = 1e-7 * pitch.max(*major_r).max(1e-3);
-                let inv_2e = 0.5 / eps;
-                let gx = (eval_threaded_screw_sdf(
-                    [p[0] + eps, p[1], p[2]],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                ) - eval_threaded_screw_sdf(
-                    [p[0] - eps, p[1], p[2]],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                )) * inv_2e;
-                let gy = (eval_threaded_screw_sdf(
-                    [p[0], p[1] + eps, p[2]],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                ) - eval_threaded_screw_sdf(
-                    [p[0], p[1] - eps, p[2]],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                )) * inv_2e;
-                let gz = (eval_threaded_screw_sdf(
-                    [p[0], p[1], p[2] + eps],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                ) - eval_threaded_screw_sdf(
-                    [p[0], p[1], p[2] - eps],
-                    *major_r,
-                    *minor_r,
-                    *pitch,
-                    *length,
-                    *is_internal,
-                )) * inv_2e;
-                (val, unit3([gx, gy, gz]))
-            }
+            } => eval_threaded_screw_grad(p, *major_r, *minor_r, *pitch, *length, *is_internal),
             HydroSdf::VoxelGrid(grid) => grid.eval_grad(p),
             HydroSdf::Transformed { inner, pos, quat } => {
                 let pl = qrot(qconj(*quat), sub3(p, *pos));
@@ -949,6 +1241,55 @@ impl HydroSdf {
             HydroSdf::Plane { .. } => true,
             HydroSdf::Transformed { inner, .. } => inner.is_infinite(),
             _ => false,
+        }
+    }
+
+    /// Tight local axis-aligned bounding box `(lo, hi)` [m] of all points with $\phi(\mathbf{x}) \le 0$
+    /// (`None` for infinite `Plane`).
+    pub fn bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        match self {
+            HydroSdf::Box { half } => Some(([-half[0], -half[1], -half[2]], *half)),
+            HydroSdf::Sphere { r } => Some(([-*r, -*r, -*r], [*r, *r, *r])),
+            HydroSdf::Cylinder { r, half_h } => Some(([-*r, -*r, -*half_h], [*r, *r, *half_h])),
+            HydroSdf::Capsule { r, half_h } => {
+                let hz = *half_h + *r;
+                Some(([-*r, -*r, -hz], [*r, *r, hz]))
+            }
+            HydroSdf::Plane { .. } => None,
+            HydroSdf::ThreadedScrew {
+                major_r,
+                minor_r,
+                length,
+                is_internal,
+                ..
+            } => {
+                let r_max = if *is_internal {
+                    let h = (*major_r - *minor_r).max(1e-9);
+                    *major_r + (0.5 * *major_r).max(2.0 * h)
+                } else {
+                    *major_r
+                };
+                let hl = 0.5 * *length;
+                Some(([-r_max, -r_max, -hl], [r_max, r_max, hl]))
+            }
+            HydroSdf::VoxelGrid(grid) => Some((grid.lo, grid.hi)),
+            HydroSdf::Transformed { inner, pos, quat } => {
+                let (ilo, ihi) = inner.bounds()?;
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for ix in [ilo[0], ihi[0]] {
+                    for iy in [ilo[1], ihi[1]] {
+                        for iz in [ilo[2], ihi[2]] {
+                            let w = add3(*pos, qrot(*quat, [ix, iy, iz]));
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(w[k]);
+                                hi[k] = hi[k].max(w[k]);
+                            }
+                        }
+                    }
+                }
+                Some((lo, hi))
+            }
         }
     }
 
@@ -1017,18 +1358,159 @@ impl HydroSdf {
 
 // ------------------------------------------------------------------ Surface Quadrature Mesh Generation
 
+/// Spatially compact triangle chunk on [`SurfaceQuadMesh`] for fast coarse bounding-sphere culling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeshBlock {
+    pub start: u32,
+    pub len: u32,
+    pub cen: [f64; 3],
+    pub rad: f64,
+}
+
+const MESH_BLOCK_SIZE: usize = 32;
+
 /// Outward-oriented triangulated surface mesh for hydroelastic pressure-patch quadrature.
 #[derive(Clone, Debug)]
 pub struct SurfaceQuadMesh {
     pub verts: Vec<[f64; 3]>,
     pub tris: Vec<[u32; 3]>,
+    pub(crate) cen: [f64; 3],
+    pub(crate) rad: f64,
+    pub(crate) blocks: Vec<MeshBlock>,
 }
 
-/// Clips triangle `(a, b, c)` against scalar values `(pa, pb, pc)` keeping the $\le 0$ side.
+impl SurfaceQuadMesh {
+    /// Constructs a `SurfaceQuadMesh`, spatially clustering `tris` into bounded blocks for O(1)
+    /// coarse culling and work-stealing parallel quadrature.
+    pub fn new(verts: Vec<[f64; 3]>, mut tris: Vec<[u32; 3]>) -> Self {
+        if tris.is_empty() || verts.is_empty() {
+            return Self {
+                verts,
+                tris,
+                cen: [0.0; 3],
+                rad: 0.0,
+                blocks: Vec::new(),
+            };
+        }
+
+        let mut g_lo = [f64::INFINITY; 3];
+        let mut g_hi = [f64::NEG_INFINITY; 3];
+        for t in &tris {
+            for &vi in t {
+                let p = verts[vi as usize];
+                for k in 0..3 {
+                    g_lo[k] = g_lo[k].min(p[k]);
+                    g_hi[k] = g_hi[k].max(p[k]);
+                }
+            }
+        }
+        let g_cen = scale3(add3(g_lo, g_hi), 0.5);
+        let mut g_rad2 = 0.0f64;
+        for t in &tris {
+            for &vi in t {
+                let d = sub3(verts[vi as usize], g_cen);
+                g_rad2 = g_rad2.max(dot3(d, d));
+            }
+        }
+        let g_rad = g_rad2.sqrt();
+
+        let n = tris.len();
+        let mut centroids: Vec<[f64; 3]> = Vec::with_capacity(n);
+        for t in &tris {
+            let a = verts[t[0] as usize];
+            let b = verts[t[1] as usize];
+            let c = verts[t[2] as usize];
+            centroids.push(scale3(add3(add3(a, b), c), 1.0 / 3.0));
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut blocks = Vec::with_capacity(n.div_ceil(MESH_BLOCK_SIZE));
+
+        fn build_blocks(
+            verts: &[[f64; 3]],
+            tris: &[[u32; 3]],
+            centroids: &[[f64; 3]],
+            order: &mut [u32],
+            offset: usize,
+            blocks: &mut Vec<MeshBlock>,
+        ) {
+            if order.len() <= MESH_BLOCK_SIZE {
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for &ti in order.iter() {
+                    for vi in tris[ti as usize] {
+                        let p = verts[vi as usize];
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+                let cen = scale3(add3(lo, hi), 0.5);
+                let mut rad2 = 0.0f64;
+                for &ti in order.iter() {
+                    for vi in tris[ti as usize] {
+                        let d = sub3(verts[vi as usize], cen);
+                        rad2 = rad2.max(dot3(d, d));
+                    }
+                }
+                blocks.push(MeshBlock {
+                    start: offset as u32,
+                    len: order.len() as u32,
+                    cen,
+                    rad: rad2.sqrt(),
+                });
+                return;
+            }
+            let mut clo = [f64::INFINITY; 3];
+            let mut chi = [f64::NEG_INFINITY; 3];
+            for &ti in order.iter() {
+                let c = centroids[ti as usize];
+                for k in 0..3 {
+                    clo[k] = clo[k].min(c[k]);
+                    chi[k] = chi[k].max(c[k]);
+                }
+            }
+            let ext = [chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]];
+            let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+                0
+            } else if ext[1] >= ext[2] {
+                1
+            } else {
+                2
+            };
+            let mid = order.len() / 2;
+            order.select_nth_unstable_by(mid, |x, y| {
+                centroids[*x as usize][axis]
+                    .partial_cmp(&centroids[*y as usize][axis])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(x.cmp(y))
+            });
+            let (l, r) = order.split_at_mut(mid);
+            build_blocks(verts, tris, centroids, l, offset, blocks);
+            build_blocks(verts, tris, centroids, r, offset + mid, blocks);
+        }
+
+        build_blocks(&verts, &tris, &centroids, &mut order, 0, &mut blocks);
+        let reordered: Vec<[u32; 3]> = order.iter().map(|&ti| tris[ti as usize]).collect();
+        tris = reordered;
+
+        Self {
+            verts,
+            tris,
+            cen: g_cen,
+            rad: g_rad,
+            blocks,
+        }
+    }
+}
+
+/// Clips triangle `(a, b, c)` against scalar values `(pa, pb, pc)` keeping the $\le 0$ side
+/// on the stack (0, 1, or 2 triangles) with zero heap allocation.
+#[inline]
 pub(crate) fn clip_tri_halfspace(
     pts: [[f64; 3]; 3],
     phis: [f64; 3],
-) -> Vec<[[f64; 3]; 3]> {
+) -> ([[[f64; 3]; 3]; 2], usize) {
     let mut neg = [0usize; 3];
     let mut pos = [0usize; 3];
     let mut n_neg = 0usize;
@@ -1043,10 +1525,10 @@ pub(crate) fn clip_tri_halfspace(
         }
     }
     if n_neg == 3 {
-        return vec![pts];
+        return ([pts, [[0.0; 3]; 3]], 1);
     }
     if n_neg == 0 {
-        return Vec::new();
+        return ([[[0.0; 3]; 3]; 2], 0);
     }
     let interp = |i: usize, j: usize| -> [f64; 3] {
         let denom = phis[i] - phis[j];
@@ -1061,14 +1543,14 @@ pub(crate) fn clip_tri_halfspace(
         let i0 = neg[0];
         let i1 = (i0 + 1) % 3;
         let i2 = (i0 + 2) % 3;
-        vec![[pts[i0], interp(i0, i1), interp(i0, i2)]]
+        ([[pts[i0], interp(i0, i1), interp(i0, i2)], [[0.0; 3]; 3]], 1)
     } else {
         let i0 = pos[0];
         let i1 = (i0 + 1) % 3;
         let i2 = (i0 + 2) % 3;
         let p1 = interp(i0, i1);
         let p2 = interp(i0, i2);
-        vec![[pts[i1], pts[i2], p2], [pts[i1], p2, p1]]
+        ([[pts[i1], pts[i2], p2], [pts[i1], p2, p1]], 2)
     }
 }
 
@@ -1112,7 +1594,7 @@ pub fn build_box_surface_mesh(half: [f64; 3], n: usize) -> SurfaceQuadMesh {
             }
         }
     }
-    SurfaceQuadMesh { verts, tris }
+    SurfaceQuadMesh::new(verts, tris)
 }
 
 pub fn build_icosphere_surface_mesh(r: f64, subdiv: usize) -> SurfaceQuadMesh {
@@ -1184,7 +1666,7 @@ pub fn build_icosphere_surface_mesh(r: f64, subdiv: usize) -> SurfaceQuadMesh {
     for v in &mut verts {
         *v = scale3(*v, r);
     }
-    SurfaceQuadMesh { verts, tris }
+    SurfaceQuadMesh::new(verts, tris)
 }
 
 pub fn build_cylinder_surface_mesh(r: f64, half_h: f64, n_theta: usize, n_ax: usize) -> SurfaceQuadMesh {
@@ -1252,7 +1734,7 @@ pub fn build_cylinder_surface_mesh(r: f64, half_h: f64, n_theta: usize, n_ax: us
             }
         }
     }
-    SurfaceQuadMesh { verts, tris }
+    SurfaceQuadMesh::new(verts, tris)
 }
 
 pub fn build_capsule_surface_mesh(r: f64, half_h: f64, n_theta: usize, n_lat: usize) -> SurfaceQuadMesh {
@@ -1324,7 +1806,7 @@ pub fn build_capsule_surface_mesh(r: f64, half_h: f64, n_theta: usize, n_lat: us
         let it_n = (it + 1) % stride;
         tris.push([north_pole, last_ring + it, last_ring + it_n]);
     }
-    SurfaceQuadMesh { verts, tris }
+    SurfaceQuadMesh::new(verts, tris)
 }
 
 /// Parametric helical thread surface mesh cleanly clipped at $z \in [-L/2, +L/2]$ without flattening flanks.
@@ -1408,7 +1890,7 @@ pub fn build_screw_surface_mesh(
                             continue;
                         }
                         // Linearly clip against z >= -half_l (phi = -half_l - z <= 0) then z <= +half_l
-                        let clipped_low = clip_tri_halfspace(
+                        let (clipped_low, n_low) = clip_tri_halfspace(
                             tri_pts,
                             [
                                 -half_l - tri_pts[0][2],
@@ -1416,8 +1898,8 @@ pub fn build_screw_surface_mesh(
                                 -half_l - tri_pts[2][2],
                             ],
                         );
-                        for sub_t in clipped_low {
-                            let clipped_hi = clip_tri_halfspace(
+                        for &sub_t in &clipped_low[..n_low] {
+                            let (clipped_hi, n_hi) = clip_tri_halfspace(
                                 sub_t,
                                 [
                                     sub_t[0][2] - half_l,
@@ -1425,7 +1907,7 @@ pub fn build_screw_surface_mesh(
                                     sub_t[2][2] - half_l,
                                 ],
                             );
-                            for final_t in clipped_hi {
+                            for &final_t in &clipped_hi[..n_hi] {
                                 let cr = cross3(
                                     sub3(final_t[1], final_t[0]),
                                     sub3(final_t[2], final_t[0]),
@@ -1465,7 +1947,7 @@ pub fn build_screw_surface_mesh(
         }
     }
 
-    SurfaceQuadMesh { verts, tris }
+    SurfaceQuadMesh::new(verts, tris)
 }
 
 impl HydroSdf {
@@ -1508,15 +1990,16 @@ impl HydroSdf {
             )),
             HydroSdf::VoxelGrid(grid) => {
                 let (v, t) = grid.mesh();
-                Some(SurfaceQuadMesh {
-                    verts: v.to_vec(),
-                    tris: t.to_vec(),
-                })
+                Some(SurfaceQuadMesh::new(v.to_vec(), t.to_vec()))
             }
             HydroSdf::Transformed { inner, pos, quat } => {
                 let mut m = inner.build_surface_mesh(samples)?;
                 for v in &mut m.verts {
                     *v = add3(*pos, qrot(*quat, *v));
+                }
+                m.cen = add3(*pos, qrot(*quat, m.cen));
+                for blk in &mut m.blocks {
+                    blk.cen = add3(*pos, qrot(*quat, blk.cen));
                 }
                 Some(m)
             }

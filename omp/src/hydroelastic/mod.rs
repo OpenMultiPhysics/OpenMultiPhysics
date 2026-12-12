@@ -917,7 +917,135 @@ mod tests {
                 grad_dot > 0.98,
                 "sphere gradient alignment at {p:?}: dot={grad_dot}, vg={v_grad:?}, ex={e_grad:?}"
             );
+            assert!(
+                (vg_sph.eval_val(p) - v_phi).abs() < 1e-14,
+                "eval_val mismatch at {p:?}"
+            );
         }
+
+        // Deep interior point in an Interior brick (band=0.08 < 0.5): must return exact BVH
+        // signed distance & radial outward normal rather than flat (-band, [0, 0, 1]).
+        let vg_thin_band = SparseVoxelSdf::from_tri_surf(&sph_surf, 32, Some(0.08)).unwrap();
+        let p_deep = [0.15, -0.10, 0.05];
+        let (d_val, d_grad) = vg_thin_band.eval_grad(p_deep);
+        let (e_val, e_grad) = sph_sdf.eval_grad(p_deep);
+        assert!(
+            (d_val - e_val).abs() / r < 0.01,
+            "deep interior distance: got {d_val} vs exact {e_val}"
+        );
+        assert!(
+            super::sdf::dot3(d_grad, e_grad) > 0.99,
+            "deep interior normal: got {d_grad:?} vs exact {e_grad:?}"
+        );
+        assert!((vg_thin_band.eval_val(p_deep) - d_val).abs() < 1e-14);
+
+        // Far exterior point in an Exterior(lb) brick: must preserve conservative 1-Lipschitz lower bound
+        let p_far = [1.5, 0.0, 0.0];
+        let phi_far = vg_thin_band.eval_val(p_far);
+        let phi_far_exact = sph_sdf.eval(p_far);
+        assert!(
+            phi_far > 0.5 && phi_far <= phi_far_exact + 1e-6,
+            "exterior lower bound {phi_far} vs exact {phi_far_exact}"
+        );
         let _ = Arc::new(vg_sph);
+    }
+
+    #[test]
+    fn analytical_screw_grad_matches_finite_difference() {
+        for &is_internal in &[false, true] {
+            let sdf = HydroSdf::ThreadedScrew {
+                major_r: 0.010,
+                minor_r: 0.008376,
+                pitch: 0.003,
+                length: 0.012,
+                is_internal,
+            };
+            let pts = [
+                [0.0092, 0.0005, 0.0004],
+                [0.0086, -0.0021, -0.0011],
+                [0.0099, 0.0002, 0.00005],
+                [0.0070, 0.0050, 0.0023],
+                [0.0091, 0.0000, 0.0062],
+                [0.0050, 0.0065, -0.0058],
+            ];
+            let eps = 1e-8;
+            for p in pts {
+                let (v, g) = sdf.eval_grad(p);
+                let gx = (sdf.eval([p[0] + eps, p[1], p[2]]) - sdf.eval([p[0] - eps, p[1], p[2]])) / (2.0 * eps);
+                let gy = (sdf.eval([p[0], p[1] + eps, p[2]]) - sdf.eval([p[0], p[1] - eps, p[2]])) / (2.0 * eps);
+                let gz = (sdf.eval([p[0], p[1], p[2] + eps]) - sdf.eval([p[0], p[1], p[2] - eps])) / (2.0 * eps);
+                let g_fd = super::sdf::unit3([gx, gy, gz]);
+                assert!((v - sdf.eval(p)).abs() < 1e-14);
+                let align = super::sdf::dot3(g, g_fd);
+                assert!(
+                    align > 0.9999,
+                    "internal={is_internal} p={p:?}: analytic={g:?}, fd={g_fd:?}, dot={align}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thin_high_aspect_ratio_mesh_does_not_vanish_and_small_body_interior_tri_contact() {
+        // 1. Thin plate 1.0 x 1.0 x 0.004 m at coarse resolution: must not vanish
+        let half = [0.5, 0.5, 0.002];
+        let plate_mesh = build_box_surface_mesh(half, 1);
+        let vg_plate = SparseVoxelSdf::from_tri_mesh(&plate_mesh.verts, &plate_mesh.tris, 16, None).unwrap();
+        let phi_center = vg_plate.eval_val([0.0, 0.0, 0.0]);
+        assert!(
+            (phi_center - (-0.002)).abs() < 1e-5,
+            "thin plate center phi={phi_center}, expected -0.002"
+        );
+        let plate_sdf = HydroSdf::VoxelGrid(Arc::new(vg_plate));
+
+        // 2. Small sphere poking into the interior centroid of a large triangle (max_adapt=0,
+        // all 3 triangle vertices strictly outside the sphere: pa >= 0, pb >= 0, pc >= 0)
+        let big_box_mesh = build_box_surface_mesh([0.5, 0.5, 0.5], 1);
+        let small_sph = HydroSdf::Sphere { r: 0.22 };
+        let kin_box = BodyKin::default();
+        let kin_sph = BodyKin {
+            // Centroid of one top-face triangle is (1/6, -1/6, 0.5); dz = 0.12 -> phi_c = -0.10,
+            // while nearest triangle vertex is at dist ~ 0.486 > 0.22.
+            pos: [1.0 / 6.0, -1.0 / 6.0, 0.62],
+            ..Default::default()
+        };
+        let params = HydroContactParams {
+            hydro_modulus: 1.0e6,
+            d_ref: 0.05,
+            dissipation: 0.0,
+            friction: 0.0,
+            v_eps: 1e-3,
+            max_adapt: 0,
+        };
+        let pass = super::contact::eval_surface_against_sdf(
+            &big_box_mesh,
+            None,
+            &kin_box,
+            &small_sph,
+            &kin_sph,
+            0.05,
+            &params,
+        );
+        assert!(
+            pass.fn_sum > 10.0,
+            "small sphere poking interior of coarse triangle must not be dropped (fn={})",
+            pass.fn_sum
+        );
+
+        let tiny_sph = HydroSdf::Sphere { r: 0.05 };
+        let ev_plate = eval_hydroelastic_pair(
+            &plate_sdf,
+            Some(&plate_mesh),
+            &BodyKin::default(),
+            &tiny_sph,
+            None,
+            &BodyKin {
+                pos: [0.0, 0.0, 0.049],
+                ..Default::default()
+            },
+            &HydroContactParams::default(),
+            16,
+        );
+        assert!(ev_plate.fn_sum > 1.0, "expected active contact on thin plate");
     }
 }

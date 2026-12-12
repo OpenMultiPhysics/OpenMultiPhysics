@@ -43,6 +43,7 @@ use crate::assemble::{euler_quat, qmul, qrot, quat_euler};
 use crate::geom::convert::{box3d, cylinder, sphere};
 use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, ParamNum, v3_num};
 use crate::model::{FnSpec, Project, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::path::Path;
@@ -189,11 +190,11 @@ pub struct UsdStage {
 // --------------------------------------------------------------------------- Tokenizer
 
 #[derive(Clone, Debug, PartialEq)]
-enum TokKind {
-    Ident(String),
-    Str(String),
-    Asset(String),
-    Path(String),
+enum TokKind<'a> {
+    Ident(&'a str),
+    Str(Cow<'a, str>),
+    Asset(&'a str),
+    Path(&'a str),
     Num(f64),
     LParen,
     RParen,
@@ -208,17 +209,17 @@ enum TokKind {
 }
 
 #[derive(Clone, Debug)]
-struct Token {
-    kind: TokKind,
+struct Token<'a> {
+    kind: TokKind<'a>,
     line: usize,
 }
 
-fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+fn tokenize<'a>(src: &'a str) -> Result<Vec<Token<'a>>, String> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(len / 6 + 16);
 
     while i < len {
         let b = bytes[i];
@@ -294,7 +295,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 if i >= len {
                     return Err(format!("line {tok_line}: unterminated path literal '<...'"));
                 }
-                let p = src[start..i].trim().to_string();
+                let p = src[start..i].trim();
                 i += 1;
                 out.push(Token { kind: TokKind::Path(p), line: tok_line });
             }
@@ -312,7 +313,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     if i + 2 >= len {
                         return Err(format!("line {tok_line}: unterminated triple asset path '@@@'"));
                     }
-                    let a = src[start..i].to_string();
+                    let a = &src[start..i];
                     i += 3;
                     out.push(Token { kind: TokKind::Asset(a), line: tok_line });
                 } else {
@@ -325,7 +326,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     if i >= len {
                         return Err(format!("line {tok_line}: unterminated asset path '@'"));
                     }
-                    let a = src[start..i].to_string();
+                    let a = &src[start..i];
                     i += 1;
                     out.push(Token { kind: TokKind::Asset(a), line: tok_line });
                 }
@@ -334,20 +335,25 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 let q = b;
                 let triple = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
                 i += if triple { 3 } else { 1 };
-                let mut s = String::new();
+                let content_start = i;
+                let mut owned: Option<String> = None;
                 let mut closed = false;
+                let mut content_end = i;
                 while i < len {
                     if triple && i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                        content_end = i;
                         i += 3;
                         closed = true;
                         break;
                     }
                     if !triple && bytes[i] == q {
+                        content_end = i;
                         i += 1;
                         closed = true;
                         break;
                     }
                     if bytes[i] == b'\\' && i + 1 < len {
+                        let s = owned.get_or_insert_with(|| src[content_start..i].to_string());
                         i += 1;
                         match bytes[i] {
                             b'n' => s.push('\n'),
@@ -359,19 +365,30 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                             other => s.push(other as char),
                         }
                         i += 1;
-                    } else {
-                        let ch = src[i..].chars().next().unwrap();
-                        if ch == '\n' {
+                    } else if bytes[i] < 0x80 {
+                        if bytes[i] == b'\n' {
                             line += 1;
                         }
-                        s.push(ch);
+                        if let Some(s) = owned.as_mut() {
+                            s.push(bytes[i] as char);
+                        }
+                        i += 1;
+                    } else {
+                        let ch = src[i..].chars().next().unwrap();
+                        if let Some(s) = owned.as_mut() {
+                            s.push(ch);
+                        }
                         i += ch.len_utf8();
                     }
                 }
                 if !closed {
                     return Err(format!("line {tok_line}: unterminated string literal"));
                 }
-                out.push(Token { kind: TokKind::Str(s), line: tok_line });
+                let cow = match owned {
+                    Some(s) => Cow::Owned(s),
+                    None => Cow::Borrowed(&src[content_start..content_end]),
+                };
+                out.push(Token { kind: TokKind::Str(cow), line: tok_line });
             }
             // Signed or unsigned number, or `-inf` / `+inf`
             b'0'..=b'9'
@@ -439,7 +456,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         break;
                     }
                 }
-                out.push(Token { kind: TokKind::Ident(src[start..i].to_string()), line: tok_line });
+                out.push(Token { kind: TokKind::Ident(&src[start..i]), line: tok_line });
             }
             _ => {
                 return Err(format!("line {tok_line}: unexpected character '{}'", b as char));
@@ -478,25 +495,39 @@ fn is_number_start(bytes: &[u8], i: usize) -> bool {
 
 // --------------------------------------------------------------------------- Recursive-descent Parser
 
-struct Parser {
-    toks: Vec<Token>,
+fn take_cow(cow: &mut Cow<'_, str>) -> String {
+    match cow {
+        Cow::Borrowed(s) => (*s).to_string(),
+        Cow::Owned(s) => std::mem::take(s),
+    }
+}
+
+struct Parser<'a> {
+    toks: Vec<Token<'a>>,
     pos: usize,
 }
 
-impl Parser {
-    fn new(toks: Vec<Token>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(toks: Vec<Token<'a>>) -> Self {
         Self { toks, pos: 0 }
     }
 
-    fn peek(&self) -> Option<&Token> {
+    fn peek(&self) -> Option<&Token<'a>> {
         self.toks.get(self.pos)
     }
 
-    fn peek_n(&self, n: usize) -> Option<&Token> {
+    fn peek_n(&self, n: usize) -> Option<&Token<'a>> {
         self.toks.get(self.pos + n)
     }
 
-    fn next(&mut self) -> Option<&Token> {
+    fn peek_ident(&self) -> Option<&'a str> {
+        match self.peek() {
+            Some(Token { kind: TokKind::Ident(s), .. }) => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<&Token<'a>> {
         let t = self.toks.get(self.pos);
         if t.is_some() {
             self.pos += 1;
@@ -504,11 +535,49 @@ impl Parser {
         t
     }
 
+    fn next_ident(&mut self) -> Option<&'a str> {
+        if let Some(Token { kind: TokKind::Ident(s), .. }) = self.toks.get(self.pos) {
+            let out = *s;
+            self.pos += 1;
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn eat_str(&mut self) -> Option<String> {
+        if matches!(self.toks.get(self.pos), Some(Token { kind: TokKind::Str(_), .. })) {
+            let pos = self.pos;
+            self.pos += 1;
+            if let TokKind::Str(cow) = &mut self.toks[pos].kind {
+                return Some(take_cow(cow));
+            }
+        }
+        None
+    }
+
+    fn next_ident_or_str(&mut self) -> Option<String> {
+        let pos = self.pos;
+        match self.toks.get_mut(pos).map(|t| &mut t.kind) {
+            Some(TokKind::Ident(s)) => {
+                let out = (*s).to_string();
+                self.pos += 1;
+                Some(out)
+            }
+            Some(TokKind::Str(cow)) => {
+                let out = take_cow(cow);
+                self.pos += 1;
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     fn line(&self) -> usize {
         self.peek().or_else(|| self.toks.last()).map_or(1, |t| t.line)
     }
 
-    fn eat(&mut self, kind: &TokKind) -> bool {
+    fn eat(&mut self, kind: &TokKind<'_>) -> bool {
         if self.peek().is_some_and(|t| &t.kind == kind) {
             self.pos += 1;
             true
@@ -517,7 +586,7 @@ impl Parser {
         }
     }
 
-    fn expect(&mut self, kind: &TokKind, desc: &str) -> Result<(), String> {
+    fn expect(&mut self, kind: &TokKind<'_>, desc: &str) -> Result<(), String> {
         if self.eat(kind) {
             Ok(())
         } else {
@@ -527,6 +596,20 @@ impl Parser {
 
     fn skip_semis(&mut self) {
         while self.eat(&TokKind::Semi) {}
+    }
+
+    /// Skips tokens inside an already-opened `{` until its matching `}` is consumed.
+    fn skip_braced_remainder(&mut self, start_line: usize, what: &str) -> Result<(), String> {
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.next() {
+                Some(Token { kind: TokKind::LBrace, .. }) => depth += 1,
+                Some(Token { kind: TokKind::RBrace, .. }) => depth -= 1,
+                None => return Err(format!("line {start_line}: unclosed '{{' in {what}")),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn parse_stage(&mut self) -> Result<UsdStage, String> {
@@ -575,24 +658,22 @@ impl Parser {
                 return Err(format!("line {}: unclosed metadata '('", self.line()));
             }
             // Bare doc string inside metadata block (allowed by OpenUSD)
-            if let Some(Token { kind: TokKind::Str(s), .. }) = self.peek().cloned() {
-                self.pos += 1;
+            if let Some(s) = self.eat_str() {
                 map.insert("doc".into(), UsdValue::Str(s));
                 self.eat(&TokKind::Comma);
                 self.skip_semis();
                 continue;
             }
             // Optional list-op qualifier (`prepend`, `append`, `add`, `delete`, `explicit`)
-            if let Some(Token { kind: TokKind::Ident(id), .. }) = self.peek()
-                && matches!(id.as_str(), "prepend" | "append" | "add" | "delete" | "explicit")
+            if let Some(id) = self.peek_ident()
+                && matches!(id, "prepend" | "append" | "add" | "delete" | "explicit")
                 && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
             {
                 self.pos += 1;
             }
-            let key = match self.next().cloned() {
-                Some(Token { kind: TokKind::Ident(k), .. }) | Some(Token { kind: TokKind::Str(k), .. }) => k,
-                other => return Err(format!("line {}: expected metadata key, found {:?}", self.line(), other.map(|t| t.kind))),
-            };
+            let key = self.next_ident_or_str().ok_or_else(|| {
+                format!("line {}: expected metadata key, found {:?}", self.line(), self.peek().map(|t| &t.kind))
+            })?;
             self.expect(&TokKind::Eq, "'=' in metadata")?;
             let val = self.parse_value()?;
             // Merge list-op `apiSchemas` if specified more than once
@@ -611,24 +692,29 @@ impl Parser {
     }
 
     fn parse_prim(&mut self, parent_path: &str) -> Result<UsdPrim, String> {
-        let specifier = match self.next().cloned() {
-            Some(Token { kind: TokKind::Ident(s), .. }) if matches!(s.as_str(), "def" | "over" | "class") => s,
-            other => return Err(format!("line {}: expected 'def', 'over', or 'class', found {:?}", self.line(), other.map(|t| t.kind))),
+        let specifier = match self.next_ident() {
+            Some(s) if matches!(s, "def" | "over" | "class") => s.to_string(),
+            other => {
+                return Err(format!(
+                    "line {}: expected 'def', 'over', or 'class', found {:?}",
+                    self.line(),
+                    other.map(TokKind::Ident).or_else(|| self.peek().map(|t| t.kind.clone()))
+                ));
+            }
         };
-        let (type_name, name) = match self.peek().cloned() {
-            Some(Token { kind: TokKind::Str(n), .. }) => {
-                self.pos += 1;
-                (String::new(), n)
-            }
-            Some(Token { kind: TokKind::Ident(ty), .. }) => {
-                self.pos += 1;
-                let n = match self.next().cloned() {
-                    Some(Token { kind: TokKind::Str(s), .. }) => s,
-                    other => return Err(format!("line {}: expected prim name string after '{ty}', found {:?}", self.line(), other.map(|t| t.kind))),
-                };
-                (ty, n)
-            }
-            other => return Err(format!("line {}: expected prim type or name, found {:?}", self.line(), other.map(|t| t.kind))),
+        let (type_name, name) = if let Some(n) = self.eat_str() {
+            (String::new(), n)
+        } else if let Some(ty) = self.next_ident() {
+            let n = self.eat_str().ok_or_else(|| {
+                format!(
+                    "line {}: expected prim name string after '{ty}', found {:?}",
+                    self.line(),
+                    self.peek().map(|t| &t.kind)
+                )
+            })?;
+            (ty.to_string(), n)
+        } else {
+            return Err(format!("line {}: expected prim type or name, found {:?}", self.line(), self.peek().map(|t| &t.kind)));
         };
         let metadata = if self.peek().is_some_and(|t| t.kind == TokKind::LParen) {
             self.parse_metadata_block()?
@@ -650,23 +736,19 @@ impl Parser {
                 return Err(format!("line {}: unclosed prim '{path}'", self.line()));
             }
             // Child prim?
-            if let Some(Token { kind: TokKind::Ident(id), .. }) = self.peek()
-                && matches!(id.as_str(), "def" | "over" | "class")
+            if let Some(id) = self.peek_ident()
+                && matches!(id, "def" | "over" | "class")
             {
                 children.push(self.parse_prim(&path)?);
                 continue;
             }
             // `variantSet "name" = { ... }`
-            if let Some(Token { kind: TokKind::Ident(id), .. }) = self.peek()
-                && id == "variantSet"
-            {
+            if self.peek_ident() == Some("variantSet") {
                 self.skip_variant_set()?;
                 continue;
             }
             // `reorder properties = [...]` / `reorder nameChildren = [...]`
-            if let Some(Token { kind: TokKind::Ident(id), .. }) = self.peek()
-                && id == "reorder"
-            {
+            if self.peek_ident() == Some("reorder") {
                 self.pos += 1;
                 if self.peek().is_some() {
                     self.pos += 1; // target ident
@@ -684,64 +766,54 @@ impl Parser {
     }
 
     fn skip_variant_set(&mut self) -> Result<(), String> {
+        let start_line = self.line();
         self.pos += 1; // variantSet
         let _ = self.next(); // "name"
         self.eat(&TokKind::Eq);
         self.expect(&TokKind::LBrace, "'{' for variantSet")?;
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next() {
-                Some(Token { kind: TokKind::LBrace, .. }) => depth += 1,
-                Some(Token { kind: TokKind::RBrace, .. }) => depth -= 1,
-                None => return Err(format!("line {}: unclosed variantSet", self.line())),
-                _ => {}
-            }
-        }
-        Ok(())
+        self.skip_braced_remainder(start_line, "variantSet")
     }
 
     fn parse_property(&mut self, attrs: &mut BTreeMap<String, UsdAttr>) -> Result<(), String> {
         // Skip optional qualifiers: prepend/append/add/delete/explicit, custom, uniform/varying
-        while let Some(Token { kind: TokKind::Ident(id), .. }) = self.peek() {
-            if matches!(id.as_str(), "prepend" | "append" | "add" | "delete" | "explicit" | "custom" | "uniform" | "varying") {
+        while let Some(id) = self.peek_ident() {
+            if matches!(id, "prepend" | "append" | "add" | "delete" | "explicit" | "custom" | "uniform" | "varying") {
                 self.pos += 1;
             } else {
                 break;
             }
         }
-        let first = match self.next().cloned() {
-            Some(Token { kind: TokKind::Ident(s), .. }) => s,
-            other => return Err(format!("line {}: expected property type or 'rel', found {:?}", self.line(), other.map(|t| t.kind))),
-        };
+        let first = self.next_ident().ok_or_else(|| {
+            format!("line {}: expected property type or 'rel', found {:?}", self.line(), self.peek().map(|t| &t.kind))
+        })?;
         let (is_rel, type_name) = if first == "rel" {
             (true, "rel".to_string())
+        } else if self.peek().is_some_and(|t| t.kind == TokKind::LBracket)
+            && self.peek_n(1).is_some_and(|t| t.kind == TokKind::RBracket)
+        {
+            self.pos += 2;
+            (false, format!("{first}[]"))
         } else {
-            let mut ty = first;
-            if self.peek().is_some_and(|t| t.kind == TokKind::LBracket)
-                && self.peek_n(1).is_some_and(|t| t.kind == TokKind::RBracket)
-            {
-                self.pos += 2;
-                ty.push_str("[]");
-            }
-            (false, ty)
+            (false, first.to_string())
         };
 
-        let raw_name = match self.next().cloned() {
-            Some(Token { kind: TokKind::Ident(s), .. }) => s,
-            other => return Err(format!("line {}: expected property name after '{type_name}', found {:?}", self.line(), other.map(|t| t.kind))),
-        };
+        let raw_name = self.next_ident().ok_or_else(|| {
+            format!("line {}: expected property name after '{type_name}', found {:?}", self.line(), self.peek().map(|t| &t.kind))
+        })?;
         // Strip `.timeSamples` or `.connect` suffix so attribute lookup uses base property name
-        let (name, is_time_samples, is_connect) = if let Some(base) = raw_name.strip_suffix(".timeSamples") {
-            (base.to_string(), true, false)
+        let (name_slice, is_time_samples, is_connect) = if let Some(base) = raw_name.strip_suffix(".timeSamples") {
+            (base, true, false)
         } else if let Some(base) = raw_name.strip_suffix(".connect") {
-            (base.to_string(), false, true)
+            (base, false, true)
         } else {
             (raw_name, false, false)
         };
+        let name = name_slice.to_string();
 
         let value = if self.eat(&TokKind::Eq) {
             if is_time_samples {
-                Some(self.parse_time_samples()?)
+                let keep_first = attrs.get(name_slice).is_none_or(|e| e.value.is_none());
+                Some(self.parse_time_samples(keep_first)?)
             } else {
                 Some(self.parse_value()?)
             }
@@ -776,84 +848,90 @@ impl Parser {
         Ok(())
     }
 
-    /// Parses `{ time: value, ... }` and returns the earliest sample value.
-    fn parse_time_samples(&mut self) -> Result<UsdValue, String> {
+    /// Parses `{ time: value, ... }`, keeping only the earliest sample value (when `keep_first` is true)
+    /// and skipping frames 1..N via token-level brace balancing without allocating `UsdValue` ASTs.
+    fn parse_time_samples(&mut self, keep_first: bool) -> Result<UsdValue, String> {
+        let start_line = self.line();
         self.expect(&TokKind::LBrace, "'{' for timeSamples")?;
-        let mut first: Option<UsdValue> = None;
-        while !self.eat(&TokKind::RBrace) {
-            self.skip_semis();
-            if self.eat(&TokKind::RBrace) {
-                break;
-            }
-            // Key is a numeric time code (or `default`)
-            let _k = self.next();
-            self.expect(&TokKind::Colon, "':' in timeSamples")?;
-            let v = self.parse_value()?;
-            if first.is_none() {
-                first = Some(v);
-            }
-            self.eat(&TokKind::Comma);
-            self.skip_semis();
+        if !keep_first {
+            self.skip_braced_remainder(start_line, "timeSamples")?;
+            return Ok(UsdValue::NoneVal);
         }
-        Ok(first.unwrap_or(UsdValue::NoneVal))
+        self.skip_semis();
+        if self.eat(&TokKind::RBrace) {
+            return Ok(UsdValue::NoneVal);
+        }
+        // Parse frame 0 only: key is a numeric time code (or `default`)
+        let _k = self.next();
+        self.expect(&TokKind::Colon, "':' in timeSamples")?;
+        let first = self.parse_value()?;
+        // Skip remaining frames 1..N in O(tokens) with zero AST allocation
+        self.skip_braced_remainder(start_line, "timeSamples")?;
+        Ok(first)
     }
 
     fn parse_value(&mut self) -> Result<UsdValue, String> {
-        let tok = self.peek().cloned().ok_or_else(|| format!("line {}: unexpected end of file expecting value", self.line()))?;
-        match tok.kind {
-            TokKind::Num(v) => {
+        let pos = self.pos;
+        if pos >= self.toks.len() {
+            return Err(format!("line {}: unexpected end of file expecting value", self.line()));
+        }
+        let line = self.toks[pos].line;
+        enum Step {
+            Val(UsdValue),
+            LParen,
+            LBracket,
+            LBrace,
+            Unexpected,
+        }
+        let step = match &mut self.toks[pos].kind {
+            TokKind::Num(v) => Step::Val(UsdValue::Num(*v)),
+            TokKind::Str(cow) => Step::Val(UsdValue::Str(take_cow(cow))),
+            TokKind::Asset(a) => Step::Val(UsdValue::Asset((*a).to_string())),
+            TokKind::Path(p) => Step::Val(UsdValue::Path((*p).to_string())),
+            TokKind::Ident(id) => Step::Val(match *id {
+                "true" => UsdValue::Bool(true),
+                "false" => UsdValue::Bool(false),
+                "inf" => UsdValue::Num(f64::INFINITY),
+                "nan" => UsdValue::Num(f64::NAN),
+                "None" => UsdValue::NoneVal,
+                other => UsdValue::Str(other.to_string()),
+            }),
+            TokKind::LParen => Step::LParen,
+            TokKind::LBracket => Step::LBracket,
+            TokKind::LBrace => Step::LBrace,
+            _ => Step::Unexpected,
+        };
+        match step {
+            Step::Val(v) => {
                 self.pos += 1;
-                Ok(UsdValue::Num(v))
+                Ok(v)
             }
-            TokKind::Str(s) => {
-                self.pos += 1;
-                Ok(UsdValue::Str(s))
-            }
-            TokKind::Asset(a) => {
-                self.pos += 1;
-                Ok(UsdValue::Asset(a))
-            }
-            TokKind::Path(p) => {
-                self.pos += 1;
-                Ok(UsdValue::Path(p))
-            }
-            TokKind::Ident(id) => {
-                self.pos += 1;
-                match id.as_str() {
-                    "true" => Ok(UsdValue::Bool(true)),
-                    "false" => Ok(UsdValue::Bool(false)),
-                    "inf" => Ok(UsdValue::Num(f64::INFINITY)),
-                    "nan" => Ok(UsdValue::Num(f64::NAN)),
-                    "None" => Ok(UsdValue::NoneVal),
-                    _ => Ok(UsdValue::Str(id)),
-                }
-            }
-            TokKind::LParen => {
+            Step::LParen => {
                 self.pos += 1;
                 let mut elems = Vec::new();
                 while !self.eat(&TokKind::RParen) {
                     if self.peek().is_none() {
-                        return Err(format!("line {}: unclosed '(' tuple", tok.line));
+                        return Err(format!("line {line}: unclosed '(' tuple"));
                     }
                     elems.push(self.parse_value()?);
                     self.eat(&TokKind::Comma);
                 }
                 Ok(UsdValue::Tuple(elems))
             }
-            TokKind::LBracket => {
+            Step::LBracket => {
                 self.pos += 1;
                 let mut elems = Vec::new();
                 while !self.eat(&TokKind::RBracket) {
                     if self.peek().is_none() {
-                        return Err(format!("line {}: unclosed '[' array", tok.line));
+                        return Err(format!("line {line}: unclosed '[' array"));
                     }
                     elems.push(self.parse_value()?);
                     self.eat(&TokKind::Comma);
                 }
                 Ok(UsdValue::Array(elems))
             }
-            TokKind::LBrace => self.parse_dict(),
-            other => Err(format!("line {}: unexpected token {:?} where value was expected", tok.line, other)),
+            Step::LBrace => self.parse_dict(),
+            Step::Unexpected => Err(format!("line {line}: unexpected token {:?} where value was expected", self.toks[pos].kind)),
         }
     }
 
@@ -874,28 +952,27 @@ impl Parser {
             //   `type key = value`  (e.g. `string omp:kind = "floor"`, `double[] frameTimes = [...]`)
             //   `key = value`       (e.g. `dictionary custom = { ... }`)
             //   `"key": value`
-            let first = self.next().cloned().ok_or_else(|| format!("line {start_line}: unexpected EOF in dict"))?;
-            let key = match first.kind {
-                TokKind::Str(s) => s,
-                TokKind::Ident(id) => {
-                    // Check for optional `[]` on type name (`double[] frameTimes = ...`)
-                    if self.peek().is_some_and(|t| t.kind == TokKind::LBracket)
-                        && self.peek_n(1).is_some_and(|t| t.kind == TokKind::RBracket)
-                    {
-                        self.pos += 2;
-                    }
-                    // If next token is an identifier or string (not `=` or `:`), `id` was a type prefix
-                    if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Ident(_)) | Some(TokKind::Str(_))) {
-                        match self.next().cloned() {
-                            Some(Token { kind: TokKind::Ident(k), .. }) | Some(Token { kind: TokKind::Str(k), .. }) => k,
-                            _ => unreachable!(),
-                        }
-                    } else {
-                        id
-                    }
+            let key = if let Some(s) = self.eat_str() {
+                s
+            } else if let Some(id) = self.next_ident() {
+                // Check for optional `[]` on type name (`double[] frameTimes = ...`)
+                if self.peek().is_some_and(|t| t.kind == TokKind::LBracket)
+                    && self.peek_n(1).is_some_and(|t| t.kind == TokKind::RBracket)
+                {
+                    self.pos += 2;
                 }
-                TokKind::Num(n) => format!("{n}"),
-                other => return Err(format!("line {}: unexpected token {:?} in dictionary", first.line, other)),
+                // If next token is an identifier or string (not `=` or `:`), `id` was a type prefix
+                if let Some(k) = self.next_ident_or_str() {
+                    k
+                } else {
+                    id.to_string()
+                }
+            } else if let Some(Token { kind: TokKind::Num(n), .. }) = self.peek() {
+                let n = *n;
+                self.pos += 1;
+                format!("{n}")
+            } else {
+                return Err(format!("line {}: unexpected token {:?} in dictionary", self.line(), self.peek().map(|t| &t.kind)));
             };
             if !self.eat(&TokKind::Eq) && !self.eat(&TokKind::Colon) {
                 return Err(format!("line {}: expected '=' or ':' after dictionary key '{key}'", self.line()));
@@ -1019,6 +1096,78 @@ fn mat4_rot(q: [f64; 4]) -> [[f64; 4]; 4] {
     ]
 }
 
+/// General 4x4 matrix inverse via Gauss-Jordan elimination with partial pivoting (`None` if singular).
+fn mat4_inv(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a = [[0.0f64; 8]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            a[i][j] = m[i][j];
+        }
+        a[i][4 + i] = 1.0;
+    }
+    for col in 0..4 {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for row in (col + 1)..4 {
+            let v = a[row][col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = row;
+            }
+        }
+        if !(max_v > 1e-15 && max_v.is_finite()) {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for j in col..8 {
+            a[col][j] /= diag;
+        }
+        for row in 0..4 {
+            if row != col {
+                let f = a[row][col];
+                if f != 0.0 {
+                    for j in col..8 {
+                        a[row][j] -= f * a[col][j];
+                    }
+                }
+            }
+        }
+    }
+    let mut inv = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            inv[i][j] = a[i][4 + j];
+        }
+    }
+    Some(inv)
+}
+
+/// Evaluates an OpenUSD `rotateABC` Euler xformOp into a unit quaternion.
+/// Per OpenUSD `UsdGeomXformOp`, the input vector is always `(angleX, angleY, angleZ)` [deg],
+/// applied in axis order `A`, then `B`, then `C` (column-vector product `R_C * R_B * R_A`).
+fn euler_order_quat(deg: [f64; 3], kind: &str) -> [f64; 4] {
+    let half = |a: f64| (a.to_radians() * 0.5).sin_cos();
+    let (sx, cx) = half(deg[0]);
+    let (sy, cy) = half(deg[1]);
+    let (sz, cz) = half(deg[2]);
+    let qx = [cx, sx, 0.0, 0.0];
+    let qy = [cy, 0.0, sy, 0.0];
+    let qz = [cz, 0.0, 0.0, sz];
+    let q = match kind {
+        "rotateXYZ" => qmul(qz, qmul(qy, qx)),
+        "rotateXZY" => qmul(qy, qmul(qz, qx)),
+        "rotateYXZ" => qmul(qz, qmul(qx, qy)),
+        "rotateYZX" => qmul(qx, qmul(qz, qy)),
+        "rotateZXY" => qmul(qy, qmul(qx, qz)),
+        "rotateZYX" => qmul(qx, qmul(qy, qz)),
+        _ => euler_quat(deg),
+    };
+    qnorm(q)
+}
+
 fn decompose_mat4(m: [[f64; 4]; 4]) -> ([f64; 3], [f64; 4], [f64; 3]) {
     let pos = [m[0][3], m[1][3], m[2][3]];
     let c0 = [m[0][0], m[1][0], m[2][0]];
@@ -1061,9 +1210,9 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
             }
             mat4_rot(q)
         }
-        "rotateXYZ" => {
+        "rotateXYZ" | "rotateXZY" | "rotateYXZ" | "rotateYZX" | "rotateZXY" | "rotateZYX" => {
             let d = val.as_vec3().unwrap_or([0.0; 3]);
-            let mut q = euler_quat(d);
+            let mut q = euler_order_quat(d, kind);
             if invert {
                 q = [q[0], -q[1], -q[2], -q[3]];
             }
@@ -1102,7 +1251,11 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
                         cm[i][j] = rm[j][i];
                     }
                 }
-                cm
+                if invert {
+                    mat4_inv(cm).unwrap_or_else(mat4_id)
+                } else {
+                    cm
+                }
             } else {
                 mat4_id()
             }
@@ -1111,15 +1264,30 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
     }
 }
 
-/// Computes local-to-parent column-vector 4x4 matrix of `prim` following `xformOpOrder`.
-fn local_xform_mat(prim: &UsdPrim) -> [[f64; 4]; 4] {
+/// Computes `(local_mat, reset_xform_stack)` of `prim` following `xformOpOrder`.
+/// When `reset_xform_stack` is `true` (`!resetXformStack!`), ancestor transforms must be skipped.
+fn local_xform_mat(prim: &UsdPrim) -> ([[f64; 4]; 4], bool) {
     let order = prim
         .attr_val("xformOpOrder")
         .map(UsdValue::as_str_array)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| {
             let mut def = Vec::new();
-            for cand in ["xformOp:transform", "xformOp:translate", "xformOp:orient", "xformOp:rotateXYZ", "xformOp:rotateZ", "xformOp:rotateY", "xformOp:rotateX", "xformOp:scale"] {
+            for cand in [
+                "xformOp:transform",
+                "xformOp:translate",
+                "xformOp:orient",
+                "xformOp:rotateXYZ",
+                "xformOp:rotateXZY",
+                "xformOp:rotateYXZ",
+                "xformOp:rotateYZX",
+                "xformOp:rotateZXY",
+                "xformOp:rotateZYX",
+                "xformOp:rotateZ",
+                "xformOp:rotateY",
+                "xformOp:rotateX",
+                "xformOp:scale",
+            ] {
                 if prim.attrs.contains_key(cand) {
                     def.push(cand.to_string());
                 }
@@ -1127,14 +1295,16 @@ fn local_xform_mat(prim: &UsdPrim) -> [[f64; 4]; 4] {
             def
         });
     let mut m = mat4_id();
+    let mut reset_stack = false;
     for op in &order {
         if op == "!resetXformStack!" {
+            reset_stack = true;
             m = mat4_id();
             continue;
         }
         m = mat4_mul(m, eval_xform_op(prim, op));
     }
-    m
+    (m, reset_stack)
 }
 
 /// Reconstructs body-frame inertia `([Ixx, Iyy, Izz], [Ixy, Ixz, Iyz])` from `diagonalInertia` and `principalAxes`.
@@ -1386,7 +1556,8 @@ fn find_body_collider<'a>(
         if c.has_api("PhysicsRigidBodyAPI") {
             continue;
         }
-        let cm = mat4_mul(rel_mat, local_xform_mat(c));
+        let (cl, _) = local_xform_mat(c);
+        let cm = mat4_mul(rel_mat, cl);
         if let Some(found) = find_body_collider(c, cm, false) {
             return Some(found);
         }
@@ -1399,7 +1570,8 @@ fn find_body_collider<'a>(
         if c.has_api("PhysicsRigidBodyAPI") {
             continue;
         }
-        let cm = mat4_mul(rel_mat, local_xform_mat(c));
+        let (cl, _) = local_xform_mat(c);
+        let cm = mat4_mul(rel_mat, cl);
         if is_geom_shape(&c.type_name) {
             return Some((c, cm));
         }
@@ -1421,7 +1593,8 @@ struct ImportCtx<'a> {
 
 impl<'a> ImportCtx<'a> {
     fn walk_scene_and_bodies(&mut self, prim: &UsdPrim, parent_mat: [[f64; 4]; 4], inside_rigid_body: bool) {
-        let world_mat = mat4_mul(parent_mat, local_xform_mat(prim));
+        let (local_mat, reset_stack) = local_xform_mat(prim);
+        let world_mat = if reset_stack { local_mat } else { mat4_mul(parent_mat, local_mat) };
 
         // PhysicsScene -> gravity
         if prim.type_name == "PhysicsScene" {
@@ -1529,6 +1702,7 @@ impl<'a> ImportCtx<'a> {
 
         // Bind extracted collider geometry (replacing the default asset created by `proj.add`)
         let old_gid = self.proj.comp(cid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+        let mut bound_asset_id: Option<u32> = None;
         let has_geom = if let Some(col) = collider {
             self.proj.set(cid, "collide", Value::Bool(col.collide));
             self.proj.set(cid, "friction", Value::Num(col.friction));
@@ -1538,6 +1712,7 @@ impl<'a> ImportCtx<'a> {
             if let Some(old) = old_gid {
                 self.proj.geometries.retain(|g| g.id != old);
             }
+            bound_asset_id = Some(aid);
             true
         } else {
             if let Some(c) = self.proj.comp_mut(cid) {
@@ -1563,11 +1738,33 @@ impl<'a> ImportCtx<'a> {
             .and_then(UsdValue::as_vec3)
             .filter(|i| i[0] > 0.0 && i[1] > 0.0 && i[2] > 0.0)
             .map(|i| v3_scale(i, ms * s * s));
-        let com_attr = prim.attr_val("physics:centerOfMass").and_then(UsdValue::as_vec3).map(|c| v3_scale(c, s));
+        // `physics:centerOfMass` is authored in the prim's local space (scaled by body_scale * metersPerUnit).
+        let com_attr = prim.attr_val("physics:centerOfMass").and_then(UsdValue::as_vec3).map(|c| {
+            [c[0] * body_scale[0] * s, c[1] * body_scale[1] * s, c[2] * body_scale[2] * s]
+        });
         let prin_q = prim.attr_val("physics:principalAxes").and_then(UsdValue::as_quat).map(qnorm).unwrap_or([1.0, 0.0, 0.0, 0.0]);
 
+        // Helper to compute unit-density (volume, diag_I, xy_I) from the bound collider asset when an explicit
+        // `centerOfMass` is authored without `diagonalInertia`, so `com` is preserved across all mass modes.
+        let unit_props_from_geom = |proj: &Project| -> Option<(f64, [f64; 3], [f64; 3])> {
+            let aid = bound_asset_id?;
+            let asset = proj.geometry(aid)?;
+            let env = crate::geom::eval::case_env(&proj.cases, 0);
+            let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&proj.geometries)).ok()?;
+            let mp = crate::geom::sync::derive_mass_props(&outcome.preview, 1.0)?;
+            if mp.volume > 1e-15 {
+                Some((
+                    mp.volume,
+                    [mp.inertia[0].max(1e-12), mp.inertia[1].max(1e-12), mp.inertia[2].max(1e-12)],
+                    [mp.inertia[3], mp.inertia[4], mp.inertia[5]],
+                ))
+            } else {
+                None
+            }
+        };
+
         match (mass_attr, diag_attr, com_attr, density_attr) {
-            (Some(m), Some(diag), Some(com), _) if v3_norm(com) > 1e-12 => {
+            (Some(m), Some(diag), Some(com), _) => {
                 let (i_diag, i_xy) = compose_inertia(diag, prin_q);
                 self.proj.set(cid, "mass_mode", Value::Choice("Given mass, COM and inertia".into()));
                 self.proj.set(cid, "mass", Value::Num(m));
@@ -1575,22 +1772,62 @@ impl<'a> ImportCtx<'a> {
                 self.proj.set(cid, "inertia", Value::Vec3(i_diag));
                 self.proj.set(cid, "inertia_xy", Value::Vec3(i_xy));
             }
-            (Some(m), Some(diag), _, _) => {
+            (Some(m), Some(diag), None, _) => {
                 let (i_diag, i_xy) = compose_inertia(diag, prin_q);
                 self.proj.set(cid, "mass_mode", Value::Choice("Given mass and inertia".into()));
                 self.proj.set(cid, "mass", Value::Num(m));
                 self.proj.set(cid, "inertia", Value::Vec3(i_diag));
                 self.proj.set(cid, "inertia_xy", Value::Vec3(i_xy));
             }
-            (Some(m), None, _, _) if has_geom => {
+            (Some(m), None, Some(com), _) => {
+                let (i_diag, i_xy) = if let Some((vol, iu_d, iu_xy)) = unit_props_from_geom(self.proj) {
+                    let sc = m / vol;
+                    (v3_scale(iu_d, sc), v3_scale(iu_xy, sc))
+                } else {
+                    let i_def = (1e-3 * m).max(1e-6);
+                    ([i_def, i_def, i_def], [0.0; 3])
+                };
+                self.proj.set(cid, "mass_mode", Value::Choice("Given mass, COM and inertia".into()));
+                self.proj.set(cid, "mass", Value::Num(m));
+                self.proj.set(cid, "com", Value::Vec3(com));
+                self.proj.set(cid, "inertia", Value::Vec3(i_diag));
+                self.proj.set(cid, "inertia_xy", Value::Vec3(i_xy));
+            }
+            (Some(m), None, None, _) if has_geom => {
                 self.proj.set(cid, "mass_mode", Value::Choice("Given mass (scaled inertia)".into()));
                 self.proj.set(cid, "mass", Value::Num(m));
             }
-            (Some(m), None, _, _) => {
+            (Some(m), None, None, _) => {
                 self.proj.set(cid, "mass_mode", Value::Choice("Point mass".into()));
                 self.proj.set(cid, "mass", Value::Num(m));
             }
-            (None, _, _, Some(rho)) if has_geom => {
+            (None, Some(diag), Some(com), rho_opt) => {
+                let m = match (rho_opt, unit_props_from_geom(self.proj)) {
+                    (Some(rho), Some((vol, _, _))) => (rho * vol).max(1e-6),
+                    (None, Some((vol, _, _))) => (1000.0 * vol).max(1e-6),
+                    _ => 1.0,
+                };
+                let (i_diag, i_xy) = compose_inertia(diag, prin_q);
+                self.proj.set(cid, "mass_mode", Value::Choice("Given mass, COM and inertia".into()));
+                self.proj.set(cid, "mass", Value::Num(m));
+                self.proj.set(cid, "com", Value::Vec3(com));
+                self.proj.set(cid, "inertia", Value::Vec3(i_diag));
+                self.proj.set(cid, "inertia_xy", Value::Vec3(i_xy));
+            }
+            (None, None, Some(com), rho_opt) => {
+                let rho = rho_opt.unwrap_or(1000.0);
+                let (m, i_diag, i_xy) = if let Some((vol, iu_d, iu_xy)) = unit_props_from_geom(self.proj) {
+                    ((rho * vol).max(1e-6), v3_scale(iu_d, rho), v3_scale(iu_xy, rho))
+                } else {
+                    (1.0, [1e-3, 1e-3, 1e-3], [0.0; 3])
+                };
+                self.proj.set(cid, "mass_mode", Value::Choice("Given mass, COM and inertia".into()));
+                self.proj.set(cid, "mass", Value::Num(m));
+                self.proj.set(cid, "com", Value::Vec3(com));
+                self.proj.set(cid, "inertia", Value::Vec3(i_diag));
+                self.proj.set(cid, "inertia_xy", Value::Vec3(i_xy));
+            }
+            (None, _, None, Some(rho)) if has_geom => {
                 self.proj.set(cid, "mass_mode", Value::Choice("From density".into()));
                 self.proj.set(cid, "density", Value::Num(rho));
             }
@@ -1672,9 +1909,13 @@ impl<'a> ImportCtx<'a> {
         let canvas_pos = [140.0 + (self.joint_count as f32) * 180.0, 280.0];
         self.joint_count += 1;
 
+        // Per OpenUSD UsdPhysics specification:
+        //   physics:body0 = parent / reference body -> OMP `B` / `stator` / `guide`
+        //   physics:body1 = child / moving body     -> OMP `A` / `rotor` / `slider`
         match prim.type_name.as_str() {
             "PhysicsRevoluteJoint" => {
                 if let Some((mode, setpoint)) = self.detect_drive(prim, "angular", true) {
+                    let lims = self.finite_limits(prim, true);
                     let cid = self.proj.add("motor_rot", canvas_pos);
                     self.proj.rename(cid, &prim.name);
                     self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
@@ -1683,11 +1924,31 @@ impl<'a> ImportCtx<'a> {
                     self.proj.set(cid, "axis", Value::Vec3(joint_axis));
                     self.proj.set(cid, "mode", Value::Choice(mode.into()));
                     self.proj.set(cid, "fn", Value::Func(FnSpec::Const { v: setpoint }));
-                    if let Some(b) = &b0 {
-                        self.proj.connect((cid, "rotor"), (b.comp_id, "frame"));
+                    if lims.is_some() {
+                        self.proj.set(cid, "guide", Value::Choice("Free".into()));
                     }
                     if let Some(b) = &b1 {
+                        self.proj.connect((cid, "rotor"), (b.comp_id, "frame"));
+                    }
+                    if let Some(b) = &b0 {
                         self.proj.connect((cid, "stator"), (b.comp_id, "frame"));
+                    }
+                    if let Some((lo, hi)) = lims {
+                        let lcid = self.proj.add("revolute", [canvas_pos[0], canvas_pos[1] + 95.0]);
+                        self.proj.rename(lcid, &format!("{}_Limits", prim.name));
+                        self.proj.set(lcid, "loc_mode", Value::Choice("Absolute".into()));
+                        self.proj.set(lcid, "pos", Value::Vec3(joint_pos));
+                        self.proj.set(lcid, "axis_mode", Value::Choice("Absolute".into()));
+                        self.proj.set(lcid, "axis", Value::Vec3(joint_axis));
+                        self.proj.set(lcid, "limits", Value::Bool(true));
+                        self.proj.set(lcid, "lim_min", Value::Num(lo));
+                        self.proj.set(lcid, "lim_max", Value::Num(hi));
+                        if let Some(b) = &b1 {
+                            self.proj.connect((lcid, "A"), (b.comp_id, "frame"));
+                        }
+                        if let Some(b) = &b0 {
+                            self.proj.connect((lcid, "B"), (b.comp_id, "frame"));
+                        }
                     }
                     return;
                 }
@@ -1698,15 +1959,16 @@ impl<'a> ImportCtx<'a> {
                 self.proj.set(cid, "axis_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "axis", Value::Vec3(joint_axis));
                 self.apply_limits(prim, cid, true);
-                if let Some(b) = &b0 {
+                if let Some(b) = &b1 {
                     self.proj.connect((cid, "A"), (b.comp_id, "frame"));
                 }
-                if let Some(b) = &b1 {
+                if let Some(b) = &b0 {
                     self.proj.connect((cid, "B"), (b.comp_id, "frame"));
                 }
             }
             "PhysicsPrismaticJoint" => {
                 if let Some((mode, setpoint)) = self.detect_drive(prim, "linear", false) {
+                    let lims = self.finite_limits(prim, false);
                     let cid = self.proj.add("motor_lin", canvas_pos);
                     self.proj.rename(cid, &prim.name);
                     self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
@@ -1715,11 +1977,31 @@ impl<'a> ImportCtx<'a> {
                     self.proj.set(cid, "axis", Value::Vec3(joint_axis));
                     self.proj.set(cid, "mode", Value::Choice(mode.into()));
                     self.proj.set(cid, "fn", Value::Func(FnSpec::Const { v: setpoint }));
-                    if let Some(b) = &b0 {
-                        self.proj.connect((cid, "slider"), (b.comp_id, "frame"));
+                    if lims.is_some() {
+                        self.proj.set(cid, "guide", Value::Choice("Free".into()));
                     }
                     if let Some(b) = &b1 {
+                        self.proj.connect((cid, "slider"), (b.comp_id, "frame"));
+                    }
+                    if let Some(b) = &b0 {
                         self.proj.connect((cid, "guide"), (b.comp_id, "frame"));
+                    }
+                    if let Some((lo, hi)) = lims {
+                        let lcid = self.proj.add("prismatic", [canvas_pos[0], canvas_pos[1] + 95.0]);
+                        self.proj.rename(lcid, &format!("{}_Limits", prim.name));
+                        self.proj.set(lcid, "loc_mode", Value::Choice("Absolute".into()));
+                        self.proj.set(lcid, "pos", Value::Vec3(joint_pos));
+                        self.proj.set(lcid, "axis_mode", Value::Choice("Absolute".into()));
+                        self.proj.set(lcid, "axis", Value::Vec3(joint_axis));
+                        self.proj.set(lcid, "limits", Value::Bool(true));
+                        self.proj.set(lcid, "lim_min", Value::Num(lo));
+                        self.proj.set(lcid, "lim_max", Value::Num(hi));
+                        if let Some(b) = &b1 {
+                            self.proj.connect((lcid, "A"), (b.comp_id, "frame"));
+                        }
+                        if let Some(b) = &b0 {
+                            self.proj.connect((lcid, "B"), (b.comp_id, "frame"));
+                        }
                     }
                     return;
                 }
@@ -1730,10 +2012,10 @@ impl<'a> ImportCtx<'a> {
                 self.proj.set(cid, "axis_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "axis", Value::Vec3(joint_axis));
                 self.apply_limits(prim, cid, false);
-                if let Some(b) = &b0 {
+                if let Some(b) = &b1 {
                     self.proj.connect((cid, "A"), (b.comp_id, "frame"));
                 }
-                if let Some(b) = &b1 {
+                if let Some(b) = &b0 {
                     self.proj.connect((cid, "B"), (b.comp_id, "frame"));
                 }
             }
@@ -1742,10 +2024,10 @@ impl<'a> ImportCtx<'a> {
                 self.proj.rename(cid, &prim.name);
                 self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
-                if let Some(b) = &b0 {
+                if let Some(b) = &b1 {
                     self.proj.connect((cid, "A"), (b.comp_id, "frame"));
                 }
-                if let Some(b) = &b1 {
+                if let Some(b) = &b0 {
                     self.proj.connect((cid, "B"), (b.comp_id, "frame"));
                 }
             }
@@ -1754,42 +2036,150 @@ impl<'a> ImportCtx<'a> {
                 self.proj.rename(cid, &prim.name);
                 self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
-                if let Some(b) = &b0 {
+                if let Some(b) = &b1 {
                     self.proj.connect((cid, "A"), (b.comp_id, "frame"));
                 }
-                if let Some(b) = &b1 {
+                if let Some(b) = &b0 {
                     self.proj.connect((cid, "B"), (b.comp_id, "frame"));
                 }
             }
             "PhysicsDistanceJoint" => {
-                let cid = self.proj.add("distance", canvas_pos);
-                self.proj.rename(cid, &prim.name);
-                self.proj.set(cid, "pt_mode", Value::Choice("Absolute".into()));
-                self.proj.set(cid, "pa", Value::Vec3(p0_w));
-                self.proj.set(cid, "pb", Value::Vec3(p1_w));
-                if let Some(b) = &b0 {
-                    self.proj.connect((cid, "A"), (b.comp_id, "frame"));
+                // `body0` <-> `B` (anchor `p0_w` -> `pb`), `body1` <-> `A` (anchor `p1_w` -> `pa`).
+                let min_raw = prim.attr_val("physics:minDistance").and_then(UsdValue::as_f64);
+                let max_raw = prim.attr_val("physics:maxDistance").and_then(UsdValue::as_f64);
+                // Per UsdPhysics spec, negative values disable the corresponding distance limit.
+                if min_raw.is_some_and(|v| v < 0.0) && max_raw.is_some_and(|v| v < 0.0) {
+                    return;
                 }
-                if let Some(b) = &b1 {
-                    self.proj.connect((cid, "B"), (b.comp_id, "frame"));
+                let d_min = min_raw.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * self.unit_scale);
+                let d_max = max_raw.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * self.unit_scale);
+                let d_init = v3_norm(v3_sub(p1_w, p0_w));
+
+                let emit_rigid_distance = |proj: &mut Project| {
+                    let cid = proj.add("distance", canvas_pos);
+                    proj.rename(cid, &prim.name);
+                    proj.set(cid, "pt_mode", Value::Choice("Absolute".into()));
+                    proj.set(cid, "pa", Value::Vec3(p1_w));
+                    proj.set(cid, "pb", Value::Vec3(p0_w));
+                    if let Some(b) = &b1 {
+                        proj.connect((cid, "A"), (b.comp_id, "frame"));
+                    }
+                    if let Some(b) = &b0 {
+                        proj.connect((cid, "B"), (b.comp_id, "frame"));
+                    }
+                };
+
+                match (d_min, d_max) {
+                    (None, None) => emit_rigid_distance(self.proj),
+                    (Some(lo), Some(hi)) if (hi - lo).abs() <= 1e-6 * hi.max(1.0) => {
+                        let target = 0.5 * (lo + hi);
+                        if target <= 1e-9 {
+                            let cid = self.proj.add("spherical", canvas_pos);
+                            self.proj.rename(cid, &prim.name);
+                            self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
+                            self.proj.set(cid, "pos", Value::Vec3(p0_w));
+                            if let Some(b) = &b1 {
+                                self.proj.connect((cid, "A"), (b.comp_id, "frame"));
+                            }
+                            if let Some(b) = &b0 {
+                                self.proj.connect((cid, "B"), (b.comp_id, "frame"));
+                            }
+                        } else if (d_init - target).abs() <= 1e-6 * target.max(1.0) {
+                            emit_rigid_distance(self.proj);
+                        } else {
+                            // Imposed distance differs from initial anchor separation: enforce via stiff TSDA rest length.
+                            let cid = self.proj.add("tsda", canvas_pos);
+                            self.proj.rename(cid, &prim.name);
+                            self.proj.set(cid, "pt_mode", Value::Choice("Absolute".into()));
+                            self.proj.set(cid, "pa", Value::Vec3(p1_w));
+                            self.proj.set(cid, "pb", Value::Vec3(p0_w));
+                            self.proj.set(cid, "law", Value::Choice("Linear".into()));
+                            self.proj.set(cid, "k", Value::Num(1.0e5));
+                            self.proj.set(cid, "c", Value::Num(50.0));
+                            self.proj.set(cid, "l0", Value::Num(target));
+                            if let Some(b) = &b1 {
+                                self.proj.connect((cid, "A"), (b.comp_id, "frame"));
+                            }
+                            if let Some(b) = &b0 {
+                                self.proj.connect((cid, "B"), (b.comp_id, "frame"));
+                            }
+                        }
+                    }
+                    (lo_opt, hi_opt) => {
+                        // One-sided or finite-interval distance limit [lo, hi]: model via deadband nonlinear TSDA.
+                        // `TableSpring` evaluates `F = -f(l - l0) - c*v` where `F > 0` pushes A and B apart, so
+                        // `f(l) < 0` for `l < lo` (repulsive) and `f(l) > 0` for `l > hi` (attractive).
+                        let k = 1.0e5;
+                        let mut pts: Vec<[f64; 2]> = Vec::new();
+                        match (lo_opt, hi_opt) {
+                            (Some(lo), Some(hi)) if lo < hi => {
+                                let span = hi.max(1.0) * 10.0;
+                                if lo > 1e-12 {
+                                    pts.push([0.0, -k * lo]);
+                                    pts.push([lo, 0.0]);
+                                } else {
+                                    pts.push([0.0, 0.0]);
+                                }
+                                pts.push([hi, 0.0]);
+                                pts.push([hi + span, k * span]);
+                            }
+                            (None, Some(hi)) => {
+                                let span = hi.max(1.0) * 10.0;
+                                if hi > 1e-12 {
+                                    pts.push([0.0, 0.0]);
+                                    pts.push([hi, 0.0]);
+                                    pts.push([hi + span, k * span]);
+                                } else {
+                                    pts.push([0.0, 0.0]);
+                                    pts.push([span, k * span]);
+                                }
+                            }
+                            (Some(lo), None) if lo > 1e-12 => {
+                                let span = lo.max(1.0) * 10.0;
+                                pts.push([0.0, -k * lo]);
+                                pts.push([lo, 0.0]);
+                                pts.push([lo + span, 0.0]);
+                            }
+                            _ => return,
+                        }
+                        let cid = self.proj.add("tsda", canvas_pos);
+                        self.proj.rename(cid, &prim.name);
+                        self.proj.set(cid, "pt_mode", Value::Choice("Absolute".into()));
+                        self.proj.set(cid, "pa", Value::Vec3(p1_w));
+                        self.proj.set(cid, "pb", Value::Vec3(p0_w));
+                        self.proj.set(cid, "law", Value::Choice("Nonlinear table".into()));
+                        self.proj.set(cid, "c", Value::Num(5.0));
+                        self.proj.set(cid, "l0", Value::Num(0.0));
+                        self.proj.set(cid, "f_defl", Value::Func(FnSpec::Table { pts }));
+                        if let Some(b) = &b1 {
+                            self.proj.connect((cid, "A"), (b.comp_id, "frame"));
+                        }
+                        if let Some(b) = &b0 {
+                            self.proj.connect((cid, "B"), (b.comp_id, "frame"));
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn apply_limits(&mut self, prim: &UsdPrim, cid: u32, is_angular: bool) {
+    fn finite_limits(&self, prim: &UsdPrim, is_angular: bool) -> Option<(f64, f64)> {
         let lo_raw = prim.attr_val("physics:lowerLimit").and_then(UsdValue::as_f64);
         let hi_raw = prim.attr_val("physics:upperLimit").and_then(UsdValue::as_f64);
         let lo_fin = lo_raw.filter(|v| v.is_finite());
         let hi_fin = hi_raw.filter(|v| v.is_finite());
         if lo_fin.is_none() && hi_fin.is_none() {
-            return;
+            return None;
         }
         let conv = |v: f64| if is_angular { v.to_radians() } else { v * self.unit_scale };
         let lo = lo_fin.map(conv).unwrap_or(if is_angular { -std::f64::consts::TAU } else { -1e3 });
         let hi = hi_fin.map(conv).unwrap_or(if is_angular { std::f64::consts::TAU } else { 1e3 });
-        if lo <= hi {
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    fn apply_limits(&mut self, prim: &UsdPrim, cid: u32, is_angular: bool) {
+        if let Some((lo, hi)) = self.finite_limits(prim, is_angular) {
             self.proj.set(cid, "limits", Value::Bool(true));
             self.proj.set(cid, "lim_min", Value::Num(lo));
             self.proj.set(cid, "lim_max", Value::Num(hi));
@@ -2138,8 +2528,14 @@ mod tests {
         assert_v3_close(get_vec3(&rt, "Link1", "pos"), [0.25, 0.0, 0.1], 1e-6, "Link1.pos");
         assert_v3_close(get_vec3(&rt, "Link2", "pos"), [0.75, 0.0, 0.1], 1e-6, "Link2.pos");
 
-        // Shoulder Angle motor
+        // Shoulder Angle motor (verify rotor -> Link1, stator -> Base per body1/body0 spec)
         let s_comp = rt.components.iter().find(|c| c.name == "ShoulderDrive").expect("ShoulderDrive");
+        let base_c = rt.components.iter().find(|c| c.name == "Base").expect("Base");
+        let l1_c = rt.components.iter().find(|c| c.name == "Link1").expect("Link1");
+        assert!(rt.connections.iter().any(|cn| (cn.a.comp == s_comp.id && cn.a.interface == "rotor" && cn.b.comp == l1_c.id)
+            || (cn.b.comp == s_comp.id && cn.b.interface == "rotor" && cn.a.comp == l1_c.id)));
+        assert!(rt.connections.iter().any(|cn| (cn.a.comp == s_comp.id && cn.a.interface == "stator" && cn.b.comp == base_c.id)
+            || (cn.b.comp == s_comp.id && cn.b.interface == "stator" && cn.a.comp == base_c.id)));
         assert_eq!(s_comp.kind, "motor_rot");
         assert_eq!(get_choice(&rt, "ShoulderDrive", "mode"), "Angle");
         assert_v3_close(get_vec3(&rt, "ShoulderDrive", "pos"), [0.0, 0.0, 0.1], 1e-6, "Shoulder.pos");
@@ -2247,10 +2643,10 @@ def Xform "Scene"
 
     def PhysicsRevoluteJoint "Hinge"
     {
-        rel physics:body0 = </Scene/PendulumBob>
-        point3f physics:localPos0 = (0, 0.5, 0)
+        rel physics:body1 = </Scene/PendulumBob>
+        point3f physics:localPos0 = (0, 1.5, 0.5)
         quatf physics:localRot0 = (1, 0, 0, 0)
-        point3f physics:localPos1 = (0, 1.5, 0.5)
+        point3f physics:localPos1 = (0, 0.5, 0)
         quatf physics:localRot1 = (1, 0, 0, 0)
         uniform token physics:axis = "X"
         float physics:lowerLimit = -45
@@ -2259,9 +2655,9 @@ def Xform "Scene"
 
     def PhysicsPrismaticJoint "Slider"
     {
-        rel physics:body0 = </Scene/PendulumBob>
-        point3f physics:localPos0 = (0, 0, 0)
-        quatf physics:localRot0 = (1, 0, 0, 0)
+        rel physics:body1 = </Scene/PendulumBob>
+        point3f physics:localPos1 = (0, 0, 0)
+        quatf physics:localRot1 = (1, 0, 0, 0)
         uniform token physics:axis = "Y"
         float physics:lowerLimit = -0.25
         float physics:upperLimit = 0.75
@@ -2334,7 +2730,7 @@ def Xform 'World' {
         float physics:mass = 4.0
     }
     def PhysicsRevoluteJoint "FreeJoint" {
-        rel physics:body0 = </World/BoxCm>
+        rel physics:body1 = </World/BoxCm>
         float physics:lowerLimit = -inf
         float physics:upperLimit = inf
     }
@@ -2344,5 +2740,91 @@ def Xform 'World' {
         assert_v3_close(proj.study.gravity, [0.0, 0.0, -9.81], 1e-6, "cm gravity");
         assert_v3_close(get_vec3(&proj, "BoxCm", "pos"), [1.0, 0.0, 0.5], 1e-6, "cm pos");
         assert!(!get_bool(&proj, "FreeJoint", "limits"));
+    }
+
+    #[test]
+    fn xform_ops_reset_invert_euler_com_driven_limits_distance_and_timesamples() {
+        let doc = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "World" {
+    double3 xformOp:translate = (10, 20, 30)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    # !resetXformStack! ignores parent's (10, 20, 30), !invert!xformOp:transform inverts translation (0, 0, -2) -> (0, 0, 2)
+    def Cube "ResetBody" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI"]
+    ) {
+        double size = 0.2
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, -2, 1) )
+        float3 xformOp:rotateZXY = (90, 0, 90)
+        float3 xformOp:scale = (2, 1, 1)
+        uniform token[] xformOpOrder = ["!resetXformStack!", "!invert!xformOp:transform", "xformOp:rotateZXY", "xformOp:scale"]
+        float physics:mass = 3.0
+        point3f physics:centerOfMass = (0.1, 0.05, 0)
+        double3 xformOp:translate.timeSamples = {
+            0: (0, 0, 0),
+            1: (99, 99, 99),
+            2: (100, 100, 100),
+        }
+    }
+
+    def Cube "ChildBody" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI"]
+    ) {
+        double size = 0.2
+        double3 xformOp:translate = (1, 0, 2)
+        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]
+        float physics:mass = 1.0
+    }
+
+    # Driven joint WITH limits -> motor_rot (guide = Free) + companion revolute with limits
+    def PhysicsRevoluteJoint "DrivenLimited" (
+        prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+    ) {
+        rel physics:body0 = </World/ResetBody>
+        rel physics:body1 = </World/ChildBody>
+        uniform token physics:axis = "Z"
+        float physics:lowerLimit = -30
+        float physics:upperLimit = 60
+        float drive:angular:physics:stiffness = 100
+        float drive:angular:physics:targetPosition = 15
+    }
+
+    # Distance joint with finite range [0.2, 0.8] -> deadband nonlinear TSDA
+    def PhysicsDistanceJoint "Tether" {
+        rel physics:body0 = </World/ResetBody>
+        rel physics:body1 = </World/ChildBody>
+        float physics:minDistance = 0.2
+        float physics:maxDistance = 0.8
+    }
+}
+"#;
+        let proj = import_usd_physics_str(doc).expect("parse advanced usda");
+        assert_v3_close(get_vec3(&proj, "ResetBody", "pos"), [0.0, 0.0, 2.0], 1e-6, "reset+invert pos");
+        // centerOfMass (0.1, 0.05, 0) scaled by body_scale (2, 1, 1) -> (0.2, 0.05, 0) and preserved without diagonalInertia
+        assert_eq!(get_choice(&proj, "ResetBody", "mass_mode"), "Given mass, COM and inertia");
+        assert_v3_close(get_vec3(&proj, "ResetBody", "com"), [0.2, 0.05, 0.0], 1e-6, "scaled com");
+
+        // rotateZXY(90, 0, 90): +X -> (Z+90) +Y -> (X+90) +Z -> (Y 0) +Z
+        let rot_deg = get_vec3(&proj, "ResetBody", "rot");
+        let q = euler_quat(rot_deg);
+        assert_v3_close(qrot(q, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0], 1e-4, "rotateZXY");
+
+        // Driven limited joint: motor_rot has guide = Free, companion revolute has [-30 deg, +60 deg]
+        assert_eq!(get_choice(&proj, "DrivenLimited", "guide"), "Free");
+        let lim = proj.components.iter().find(|c| c.name == "DrivenLimited_Limits").expect("companion limits joint");
+        assert_eq!(lim.kind, "revolute");
+        assert!(get_bool(&proj, "DrivenLimited_Limits", "limits"));
+        assert!((get_num(&proj, "DrivenLimited_Limits", "lim_min") - (-30.0_f64.to_radians())).abs() < 1e-5);
+        assert!((get_num(&proj, "DrivenLimited_Limits", "lim_max") - 60.0_f64.to_radians()).abs() < 1e-5);
+
+        // Distance range -> nonlinear TSDA
+        let tether = proj.components.iter().find(|c| c.name == "Tether").expect("Tether");
+        assert_eq!(tether.kind, "tsda");
+        assert_eq!(get_choice(&proj, "Tether", "law"), "Nonlinear table");
     }
 }

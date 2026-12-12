@@ -340,8 +340,9 @@ fn apply_mjcf_extras(
         proj.study.dt = mjcf.option.timestep.clamp(1e-5, 1e-2);
     }
 
-    // 2. Apply body collision and friction attributes from MJCF geoms.
+    // 2. Apply body mass/CoM/inertia, collision, and friction attributes from MJCF.
     let mut body_contact: HashMap<String, (bool, Option<f64>)> = HashMap::new();
+    let mut body_inertial: HashMap<String, (f64, [f64; 3], [f64; 3], [f64; 3])> = HashMap::new();
     let mut site_map: HashMap<String, (String, [f64; 3])> = HashMap::new();
     let mut geom_map: HashMap<String, (String, [f64; 3], [f64; 3], f64)> = HashMap::new();
 
@@ -359,6 +360,7 @@ fn apply_mjcf_extras(
     fn walk_mjcf_bodies(
         bodies: &[MjcfBody],
         body_contact: &mut HashMap<String, (bool, Option<f64>)>,
+        body_inertial: &mut HashMap<String, (f64, [f64; 3], [f64; 3], [f64; 3])>,
         site_map: &mut HashMap<String, (String, [f64; 3])>,
         geom_map: &mut HashMap<String, (String, [f64; 3], [f64; 3], f64)>,
     ) {
@@ -379,17 +381,42 @@ fn apply_mjcf_extras(
                 }
             }
             body_contact.insert(b.name.clone(), (has_collider, mu_opt));
+            let inert = &b.computed_inertial;
+            if inert.mass.is_finite() && inert.mass > 0.0 {
+                let t = &inert.inertia_tensor;
+                let diag = [
+                    if t[0][0].is_finite() { t[0][0].max(1e-12) } else { 1e-12 },
+                    if t[1][1].is_finite() { t[1][1].max(1e-12) } else { 1e-12 },
+                    if t[2][2].is_finite() { t[2][2].max(1e-12) } else { 1e-12 },
+                ];
+                let xy = [
+                    if t[0][1].is_finite() { t[0][1] } else { 0.0 },
+                    if t[0][2].is_finite() { t[0][2] } else { 0.0 },
+                    if t[1][2].is_finite() { t[1][2] } else { 0.0 },
+                ];
+                let com = if inert.pos.iter().all(|v| v.is_finite()) { inert.pos } else { [0.0; 3] };
+                body_inertial.insert(b.name.clone(), (inert.mass, com, diag, xy));
+            }
             for s in &b.sites {
                 site_map.insert(s.name.clone(), (b.name.clone(), s.pos));
             }
-            walk_mjcf_bodies(&b.children, body_contact, site_map, geom_map);
+            walk_mjcf_bodies(&b.children, body_contact, body_inertial, site_map, geom_map);
         }
     }
-    walk_mjcf_bodies(&mjcf.bodies, &mut body_contact, &mut site_map, &mut geom_map);
+    walk_mjcf_bodies(&mjcf.bodies, &mut body_contact, &mut body_inertial, &mut site_map, &mut geom_map);
 
-    // Map MJCF body name -> actual OMP component name (may differ if deduplicated).
+    // Map MJCF body name -> actual OMP component name and pre-index component names/kinds for O(1) lookups.
     let mut body_name_map: HashMap<String, String> = HashMap::new();
+    let mut comp_kinds_by_name: HashMap<String, String> = HashMap::with_capacity(proj.components.len());
+    let mut used_names: HashSet<String> = HashSet::with_capacity(proj.components.len() + 8);
+    let mut has_floor = false;
     for c in &mut proj.components {
+        used_names.insert(c.name.clone());
+        comp_kinds_by_name.insert(c.name.clone(), c.kind.clone());
+        if c.kind == "floor" {
+            has_floor = true;
+            continue;
+        }
         if c.kind != "body" {
             continue;
         }
@@ -402,17 +429,27 @@ fn apply_mjcf_extras(
                 }
             }
         }
+        if let Some(&(mass, com, inertia, inertia_xy)) = body_inertial.get(&c.name) {
+            c.params.insert(
+                "mass_mode".into(),
+                Value::Choice("Given mass, COM and inertia".into()),
+            );
+            c.params.insert("mass".into(), Value::Num(mass));
+            c.params.insert("com".into(), Value::Vec3(com));
+            c.params.insert("inertia".into(), Value::Vec3(inertia));
+            c.params.insert("inertia_xy".into(), Value::Vec3(inertia_xy));
+        }
     }
 
     // 3. Convert <worldbody><geom type="plane"/> to an OMP `floor` when none exists yet.
-    if !proj.components.iter().any(|c| c.kind == "floor") {
+    if !has_floor {
         if let Some(plane) = mjcf
             .world_geoms
             .iter()
             .find(|g| g.geom_type == MjcfGeomType::Plane)
         {
             let fid = proj.add("floor", [-180.0, 0.0]);
-            let fname = unique_name(proj, plane.name.as_deref().unwrap_or("Floor"));
+            let fname = alloc_unique_name(&mut used_names, plane.name.as_deref().unwrap_or("Floor"));
             proj.rename(fid, &fname);
             let mu = if plane.friction[0].is_finite() && plane.friction[0] > 0.0 {
                 plane.friction[0]
@@ -432,11 +469,18 @@ fn apply_mjcf_extras(
                 .copied()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(hx);
+            let normal = unit3(qrot_local(plane.quat, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+            let center = [
+                plane.pos[0] - 0.025 * normal[0],
+                plane.pos[1] - 0.025 * normal[1],
+                plane.pos[2] - 0.025 * normal[2],
+            ];
+            let rot_deg = crate::assemble::quat_euler(plane.quat);
             let asset = box3d(
                 fname,
-                [plane.pos[0], plane.pos[1], plane.pos[2] - 0.025],
+                center,
                 [2.0 * hx, 2.0 * hy, 0.05],
-                [0.0; 3],
+                rot_deg,
             );
             let old_gid = proj.comp(fid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
             let aid = proj.add_geometry(asset);
@@ -471,7 +515,7 @@ fn apply_mjcf_extras(
                                     body_name_map.get(host).cloned().unwrap_or_else(|| host.clone())
                                 };
                                 if omp_body != "ground"
-                                    && !proj.components.iter().any(|c| c.name == omp_body)
+                                    && !comp_kinds_by_name.contains_key(&omp_body)
                                 {
                                     continue;
                                 }
@@ -496,7 +540,7 @@ fn apply_mjcf_extras(
                                     body_name_map.get(host).cloned().unwrap_or_else(|| host.clone())
                                 };
                                 if omp_body != "ground"
-                                    && !proj.components.iter().any(|c| c.name == omp_body)
+                                    && !comp_kinds_by_name.contains_key(&omp_body)
                                 {
                                     continue;
                                 }
@@ -523,7 +567,7 @@ fn apply_mjcf_extras(
                         let tx = (tendon_col as f32) * 180.0;
                         tendon_col += 1;
                         let tid = proj.add("spatial_tendon", [tx, base_y]);
-                        let tname = unique_name(proj, name);
+                        let tname = alloc_unique_name(&mut used_names, name);
                         proj.rename(tid, &tname);
                         proj.set(tid, "path_json", Value::Text(path_json));
                         let k = if stiffness.is_finite() && *stiffness > 0.0 {
@@ -558,19 +602,13 @@ fn apply_mjcf_extras(
                     let valid_kind = |k: &str| {
                         matches!(k, "revolute" | "prismatic" | "motor_rot" | "motor_lin")
                     };
-                    let has0 = proj
-                        .components
-                        .iter()
-                        .any(|c| c.name == *j0 && valid_kind(&c.kind));
-                    let has1 = proj
-                        .components
-                        .iter()
-                        .any(|c| c.name == *j1 && valid_kind(&c.kind));
+                    let has0 = comp_kinds_by_name.get(j0).is_some_and(|k| valid_kind(k));
+                    let has1 = comp_kinds_by_name.get(j1).is_some_and(|k| valid_kind(k));
                     if has0 && has1 {
                         let tx = (tendon_col as f32) * 180.0;
                         tendon_col += 1;
                         let mid = proj.add("mimic_joint", [tx, base_y]);
-                        let mname = unique_name(proj, name);
+                        let mname = alloc_unique_name(&mut used_names, name);
                         proj.rename(mid, &mname);
                         proj.set(mid, "master", Value::Text(j0.clone()));
                         proj.set(mid, "slave", Value::Text(j1.clone()));
@@ -626,109 +664,218 @@ fn is_mech_connector(kind: &str) -> bool {
     is_kinematic_joint(kind) || matches!(kind, "motor_rot" | "motor_lin")
 }
 
-/// Returns `(body_a, body_b)` (where `None` denotes world/ground/floor) for a mechanical connector.
-fn connector_endpoints(proj: &Project, conn_id: u32) -> (Option<u32>, Option<u32>) {
-    let mut attached: Vec<u32> = Vec::new();
-    for k in &proj.connections {
-        let other = if k.a.comp == conn_id {
-            k.b.comp
-        } else if k.b.comp == conn_id {
-            k.a.comp
-        } else {
-            continue;
+/// Pre-indexed component and connection lookup tables eliminating O(N^2 * E) scans.
+struct MechIndex<'a> {
+    comp_by_id: HashMap<u32, &'a crate::model::Component>,
+    conns_by_comp: HashMap<u32, Vec<(&'a str, u32)>>,
+}
+
+impl<'a> MechIndex<'a> {
+    fn build(proj: &'a Project) -> Self {
+        let mut comp_by_id = HashMap::with_capacity(proj.components.len());
+        for c in &proj.components {
+            comp_by_id.insert(c.id, c);
+        }
+        let mut conns_by_comp: HashMap<u32, Vec<(&'a str, u32)>> =
+            HashMap::with_capacity(proj.components.len());
+        for k in &proj.connections {
+            conns_by_comp
+                .entry(k.a.comp)
+                .or_default()
+                .push((k.a.interface.as_str(), k.b.comp));
+            conns_by_comp
+                .entry(k.b.comp)
+                .or_default()
+                .push((k.b.interface.as_str(), k.a.comp));
+        }
+        Self { comp_by_id, conns_by_comp }
+    }
+
+    /// Returns `(body_moving, body_fixed)` (`None` for world/ground/floor/unconnected) for a
+    /// mechanical connector, respecting its canonical interface pair (`rotor`/`stator`,
+    /// `slider`/`guide`, or `A`/`B`).
+    fn directed_endpoints(&self, comp: &crate::model::Component) -> (Option<u32>, Option<u32>) {
+        let (moving_if, fixed_if) = match comp.kind.as_str() {
+            "motor_rot" => ("rotor", "stator"),
+            "motor_lin" => ("slider", "guide"),
+            _ => ("A", "B"),
         };
-        if let Some(comp) = proj.comp(other) {
-            if matches!(comp.kind.as_str(), "body" | "ground" | "floor") && !attached.contains(&other)
-            {
-                attached.push(other);
+        let to_body = |cid: u32| -> Option<u32> {
+            let c = self.comp_by_id.get(&cid)?;
+            if c.kind == "body" { Some(cid) } else { None }
+        };
+        let Some(edges) = self.conns_by_comp.get(&comp.id) else {
+            return (None, None);
+        };
+        let mut mov: Option<u32> = None;
+        let mut fix: Option<u32> = None;
+        let mut fallback: Vec<u32> = Vec::new();
+        for &(iface, other) in edges {
+            let Some(oc) = self.comp_by_id.get(&other) else { continue };
+            if !matches!(oc.kind.as_str(), "body" | "ground" | "floor") {
+                continue;
+            }
+            if iface == moving_if && mov.is_none() {
+                mov = to_body(other);
+            } else if iface == fixed_if && fix.is_none() {
+                fix = to_body(other);
+            } else if !fallback.contains(&other) {
+                fallback.push(other);
             }
         }
+        if mov.is_none() && fix.is_none() && !fallback.is_empty() {
+            return match fallback.len() {
+                1 => (to_body(fallback[0]), None),
+                _ => (to_body(fallback[0]), to_body(fallback[1])),
+            };
+        }
+        (mov, fix)
     }
-    let to_body = |cid: u32| -> Option<u32> {
-        let c = proj.comp(cid)?;
-        if c.kind == "body" { Some(cid) } else { None }
-    };
-    match attached.len() {
-        0 => (None, None),
-        1 => (None, to_body(attached[0])),
-        _ => (to_body(attached[0]), to_body(attached[1])),
+
+    /// Resolves world-space `(pos, unit_axis)` for a 1-DOF joint or motor, respecting
+    /// `loc_mode` (`Absolute`, `Relative to A`, `Relative to B`, `Auto`) and `axis_mode`
+    /// (`Absolute`, `In A frame`, `In B frame`).
+    fn resolve_pos_axis(
+        &self,
+        comp: &crate::model::Component,
+        moving_body: Option<u32>,
+        fixed_body: Option<u32>,
+    ) -> ([f64; 3], [f64; 3]) {
+        let body_pose = |bid: Option<u32>| -> ([f64; 3], [f64; 4]) {
+            bid.and_then(|id| self.comp_by_id.get(&id))
+                .map(|c| {
+                    let p = param_vec3(c, "pos", [0.0; 3]);
+                    let q = crate::assemble::euler_quat(param_vec3(c, "rot", [0.0; 3]));
+                    (p, q)
+                })
+                .unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]))
+        };
+        let (pa, qa) = body_pose(moving_body);
+        let (pb, qb) = body_pose(fixed_body);
+        let default_mode = if comp.params.contains_key("pos") {
+            "Absolute"
+        } else {
+            "Auto (between parts)"
+        };
+        let loc_mode = param_choice(comp, "loc_mode", default_mode);
+        let pos = match loc_mode {
+            "Absolute" => param_vec3(comp, "pos", pa),
+            "Relative to A" => add3(pa, crate::assemble::qrot(qa, param_vec3(comp, "offset", [0.0; 3]))),
+            "Relative to B" => add3(pb, crate::assemble::qrot(qb, param_vec3(comp, "offset", [0.0; 3]))),
+            _ => match (moving_body, fixed_body) {
+                (Some(_), Some(_)) => [
+                    0.5 * (pa[0] + pb[0]),
+                    0.5 * (pa[1] + pb[1]),
+                    0.5 * (pa[2] + pb[2]),
+                ],
+                (Some(_), None) => pa,
+                (None, Some(_)) => pb,
+                (None, None) => param_vec3(comp, "pos", [0.0; 3]),
+            },
+        };
+        let def_ax = if comp.kind == "motor_lin" {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let raw_axis = param_vec3(comp, "axis", def_ax);
+        let world_axis = match param_choice(comp, "axis_mode", "Absolute") {
+            "In A frame" => crate::assemble::qrot(qa, raw_axis),
+            "In B frame" => crate::assemble::qrot(qb, raw_axis),
+            _ => raw_axis,
+        };
+        (pos, unit3(world_axis, def_ax))
     }
 }
 
 /// Attaches `sensor_contact` components to leaf colliding dynamic rigid bodies (end-effectors / feet).
 fn attach_leaf_contact_sensors(proj: &mut Project, notes: &mut Vec<String>) -> Vec<String> {
-    // Build undirected neighbor set between rigid bodies (including virtual ground node 0).
-    let mut neighbors: HashMap<u32, HashSet<u32>> = HashMap::new();
-    let dynamic_bodies: Vec<u32> = proj
-        .components
-        .iter()
-        .filter(|c| c.kind == "body" && !param_bool(c, "fixed"))
-        .map(|c| c.id)
-        .collect();
-    for &bid in &dynamic_bodies {
-        neighbors.insert(bid, HashSet::new());
-    }
-    for c in &proj.components {
-        if !is_mech_connector(&c.kind) {
-            continue;
+    let targets: Vec<(u32, String, f32)>;
+    let enable_collide_ids: Vec<u32>;
+    {
+        let idx = MechIndex::build(proj);
+        // Build undirected neighbor set between rigid bodies (including virtual ground node 0).
+        let mut neighbors: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let dynamic_bodies: Vec<u32> = proj
+            .components
+            .iter()
+            .filter(|c| c.kind == "body" && !param_bool(c, "fixed"))
+            .map(|c| c.id)
+            .collect();
+        for &bid in &dynamic_bodies {
+            neighbors.insert(bid, HashSet::new());
         }
-        let (a, b) = connector_endpoints(proj, c.id);
-        let na = a.unwrap_or(0);
-        let nb = b.unwrap_or(0);
-        if na == nb {
-            continue;
+        for c in &proj.components {
+            if !is_mech_connector(&c.kind) {
+                continue;
+            }
+            let (a, b) = idx.directed_endpoints(c);
+            let na = a.unwrap_or(0);
+            let nb = b.unwrap_or(0);
+            if na == nb {
+                continue;
+            }
+            if let Some(set) = neighbors.get_mut(&na) {
+                set.insert(nb);
+            }
+            if let Some(set) = neighbors.get_mut(&nb) {
+                set.insert(na);
+            }
         }
-        if let Some(set) = neighbors.get_mut(&na) {
-            set.insert(nb);
-        }
-        if let Some(set) = neighbors.get_mut(&nb) {
-            set.insert(na);
-        }
-    }
 
-    // Leaf dynamic bodies have degree <= 1 in the body-to-body mechanical graph.
-    let mut leaves: Vec<u32> = dynamic_bodies
-        .iter()
-        .copied()
-        .filter(|bid| neighbors.get(bid).map_or(0, HashSet::len) <= 1)
-        .collect();
-    if leaves.is_empty() {
-        // Closed-loop mechanism without open leaves: pick dynamic colliding bodies.
-        leaves = dynamic_bodies
+        // Leaf dynamic bodies have degree <= 1 in the body-to-body mechanical graph.
+        let mut leaves: Vec<u32> = dynamic_bodies
             .iter()
             .copied()
-            .filter(|&bid| proj.comp(bid).is_some_and(|c| param_bool(c, "collide")))
+            .filter(|bid| neighbors.get(bid).map_or(0, HashSet::len) <= 1)
+            .collect();
+        if leaves.is_empty() {
+            // Closed-loop mechanism without open leaves: pick dynamic colliding bodies.
+            leaves = dynamic_bodies
+                .iter()
+                .copied()
+                .filter(|bid| idx.comp_by_id.get(bid).is_some_and(|c| param_bool(c, "collide")))
+                .collect();
+        }
+        if leaves.is_empty() {
+            notes.push("No leaf dynamic rigid bodies found for contact sensors.".into());
+            return Vec::new();
+        }
+
+        // Prefer leaf bodies that already have collision enabled; if none do, enable collision on all leaves.
+        let colliding_leaves: Vec<u32> = leaves
+            .iter()
+            .copied()
+            .filter(|bid| idx.comp_by_id.get(bid).is_some_and(|c| param_bool(c, "collide")))
+            .collect();
+        let chosen = if !colliding_leaves.is_empty() {
+            enable_collide_ids = Vec::new();
+            colliding_leaves
+        } else {
+            enable_collide_ids = leaves.clone();
+            leaves
+        };
+        targets = chosen
+            .into_iter()
+            .filter_map(|bid| {
+                idx.comp_by_id
+                    .get(&bid)
+                    .map(|c| (bid, c.name.clone(), c.pos[0]))
+            })
             .collect();
     }
-    if leaves.is_empty() {
-        notes.push("No leaf dynamic rigid bodies found for contact sensors.".into());
-        return Vec::new();
+
+    for bid in enable_collide_ids {
+        proj.set(bid, "collide", Value::Bool(true));
     }
 
-    // Prefer leaf bodies that already have collision enabled; if none do, enable collision on all leaves.
-    let colliding_leaves: Vec<u32> = leaves
-        .iter()
-        .copied()
-        .filter(|&bid| proj.comp(bid).is_some_and(|c| param_bool(c, "collide")))
-        .collect();
-    let targets = if !colliding_leaves.is_empty() {
-        colliding_leaves
-    } else {
-        for &bid in &leaves {
-            proj.set(bid, "collide", Value::Bool(true));
-        }
-        leaves
-    };
-
+    let mut used_names: HashSet<String> = proj.components.iter().map(|c| c.name.clone()).collect();
     let row_y = min_canvas_y(proj) - 130.0;
-    let mut created = Vec::new();
-    for (idx, bid) in targets.into_iter().enumerate() {
-        let Some((bname, bx)) = proj.comp(bid).map(|c| (c.name.clone(), c.pos[0])) else {
-            continue;
-        };
+    let mut created = Vec::with_capacity(targets.len());
+    for (idx, (bid, bname, bx)) in targets.into_iter().enumerate() {
         let sx = bx + (idx as f32) * 10.0;
         let sid = proj.add("sensor_contact", [sx, row_y]);
-        let sname = unique_name(proj, &format!("{bname}_Contact"));
+        let sname = alloc_unique_name(&mut used_names, &format!("{bname}_Contact"));
         proj.rename(sid, &sname);
         proj.set(sid, "counterpart", Value::Text(String::new()));
         proj.set(sid, "rate", Value::Num(0.0));
@@ -754,9 +901,9 @@ struct DiscoveredJoint {
     child: u32,
     /// Joint world origin [m].
     pos: [f64; 3],
-    /// Joint world unit axis [-].
+    /// Joint world unit axis [-] oriented so positive joint coordinate moves `child` relative to `parent`.
     axis: [f64; 3],
-    /// Joint motion limits `[min, max]` (`rad` or `m`).
+    /// Joint motion limits `[min, max]` (`rad` or `m`) expressed in the motor's positive coordinate sense.
     limits: [f64; 2],
     /// Display name stem for the joint.
     name: String,
@@ -765,12 +912,13 @@ struct DiscoveredJoint {
 /// Discovers the longest 1-DOF revolute/prismatic serial chain (up to [`MAX_DOF`] = 8) rooted at
 /// world ground or a fixed base body.
 fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
+    let idx = MechIndex::build(proj);
     // Group all 1-DOF joints & motors by unordered body pair so paired joint+motor share one edge.
     #[derive(Default)]
     struct EdgeSlot {
         joint_id: Option<u32>,
         motor_id: Option<u32>,
-        is_revolute: bool,
+        is_revolute: Option<bool>,
     }
     let mut edges: BTreeMap<(Option<u32>, Option<u32>), EdgeSlot> = BTreeMap::new();
 
@@ -782,13 +930,20 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
             "motor_lin" => (false, true),
             _ => continue,
         };
-        let (a, b) = connector_endpoints(proj, c.id);
+        let (a, b) = idx.directed_endpoints(c);
         if a.is_none() && b.is_none() {
             continue;
         }
         let key = if a <= b { (a, b) } else { (b, a) };
         let slot = edges.entry(key).or_default();
-        slot.is_revolute = is_rev;
+        if let Some(prev_rev) = slot.is_revolute {
+            // Preserve the edge's joint type once set so mismatched components never corrupt it.
+            if prev_rev != is_rev {
+                continue;
+            }
+        } else {
+            slot.is_revolute = Some(is_rev);
+        }
         if is_motor {
             if slot.motor_id.is_none() {
                 slot.motor_id = Some(c.id);
@@ -863,27 +1018,46 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
     let mut out = Vec::with_capacity(best_path.len());
     for (parent, child, edge_key) in best_path {
         let Some(slot) = edges.get(&edge_key) else { continue };
-        let ref_id = slot.joint_id.or(slot.motor_id);
-        let Some(ref_comp) = ref_id.and_then(|id| proj.comp(id)) else {
+        let is_rev = slot.is_revolute.unwrap_or(true);
+        let joint_comp = slot.joint_id.and_then(|id| idx.comp_by_id.get(&id).copied());
+        let motor_comp = slot.motor_id.and_then(|id| idx.comp_by_id.get(&id).copied());
+        let Some(ref_comp) = joint_comp.or(motor_comp) else {
             continue;
         };
-        let child_pos = proj
-            .comp(child)
-            .map(|c| param_vec3(c, "pos", [0.0; 3]))
-            .unwrap_or([0.0; 3]);
-        let pos = param_vec3(ref_comp, "pos", child_pos);
-        let raw_axis = param_vec3(ref_comp, "axis", [0.0, 0.0, 1.0]);
-        let axis = unit3(raw_axis, [0.0, 0.0, 1.0]);
-        let default_lim = if slot.is_revolute {
-            [-PI, PI]
-        } else {
-            [-2.0, 2.0]
+
+        // Resolve pose & child-relative positive axis for both kinematic joint and motor.
+        let eval_oriented = |c: &crate::model::Component| -> ([f64; 3], [f64; 3]) {
+            let (mov, fix) = idx.directed_endpoints(c);
+            let (pos, ax) = idx.resolve_pos_axis(c, mov, fix);
+            // Positive Chrono coordinate moves `mov` relative to `fix` along `+ax`.
+            // If `mov == parent` and `fix == Some(child)`, `child` moves along `-ax` as `q` increases.
+            let reversed = mov == parent && fix == Some(child);
+            let ax_child = if reversed { [-ax[0], -ax[1], -ax[2]] } else { ax };
+            (pos, ax_child)
         };
-        let limits = if param_bool(ref_comp, "limits") {
-            let lo = param_num(ref_comp, "lim_min", default_lim[0]);
-            let hi = param_num(ref_comp, "lim_max", default_lim[1]);
+
+        let joint_eval = joint_comp.map(eval_oriented);
+        let motor_eval = motor_comp.map(eval_oriented);
+
+        // Controlled coordinate `q` follows `motor_comp` when present (otherwise the new motor
+        // created by `ensure_chain_motors` adopts `joint_eval`'s axis directly).
+        let pos = joint_eval.or(motor_eval).map(|x| x.0).unwrap_or([0.0; 3]);
+        let axis = motor_eval.or(joint_eval).map(|x| x.1).unwrap_or([0.0, 0.0, 1.0]);
+
+        let default_lim = if is_rev { [-PI, PI] } else { [-2.0, 2.0] };
+        let limits = if let Some(jc) = joint_comp
+            && param_bool(jc, "limits")
+        {
+            let lo = param_num(jc, "lim_min", default_lim[0]);
+            let hi = param_num(jc, "lim_max", default_lim[1]);
             if lo.is_finite() && hi.is_finite() && lo < hi {
-                [lo, hi]
+                let j_ax = joint_eval.map(|x| x.1).unwrap_or(axis);
+                // Flip limits when the kinematic joint's positive sense is opposite to the motor's.
+                if dot3(j_ax, axis) < 0.0 {
+                    [-hi, -lo]
+                } else {
+                    [lo, hi]
+                }
             } else {
                 default_lim
             }
@@ -892,7 +1066,7 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
         };
         out.push(DiscoveredJoint {
             motor_id: slot.motor_id,
-            is_revolute: slot.is_revolute,
+            is_revolute: is_rev,
             parent,
             child,
             pos,
@@ -912,6 +1086,12 @@ fn ensure_chain_motors(
     chain: &[DiscoveredJoint],
     use_speed_mode: bool,
 ) -> Vec<(u32, String, bool)> {
+    let mut used_names: HashSet<String> = proj.components.iter().map(|c| c.name.clone()).collect();
+    let ground_id = proj
+        .components
+        .iter()
+        .find(|c| matches!(c.kind.as_str(), "ground" | "floor"))
+        .map(|c| c.id);
     let motor_row_y = max_canvas_y(proj) + 120.0;
     let mut motors = Vec::with_capacity(chain.len());
 
@@ -935,7 +1115,7 @@ fn ensure_chain_motors(
                 .map(|c| c.pos[0])
                 .unwrap_or((idx as f32) * 160.0);
             let cid = proj.add(mkind, [mx, motor_row_y]);
-            let mname = unique_name(proj, &format!("{}_Drive", j.name));
+            let mname = alloc_unique_name(&mut used_names, &format!("{}_Drive", j.name));
             proj.rename(cid, &mname);
             proj.set(cid, "mode", Value::Choice(mode_str.into()));
             proj.set(cid, "fn", Value::Func(FnSpec::Const { v: 0.0 }));
@@ -953,12 +1133,7 @@ fn ensure_chain_motors(
             proj.connect_auto((cid, moving_iface), (j.child, "frame"));
             if let Some(pid) = j.parent {
                 proj.connect_auto((cid, fixed_iface), (pid, "frame"));
-            } else if let Some(gid) = proj
-                .components
-                .iter()
-                .find(|c| matches!(c.kind.as_str(), "ground" | "floor"))
-                .map(|c| c.id)
-            {
+            } else if let Some(gid) = ground_id {
                 proj.connect_auto((cid, fixed_iface), (gid, "frame"));
             }
             cid
@@ -997,20 +1172,23 @@ fn attach_ik_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<Stri
         } else {
             sub3(j.pos, chain[k - 1].pos)
         };
-        let (mass, body_pos, inertia) = proj
+        let (mass, world_com, inertia) = proj
             .comp(j.child)
             .map(|c| {
                 let m = param_num(c, "mass", 1.0).max(1e-4);
                 let bp = param_vec3(c, "pos", j.pos);
+                let body_q = crate::assemble::euler_quat(param_vec3(c, "rot", [0.0; 3]));
+                let body_com = param_vec3(c, "com", [0.0; 3]);
+                let wc = add3(bp, crate::assemble::qrot(body_q, body_com));
                 let inn = param_vec3(c, "inertia", [0.01, 0.01, 0.01]);
                 (
                     m,
-                    bp,
+                    wc,
                     [inn[0].max(1e-6), inn[1].max(1e-6), inn[2].max(1e-6)],
                 )
             })
             .unwrap_or((1.0, j.pos, [0.01, 0.01, 0.01]));
-        let com = sub3(body_pos, j.pos);
+        let com = sub3(world_com, j.pos);
         json_joints.push(serde_json::json!({
             "name": j.name,
             "type": if j.is_revolute { "R" } else { "P" },
@@ -1212,6 +1390,13 @@ fn attach_onnx_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<St
 // Helpers
 // =========================================================================
 
+fn param_choice<'a>(c: &'a crate::model::Component, key: &str, default: &'a str) -> &'a str {
+    match c.params.get(key) {
+        Some(Value::Choice(s)) | Some(Value::Text(s)) => s.as_str(),
+        _ => default,
+    }
+}
+
 fn param_bool(c: &crate::model::Component, key: &str) -> bool {
     matches!(c.params.get(key), Some(Value::Bool(true)))
 }
@@ -1231,8 +1416,16 @@ fn param_vec3(c: &crate::model::Component, key: &str, default: [f64; 3]) -> [f64
     }
 }
 
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn unit3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
@@ -1268,6 +1461,25 @@ fn max_canvas_y(proj: &Project) -> f32 {
         .iter()
         .map(|c| c.pos[1])
         .fold(0.0_f32, f32::max)
+}
+
+fn alloc_unique_name(used: &mut HashSet<String>, base: &str) -> String {
+    let stem = if base.trim().is_empty() {
+        "Comp"
+    } else {
+        base.trim()
+    };
+    if used.insert(stem.to_string()) {
+        return stem.to_string();
+    }
+    let mut k = 2usize;
+    loop {
+        let cand = format!("{stem}_{k}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        k += 1;
+    }
 }
 
 fn unique_name(proj: &Project, base: &str) -> String {
@@ -1397,11 +1609,11 @@ def Xform "World"
         prepend apiSchemas = ["PhysicsDriveAPI:angular"]
     )
     {
-        rel physics:body0 = </World/Link1>
-        rel physics:body1 = </World/Base>
+        rel physics:body0 = </World/Base>
+        rel physics:body1 = </World/Link1>
         uniform token physics:axis = "Z"
-        point3f physics:localPos0 = (-0.25, 0, 0)
-        point3f physics:localPos1 = (0, 0, 0)
+        point3f physics:localPos0 = (0, 0, 0)
+        point3f physics:localPos1 = (-0.25, 0, 0)
         float drive:angular:physics:damping = 1.0
         float drive:angular:physics:targetVelocity = 0.0
     }
@@ -1410,11 +1622,11 @@ def Xform "World"
         prepend apiSchemas = ["PhysicsDriveAPI:angular"]
     )
     {
-        rel physics:body0 = </World/Link2>
-        rel physics:body1 = </World/Link1>
+        rel physics:body0 = </World/Link1>
+        rel physics:body1 = </World/Link2>
         uniform token physics:axis = "Z"
-        point3f physics:localPos0 = (-0.25, 0, 0)
-        point3f physics:localPos1 = (0.25, 0, 0)
+        point3f physics:localPos0 = (0.25, 0, 0)
+        point3f physics:localPos1 = (-0.25, 0, 0)
         float drive:angular:physics:damping = 1.0
         float drive:angular:physics:targetVelocity = 0.0
     }
@@ -1538,5 +1750,45 @@ def Xform "World"
         assert_eq!(rep.controlled_joints.len(), 1);
         assert!(proj.components.iter().any(|c| c.kind == "ctl_onnx"));
         assert!(proj.components.iter().any(|c| c.kind == "sensor_contact"));
+    }
+
+    #[test]
+    fn mjcf_preserves_explicit_inertial_and_tilted_ground_plane() {
+        let xml = r#"
+        <mujoco model="inertial_and_ramp">
+          <compiler angle="degree"/>
+          <worldbody>
+            <geom name="ramp" type="plane" pos="0 0 0.2" euler="0 15 0" size="3 3 0.1" friction="0.7 0.01 0.001"/>
+            <body name="link" pos="0 0 1">
+              <inertial pos="0.15 -0.05 0.02" mass="4.25" fullinertia="0.08 0.09 0.05 0.004 -0.002 0.003"/>
+              <joint name="j1" type="hinge" axis="0 1 0" range="-90 90"/>
+              <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        "#;
+        let (proj, _) = import_robot_from_str(xml, RobotFormat::Mjcf, &RobotImportOptions::default())
+            .expect("import mjcf inertial+ramp");
+        let link = proj.components.iter().find(|c| c.name == "link").expect("link body");
+        assert_eq!(param_choice(link, "mass_mode", ""), "Given mass, COM and inertia");
+        assert!((param_num(link, "mass", 0.0) - 4.25).abs() < 1e-9);
+        assert_eq!(param_vec3(link, "com", [0.0; 3]), [0.15, -0.05, 0.02]);
+        assert_eq!(param_vec3(link, "inertia", [0.0; 3]), [0.08, 0.09, 0.05]);
+        assert_eq!(param_vec3(link, "inertia_xy", [0.0; 3]), [0.004, -0.002, 0.003]);
+
+        // Tilted ramp floor box honors plane.quat (15 deg pitch about Y).
+        let floor = proj.components.iter().find(|c| c.kind == "floor").expect("floor");
+        let asset = proj.geometry(floor.geom.as_ref().unwrap().asset_id).unwrap();
+        let env = crate::geom::eval::case_env(&proj.cases, 0);
+        match asset.single_primitive(&env).unwrap() {
+            Some(crate::geom::eval::EvaluatedPrimitive::Box { center, rot_deg, .. }) => {
+                assert!((rot_deg[1] - 15.0).abs() < 1e-4, "expected 15 deg pitch, got {rot_deg:?}");
+                let s15 = 15.0_f64.to_radians().sin();
+                let c15 = 15.0_f64.to_radians().cos();
+                assert!((center[0] - (-0.025 * s15)).abs() < 1e-6);
+                assert!((center[2] - (0.2 - 0.025 * c15)).abs() < 1e-6);
+            }
+            other => panic!("expected tilted Box floor, got {other:?}"),
+        }
     }
 }

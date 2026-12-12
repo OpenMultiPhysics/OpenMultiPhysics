@@ -9,7 +9,7 @@
 //! projects null-space posture control orthogonally to the task.
 
 use crate::robotics::featherstone::{
-    I3, MAX_DOF, SerialChain, invert_spd, mat3_mul, mat3_t, so3_log, sub3,
+    I3, MAX_DOF, SerialChain, cholesky_solve, cholesky_spd, mat3_mul, mat3_t, so3_log, sub3,
 };
 
 /// Configuration parameters for [`compute_osc_torque`].
@@ -126,9 +126,9 @@ pub struct OscOutput {
     pub f_force: [f64; 3],
 }
 
-/// Computes Khatib (1987) operational-space hybrid force/motion joint torques for `chain`.
+/// Internal stack-allocated core of [`compute_osc_torque`] writing efforts into `out_tau`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_osc_torque(
+pub(crate) fn compute_osc_torque_into(
     chain: &SerialChain,
     q: &[f64],
     qd: &[f64],
@@ -138,13 +138,15 @@ pub fn compute_osc_torque(
     cfg: &OscConfig,
     state: Option<&mut OscState>,
     dt: f64,
-) -> Result<OscOutput, String> {
+    out_tau: &mut [f64],
+) -> Result<([f64; 3], [f64; 3], [f64; 3], [f64; 6], [f64; 3]), String> {
     let n = chain.n_dof();
-    if q.len() != n || qd.len() != n {
+    if q.len() != n || qd.len() != n || out_tau.len() != n {
         return Err(format!(
-            "q ({}) and qd ({}) lengths must match chain DOF ({n})",
+            "q ({}), qd ({}), and out_tau ({}) lengths must match chain DOF ({n})",
             q.len(),
-            qd.len()
+            qd.len(),
+            out_tau.len()
         ));
     }
     if !q.iter().all(|v| v.is_finite())
@@ -159,7 +161,7 @@ pub fn compute_osc_torque(
     let fk = chain.fk(q)?;
     let tj = chain.task_jacobian_from_fk(&fk);
     let m_mat = chain.crba_from_fk(&fk);
-    let m_inv = invert_spd(&m_mat, n)?;
+    let l_m = cholesky_spd(&m_mat, n)?;
     let m_dim = if cfg.use_orientation { 6 } else { 3 };
 
     // Current task twist x_dot = J * qd
@@ -203,23 +205,21 @@ pub fn compute_osc_torque(
 
     let zeros = [0.0; MAX_DOF];
     let (h_bias, jdot_qd) = if cfg.compensate_coriolis {
-        (
-            chain.rnea(q, qd, &zeros[..n])?,
-            chain.classical_tcp_drift_accel_from_fk(&fk, qd),
-        )
+        chain.rnea_bias_and_tcp_drift_from_fk(&fk, qd)
     } else {
-        (chain.rnea(q, &zeros[..n], &zeros[..n])?, [0.0; 6])
+        (chain.rnea_from_fk(&fk, &zeros[..n], &zeros[..n], &[]), [0.0; 6])
     };
 
-    // Compute M^-1 * J^T (n x m_dim) and Lambda^-1 = J * M^-1 * J^T + lambda^2 * I
+    // Solve M * (M^-1 J^T) = J^T via one Cholesky factorization and m_dim back-substitutions.
     let mut minv_jt = [[0.0; 6]; MAX_DOF];
-    for i in 0..n {
-        for r in 0..m_dim {
-            let mut sum = 0.0;
-            for k in 0..n {
-                sum += m_inv[i][k] * tj.cols[k][r];
-            }
-            minv_jt[i][r] = sum;
+    for r in 0..m_dim {
+        let mut col = [0.0; MAX_DOF];
+        for i in 0..n {
+            col[i] = tj.cols[i][r];
+        }
+        let solved = cholesky_solve(&l_m, &col, n);
+        for i in 0..n {
+            minv_jt[i][r] = solved[i];
         }
     }
 
@@ -238,21 +238,14 @@ pub fn compute_osc_torque(
             lambda_inv[j][i] = sum;
         }
     }
-    let lambda = invert_spd(&lambda_inv, m_dim)?;
+    let l_lam = cholesky_spd(&lambda_inv, m_dim)?;
 
-    // F_motion = Lambda * (a_cmd - jdot_qd)
-    let mut f_motion = [0.0; 6];
+    // F_motion = Lambda * (a_cmd - jdot_qd) via Cholesky solve on Lambda^-1
     let mut a_eff = [0.0; 6];
     for i in 0..m_dim {
         a_eff[i] = a_cmd[i] - jdot_qd[i];
     }
-    for i in 0..m_dim {
-        let mut s = 0.0;
-        for j in 0..m_dim {
-            s += lambda[i][j] * a_eff[j];
-        }
-        f_motion[i] = s;
-    }
+    let f_motion = cholesky_solve(&l_lam, &a_eff, m_dim);
 
     // F_force = S_bar * (sigma * (F_d + Kp_f * e_f + Ki_f * I_f) - Kd_vf * v)
     let force_err = sub3(target.force_d, force_meas);
@@ -285,7 +278,8 @@ pub fn compute_osc_torque(
 
     // Null-space posture torque: tau_null = (I - J^T * Lambda * J * M^-1) * tau_0
     let mut tau_0 = [0.0; MAX_DOF];
-    if cfg.posture_kp.abs() > 0.0 || cfg.posture_kd.abs() > 0.0 {
+    let has_posture = cfg.posture_kp.abs() > 0.0 || cfg.posture_kd.abs() > 0.0;
+    let lam_j_minv_tau0 = if has_posture {
         for i in 0..n {
             let qr = q_nom
                 .and_then(|v| v.get(i).copied())
@@ -294,26 +288,19 @@ pub fn compute_osc_torque(
             let qr = if qr.is_finite() { qr } else { 0.0 };
             tau_0[i] = cfg.posture_kp * (qr - q[i]) - cfg.posture_kd * qd[i];
         }
-    }
-    // J * M^-1 * tau_0 = (M^-1 * J^T)^T * tau_0
-    let mut j_minv_tau0 = [0.0; 6];
-    for r in 0..m_dim {
-        let mut s = 0.0;
-        for i in 0..n {
-            s += minv_jt[i][r] * tau_0[i];
+        let mut j_minv_tau0 = [0.0; 6];
+        for r in 0..m_dim {
+            let mut s = 0.0;
+            for i in 0..n {
+                s += minv_jt[i][r] * tau_0[i];
+            }
+            j_minv_tau0[r] = s;
         }
-        j_minv_tau0[r] = s;
-    }
-    let mut lam_j_minv_tau0 = [0.0; 6];
-    for r in 0..m_dim {
-        let mut s = 0.0;
-        for c in 0..m_dim {
-            s += lambda[r][c] * j_minv_tau0[c];
-        }
-        lam_j_minv_tau0[r] = s;
-    }
+        cholesky_solve(&l_lam, &j_minv_tau0, m_dim)
+    } else {
+        [0.0; 6]
+    };
 
-    let mut tau = vec![0.0; n];
     let global_lim = cfg.tau_limit.abs();
     for i in 0..n {
         let mut jt_ftask = 0.0;
@@ -321,13 +308,35 @@ pub fn compute_osc_torque(
         for r in 0..m_dim {
             let j_ri = tj.cols[i][r];
             jt_ftask += j_ri * f_task[r];
-            jt_null += j_ri * lam_j_minv_tau0[r];
+            if has_posture {
+                jt_null += j_ri * lam_j_minv_tau0[r];
+            }
         }
-        let tau_null_i = tau_0[i] - jt_null;
+        let tau_null_i = if has_posture { tau_0[i] - jt_null } else { 0.0 };
         let lim = chain.joints[i].tau_max.min(global_lim);
-        tau[i] = (jt_ftask + h_bias[i] + tau_null_i).clamp(-lim, lim);
+        out_tau[i] = (jt_ftask + h_bias[i] + tau_null_i).clamp(-lim, lim);
     }
 
+    Ok((pos_err, rot_err, force_err, f_motion, f_force))
+}
+
+/// Computes Khatib (1987) operational-space hybrid force/motion joint torques for `chain`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_osc_torque(
+    chain: &SerialChain,
+    q: &[f64],
+    qd: &[f64],
+    target: &OscTarget,
+    force_meas: [f64; 3],
+    q_nom: Option<&[f64]>,
+    cfg: &OscConfig,
+    state: Option<&mut OscState>,
+    dt: f64,
+) -> Result<OscOutput, String> {
+    let mut tau = vec![0.0; chain.n_dof()];
+    let (pos_err, rot_err, force_err, f_motion, f_force) = compute_osc_torque_into(
+        chain, q, qd, target, force_meas, q_nom, cfg, state, dt, &mut tau,
+    )?;
     Ok(OscOutput {
         tau,
         pos_err,

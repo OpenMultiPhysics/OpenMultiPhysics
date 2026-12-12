@@ -2,7 +2,7 @@
 //! limits, and null-space posture regularization) and velocity-level differential IK.
 
 use crate::robotics::featherstone::{
-    MAX_DOF, SerialChain, invert_spd, mat3_mul, mat3_t, norm3, so3_log, solve_spd, sub3,
+    FkState, MAX_DOF, SerialChain, mat3_mul, mat3_t, norm3, so3_log, solve_spd, sub3,
 };
 
 /// Configuration for nonlinear damped-least-squares / Levenberg–Marquardt IK ([`solve_ik`]).
@@ -107,7 +107,7 @@ pub fn solve_ik(
         q_ref[i] = if qr.is_finite() { qr.clamp(j.q_min, j.q_max) } else { 0.0 };
     }
 
-    let eval_err = |qv: &[f64]| -> Result<([f64; 6], f64, f64, f64), String> {
+    let eval_err = |qv: &[f64]| -> Result<(FkState, [f64; 6], f64, f64, f64), String> {
         let fk = chain.fk(qv)?;
         let ep = sub3(target_pos, fk.tcp_pos);
         let ep_n = norm3(ep);
@@ -117,16 +117,21 @@ pub fn solve_ik(
             let ew_n = norm3(ew);
             let e = [ep[0], ep[1], ep[2], rot_w * ew[0], rot_w * ew[1], rot_w * ew[2]];
             let cost = 0.5 * e.iter().map(|v| v * v).sum::<f64>();
-            Ok((e, cost, ep_n, ew_n))
+            Ok((fk, e, cost, ep_n, ew_n))
         } else {
             let e = [ep[0], ep[1], ep[2], 0.0, 0.0, 0.0];
             let cost = 0.5 * (ep[0] * ep[0] + ep[1] * ep[1] + ep[2] * ep[2]);
-            Ok((e, cost, ep_n, 0.0))
+            Ok((fk, e, cost, ep_n, 0.0))
         }
     };
 
     let m_dim = if cfg.use_orientation { 6 } else { 3 };
-    let (mut e, mut cost, mut ep_n, mut ew_n) = eval_err(&q[..n])?;
+    let (mut fk, mut e, mut cost, mut ep_n, mut ew_n) = eval_err(&q[..n])?;
+    let mut q_best = q;
+    let mut cost_best = cost;
+    let mut _e_best = e;
+    let mut ep_best = ep_n;
+    let mut ew_best = ew_n;
     let mut mu = damp_min;
     let mut iters_done = 0;
 
@@ -142,7 +147,7 @@ pub fn solve_ik(
         }
         iters_done = it + 1;
 
-        let tj = chain.task_jacobian(&q[..n])?;
+        let tj = chain.task_jacobian_from_fk(&fk);
         let mut j_w = [[0.0; MAX_DOF]; 6];
         for c in 0..n {
             for r in 0..3 {
@@ -198,8 +203,7 @@ pub fn solve_ik(
             for i in 0..n {
                 h_pinv[i][i] += damp_min.max(1e-10);
             }
-            let h_pinv_inv = invert_spd(&h_pinv, n)?;
-            // P_null = I - H_pinv^-1 * (J^T J)
+            // P_null = I - H_pinv^-1 * (J^T J) via single SPD solve instead of full inversion
             let mut dq_raw = [0.0; MAX_DOF];
             for i in 0..n {
                 dq_raw[i] = if free[i] { q_ref[i] - q[i] } else { 0.0 };
@@ -212,15 +216,11 @@ pub fn solve_ik(
                 }
                 jtj_dq[i] = s;
             }
+            let proj = solve_spd(&h_pinv, &jtj_dq, n)?;
             for i in 0..n {
-                if !free[i] {
-                    continue;
+                if free[i] {
+                    dq_null[i] = cfg.posture_weight * (dq_raw[i] - proj[i]);
                 }
-                let mut proj = 0.0;
-                for j in 0..n {
-                    proj += h_pinv_inv[i][j] * jtj_dq[j];
-                }
-                dq_null[i] = cfg.posture_weight * (dq_raw[i] - proj);
             }
         }
 
@@ -256,14 +256,22 @@ pub fn solve_ik(
                     let jnt = &chain.joints[i];
                     q_try[i] = (q[i] + step).clamp(jnt.q_min, jnt.q_max);
                 }
-                let (e_try, c_try, ep_try, ew_try) = eval_err(&q_try[..n])?;
+                let (fk_try, e_try, c_try, ep_try, ew_try) = eval_err(&q_try[..n])?;
                 if c_try < cost {
                     q = q_try;
+                    fk = fk_try;
                     e = e_try;
                     cost = c_try;
                     ep_n = ep_try;
                     ew_n = ew_try;
                     mu = (mu * 0.3).max(damp_min);
+                    if cost < cost_best {
+                        q_best = q;
+                        cost_best = cost;
+                        _e_best = e;
+                        ep_best = ep_n;
+                        ew_best = ew_n;
+                    }
                     accepted = true;
                     break;
                 }
@@ -275,72 +283,67 @@ pub fn solve_ik(
         }
         if !accepted {
             // If stuck at an exact kinematic singularity (e.g. fully extended arm), try a small
-            // posture perturbation to break symmetry.
+            // posture perturbation to break symmetry, accepting only when it improves cost.
             if cfg.posture_weight > 0.0 {
                 let mut q_try = [0.0; MAX_DOF];
                 for i in 0..n {
                     let jnt = &chain.joints[i];
                     q_try[i] = (q[i] + dq_null[i]).clamp(jnt.q_min, jnt.q_max);
                 }
-                let (e_try, c_try, ep_try, ew_try) = eval_err(&q_try[..n])?;
-                q = q_try;
-                e = e_try;
-                cost = c_try;
-                ep_n = ep_try;
-                ew_n = ew_try;
-                mu = damp_min;
+                let (fk_try, e_try, c_try, ep_try, ew_try) = eval_err(&q_try[..n])?;
+                if c_try < cost {
+                    q = q_try;
+                    fk = fk_try;
+                    e = e_try;
+                    cost = c_try;
+                    ep_n = ep_try;
+                    ew_n = ew_try;
+                    mu = damp_min;
+                    if cost < cost_best {
+                        q_best = q;
+                        cost_best = cost;
+                        _e_best = e;
+                        ep_best = ep_n;
+                        ew_best = ew_n;
+                    }
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
         }
     }
 
-    let converged = ep_n <= tol && (!cfg.use_orientation || ew_n <= tol);
+    let converged = ep_best <= tol && (!cfg.use_orientation || ew_best <= tol);
     Ok(IkResult {
-        q: q[..n].to_vec(),
+        q: q_best[..n].to_vec(),
         iters: iters_done,
         converged,
-        pos_err_norm: ep_n,
-        rot_err_norm: ew_n,
+        pos_err_norm: ep_best,
+        rot_err_norm: ew_best,
     })
 }
 
-/// Velocity-level differential inverse kinematics:
-/// $$\dot{q} = J^\dagger_\lambda \dot{x}_d + (I - J^\dagger_\lambda J)\, k_{\mathrm{null}}(q_{\mathrm{nom}} - q)$$
-/// using the damped pseudoinverse $J^\dagger_\lambda = J^T(J J^T + \lambda^2 I)^{-1}$.
-pub fn solve_diff_ik(
+/// Velocity-level differential inverse kinematics writing directly into `out_qd` (`len == n_dof`).
+pub(crate) fn solve_diff_ik_into(
     chain: &SerialChain,
     q: &[f64],
     twist_des: &[f64; 6],
     q_nom: Option<&[f64]>,
     cfg: &DiffIkConfig,
-) -> Result<Vec<f64>, String> {
+    out_qd: &mut [f64],
+) -> Result<(), String> {
     let n = chain.n_dof();
-    if q.len() != n {
-        return Err(format!("q length ({}) does not match chain DOF ({n})", q.len()));
+    if q.len() != n || out_qd.len() != n {
+        return Err(format!("q ({}) and out_qd ({}) lengths must match chain DOF ({n})", q.len(), out_qd.len()));
     }
-    if !twist_des.iter().all(|v| v.is_finite()) {
-        return Err("twist_des contains non-finite value".into());
+    if !q.iter().all(|v| v.is_finite()) || !twist_des.iter().all(|v| v.is_finite()) {
+        return Err("diff IK input contains non-finite value".into());
     }
     let m_dim = if cfg.use_orientation { 6 } else { 3 };
     let tj = chain.task_jacobian(q)?;
     let damp2 = cfg.damping.abs().max(1e-8).powi(2);
-
-    // Build A = J * J^T + lambda^2 * I_m (m <= 6)
-    let mut a = [[0.0; 6]; 6];
-    for i in 0..m_dim {
-        for j in i..m_dim {
-            let mut s = 0.0;
-            for k in 0..n {
-                s += tj.cols[k][i] * tj.cols[k][j];
-            }
-            if i == j {
-                s += damp2;
-            }
-            a[i][j] = s;
-            a[j][i] = s;
-        }
-    }
 
     // Null-space velocity v_null = null_gain * (q_nom - q)
     let mut v_null = [0.0; MAX_DOF];
@@ -355,31 +358,112 @@ pub fn solve_diff_ik(
         }
     }
 
-    // rhs = twist_des - J * v_null  => qd = v_null + J^T * A^-1 * rhs
-    let mut rhs = [0.0; 6];
-    for r in 0..m_dim {
-        let mut jv = 0.0;
-        for c in 0..n {
-            jv += tj.cols[c][r] * v_null[c];
+    // Active-set projection for joint position limits: mask joints resting at q_min/q_max whose
+    // unconstrained velocity points outward, and redistribute the task twist over free joints.
+    let mut free = [true; MAX_DOF];
+    for i in 0..n {
+        let jnt = &chain.joints[i];
+        if jnt.q_max - jnt.q_min <= 1e-14 {
+            free[i] = false;
         }
-        rhs[r] = twist_des[r] - jv;
     }
 
-    let y = solve_spd(&a, &rhs, m_dim)?;
-    let mut qd = vec![0.0; n];
-    for i in 0..n {
-        let mut jt_y = 0.0;
-        for r in 0..m_dim {
-            jt_y += tj.cols[i][r] * y[r];
+    for _active_iter in 0..=n {
+        if !free[..n].iter().any(|&f| f) {
+            out_qd[..n].fill(0.0);
+            break;
         }
-        let val = v_null[i] + jt_y;
-        qd[i] = if cfg.clamp_vel_limits {
-            let lim = chain.joints[i].qd_max;
-            val.clamp(-lim, lim)
-        } else {
-            val
-        };
+
+        // Build A = J_free * J_free^T + lambda^2 * I_m (m <= 6)
+        let mut a = [[0.0; 6]; 6];
+        for i in 0..m_dim {
+            for j in i..m_dim {
+                let mut s = 0.0;
+                for k in 0..n {
+                    if free[k] {
+                        s += tj.cols[k][i] * tj.cols[k][j];
+                    }
+                }
+                if i == j {
+                    s += damp2;
+                }
+                a[i][j] = s;
+                a[j][i] = s;
+            }
+        }
+
+        // rhs = twist_des - J_free * v_null_free => qd = v_null + J^T * A^-1 * rhs
+        let mut rhs = [0.0; 6];
+        for r in 0..m_dim {
+            let mut jv = 0.0;
+            for c in 0..n {
+                if free[c] {
+                    jv += tj.cols[c][r] * v_null[c];
+                }
+            }
+            rhs[r] = twist_des[r] - jv;
+        }
+
+        let y = solve_spd(&a, &rhs, m_dim)?;
+        let mut newly_masked = false;
+        for i in 0..n {
+            if !free[i] {
+                out_qd[i] = 0.0;
+                continue;
+            }
+            let mut jt_y = 0.0;
+            for r in 0..m_dim {
+                jt_y += tj.cols[i][r] * y[r];
+            }
+            let val = v_null[i] + jt_y;
+            let jnt = &chain.joints[i];
+            if (q[i] <= jnt.q_min + 1e-12 && val < 0.0)
+                || (q[i] >= jnt.q_max - 1e-12 && val > 0.0)
+            {
+                free[i] = false;
+                out_qd[i] = 0.0;
+                newly_masked = true;
+            } else {
+                out_qd[i] = val;
+            }
+        }
+        if !newly_masked {
+            break;
+        }
     }
+
+    if cfg.clamp_vel_limits {
+        let mut s = 1.0_f64;
+        for i in 0..n {
+            let lim = chain.joints[i].qd_max;
+            let mag = out_qd[i].abs();
+            if mag > lim && mag > 0.0 {
+                s = s.min(lim / mag);
+            }
+        }
+        if s < 1.0 {
+            for i in 0..n {
+                let lim = chain.joints[i].qd_max;
+                out_qd[i] = (out_qd[i] * s).clamp(-lim, lim);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Velocity-level differential inverse kinematics:
+/// $$\dot{q} = J^\dagger_\lambda \dot{x}_d + (I - J^\dagger_\lambda J)\, k_{\mathrm{null}}(q_{\mathrm{nom}} - q)$$
+/// using the damped pseudoinverse $J^\dagger_\lambda = J^T(J J^T + \lambda^2 I)^{-1}$ with
+/// active-set joint position limit projection and direction-preserving uniform velocity scaling.
+pub fn solve_diff_ik(
+    chain: &SerialChain,
+    q: &[f64],
+    twist_des: &[f64; 6],
+    q_nom: Option<&[f64]>,
+    cfg: &DiffIkConfig,
+) -> Result<Vec<f64>, String> {
+    let mut qd = vec![0.0; chain.n_dof()];
+    solve_diff_ik_into(chain, q, twist_des, q_nom, cfg, &mut qd)?;
     Ok(qd)
 }
 
@@ -473,5 +557,66 @@ mod tests {
                 assert!((rot[r][c] - r_pi[r][c]).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn ik_never_degrades_unreachable_or_limited_pose() {
+        let mut chain = SerialChain::preset("Planar 2R", 2).unwrap();
+        chain.joints[1].q_min = 0.0;
+        chain.joints[1].q_max = 1.0;
+        let q_init = [0.0, 0.0];
+        let fk0 = chain.fk(&q_init).unwrap();
+        // Unreachable target along +x with posture pull far away
+        let target = [2.5, 0.0, 0.0];
+        let cfg = IkConfig {
+            use_orientation: false,
+            damping: 1e-3,
+            max_iters: 25,
+            tol: 1e-6,
+            posture_weight: 0.5,
+            rot_weight: 1.0,
+        };
+        let res = solve_ik(&chain, target, None, &q_init, Some(&[1.2, 0.9]), &cfg).unwrap();
+        let err0 = norm3(sub3(target, fk0.tcp_pos));
+        assert!(
+            res.pos_err_norm <= err0 + 1e-12,
+            "IK degraded unreachable pose: {} > {err0}",
+            res.pos_err_norm
+        );
+    }
+
+    #[test]
+    fn diff_ik_masks_joint_limits_and_scales_uniformly() {
+        let mut chain = SerialChain::preset("Planar 2R", 3).unwrap();
+        chain.joints[0].q_max = 0.2;
+        chain.joints[0].qd_max = 0.5;
+        chain.joints[1].qd_max = 10.0;
+        chain.joints[2].qd_max = 10.0;
+        // Joint 0 sits at upper limit q_max; moving in +y would push q0 > q_max
+        let q = [0.2, 0.3, -0.2];
+        let twist = [0.0, 0.4, 0.0, 0.0, 0.0, 0.0];
+        let cfg_lim = DiffIkConfig {
+            use_orientation: false,
+            damping: 1e-6,
+            null_gain: 0.0,
+            clamp_vel_limits: true,
+        };
+        let qd = solve_diff_ik(&chain, &q, &twist, None, &cfg_lim).unwrap();
+        assert!(qd[0] <= 1e-12, "joint 0 at q_max moved outward: qd[0]={}", qd[0]);
+        let j = chain.task_jacobian(&q).unwrap();
+        let vx: f64 = (0..3).map(|c| j.cols[c][0] * qd[c]).sum();
+        let vy: f64 = (0..3).map(|c| j.cols[c][1] * qd[c]).sum();
+        assert!(vx.abs() < 1e-6 && vy > 0.39, "twist not redistributed: ({vx}, {vy})");
+
+        // Uniform velocity scaling test: large twist exceeding qd_max[0] preserves twist direction
+        let q_mid = [0.0, 0.4, -0.3];
+        let twist_big = [2.0, -3.0, 0.0, 0.0, 0.0, 0.0];
+        let qd_s = solve_diff_ik(&chain, &q_mid, &twist_big, None, &cfg_lim).unwrap();
+        assert!(qd_s[0].abs() <= 0.5 + 1e-12);
+        let j_mid = chain.task_jacobian(&q_mid).unwrap();
+        let vx_s: f64 = (0..3).map(|c| j_mid.cols[c][0] * qd_s[c]).sum();
+        let vy_s: f64 = (0..3).map(|c| j_mid.cols[c][1] * qd_s[c]).sum();
+        let ratio = (vy_s / vx_s) - (twist_big[1] / twist_big[0]);
+        assert!(ratio.abs() < 1e-5, "Cartesian direction distorted by scaling: ({vx_s}, {vy_s})");
     }
 }

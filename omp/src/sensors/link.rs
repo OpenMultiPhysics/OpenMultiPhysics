@@ -80,9 +80,16 @@ pub struct SensorRt {
     contacts: Vec<ContactSensorItem>,
     /// raw frames / point clouds for `sens_camera` / `sens_lidar` components with `store_raw = true`
     raw: Vec<SensorRawCapture>,
+    /// when `true`, overwrite slot 0 in place instead of appending every captured frame/scan (used by `CoSim` RL rollouts)
+    latest_only: bool,
     /// held readings of all sensors (the result channels read it through `Probe::Vt`)
     out: Vec<f64>,
     pub buf: Arc<Mutex<Vec<f64>>>,
+    /// reusable scratch buffers for single-pass batched `sensor_contact` queries
+    batch_idx: Vec<usize>,
+    batch_bodies: Vec<i32>,
+    batch_counterparts: Vec<i32>,
+    batch_out: Vec<[f64; 9]>,
 }
 
 /// Channels of a sensor kind: (name, unit). Cameras take the second list for the depth mode.
@@ -168,6 +175,7 @@ pub(crate) fn build(
             let base = out.len();
             out.extend(std::iter::repeat_n(0.0, chans.len()));
             names.push((c.name.clone(), chans, base));
+            super::contact::register_visuals(cx, c, body);
             contacts.push(ContactSensorItem { body, counterpart, base, rate, next_t: 0.0 });
             continue;
         }
@@ -288,10 +296,46 @@ pub(crate) fn build(
     } else {
         cx.log.push(format!("sensors: {} contact force sensor(s)", contacts.len()));
     }
-    Ok(Some(SensorRt { has_chrono_sensor, items, contacts, raw, out, buf }))
+    let n_ct = contacts.len();
+    Ok(Some(SensorRt {
+        has_chrono_sensor,
+        items,
+        contacts,
+        raw,
+        latest_only: false,
+        out,
+        buf,
+        batch_idx: Vec::with_capacity(n_ct),
+        batch_bodies: Vec::with_capacity(n_ct),
+        batch_counterparts: Vec::with_capacity(n_ct),
+        batch_out: Vec::with_capacity(n_ct),
+    }))
 }
 
 impl SensorRt {
+    /// Controls whether raw camera frames and LiDAR scans (`store_raw = true`) overwrite slot 0 in
+    /// place (`true`, bounding memory to one frame per sensor during long `CoSim` / RL rollouts) or
+    /// accumulate full time history (`false`, default for batch `run.rs` studies).
+    pub fn set_latest_only(&mut self, latest_only: bool) {
+        self.latest_only = latest_only;
+    }
+
+    /// Returns `true` when this runtime only contains pure-Rust `sensor_contact` items (no
+    /// Chrono::Sensor GPU manager) and can be reset cleanly in-place during `CoSim::reset_in_place`.
+    pub fn can_reset_in_place(&self) -> bool {
+        !self.has_chrono_sensor && self.items.is_empty()
+    }
+
+    /// Resets contact-only sensor sampling schedules and held outputs back to `t = 0`.
+    pub fn reset_state(&mut self) {
+        for ct in self.contacts.iter_mut() {
+            ct.reset();
+        }
+        self.out.fill(0.0);
+        if let Ok(mut b) = self.buf.lock() {
+            b.fill(0.0);
+        }
+    }
     /// Captured raw camera frames and LiDAR point clouds (empty unless `store_raw = true`).
     pub fn raw_captures(&self) -> &[SensorRawCapture] {
         &self.raw
@@ -380,12 +424,30 @@ impl SensorRt {
                                 if let Some((w, h, ts, buf)) = sim.sensor_get_camera_depth(id, width * height)?
                                     && let SensorRawData::CameraDepth(frames) = &mut self.raw[ridx].data
                                 {
-                                    frames.push(CameraDepthFrame { t: ts, width: w, height: h, depth: buf });
+                                    let frame = CameraDepthFrame { t: ts, width: w, height: h, depth: buf };
+                                    if self.latest_only {
+                                        if frames.is_empty() {
+                                            frames.push(frame);
+                                        } else {
+                                            frames[0] = frame;
+                                        }
+                                    } else {
+                                        frames.push(frame);
+                                    }
                                 }
                             } else if let Some((w, h, ts, buf)) = sim.sensor_get_camera_rgba(id, width * height * 4)?
                                 && let SensorRawData::CameraRgba(frames) = &mut self.raw[ridx].data
                             {
-                                frames.push(CameraRgbaFrame { t: ts, width: w, height: h, rgba: buf });
+                                let frame = CameraRgbaFrame { t: ts, width: w, height: h, rgba: buf };
+                                if self.latest_only {
+                                    if frames.is_empty() {
+                                        frames.push(frame);
+                                    } else {
+                                        frames[0] = frame;
+                                    }
+                                } else {
+                                    frames.push(frame);
+                                }
                             }
                         }
                     }
@@ -422,7 +484,16 @@ impl SensorRt {
                         if let Some(ridx) = raw_idx
                             && let SensorRawData::Lidar(scans) = &mut self.raw[ridx].data
                         {
-                            scans.push(LidarPointCloud { t: ts, points: valid_pts });
+                            let scan = LidarPointCloud { t: ts, points: valid_pts };
+                            if self.latest_only {
+                                if scans.is_empty() {
+                                    scans.push(scan);
+                                } else {
+                                    scans[0] = scan;
+                                }
+                            } else {
+                                scans.push(scan);
+                            }
                         }
                     }
                 }
@@ -458,8 +529,26 @@ impl SensorRt {
         }
         if !self.contacts.is_empty() {
             let t = sim.time();
-            for ct in self.contacts.iter_mut() {
-                ct.sample(sim, t, &mut self.out)?;
+            self.batch_idx.clear();
+            self.batch_bodies.clear();
+            self.batch_counterparts.clear();
+            for (idx, ct) in self.contacts.iter().enumerate() {
+                if ct.is_due(t) {
+                    self.batch_idx.push(idx);
+                    self.batch_bodies.push(ct.body);
+                    self.batch_counterparts.push(ct.counterpart);
+                }
+            }
+            if !self.batch_idx.is_empty() {
+                self.batch_out.resize(self.batch_idx.len(), [0.0; 9]);
+                sim.contact_wrenches_batch(
+                    &self.batch_bodies,
+                    &self.batch_counterparts,
+                    &mut self.batch_out,
+                )?;
+                for (k, &idx) in self.batch_idx.iter().enumerate() {
+                    self.contacts[idx].update_from_wrench(self.batch_out[k], t, &mut self.out);
+                }
             }
         }
         if let Ok(mut b) = self.buf.lock() {

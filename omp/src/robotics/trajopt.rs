@@ -17,9 +17,9 @@
 //!
 //! All quantities use SI units (`[rad]`/`[m]`, `[rad/s]`/`[m/s]`, `[N·m]`/`[N]`, `[s]`).
 
-use crate::robotics::featherstone::{MAX_DOF, SerialChain, invert_spd, solve_spd};
-use faer::linalg::solvers::Solve;
-use faer::{Mat, Side};
+use crate::robotics::featherstone::{
+    AbaDerivativesStack, MAX_DOF, SerialChain, cholesky_solve, cholesky_spd, invert_spd_from_chol,
+};
 
 const MAX_STATE: usize = 2 * MAX_DOF;
 
@@ -262,10 +262,16 @@ fn check_state_control(chain: &SerialChain, x: &[f64], u: &[f64]) -> Result<usiz
     Ok(n)
 }
 
-fn cont_rhs(chain: &SerialChain, x: &[f64], u: &[f64], n: usize) -> Result<[f64; MAX_STATE], String> {
+#[inline]
+fn cont_rhs_stack(
+    chain: &SerialChain,
+    x: &[f64],
+    u: &[f64],
+    n: usize,
+) -> Result<[f64; MAX_STATE], String> {
     let q = &x[..n];
     let qd = &x[n..2 * n];
-    let qdd = chain.aba(q, qd, u)?;
+    let qdd = chain.aba_stack(q, qd, u)?;
     let mut f = [0.0; MAX_STATE];
     for i in 0..n {
         f[i] = qd[i];
@@ -274,30 +280,56 @@ fn cont_rhs(chain: &SerialChain, x: &[f64], u: &[f64], n: usize) -> Result<[f64;
     Ok(f)
 }
 
-fn cont_rhs_and_jac(
+#[inline]
+fn cont_rhs_and_blocks(
     chain: &SerialChain,
     x: &[f64],
     u: &[f64],
     n: usize,
-) -> Result<([f64; MAX_STATE], [[f64; MAX_STATE]; MAX_STATE], [[f64; MAX_DOF]; MAX_STATE]), String>
-{
+) -> Result<([f64; MAX_STATE], AbaDerivativesStack), String> {
     let q = &x[..n];
     let qd = &x[n..2 * n];
-    let d = chain.aba_derivatives(q, qd, u)?;
+    let d = chain.aba_derivatives_stack(q, qd, u)?;
     let mut f = [0.0; MAX_STATE];
-    let mut fx = [[0.0; MAX_STATE]; MAX_STATE];
-    let mut fu = [[0.0; MAX_DOF]; MAX_STATE];
     for i in 0..n {
         f[i] = qd[i];
         f[n + i] = d.qdd[i];
-        fx[i][n + i] = 1.0;
-        for j in 0..n {
-            fx[n + i][j] = d.dqdd_dq[i][j];
-            fx[n + i][n + j] = d.dqdd_dqd[i][j];
-            fu[n + i][j] = d.dqdd_dtau[i][j];
-        }
     }
-    Ok((f, fx, fu))
+    Ok((f, d))
+}
+
+fn rk4_step_stack(
+    chain: &SerialChain,
+    x: &[f64],
+    u: &[f64],
+    dt: f64,
+    n: usize,
+    x_next: &mut [f64],
+) -> Result<(), String> {
+    let nx = 2 * n;
+    let k1 = cont_rhs_stack(chain, x, u, n)?;
+
+    let mut x_tmp = [0.0; MAX_STATE];
+    for i in 0..nx {
+        x_tmp[i] = x[i] + 0.5 * dt * k1[i];
+    }
+    let k2 = cont_rhs_stack(chain, &x_tmp[..nx], u, n)?;
+
+    for i in 0..nx {
+        x_tmp[i] = x[i] + 0.5 * dt * k2[i];
+    }
+    let k3 = cont_rhs_stack(chain, &x_tmp[..nx], u, n)?;
+
+    for i in 0..nx {
+        x_tmp[i] = x[i] + dt * k3[i];
+    }
+    let k4 = cont_rhs_stack(chain, &x_tmp[..nx], u, n)?;
+
+    let h6 = dt / 6.0;
+    for i in 0..nx {
+        x_next[i] = x[i] + h6 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+    }
+    Ok(())
 }
 
 /// Propagates state $\mathbf{x}_k = [\mathbf{q}_k; \dot{\mathbf{q}}_k]$ by one 4-stage classical
@@ -307,31 +339,113 @@ pub fn rk4_step(chain: &SerialChain, x: &[f64], u: &[f64], dt: f64) -> Result<Ve
     if !dt.is_finite() || dt <= 0.0 {
         return Err(format!("dt ({dt}) must be finite and > 0"));
     }
+    let mut x_next = vec![0.0; 2 * n];
+    rk4_step_stack(chain, x, u, dt, n, &mut x_next)?;
+    Ok(x_next)
+}
+
+#[inline]
+fn stage_chain_blocks(
+    d: &AbaDerivativesStack,
+    prev_dx: &[[f64; MAX_STATE]; MAX_STATE],
+    prev_du: &[[f64; MAX_DOF]; MAX_STATE],
+    c_dt: f64,
+    n: usize,
+) -> ([[f64; MAX_STATE]; MAX_STATE], [[f64; MAX_DOF]; MAX_STATE]) {
     let nx = 2 * n;
-    let k1 = cont_rhs(chain, x, u, n)?;
+    let mut dx = [[0.0; MAX_STATE]; MAX_STATE];
+    let mut du = [[0.0; MAX_DOF]; MAX_STATE];
+    // Exploit Fx = [[0, I], [Fx10, Fx11]] and Fu = [[0], [Fu1]].
+    for r in 0..n {
+        for col in 0..nx {
+            let eye_top = if col == n + r { 1.0 } else { 0.0 };
+            dx[r][col] = eye_top + c_dt * prev_dx[n + r][col];
 
-    let mut x_tmp = [0.0; MAX_STATE];
-    for i in 0..nx {
-        x_tmp[i] = x[i] + 0.5 * dt * k1[i];
+            let base_bot = if col < n { d.dqdd_dq[r][col] } else { d.dqdd_dqd[r][col - n] };
+            let mut corr = 0.0;
+            for m in 0..n {
+                corr += d.dqdd_dq[r][m] * prev_dx[m][col]
+                    + d.dqdd_dqd[r][m] * prev_dx[n + m][col];
+            }
+            dx[n + r][col] = base_bot + c_dt * corr;
+        }
+        for col in 0..n {
+            du[r][col] = c_dt * prev_du[n + r][col];
+
+            let mut corr = 0.0;
+            for m in 0..n {
+                corr += d.dqdd_dq[r][m] * prev_du[m][col]
+                    + d.dqdd_dqd[r][m] * prev_du[n + m][col];
+            }
+            du[n + r][col] = d.dqdd_dtau[r][col] + c_dt * corr;
+        }
     }
-    let k2 = cont_rhs(chain, &x_tmp[..nx], u, n)?;
+    (dx, du)
+}
 
+fn rk4_step_and_sens_stack(
+    chain: &SerialChain,
+    x: &[f64],
+    u: &[f64],
+    dt: f64,
+    n: usize,
+    x_next: &mut [f64],
+    a_out: &mut [[f64; MAX_STATE]; MAX_STATE],
+    b_out: &mut [[f64; MAX_DOF]; MAX_STATE],
+) -> Result<(), String> {
+    let nx = 2 * n;
+    let (k1, d1) = cont_rhs_and_blocks(chain, x, u, n)?;
+
+    let mut x2 = [0.0; MAX_STATE];
     for i in 0..nx {
-        x_tmp[i] = x[i] + 0.5 * dt * k2[i];
+        x2[i] = x[i] + 0.5 * dt * k1[i];
     }
-    let k3 = cont_rhs(chain, &x_tmp[..nx], u, n)?;
+    let (k2, d2) = cont_rhs_and_blocks(chain, &x2[..nx], u, n)?;
 
+    let mut x3 = [0.0; MAX_STATE];
     for i in 0..nx {
-        x_tmp[i] = x[i] + dt * k3[i];
+        x3[i] = x[i] + 0.5 * dt * k2[i];
     }
-    let k4 = cont_rhs(chain, &x_tmp[..nx], u, n)?;
+    let (k3, d3) = cont_rhs_and_blocks(chain, &x3[..nx], u, n)?;
 
-    let mut x_next = vec![0.0; nx];
+    let mut x4 = [0.0; MAX_STATE];
+    for i in 0..nx {
+        x4[i] = x[i] + dt * k3[i];
+    }
+    let (k4, d4) = cont_rhs_and_blocks(chain, &x4[..nx], u, n)?;
+
     let h6 = dt / 6.0;
     for i in 0..nx {
         x_next[i] = x[i] + h6 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
     }
-    Ok(x_next)
+
+    let mut dk1_dx = [[0.0; MAX_STATE]; MAX_STATE];
+    let mut dk1_du = [[0.0; MAX_DOF]; MAX_STATE];
+    for r in 0..n {
+        dk1_dx[r][n + r] = 1.0;
+        for c in 0..n {
+            dk1_dx[n + r][c] = d1.dqdd_dq[r][c];
+            dk1_dx[n + r][n + c] = d1.dqdd_dqd[r][c];
+            dk1_du[n + r][c] = d1.dqdd_dtau[r][c];
+        }
+    }
+
+    let (dk2_dx, dk2_du) = stage_chain_blocks(&d2, &dk1_dx, &dk1_du, 0.5 * dt, n);
+    let (dk3_dx, dk3_du) = stage_chain_blocks(&d3, &dk2_dx, &dk2_du, 0.5 * dt, n);
+    let (dk4_dx, dk4_du) = stage_chain_blocks(&d4, &dk3_dx, &dk3_du, dt, n);
+
+    for r in 0..nx {
+        for col in 0..nx {
+            let eye = if r == col { 1.0 } else { 0.0 };
+            a_out[r][col] =
+                eye + h6 * (dk1_dx[r][col] + 2.0 * dk2_dx[r][col] + 2.0 * dk3_dx[r][col] + dk4_dx[r][col]);
+        }
+        for col in 0..n {
+            b_out[r][col] =
+                h6 * (dk1_du[r][col] + 2.0 * dk2_du[r][col] + 2.0 * dk3_du[r][col] + dk4_du[r][col]);
+        }
+    }
+    Ok(())
 }
 
 /// Propagates state $\mathbf{x}_k$ by one RK4 step and computes exact analytical discrete-time
@@ -349,85 +463,12 @@ pub fn rk4_step_and_sens(
         return Err(format!("dt ({dt}) must be finite and > 0"));
     }
     let nx = 2 * n;
-
-    let (k1, fx1, fu1) = cont_rhs_and_jac(chain, x, u, n)?;
-    let mut x2 = [0.0; MAX_STATE];
-    for i in 0..nx {
-        x2[i] = x[i] + 0.5 * dt * k1[i];
-    }
-    let (k2, fx2, fu2) = cont_rhs_and_jac(chain, &x2[..nx], u, n)?;
-
-    let mut x3 = [0.0; MAX_STATE];
-    for i in 0..nx {
-        x3[i] = x[i] + 0.5 * dt * k2[i];
-    }
-    let (k3, fx3, fu3) = cont_rhs_and_jac(chain, &x3[..nx], u, n)?;
-
-    let mut x4 = [0.0; MAX_STATE];
-    for i in 0..nx {
-        x4[i] = x[i] + dt * k3[i];
-    }
-    let (k4, fx4, fu4) = cont_rhs_and_jac(chain, &x4[..nx], u, n)?;
-
-    let h6 = dt / 6.0;
     let mut x_next = vec![0.0; nx];
-    for i in 0..nx {
-        x_next[i] = x[i] + h6 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-    }
-
-    // Exact chain rule across the 4 stages:
-    // dk_s/dx = Fx_s * (I + c_s * dt * dk_{s-1}/dx)
-    // dk_s/du = Fu_s + c_s * dt * Fx_s * dk_{s-1}/du
-    let dk1_dx = fx1;
-    let dk1_du = fu1;
-
-    let stage_chain = |fx: &[[f64; MAX_STATE]; MAX_STATE],
-                       fu: &[[f64; MAX_DOF]; MAX_STATE],
-                       prev_dx: &[[f64; MAX_STATE]; MAX_STATE],
-                       prev_du: &[[f64; MAX_DOF]; MAX_STATE],
-                       c_dt: f64| {
-        let mut dx = [[0.0; MAX_STATE]; MAX_STATE];
-        let mut du = [[0.0; MAX_DOF]; MAX_STATE];
-        let mut jac_x_prev = [[0.0; MAX_STATE]; MAX_STATE];
-        for r in 0..nx {
-            for col in 0..nx {
-                jac_x_prev[r][col] = if r == col { 1.0 } else { 0.0 } + c_dt * prev_dx[r][col];
-            }
-        }
-        for r in 0..nx {
-            for col in 0..nx {
-                let mut s = 0.0;
-                for m in 0..nx {
-                    s += fx[r][m] * jac_x_prev[m][col];
-                }
-                dx[r][col] = s;
-            }
-            for col in 0..n {
-                let mut s = fu[r][col];
-                for m in 0..nx {
-                    s += c_dt * fx[r][m] * prev_du[m][col];
-                }
-                du[r][col] = s;
-            }
-        }
-        (dx, du)
-    };
-
-    let (dk2_dx, dk2_du) = stage_chain(&fx2, &fu2, &dk1_dx, &dk1_du, 0.5 * dt);
-    let (dk3_dx, dk3_du) = stage_chain(&fx3, &fu3, &dk2_dx, &dk2_du, 0.5 * dt);
-    let (dk4_dx, dk4_du) = stage_chain(&fx4, &fu4, &dk3_dx, &dk3_du, dt);
-
-    let mut a = vec![vec![0.0; nx]; nx];
-    let mut b = vec![vec![0.0; n]; nx];
-    for r in 0..nx {
-        for col in 0..nx {
-            let eye = if r == col { 1.0 } else { 0.0 };
-            a[r][col] = eye + h6 * (dk1_dx[r][col] + 2.0 * dk2_dx[r][col] + 2.0 * dk3_dx[r][col] + dk4_dx[r][col]);
-        }
-        for col in 0..n {
-            b[r][col] = h6 * (dk1_du[r][col] + 2.0 * dk2_du[r][col] + 2.0 * dk3_du[r][col] + dk4_du[r][col]);
-        }
-    }
+    let mut a_stack = [[0.0; MAX_STATE]; MAX_STATE];
+    let mut b_stack = [[0.0; MAX_DOF]; MAX_STATE];
+    rk4_step_and_sens_stack(chain, x, u, dt, n, &mut x_next, &mut a_stack, &mut b_stack)?;
+    let a = (0..nx).map(|r| a_stack[r][..nx].to_vec()).collect();
+    let b = (0..nx).map(|r| b_stack[r][..n].to_vec()).collect();
     Ok(Rk4StepSens { x_next, a, b })
 }
 
@@ -468,7 +509,8 @@ fn solve_box_qp(
     for i in 0..dim {
         du[i] = 0.0_f64.clamp(lo[i], hi[i]);
     }
-    if let Ok(neg_sol) = solve_spd(h, g, dim) {
+    if let Ok(l_h) = cholesky_spd(h, dim) {
+        let neg_sol = cholesky_solve(&l_h, g, dim);
         let mut cand = [0.0; MAX_DOF];
         for i in 0..dim {
             cand[i] = (-neg_sol[i]).clamp(lo[i], hi[i]);
@@ -514,7 +556,8 @@ fn solve_box_qp(
             }
         }
         let mut d = [0.0; MAX_DOF];
-        if let Ok(df) = solve_spd(&hff, &neg_gf, n_free) {
+        if let Ok(l_ff) = cholesky_spd(&hff, n_free) {
+            let df = cholesky_solve(&l_ff, &neg_gf, n_free);
             for r in 0..n_free {
                 d[free_idx[r]] = df[r];
             }
@@ -577,7 +620,8 @@ fn solve_box_qp(
                 hff[r][c] = h[ir][free_indices[c]];
             }
         }
-        hff_inv = invert_spd(&hff, n_free)?;
+        let l_ff = cholesky_spd(&hff, n_free)?;
+        hff_inv = invert_spd_from_chol(&l_ff, n_free);
     }
 
     Ok(BoxQpSolution { du, free, hff_inv, free_indices, n_free })
@@ -685,7 +729,25 @@ pub fn solve_ilqr(
         Ok(c)
     };
 
-    let eval_cost = |xs: &[Vec<f64>], us: &[Vec<f64>]| -> Result<f64, String> {
+    let mut x = vec![[0.0; MAX_STATE]; horizon_n + 1];
+    let mut u = vec![[0.0; MAX_DOF]; horizon_n];
+    for i in 0..n {
+        x[0][i] = q0[i];
+        x[0][n + i] = qd0[i];
+    }
+    let x0 = x[0];
+    for (k, uk) in u_init.iter().enumerate() {
+        for i in 0..n {
+            u[k][i] = uk[i].clamp(cfg.u_min[i], cfg.u_max[i]);
+        }
+    }
+    for k in 0..horizon_n {
+        let mut x_next = [0.0; MAX_STATE];
+        rk4_step_stack(chain, &x[k][..nx], &u[k][..n], cfg.dt, n, &mut x_next[..nx])?;
+        x[k + 1] = x_next;
+    }
+
+    let eval_cost = |xs: &[[f64; MAX_STATE]], us: &[[f64; MAX_DOF]]| -> Result<f64, String> {
         let mut total = 0.0;
         for k in 0..horizon_n {
             for i in 0..n {
@@ -738,35 +800,102 @@ pub fn solve_ilqr(
         Ok(total)
     };
 
-    let mut x0 = Vec::with_capacity(nx);
-    x0.extend_from_slice(q0);
-    x0.extend_from_slice(qd0);
-
-    let mut u: Vec<Vec<f64>> = u_init
-        .iter()
-        .map(|uk| (0..n).map(|i| uk[i].clamp(cfg.u_min[i], cfg.u_max[i])).collect())
-        .collect();
-    let mut x = vec![vec![0.0; nx]; horizon_n + 1];
-    x[0] = x0.clone();
-    for k in 0..horizon_n {
-        x[k + 1] = rk4_step(chain, &x[k], &u[k], cfg.dt)?;
-    }
-
     let mut cost = eval_cost(&x, &u)?;
     let mut cost_history = vec![cost];
     let mut mu = cfg.mu_init.max(0.0);
     let mut dmu = 2.0f64;
-    let mut k_gains = vec![vec![vec![0.0; nx]; n]; horizon_n];
+    let mut k_gains = vec![[[0.0; MAX_STATE]; MAX_DOF]; horizon_n];
     let mut k_ff = vec![[0.0; MAX_DOF]; horizon_n];
     let mut converged = false;
 
+    // Preallocated buffers reused across outer iterations, mu retries, and line-search trials.
+    let mut a_mats = vec![[[0.0; MAX_STATE]; MAX_STATE]; horizon_n];
+    let mut b_mats = vec![[[0.0; MAX_DOF]; MAX_STATE]; horizon_n];
+    let mut lx_buf = vec![[0.0; MAX_STATE]; horizon_n];
+    let mut lu_buf = vec![[0.0; MAX_DOF]; horizon_n];
+    let mut lxx_buf = vec![[[0.0; MAX_STATE]; MAX_STATE]; horizon_n];
+    let mut luu_buf = vec![[[0.0; MAX_DOF]; MAX_DOF]; horizon_n];
+    let mut xn = vec![[0.0; MAX_STATE]; horizon_n + 1];
+    let mut un = vec![[0.0; MAX_DOF]; horizon_n];
+
     for _iter in 0..cfg.max_iters {
-        let mut a_mats = Vec::with_capacity(horizon_n);
-        let mut b_mats = Vec::with_capacity(horizon_n);
         for k in 0..horizon_n {
-            let sens = rk4_step_and_sens(chain, &x[k], &u[k], cfg.dt)?;
-            a_mats.push(sens.a);
-            b_mats.push(sens.b);
+            let mut x_unused = [0.0; MAX_STATE];
+            rk4_step_and_sens_stack(
+                chain,
+                &x[k][..nx],
+                &u[k][..n],
+                cfg.dt,
+                n,
+                &mut x_unused[..nx],
+                &mut a_mats[k],
+                &mut b_mats[k],
+            )?;
+
+            let mut lx = [0.0; MAX_STATE];
+            let mut lu = [0.0; MAX_DOF];
+            let mut lxx = [[0.0; MAX_STATE]; MAX_STATE];
+            let mut luu = [[0.0; MAX_DOF]; MAX_DOF];
+            for i in 0..n {
+                lx[i] = cfg.q_weights[i] * (x[k][i] - get_q_ref(k, i));
+                lx[n + i] = cfg.qd_weights[i] * (x[k][n + i] - get_qd_ref(k, i));
+                lu[i] = cfg.r_weights[i] * (u[k][i] - get_u_ref(k, i));
+                lxx[i][i] = cfg.q_weights[i];
+                lxx[n + i][n + i] = cfg.qd_weights[i];
+                luu[i][i] = cfg.r_weights[i];
+            }
+            let tcp_t = cfg.tcp_targets.as_ref().and_then(|v| v.get(k).copied());
+            let z_min_k = cfg.tcp_z_min.as_ref().and_then(|v| v.get(k).copied());
+            if tcp_t.is_some() || z_min_k.is_some() {
+                let mut gq = [0.0; MAX_DOF];
+                let mut hqq = [[0.0; MAX_DOF]; MAX_DOF];
+                let _ = tcp_cost_and_derivs(
+                    &x[k][..n],
+                    tcp_t.unwrap_or([0.0; 3]),
+                    if tcp_t.is_some() { cfg.tcp_weights } else { [0.0; 3] },
+                    z_min_k,
+                    cfg.w_obstacle,
+                    &mut gq,
+                    &mut hqq,
+                )?;
+                for i in 0..n {
+                    lx[i] += gq[i];
+                    for j in 0..n {
+                        lxx[i][j] += hqq[i][j];
+                    }
+                }
+            }
+            lx_buf[k] = lx;
+            lu_buf[k] = lu;
+            lxx_buf[k] = lxx;
+            luu_buf[k] = luu;
+        }
+
+        let mut vx_f = [0.0; MAX_STATE];
+        let mut vxx_f = [[0.0; MAX_STATE]; MAX_STATE];
+        for i in 0..n {
+            vx_f[i] = cfg.qf_weights[i] * (x[horizon_n][i] - get_q_ref(horizon_n, i));
+            vx_f[n + i] = cfg.qdf_weights[i] * (x[horizon_n][n + i] - get_qd_ref(horizon_n, i));
+            vxx_f[i][i] = cfg.qf_weights[i];
+            vxx_f[n + i][n + i] = cfg.qdf_weights[i];
+        }
+        let mut gq_f = [0.0; MAX_DOF];
+        let mut hqq_f = [[0.0; MAX_DOF]; MAX_DOF];
+        let z_min_f = cfg.tcp_z_min.as_ref().and_then(|v| v.get(horizon_n).copied());
+        let _ = tcp_cost_and_derivs(
+            &x[horizon_n][..n],
+            cfg.tcp_target_f.unwrap_or([0.0; 3]),
+            if cfg.tcp_target_f.is_some() { cfg.tcp_weights_f } else { [0.0; 3] },
+            z_min_f,
+            cfg.w_obstacle,
+            &mut gq_f,
+            &mut hqq_f,
+        )?;
+        for i in 0..n {
+            vx_f[i] += gq_f[i];
+            for j in 0..n {
+                vxx_f[i][j] += hqq_f[i][j];
+            }
         }
 
         // Backward Riccati pass with Levenberg-Marquardt damping retry
@@ -774,77 +903,22 @@ pub fn solve_ilqr(
         let mut dv1_sum = 0.0;
         let mut dv2_sum = 0.0;
         while !back_ok {
-            let mut vx = [0.0; MAX_STATE];
-            let mut vxx = [[0.0; MAX_STATE]; MAX_STATE];
-            for i in 0..n {
-                vx[i] = cfg.qf_weights[i] * (x[horizon_n][i] - get_q_ref(horizon_n, i));
-                vx[n + i] = cfg.qdf_weights[i] * (x[horizon_n][n + i] - get_qd_ref(horizon_n, i));
-                vxx[i][i] = cfg.qf_weights[i];
-                vxx[n + i][n + i] = cfg.qdf_weights[i];
-            }
-            let mut gq_f = [0.0; MAX_DOF];
-            let mut hqq_f = [[0.0; MAX_DOF]; MAX_DOF];
-            let z_min_f = cfg.tcp_z_min.as_ref().and_then(|v| v.get(horizon_n).copied());
-            let _ = tcp_cost_and_derivs(
-                &x[horizon_n][..n],
-                cfg.tcp_target_f.unwrap_or([0.0; 3]),
-                if cfg.tcp_target_f.is_some() { cfg.tcp_weights_f } else { [0.0; 3] },
-                z_min_f,
-                cfg.w_obstacle,
-                &mut gq_f,
-                &mut hqq_f,
-            )?;
-            for i in 0..n {
-                vx[i] += gq_f[i];
-                for j in 0..n {
-                    vxx[i][j] += hqq_f[i][j];
-                }
-            }
-
+            let mut vx = vx_f;
+            let mut vxx = vxx_f;
             dv1_sum = 0.0;
             dv2_sum = 0.0;
             let mut failed = false;
 
             for k in (0..horizon_n).rev() {
-                let mut lx = [0.0; MAX_STATE];
-                let mut lu = [0.0; MAX_DOF];
-                let mut lxx = [[0.0; MAX_STATE]; MAX_STATE];
-                let mut luu = [[0.0; MAX_DOF]; MAX_DOF];
-                for i in 0..n {
-                    lx[i] = cfg.q_weights[i] * (x[k][i] - get_q_ref(k, i));
-                    lx[n + i] = cfg.qd_weights[i] * (x[k][n + i] - get_qd_ref(k, i));
-                    lu[i] = cfg.r_weights[i] * (u[k][i] - get_u_ref(k, i));
-                    lxx[i][i] = cfg.q_weights[i];
-                    lxx[n + i][n + i] = cfg.qd_weights[i];
-                    luu[i][i] = cfg.r_weights[i];
-                }
-                let tcp_t = cfg.tcp_targets.as_ref().and_then(|v| v.get(k).copied());
-                let z_min_k = cfg.tcp_z_min.as_ref().and_then(|v| v.get(k).copied());
-                if tcp_t.is_some() || z_min_k.is_some() {
-                    let mut gq = [0.0; MAX_DOF];
-                    let mut hqq = [[0.0; MAX_DOF]; MAX_DOF];
-                    let _ = tcp_cost_and_derivs(
-                        &x[k][..n],
-                        tcp_t.unwrap_or([0.0; 3]),
-                        if tcp_t.is_some() { cfg.tcp_weights } else { [0.0; 3] },
-                        z_min_k,
-                        cfg.w_obstacle,
-                        &mut gq,
-                        &mut hqq,
-                    )?;
-                    for i in 0..n {
-                        lx[i] += gq[i];
-                        for j in 0..n {
-                            lxx[i][j] += hqq[i][j];
-                        }
-                    }
-                }
-
+                let lx = &lx_buf[k];
+                let lu = &lu_buf[k];
+                let lxx = &lxx_buf[k];
+                let luu = &luu_buf[k];
                 let ak = &a_mats[k];
                 let bk = &b_mats[k];
 
                 // Q_x = l_x + A^T V_x,  Q_u = l_u + B^T V_x
-                let mut qx = lx;
+                let mut qx = *lx;
                 for i in 0..nx {
                     let mut s = 0.0;
                     for m in 0..nx {
@@ -852,7 +926,7 @@ pub fn solve_ilqr(
                     }
                     qx[i] += s;
                 }
-                let mut qu = lu;
+                let mut qu = *lu;
                 for i in 0..n {
                     let mut s = 0.0;
                     for m in 0..nx {
@@ -861,7 +935,7 @@ pub fn solve_ilqr(
                     qu[i] += s;
                 }
 
-                // Unregularized Q_xx, Q_ux, Q_uu for value backup
+                // (V_xx + mu*I) * A = V_xx*A + mu*A, (V_xx + mu*I) * B = V_xx*B + mu*B
                 let mut vxx_a = [[0.0; MAX_STATE]; MAX_STATE];
                 let mut vxx_b = [[0.0; MAX_DOF]; MAX_STATE];
                 let mut vreg_a = [[0.0; MAX_STATE]; MAX_STATE];
@@ -869,35 +943,27 @@ pub fn solve_ilqr(
                 for r in 0..nx {
                     for c in 0..nx {
                         let mut s = 0.0;
-                        let mut sr = 0.0;
                         for m in 0..nx {
-                            let vm = vxx[r][m];
-                            let vm_reg = vm + if r == m { mu } else { 0.0 };
-                            s += vm * ak[m][c];
-                            sr += vm_reg * ak[m][c];
+                            s += vxx[r][m] * ak[m][c];
                         }
                         vxx_a[r][c] = s;
-                        vreg_a[r][c] = sr;
+                        vreg_a[r][c] = s + mu * ak[r][c];
                     }
                     for c in 0..n {
                         let mut s = 0.0;
-                        let mut sr = 0.0;
                         for m in 0..nx {
-                            let vm = vxx[r][m];
-                            let vm_reg = vm + if r == m { mu } else { 0.0 };
-                            s += vm * bk[m][c];
-                            sr += vm_reg * bk[m][c];
+                            s += vxx[r][m] * bk[m][c];
                         }
                         vxx_b[r][c] = s;
-                        vreg_b[r][c] = sr;
+                        vreg_b[r][c] = s + mu * bk[r][c];
                     }
                 }
 
-                let mut qxx = lxx;
+                let mut qxx = *lxx;
                 let mut qux = [[0.0; MAX_STATE]; MAX_DOF];
-                let mut quu = luu;
+                let mut quu = *luu;
                 let mut qux_reg = [[0.0; MAX_STATE]; MAX_DOF];
-                let mut quu_reg = luu;
+                let mut quu_reg = *luu;
                 for r in 0..nx {
                     for c in 0..nx {
                         let mut s = 0.0;
@@ -1037,9 +1103,7 @@ pub fn solve_ilqr(
         let mut accepted = false;
         let alphas = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
         for &alpha in &alphas {
-            let mut xn = vec![vec![0.0; nx]; horizon_n + 1];
-            let mut un = vec![vec![0.0; n]; horizon_n];
-            xn[0] = x0.clone();
+            xn[0] = x0;
             let mut rollout_ok = true;
             for k in 0..horizon_n {
                 for i in 0..n {
@@ -1049,13 +1113,15 @@ pub fn solve_ilqr(
                     }
                     un[k][i] = (u[k][i] + alpha * k_ff[k][i] + fb).clamp(cfg.u_min[i], cfg.u_max[i]);
                 }
-                match rk4_step(chain, &xn[k], &un[k], cfg.dt) {
-                    Ok(next) => {
-                        if next.iter().any(|v| !v.is_finite()) || next[n..].iter().any(|v| v.abs() > 1e4) {
+                let (xk, xnext) = xn.split_at_mut(k + 1);
+                match rk4_step_stack(chain, &xk[k][..nx], &un[k][..n], cfg.dt, n, &mut xnext[0][..nx]) {
+                    Ok(()) => {
+                        if xnext[0][..nx].iter().any(|v| !v.is_finite())
+                            || xnext[0][n..nx].iter().any(|v| v.abs() > 1e4)
+                        {
                             rollout_ok = false;
                             break;
                         }
-                        xn[k + 1] = next;
                     }
                     Err(_) => {
                         rollout_ok = false;
@@ -1072,13 +1138,18 @@ pub fn solve_ilqr(
             };
             let dj_exp = -(alpha * dv1_sum + alpha * alpha * dv2_sum);
             let dcost = cost - new_cost;
-            if (dj_exp > 0.0 && dcost / dj_exp > 1e-4) || dcost > 1e-12 {
+            let accept_step = if dj_exp > 1e-12 {
+                dcost / dj_exp > 1e-4
+            } else {
+                dcost > 0.0
+            };
+            if accept_step {
                 let max_k = k_ff
                     .iter()
                     .flat_map(|row| row[..n].iter().map(|v| v.abs()))
                     .fold(0.0f64, f64::max);
-                x = xn;
-                u = un;
+                std::mem::swap(&mut x, &mut xn);
+                std::mem::swap(&mut u, &mut un);
                 cost = new_cost;
                 cost_history.push(cost);
                 dmu = (dmu * 0.5).min(0.5);
@@ -1111,12 +1182,17 @@ pub fn solve_ilqr(
     }
 
     let q_traj = x.iter().map(|s| s[..n].to_vec()).collect();
-    let qd_traj = x.iter().map(|s| s[n..].to_vec()).collect();
+    let qd_traj = x.iter().map(|s| s[n..nx].to_vec()).collect();
+    let u_traj = u.iter().map(|row| row[..n].to_vec()).collect();
+    let k_gains_out = k_gains
+        .iter()
+        .map(|mat| (0..n).map(|r| mat[r][..nx].to_vec()).collect())
+        .collect();
     Ok(IlqrResult {
         q_traj,
         qd_traj,
-        u_traj: u,
-        k_gains,
+        u_traj,
+        k_gains: k_gains_out,
         cost_history,
         converged,
     })
@@ -1127,10 +1203,11 @@ pub fn solve_ilqr(
 // ------------------------------------------------------------------------------------------------
 
 #[inline]
-fn add_gn_residual(
+fn add_gn_residual_band(
     f_cost: &mut f64,
     g_cost: &mut [f64],
-    h_cost: &mut Mat<f64>,
+    h_cost_band: &mut [f64],
+    stride: usize,
     need_jac: bool,
     cols: &[(usize, f64)],
     val: f64,
@@ -1140,9 +1217,61 @@ fn add_gn_residual(
         for &(ci, wi) in cols {
             g_cost[ci] += wi * val;
             for &(cj, wj) in cols {
-                h_cost[(ci, cj)] += wi * wj;
+                if ci >= cj {
+                    h_cost_band[ci * stride + (ci - cj)] += wi * wj;
+                }
             }
         }
+    }
+}
+
+/// In-place lower-triangular banded Cholesky factorization $A = L L^T$.
+/// Entry $(i, j)$ with $i \ge j$ and $i - j \le \text{bw}$ is stored at `band[i * (bw + 1) + (i - j)]`.
+fn banded_cholesky(band: &mut [f64], dim: usize, bw: usize) -> Result<(), String> {
+    let stride = bw + 1;
+    for i in 0..dim {
+        let j_start = i.saturating_sub(bw);
+        let row_i = i * stride;
+        for j in j_start..=i {
+            let d = i - j;
+            let row_j = j * stride;
+            let max_m = j - j_start;
+            let mut sum = band[row_i + d];
+            for m in 1..=max_m {
+                sum -= band[row_i + d + m] * band[row_j + m];
+            }
+            if d == 0 {
+                if !sum.is_finite() || sum <= 1e-18 {
+                    return Err("banded SPD Cholesky failed".into());
+                }
+                band[row_i] = sum.sqrt();
+            } else {
+                band[row_i + d] = sum / band[row_j];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Solves $(L L^T) x = b$ where lower-triangular banded factor $L$ has half-bandwidth `bw`.
+fn banded_solve(l_band: &[f64], dim: usize, bw: usize, rhs: &[f64], x: &mut [f64]) {
+    let stride = bw + 1;
+    for i in 0..dim {
+        let row_i = i * stride;
+        let max_m = i.min(bw);
+        let mut s = rhs[i];
+        for m in 1..=max_m {
+            s -= l_band[row_i + m] * x[i - m];
+        }
+        x[i] = s / l_band[row_i];
+    }
+    for i in (0..dim).rev() {
+        let mut s = x[i];
+        let max_d = (dim - 1 - i).min(bw);
+        for d in 1..=max_d {
+            s -= l_band[(i + d) * stride + d] * x[i + d];
+        }
+        x[i] = s / l_band[i * stride];
     }
 }
 
@@ -1167,15 +1296,15 @@ pub fn hermite_simpson_defects(
     let h = horizon / (n_seg as f64);
     let nx = 2 * n;
 
-    let mut x = vec![vec![0.0; nx]; n_seg + 1];
+    let mut x = vec![[0.0; MAX_STATE]; n_seg + 1];
     let mut f = vec![[0.0; MAX_STATE]; n_seg + 1];
     for k in 0..=n_seg {
         if q[k].len() != n || qd[k].len() != n || u[k].len() != n {
             return Err(format!("knot {k} length mismatch with chain DOF ({n})"));
         }
         x[k][..n].copy_from_slice(&q[k]);
-        x[k][n..].copy_from_slice(&qd[k]);
-        f[k] = cont_rhs(chain, &x[k], &u[k], n)?;
+        x[k][n..nx].copy_from_slice(&qd[k]);
+        f[k] = cont_rhs_stack(chain, &x[k][..nx], &u[k], n)?;
     }
 
     let mut defects = Vec::with_capacity(n_seg);
@@ -1187,7 +1316,7 @@ pub fn hermite_simpson_defects(
         for i in 0..nx {
             xc[i] = 0.5 * (x[k][i] + x[k + 1][i]) + (h / 8.0) * (f[k][i] - f[k + 1][i]);
         }
-        let fc = cont_rhs(chain, &xc[..nx], &u_mid[k], n)?;
+        let fc = cont_rhs_stack(chain, &xc[..nx], &u_mid[k], n)?;
         let mut dk = vec![0.0; nx];
         for i in 0..nx {
             dk[i] = x[k + 1][i] - x[k][i] - (h / 6.0) * (f[k][i] + 4.0 * fc[i] + f[k + 1][i]);
@@ -1198,7 +1327,7 @@ pub fn hermite_simpson_defects(
 }
 
 /// Solves a boundary-value trajectory optimization problem using Hermite–Simpson direct
-/// collocation with Augmented Lagrangian + active-set Projected Gauss–Newton using exact
+/// collocation with Augmented Lagrangian + banded active-set Projected Gauss–Newton using exact
 /// analytical dynamics derivatives from [`SerialChain::aba_derivatives`].
 pub fn solve_direct_collocation(
     chain: &SerialChain,
@@ -1224,9 +1353,11 @@ pub fn solve_direct_collocation(
     }
 
     let h = cfg.horizon / (n_seg as f64);
-    let knot_stride = 3 * n;
-    let um_offset = (n_seg + 1) * knot_stride;
-    let dim = um_offset + n_seg * n;
+    // Interleaved segment ordering: [q_k(n), qd_k(n), u_k(n), u_mid_k(n)] for k < n_seg,
+    // followed by terminal knot [q_N(n), qd_N(n), u_N(n)]. Segment k spans 7*n contiguous vars,
+    // bounding the normal matrix half-bandwidth to <= 7*n - 1 regardless of n_seg.
+    let knot_stride = 4 * n;
+    let dim = n_seg * knot_stride + 3 * n;
 
     let mut z = vec![0.0; dim];
     let mut lo = vec![-1e6; dim];
@@ -1261,11 +1392,11 @@ pub fn solve_direct_collocation(
     for k in 0..n_seg {
         let u0 = &u_init[k.min(u_init.len() - 1)];
         let u1 = &u_init[(k + 1).min(u_init.len() - 1)];
+        let um_base = k * knot_stride + 3 * n;
         for i in 0..n {
-            let idx = um_offset + k * n + i;
-            lo[idx] = cfg.u_min[i];
-            hi[idx] = cfg.u_max[i];
-            z[idx] = 0.5 * (u0[i] + u1[i]);
+            lo[um_base + i] = cfg.u_min[i];
+            hi[um_base + i] = cfg.u_max[i];
+            z[um_base + i] = 0.5 * (u0[i] + u1[i]);
         }
     }
 
@@ -1299,61 +1430,91 @@ pub fn solve_direct_collocation(
     let n_per = usize::from(cfg.periodic_q) * n + usize::from(cfg.periodic_qd) * n;
     let m_eq = n_def + n_per;
 
-    struct EvalOut {
-        f_cost: f64,
+    let bw_max = (7 * n - 1).min(dim.saturating_sub(1));
+    let stride_max = bw_max + 1;
+
+    struct CollocWork {
+        f_k: Vec<[f64; MAX_STATE]>,
+        d_k: Vec<AbaDerivativesStack>,
         g_cost: Vec<f64>,
-        h_cost: Mat<f64>,
+        h_cost_band: Vec<f64>,
         c_eq: Vec<f64>,
-        j_eq: Mat<f64>,
+        /// Column-major `2n x 7n` defect Jacobian per segment: `j_segs[seg][col][row]`.
+        j_segs: Vec<[[f64; MAX_STATE]; 7 * MAX_DOF]>,
     }
 
-    let eval_all = |zv: &[f64], need_jac: bool| -> Result<EvalOut, String> {
-        let mut f_k = vec![[0.0; MAX_STATE]; n_seg + 1];
-        let mut fx_k = vec![[[0.0; MAX_STATE]; MAX_STATE]; n_seg + 1];
-        let mut fu_k = vec![[[0.0; MAX_DOF]; MAX_STATE]; n_seg + 1];
-        for k in 0..=n_seg {
-            let xk = &zv[k * knot_stride..k * knot_stride + nx];
-            let uk = &zv[k * knot_stride + nx..k * knot_stride + 3 * n];
-            if need_jac {
-                (f_k[k], fx_k[k], fu_k[k]) = cont_rhs_and_jac(chain, xk, uk, n)?;
+    let zero_deriv = AbaDerivativesStack {
+        qdd: [0.0; MAX_DOF],
+        dqdd_dq: [[0.0; MAX_DOF]; MAX_DOF],
+        dqdd_dqd: [[0.0; MAX_DOF]; MAX_DOF],
+        dqdd_dtau: [[0.0; MAX_DOF]; MAX_DOF],
+    };
+    let mut work = CollocWork {
+        f_k: vec![[0.0; MAX_STATE]; n_seg + 1],
+        d_k: Vec::new(),
+        g_cost: Vec::new(),
+        h_cost_band: Vec::new(),
+        c_eq: vec![0.0; m_eq],
+        j_segs: Vec::new(),
+    };
+
+    let eval_all = |zv: &[f64], need_jac: bool, w: &mut CollocWork| -> Result<f64, String> {
+        if need_jac {
+            if w.d_k.is_empty() {
+                w.d_k.resize(n_seg + 1, zero_deriv.clone());
+                w.g_cost.resize(dim, 0.0);
+                w.h_cost_band.resize(dim * stride_max, 0.0);
+                w.j_segs.resize(n_seg, [[0.0; MAX_STATE]; 7 * MAX_DOF]);
             } else {
-                f_k[k] = cont_rhs(chain, xk, uk, n)?;
+                w.g_cost.fill(0.0);
+                w.h_cost_band.fill(0.0);
+            }
+        }
+        for k in 0..=n_seg {
+            let base = k * knot_stride;
+            let xk = &zv[base..base + nx];
+            let uk = &zv[base + nx..base + 3 * n];
+            if need_jac {
+                let (fk, dk) = cont_rhs_and_blocks(chain, xk, uk, n)?;
+                w.f_k[k] = fk;
+                w.d_k[k] = dk;
+            } else {
+                w.f_k[k] = cont_rhs_stack(chain, xk, uk, n)?;
             }
         }
 
         let mut f_cost = 0.0;
-        let mut g_cost = vec![0.0; dim];
-        let mut h_cost = if need_jac { Mat::<f64>::zeros(dim, dim) } else { Mat::<f64>::zeros(0, 0) };
-
-        // Simpson quadrature of control effort + control smoothness
         let wd = cfg.w_du.max(0.0).sqrt();
         for k in 0..n_seg {
             let uk_off = k * knot_stride + nx;
+            let um_off = k * knot_stride + 3 * n;
             let uk1_off = (k + 1) * knot_stride + nx;
-            let um_off = um_offset + k * n;
             for i in 0..n {
                 let rw = cfg.r_weights[i].max(0.0);
                 if rw > 0.0 {
                     let w1 = ((h / 6.0) * rw).sqrt();
                     let w2 = ((4.0 * h / 6.0) * rw).sqrt();
-                    add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, need_jac, &[(uk_off + i, w1)], w1 * zv[uk_off + i]);
-                    add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, need_jac, &[(um_off + i, w2)], w2 * zv[um_off + i]);
-                    add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, need_jac, &[(uk1_off + i, w1)], w1 * zv[uk1_off + i]);
+                    add_gn_residual_band(
+                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                        &[(uk_off + i, w1)], w1 * zv[uk_off + i],
+                    );
+                    add_gn_residual_band(
+                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                        &[(um_off + i, w2)], w2 * zv[um_off + i],
+                    );
+                    add_gn_residual_band(
+                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                        &[(uk1_off + i, w1)], w1 * zv[uk1_off + i],
+                    );
                 }
                 if wd > 0.0 {
-                    add_gn_residual(
-                        &mut f_cost,
-                        &mut g_cost,
-                        &mut h_cost,
-                        need_jac,
+                    add_gn_residual_band(
+                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
                         &[(uk1_off + i, wd), (uk_off + i, -wd)],
                         wd * (zv[uk1_off + i] - zv[uk_off + i]),
                     );
-                    add_gn_residual(
-                        &mut f_cost,
-                        &mut g_cost,
-                        &mut h_cost,
-                        need_jac,
+                    add_gn_residual_band(
+                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
                         &[(um_off + i, wd), (uk_off + i, -0.5 * wd), (uk1_off + i, -0.5 * wd)],
                         wd * (zv[um_off + i] - 0.5 * (zv[uk_off + i] + zv[uk1_off + i])),
                     );
@@ -1362,6 +1523,7 @@ pub fn solve_direct_collocation(
         }
 
         // Optional joint-reference tracking & TCP obstacle clearance / terminal TCP target
+        let mut cols_buf = [(0usize, 0.0f64); MAX_DOF];
         for k in 0..=n_seg {
             let q_off = k * knot_stride;
             if let Some(qref) = &cfg.q_ref
@@ -1371,7 +1533,10 @@ pub fn solve_direct_collocation(
                     let wq = cfg.q_weights.get(i).copied().unwrap_or(0.0);
                     if wq > 0.0 {
                         let sw = wq.sqrt();
-                        add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, need_jac, &[(q_off + i, sw)], sw * (zv[q_off + i] - qr[i]));
+                        add_gn_residual_band(
+                            &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                            &[(q_off + i, sw)], sw * (zv[q_off + i] - qr[i]),
+                        );
                     }
                 }
             }
@@ -1388,26 +1553,35 @@ pub fn solve_direct_collocation(
                     let wo = cfg.w_obstacle.sqrt();
                     let err = fk.tcp_pos[2] - z_req;
                     if let Some(ref jac) = tj {
-                        let cols: Vec<(usize, f64)> = (0..n).map(|i| (q_off + i, wo * jac.cols[i][2])).collect();
-                        add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, true, &cols, wo * err);
+                        for i in 0..n {
+                            cols_buf[i] = (q_off + i, wo * jac.cols[i][2]);
+                        }
+                        add_gn_residual_band(
+                            &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, true,
+                            &cols_buf[..n], wo * err,
+                        );
                     } else {
                         f_cost += 0.5 * cfg.w_obstacle * err * err;
                     }
                 }
-                if is_end {
-                    if let Some(tgt) = cfg.tcp_target_end {
-                        for axis in 0..3 {
-                            let wt = cfg.w_tcp_end[axis];
-                            if wt > 0.0 {
-                                let sw = wt.sqrt();
-                                let err = fk.tcp_pos[axis] - tgt[axis];
-                                if let Some(ref jac) = tj {
-                                    let cols: Vec<(usize, f64)> =
-                                        (0..n).map(|i| (q_off + i, sw * jac.cols[i][axis])).collect();
-                                    add_gn_residual(&mut f_cost, &mut g_cost, &mut h_cost, true, &cols, sw * err);
-                                } else {
-                                    f_cost += 0.5 * wt * err * err;
+                if is_end
+                    && let Some(tgt) = cfg.tcp_target_end
+                {
+                    for axis in 0..3 {
+                        let wt = cfg.w_tcp_end[axis];
+                        if wt > 0.0 {
+                            let sw = wt.sqrt();
+                            let err = fk.tcp_pos[axis] - tgt[axis];
+                            if let Some(ref jac) = tj {
+                                for i in 0..n {
+                                    cols_buf[i] = (q_off + i, sw * jac.cols[i][axis]);
                                 }
+                                add_gn_residual_band(
+                                    &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, true,
+                                    &cols_buf[..n], sw * err,
+                                );
+                            } else {
+                                f_cost += 0.5 * wt * err * err;
                             }
                         }
                     }
@@ -1415,58 +1589,82 @@ pub fn solve_direct_collocation(
             }
         }
 
-        // Hermite-Simpson defects and analytical Jacobian
-        let mut c_eq = vec![0.0; m_eq];
-        let mut j_eq = if need_jac { Mat::<f64>::zeros(m_eq, dim) } else { Mat::<f64>::zeros(0, 0) };
+        // Hermite-Simpson defects and block-sparse segment Jacobian [2n x 7n]
+        let h6 = h / 6.0;
+        let h_half = 0.5 * h;
+        let h2_12 = h * h / 12.0;
+        let two_h_3 = (2.0 * h) / 3.0;
 
         for k in 0..n_seg {
             let xk_off = k * knot_stride;
+            let um_off = xk_off + 3 * n;
             let xk1_off = (k + 1) * knot_stride;
-            let uk_off = xk_off + nx;
-            let uk1_off = xk1_off + nx;
-            let um_off = um_offset + k * n;
 
             let mut xc = [0.0; MAX_STATE];
             for i in 0..nx {
-                xc[i] = 0.5 * (zv[xk_off + i] + zv[xk1_off + i]) + (h / 8.0) * (f_k[k][i] - f_k[k + 1][i]);
+                xc[i] = 0.5 * (zv[xk_off + i] + zv[xk1_off + i]) + (h / 8.0) * (w.f_k[k][i] - w.f_k[k + 1][i]);
             }
             let um = &zv[um_off..um_off + n];
-            let (fc, fxc, fuc) = if need_jac {
-                cont_rhs_and_jac(chain, &xc[..nx], um, n)?
+            let (fc, dc_opt) = if need_jac {
+                let (fc, dc) = cont_rhs_and_blocks(chain, &xc[..nx], um, n)?;
+                (fc, Some(dc))
             } else {
-                (cont_rhs(chain, &xc[..nx], um, n)?, [[0.0; MAX_STATE]; MAX_STATE], [[0.0; MAX_DOF]; MAX_STATE])
+                (cont_rhs_stack(chain, &xc[..nx], um, n)?, None)
             };
 
             let r_off = k * nx;
             for i in 0..nx {
-                c_eq[r_off + i] = zv[xk1_off + i] - zv[xk_off + i] - (h / 6.0) * (f_k[k][i] + 4.0 * fc[i] + f_k[k + 1][i]);
+                w.c_eq[r_off + i] = zv[xk1_off + i] - zv[xk_off + i] - h6 * (w.f_k[k][i] + 4.0 * fc[i] + w.f_k[k + 1][i]);
             }
 
-            if need_jac {
-                for r in 0..nx {
-                    for c in 0..nx {
+            if let Some(dc) = dc_opt {
+                let d0 = &w.d_k[k];
+                let d1 = &w.d_k[k + 1];
+                let jk = &mut w.j_segs[k];
+                for c in 0..n {
+                    // 1. q_k (col c), 2. qd_k (col n+c), 3. u_k (col 2n+c),
+                    // 4. u_mid (col 3n+c), 5. q_{k+1} (col 4n+c), 6. qd_{k+1} (col 5n+c), 7. u_{k+1} (col 6n+c)
+                    for r in 0..n {
                         let eye = if r == c { 1.0 } else { 0.0 };
-                        let mut fxc_dxc_xk = 0.0;
-                        let mut fxc_dxc_xk1 = 0.0;
-                        for m in 0..nx {
-                            let dxc_xk = (if m == c { 0.5 } else { 0.0 }) + (h / 8.0) * fx_k[k][m][c];
-                            let dxc_xk1 = (if m == c { 0.5 } else { 0.0 }) - (h / 8.0) * fx_k[k + 1][m][c];
-                            fxc_dxc_xk += fxc[r][m] * dxc_xk;
-                            fxc_dxc_xk1 += fxc[r][m] * dxc_xk1;
+
+                        let mut c1_k0 = 0.0;
+                        let mut c1_k1 = 0.0;
+                        let mut c1_uk = 0.0;
+                        let mut c1_k10 = 0.0;
+                        let mut c1_k11 = 0.0;
+                        let mut c1_uk1 = 0.0;
+                        for m in 0..n {
+                            let c1rm = dc.dqdd_dqd[r][m];
+                            c1_k0 += c1rm * d0.dqdd_dq[m][c];
+                            c1_k1 += c1rm * d0.dqdd_dqd[m][c];
+                            c1_uk += c1rm * d0.dqdd_dtau[m][c];
+                            c1_k10 += c1rm * d1.dqdd_dq[m][c];
+                            c1_k11 += c1rm * d1.dqdd_dqd[m][c];
+                            c1_uk1 += c1rm * d1.dqdd_dtau[m][c];
                         }
-                        j_eq[(r_off + r, xk_off + c)] = -eye - (h / 6.0) * (fx_k[k][r][c] + 4.0 * fxc_dxc_xk);
-                        j_eq[(r_off + r, xk1_off + c)] = eye - (h / 6.0) * (fx_k[k + 1][r][c] + 4.0 * fxc_dxc_xk1);
-                    }
-                    for c in 0..n {
-                        let mut fxc_fu_k = 0.0;
-                        let mut fxc_fu_k1 = 0.0;
-                        for m in 0..nx {
-                            fxc_fu_k += fxc[r][m] * fu_k[k][m][c];
-                            fxc_fu_k1 += fxc[r][m] * fu_k[k + 1][m][c];
-                        }
-                        j_eq[(r_off + r, uk_off + c)] = -(h / 6.0) * (fu_k[k][r][c] + 0.5 * h * fxc_fu_k);
-                        j_eq[(r_off + r, uk1_off + c)] = -(h / 6.0) * (fu_k[k + 1][r][c] - 0.5 * h * fxc_fu_k1);
-                        j_eq[(r_off + r, um_off + c)] = -(2.0 * h / 3.0) * fuc[r][c];
+
+                        jk[c][r] = -eye - h2_12 * d0.dqdd_dq[r][c];
+                        jk[c][n + r] = -h6 * (d0.dqdd_dq[r][c] + 2.0 * dc.dqdd_dq[r][c] + h_half * c1_k0);
+
+                        jk[n + c][r] = -h_half * eye - h2_12 * d0.dqdd_dqd[r][c];
+                        jk[n + c][n + r] = -eye
+                            - h6 * (d0.dqdd_dqd[r][c] + 2.0 * dc.dqdd_dqd[r][c] + h_half * (dc.dqdd_dq[r][c] + c1_k1));
+
+                        jk[2 * n + c][r] = -h2_12 * d0.dqdd_dtau[r][c];
+                        jk[2 * n + c][n + r] = -h6 * (d0.dqdd_dtau[r][c] + h_half * c1_uk);
+
+                        jk[3 * n + c][r] = 0.0;
+                        jk[3 * n + c][n + r] = -two_h_3 * dc.dqdd_dtau[r][c];
+
+                        jk[4 * n + c][r] = eye + h2_12 * d1.dqdd_dq[r][c];
+                        jk[4 * n + c][n + r] = -h6 * (d1.dqdd_dq[r][c] + 2.0 * dc.dqdd_dq[r][c] - h_half * c1_k10);
+
+                        jk[5 * n + c][r] = -h_half * eye + h2_12 * d1.dqdd_dqd[r][c];
+                        jk[5 * n + c][n + r] = eye
+                            - h6 * (d1.dqdd_dqd[r][c] + 2.0 * dc.dqdd_dqd[r][c] - h_half * (dc.dqdd_dq[r][c] + c1_k11));
+
+                        jk[6 * n + c][r] = h2_12 * d1.dqdd_dtau[r][c];
+                        jk[6 * n + c][n + r] = -h6 * (d1.dqdd_dtau[r][c] - h_half * c1_uk1);
                     }
                 }
             }
@@ -1475,25 +1673,17 @@ pub fn solve_direct_collocation(
         let mut p_off = n_def;
         if cfg.periodic_q {
             for i in 0..n {
-                c_eq[p_off + i] = zv[n_seg * knot_stride + i] - zv[i];
-                if need_jac {
-                    j_eq[(p_off + i, n_seg * knot_stride + i)] = 1.0;
-                    j_eq[(p_off + i, i)] = -1.0;
-                }
+                w.c_eq[p_off + i] = zv[n_seg * knot_stride + i] - zv[i];
             }
             p_off += n;
         }
         if cfg.periodic_qd {
             for i in 0..n {
-                c_eq[p_off + i] = zv[n_seg * knot_stride + n + i] - zv[n + i];
-                if need_jac {
-                    j_eq[(p_off + i, n_seg * knot_stride + n + i)] = 1.0;
-                    j_eq[(p_off + i, n + i)] = -1.0;
-                }
+                w.c_eq[p_off + i] = zv[n_seg * knot_stride + n + i] - zv[n + i];
             }
         }
 
-        Ok(EvalOut { f_cost, g_cost, h_cost, c_eq, j_eq })
+        Ok(f_cost)
     };
 
     let mut lam = vec![0.0; m_eq];
@@ -1502,41 +1692,71 @@ pub fn solve_direct_collocation(
     let mut defect_history = Vec::new();
     let mut max_defect = f64::INFINITY;
 
+    let mut mult = vec![0.0; m_eq];
+    let mut g = vec![0.0; dim];
+    let mut free = Vec::with_capacity(dim);
+    let mut free_map = vec![-1isize; dim];
+    let mut b_ff = Vec::new();
+    let mut rhs_f = Vec::new();
+    let mut d0_f = Vec::new();
+    let mut rhs_col = Vec::new();
+    let mut u_per = Vec::new();
+    let mut d = vec![0.0; dim];
+    let mut zc = vec![0.0; dim];
+
     for _outer in 0..cfg.max_outer_iters {
         for _inner in 0..cfg.max_inner_iters {
-            let ev = eval_all(&z, true)?;
-            let mut phi = ev.f_cost;
+            let f_cost = eval_all(&z, true, &mut work)?;
+            let mut phi = f_cost;
             for m in 0..m_eq {
-                phi += lam[m] * ev.c_eq[m] + 0.5 * rho * ev.c_eq[m] * ev.c_eq[m];
+                let cm = work.c_eq[m];
+                phi += lam[m] * cm + 0.5 * rho * cm * cm;
+                mult[m] = lam[m] + rho * cm;
             }
 
             // Full Augmented Lagrangian gradient g = g_cost + J_eq^T (lam + rho * c_eq)
-            let mut mult = vec![0.0; m_eq];
-            for m in 0..m_eq {
-                mult[m] = lam[m] + rho * ev.c_eq[m];
-            }
-            let mut g = ev.g_cost;
-            for m in 0..m_eq {
-                let wm = mult[m];
-                if wm != 0.0 {
-                    for j in 0..dim {
-                        let a = ev.j_eq[(m, j)];
-                        if a != 0.0 {
-                            g[j] += a * wm;
-                        }
+            g.copy_from_slice(&work.g_cost);
+            for k in 0..n_seg {
+                let seg_off = k * knot_stride;
+                let m_k = &mult[k * nx..(k + 1) * nx];
+                let jk = &work.j_segs[k];
+                for lc in 0..(7 * n) {
+                    let mut s = 0.0;
+                    for row in 0..nx {
+                        s += jk[lc][row] * m_k[row];
                     }
+                    g[seg_off + lc] += s;
+                }
+            }
+            let mut p_off = n_def;
+            if cfg.periodic_q {
+                for i in 0..n {
+                    let wm = mult[p_off + i];
+                    g[n_seg * knot_stride + i] += wm;
+                    g[i] -= wm;
+                }
+                p_off += n;
+            }
+            if cfg.periodic_qd {
+                for i in 0..n {
+                    let wm = mult[p_off + i];
+                    g[n_seg * knot_stride + n + i] += wm;
+                    g[n + i] -= wm;
                 }
             }
 
-            let mut free = Vec::with_capacity(dim);
+            let grad_scale = 1.0 / (1.0 + rho);
+            free.clear();
+            free_map.fill(-1);
             let mut proj_norm = 0.0f64;
             for i in 0..dim {
-                let p = (z[i] - g[i]).clamp(lo[i], hi[i]) - z[i];
+                let p = (z[i] - grad_scale * g[i]).clamp(lo[i], hi[i]) - z[i];
                 proj_norm = proj_norm.max(p.abs());
                 let fixed_zero = (hi[i] - lo[i]) <= 1e-14;
                 let act_lo = z[i] <= lo[i] + 1e-12 && g[i] > 0.0;
                 let act_hi = z[i] >= hi[i] - 1e-12 && g[i] < 0.0;
                 if !fixed_zero && !act_lo && !act_hi {
+                    free_map[i] = free.len() as isize;
                     free.push(i);
                 }
             }
@@ -1544,23 +1764,131 @@ pub fn solve_direct_collocation(
                 break;
             }
 
-            // Gauss-Newton Hessian restricted to free variables: H_ff = H_cost,ff + rho * J_eq,f^T J_eq,f + eps*I
+            // Banded Gauss-Newton Hessian on free variables + Woodbury periodic border
             let nf = free.len();
-            let j_f = Mat::<f64>::from_fn(m_eq, nf, |m, c| ev.j_eq[(m, free[c])]);
-            let jt_j = j_f.transpose() * j_f.as_ref();
-            let h_ff = Mat::<f64>::from_fn(nf, nf, |r, c| {
-                let val = ev.h_cost[(free[r], free[c])] + rho * jt_j[(r, c)];
-                if r == c { val + 1e-6 } else { val }
-            });
-            let mut rhs = Mat::<f64>::zeros(nf, 1);
-            for (r, &idx) in free.iter().enumerate() {
-                rhs[(r, 0)] = -g[idx];
+            let bw = bw_max.min(nf.saturating_sub(1));
+            let stride = bw + 1;
+            b_ff.resize(nf * stride, 0.0);
+            b_ff[..nf * stride].fill(0.0);
+            rhs_f.resize(nf, 0.0);
+            d0_f.resize(nf, 0.0);
+
+            for r in 0..nf {
+                let orig_i = free[r];
+                rhs_f[r] = -g[orig_i];
+                let max_d = bw_max.min(orig_i);
+                for d_orig in 0..=max_d {
+                    let fj = free_map[orig_i - d_orig];
+                    if fj >= 0 {
+                        let c = fj as usize;
+                        b_ff[r * stride + (r - c)] = work.h_cost_band[orig_i * stride_max + d_orig];
+                    }
+                }
+                b_ff[r * stride] += 1e-6;
             }
-            let mut d = vec![0.0; dim];
-            if let Ok(llt) = h_ff.llt(Side::Lower) {
-                let sol = llt.solve(&rhs);
-                for (r, &idx) in free.iter().enumerate() {
-                    d[idx] = sol[(r, 0)];
+
+            for k in 0..n_seg {
+                let seg_off = k * knot_stride;
+                let mut active_cols = [(0usize, 0usize); 7 * MAX_DOF];
+                let mut n_act = 0usize;
+                for lc in 0..(7 * n) {
+                    let fc = free_map[seg_off + lc];
+                    if fc >= 0 {
+                        active_cols[n_act] = (lc, fc as usize);
+                        n_act += 1;
+                    }
+                }
+                let jk = &work.j_segs[k];
+                for a in 0..n_act {
+                    let (lc_a, f_a) = active_cols[a];
+                    let col_a = &jk[lc_a][..nx];
+                    for b in 0..=a {
+                        let (lc_b, f_b) = active_cols[b];
+                        let col_b = &jk[lc_b][..nx];
+                        let mut dot = 0.0;
+                        for row in 0..nx {
+                            dot += col_a[row] * col_b[row];
+                        }
+                        b_ff[f_a * stride + (f_a - f_b)] += rho * dot;
+                    }
+                }
+            }
+
+            d.fill(0.0);
+            if banded_cholesky(&mut b_ff[..nf * stride], nf, bw).is_ok() {
+                banded_solve(&b_ff[..nf * stride], nf, bw, &rhs_f[..nf], &mut d0_f[..nf]);
+                let mut solve_ok = true;
+                if n_per > 0 {
+                    let mut per_pairs = [(-1isize, -1isize); MAX_STATE];
+                    let mut pm = 0usize;
+                    if cfg.periodic_q {
+                        for i in 0..n {
+                            per_pairs[pm] = (free_map[i], free_map[n_seg * knot_stride + i]);
+                            pm += 1;
+                        }
+                    }
+                    if cfg.periodic_qd {
+                        for i in 0..n {
+                            per_pairs[pm] = (free_map[n + i], free_map[n_seg * knot_stride + n + i]);
+                            pm += 1;
+                        }
+                    }
+                    rhs_col.resize(nf, 0.0);
+                    u_per.resize(n_per * nf, 0.0);
+                    for m in 0..n_per {
+                        rhs_col[..nf].fill(0.0);
+                        let (nf_idx, pf_idx) = per_pairs[m];
+                        if nf_idx >= 0 {
+                            rhs_col[nf_idx as usize] = -1.0;
+                        }
+                        if pf_idx >= 0 {
+                            rhs_col[pf_idx as usize] = 1.0;
+                        }
+                        banded_solve(
+                            &b_ff[..nf * stride],
+                            nf,
+                            bw,
+                            &rhs_col[..nf],
+                            &mut u_per[m * nf..(m + 1) * nf],
+                        );
+                    }
+                    let mut s_mat = [[0.0; MAX_STATE]; MAX_STATE];
+                    let mut c_d0 = [0.0; MAX_STATE];
+                    let inv_rho = 1.0 / rho;
+                    for r in 0..n_per {
+                        let (rn, rp) = per_pairs[r];
+                        c_d0[r] = (if rp >= 0 { d0_f[rp as usize] } else { 0.0 })
+                            - (if rn >= 0 { d0_f[rn as usize] } else { 0.0 });
+                        for c in 0..=r {
+                            let u_col = &u_per[c * nf..(c + 1) * nf];
+                            let cu = (if rp >= 0 { u_col[rp as usize] } else { 0.0 })
+                                - (if rn >= 0 { u_col[rn as usize] } else { 0.0 });
+                            let val = cu + if r == c { inv_rho } else { 0.0 };
+                            s_mat[r][c] = val;
+                            s_mat[c][r] = val;
+                        }
+                    }
+                    if let Ok(l_s) = cholesky_spd(&s_mat, n_per) {
+                        let w_per = cholesky_solve(&l_s, &c_d0, n_per);
+                        for m in 0..n_per {
+                            let wm = w_per[m];
+                            let u_col = &u_per[m * nf..(m + 1) * nf];
+                            for r in 0..nf {
+                                d0_f[r] -= wm * u_col[r];
+                            }
+                        }
+                    } else {
+                        solve_ok = false;
+                    }
+                }
+                if solve_ok {
+                    for (r, &idx) in free.iter().enumerate() {
+                        d[idx] = d0_f[r];
+                    }
+                } else {
+                    for &idx in &free {
+                        d[idx] = -g[idx];
+                    }
                 }
             } else {
                 for &idx in &free {
@@ -1569,26 +1897,39 @@ pub fn solve_direct_collocation(
             }
             let gd: f64 = g.iter().zip(d.iter()).map(|(a, b)| a * b).sum();
             if !gd.is_finite() || gd >= 0.0 {
-                for i in 0..dim {
-                    d[i] = 0.0;
-                }
+                d.fill(0.0);
                 for &idx in &free {
                     d[idx] = -g[idx];
                 }
             }
 
-            // Projected backtracking line search
+            // Projected backtracking line search (with projected-gradient fallback if bound clamping
+            // prevents descent along the full Newton step).
             let mut step = 1.0;
             let mut accepted = false;
             for _ls in 0..16 {
-                let zc: Vec<f64> = (0..dim).map(|i| (z[i] + step * d[i]).clamp(lo[i], hi[i])).collect();
-                if let Ok(ev_c) = eval_all(&zc, false) {
-                    let mut phi_c = ev_c.f_cost;
+                let mut moved = false;
+                let mut g_dz = 0.0;
+                for i in 0..dim {
+                    let v = (z[i] + step * d[i]).clamp(lo[i], hi[i]);
+                    zc[i] = v;
+                    let dz = v - z[i];
+                    if dz.abs() > 0.0 {
+                        moved = true;
+                        g_dz += g[i] * dz;
+                    }
+                }
+                if moved
+                    && g_dz < 0.0
+                    && let Ok(fc) = eval_all(&zc, false, &mut work)
+                {
+                    let mut phi_c = fc;
                     for m in 0..m_eq {
-                        phi_c += lam[m] * ev_c.c_eq[m] + 0.5 * rho * ev_c.c_eq[m] * ev_c.c_eq[m];
+                        let cm = work.c_eq[m];
+                        phi_c += lam[m] * cm + 0.5 * rho * cm * cm;
                     }
                     if phi_c.is_finite() && phi_c < phi {
-                        z = zc;
+                        z.copy_from_slice(&zc);
                         accepted = true;
                         break;
                     }
@@ -1596,16 +1937,45 @@ pub fn solve_direct_collocation(
                 step *= 0.5;
             }
             if !accepted {
+                let mut pg_step = grad_scale;
+                for _ls in 0..20 {
+                    let mut moved = false;
+                    for i in 0..dim {
+                        let v = (z[i] - pg_step * g[i]).clamp(lo[i], hi[i]);
+                        zc[i] = v;
+                        if (v - z[i]).abs() > 0.0 {
+                            moved = true;
+                        }
+                    }
+                    if !moved {
+                        break;
+                    }
+                    if let Ok(fc) = eval_all(&zc, false, &mut work) {
+                        let mut phi_c = fc;
+                        for m in 0..m_eq {
+                            let cm = work.c_eq[m];
+                            phi_c += lam[m] * cm + 0.5 * rho * cm * cm;
+                        }
+                        if phi_c.is_finite() && phi_c < phi {
+                            z.copy_from_slice(&zc);
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    pg_step *= 0.5;
+                }
+            }
+            if !accepted {
                 break;
             }
         }
 
-        let ev = eval_all(&z, false)?;
-        max_defect = ev.c_eq.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-        cost_history.push(ev.f_cost);
+        let f_cost = eval_all(&z, false, &mut work)?;
+        max_defect = work.c_eq.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        cost_history.push(f_cost);
         defect_history.push(max_defect);
         for m in 0..m_eq {
-            lam[m] += rho * ev.c_eq[m];
+            lam[m] += rho * work.c_eq[m];
         }
         if max_defect <= cfg.defect_tol {
             break;
@@ -1625,8 +1995,8 @@ pub fn solve_direct_collocation(
     }
     let mut u_mid = Vec::with_capacity(n_seg);
     for k in 0..n_seg {
-        let base = um_offset + k * n;
-        u_mid.push(z[base..base + n].to_vec());
+        let um_base = k * knot_stride + 3 * n;
+        u_mid.push(z[um_base..um_base + n].to_vec());
     }
 
     Ok(CollocationResult {
@@ -1853,5 +2223,36 @@ mod tests {
             .flat_map(|r| r.iter().map(|v| v.abs()))
             .fold(0.0f64, f64::max);
         assert!(check_max < 1e-6, "recomputed Hermite–Simpson defect {check_max:.3e} >= 1e-6");
+    }
+
+    #[test]
+    fn direct_collocation_periodic_gait_with_woodbury_border() {
+        let leg = vertical_2r_chain(0.22, 0.22, 0.6, 0.35, 0.6 * 0.22 * 0.22 / 12.0, 0.35 * 0.22 * 0.22 / 12.0);
+        let n_seg = 16;
+        let horizon = 0.40;
+        let mut q_init = Vec::with_capacity(n_seg + 1);
+        let mut qd_init = Vec::with_capacity(n_seg + 1);
+        for k in 0..=n_seg {
+            let s = 2.0 * PI * (k as f64) / (n_seg as f64);
+            q_init.push(vec![0.15 * s.sin(), -0.9 + 0.1 * s.cos()]);
+            qd_init.push(vec![0.15 * (2.0 * PI / horizon) * s.cos(), -0.1 * (2.0 * PI / horizon) * s.sin()]);
+        }
+        let u_init = vec![vec![0.0, 0.0]; n_seg + 1];
+        let mut cfg = CollocationConfig::with_dof(2, n_seg, horizon);
+        cfg.periodic_q = true;
+        cfg.periodic_qd = true;
+        cfg.u_min = vec![-20.0, -20.0];
+        cfg.u_max = vec![20.0, 20.0];
+        cfg.r_weights = vec![1.0, 1.0];
+        cfg.q_ref = Some(vec![vec![0.25, -0.9]; n_seg + 1]);
+        cfg.q_weights = vec![2.0, 2.0];
+        cfg.defect_tol = 1e-6;
+
+        let res = solve_direct_collocation(&leg, &q_init, &qd_init, &u_init, &cfg).unwrap();
+        assert!(res.converged, "periodic collocation did not converge: max_defect={:.3e}", res.max_defect);
+        for i in 0..2 {
+            assert!((res.q_traj[0][i] - res.q_traj[n_seg][i]).abs() < 1e-6);
+            assert!((res.qd_traj[0][i] - res.qd_traj[n_seg][i]).abs() < 1e-6);
+        }
     }
 }

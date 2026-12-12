@@ -5,13 +5,16 @@
 
 use super::mimic::{JointDef, JointKind, MimicParams, MimicState, eval_mimic, resolve_joint};
 use super::{
-    BodyKin, MIMIC, MIMIC_CHANNELS, TENDON, TENDON_CHANNELS, TendonParams, WaypointDef, add3,
-    cross3, eval_tendon, is_ground_name, parse_path_json, qconj, qrot, sub3, unit3,
+    BodyKin, MIMIC, MIMIC_CHANNELS, RoutedGeometry, TENDON, TENDON_CHANNELS, TendonParams,
+    TendonScratch, WaypointDef, WaypointKind, add3, cross3, dot3, eval_tendon_polyline,
+    eval_tendon_polyline_from_geom, eval_tendon_with_scratch, is_ground_name, norm3,
+    parse_path_json, qconj, qrot, solve_tendon_routing_into, sub3, tendon_polyline_len, unit3,
 };
-use crate::assemble::{Anchor, Ctx, LinkStyle, P, Probe, Target, Visual};
+use crate::assemble::{Anchor, Ctx, LinkStyle, NodeSrc, P, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::{FnSpec, Project};
 use std::collections::{BTreeSet, HashMap};
+use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex};
 
 /// Optional winch shaft coupling on a `spatial_tendon`.
@@ -28,16 +31,29 @@ struct WinchShaft {
 /// Runtime state of one `spatial_tendon` component.
 #[derive(Clone, Debug)]
 struct TendonItem {
+    comp_id: u32,
     name: String,
     waypoints: Vec<WaypointDef>,
+    /// Dense indices into `TendonRt::kins` / `TendonRt::accum` per waypoint (`None` for ground).
+    wp_body_idx: Vec<Option<usize>>,
+    /// Assembled ($t = 0$) world-frame roller axes for `Visual::Joint`.
+    initial_axes: Vec<[f64; 3]>,
     params: TendonParams,
+    initial_rest_length: f64,
     auto_rest_length: bool,
     rest_initialized: bool,
     winch: Option<WinchShaft>,
     payout_fn: FnSpec,
     /// Optional control-block override (`ctl_actuator` / `ctl_pid` targeting `Tendon | payout`).
     ctrl_payout: Option<f64>,
+    ctrl_updated: bool,
+    ctrl_prev: Option<(f64, f64)>,
+    ctrl_rate: f64,
     roller_senses: Vec<f64>,
+    roller_thetas: Vec<f64>,
+    has_roller_thetas: bool,
+    /// Pre-allocated evaluation buffers and latest converged [`RoutedGeometry`].
+    scratch: TendonScratch,
     /// Minimum effective translational inertia [kg] among movable coupled bodies (`inf` if all fixed).
     m_eff: f64,
     /// First index of this tendon's 7 channels in `TendonRt::out`.
@@ -51,6 +67,10 @@ struct MimicItem {
     name: String,
     master: JointDef,
     slave: JointDef,
+    master_idx_a: Option<usize>,
+    master_idx_b: Option<usize>,
+    slave_idx_a: Option<usize>,
+    slave_idx_b: Option<usize>,
     params: MimicParams,
     state: MimicState,
     /// Effective inertia along the mimic error coordinate $e = q_2 - k q_1$ (`inf` if kinematically fixed).
@@ -63,12 +83,21 @@ struct MimicItem {
 pub struct TendonRt {
     tendons: Vec<TendonItem>,
     mimics: Vec<MimicItem>,
+    /// Base index in `Snapshot::mp` where routed tendon polylines begin.
+    mp_base: usize,
     /// Explicit-coupling stability step ceiling [s] (`None` when all coupled bodies are fixed or massless-load).
     max_stable_dt: Option<f64>,
-    /// All distinct non-ground Chrono body ids queried each substep.
+    /// All distinct non-ground Chrono body ids queried each substep (sorted).
     body_ids: Vec<i32>,
-    /// Shared local-frame 6-DOF `body_load` constant function ids `[Fx, Fy, Fz, Tx, Ty, Tz]` per Chrono body.
-    body_loads: HashMap<i32, [i32; 6]>,
+    /// Shared local-frame 6-DOF `body_load` constant function ids `[Fx, Fy, Fz, Tx, Ty, Tz]` aligned with `body_ids`.
+    body_load_fns: Vec<Option<[i32; 6]>>,
+    /// Persistent body kinematics scratch aligned with `body_ids`.
+    kins: Vec<BodyKin>,
+    /// Persistent world wrench accumulators `(F_world, T_ref_world)` aligned with `body_ids`.
+    accum: Vec<([f64; 3], [f64; 3])>,
+    /// Pose/time stamp of cached `RoutedGeometry` inside each `TendonItem::scratch`.
+    cache_valid: bool,
+    cache_time: f64,
     /// Held channel values across all tendons and mimic couplers.
     out: Vec<f64>,
     /// Shared output buffer read by [`Probe::Vt`] result channels.
@@ -148,16 +177,16 @@ fn reduced_inertia(a: f64, b: f64) -> f64 {
     if inv > 0.0 { 1.0 / inv } else { f64::INFINITY }
 }
 
-/// Estimates `(mass [kg], min_rotational_inertia [kg·m²])` of Chrono body `bid` (`(inf, inf)` for ground or fixed bodies).
+/// Estimates `(mass [kg], [Ixx, Iyy, Izz] [kg·m²])` of Chrono body `bid` (`(inf, [inf; 3])` for ground or fixed bodies).
 fn body_mass_props(
     cx: &mut Ctx,
     project: &Project,
     case: usize,
     targets: &HashMap<(u32, String), Target>,
     bid: i32,
-) -> (f64, f64) {
+) -> (f64, [f64; 3]) {
     if bid < 0 {
-        return (f64::INFINITY, f64::INFINITY);
+        return (f64::INFINITY, [f64::INFINITY; 3]);
     }
     let comp = project.components.iter().find(|c| {
         targets
@@ -171,32 +200,102 @@ fn body_mass_props(
     if let Some(c) = comp {
         let p = P { comp: c, project, case };
         if p.boolean("fixed") {
-            return (f64::INFINITY, f64::INFINITY);
+            return (f64::INFINITY, [f64::INFINITY; 3]);
         }
     }
     let mass = cx.sim.body_get_ext(bid)[10];
     if !(mass > 0.0 && mass.is_finite()) {
-        return (f64::INFINITY, f64::INFINITY);
+        return (f64::INFINITY, [f64::INFINITY; 3]);
     }
-    let mut i_min = 0.01 * mass;
+
     if let Some(c) = comp {
         let p = P { comp: c, project, case };
         let mode = p.choice("mass_mode");
         if matches!(mode.as_str(), "Given mass and inertia" | "Given mass, COM and inertia")
             && let Ok(ixx) = p.vec3("inertia")
+            && ixx.iter().all(|v| v.is_finite() && *v > 0.0)
         {
-            let m_i = ixx.into_iter().filter(|v| v.is_finite() && *v > 0.0).fold(f64::INFINITY, f64::min);
-            if m_i.is_finite() {
-                i_min = m_i;
-            }
-        } else if let Ok(r) = p.num("radius")
+            return (mass, ixx);
+        }
+        if mode == "Point mass" {
+            return (mass, [1e-3, 1e-3, 1e-3]);
+        }
+        let shape_choice = p.choice("shape");
+        if matches!(shape_choice.as_str(), "Capsule" | "Cone")
+            && let (Ok(r), Ok(h)) = (p.num("radius"), p.num("height"))
             && r > 0.0
-            && r.is_finite()
+            && h >= 0.0
         {
-            i_min = (0.4 * mass * r * r).max(1e-6 * mass);
+            let (i_ax, i_tr) = if shape_choice == "Capsule" {
+                (0.45 * mass * r * r, mass * (0.25 * r * r + (h + r) * (h + r) / 12.0))
+            } else {
+                (0.3 * mass * r * r, mass * (0.15 * r * r + 0.0375 * h * h))
+            };
+            let diag = match p.choice("axis").as_str() {
+                "X" => [i_ax, i_tr, i_tr],
+                "Y" => [i_tr, i_ax, i_tr],
+                _ => [i_tr, i_tr, i_ax],
+            };
+            return (mass, diag.map(|v| v.max(1e-6 * mass)));
         }
     }
-    (mass, i_min)
+
+    for v in &cx.visuals {
+        if let Visual::Body { id, shape, dims, surf, .. } = v
+            && *id == bid
+        {
+            let diag = match *shape {
+                0 => [
+                    (mass / 12.0) * (dims[1] * dims[1] + dims[2] * dims[2]),
+                    (mass / 12.0) * (dims[0] * dims[0] + dims[2] * dims[2]),
+                    (mass / 12.0) * (dims[0] * dims[0] + dims[1] * dims[1]),
+                ],
+                1 => [0.4 * mass * dims[0] * dims[0]; 3],
+                2 => {
+                    let r = dims[0].abs();
+                    let l = dims[1].abs();
+                    let i_ax = 0.5 * mass * r * r;
+                    let i_tr = mass * (0.25 * r * r + l * l / 12.0);
+                    match dims[2].round() as i32 {
+                        0 => [i_ax, i_tr, i_tr],
+                        1 => [i_tr, i_ax, i_tr],
+                        _ => [i_tr, i_tr, i_ax],
+                    }
+                }
+                3 => [
+                    0.2 * mass * (dims[1] * dims[1] + dims[2] * dims[2]),
+                    0.2 * mass * (dims[0] * dims[0] + dims[2] * dims[2]),
+                    0.2 * mass * (dims[0] * dims[0] + dims[1] * dims[1]),
+                ],
+                4 | 9 => {
+                    if let Some(ts) = surf.as_ref()
+                        && !ts.verts.is_empty()
+                    {
+                        let mut lo = [f64::INFINITY; 3];
+                        let mut hi = [f64::NEG_INFINITY; 3];
+                        for q in &ts.verts {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(q[k] as f64);
+                                hi[k] = hi[k].max(q[k] as f64);
+                            }
+                        }
+                        let e = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+                        [
+                            (mass / 12.0) * (e[1] * e[1] + e[2] * e[2]),
+                            (mass / 12.0) * (e[0] * e[0] + e[2] * e[2]),
+                            (mass / 12.0) * (e[0] * e[0] + e[1] * e[1]),
+                        ]
+                    } else {
+                        [0.4 * mass * dims[0] * dims[0]; 3]
+                    }
+                }
+                _ => [0.01 * mass; 3],
+            };
+            return (mass, diag.map(|val| val.max(1e-6 * mass)));
+        }
+    }
+
+    (mass, [0.01 * mass; 3])
 }
 
 /// Returns `true` when the named joint component is a kinematically prescribed motion actuator
@@ -214,19 +313,73 @@ fn joint_is_prescribed(project: &Project, case: usize, joint_name: &str) -> bool
     }
 }
 
-/// Evaluates `FnSpec` value and smooth time derivative via central finite difference.
+/// Evaluates `FnSpec` value and exact analytical time derivative.
 fn eval_fn_with_deriv(f: &FnSpec, t: f64) -> (f64, f64) {
-    if let FnSpec::Const { v } = f {
-        return (*v, 0.0);
+    match f {
+        FnSpec::Const { v } => (*v, 0.0),
+        FnSpec::Ramp { y0, slope } => (*y0 + *slope * t, *slope),
+        FnSpec::Sine { amp, freq, phase, offset } => {
+            let w = TAU * *freq;
+            let (s, c) = (w * t + *phase).sin_cos();
+            (*offset + *amp * s, *amp * w * c)
+        }
+        FnSpec::Step { t0, y0, t1, y1 } => {
+            if t <= *t0 {
+                (*y0, 0.0)
+            } else if t >= *t1 {
+                (*y1, 0.0)
+            } else {
+                let span = t1 - t0;
+                if span.abs() <= 1e-18 {
+                    (*y1, 0.0)
+                } else {
+                    let s = (t - t0) / span;
+                    let (sin_2pi, cos_2pi) = (TAU * s).sin_cos();
+                    let val = y0 + (y1 - y0) * (s - sin_2pi / TAU);
+                    let deriv = ((y1 - y0) / span) * (1.0 - cos_2pi);
+                    (val, deriv)
+                }
+            }
+        }
+        FnSpec::Pulse { t_on, t_off, value } => {
+            if t >= *t_on && t < *t_off {
+                (*value, 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        FnSpec::Table { pts } | FnSpec::File { pts, .. } => {
+            if pts.is_empty() {
+                return (0.0, 0.0);
+            }
+            if t <= pts[0][0] {
+                return (pts[0][1], 0.0);
+            }
+            let n = pts.len();
+            if t >= pts[n - 1][0] {
+                return (pts[n - 1][1], 0.0);
+            }
+            let idx = pts.partition_point(|p| p[0] < t).clamp(1, n - 1);
+            let p0 = pts[idx - 1];
+            let p1 = pts[idx];
+            let dx = p1[0] - p0[0];
+            if dx > 0.0 {
+                let slope = (p1[1] - p0[1]) / dx;
+                (p0[1] + slope * (t - p0[0]), slope)
+            } else {
+                (p1[1], 0.0)
+            }
+        }
+        FnSpec::Poly { c } => {
+            let mut val = 0.0;
+            let mut deriv = 0.0;
+            for &ci in c.iter().rev() {
+                deriv = deriv * t + val;
+                val = val * t + ci;
+            }
+            (val, deriv)
+        }
     }
-    let val = f.eval(t);
-    let h = 1e-6_f64;
-    let deriv = if t >= h {
-        (f.eval(t + h) - f.eval(t - h)) / (2.0 * h)
-    } else {
-        (f.eval(t + h) - val) / h
-    };
-    (val, if deriv.is_finite() { deriv } else { 0.0 })
 }
 
 /// Builds the tendon & mimic-joint runtime; returns `Ok(None)` when the model has neither component.
@@ -258,6 +411,7 @@ pub(crate) fn build(
 
         let specs = parse_path_json(&p.text("path_json")).map_err(ctx)?;
         let mut waypoints = Vec::with_capacity(specs.len());
+        let mut initial_axes = Vec::with_capacity(specs.len());
         for (i, w) in specs.iter().enumerate() {
             let body = resolve_body_name(cx, project, targets, &w.body)
                 .map_err(|e| ctx(format!("waypoint {i}: {e}")))?;
@@ -265,11 +419,19 @@ pub(crate) fn build(
                 body_set.insert(body);
                 ensure_body_loads(cx, &mut body_loads, body).map_err(ctx)?;
             }
+            let local_axis = unit3(w.axis);
+            let world_axis = if w.kind == WaypointKind::Roller && body >= 0 {
+                let s = cx.sim.body_get(body);
+                unit3(qrot([s[3], s[4], s[5], s[6]], local_axis))
+            } else {
+                local_axis
+            };
+            initial_axes.push(world_axis);
             waypoints.push(WaypointDef {
                 kind: w.kind,
                 body,
                 local_pos: w.pos,
-                local_axis: unit3(w.axis),
+                local_axis,
                 radius: w.radius,
                 mu: w.mu,
                 side: w.side,
@@ -302,55 +464,146 @@ pub(crate) fn build(
 
         let payout_fn = p.func("payout");
 
-        // Emit visual rod links between consecutive waypoint centers for 3D rendering
-        for pair in waypoints.windows(2) {
-            cx.visuals.push(Visual::Link {
-                a: Anchor { body: pair[0].body, local: pair[0].local_pos },
-                b: Anchor { body: pair[1].body, local: pair[1].local_pos },
-                style: LinkStyle::Rod,
-                comp: c.id,
-                l0: 0.0,
-                r: 0.0,
-            });
-        }
-
         let base = out.len();
         out.extend(std::iter::repeat_n(0.0, TENDON_CHANNELS.len()));
         reg_channels.push((c.name.clone(), TENDON_CHANNELS, base));
 
-        let mut m_eff = f64::INFINITY;
+        let mut m_eff_bodies = f64::INFINITY;
+        let mut body_props_map: HashMap<i32, (f64, [f64; 3])> = HashMap::new();
         for w in &waypoints {
-            if w.body >= 0 {
-                let (m_b, i_b) = body_mass_props(cx, project, case, targets, w.body);
-                m_eff = m_eff.min(m_b);
-                // Account for rotational effective mass I / r^2 at tendon lever arms and pulley radii
-                let r2 = w.local_pos[0] * w.local_pos[0]
-                    + w.local_pos[1] * w.local_pos[1]
-                    + w.local_pos[2] * w.local_pos[2];
-                let r_eff = r2.sqrt().max(w.radius.max(0.0));
-                if r_eff > 1e-6 && i_b.is_finite() && i_b > 0.0 {
-                    m_eff = m_eff.min(i_b / (r_eff * r_eff));
+            if w.body >= 0 && !body_props_map.contains_key(&w.body) {
+                let props = body_mass_props(cx, project, case, targets, w.body);
+                m_eff_bodies = m_eff_bodies.min(props.0);
+                body_props_map.insert(w.body, props);
+            }
+        }
+
+        // Compute assembled t = 0 routing to measure exact perpendicular lever arms ||r x t_hat||
+        let mut geom0 = RoutedGeometry::default();
+        let mut read_bk = |bid: i32| -> BodyKin {
+            if bid < 0 {
+                BodyKin::default()
+            } else {
+                let s = cx.sim.body_get(bid);
+                BodyKin {
+                    pos: [s[0], s[1], s[2]],
+                    quat: [s[3], s[4], s[5], s[6]],
+                    vel: [s[7], s[8], s[9]],
+                    angvel: [s[10], s[11], s[12]],
+                }
+            }
+        };
+        solve_tendon_routing_into(
+            &waypoints,
+            |_, bid| read_bk(bid),
+            &vec![0.0; waypoints.len()],
+            None,
+            &mut geom0,
+        );
+        let active0: Vec<usize> = (0..waypoints.len())
+            .filter(|&i| i == 0 || i == waypoints.len() - 1 || geom0.active[i])
+            .collect();
+        for e in 0..active0.len().saturating_sub(1) {
+            let ia = active0[e];
+            let ib = active0[e + 1];
+            let diff = sub3(geom0.p_in[ib], geom0.p_out[ia]);
+            let le = norm3(diff);
+            let t_hat = if le > 1e-12 { Some(diff.map(|v| v / le)) } else { None };
+            for (idx, pt_w) in [(ia, geom0.p_out[ia]), (ib, geom0.p_in[ib])] {
+                let bid = waypoints[idx].body;
+                if bid < 0 {
+                    continue;
+                }
+                let (_, i_diag) = body_props_map[&bid];
+                let bk = geom0.kins[idx];
+                if let Some(th) = t_hat {
+                    let r_perp_w = cross3(sub3(pt_w, bk.pos), th);
+                    let l_loc = qrot(qconj(bk.quat), r_perp_w);
+                    let inv_m_rot = (l_loc[0] * l_loc[0]) / i_diag[0]
+                        + (l_loc[1] * l_loc[1]) / i_diag[1]
+                        + (l_loc[2] * l_loc[2]) / i_diag[2];
+                    if inv_m_rot > 1e-18 && inv_m_rot.is_finite() {
+                        m_eff_bodies = m_eff_bodies.min(1.0 / inv_m_rot);
+                    }
+                } else {
+                    let r_mag = norm3(waypoints[idx].local_pos).max(waypoints[idx].radius.max(0.0));
+                    let i_min = i_diag[0].min(i_diag[1]).min(i_diag[2]);
+                    if r_mag > 1e-6 && i_min.is_finite() && i_min > 0.0 {
+                        m_eff_bodies = m_eff_bodies.min(i_min / (r_mag * r_mag));
+                    }
+                }
+            }
+        }
+        for w in &waypoints {
+            if w.body >= 0 && w.kind == WaypointKind::Roller && w.radius > 1e-6 {
+                let (_, i_diag) = body_props_map[&w.body];
+                let ax = w.local_axis;
+                let inv_i_ax = (ax[0] * ax[0]) / i_diag[0]
+                    + (ax[1] * ax[1]) / i_diag[1]
+                    + (ax[2] * ax[2]) / i_diag[2];
+                if inv_i_ax > 1e-18 && inv_i_ax.is_finite() {
+                    m_eff_bodies = m_eff_bodies.min(1.0 / (w.radius * w.radius * inv_i_ax));
                 }
             }
         }
 
+        // Account for coupled winch ChShaft inertia J_shaft / r_winch^2
+        let m_shaft = if let Some(w) = winch {
+            let gs = cx.ground_shaft().map_err(ctx)?;
+            if w.sid == gs || winch_radius <= 0.0 {
+                f64::INFINITY
+            } else {
+                let mut j_shaft = None;
+                for ((cid, _), t) in targets {
+                    if let Target::Shaft(id) = t
+                        && *id == w.sid
+                        && let Some(sc) = project.components.iter().find(|o| o.id == *cid)
+                        && let Ok(j) = (P { comp: sc, project, case }).num("inertia")
+                    {
+                        j_shaft = Some(j);
+                        break;
+                    }
+                }
+                let j = j_shaft.unwrap_or(1e-3);
+                if j > 0.0 && j.is_finite() {
+                    j / (winch_radius * winch_radius)
+                } else {
+                    f64::INFINITY
+                }
+            }
+        } else {
+            f64::INFINITY
+        };
+        let m_eff = reduced_inertia(m_eff_bodies, m_shaft);
+
         let n_wp = waypoints.len();
+        let rest_length = if auto_rest_length { 0.0 } else { rest_raw };
         tendons.push(TendonItem {
+            comp_id: c.id,
             name: c.name.clone(),
             waypoints,
+            wp_body_idx: vec![None; n_wp],
+            initial_axes,
             params: TendonParams {
                 stiffness,
                 damping,
-                rest_length: if auto_rest_length { 0.0 } else { rest_raw },
+                rest_length,
                 v_eps,
                 winch_radius,
             },
+            initial_rest_length: rest_length,
             auto_rest_length,
             rest_initialized: !auto_rest_length,
             winch,
             payout_fn,
             ctrl_payout: None,
+            ctrl_updated: false,
+            ctrl_prev: None,
+            ctrl_rate: 0.0,
             roller_senses: vec![0.0; n_wp],
+            roller_thetas: vec![0.0; n_wp],
+            has_roller_thetas: false,
+            scratch: TendonScratch::default(),
             m_eff,
             base,
         });
@@ -392,11 +645,27 @@ pub(crate) fn build(
             if joint_is_prescribed(project, case, jname) {
                 return f64::INFINITY;
             }
-            let (ma, ia) = body_mass_props(cx, project, case, targets, j.body_a);
-            let (mb, ib) = body_mass_props(cx, project, case, targets, j.body_b);
+            let (ma, ia_diag) = body_mass_props(cx, project, case, targets, j.body_a);
+            let (mb, ib_diag) = body_mass_props(cx, project, case, targets, j.body_b);
             match j.kind {
                 JointKind::Prismatic => reduced_inertia(ma, mb),
-                JointKind::Revolute => reduced_inertia(ia, ib),
+                JointKind::Revolute => {
+                    let eff_rot = |m: f64, i_diag: [f64; 3], lpos: [f64; 3], lquat: [f64; 4]| -> f64 {
+                        if !m.is_finite() || m <= 0.0 {
+                            return f64::INFINITY;
+                        }
+                        let ax = unit3(qrot(lquat, [0.0, 0.0, 1.0]));
+                        let i_ax = (ax[0] * ax[0]) * i_diag[0]
+                            + (ax[1] * ax[1]) * i_diag[1]
+                            + (ax[2] * ax[2]) * i_diag[2];
+                        let r_perp = cross3(lpos, ax);
+                        i_ax + m * dot3(r_perp, r_perp)
+                    };
+                    reduced_inertia(
+                        eff_rot(ma, ia_diag, j.local_pos_a, j.local_quat_a),
+                        eff_rot(mb, ib_diag, j.local_pos_b, j.local_quat_b),
+                    )
+                }
             }
         };
         let m_s = joint_inertia(cx, &slave, &slave_name);
@@ -411,10 +680,24 @@ pub(crate) fn build(
         out.extend(std::iter::repeat_n(0.0, MIMIC_CHANNELS.len()));
         reg_channels.push((c.name.clone(), MIMIC_CHANNELS, base));
 
+        // Visual kinematic coupling link between the resolved master and slave joint anchors
+        cx.visuals.push(Visual::Link {
+            a: master.visual_anchor(),
+            b: slave.visual_anchor(),
+            style: LinkStyle::Actuator,
+            comp: c.id,
+            l0: 0.0,
+            r: 0.0,
+        });
+
         mimics.push(MimicItem {
             name: c.name.clone(),
             master,
             slave,
+            master_idx_a: None,
+            master_idx_b: None,
+            slave_idx_a: None,
+            slave_idx_b: None,
             params: MimicParams { ratio, offset, kp, kd, max_effort, bilateral },
             state: MimicState::default(),
             m_eff,
@@ -462,18 +745,201 @@ pub(crate) fn build(
         body_loads.len()
     ));
 
+    let body_ids: Vec<i32> = body_set.into_iter().collect();
+    let idx_map: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let body_load_fns: Vec<Option<[i32; 6]>> = body_ids
+        .iter()
+        .map(|bid| body_loads.get(bid).copied())
+        .collect();
+    for td in &mut tendons {
+        for (slot, w) in td.wp_body_idx.iter_mut().zip(&td.waypoints) {
+            *slot = if w.body >= 0 { idx_map.get(&w.body).copied() } else { None };
+        }
+    }
+    for mc in &mut mimics {
+        mc.master_idx_a = if mc.master.body_a >= 0 { idx_map.get(&mc.master.body_a).copied() } else { None };
+        mc.master_idx_b = if mc.master.body_b >= 0 { idx_map.get(&mc.master.body_b).copied() } else { None };
+        mc.slave_idx_a = if mc.slave.body_a >= 0 { idx_map.get(&mc.slave.body_a).copied() } else { None };
+        mc.slave_idx_b = if mc.slave.body_b >= 0 { idx_map.get(&mc.slave.body_b).copied() } else { None };
+    }
+
+    let n_bodies = body_ids.len();
     Ok(Some(TendonRt {
         tendons,
         mimics,
+        mp_base: 0,
         max_stable_dt,
-        body_ids: body_set.into_iter().collect(),
-        body_loads,
+        body_ids,
+        body_load_fns,
+        kins: vec![BodyKin::default(); n_bodies],
+        accum: vec![([0.0; 3], [0.0; 3]); n_bodies],
+        cache_valid: false,
+        cache_time: f64::NAN,
         out,
         buf,
     }))
 }
 
 impl TendonRt {
+    /// Resets transient runtime state, unwrapping history, and evaluation caches for `CoSim::reset_in_place`.
+    pub fn reset_state(&mut self) {
+        self.cache_valid = false;
+        self.cache_time = f64::NAN;
+        for td in &mut self.tendons {
+            td.params.rest_length = td.initial_rest_length;
+            td.rest_initialized = !td.auto_rest_length;
+            td.ctrl_payout = None;
+            td.ctrl_updated = false;
+            td.ctrl_prev = None;
+            td.ctrl_rate = 0.0;
+            td.roller_senses.fill(0.0);
+            td.roller_thetas.fill(0.0);
+            td.has_roller_thetas = false;
+            td.scratch.segment_tensions.clear();
+            td.scratch.forces.clear();
+            td.scratch.force_wp.clear();
+        }
+        for mc in &mut self.mimics {
+            mc.state = MimicState::default();
+        }
+        self.out.fill(0.0);
+        if let Ok(mut b) = self.buf.lock() {
+            if b.len() == self.out.len() {
+                b.copy_from_slice(&self.out);
+            } else {
+                *b = self.out.clone();
+            }
+        }
+    }
+    /// Stores the base index in `Snapshot::mp` where routed tendon polylines begin.
+    pub fn set_mp_base(&mut self, base: usize) {
+        self.mp_base = base;
+    }
+
+    /// Returns the base index in `Snapshot::mp` where routed tendon polylines begin.
+    pub fn mp_base(&self) -> usize {
+        self.mp_base
+    }
+
+    /// Number of routed `spatial_tendon` polyline meshes managed by this runtime.
+    pub fn mesh_count(&self) -> usize {
+        self.tendons.len()
+    }
+
+    /// Emits live 3D `Visual::Mesh` polylines (`NodeSrc::Mp(mp_base + i)`) for every
+    /// `spatial_tendon` (with scalar tension coloring and 4 mm tube radius), plus a
+    /// `Visual::Joint` hub/axis at each roller waypoint and a `Visual::Marker` (`'p'`)
+    /// at each pinhole waypoint.
+    pub fn visuals(&self, mp_base: usize) -> Vec<Visual> {
+        let mut out = Vec::new();
+        for (i, td) in self.tendons.iter().enumerate() {
+            let n_pts = tendon_polyline_len(&td.waypoints);
+            let nodes = Arc::new((0..n_pts as i32).collect());
+            let lines = Arc::new(
+                (0..n_pts.saturating_sub(1))
+                    .map(|k| [k as u32, (k + 1) as u32])
+                    .collect(),
+            );
+            out.push(Visual::Mesh {
+                comp: td.comp_id,
+                src: NodeSrc::Mp(mp_base + i),
+                nodes,
+                tris: Arc::new(vec![]),
+                tri_elem: Arc::new(vec![]),
+                lines,
+                color: [230, 175, 55],
+                name: td.name.clone(),
+                stress: None,
+                scalar: true,
+                efield: None,
+                line_radius: 0.004,
+            });
+            for (wi, w) in td.waypoints.iter().enumerate() {
+                match w.kind {
+                    WaypointKind::Roller => {
+                        out.push(Visual::Joint {
+                            at: Anchor { body: w.body, local: w.local_pos },
+                            axis: td.initial_axes[wi],
+                            comp: td.comp_id,
+                            name: format!("{} roller {}", td.name, wi),
+                        });
+                    }
+                    WaypointKind::Pinhole => {
+                        out.push(Visual::Marker {
+                            at: Anchor { body: w.body, local: w.local_pos },
+                            comp: td.comp_id,
+                            name: format!("{} pinhole {}", td.name, wi),
+                            kind: 'p',
+                        });
+                    }
+                    WaypointKind::Anchor => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Computes live routed 3D polylines `[[x, y, z, tension_N], ...]` for every `spatial_tendon`
+    /// at the current Chrono `Sim` pose, matching `Visual::Mesh { src: NodeSrc::Mp(mp_base + i) }`.
+    /// Reuses the cached converged `RoutedGeometry` when `sim` matches the last evaluated state.
+    pub fn mesh_snapshots(&self, sim: &mut Sim) -> Vec<Vec<[f32; 4]>> {
+        if self.tendons.is_empty() {
+            return Vec::new();
+        }
+        let t = sim.time();
+        let cache_hit = self.cache_valid
+            && t == self.cache_time
+            && self.body_ids.iter().zip(&self.kins).all(|(&bid, k)| {
+                let s = sim.body_get(bid);
+                [s[0], s[1], s[2]] == k.pos && [s[3], s[4], s[5], s[6]] == k.quat
+            });
+        if cache_hit {
+            return self
+                .tendons
+                .iter()
+                .map(|td| {
+                    eval_tendon_polyline_from_geom(
+                        &td.waypoints,
+                        &td.scratch.geom,
+                        &td.scratch.active_idx,
+                        &td.scratch.segment_tensions,
+                    )
+                })
+                .collect();
+        }
+
+        let mut kins_tmp = Vec::with_capacity(self.body_ids.len());
+        for &bid in &self.body_ids {
+            let s = sim.body_get(bid);
+            kins_tmp.push(BodyKin {
+                pos: [s[0], s[1], s[2]],
+                quat: [s[3], s[4], s[5], s[6]],
+                vel: [s[7], s[8], s[9]],
+                angvel: [s[10], s[11], s[12]],
+            });
+        }
+        let get_kin = |bid: i32| -> BodyKin {
+            if bid < 0 {
+                BodyKin::default()
+            } else if let Ok(i) = self.body_ids.binary_search(&bid) {
+                kins_tmp[i]
+            } else {
+                BodyKin::default()
+            }
+        };
+        self.tendons
+            .iter()
+            .map(|td| {
+                eval_tendon_polyline(
+                    &td.waypoints,
+                    get_kin,
+                    &td.roller_senses,
+                    &td.scratch.segment_tensions,
+                )
+            })
+            .collect()
+    }
+
     /// Explicit-coupling stability step limit [s] derived from coupled body inertias and
     /// tendon/mimic stiffness & damping parameters.
     pub fn max_stable_dt(&self) -> Option<f64> {
@@ -485,10 +951,12 @@ impl TendonRt {
         if key != "payout" {
             return false;
         }
+        let v = if val.is_finite() { val } else { 0.0 };
         let mut matched = false;
         for td in &mut self.tendons {
             if td.name == comp {
-                td.ctrl_payout = Some(if val.is_finite() { val } else { 0.0 });
+                td.ctrl_payout = Some(v);
+                td.ctrl_updated = true;
                 matched = true;
             }
         }
@@ -509,33 +977,17 @@ impl TendonRt {
     fn evaluate(&mut self, sim: &mut Sim, push_loads: bool, step_dt: Option<f64>) -> Result<(), String> {
         let t = sim.time();
 
-        // Snapshot all touched bodies once
-        let mut kins: HashMap<i32, BodyKin> = HashMap::with_capacity(self.body_ids.len());
-        for &bid in &self.body_ids {
+        // Snapshot all touched bodies into persistent dense array (zero allocations)
+        for (slot, &bid) in self.kins.iter_mut().zip(&self.body_ids) {
             let s = sim.body_get(bid);
-            kins.insert(
-                bid,
-                BodyKin {
-                    pos: [s[0], s[1], s[2]],
-                    quat: [s[3], s[4], s[5], s[6]],
-                    vel: [s[7], s[8], s[9]],
-                    angvel: [s[10], s[11], s[12]],
-                },
-            );
+            *slot = BodyKin {
+                pos: [s[0], s[1], s[2]],
+                quat: [s[3], s[4], s[5], s[6]],
+                vel: [s[7], s[8], s[9]],
+                angvel: [s[10], s[11], s[12]],
+            };
         }
-        let get_kin = |bid: i32| -> BodyKin {
-            if bid < 0 {
-                BodyKin::default()
-            } else {
-                kins.get(&bid).copied().unwrap_or_default()
-            }
-        };
-
-        // Per-body world wrench accumulators: (F_world, T_ref_world about body ref origin)
-        let mut accum: HashMap<i32, ([f64; 3], [f64; 3])> = HashMap::with_capacity(self.body_loads.len());
-        for &bid in self.body_loads.keys() {
-            accum.insert(bid, ([0.0; 3], [0.0; 3]));
-        }
+        self.accum.fill(([0.0; 3], [0.0; 3]));
 
         // 1. Evaluate spatial tendons
         for td in &mut self.tendons {
@@ -547,16 +999,51 @@ impl TendonRt {
                 None => (0.0, 0.0),
             };
             let (cmd_payout, cmd_rate) = match td.ctrl_payout {
-                Some(u) => (u, 0.0),
+                Some(u) => {
+                    if td.ctrl_updated {
+                        td.ctrl_updated = false;
+                        match td.ctrl_prev {
+                            Some((t_p, u_p)) if t > t_p + 1e-12 => {
+                                td.ctrl_rate = (u - u_p) / (t - t_p);
+                                td.ctrl_prev = Some((t, u));
+                            }
+                            Some((_, _)) => {
+                                td.ctrl_prev = Some((t, u));
+                            }
+                            None => {
+                                td.ctrl_rate = 0.0;
+                                td.ctrl_prev = Some((t, u));
+                            }
+                        }
+                    }
+                    (u, td.ctrl_rate)
+                }
                 None => eval_fn_with_deriv(&td.payout_fn, t),
             };
             let total_payout = shaft_payout + cmd_payout;
             let total_payout_rate = shaft_rate + cmd_rate;
 
+            let kins = &self.kins;
+            let wp_body_idx = &td.wp_body_idx;
+            let by_wp = |wi: usize, _bid: i32| -> BodyKin {
+                wp_body_idx[wi].map_or_else(BodyKin::default, |idx| kins[idx])
+            };
+
             if td.auto_rest_length && !td.rest_initialized {
-                let ev0 = eval_tendon(&td.waypoints, td.params, get_kin, 0.0, 0.0, &td.roller_senses);
+                let ev0 = eval_tendon_with_scratch(
+                    &td.waypoints,
+                    td.params,
+                    by_wp,
+                    0.0,
+                    0.0,
+                    &td.roller_senses,
+                    None,
+                    &mut td.scratch,
+                );
                 td.params.rest_length = ev0.length;
-                td.roller_senses = ev0.roller_senses;
+                td.roller_senses.copy_from_slice(&td.scratch.geom.senses);
+                td.roller_thetas.copy_from_slice(&td.scratch.geom.theta_wp);
+                td.has_roller_thetas = true;
                 td.rest_initialized = true;
             }
 
@@ -571,25 +1058,32 @@ impl TendonRt {
                 }
             }
 
-            let ev = eval_tendon(
+            let prev_thetas = if td.has_roller_thetas {
+                Some(td.roller_thetas.as_slice())
+            } else {
+                None
+            };
+            let ev = eval_tendon_with_scratch(
                 &td.waypoints,
                 eval_params,
-                get_kin,
+                by_wp,
                 total_payout,
                 total_payout_rate,
                 &td.roller_senses,
+                prev_thetas,
+                &mut td.scratch,
             );
-            td.roller_senses = ev.roller_senses;
+            td.roller_senses.copy_from_slice(&td.scratch.geom.senses);
+            td.roller_thetas.copy_from_slice(&td.scratch.geom.theta_wp);
+            td.has_roller_thetas = true;
 
             if push_loads {
-                for pf in &ev.forces {
-                    if pf.body >= 0
-                        && let Some(entry) = accum.get_mut(&pf.body)
-                    {
-                        let bk = get_kin(pf.body);
+                for (pf, &wp_i) in td.scratch.forces.iter().zip(&td.scratch.force_wp) {
+                    if let Some(b_idx) = td.wp_body_idx[wp_i] {
+                        let bk = self.kins[b_idx];
                         let r_arm = sub3(pf.point, bk.pos);
-                        entry.0 = add3(entry.0, pf.force);
-                        entry.1 = add3(entry.1, cross3(r_arm, pf.force));
+                        self.accum[b_idx].0 = add3(self.accum[b_idx].0, pf.force);
+                        self.accum[b_idx].1 = add3(self.accum[b_idx].1, cross3(r_arm, pf.force));
                     }
                 }
                 if let Some(w) = td.winch {
@@ -610,6 +1104,8 @@ impl TendonRt {
         }
 
         // 2. Evaluate mimic joint couplers
+        let body_ids = &self.body_ids;
+        let kins = &self.kins;
         for mc in &mut self.mimics {
             let mut eval_params = mc.params;
             if let Some(dt) = step_dt && dt > 0.0 {
@@ -621,18 +1117,44 @@ impl TendonRt {
                     eval_params.kd = 0.8 * mc.m_eff / dt;
                 }
             }
-            let ev = eval_mimic(&mc.master, &mc.slave, eval_params, mc.state, get_kin);
+            let get_mimic_bk = |bid: i32| -> BodyKin {
+                if bid == mc.master.body_a {
+                    mc.master_idx_a.map_or_else(BodyKin::default, |i| kins[i])
+                } else if bid == mc.master.body_b {
+                    mc.master_idx_b.map_or_else(BodyKin::default, |i| kins[i])
+                } else if bid == mc.slave.body_a {
+                    mc.slave_idx_a.map_or_else(BodyKin::default, |i| kins[i])
+                } else if bid == mc.slave.body_b {
+                    mc.slave_idx_b.map_or_else(BodyKin::default, |i| kins[i])
+                } else if bid >= 0
+                    && let Ok(i) = body_ids.binary_search(&bid)
+                {
+                    kins[i]
+                } else {
+                    BodyKin::default()
+                }
+            };
+            let ev = eval_mimic(&mc.master, &mc.slave, eval_params, mc.state, get_mimic_bk);
             mc.state = ev.next_state;
 
             if push_loads {
-                for w in &ev.wrenches {
-                    if w.body >= 0
-                        && let Some(entry) = accum.get_mut(&w.body)
-                    {
-                        let bk = get_kin(w.body);
+                for w in ev.active_wrenches() {
+                    let b_idx = if w.body == mc.slave.body_a {
+                        mc.slave_idx_a
+                    } else if w.body == mc.slave.body_b {
+                        mc.slave_idx_b
+                    } else if w.body == mc.master.body_a {
+                        mc.master_idx_a
+                    } else if w.body == mc.master.body_b {
+                        mc.master_idx_b
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = b_idx {
+                        let bk = self.kins[idx];
                         let r_arm = sub3(w.point, bk.pos);
-                        entry.0 = add3(entry.0, w.force);
-                        entry.1 = add3(entry.1, add3(w.torque, cross3(r_arm, w.force)));
+                        self.accum[idx].0 = add3(self.accum[idx].0, w.force);
+                        self.accum[idx].1 = add3(self.accum[idx].1, add3(w.torque, cross3(r_arm, w.force)));
                     }
                 }
             }
@@ -648,22 +1170,30 @@ impl TendonRt {
 
         // 3. Push accumulated wrenches in each body's local reference frame
         if push_loads {
-            for (&bid, fns) in &self.body_loads {
-                let bk = get_kin(bid);
-                let (f_w, t_w) = accum.get(&bid).copied().unwrap_or(([0.0; 3], [0.0; 3]));
-                let q_inv = qconj(bk.quat);
-                let f_loc = qrot(q_inv, f_w);
-                let t_loc = qrot(q_inv, t_w);
-                for k in 0..3 {
-                    sim.function_set_const(fns[k], if f_loc[k].is_finite() { f_loc[k] } else { 0.0 });
-                    sim.function_set_const(fns[3 + k], if t_loc[k].is_finite() { t_loc[k] } else { 0.0 });
+            for (i, fns_opt) in self.body_load_fns.iter().enumerate() {
+                if let Some(fns) = fns_opt {
+                    let (f_w, t_w) = self.accum[i];
+                    let q_inv = qconj(self.kins[i].quat);
+                    let f_loc = qrot(q_inv, f_w);
+                    let t_loc = qrot(q_inv, t_w);
+                    for k in 0..3 {
+                        sim.function_set_const(fns[k], if f_loc[k].is_finite() { f_loc[k] } else { 0.0 });
+                        sim.function_set_const(fns[3 + k], if t_loc[k].is_finite() { t_loc[k] } else { 0.0 });
+                    }
                 }
             }
         }
 
-        // 4. Publish channel buffer for Probe::Vt
+        self.cache_valid = true;
+        self.cache_time = t;
+
+        // 4. Publish channel buffer for Probe::Vt without heap reallocation
         if let Ok(mut b) = self.buf.lock() {
-            *b = self.out.clone();
+            if b.len() == self.out.len() {
+                b.copy_from_slice(&self.out);
+            } else {
+                *b = self.out.clone();
+            }
         }
         Ok(())
     }

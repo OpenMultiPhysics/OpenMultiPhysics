@@ -48,7 +48,7 @@ use crate::mates::{AssemblyJoint, JointKind, JointMotorKind, JointMotorSpec};
 use crate::sketch::DimValue;
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::path::Path;
 
@@ -659,6 +659,25 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
         }
     }
 
+    // Track joints referenced by equalities or fixed tendons so compound-joint collapsing
+    // never drops or renames a joint that another constraint depends on.
+    let mut referenced_joints: HashSet<&str> = HashSet::new();
+    for eq in &m.equalities {
+        if let MjcfEquality::Joint { joint1, joint2, .. } = eq {
+            referenced_joints.insert(joint1.as_str());
+            if let Some(j2) = joint2 {
+                referenced_joints.insert(j2.as_str());
+            }
+        }
+    }
+    for tendon in &m.tendons {
+        if let MjcfTendon::Fixed { joints, .. } = tendon {
+            for j in joints {
+                referenced_joints.insert(j.joint.as_str());
+            }
+        }
+    }
+
     // Track world transforms and joint-to-body ownership for equality constraints.
     let mut body_world_tf: HashMap<String, Transform3D> = HashMap::new();
     let mut joint_owner: HashMap<String, (String, MjcfJointType, [f64; 3], [f64; 3])> =
@@ -668,6 +687,7 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
         m: &'a MjcfModel,
         asm: &'a mut AssemblyAsset,
         actuator_by_joint: &'a HashMap<&'a str, &'a MjcfActuator>,
+        referenced_joints: &'a HashSet<&'a str>,
         body_world_tf: &'a mut HashMap<String, Transform3D>,
         joint_owner: &'a mut HashMap<String, (String, MjcfJointType, [f64; 3], [f64; 3])>,
     }
@@ -814,6 +834,9 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
             part.add_param(CadParam::new("mjcf_ixx", inert.inertia_tensor[0][0], "kg*m^2"));
             part.add_param(CadParam::new("mjcf_iyy", inert.inertia_tensor[1][1], "kg*m^2"));
             part.add_param(CadParam::new("mjcf_izz", inert.inertia_tensor[2][2], "kg*m^2"));
+            part.add_param(CadParam::new("mjcf_ixy", inert.inertia_tensor[0][1], "kg*m^2"));
+            part.add_param(CadParam::new("mjcf_ixz", inert.inertia_tensor[0][2], "kg*m^2"));
+            part.add_param(CadParam::new("mjcf_iyz", inert.inertia_tensor[1][2], "kg*m^2"));
             if len3(inert.pos) > 1e-12 {
                 part.add_param(CadParam::new("mjcf_com_x", inert.pos[0], "m"));
                 part.add_param(CadParam::new("mjcf_com_y", inert.pos[1], "m"));
@@ -861,7 +884,14 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                     source_mate: "mjcf:weld_body".into(),
                 });
             }
-        } else if !try_emit_compound_joints(body, &part_a, &world_tf, ctx.asm) {
+        } else if !try_emit_compound_joints(
+            body,
+            &part_a,
+            &world_tf,
+            ctx.actuator_by_joint,
+            ctx.referenced_joints,
+            ctx.asm,
+        ) {
             for j in &body.joints {
                 let w_origin = world_tf.transform_point(j.pos);
                 let w_axis = norm3(world_tf.rotate_dir(j.axis));
@@ -905,6 +935,7 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
         m,
         asm: &mut asm,
         actuator_by_joint: &actuator_by_joint,
+        referenced_joints: &referenced_joints,
         body_world_tf: &mut body_world_tf,
         joint_owner: &mut joint_owner,
     };
@@ -1001,13 +1032,24 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
 
 /// Detect canonical multi-joint combinations on a single MJCF body (Cylindrical, Universal, Planar)
 /// so Grübler mobility and `migrate_joints` stay exact without false duplicate-mate warnings.
+/// Only collapses when none of the constituent joints carry limits, actuators, or equality/tendon
+/// references that require preserving individual 1-DOF joints.
 fn try_emit_compound_joints(
     body: &MjcfBody,
     part_a: &Option<String>,
     world_tf: &Transform3D,
+    actuator_by_joint: &HashMap<&str, &MjcfActuator>,
+    referenced_joints: &HashSet<&str>,
     asm: &mut AssemblyAsset,
 ) -> bool {
     let joints = &body.joints;
+    if joints.iter().any(|j| {
+        j.limited
+            || actuator_by_joint.contains_key(j.name.as_str())
+            || referenced_joints.contains(j.name.as_str())
+    }) {
+        return false;
+    }
     if joints.len() == 2 {
         let (j0, j1) = (&joints[0], &joints[1]);
         let ax0 = norm3(world_tf.rotate_dir(j0.axis));
@@ -1203,6 +1245,72 @@ fn parse_option(node: Node<'_, '_>, out: &mut MjcfOption) -> Result<(), String> 
     Ok(())
 }
 
+const ORIENT_KEYS: [&str; 5] = ["quat", "euler", "axisangle", "xyaxes", "zaxis"];
+
+fn is_orient_key(k: &str) -> bool {
+    matches!(k, "quat" | "euler" | "axisangle" | "xyaxes" | "zaxis")
+}
+
+fn scan_spatial_flags<'a>(keys: impl Iterator<Item = &'a str>) -> (bool, bool, bool) {
+    let (mut has_orient, mut has_fromto, mut has_pos) = (false, false, false);
+    for k in keys {
+        if is_orient_key(k) {
+            has_orient = true;
+        } else if k == "fromto" {
+            has_fromto = true;
+        } else if k == "pos" {
+            has_pos = true;
+        }
+    }
+    (has_orient, has_fromto, has_pos)
+}
+
+fn clear_conflicting_spatial_owned(
+    map: &mut HashMap<String, String>,
+    has_orient: bool,
+    has_fromto: bool,
+    has_pos: bool,
+) {
+    if has_fromto {
+        map.remove("pos");
+        for k in ORIENT_KEYS {
+            map.remove(k);
+        }
+    }
+    if has_orient {
+        for k in ORIENT_KEYS {
+            map.remove(k);
+        }
+        map.remove("fromto");
+    }
+    if has_pos {
+        map.remove("fromto");
+    }
+}
+
+fn clear_conflicting_spatial_borrowed(
+    map: &mut HashMap<&str, &str>,
+    has_orient: bool,
+    has_fromto: bool,
+    has_pos: bool,
+) {
+    if has_fromto {
+        map.remove("pos");
+        for k in ORIENT_KEYS {
+            map.remove(k);
+        }
+    }
+    if has_orient {
+        for k in ORIENT_KEYS {
+            map.remove(k);
+        }
+        map.remove("fromto");
+    }
+    if has_pos {
+        map.remove("fromto");
+    }
+}
+
 fn parse_default_block(
     node: Node<'_, '_>,
     parent_table: &DefaultTable,
@@ -1223,13 +1331,17 @@ fn parse_default_block(
         parent_table.clone()
     };
 
-    // Merge all non-<default> child element attributes into this class's table.
+    // Merge all non-<default> child element attributes into this class's table, clearing
+    // conflicting orientation / fromto keys inherited from parent classes.
     for child in elem_children(node) {
         let tag = child.tag_name().name();
         if tag == "default" {
             continue;
         }
         let entry = current.tags.entry(tag.to_string()).or_default();
+        let (has_orient, has_fromto, has_pos) =
+            scan_spatial_flags(child.attributes().map(|a| a.name()));
+        clear_conflicting_spatial_owned(entry, has_orient, has_fromto, has_pos);
         for attr in child.attributes() {
             entry.insert(attr.name().to_string(), attr.value().to_string());
         }
@@ -1248,14 +1360,15 @@ fn parse_default_block(
 }
 
 /// Resolve effective attributes for an XML element by merging inherited `<default>` class
-/// attributes (`main` -> `childclass`/`class` -> explicit element attributes).
-fn resolve_attrs(
-    node: Node<'_, '_>,
+/// attributes (`main` -> `childclass`/`class` -> explicit element attributes) as zero-copy
+/// borrowed `&str` slices, clearing conflicting orientation / `fromto` keys on override.
+fn resolve_attrs<'a, 'input>(
+    node: Node<'a, 'input>,
     tag: &str,
     active_childclass: Option<&str>,
-    defaults: &HashMap<String, DefaultTable>,
-) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+    defaults: &'a HashMap<String, DefaultTable>,
+) -> HashMap<&'a str, &'a str> {
+    let mut out: HashMap<&'a str, &'a str> = HashMap::new();
     let eff_class = node
         .attribute("class")
         .or(active_childclass)
@@ -1270,19 +1383,25 @@ fn resolve_attrs(
         if matches!(tag, "motor" | "position" | "velocity")
             && let Some(gen_attrs) = tbl.tags.get("general")
         {
+            out.reserve(gen_attrs.len());
             for (k, v) in gen_attrs {
-                out.insert(k.clone(), v.clone());
+                out.insert(k.as_str(), v.as_str());
             }
         }
         if let Some(tag_attrs) = tbl.tags.get(tag) {
+            out.reserve(tag_attrs.len());
+            let (ho, hf, hp) = scan_spatial_flags(tag_attrs.keys().map(String::as_str));
+            clear_conflicting_spatial_borrowed(&mut out, ho, hf, hp);
             for (k, v) in tag_attrs {
-                out.insert(k.clone(), v.clone());
+                out.insert(k.as_str(), v.as_str());
             }
         }
     }
 
+    let (ho, hf, hp) = scan_spatial_flags(node.attributes().map(|a| a.name()));
+    clear_conflicting_spatial_borrowed(&mut out, ho, hf, hp);
     for attr in node.attributes() {
-        out.insert(attr.name().to_string(), attr.value().to_string());
+        out.insert(attr.name(), attr.value());
     }
     out
 }
@@ -1297,11 +1416,12 @@ fn parse_asset_section(
         match child.tag_name().name() {
             "mesh" => {
                 let attrs = resolve_attrs(child, "mesh", None, defaults);
-                let file = attrs.get("file").cloned().unwrap_or_default();
+                let file = attrs.get("file").copied().unwrap_or_default().to_string();
                 let name = attrs
                     .get("name")
-                    .cloned()
+                    .copied()
                     .filter(|s| !s.is_empty())
+                    .map(str::to_string)
                     .unwrap_or_else(|| {
                         Path::new(&file)
                             .file_stem()
@@ -1326,7 +1446,12 @@ fn parse_asset_section(
             }
             "material" => {
                 let attrs = resolve_attrs(child, "material", None, defaults);
-                if let Some(name) = attrs.get("name").cloned().filter(|s| !s.is_empty()) {
+                if let Some(name) = attrs
+                    .get("name")
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
                     let rgba = match attrs.get("rgba") {
                         Some(s) => parse_vec4(s, "material.rgba")?,
                         None => [0.5, 0.5, 0.5, 1.0],
@@ -1384,12 +1509,8 @@ fn parse_body(
         MjcfCoordinate::Global => parent_world_tf.inverse().transform_point(raw_pos),
     };
 
-    let body_attrs: HashMap<String, String> = node
-        .attributes()
-        .map(|a| (a.name().to_string(), a.value().to_string()))
-        .collect();
-    let quat = parse_orientation(&body_attrs, compiler)?;
-    let mocap = parse_bool_opt(body_attrs.get("mocap").map(String::as_str)).unwrap_or(false);
+    let quat = parse_orientation_with(|k| node.attribute(k), compiler)?;
+    let mocap = parse_bool_opt(node.attribute("mocap")).unwrap_or(false);
 
     let local_tf = Transform3D { pos, quat };
     let world_tf = parent_world_tf.compose(&local_tf);
@@ -1490,11 +1611,7 @@ fn parse_inertial(
     compiler: &MjcfCompiler,
     body_world_tf: &Transform3D,
 ) -> Result<MjcfInertial, String> {
-    let attrs: HashMap<String, String> = node
-        .attributes()
-        .map(|a| (a.name().to_string(), a.value().to_string()))
-        .collect();
-    let raw_pos = match attrs.get("pos") {
+    let raw_pos = match node.attribute("pos") {
         Some(s) => parse_vec3(s, "inertial.pos")?,
         None => [0.0; 3],
     };
@@ -1502,17 +1619,17 @@ fn parse_inertial(
         MjcfCoordinate::Local => raw_pos,
         MjcfCoordinate::Global => body_world_tf.inverse().transform_point(raw_pos),
     };
-    let quat = parse_orientation(&attrs, compiler)?;
-    let mass = match attrs.get("mass") {
+    let quat = parse_orientation_with(|k| node.attribute(k), compiler)?;
+    let mass = match node.attribute("mass") {
         Some(s) => parse_f64(s, "inertial.mass")?,
         None => 0.0,
     };
-    let diaginertia = attrs
-        .get("diaginertia")
+    let diaginertia = node
+        .attribute("diaginertia")
         .map(|s| parse_vec3(s, "inertial.diaginertia"))
         .transpose()?;
-    let fullinertia = attrs
-        .get("fullinertia")
+    let fullinertia = node
+        .attribute("fullinertia")
         .map(|s| parse_vec6(s, "inertial.fullinertia"))
         .transpose()?;
 
@@ -1538,9 +1655,21 @@ fn parse_geom(
 ) -> Result<MjcfGeom, String> {
     let attrs = resolve_attrs(node, "geom", active_childclass, defaults);
 
-    let name = attrs.get("name").cloned().filter(|s| !s.is_empty());
-    let mesh = attrs.get("mesh").cloned().filter(|s| !s.is_empty());
-    let material = attrs.get("material").cloned().filter(|s| !s.is_empty());
+    let name = attrs
+        .get("name")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mesh = attrs
+        .get("mesh")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let material = attrs
+        .get("material")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let geom_type = match attrs.get("type").map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref t) => match t.as_str() {
@@ -1690,30 +1819,66 @@ fn parse_joint(
     body_world_tf: &Transform3D,
     counters: &mut AutoCounters,
 ) -> Result<MjcfJoint, String> {
+    // Per MJCF specification, `<freejoint>` / `<joint type="free">` never inherits `<default><joint>`
+    // limits, damping, stiffness, armature, or frictionloss.
+    let explicit_free = is_freejoint_tag
+        || node
+            .attribute("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("free"));
+    if explicit_free {
+        let name = node
+            .attribute("name")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                counters.joint += 1;
+                format!("joint_{}", counters.joint)
+            });
+        let raw_pos = match node.attribute("pos") {
+            Some(s) => parse_vec3(s, "joint.pos")?,
+            None => [0.0; 3],
+        };
+        let pos = match compiler.coordinate {
+            MjcfCoordinate::Local => raw_pos,
+            MjcfCoordinate::Global => body_world_tf.inverse().transform_point(raw_pos),
+        };
+        return Ok(MjcfJoint {
+            name,
+            joint_type: MjcfJointType::Free,
+            pos,
+            axis: [0.0, 0.0, 1.0],
+            limited: false,
+            range: None,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            ref_pos: 0.0,
+            springref: 0.0,
+            frictionloss: 0.0,
+        });
+    }
+
     let attrs = resolve_attrs(node, "joint", active_childclass, defaults);
 
     let name = attrs
         .get("name")
-        .cloned()
+        .copied()
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| {
             counters.joint += 1;
             format!("joint_{}", counters.joint)
         });
 
-    let joint_type = if is_freejoint_tag {
-        MjcfJointType::Free
-    } else {
-        match attrs.get("type").map(|s| s.trim().to_ascii_lowercase()) {
-            Some(ref t) => match t.as_str() {
-                "hinge" => MjcfJointType::Hinge,
-                "slide" => MjcfJointType::Slide,
-                "ball" => MjcfJointType::Ball,
-                "free" => MjcfJointType::Free,
-                other => return Err(format!("MJCF unsupported <joint type=\"{other}\">")),
-            },
-            None => MjcfJointType::Hinge,
-        }
+    let joint_type = match attrs.get("type").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref t) => match t.as_str() {
+            "hinge" => MjcfJointType::Hinge,
+            "slide" => MjcfJointType::Slide,
+            "ball" => MjcfJointType::Ball,
+            "free" => MjcfJointType::Free,
+            other => return Err(format!("MJCF unsupported <joint type=\"{other}\">")),
+        },
+        None => MjcfJointType::Hinge,
     };
 
     let raw_pos = match attrs.get("pos") {
@@ -1724,6 +1889,23 @@ fn parse_joint(
         MjcfCoordinate::Local => raw_pos,
         MjcfCoordinate::Global => body_world_tf.inverse().transform_point(raw_pos),
     };
+
+    if joint_type == MjcfJointType::Free {
+        return Ok(MjcfJoint {
+            name,
+            joint_type,
+            pos,
+            axis: [0.0, 0.0, 1.0],
+            limited: false,
+            range: None,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            ref_pos: 0.0,
+            springref: 0.0,
+            frictionloss: 0.0,
+        });
+    }
 
     let raw_axis = match attrs.get("axis") {
         Some(s) => norm3(parse_vec3(s, "joint.axis")?),
@@ -1807,8 +1989,9 @@ fn parse_site(
     let attrs = resolve_attrs(node, "site", active_childclass, defaults);
     let name = attrs
         .get("name")
-        .cloned()
+        .copied()
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| {
             counters.site += 1;
             format!("site_{}", counters.site)
@@ -1828,8 +2011,9 @@ fn parse_site(
     };
     let site_type = attrs
         .get("type")
-        .cloned()
-        .unwrap_or_else(|| "sphere".into());
+        .copied()
+        .unwrap_or("sphere")
+        .to_string();
     let rgba = attrs
         .get("rgba")
         .map(|s| parse_vec4(s, "site.rgba"))
@@ -1858,21 +2042,22 @@ fn parse_actuator_section(
         let attrs = resolve_attrs(child, tag, None, defaults);
         let name = attrs
             .get("name")
-            .cloned()
+            .copied()
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| {
                 counters.actuator += 1;
                 format!("actuator_{}", counters.actuator)
             });
 
-        let target = if let Some(j) = attrs.get("joint").filter(|s| !s.is_empty()) {
-            MjcfActuatorTarget::Joint(j.clone())
-        } else if let Some(j) = attrs.get("jointinparent").filter(|s| !s.is_empty()) {
-            MjcfActuatorTarget::JointInParent(j.clone())
-        } else if let Some(t) = attrs.get("tendon").filter(|s| !s.is_empty()) {
-            MjcfActuatorTarget::Tendon(t.clone())
-        } else if let Some(s) = attrs.get("site").filter(|s| !s.is_empty()) {
-            MjcfActuatorTarget::Site(s.clone())
+        let target = if let Some(j) = attrs.get("joint").copied().filter(|s| !s.is_empty()) {
+            MjcfActuatorTarget::Joint(j.to_string())
+        } else if let Some(j) = attrs.get("jointinparent").copied().filter(|s| !s.is_empty()) {
+            MjcfActuatorTarget::JointInParent(j.to_string())
+        } else if let Some(t) = attrs.get("tendon").copied().filter(|s| !s.is_empty()) {
+            MjcfActuatorTarget::Tendon(t.to_string())
+        } else if let Some(s) = attrs.get("site").copied().filter(|s| !s.is_empty()) {
+            MjcfActuatorTarget::Site(s.to_string())
         } else {
             MjcfActuatorTarget::Unknown
         };
@@ -1973,8 +2158,9 @@ fn parse_tendon_section(
         let attrs = resolve_attrs(child, "tendon", None, defaults);
         let name = attrs
             .get("name")
-            .cloned()
+            .copied()
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| {
                 counters.tendon += 1;
                 format!("tendon_{}", counters.tendon)
@@ -2092,11 +2278,12 @@ fn parse_equality_section(
     for child in elem_children(node) {
         let tag = child.tag_name().name();
         let attrs = resolve_attrs(child, "equality", None, defaults);
-        let active = parse_bool_opt(attrs.get("active").map(String::as_str)).unwrap_or(true);
+        let active = parse_bool_opt(attrs.get("active").copied()).unwrap_or(true);
         let name = attrs
             .get("name")
-            .cloned()
+            .copied()
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| {
                 counters.equality += 1;
                 format!("equality_{}", counters.equality)
@@ -2106,9 +2293,14 @@ fn parse_equality_section(
             "joint" => {
                 let joint1 = attrs
                     .get("joint1")
-                    .cloned()
+                    .copied()
+                    .map(str::to_string)
                     .ok_or_else(|| format!("MJCF <equality><joint> '{name}' missing joint1"))?;
-                let joint2 = attrs.get("joint2").cloned().filter(|s| !s.is_empty());
+                let joint2 = attrs
+                    .get("joint2")
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let polycoef = match attrs.get("polycoef") {
                     Some(s) => {
                         let vals = parse_f64_list(s, "equality.polycoef")?;
@@ -2125,9 +2317,14 @@ fn parse_equality_section(
             "connect" => {
                 let body1 = attrs
                     .get("body1")
-                    .cloned()
+                    .copied()
+                    .map(str::to_string)
                     .ok_or_else(|| format!("MJCF <equality><connect> '{name}' missing body1"))?;
-                let body2 = attrs.get("body2").cloned().filter(|s| !s.is_empty());
+                let body2 = attrs
+                    .get("body2")
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let anchor = match attrs.get("anchor") {
                     Some(s) => parse_vec3(s, "equality.connect.anchor")?,
                     None => [0.0; 3],
@@ -2137,9 +2334,14 @@ fn parse_equality_section(
             "weld" => {
                 let body1 = attrs
                     .get("body1")
-                    .cloned()
+                    .copied()
+                    .map(str::to_string)
                     .ok_or_else(|| format!("MJCF <equality><weld> '{name}' missing body1"))?;
-                let body2 = attrs.get("body2").cloned().filter(|s| !s.is_empty());
+                let body2 = attrs
+                    .get("body2")
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let relpose = attrs
                     .get("relpose")
                     .map(|s| parse_vec7(s, "equality.weld.relpose"))
@@ -2310,31 +2512,38 @@ fn geom_volume_and_unit_inertia(g: &MjcfGeom) -> (f64, [f64; 3]) {
 // =========================================================================
 
 fn parse_orientation(
-    attrs: &HashMap<String, String>,
+    attrs: &HashMap<&str, &str>,
+    compiler: &MjcfCompiler,
+) -> Result<[f64; 4], String> {
+    parse_orientation_with(|k| attrs.get(k).copied(), compiler)
+}
+
+fn parse_orientation_with<'a>(
+    get: impl Fn(&str) -> Option<&'a str>,
     compiler: &MjcfCompiler,
 ) -> Result<[f64; 4], String> {
     let ang_scale = match compiler.angle {
         MjcfAngleUnit::Degree => PI / 180.0,
         MjcfAngleUnit::Radian => 1.0,
     };
-    if let Some(q_str) = attrs.get("quat") {
+    if let Some(q_str) = get("quat") {
         return Ok(quat_norm(parse_vec4(q_str, "quat")?));
     }
-    if let Some(e_str) = attrs.get("euler") {
+    if let Some(e_str) = get("euler") {
         let e = parse_vec3(e_str, "euler")?;
         return quat_from_euler(
             [e[0] * ang_scale, e[1] * ang_scale, e[2] * ang_scale],
             &compiler.eulerseq,
         );
     }
-    if let Some(aa_str) = attrs.get("axisangle") {
+    if let Some(aa_str) = get("axisangle") {
         let aa = parse_vec4(aa_str, "axisangle")?;
         let axis = norm3([aa[0], aa[1], aa[2]]);
         let half = 0.5 * aa[3] * ang_scale;
         let (s, c) = half.sin_cos();
         return Ok(quat_norm([c, axis[0] * s, axis[1] * s, axis[2] * s]));
     }
-    if let Some(xy_str) = attrs.get("xyaxes") {
+    if let Some(xy_str) = get("xyaxes") {
         let v = parse_vec6(xy_str, "xyaxes")?;
         let x = norm3([v[0], v[1], v[2]]);
         let y_raw = [v[3], v[4], v[5]];
@@ -2343,7 +2552,7 @@ fn parse_orientation(
         let r = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
         return Ok(mat3_to_quat(r));
     }
-    if let Some(z_str) = attrs.get("zaxis") {
+    if let Some(z_str) = get("zaxis") {
         let z = parse_vec3(z_str, "zaxis")?;
         return Ok(quat_from_zaxis(z));
     }
@@ -2916,5 +3125,76 @@ mod tests {
         let urdf = r#"<robot name="r"><link name="base"/></robot>"#;
         assert!(!is_mjcf_xml(urdf));
         assert!(import_mjcf_str(urdf).is_err());
+    }
+
+    #[test]
+    fn freejoint_skips_default_joint_and_conflicting_spatial_keys_clear() {
+        let xml = r#"
+        <mujoco model="defaults_and_free">
+          <compiler angle="degree"/>
+          <default>
+            <joint limited="true" range="-30 30" damping="2.5" stiffness="10.0" armature="0.2" frictionloss="0.5"/>
+            <geom quat="1 0 0 0" fromto="0 0 0 0 0 1"/>
+            <default class="euler_cls">
+              <geom euler="0 90 0" pos="0.5 0 0"/>
+            </default>
+          </default>
+          <worldbody>
+            <body name="floating" pos="0 0 1">
+              <freejoint name="root_free"/>
+              <geom class="euler_cls" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+            </body>
+            <body name="floating_typed" pos="1 0 1">
+              <joint name="typed_free" type="free"/>
+              <geom class="euler_cls" type="capsule" fromto="0 0 0 0.6 0 0" size="0.02"/>
+            </body>
+            <body name="actuated_universal" pos="0 1 1">
+              <joint name="u1" type="hinge" axis="1 0 0"/>
+              <joint name="u2" type="hinge" axis="0 1 0"/>
+              <inertial pos="0.1 0 0" mass="2.0" fullinertia="0.05 0.06 0.07 0.002 -0.001 0.003"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <motor name="m_u1" joint="u1" gear="1"/>
+          </actuator>
+        </mujoco>
+        "#;
+
+        let m = import_mjcf_str(xml).expect("parse defaults_and_free");
+        for bname in ["floating", "floating_typed"] {
+            let b = m.find_body(bname).unwrap();
+            let j = &b.joints[0];
+            assert_eq!(j.joint_type, MjcfJointType::Free);
+            assert!(!j.limited);
+            assert!(j.range.is_none());
+            approx(j.damping, 0.0, 1e-12);
+            approx(j.stiffness, 0.0, 1e-12);
+            approx(j.armature, 0.0, 1e-12);
+            approx(j.frictionloss, 0.0, 1e-12);
+        }
+
+        // `euler_cls` cleared inherited `quat` and `fromto`, so geom uses `pos=(0.5,0,0)` and `euler=(0,90,0)` (+Z -> +X).
+        let g0 = &m.find_body("floating").unwrap().geoms[0];
+        assert!(g0.fromto.is_none());
+        approx(g0.pos[0], 0.5, 1e-12);
+        let z_rot = Transform3D { pos: [0.0; 3], quat: g0.quat }.rotate_dir([0.0, 0.0, 1.0]);
+        approx(z_rot[0], 1.0, 1e-12);
+
+        // Concrete `fromto` cleared inherited `pos` and `euler`.
+        let g1 = &m.find_body("floating_typed").unwrap().geoms[0];
+        assert!(g1.fromto.is_some());
+        approx(g1.pos[0], 0.3, 1e-12);
+
+        // Actuated/limited multi-joint body must NOT collapse into Universal; off-diagonal inertia params emitted.
+        let asm = mjcf_to_assembly(&m);
+        assert!(asm.joints.iter().any(|j| j.id == "u1" && j.kind == JointKind::Revolute));
+        assert!(asm.joints.iter().any(|j| j.id == "u2" && j.kind == JointKind::Revolute));
+        let p_u = asm.parts.iter().find(|p| p.id == "actuated_universal").unwrap();
+        let ixy = p_u.parameters.get("mjcf_ixy").expect("mjcf_ixy");
+        let ixz = p_u.parameters.get("mjcf_ixz").expect("mjcf_ixz");
+        let iyz = p_u.parameters.get("mjcf_iyz").expect("mjcf_iyz");
+        approx(ixy.value, 0.002, 1e-12);
+        approx(ixz.value, -0.001, 1e-12);
+        approx(iyz.value, 0.003, 1e-12);
     }
 }

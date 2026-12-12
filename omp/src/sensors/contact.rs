@@ -35,7 +35,7 @@
 //! Exposes `fn`, `ft`, `fx`, `fy`, `fz` on the right side so `ctl_*` blocks (such as hybrid force
 //! controllers or grasp monitors) can wire directly to `sensor_contact`.
 
-use crate::assemble::{Ctx, P, Target, Visual};
+use crate::assemble::{Anchor, ArrowMeta, ArrowSrc, Ctx, P, Target, Visual};
 use crate::chrono::Sim;
 use crate::library::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, interface, num, text};
 use crate::model::{Component, Project};
@@ -83,13 +83,16 @@ pub struct ContactSensorItem {
 }
 
 impl ContactSensorItem {
-    /// Reads the contact wrench from `sim` and writes the 9 channels into `out[self.base..self.base + 9]`.
-    pub fn sample(&mut self, sim: &Sim, t: f64, out: &mut [f64]) -> Result<(), String> {
-        if self.rate > 0.0 && t + 1e-12 < self.next_t {
-            return Ok(());
-        }
-        let w = sim.contact_wrench(self.body, self.counterpart)?;
-        out[self.base..self.base + CHANNELS.len()].copy_from_slice(&w);
+    /// Returns `true` when this sensor should sample at simulation time `t` [s].
+    #[inline]
+    pub fn is_due(&self, t: f64) -> bool {
+        self.rate <= 0.0 || t + 1e-12 >= self.next_t
+    }
+
+    /// Writes a pre-fetched 9-channel contact wrench into `out[self.base..self.base + 9]`
+    /// and advances the rate-limited sampling schedule `next_t`.
+    pub fn update_from_wrench(&mut self, wrench: [f64; 9], t: f64, out: &mut [f64]) {
+        out[self.base..self.base + CHANNELS.len()].copy_from_slice(&wrench);
         if self.rate > 0.0 {
             let period = 1.0 / self.rate;
             if self.next_t <= 0.0 {
@@ -100,6 +103,20 @@ impl ContactSensorItem {
                 }
             }
         }
+    }
+
+    /// Resets sampling schedule state back to `t = 0`.
+    pub fn reset(&mut self) {
+        self.next_t = 0.0;
+    }
+
+    /// Reads the contact wrench from `sim` and writes the 9 channels into `out[self.base..self.base + 9]`.
+    pub fn sample(&mut self, sim: &Sim, t: f64, out: &mut [f64]) -> Result<(), String> {
+        if !self.is_due(t) {
+            return Ok(());
+        }
+        let w = sim.contact_wrench(self.body, self.counterpart)?;
+        self.update_from_wrench(w, t, out);
         Ok(())
     }
 }
@@ -165,6 +182,24 @@ pub fn validate(c: &Component, p: &Project, out: &mut Vec<Issue>) {
             warn(out, format!("counterpart '{cp}' is the same body wired to 'body': a rigid body does not self-contact"));
         }
     }
+}
+
+/// Emits the 3D Animation Viewer marker (`'s'`) and selectable contact-wrench vector arrow
+/// (`ArrowSrc::Contact(body)`) for a `sensor_contact` component during assembly.
+pub(crate) fn register_visuals(cx: &mut Ctx, comp: &Component, body: i32) {
+    let at = Anchor { body, local: [0.0; 3] };
+    cx.visuals.push(Visual::Marker {
+        at,
+        comp: comp.id,
+        name: comp.name.clone(),
+        kind: 's',
+    });
+    cx.arrows.push(ArrowMeta {
+        comp: comp.id,
+        name: comp.name.clone(),
+        at,
+        src: ArrowSrc::Contact(body),
+    });
 }
 
 /// Resolves an optional `counterpart` component name to its Chrono body handle (`-1` when empty).

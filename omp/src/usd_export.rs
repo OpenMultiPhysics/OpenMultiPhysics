@@ -240,7 +240,10 @@ fn f_list(v: &[f32]) -> String {
 }
 
 fn i_list(v: impl Iterator<Item = u32>) -> String {
-    let mut o = String::from("[");
+    let (lo, hi) = v.size_hint();
+    let est = hi.unwrap_or(lo);
+    let mut o = String::with_capacity(est.saturating_mul(7).saturating_add(2));
+    o.push('[');
     for (i, x) in v.enumerate() {
         if i > 0 {
             o.push_str(", ");
@@ -521,6 +524,8 @@ struct Plan {
     n_corners: usize,
     /// vertex id of every corner (welded over all frames so far); empty for a dynamic group
     class: Vec<u32>,
+    /// number of distinct equivalence classes currently in `class` (early-exits `refine` once every corner is unique)
+    n_classes: usize,
     dynamic: bool,
     present: usize,
     col_uniform: bool,
@@ -541,16 +546,21 @@ impl Plan {
                 *ids.entry(key).or_insert(next)
             })
             .collect();
-        Plan { n_corners: c.pos.len(), class, dynamic: false, present: 0, col_uniform: true, alpha_uniform: true, any_alpha: false, has_field: false, first_col: c.col.first().copied().unwrap_or([200, 200, 200, 255]) }
+        let n_classes = ids.len();
+        Plan { n_corners: c.pos.len(), class, n_classes, dynamic: false, present: 0, col_uniform: true, alpha_uniform: true, any_alpha: false, has_field: false, first_col: c.col.first().copied().unwrap_or([200, 200, 200, 255]) }
     }
 
     /// Splits the vertices whose corners moved apart in this frame.
     fn refine(&mut self, c: &Corners) {
-        let mut ids: HashMap<(u32, [u32; 3]), u32> = HashMap::with_capacity(self.class.len() / 2 + 1);
+        if self.n_classes >= self.class.len() {
+            return;
+        }
+        let mut ids: HashMap<(u32, [u32; 3]), u32> = HashMap::with_capacity(self.n_classes.max(self.class.len() / 2) + 1);
         for (i, cl) in self.class.iter_mut().enumerate() {
             let next = ids.len() as u32;
             *cl = *ids.entry((*cl, pos_bits(c.pos[i]))).or_insert(next);
         }
+        self.n_classes = ids.len();
     }
 
     fn colors(&mut self, c: &Corners) {
@@ -894,7 +904,6 @@ struct ParticleState {
     radius: f32,
     col: [u8; 4],
     points: Series,
-    widths: Series,
     extent: Series,
     mat: Option<MatDesc>,
 }
@@ -1168,7 +1177,6 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             radius: (*radius as f32).max(1e-6),
             col,
             points: Series::new(),
-            widths: Series::new(),
             extent: Series::new(),
             mat: Some(mat),
         });
@@ -1306,10 +1314,7 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         let snap = &src.frames[sel[k]];
         for ps in particles.iter_mut() {
             let pts = snap.particles.get(ps.cloud).map(|v| v.as_slice()).unwrap_or(&[]);
-            let diam = 2.0 * ps.radius;
-            let w = vec![diam; pts.len()];
             ps.points.push(v3_list(pts));
-            ps.widths.push(f_list(&w));
             ps.extent.push(extent_of_points(pts, ps.radius));
         }
         for sg in segs.iter_mut() {
@@ -1464,7 +1469,9 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         prims += 1;
         samples += ps.points.emit(&mut text, i2, "point3f[] points", &[]);
         samples += ps.extent.emit(&mut text, i2, "float3[] extent", &[]);
-        samples += ps.widths.emit(&mut text, i2, "float[] widths", &[]);
+        let mut w = String::new();
+        push_f32(&mut w, 2.0 * ps.radius);
+        let _ = writeln!(text, "{i2}float[] widths = [{w}] (\n{i2}    interpolation = \"constant\"\n{i2})");
         let _ = writeln!(text, "{i2}color3f[] primvars:displayColor = [{col}] (\n{i2}    interpolation = \"constant\"\n{i2})");
         let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
         let _ = writeln!(text, "{i1}}}");
@@ -1861,7 +1868,7 @@ fn check_points(path: &str, a: &BTreeMap<String, AttrVals>, frames: usize, error
         let np = p.matches('(').count();
         if let Some(w) = a.get("widths").and_then(|w| w.value(k)) {
             let nw = nums_in(w).len();
-            if nw != np && !(nw == 1 && np > 0) {
+            if nw != np && nw != 1 {
                 errors.push(format!("{path}: sample {k}: {nw} widths for {np} points"));
             }
         }
@@ -2267,28 +2274,6 @@ enum ColliderShape {
 }
 
 impl ColliderShape {
-    fn half_extents(&self) -> [f64; 3] {
-        match self {
-            ColliderShape::Cube { size, .. } => v3_scale(*size, 0.5),
-            ColliderShape::Sphere { radius, .. } => [*radius; 3],
-            ColliderShape::Cylinder { radius, height, axis, .. } => match *axis {
-                "X" => [0.5 * height, *radius, *radius],
-                "Y" => [*radius, 0.5 * height, *radius],
-                _ => [*radius, *radius, 0.5 * height],
-            },
-            ColliderShape::Ellipsoid { semi, .. } => *semi,
-            ColliderShape::Mesh { verts, .. } => {
-                let mut h = [0.0f64; 3];
-                for v in verts {
-                    for k in 0..3 {
-                        h[k] = h[k].max(v[k].abs() as f64);
-                    }
-                }
-                h
-            }
-        }
-    }
-
     /// Analytical `(volume [m³], unit-density diagonal inertia [m⁵], centroid [m], principal axes quat)` for primitives.
     fn unit_mass_props(&self) -> Option<(f64, [f64; 3], [f64; 3], [f64; 4])> {
         use std::f64::consts::PI;
@@ -2352,13 +2337,15 @@ struct PhysicsBodyExport {
     hi: [f64; 3],
 }
 
-fn world_aabb(pos: [f64; 3], quat: [f64; 4], half: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+fn world_aabb(pos: [f64; 3], quat: [f64; 4], local_center: [f64; 3], local_rot: [f64; 4], half: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let c_w = v3_add(pos, crate::assemble::qrot(quat, local_center));
+    let q_tot = qnorm(crate::assemble::qmul(quat, local_rot));
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     for sx in [-1.0, 1.0] {
         for sy in [-1.0, 1.0] {
             for sz in [-1.0, 1.0] {
-                let p = v3_add(pos, crate::assemble::qrot(quat, [sx * half[0], sy * half[1], sz * half[2]]));
+                let p = v3_add(c_w, crate::assemble::qrot(q_tot, [sx * half[0], sy * half[1], sz * half[2]]));
                 for k in 0..3 {
                     lo[k] = lo[k].min(p[k]);
                     hi[k] = hi[k].max(p[k]);
@@ -2367,6 +2354,46 @@ fn world_aabb(pos: [f64; 3], quat: [f64; 4], half: [f64; 3]) -> ([f64; 3], [f64;
         }
     }
     (lo, hi)
+}
+
+fn collider_world_aabb(pos: [f64; 3], quat: [f64; 4], shape: Option<&ColliderShape>) -> ([f64; 3], [f64; 3]) {
+    let Some(shape) = shape else {
+        return (pos, pos);
+    };
+    match shape {
+        ColliderShape::Cube { center, size, rot } => world_aabb(pos, quat, *center, *rot, v3_scale(*size, 0.5)),
+        ColliderShape::Sphere { center, radius } => {
+            let c_w = v3_add(pos, crate::assemble::qrot(quat, *center));
+            let r = radius.abs();
+            (v3_sub(c_w, [r; 3]), v3_add(c_w, [r; 3]))
+        }
+        ColliderShape::Cylinder { center, radius, height, axis, rot } => {
+            let half = match *axis {
+                "X" => [0.5 * height.abs(), radius.abs(), radius.abs()],
+                "Y" => [radius.abs(), 0.5 * height.abs(), radius.abs()],
+                _ => [radius.abs(), radius.abs(), 0.5 * height.abs()],
+            };
+            world_aabb(pos, quat, *center, *rot, half)
+        }
+        ColliderShape::Ellipsoid { center, semi, rot } => {
+            world_aabb(pos, quat, *center, *rot, [semi[0].abs(), semi[1].abs(), semi[2].abs()])
+        }
+        ColliderShape::Mesh { verts, .. } => {
+            if verts.is_empty() {
+                return (pos, pos);
+            }
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for v in verts {
+                let p = v3_add(pos, crate::assemble::qrot(quat, [v[0] as f64, v[1] as f64, v[2] as f64]));
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            (lo, hi)
+        }
+    }
 }
 
 fn write_collider_prim(
@@ -2645,7 +2672,7 @@ fn append_usd_physics_prims(
                 write_collider_prim(out, "                ", &shape, true, friction, restitution, prims);
                 let _ = writeln!(out, "            }}");
                 *prims += 1;
-                let (lo, hi) = world_aabb(center, quat, v3_scale(size, 0.5));
+                let (lo, hi) = world_aabb(center, quat, [0.0; 3], [1.0, 0.0, 0.0, 0.0], v3_scale(size, 0.5));
                 body_map.insert(comp.id, PhysicsBodyExport { prim_path: path, pos: center, quat, lo, hi });
             }
             "body" => {
@@ -2799,8 +2826,7 @@ fn append_usd_physics_prims(
                 let _ = writeln!(out, "            }}");
                 *prims += 1;
 
-                let half = collider.as_ref().map_or([0.0; 3], ColliderShape::half_extents);
-                let (lo, hi) = world_aabb(pos, quat, half);
+                let (lo, hi) = collider_world_aabb(pos, quat, collider.as_ref());
                 body_map.insert(comp.id, PhysicsBodyExport { prim_path: path, pos, quat, lo, hi });
             }
             _ => {}
@@ -2815,19 +2841,23 @@ fn append_usd_physics_prims(
     let i1 = "            ";
     let i2 = "                ";
 
+    // Per OpenUSD UsdPhysics specification:
+    //   physics:body0 = parent / reference body (OMP `B`, `stator`, `guide`; omitted for world)
+    //   physics:body1 = child / moving body (OMP `A`, `rotor`, `slider`)
     for comp in &proj.components {
         match comp.kind.as_str() {
             "revolute" | "prismatic" | "spherical" | "fixed_joint" => {
-                let b0_id = find_connected_body(&proj, &body_map, comp.id, "A");
-                let b1_id = find_connected_body(&proj, &body_map, comp.id, "B");
-                let b0 = b0_id.and_then(|id| body_map.get(&id));
-                let b1 = b1_id.and_then(|id| body_map.get(&id));
-                let (pos_w, axis_w) = resolve_joint_pose(&proj, comp, b0, b1, [0.0, 0.0, 1.0]);
+                let ba_id = find_connected_body(&proj, &body_map, comp.id, "A");
+                let bb_id = find_connected_body(&proj, &body_map, comp.id, "B");
+                let ba = ba_id.and_then(|id| body_map.get(&id));
+                let bb = bb_id.and_then(|id| body_map.get(&id));
+                let (pos_w, axis_w) = resolve_joint_pose(&proj, comp, ba, bb, [0.0, 0.0, 1.0]);
                 let (axis_tok, q_joint) = if matches!(comp.kind.as_str(), "revolute" | "prismatic") {
                     joint_axis_frame(axis_w)
                 } else {
                     ("Z", [1.0, 0.0, 0.0, 0.0])
                 };
+                let (b0, b1) = (bb, ba);
                 let (p0, q0) = b0.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
                 let (p1, q1) = b1.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
                 let local_pos0 = crate::assemble::qrot(qconj(q0), v3_sub(pos_w, p0));
@@ -2872,22 +2902,24 @@ fn append_usd_physics_prims(
                 let _ = writeln!(out, "{i1}}}");
             }
             "distance" => {
-                let b0_id = find_connected_body(&proj, &body_map, comp.id, "A");
-                let b1_id = find_connected_body(&proj, &body_map, comp.id, "B");
-                let b0 = b0_id.and_then(|id| body_map.get(&id));
-                let b1 = b1_id.and_then(|id| body_map.get(&id));
-                let (p0, q0) = b0.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
-                let (p1, q1) = b1.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
+                let ba_id = find_connected_body(&proj, &body_map, comp.id, "A");
+                let bb_id = find_connected_body(&proj, &body_map, comp.id, "B");
+                let ba = ba_id.and_then(|id| body_map.get(&id));
+                let bb = bb_id.and_then(|id| body_map.get(&id));
+                let (pa_b, qa_b) = ba.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
+                let (pb_b, qb_b) = bb.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
                 let (pa_w, pb_w) = match eval_param_choice(comp, "pt_mode").as_str() {
                     "Relative to parts" => (
-                        v3_add(p0, crate::assemble::qrot(q0, eval_param_vec3(&proj, comp, "pa"))),
-                        v3_add(p1, crate::assemble::qrot(q1, eval_param_vec3(&proj, comp, "pb"))),
+                        v3_add(pa_b, crate::assemble::qrot(qa_b, eval_param_vec3(&proj, comp, "pa"))),
+                        v3_add(pb_b, crate::assemble::qrot(qb_b, eval_param_vec3(&proj, comp, "pb"))),
                     ),
-                    "Part origins" => (p0, p1),
+                    "Part origins" => (pa_b, pb_b),
                     _ => (eval_param_vec3(&proj, comp, "pa"), eval_param_vec3(&proj, comp, "pb")),
                 };
-                let local_pos0 = crate::assemble::qrot(qconj(q0), v3_sub(pa_w, p0));
-                let local_pos1 = crate::assemble::qrot(qconj(q1), v3_sub(pb_w, p1));
+                // body0 <-> B (point pb_w), body1 <-> A (point pa_w)
+                let (b0, b1) = (bb, ba);
+                let local_pos0 = crate::assemble::qrot(qconj(qb_b), v3_sub(pb_w, pb_b));
+                let local_pos1 = crate::assemble::qrot(qconj(qa_b), v3_sub(pa_w, pa_b));
                 let dist = v3_norm(v3_sub(pb_w, pa_w));
                 let mut dist_s = String::new();
                 push_f64(&mut dist_s, dist);
@@ -2912,12 +2944,14 @@ fn append_usd_physics_prims(
             "motor_rot" | "motor_lin" => {
                 let is_rot = comp.kind == "motor_rot";
                 let (if_a, if_b, def_ax) = if is_rot { ("rotor", "stator", [0.0, 0.0, 1.0]) } else { ("slider", "guide", [1.0, 0.0, 0.0]) };
-                let b0_id = find_connected_body(&proj, &body_map, comp.id, if_a);
-                let b1_id = find_connected_body(&proj, &body_map, comp.id, if_b);
-                let b0 = b0_id.and_then(|id| body_map.get(&id));
-                let b1 = b1_id.and_then(|id| body_map.get(&id));
-                let (pos_w, axis_w) = resolve_joint_pose(&proj, comp, b0, b1, def_ax);
+                let ba_id = find_connected_body(&proj, &body_map, comp.id, if_a);
+                let bb_id = find_connected_body(&proj, &body_map, comp.id, if_b);
+                let ba = ba_id.and_then(|id| body_map.get(&id));
+                let bb = bb_id.and_then(|id| body_map.get(&id));
+                let (pos_w, axis_w) = resolve_joint_pose(&proj, comp, ba, bb, def_ax);
                 let (axis_tok, q_joint) = joint_axis_frame(axis_w);
+                // body0 <-> stator/guide (parent/reference), body1 <-> rotor/slider (child/moving)
+                let (b0, b1) = (bb, ba);
                 let (p0, q0) = b0.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
                 let (p1, q1) = b1.map_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]), |b| (b.pos, b.quat));
                 let local_pos0 = crate::assemble::qrot(qconj(q0), v3_sub(pos_w, p0));
@@ -3059,7 +3093,21 @@ mod tests {
         assert!(text.contains("PhysicsCollisionAPI"));
         assert!(text.contains("PhysicsMaterialAPI"));
         assert!(text.contains("def PhysicsRevoluteJoint \"Pivot\""));
+        assert!(text.contains("rel physics:body1 = </World/Physics/Bodies/PendulumArm>"));
+        assert!(!text.contains("rel physics:body0 = </World/Physics/Bodies/PendulumArm>"));
         assert!(text.contains("PhysicsDriveAPI:angular"));
+    }
+
+    #[test]
+    fn collider_world_aabb_transforms_local_center_and_rotation() {
+        // Box of size (2, 0.2, 0.2) offset by local center (1, 0, 0), rotated +90 deg about Z in body frame.
+        let rot_z90 = crate::assemble::euler_quat([0.0, 0.0, 90.0]);
+        let shape = ColliderShape::Cube { center: [1.0, 0.0, 0.0], size: [2.0, 0.2, 0.2], rot: rot_z90 };
+        let (lo, hi) = collider_world_aabb([0.0, 2.0, 0.0], [1.0, 0.0, 0.0, 0.0], Some(&shape));
+        // Local box center is at (1, 2, 0) world; rotated +90 deg about Z swaps X/Y extents -> half (0.1, 1.0, 0.1).
+        assert!((lo[0] - 0.9).abs() < 1e-9 && (hi[0] - 1.1).abs() < 1e-9, "x: {lo:?}..{hi:?}");
+        assert!((lo[1] - 1.0).abs() < 1e-9 && (hi[1] - 3.0).abs() < 1e-9, "y: {lo:?}..{hi:?}");
+        assert!((lo[2] - (-0.1)).abs() < 1e-9 && (hi[2] - 0.1).abs() < 1e-9, "z: {lo:?}..{hi:?}");
     }
 
     #[test]
@@ -3114,7 +3162,7 @@ mod tests {
         assert_eq!(report.prims, chk.prims, "reported prim count must match checker");
         assert!(text.contains("def Points \"SandCloud\""), "missing Points prim:\n{text}");
         assert!(text.contains("point3f[] points.timeSamples = {"), "missing animated points.timeSamples:\n{text}");
-        assert!(text.contains("float[] widths = [0.03, 0.03, 0.03, 0.03]"), "missing widths:\n{text}");
+        assert!(text.contains("float[] widths = [0.03] (\n                interpolation = \"constant\""), "missing constant widths:\n{text}");
         assert!(text.contains("float3[] extent.timeSamples = {"), "missing animated extent:\n{text}");
         assert!(text.contains("color3f[] primvars:displayColor"), "missing displayColor:\n{text}");
     }

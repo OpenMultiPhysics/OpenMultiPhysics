@@ -26,9 +26,10 @@
 //!   in vibroimpact*. ASME J. Appl. Mech. 42(2), 440–445.
 
 use super::sdf::{
-    HydroSdf, SurfaceQuadMesh, add3, clip_tri_halfspace, cross3, dot3, norm3, qconj, qrot, scale3,
-    sub3, unit3,
+    HydroSdf, MeshBlock, SurfaceQuadMesh, add3, box_dist2, clip_tri_halfspace, cross3, dot3,
+    norm3, qconj, qmul, qnorm, qrot, scale3, sub3,
 };
+use rayon::prelude::*;
 
 /// World-frame rigid-body kinematic state at its reference origin.
 #[derive(Clone, Copy, Debug)]
@@ -137,94 +138,152 @@ pub struct HydroContactEval {
 
 #[derive(Default)]
 struct Accum {
-    f_mesh: [f64; 3],
-    t_mesh: [f64; 3],
+    f_s: [f64; 3],
+    t_s: [f64; 3],
     fn_sum: f64,
     ft_sum: f64,
     area_sum: f64,
     p_max: f64,
     pen_max: f64,
-    cp_num: [f64; 3],
+    cp_num_s: [f64; 3],
     cp_den: f64,
 }
 
-#[inline]
-fn process_leaf(
-    al: [f64; 3],
-    bl: [f64; 3],
-    cl: [f64; 3],
-    kin_mesh: &BodyKin,
-    kin_sdf: &BodyKin,
-    sdf: &HydroSdf,
+impl Accum {
+    #[inline]
+    fn merge(mut self, other: Self) -> Self {
+        self.f_s = add3(self.f_s, other.f_s);
+        self.t_s = add3(self.t_s, other.t_s);
+        self.fn_sum += other.fn_sum;
+        self.ft_sum += other.ft_sum;
+        self.area_sum += other.area_sum;
+        if other.p_max > self.p_max {
+            self.p_max = other.p_max;
+        }
+        if other.pen_max > self.pen_max {
+            self.pen_max = other.pen_max;
+        }
+        self.cp_num_s = add3(self.cp_num_s, other.cp_num_s);
+        self.cp_den += other.cp_den;
+        self
+    }
+}
+
+/// Precomputed rigid transform and relative velocity operator mapping `mesh`-local coordinates
+/// directly into `sdf`-local coordinates for one quadrature pass.
+struct RelXform {
+    q_rel: [f64; 4],
+    p_rel: [f64; 3],
+    v_rel0: [f64; 3],
+    w_rel_in_sdf: [f64; 3],
+}
+
+impl RelXform {
+    #[inline]
+    fn from_pair(kin_mesh: &BodyKin, kin_sdf: &BodyKin) -> Self {
+        let qs_inv = qconj(kin_sdf.quat);
+        let q_rel = qnorm(qmul(qs_inv, kin_mesh.quat));
+        let p_rel = qrot(qs_inv, sub3(kin_mesh.pos, kin_sdf.pos));
+        let w_mesh_in_sdf = qrot(qs_inv, kin_mesh.angvel);
+        let w_sdf_in_sdf = qrot(qs_inv, kin_sdf.angvel);
+        let v_rel0 = sub3(
+            qrot(qs_inv, sub3(kin_mesh.vel, kin_sdf.vel)),
+            cross3(w_mesh_in_sdf, p_rel),
+        );
+        let w_rel_in_sdf = sub3(w_mesh_in_sdf, w_sdf_in_sdf);
+        Self {
+            q_rel,
+            p_rel,
+            v_rel0,
+            w_rel_in_sdf,
+        }
+    }
+
+    #[inline]
+    fn point(&self, local_mesh: [f64; 3]) -> [f64; 3] {
+        add3(self.p_rel, qrot(self.q_rel, local_mesh))
+    }
+
+    #[inline]
+    fn rel_vel_at(&self, x_s: [f64; 3]) -> [f64; 3] {
+        add3(self.v_rel0, cross3(self.w_rel_in_sdf, x_s))
+    }
+}
+
+struct PassCtx<'a> {
+    xform: &'a RelXform,
+    sdf: &'a HydroSdf,
+    sdf_bounds: Option<([f64; 3], [f64; 3])>,
+    mesh_sdf: Option<&'a HydroSdf>,
     d_ref: f64,
-    params: &HydroContactParams,
+    eh: f64,
+    diss: f64,
+    mu: f64,
+    v_eps: f64,
+}
+
+#[inline]
+fn process_leaf_sdf(
+    a_s: [f64; 3],
+    b_s: [f64; 3],
+    c_s: [f64; 3],
+    ctx: &PassCtx<'_>,
     acc: &mut Accum,
 ) {
-    let a = kin_mesh.world_point(al);
-    let b = kin_mesh.world_point(bl);
-    let c = kin_mesh.world_point(cl);
-    let cr = cross3(sub3(b, a), sub3(c, a));
+    let cr = cross3(sub3(b_s, a_s), sub3(c_s, a_s));
     let cr_n = norm3(cr);
     let area = 0.5 * cr_n;
     if area < 1e-18 {
         return;
     }
-    let n_mesh_w = scale3(cr, 1.0 / cr_n);
+    let n_mesh_s = scale3(cr, 1.0 / cr_n);
 
     // Interior 3-point degree-2 triangle Gauss quadrature (barycentric 2/3, 1/6, 1/6): exact for
     // quadratic integrands (linear pressure and moment fields) and strictly interior to clipped
     // boundary triangles so points never fall on the phi = 0 contour.
     let q_pts = [
-        scale3(add3(scale3(a, 4.0), add3(b, c)), 1.0 / 6.0),
-        scale3(add3(scale3(b, 4.0), add3(c, a)), 1.0 / 6.0),
-        scale3(add3(scale3(c, 4.0), add3(a, b)), 1.0 / 6.0),
+        scale3(add3(scale3(a_s, 4.0), add3(b_s, c_s)), 1.0 / 6.0),
+        scale3(add3(scale3(b_s, 4.0), add3(c_s, a_s)), 1.0 / 6.0),
+        scale3(add3(scale3(c_s, 4.0), add3(a_s, b_s)), 1.0 / 6.0),
     ];
     let w_q = area / 3.0;
-    let eh = params.hydro_modulus.max(0.0);
-    let diss = params.dissipation.max(0.0);
-    let mu = params.friction.max(0.0);
-    let v_eps = params.v_eps.max(1e-12);
 
-    for x_w in q_pts {
-        let x_loc = kin_sdf.local_point(x_w);
-        let (phi, grad_loc) = sdf.eval_grad(x_loc);
+    for x_s in q_pts {
+        let (phi, n_sdf_s) = ctx.sdf.eval_grad(x_s);
         if phi >= 0.0 {
             continue;
         }
         let pen = -phi;
-        let n_sdf_w = unit3(kin_sdf.world_dir(grad_loc));
         // Project onto opposing normal face to eliminate tangential side-wall hydrostatic artifacts
-        let align = (-dot3(n_sdf_w, n_mesh_w)).max(0.0);
+        let align = (-dot3(n_sdf_s, n_mesh_s)).max(0.0);
         if align <= 1e-9 {
             continue;
         }
         let a_eff = w_q * align;
-        let p_stat = eh * pen / d_ref;
+        let p_stat = ctx.eh * pen / ctx.d_ref;
 
-        let v_sdf = kin_sdf.point_vel(x_w);
-        let v_mesh = kin_mesh.point_vel(x_w);
-        let v_rel = sub3(v_mesh, v_sdf);
-        // Normal approaching speed (positive when mesh approaches SDF body along -n_sdf_w)
-        let delta_dot = -dot3(v_rel, n_sdf_w);
-        let p_eff = p_stat * (1.0 + diss * delta_dot).max(0.0);
+        let v_rel = ctx.xform.rel_vel_at(x_s);
+        // Normal approaching speed (positive when mesh approaches SDF body along -n_sdf_s)
+        let delta_dot = -dot3(v_rel, n_sdf_s);
+        let p_eff = p_stat * (1.0 + ctx.diss * delta_dot).max(0.0);
 
-        let f_n = scale3(n_sdf_w, p_eff * a_eff);
-        let f_t = if mu > 0.0 {
-            let v_t = sub3(v_rel, scale3(n_sdf_w, dot3(v_rel, n_sdf_w)));
+        let f_n = scale3(n_sdf_s, p_eff * a_eff);
+        let f_t = if ctx.mu > 0.0 {
+            let v_t = sub3(v_rel, scale3(n_sdf_s, dot3(v_rel, n_sdf_s)));
             let vt_mag = norm3(v_t);
             let fac = if vt_mag > 1e-15 {
-                (vt_mag / v_eps).tanh() / vt_mag
+                (vt_mag / ctx.v_eps).tanh() / vt_mag
             } else {
-                1.0 / v_eps
+                1.0 / ctx.v_eps
             };
-            scale3(v_t, -mu * p_eff * a_eff * fac)
+            scale3(v_t, -ctx.mu * p_eff * a_eff * fac)
         } else {
             [0.0; 3]
         };
 
         let f_tot = add3(f_n, f_t);
-        acc.f_mesh = add3(acc.f_mesh, f_tot);
-        acc.t_mesh = add3(acc.t_mesh, cross3(sub3(x_w, kin_mesh.pos), f_tot));
+        acc.f_s = add3(acc.f_s, f_tot);
+        acc.t_s = add3(acc.t_s, cross3(sub3(x_s, ctx.xform.p_rel), f_tot));
         acc.fn_sum += p_eff * a_eff;
         acc.ft_sum += norm3(f_t);
         acc.area_sum += a_eff;
@@ -235,80 +294,266 @@ fn process_leaf(
             acc.pen_max = pen;
         }
         let pa = p_eff * a_eff;
-        acc.cp_num = add3(acc.cp_num, scale3(x_w, pa));
+        acc.cp_num_s = add3(acc.cp_num_s, scale3(x_s, pa));
         acc.cp_den += pa;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn recurse_tri(
+#[inline]
+fn eval_leaf_with_phis(
+    v_s: [[f64; 3]; 3],
+    phis: [f64; 3],
+    phi_c: f64,
+    r_tri: f64,
+    ctx: &PassCtx<'_>,
+    acc: &mut Accum,
+) {
+    if phis[0] < 0.0 && phis[1] < 0.0 && phis[2] < 0.0 {
+        process_leaf_sdf(v_s[0], v_s[1], v_s[2], ctx, acc);
+    } else if phis[0] < 0.0 || phis[1] < 0.0 || phis[2] < 0.0 {
+        let (sub_tris, n_sub) = clip_tri_halfspace(v_s, phis);
+        for &st in &sub_tris[..n_sub] {
+            process_leaf_sdf(st[0], st[1], st[2], ctx, acc);
+        }
+    } else if phi_c < 1.05 * r_tri + 1e-12 {
+        process_leaf_sdf(v_s[0], v_s[1], v_s[2], ctx, acc);
+    }
+}
+
+#[inline]
+fn projected_midpoints(
     al: [f64; 3],
     bl: [f64; 3],
     cl: [f64; 3],
-    kin_mesh: &BodyKin,
-    kin_sdf: &BodyKin,
-    sdf: &HydroSdf,
-    mesh_sdf: Option<&HydroSdf>,
-    d_ref: f64,
-    params: &HydroContactParams,
-    depth: usize,
-    acc: &mut Accum,
-) {
-    let a = kin_mesh.world_point(al);
-    let b = kin_mesh.world_point(bl);
-    let c = kin_mesh.world_point(cl);
-    let cen = scale3(add3(add3(a, b), c), 1.0 / 3.0);
-    let r_tri = norm3(sub3(a, cen))
-        .max(norm3(sub3(b, cen)))
-        .max(norm3(sub3(c, cen)));
-
-    let phi_c = sdf.eval(kin_sdf.local_point(cen));
-    // 1-Lipschitz culling (with 5% slack for curved surface midpoint projection)
-    if phi_c > 1.05 * r_tri + 1e-12 {
-        return;
-    }
-
-    let pa = sdf.eval(kin_sdf.local_point(a));
-    let pb = sdf.eval(kin_sdf.local_point(b));
-    let pc = sdf.eval(kin_sdf.local_point(c));
-
-    let cen_l = scale3(add3(add3(al, bl), cl), 1.0 / 3.0);
-    let has_proj = mesh_sdf.is_some_and(|s| s.project_surface_local(cen_l).is_some());
-
-    if depth == 0 {
-        if pa < 0.0 && pb < 0.0 && pc < 0.0 {
-            process_leaf(al, bl, cl, kin_mesh, kin_sdf, sdf, d_ref, params, acc);
-        } else if pa < 0.0 || pb < 0.0 || pc < 0.0 {
-            for [s0, s1, s2] in clip_tri_halfspace([al, bl, cl], [pa, pb, pc]) {
-                process_leaf(s0, s1, s2, kin_mesh, kin_sdf, sdf, d_ref, params, acc);
-            }
-        }
-        return;
-    }
-
-    if pa < 0.0 && pb < 0.0 && pc < 0.0 && !has_proj {
-        process_leaf(al, bl, cl, kin_mesh, kin_sdf, sdf, d_ref, params, acc);
-        return;
-    }
-
-    let mut abl = scale3(add3(al, bl), 0.5);
-    let mut bcl = scale3(add3(bl, cl), 0.5);
-    let mut cal = scale3(add3(cl, al), 0.5);
-    if let Some(ms) = mesh_sdf {
-        if let Some(p) = ms.project_surface_local(abl) {
+    a_s: [f64; 3],
+    b_s: [f64; 3],
+    c_s: [f64; 3],
+    ctx: &PassCtx<'_>,
+) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], f64) {
+    let ab_flat = scale3(add3(al, bl), 0.5);
+    let bc_flat = scale3(add3(bl, cl), 0.5);
+    let ca_flat = scale3(add3(cl, al), 0.5);
+    let mut abl = ab_flat;
+    let mut bcl = bc_flat;
+    let mut cal = ca_flat;
+    let mut sagitta = 0.0f64;
+    if let Some(ms) = ctx.mesh_sdf {
+        if let Some(p) = ms.project_surface_local(ab_flat) {
+            sagitta = sagitta.max(norm3(sub3(p, ab_flat)));
             abl = p;
         }
-        if let Some(p) = ms.project_surface_local(bcl) {
+        if let Some(p) = ms.project_surface_local(bc_flat) {
+            sagitta = sagitta.max(norm3(sub3(p, bc_flat)));
             bcl = p;
         }
-        if let Some(p) = ms.project_surface_local(cal) {
+        if let Some(p) = ms.project_surface_local(ca_flat) {
+            sagitta = sagitta.max(norm3(sub3(p, ca_flat)));
             cal = p;
         }
     }
-    recurse_tri(al, abl, cal, kin_mesh, kin_sdf, sdf, mesh_sdf, d_ref, params, depth - 1, acc);
-    recurse_tri(bl, bcl, abl, kin_mesh, kin_sdf, sdf, mesh_sdf, d_ref, params, depth - 1, acc);
-    recurse_tri(cl, cal, bcl, kin_mesh, kin_sdf, sdf, mesh_sdf, d_ref, params, depth - 1, acc);
-    recurse_tri(abl, bcl, cal, kin_mesh, kin_sdf, sdf, mesh_sdf, d_ref, params, depth - 1, acc);
+    let (ab_s, bc_s, ca_s) = if sagitta > 0.0 {
+        (ctx.xform.point(abl), ctx.xform.point(bcl), ctx.xform.point(cal))
+    } else {
+        (
+            scale3(add3(a_s, b_s), 0.5),
+            scale3(add3(b_s, c_s), 0.5),
+            scale3(add3(c_s, a_s), 0.5),
+        )
+    };
+    (abl, bcl, cal, ab_s, bc_s, ca_s, sagitta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recurse_tri_known(
+    al: [f64; 3],
+    bl: [f64; 3],
+    cl: [f64; 3],
+    a_s: [f64; 3],
+    b_s: [f64; 3],
+    c_s: [f64; 3],
+    pa: f64,
+    pb: f64,
+    pc: f64,
+    phi_c: f64,
+    r_tri: f64,
+    ctx: &PassCtx<'_>,
+    depth: usize,
+    acc: &mut Accum,
+) {
+    if depth == 0 {
+        if pa < 0.0 && pb < 0.0 && pc < 0.0 {
+            process_leaf_sdf(a_s, b_s, c_s, ctx, acc);
+        } else if pa < 0.0 || pb < 0.0 || pc < 0.0 {
+            let (sub_tris, n_sub) = clip_tri_halfspace([a_s, b_s, c_s], [pa, pb, pc]);
+            for &st in &sub_tris[..n_sub] {
+                process_leaf_sdf(st[0], st[1], st[2], ctx, acc);
+            }
+        } else if phi_c < 0.0 {
+            // Small body poking into interior of triangle while all 3 vertices >= 0: subdivide once
+            let (_abl, _bcl, _cal, ab_s, bc_s, ca_s, _sag) =
+                projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
+            let p_ab = ctx.sdf.eval(ab_s);
+            let p_bc = ctx.sdf.eval(bc_s);
+            let p_ca = ctx.sdf.eval(ca_s);
+            let children = [
+                ([a_s, ab_s, ca_s], [pa, p_ab, p_ca]),
+                ([b_s, bc_s, ab_s], [pb, p_bc, p_ab]),
+                ([c_s, ca_s, bc_s], [pc, p_ca, p_bc]),
+                ([ab_s, bc_s, ca_s], [p_ab, p_bc, p_ca]),
+            ];
+            for (vs, ps) in children {
+                let cen_ch = scale3(add3(add3(vs[0], vs[1]), vs[2]), 1.0 / 3.0);
+                let r_ch = norm3(sub3(vs[0], cen_ch))
+                    .max(norm3(sub3(vs[1], cen_ch)))
+                    .max(norm3(sub3(vs[2], cen_ch)));
+                let phi_ch = ctx.sdf.eval(cen_ch);
+                if phi_ch <= 1.05 * r_ch + 1e-12 {
+                    eval_leaf_with_phis(vs, ps, phi_ch, r_ch, ctx, acc);
+                }
+            }
+        } else if phi_c < 1.05 * r_tri + 1e-12 {
+            process_leaf_sdf(a_s, b_s, c_s, ctx, acc);
+        }
+        return;
+    }
+
+    if pa < 0.0 && pb < 0.0 && pc < 0.0 && ctx.mesh_sdf.is_none() {
+        process_leaf_sdf(a_s, b_s, c_s, ctx, acc);
+        return;
+    }
+
+    let (abl, bcl, cal, ab_s, bc_s, ca_s, sagitta) =
+        projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
+
+    if pa < 0.0 && pb < 0.0 && pc < 0.0 {
+        let pen_avg = -(pa + pb + pc) / 3.0;
+        let tol = (0.01 * pen_avg).max(1e-5 * ctx.d_ref);
+        if sagitta <= tol {
+            process_leaf_sdf(a_s, b_s, c_s, ctx, acc);
+            return;
+        }
+    }
+
+    let p_ab = ctx.sdf.eval(ab_s);
+    let p_bc = ctx.sdf.eval(bc_s);
+    let p_ca = ctx.sdf.eval(ca_s);
+
+    let children = [
+        ([al, abl, cal], [a_s, ab_s, ca_s], [pa, p_ab, p_ca]),
+        ([bl, bcl, abl], [b_s, bc_s, ab_s], [pb, p_bc, p_ab]),
+        ([cl, cal, bcl], [c_s, ca_s, bc_s], [pc, p_ca, p_bc]),
+        ([abl, bcl, cal], [ab_s, bc_s, ca_s], [p_ab, p_bc, p_ca]),
+    ];
+    for (vl, vs, ps) in children {
+        let cen_ch = scale3(add3(add3(vs[0], vs[1]), vs[2]), 1.0 / 3.0);
+        let r_ch = norm3(sub3(vs[0], cen_ch))
+            .max(norm3(sub3(vs[1], cen_ch)))
+            .max(norm3(sub3(vs[2], cen_ch)));
+        if let Some((lo, hi)) = ctx.sdf_bounds {
+            let lim = 1.05 * r_ch + 1e-12;
+            if box_dist2(lo, hi, cen_ch) > lim * lim {
+                continue;
+            }
+        }
+        let phi_ch = ctx.sdf.eval(cen_ch);
+        if phi_ch > 1.05 * r_ch + 1e-12 {
+            continue;
+        }
+        recurse_tri_known(
+            vl[0],
+            vl[1],
+            vl[2],
+            vs[0],
+            vs[1],
+            vs[2],
+            ps[0],
+            ps[1],
+            ps[2],
+            phi_ch,
+            r_ch,
+            ctx,
+            depth - 1,
+            acc,
+        );
+    }
+}
+
+#[inline]
+fn eval_root_tri(
+    al: [f64; 3],
+    bl: [f64; 3],
+    cl: [f64; 3],
+    ctx: &PassCtx<'_>,
+    max_adapt: usize,
+    acc: &mut Accum,
+) {
+    let a_s = ctx.xform.point(al);
+    let b_s = ctx.xform.point(bl);
+    let c_s = ctx.xform.point(cl);
+    let cen_s = scale3(add3(add3(a_s, b_s), c_s), 1.0 / 3.0);
+    let r_tri = norm3(sub3(a_s, cen_s))
+        .max(norm3(sub3(b_s, cen_s)))
+        .max(norm3(sub3(c_s, cen_s)));
+    let lim = 1.05 * r_tri + 1e-12;
+    if let Some((lo, hi)) = ctx.sdf_bounds
+        && box_dist2(lo, hi, cen_s) > lim * lim
+    {
+        return;
+    }
+    let phi_c = ctx.sdf.eval(cen_s);
+    if phi_c > lim {
+        return;
+    }
+    let pa = ctx.sdf.eval(a_s);
+    let pb = ctx.sdf.eval(b_s);
+    let pc = ctx.sdf.eval(c_s);
+    recurse_tri_known(
+        al,
+        bl,
+        cl,
+        a_s,
+        b_s,
+        c_s,
+        pa,
+        pb,
+        pc,
+        phi_c,
+        r_tri,
+        ctx,
+        max_adapt,
+        acc,
+    );
+}
+
+#[inline]
+fn eval_block(
+    blk: &MeshBlock,
+    mesh: &SurfaceQuadMesh,
+    ctx: &PassCtx<'_>,
+    max_adapt: usize,
+    acc: &mut Accum,
+) {
+    let bcen_s = ctx.xform.point(blk.cen);
+    let lim = 1.06 * blk.rad + 1e-12;
+    if let Some((lo, hi)) = ctx.sdf_bounds
+        && box_dist2(lo, hi, bcen_s) > lim * lim
+    {
+        return;
+    }
+    if ctx.sdf.eval(bcen_s) > lim {
+        return;
+    }
+    let end = blk.start as usize + blk.len as usize;
+    for &[i0, i1, i2] in &mesh.tris[blk.start as usize..end] {
+        eval_root_tri(
+            mesh.verts[i0 as usize],
+            mesh.verts[i1 as usize],
+            mesh.verts[i2 as usize],
+            ctx,
+            max_adapt,
+            acc,
+        );
+    }
 }
 
 /// Result of a single-sided surface-patch pass (`mesh` on `kin_mesh` against `sdf` on `kin_sdf`).
@@ -341,38 +586,97 @@ pub fn eval_surface_against_sdf(
     d_ref: f64,
     params: &HydroContactParams,
 ) -> SurfacePassEval {
-    let mut acc = Accum::default();
-    let d_ref = d_ref.max(1e-9);
-    for &[i0, i1, i2] in &mesh.tris {
-        recurse_tri(
-            mesh.verts[i0 as usize],
-            mesh.verts[i1 as usize],
-            mesh.verts[i2 as usize],
-            kin_mesh,
-            kin_sdf,
-            sdf,
-            mesh_sdf,
-            d_ref,
-            params,
-            params.max_adapt,
-            &mut acc,
-        );
+    eval_surface_against_sdf_ex(mesh, mesh_sdf, kin_mesh, sdf, kin_sdf, d_ref, params, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_surface_against_sdf_ex(
+    mesh: &SurfaceQuadMesh,
+    mesh_sdf: Option<&HydroSdf>,
+    kin_mesh: &BodyKin,
+    sdf: &HydroSdf,
+    kin_sdf: &BodyKin,
+    d_ref: f64,
+    params: &HydroContactParams,
+    parallel_tris: bool,
+) -> SurfacePassEval {
+    if mesh.tris.is_empty() {
+        return SurfacePassEval::default();
     }
 
-    let force_sdf = scale3(acc.f_mesh, -1.0);
+    let xform = RelXform::from_pair(kin_mesh, kin_sdf);
+    let sdf_bounds = sdf.bounds();
+
+    if !mesh.blocks.is_empty() {
+        let root_cen_s = xform.point(mesh.cen);
+        let root_lim = 1.06 * mesh.rad + 1e-12;
+        if let Some((lo, hi)) = sdf_bounds
+            && box_dist2(lo, hi, root_cen_s) > root_lim * root_lim
+        {
+            return SurfacePassEval::default();
+        }
+        if sdf.eval(root_cen_s) > root_lim {
+            return SurfacePassEval::default();
+        }
+    }
+
+    let ctx = PassCtx {
+        xform: &xform,
+        sdf,
+        sdf_bounds,
+        mesh_sdf,
+        d_ref: d_ref.max(1e-9),
+        eh: params.hydro_modulus.max(0.0),
+        diss: params.dissipation.max(0.0),
+        mu: params.friction.max(0.0),
+        v_eps: params.v_eps.max(1e-12),
+    };
+
+    let acc = if mesh.blocks.is_empty() {
+        let mut a = Accum::default();
+        for &[i0, i1, i2] in &mesh.tris {
+            eval_root_tri(
+                mesh.verts[i0 as usize],
+                mesh.verts[i1 as usize],
+                mesh.verts[i2 as usize],
+                &ctx,
+                params.max_adapt,
+                &mut a,
+            );
+        }
+        a
+    } else if parallel_tris && mesh.tris.len() >= 256 && mesh.blocks.len() > 1 {
+        mesh.blocks
+            .par_iter()
+            .fold(Accum::default, |mut a, blk| {
+                eval_block(blk, mesh, &ctx, params.max_adapt, &mut a);
+                a
+            })
+            .reduce(Accum::default, Accum::merge)
+    } else {
+        let mut a = Accum::default();
+        for blk in &mesh.blocks {
+            eval_block(blk, mesh, &ctx, params.max_adapt, &mut a);
+        }
+        a
+    };
+
+    let f_mesh = qrot(kin_sdf.quat, acc.f_s);
+    let t_mesh = qrot(kin_sdf.quat, acc.t_s);
+    let force_sdf = scale3(f_mesh, -1.0);
     // Compute world-origin moment directly from (pos_mesh x force_mesh + torque_mesh) so
     // action-reaction angular momentum closure holds to machine precision without sum cancellation.
-    let m_origin = add3(cross3(kin_mesh.pos, acc.f_mesh), acc.t_mesh);
+    let m_origin = add3(cross3(kin_mesh.pos, f_mesh), t_mesh);
     let torque_sdf = sub3(scale3(m_origin, -1.0), cross3(kin_sdf.pos, force_sdf));
     let pressure_centroid = if acc.cp_den > 1e-20 {
-        scale3(acc.cp_num, 1.0 / acc.cp_den)
+        kin_sdf.world_point(scale3(acc.cp_num_s, 1.0 / acc.cp_den))
     } else {
         [0.0; 3]
     };
 
     SurfacePassEval {
-        force_mesh: acc.f_mesh,
-        torque_mesh: acc.t_mesh,
+        force_mesh: f_mesh,
+        torque_mesh: t_mesh,
         force_sdf,
         torque_sdf,
         fn_sum: acc.fn_sum,
@@ -401,6 +705,21 @@ pub fn eval_hydroelastic_pair(
     kin_b: &BodyKin,
     params: &HydroContactParams,
     samples: usize,
+) -> HydroContactEval {
+    eval_hydroelastic_pair_ex(sdf_a, mesh_a, kin_a, sdf_b, mesh_b, kin_b, params, samples, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_hydroelastic_pair_ex(
+    sdf_a: &HydroSdf,
+    mesh_a: Option<&SurfaceQuadMesh>,
+    kin_a: &BodyKin,
+    sdf_b: &HydroSdf,
+    mesh_b: Option<&SurfaceQuadMesh>,
+    kin_b: &BodyKin,
+    params: &HydroContactParams,
+    samples: usize,
+    parallel_tris: bool,
 ) -> HydroContactEval {
     let inf_a = sdf_a.is_infinite();
     let inf_b = sdf_b.is_infinite();
@@ -431,7 +750,16 @@ pub fn eval_hydroelastic_pair(
                 }
             }
         };
-        let p = eval_surface_against_sdf(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params);
+        let p = eval_surface_against_sdf_ex(
+            mb,
+            Some(sdf_b),
+            kin_b,
+            sdf_a,
+            kin_a,
+            d_ref,
+            params,
+            parallel_tris,
+        );
         return HydroContactEval {
             force_a: p.force_sdf,
             torque_a: p.torque_sdf,
@@ -458,7 +786,16 @@ pub fn eval_hydroelastic_pair(
                 }
             }
         };
-        let p = eval_surface_against_sdf(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params);
+        let p = eval_surface_against_sdf_ex(
+            ma,
+            Some(sdf_a),
+            kin_a,
+            sdf_b,
+            kin_b,
+            d_ref,
+            params,
+            parallel_tris,
+        );
         return HydroContactEval {
             force_a: p.force_mesh,
             torque_a: p.torque_mesh,
@@ -496,9 +833,27 @@ pub fn eval_hydroelastic_pair(
     match (ma_opt, mb_opt) {
         (Some(ma), Some(mb)) => {
             // Pass 1: B surface against A SDF
-            let p1 = eval_surface_against_sdf(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params);
+            let p1 = eval_surface_against_sdf_ex(
+                mb,
+                Some(sdf_b),
+                kin_b,
+                sdf_a,
+                kin_a,
+                d_ref,
+                params,
+                parallel_tris,
+            );
             // Pass 2: A surface against B SDF
-            let p2 = eval_surface_against_sdf(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params);
+            let p2 = eval_surface_against_sdf_ex(
+                ma,
+                Some(sdf_a),
+                kin_a,
+                sdf_b,
+                kin_b,
+                d_ref,
+                params,
+                parallel_tris,
+            );
 
             let fa = scale3(add3(p1.force_sdf, p2.force_mesh), 0.5);
             let ta = scale3(add3(p1.torque_sdf, p2.torque_mesh), 0.5);
@@ -532,7 +887,16 @@ pub fn eval_hydroelastic_pair(
             }
         }
         (None, Some(mb)) => {
-            let p = eval_surface_against_sdf(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params);
+            let p = eval_surface_against_sdf_ex(
+                mb,
+                Some(sdf_b),
+                kin_b,
+                sdf_a,
+                kin_a,
+                d_ref,
+                params,
+                parallel_tris,
+            );
             HydroContactEval {
                 force_a: p.force_sdf,
                 torque_a: p.torque_sdf,
@@ -547,7 +911,16 @@ pub fn eval_hydroelastic_pair(
             }
         }
         (Some(ma), None) => {
-            let p = eval_surface_against_sdf(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params);
+            let p = eval_surface_against_sdf_ex(
+                ma,
+                Some(sdf_a),
+                kin_a,
+                sdf_b,
+                kin_b,
+                d_ref,
+                params,
+                parallel_tris,
+            );
             HydroContactEval {
                 force_a: p.force_mesh,
                 torque_a: p.torque_mesh,

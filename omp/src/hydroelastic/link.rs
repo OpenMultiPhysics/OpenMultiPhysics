@@ -3,12 +3,14 @@
 //! 6-DOF Chrono `body_load` accumulators, evaluates surface-patch pressure quadrature before
 //! every Chrono substep, and publishes result channels via [`Probe::Vt`].
 
-use super::contact::{BodyKin, HydroContactParams, eval_hydroelastic_pair};
+use super::contact::{
+    BodyKin, HydroContactEval, HydroContactParams, eval_hydroelastic_pair_ex,
+};
 use super::sdf::{
-    HydroSdf, SparseVoxelSdf, SurfaceQuadMesh, add3, norm3, qconj, qrot, unit3,
+    HydroSdf, SparseVoxelSdf, SurfaceQuadMesh, add3, norm3, qconj, qrot, sub3, unit3,
 };
 use super::{CHANNELS, HYDROELASTIC, is_ground_name};
-use crate::assemble::{Ctx, P, Probe, Target, Visual};
+use crate::assemble::{Anchor, Ctx, P, Probe, Target, Visual};
 use crate::chrono::Sim;
 use crate::model::Project;
 use rayon::prelude::*;
@@ -22,6 +24,9 @@ struct PairItem {
     name: String,
     body_a: i32,
     body_b: i32,
+    /// Dense body index into `HydroelasticRt::body_ids` / `kins` / `accum` (`None` for ground).
+    idx_a: Option<usize>,
+    idx_b: Option<usize>,
     sdf_a: HydroSdf,
     sdf_b: HydroSdf,
     mesh_a: Option<SurfaceQuadMesh>,
@@ -35,10 +40,23 @@ struct PairItem {
 /// Pure-Rust runtime for all `hydroelastic_contact` pairs in a model.
 pub struct HydroelasticRt {
     pairs: Vec<PairItem>,
-    /// All distinct non-ground Chrono body ids queried each substep.
+    /// Latest per-pair hydroelastic contact evaluation (updated on every `pre_step` / `post_step`).
+    last_evals: Vec<HydroContactEval>,
+    /// Explicit-coupling stability step limit [s] derived from contact stiffness and body inertia.
+    max_stable_dt: Option<f64>,
+    /// All distinct non-ground Chrono body ids queried each substep (sorted).
     body_ids: Vec<i32>,
-    /// Shared local-frame 6-DOF `body_load` constant function ids `[Fx, Fy, Fz, Tx, Ty, Tz]` per body.
-    body_loads: HashMap<i32, [i32; 6]>,
+    /// Shared local-frame 6-DOF `body_load` constant function ids `[Fx, Fy, Fz, Tx, Ty, Tz]` aligned with `body_ids`.
+    body_loads_dense: Vec<[i32; 6]>,
+    /// Persistent body kinematics scratch aligned with `body_ids`.
+    kins: Vec<BodyKin>,
+    scratch_kins: Vec<BodyKin>,
+    /// Persistent world wrench accumulators `(F_world, T_ref_world)` aligned with `body_ids`.
+    accum: Vec<([f64; 3], [f64; 3])>,
+    /// Pose/time cache so consecutive `post_step` -> `pre_step` at identical state avoids re-evaluation.
+    cache_valid: bool,
+    cache_time: f64,
+    cache_loads_pushed: bool,
     /// Held channel values across all contact pairs.
     out: Vec<f64>,
     /// Shared output buffer read by [`Probe::Vt`] result channels.
@@ -226,9 +244,13 @@ fn sdf_from_geom(
                     let vg = SparseVoxelSdf::from_tri_mesh(&ev, &et, res, None)?;
                     HydroSdf::VoxelGrid(Arc::new(vg))
                 }
-                4 => {
+                4 | 9 => {
                     let ts = surf.as_ref().ok_or_else(|| {
-                        format!("body '{}' has shape=4 (TriSurf) with no surface mesh", body_name.trim())
+                        format!(
+                            "body '{}' has shape={} (TriSurf) with no surface mesh",
+                            body_name.trim(),
+                            shape
+                        )
                     })?;
                     let res = (samples * 2).clamp(20, 48);
                     let vg = SparseVoxelSdf::from_tri_surf(ts, res, None)?;
@@ -358,6 +380,212 @@ fn resolve_shape(
     }
 }
 
+/// Reduced inertia $(1/m_a + 1/m_b)^{-1}$ for two series bodies (handles `f64::INFINITY` cleanly).
+fn reduced_inertia(a: f64, b: f64) -> f64 {
+    let inv = (if a.is_finite() && a > 0.0 { 1.0 / a } else { 0.0 })
+        + (if b.is_finite() && b > 0.0 { 1.0 / b } else { 0.0 });
+    if inv > 0.0 { 1.0 / inv } else { f64::INFINITY }
+}
+
+/// Estimates `(mass [kg], [Ixx, Iyy, Izz] [kg·m²])` of Chrono body `bid` (`(inf, [inf; 3])` for ground or fixed bodies).
+fn body_mass_props(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    targets: &HashMap<(u32, String), Target>,
+    bid: i32,
+) -> (f64, [f64; 3]) {
+    if bid < 0 {
+        return (f64::INFINITY, [f64::INFINITY; 3]);
+    }
+    let comp = project.components.iter().find(|c| {
+        targets
+            .iter()
+            .any(|((cid, _), t)| *cid == c.id && matches!(t, Target::Body(id) if *id == bid))
+            || cx
+                .visuals
+                .iter()
+                .any(|v| matches!(v, Visual::Body { id, comp: vcomp, .. } if *id == bid && *vcomp == c.id))
+    });
+    if let Some(c) = comp
+        && (P { comp: c, project, case }).boolean("fixed")
+    {
+        return (f64::INFINITY, [f64::INFINITY; 3]);
+    }
+    let mass = cx.sim.body_get_ext(bid)[10];
+    if !(mass > 0.0 && mass.is_finite()) {
+        return (f64::INFINITY, [f64::INFINITY; 3]);
+    }
+
+    if let Some(c) = comp {
+        let p = P { comp: c, project, case };
+        let mode = p.choice("mass_mode");
+        if matches!(mode.as_str(), "Given mass and inertia" | "Given mass, COM and inertia")
+            && let Ok(ixx) = p.vec3("inertia")
+            && ixx.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return (mass, ixx);
+        }
+        if mode == "Point mass" {
+            return (mass, [1e-3, 1e-3, 1e-3]);
+        }
+        let shape_choice = p.choice("shape");
+        if matches!(shape_choice.as_str(), "Capsule" | "Cone")
+            && let (Ok(r), Ok(h)) = (p.num("radius"), p.num("height"))
+            && r > 0.0
+            && h >= 0.0
+        {
+            let (i_ax, i_tr) = if shape_choice == "Capsule" {
+                (0.45 * mass * r * r, mass * (0.25 * r * r + (h + r) * (h + r) / 12.0))
+            } else {
+                (0.3 * mass * r * r, mass * (0.15 * r * r + 0.0375 * h * h))
+            };
+            let diag = match p.choice("axis").as_str() {
+                "X" => [i_ax, i_tr, i_tr],
+                "Y" => [i_tr, i_ax, i_tr],
+                _ => [i_tr, i_tr, i_ax],
+            };
+            return (mass, diag.map(|v| v.max(1e-6 * mass)));
+        }
+    }
+
+    for v in &cx.visuals {
+        if let Visual::Body { id, shape, dims, surf, .. } = v
+            && *id == bid
+        {
+            let diag = match *shape {
+                0 => [
+                    (mass / 12.0) * (dims[1] * dims[1] + dims[2] * dims[2]),
+                    (mass / 12.0) * (dims[0] * dims[0] + dims[2] * dims[2]),
+                    (mass / 12.0) * (dims[0] * dims[0] + dims[1] * dims[1]),
+                ],
+                1 => [0.4 * mass * dims[0] * dims[0]; 3],
+                2 => {
+                    let r = dims[0].abs();
+                    let l = dims[1].abs();
+                    let i_ax = 0.5 * mass * r * r;
+                    let i_tr = mass * (0.25 * r * r + l * l / 12.0);
+                    match dims[2].round() as i32 {
+                        0 => [i_ax, i_tr, i_tr],
+                        1 => [i_tr, i_ax, i_tr],
+                        _ => [i_tr, i_tr, i_ax],
+                    }
+                }
+                3 => [
+                    0.2 * mass * (dims[1] * dims[1] + dims[2] * dims[2]),
+                    0.2 * mass * (dims[0] * dims[0] + dims[2] * dims[2]),
+                    0.2 * mass * (dims[0] * dims[0] + dims[1] * dims[1]),
+                ],
+                4 | 9 => {
+                    if let Some(ts) = surf.as_ref()
+                        && !ts.verts.is_empty()
+                    {
+                        let mut lo = [f64::INFINITY; 3];
+                        let mut hi = [f64::NEG_INFINITY; 3];
+                        for q in &ts.verts {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(q[k] as f64);
+                                hi[k] = hi[k].max(q[k] as f64);
+                            }
+                        }
+                        let e = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+                        [
+                            (mass / 12.0) * (e[1] * e[1] + e[2] * e[2]),
+                            (mass / 12.0) * (e[0] * e[0] + e[2] * e[2]),
+                            (mass / 12.0) * (e[0] * e[0] + e[1] * e[1]),
+                        ]
+                    } else {
+                        [0.4 * mass * dims[0] * dims[0]; 3]
+                    }
+                }
+                _ => [0.01 * mass; 3],
+            };
+            return (mass, diag.map(|val| val.max(1e-6 * mass)));
+        }
+    }
+
+    (mass, [0.01 * mass; 3])
+}
+
+fn sdf_effective_body_mass(sdf: &HydroSdf, mass: f64, inertia: [f64; 3]) -> f64 {
+    if !mass.is_finite() || mass <= 0.0 {
+        return f64::INFINITY;
+    }
+    let mut m_eff = mass;
+    if let HydroSdf::Sphere { .. } = sdf {
+        return m_eff;
+    }
+    if let Some((lo, hi)) = sdf.bounds() {
+        let hx = lo[0].abs().max(hi[0].abs());
+        let hy = lo[1].abs().max(hi[1].abs());
+        let hz = lo[2].abs().max(hi[2].abs());
+        let rx = hy.max(hz);
+        let ry = hx.max(hz);
+        let rz = hx.max(hy);
+        for (i_k, r_k) in [(inertia[0], rx), (inertia[1], ry), (inertia[2], rz)] {
+            if r_k > 1e-6 && i_k.is_finite() && i_k > 0.0 {
+                m_eff = m_eff.min(i_k / (r_k * r_k));
+            }
+        }
+    }
+    m_eff
+}
+
+fn peel_transform(mut sdf: &HydroSdf) -> &HydroSdf {
+    while let HydroSdf::Transformed { inner, .. } = sdf {
+        sdf = inner.as_ref();
+    }
+    sdf
+}
+
+fn shape_char_area(sdf: &HydroSdf) -> f64 {
+    match peel_transform(sdf) {
+        HydroSdf::Box { half } => {
+            4.0 * (half[0] * half[1]).max(half[1] * half[2]).max(half[2] * half[0])
+        }
+        HydroSdf::Sphere { r } => 0.25 * PI * r * r,
+        HydroSdf::Cylinder { r, half_h } => (PI * r * r).max(2.0 * r * half_h),
+        HydroSdf::Capsule { r, half_h } => 0.5 * (PI * r * r).max(2.0 * r * half_h),
+        HydroSdf::Plane { .. } => f64::INFINITY,
+        HydroSdf::ThreadedScrew { major_r, .. } => PI * major_r * major_r,
+        HydroSdf::VoxelGrid(g) => {
+            let e = sub3(g.hi, g.lo);
+            0.5 * (e[0] * e[1]).max(e[1] * e[2]).max(e[2] * e[0])
+        }
+        HydroSdf::Transformed { .. } => unreachable!(),
+    }
+}
+
+fn pair_char_area(sdf_a: &HydroSdf, sdf_b: &HydroSdf) -> f64 {
+    if let (
+        HydroSdf::ThreadedScrew {
+            major_r: ma,
+            minor_r: na,
+            pitch: pa,
+            length: la,
+            is_internal: ia,
+        },
+        HydroSdf::ThreadedScrew {
+            major_r: mb,
+            minor_r: nb,
+            pitch: pb,
+            length: lb,
+            is_internal: ib,
+        },
+    ) = (peel_transform(sdf_a), peel_transform(sdf_b))
+        && *ia != *ib
+    {
+        let r_maj = ma.min(*mb);
+        let r_min = na.max(*nb);
+        if r_maj > r_min {
+            let n_turns = (la.min(*lb) / pa.min(*pb)).max(1.0);
+            let cos30 = 30.0f64.to_radians().cos();
+            return PI * (r_maj * r_maj - r_min * r_min) * n_turns * cos30;
+        }
+    }
+    shape_char_area(sdf_a).min(shape_char_area(sdf_b))
+}
+
 /// Builds the hydroelastic contact runtime; returns `Ok(None)` when no `hydroelastic_contact` exists.
 pub(crate) fn build(
     cx: &mut Ctx,
@@ -374,11 +602,12 @@ pub(crate) fn build(
         return Ok(None);
     }
 
-    let mut pairs = Vec::with_capacity(comps.len());
+    let mut pair_specs = Vec::with_capacity(comps.len());
     let mut body_set = BTreeSet::new();
     let mut body_loads = HashMap::new();
     let mut out = Vec::with_capacity(comps.len() * CHANNELS.len());
     let mut reg_channels = Vec::with_capacity(comps.len());
+    let mut dt_lim = f64::INFINITY;
 
     for c in &comps {
         let p = P {
@@ -469,19 +698,57 @@ pub(crate) fn build(
             return Err(ctx("v_eps must be > 0 m/s".into()));
         }
 
+        // Estimate explicit-coupling stability step limit from effective contact stiffness/damping & inertia.
+        let inf_a = sdf_a.is_infinite();
+        let inf_b = sdf_b.is_infinite();
+        if !(inf_a && inf_b) {
+            let d_eff = if d_ref > 0.0 {
+                d_ref
+            } else if inf_a {
+                sdf_b.default_d_ref()
+            } else if inf_b {
+                sdf_a.default_d_ref()
+            } else {
+                sdf_a.default_d_ref().min(sdf_b.default_d_ref())
+            };
+            let (ma, ia) = body_mass_props(cx, project, case, targets, body_a);
+            let (mb, ib) = body_mass_props(cx, project, case, targets, body_b);
+            let meff_a = sdf_effective_body_mass(&sdf_a, ma, ia);
+            let meff_b = sdf_effective_body_mass(&sdf_b, mb, ib);
+            let m_eff = reduced_inertia(meff_a, meff_b);
+            let area_char = pair_char_area(&sdf_a, &sdf_b);
+            if m_eff.is_finite() && m_eff > 0.0 && area_char.is_finite() && area_char > 0.0 && d_eff > 0.0 {
+                let k_eff = (hydro_modulus / d_eff) * area_char;
+                let c_eff = 0.05 * dissipation * hydro_modulus * area_char;
+                if k_eff > 0.0 {
+                    dt_lim = dt_lim.min(0.45 * (m_eff / k_eff).sqrt());
+                }
+                if c_eff > 0.0 {
+                    dt_lim = dt_lim.min(0.5 * m_eff / c_eff);
+                }
+            }
+        }
+
         let base = out.len();
         out.extend(std::iter::repeat_n(0.0, CHANNELS.len()));
         reg_channels.push((c.name.clone(), base));
 
-        pairs.push(PairItem {
+        cx.visuals.push(Visual::Marker {
+            at: Anchor { body: body_a, local: [0.0; 3] },
+            comp: c.id,
             name: c.name.clone(),
+            kind: 'c',
+        });
+
+        pair_specs.push((
+            c.name.clone(),
             body_a,
             body_b,
             sdf_a,
             sdf_b,
             mesh_a,
             mesh_b,
-            params: HydroContactParams {
+            HydroContactParams {
                 hydro_modulus,
                 d_ref,
                 dissipation,
@@ -491,8 +758,34 @@ pub(crate) fn build(
             },
             samples,
             base,
-        });
+        ));
     }
+
+    let body_ids: Vec<i32> = body_set.into_iter().collect();
+    let idx_map: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let body_loads_dense: Vec<[i32; 6]> = body_ids
+        .iter()
+        .map(|bid| body_loads.get(bid).copied().unwrap_or([-1; 6]))
+        .collect();
+    let pairs: Vec<PairItem> = pair_specs
+        .into_iter()
+        .map(
+            |(name, body_a, body_b, sdf_a, sdf_b, mesh_a, mesh_b, params, samples, base)| PairItem {
+                name,
+                body_a,
+                body_b,
+                idx_a: if body_a >= 0 { idx_map.get(&body_a).copied() } else { None },
+                idx_b: if body_b >= 0 { idx_map.get(&body_b).copied() } else { None },
+                sdf_a,
+                sdf_b,
+                mesh_a,
+                mesh_b,
+                params,
+                samples,
+                base,
+            },
+        )
+        .collect();
 
     let buf = Arc::new(Mutex::new(out.clone()));
     for (name, base) in reg_channels {
@@ -504,19 +797,76 @@ pub(crate) fn build(
     cx.log.push(format!(
         "hydroelastic: {} contact pair(s), {} coupled body(ies)",
         pairs.len(),
-        body_loads.len()
+        body_loads_dense.len()
     ));
+
+    let n_bodies = body_ids.len();
+    let last_evals = vec![HydroContactEval::default(); pairs.len()];
+    let max_stable_dt = (dt_lim.is_finite() && dt_lim > 0.0).then_some(dt_lim);
 
     Ok(Some(HydroelasticRt {
         pairs,
-        body_ids: body_set.into_iter().collect(),
-        body_loads,
+        last_evals,
+        max_stable_dt,
+        body_ids,
+        body_loads_dense,
+        kins: vec![BodyKin::default(); n_bodies],
+        scratch_kins: vec![BodyKin::default(); n_bodies],
+        accum: vec![([0.0; 3], [0.0; 3]); n_bodies],
+        cache_valid: false,
+        cache_time: f64::NAN,
+        cache_loads_pushed: false,
         out,
         buf,
     }))
 }
 
 impl HydroelasticRt {
+    /// Explicit-coupling stability step limit [s] derived from effective contact stiffness,
+    /// Hunt–Crossley dissipation, and coupled rigid-body inertia.
+    pub fn max_stable_dt(&self) -> Option<f64> {
+        self.max_stable_dt
+    }
+
+    /// Resets transient runtime state and evaluation caches for `CoSim::reset_in_place`.
+    pub fn reset_state(&mut self) {
+        self.cache_valid = false;
+        self.cache_time = f64::NAN;
+        self.cache_loads_pushed = false;
+        self.last_evals.fill(HydroContactEval::default());
+        self.out.fill(0.0);
+        if let Ok(mut b) = self.buf.lock() {
+            if b.len() == self.out.len() {
+                b.copy_from_slice(&self.out);
+            } else {
+                *b = self.out.clone();
+            }
+        }
+    }
+
+    /// Returns `[x, y, z, fx, fy, fz]` contact vectors at the pressure-weighted contact centroid
+    /// for every active hydroelastic pair (`fn_sum > 1e-6` N), ready to append to `Snapshot::contacts`.
+    pub fn contact_dots(&self) -> Vec<[f32; 6]> {
+        let mut dots = Vec::new();
+        for ev in &self.last_evals {
+            if ev.fn_sum > 1e-6 {
+                let cp = ev.pressure_centroid;
+                let fa = ev.force_a;
+                if cp.iter().all(|v| v.is_finite()) && fa.iter().all(|v| v.is_finite()) {
+                    dots.push([
+                        cp[0] as f32,
+                        cp[1] as f32,
+                        cp[2] as f32,
+                        fa[0] as f32,
+                        fa[1] as f32,
+                        fa[2] as f32,
+                    ]);
+                }
+            }
+        }
+        dots
+    }
+
     /// Evaluates all hydroelastic contact pairs at the current Chrono state, pushing updated
     /// body forces and torques to Chrono before a substep.
     pub fn pre_step(&mut self, sim: &mut Sim, _dt: f64) -> Result<(), String> {
@@ -529,89 +879,101 @@ impl HydroelasticRt {
     }
 
     fn evaluate(&mut self, sim: &mut Sim, push_loads: bool) -> Result<(), String> {
-        let mut kins: HashMap<i32, BodyKin> = HashMap::with_capacity(self.body_ids.len());
-        for &bid in &self.body_ids {
+        let t = sim.time();
+        for (slot, &bid) in self.scratch_kins.iter_mut().zip(&self.body_ids) {
             let s = sim.body_get(bid);
-            kins.insert(
-                bid,
-                BodyKin {
-                    pos: [s[0], s[1], s[2]],
-                    quat: [s[3], s[4], s[5], s[6]],
-                    vel: [s[7], s[8], s[9]],
-                    angvel: [s[10], s[11], s[12]],
-                },
-            );
+            *slot = BodyKin {
+                pos: [s[0], s[1], s[2]],
+                quat: [s[3], s[4], s[5], s[6]],
+                vel: [s[7], s[8], s[9]],
+                angvel: [s[10], s[11], s[12]],
+            };
         }
-        let get_kin = |bid: i32| -> BodyKin {
-            if bid < 0 {
-                BodyKin::default()
-            } else {
-                kins.get(&bid).copied().unwrap_or_default()
+
+        let cache_hit = self.cache_valid
+            && t == self.cache_time
+            && self.scratch_kins.len() == self.kins.len()
+            && self.scratch_kins.iter().zip(&self.kins).all(|(a, b)| {
+                a.pos == b.pos && a.quat == b.quat && a.vel == b.vel && a.angvel == b.angvel
+            });
+
+        if cache_hit {
+            if !push_loads || self.cache_loads_pushed {
+                return Ok(());
             }
-        };
-
-        let eval_pair = |pair: &PairItem| {
-            let ka = get_kin(pair.body_a);
-            let kb = get_kin(pair.body_b);
-            eval_hydroelastic_pair(
-                &pair.sdf_a,
-                pair.mesh_a.as_ref(),
-                &ka,
-                &pair.sdf_b,
-                pair.mesh_b.as_ref(),
-                &kb,
-                &pair.params,
-                pair.samples,
-            )
-        };
-
-        let evals: Vec<_> = if self.pairs.len() > 1 {
-            self.pairs.par_iter().map(eval_pair).collect()
         } else {
-            self.pairs.iter().map(eval_pair).collect()
-        };
+            std::mem::swap(&mut self.kins, &mut self.scratch_kins);
+            let kins = &self.kins;
+            let eval_one = |pair: &PairItem, parallel_tris: bool| {
+                let ka = pair.idx_a.map_or_else(BodyKin::default, |i| kins[i]);
+                let kb = pair.idx_b.map_or_else(BodyKin::default, |i| kins[i]);
+                eval_hydroelastic_pair_ex(
+                    &pair.sdf_a,
+                    pair.mesh_a.as_ref(),
+                    &ka,
+                    &pair.sdf_b,
+                    pair.mesh_b.as_ref(),
+                    &kb,
+                    &pair.params,
+                    pair.samples,
+                    parallel_tris,
+                )
+            };
 
-        let mut accum: HashMap<i32, ([f64; 3], [f64; 3])> =
-            HashMap::with_capacity(self.body_loads.len());
-        for &bid in self.body_loads.keys() {
-            accum.insert(bid, ([0.0; 3], [0.0; 3]));
-        }
-
-        for (pair, ev) in self.pairs.iter().zip(&evals) {
-            if push_loads {
-                if pair.body_a >= 0
-                    && let Some(entry) = accum.get_mut(&pair.body_a)
-                {
-                    entry.0 = add3(entry.0, ev.force_a);
-                    entry.1 = add3(entry.1, ev.torque_a);
-                }
-                if pair.body_b >= 0
-                    && let Some(entry) = accum.get_mut(&pair.body_b)
-                {
-                    entry.0 = add3(entry.0, ev.force_b);
-                    entry.1 = add3(entry.1, ev.torque_b);
-                }
+            if self.pairs.len() > 1 {
+                self.pairs
+                    .par_iter()
+                    .zip(self.last_evals.par_iter_mut())
+                    .for_each(|(pair, out_ev)| {
+                        *out_ev = eval_one(pair, false);
+                    });
+            } else if let Some((pair, out_ev)) = self.pairs.first().zip(self.last_evals.first_mut()) {
+                *out_ev = eval_one(pair, true);
             }
 
-            let o = &mut self.out[pair.base..pair.base + CHANNELS.len()];
-            o[0] = ev.fn_sum;
-            o[1] = ev.ft_sum;
-            o[2] = ev.force_a[0];
-            o[3] = ev.force_a[1];
-            o[4] = ev.force_a[2];
-            o[5] = ev.torque_a[0];
-            o[6] = ev.torque_a[1];
-            o[7] = ev.torque_a[2];
-            o[8] = ev.patch_area;
-            o[9] = ev.peak_pressure;
-            o[10] = ev.max_penetration;
+            for (pair, ev) in self.pairs.iter().zip(&self.last_evals) {
+                let o = &mut self.out[pair.base..pair.base + CHANNELS.len()];
+                o[0] = ev.fn_sum;
+                o[1] = ev.ft_sum;
+                o[2] = ev.force_a[0];
+                o[3] = ev.force_a[1];
+                o[4] = ev.force_a[2];
+                o[5] = ev.torque_a[0];
+                o[6] = ev.torque_a[1];
+                o[7] = ev.torque_a[2];
+                o[8] = ev.patch_area;
+                o[9] = ev.peak_pressure;
+                o[10] = ev.max_penetration;
+            }
+
+            if let Ok(mut b) = self.buf.lock() {
+                if b.len() == self.out.len() {
+                    b.copy_from_slice(&self.out);
+                } else {
+                    *b = self.out.clone();
+                }
+            }
+            self.cache_valid = true;
+            self.cache_time = t;
+            self.cache_loads_pushed = false;
         }
 
         if push_loads {
-            for (&bid, fns) in &self.body_loads {
-                let bk = get_kin(bid);
-                let (f_w, t_w) = accum.get(&bid).copied().unwrap_or(([0.0; 3], [0.0; 3]));
-                let q_inv = qconj(bk.quat);
+            self.accum.fill(([0.0; 3], [0.0; 3]));
+            for (pair, ev) in self.pairs.iter().zip(&self.last_evals) {
+                if let Some(ia) = pair.idx_a {
+                    self.accum[ia].0 = add3(self.accum[ia].0, ev.force_a);
+                    self.accum[ia].1 = add3(self.accum[ia].1, ev.torque_a);
+                }
+                if let Some(ib) = pair.idx_b {
+                    self.accum[ib].0 = add3(self.accum[ib].0, ev.force_b);
+                    self.accum[ib].1 = add3(self.accum[ib].1, ev.torque_b);
+                }
+            }
+
+            for (i, fns) in self.body_loads_dense.iter().enumerate() {
+                let (f_w, t_w) = self.accum[i];
+                let q_inv = qconj(self.kins[i].quat);
                 let f_loc = qrot(q_inv, f_w);
                 let t_loc = qrot(q_inv, t_w);
                 for k in 0..3 {
@@ -622,11 +984,9 @@ impl HydroelasticRt {
                     );
                 }
             }
+            self.cache_loads_pushed = true;
         }
 
-        if let Ok(mut b) = self.buf.lock() {
-            *b = self.out.clone();
-        }
         Ok(())
     }
 }

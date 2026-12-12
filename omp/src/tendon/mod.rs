@@ -686,10 +686,13 @@ pub struct TendonEval {
 /// * If `side` is `+1` or `-1`, wrap sense $\sigma = \text{side}$.
 /// * If `side == 0` and `prev_sense != 0.0`, keeps `prev_sense` so a unilateral pulley lifts off
 ///   cleanly instead of tunneling through the cylinder when the chord moves past the tangent line.
-/// * If `side == 0` and `prev_sense == 0.0` (first evaluation), chooses $\sigma$ from the convex bend.
-/// * When `!capstan && turns <= 0.0`, returns `active = false` (lift-off) whenever $\theta_{\mathrm{raw}} \le 0$.
+/// * If `side == 0` and `prev_sense == 0.0` (first engagement), chooses $\sigma$ from the bend.
+/// * When `!capstan && turns <= 0.0`, tests distance to the finite segment `[ua, ub]`, returns
+///   `active = false` (lift-off) on clear chords, and keeps `sense = 0.0` while `side == 0 && !active`.
+/// * When `capstan || turns > 0.0` and `prev_theta` is `Some(th_p)`, continuously unwraps
+///   `theta_raw` against `th_p` to eliminate $2\pi$ jumps across $0 / 2\pi$.
 #[allow(clippy::too_many_arguments)]
-pub fn solve_roller_tangents(
+pub fn solve_roller_tangents_with_prev(
     center: [f64; 3],
     axis_unit: [f64; 3],
     radius: f64,
@@ -699,6 +702,7 @@ pub fn solve_roller_tangents(
     turns: f64,
     capstan: bool,
     prev_sense: f64,
+    prev_theta: Option<f64>,
 ) -> ([f64; 3], [f64; 3], f64, f64, bool) {
     let ra = sub3(a, center);
     let rb = sub3(b, center);
@@ -707,8 +711,23 @@ pub fn solve_roller_tangents(
     let da = norm3(ua);
     let db = norm3(ub);
     if da < 1e-12 || db < 1e-12 {
-        return (center, center, 0.0, prev_sense, false);
+        let out_sense = if side == 0 && !capstan && turns <= 0.0 {
+            0.0
+        } else {
+            prev_sense
+        };
+        return (center, center, 0.0, out_sense, false);
     }
+
+    let ab = sub3(ub, ua);
+    let ab2 = dot3(ab, ab);
+    let (t_seg, d_seg) = if ab2 > 1e-24 {
+        let t = (-dot3(ua, ab) / ab2).clamp(0.0, 1.0);
+        let q = add3(ua, scale3(ab, t));
+        (t, norm3(q))
+    } else {
+        (0.0, da.min(db))
+    };
 
     // Wrap sense sigma in {+1 (CCW about +axis), -1 (CW about +axis)}
     let sigma = if side > 0 {
@@ -719,14 +738,35 @@ pub fn solve_roller_tangents(
         if prev_sense > 0.0 { 1.0 } else { -1.0 }
     } else {
         let cz = dot3(axis_unit, cross3(ua, ub));
-        if cz > 1e-12 * da * db {
+        if d_seg < radius - 1e-12 {
+            // Segment intersects roller disk: choose minor-angle wrap around the obstacle
+            if cz < -1e-12 * da * db {
+                -1.0
+            } else {
+                1.0
+            }
+        } else if cz > 1e-12 * da * db {
             -1.0 // minor angle ua -> ub is CCW, so convex outside wrap is CW
-        } else if cz < -1e-12 * da * db {
-            1.0
         } else {
             1.0
         }
     };
+
+    if !capstan && turns <= 0.0 && ab2 > 1e-24 && d_seg >= radius - 1e-12 {
+        // Unilateral pulley: test clearance of the finite chord segment [ua, ub] against radius
+        let side_cross = sigma * dot3(axis_unit, cross3(ua, ub));
+        let interior = t_seg > 1e-12 && t_seg < 1.0 - 1e-12;
+        let lift_off = if interior {
+            side_cross >= 0.0
+        } else {
+            let h_line = side_cross / ab2.sqrt();
+            h_line > -radius + 1e-12 || (side == 0 && prev_sense.abs() <= 0.5)
+        };
+        if lift_off {
+            let out_sense = if side == 0 { 0.0 } else { sigma };
+            return (center, center, 0.0, out_sense, false);
+        }
+    }
 
     let r_a = radius.min(0.999 * da);
     let r_b = radius.min(0.999 * db);
@@ -751,34 +791,46 @@ pub fn solve_roller_tangents(
     let p_out = add3(center, scale3(n_out, radius));
 
     if !capstan && turns <= 0.0 {
-        // Unilateral pulley: lift off if the projected straight chord clears the cylinder on the wrap side.
-        // Signed perpendicular distance from center to directed line ua -> ub in wrap direction:
-        let ab = sub3(ub, ua);
-        let ab_len = norm3(ab);
-        if ab_len > 1e-12 {
-            let h = sigma * dot3(axis_unit, cross3(ua, ub)) / ab_len;
-            if h >= radius - 1e-12 {
-                return (center, center, 0.0, sigma, false);
-            }
-        }
         let wrap = if theta_raw >= -1e-12 {
             theta_raw.max(0.0)
         } else {
             theta_raw + TAU
         };
         if wrap <= 1e-12 {
-            return (center, center, 0.0, sigma, false);
+            let out_sense = if side == 0 { 0.0 } else { sigma };
+            return (center, center, 0.0, out_sense, false);
         }
         (p_in, p_out, wrap, sigma, true)
     } else {
-        // Guided / capstan roller: wrap continuously in direction sigma plus any extra turns
-        let base_wrap = if theta_raw >= -1e-12 {
-            theta_raw.max(0.0)
+        // Guided / capstan roller: wrap continuously against previous step's wrap angle
+        let wrap = if let Some(th_prev) = prev_theta {
+            (th_prev + wrap_pi(theta_raw - th_prev)).max(0.0)
         } else {
-            theta_raw + TAU
+            let base_wrap = if theta_raw >= -1e-12 {
+                theta_raw.max(0.0)
+            } else {
+                theta_raw + TAU
+            };
+            base_wrap + TAU * turns.max(0.0)
         };
-        (p_in, p_out, base_wrap + TAU * turns.max(0.0), sigma, true)
+        (p_in, p_out, wrap, sigma, true)
     }
+}
+
+/// Computes exact tangent entry/exit points and wrap angle for a circular roller.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_roller_tangents(
+    center: [f64; 3],
+    axis_unit: [f64; 3],
+    radius: f64,
+    a: [f64; 3],
+    b: [f64; 3],
+    side: i32,
+    turns: f64,
+    capstan: bool,
+    prev_sense: f64,
+) -> ([f64; 3], [f64; 3], f64, f64, bool) {
+    solve_roller_tangents_with_prev(center, axis_unit, radius, a, b, side, turns, capstan, prev_sense, None)
 }
 
 /// Evaluates `(exp(alpha) - 1) / alpha` smoothly for all finite `alpha` (equals `1.0` at `alpha = 0`).
@@ -788,6 +840,545 @@ fn expm1_over_x(alpha: f64) -> f64 {
         1.0 + 0.5 * alpha + (alpha * alpha) / 6.0 + (alpha * alpha * alpha) / 24.0
     } else {
         alpha.exp_m1() / alpha
+    }
+}
+
+/// Number of interior arc samples emitted along each `WaypointKind::Roller` wrap arc
+/// (total polyline vertices per roller = `ROLLER_ARC_SAMPLES + 2` including entry/exit tangents).
+pub const ROLLER_ARC_SAMPLES: usize = 12;
+
+/// Fixed vertex count emitted by [`eval_tendon_polyline`] for a tendon waypoint list.
+///
+/// Keeping this count invariant across frames (even when a unilateral roller lifts off)
+/// ensures the `Visual::Mesh` `lines` topology stays constant across every animation snapshot.
+pub fn tendon_polyline_len(waypoints: &[WaypointDef]) -> usize {
+    waypoints
+        .iter()
+        .map(|w| if w.kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 })
+        .sum()
+}
+
+/// Converged world-frame waypoint routing geometry (shared by force evaluation and 3D polyline visualization).
+#[derive(Clone, Debug, Default)]
+pub struct RoutedGeometry {
+    pub kins: Vec<BodyKin>,
+    pub centers: Vec<[f64; 3]>,
+    pub axes: Vec<[f64; 3]>,
+    pub p_in: Vec<[f64; 3]>,
+    pub p_out: Vec<[f64; 3]>,
+    pub theta_wp: Vec<f64>,
+    pub active: Vec<bool>,
+    pub senses: Vec<f64>,
+}
+
+/// Pre-allocated scratch buffers for zero-allocation `spatial_tendon` evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct TendonScratch {
+    pub geom: RoutedGeometry,
+    pub active_idx: Vec<usize>,
+    pub seg_len: Vec<f64>,
+    pub seg_dir: Vec<[f64; 3]>,
+    pub seg_rate: Vec<f64>,
+    pub arc_len: Vec<f64>,
+    pub in_arc_rate: Vec<f64>,
+    pub out_arc_rate: Vec<f64>,
+    pub slide_before: Vec<f64>,
+    pub slide_after: Vec<f64>,
+    pub wrap_active: Vec<f64>,
+    pub g: Vec<f64>,
+    pub arc_g_avg: Vec<f64>,
+    pub segment_tensions: Vec<f64>,
+    pub forces: Vec<BodyPointForce>,
+    /// Waypoint index `(ia or ib)` corresponding to each entry in `forces` for O(1) body accumulation.
+    pub force_wp: Vec<usize>,
+}
+
+/// Scalar output summary returned by [`eval_tendon_with_scratch`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TendonStepOut {
+    pub length: f64,
+    pub length_rate: f64,
+    pub tension_start: f64,
+    pub tension_end: f64,
+    pub capstan_ratio: f64,
+    pub wrap_angle: f64,
+    pub winch_torque: f64,
+}
+
+pub(crate) fn solve_tendon_routing_into(
+    waypoints: &[WaypointDef],
+    mut bodies: impl FnMut(usize, i32) -> BodyKin,
+    prev_roller_senses: &[f64],
+    prev_roller_thetas: Option<&[f64]>,
+    geom: &mut RoutedGeometry,
+) {
+    let n = waypoints.len();
+    geom.kins.clear();
+    geom.centers.clear();
+    geom.axes.clear();
+    geom.p_in.clear();
+    geom.p_out.clear();
+    geom.theta_wp.clear();
+    geom.active.clear();
+    geom.senses.clear();
+
+    // 1. Gather world kinematics for each waypoint
+    for (i, w) in waypoints.iter().enumerate() {
+        let bk = bodies(i, w.body);
+        let c = bk.world_point(w.local_pos);
+        let a = if w.kind == WaypointKind::Roller {
+            unit3(bk.world_dir(w.local_axis))
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        geom.kins.push(bk);
+        geom.centers.push(c);
+        geom.axes.push(a);
+        geom.p_in.push(c);
+        geom.p_out.push(c);
+        geom.theta_wp.push(prev_roller_thetas.and_then(|v| v.get(i).copied()).unwrap_or(0.0));
+        geom.active.push(true);
+        geom.senses.push(prev_roller_senses.get(i).copied().unwrap_or(0.0));
+    }
+
+    // 2. Converge roller entry/exit tangent points via fixed-point iteration
+    let has_roller = waypoints.iter().any(|w| w.kind == WaypointKind::Roller);
+    if has_roller && n >= 3 {
+        for iter in 0..12 {
+            let mut max_delta = 0.0_f64;
+            for i in 1..(n - 1) {
+                if waypoints[i].kind != WaypointKind::Roller {
+                    continue;
+                }
+                // Nearest active predecessor and successor
+                let prev_idx = (0..i).rev().find(|&j| geom.active[j]).unwrap_or(0);
+                let next_idx = ((i + 1)..n).find(|&j| geom.active[j]).unwrap_or(n - 1);
+                let prev_th = if iter == 0 {
+                    prev_roller_thetas.and_then(|v| v.get(i).copied())
+                } else if geom.active[i] {
+                    Some(geom.theta_wp[i])
+                } else {
+                    prev_roller_thetas.and_then(|v| v.get(i).copied())
+                };
+                let (new_in, new_out, th, sgn, act) = solve_roller_tangents_with_prev(
+                    geom.centers[i],
+                    geom.axes[i],
+                    waypoints[i].radius,
+                    geom.p_out[prev_idx],
+                    geom.p_in[next_idx],
+                    waypoints[i].side,
+                    waypoints[i].turns,
+                    waypoints[i].capstan,
+                    geom.senses[i],
+                    prev_th,
+                );
+                max_delta = max_delta
+                    .max(norm3(sub3(new_in, geom.p_in[i])))
+                    .max(norm3(sub3(new_out, geom.p_out[i])));
+                geom.p_in[i] = new_in;
+                geom.p_out[i] = new_out;
+                geom.theta_wp[i] = th;
+                geom.senses[i] = sgn;
+                geom.active[i] = act;
+            }
+            if max_delta < 1e-13 {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn pt4(p: [f64; 3], tension: f64) -> [f32; 4] {
+    let t = if tension.is_finite() { tension.max(0.0) } else { 0.0 };
+    [p[0] as f32, p[1] as f32, p[2] as f32, t as f32]
+}
+
+/// Builds the routed 3D cable polyline directly from an already-converged [`RoutedGeometry`].
+pub fn eval_tendon_polyline_from_geom(
+    waypoints: &[WaypointDef],
+    geom: &RoutedGeometry,
+    active_idx: &[usize],
+    segment_tensions: &[f64],
+) -> Vec<[f32; 4]> {
+    let n = waypoints.len();
+    let expected = tendon_polyline_len(waypoints);
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        let t0 = segment_tensions.first().copied().unwrap_or(0.0);
+        return vec![pt4(geom.centers[0], t0); expected];
+    }
+
+    let na = active_idx.len();
+    let m = na - 1;
+
+    let seg_t = |e: usize| -> f64 {
+        if segment_tensions.is_empty() {
+            0.0
+        } else {
+            let v = segment_tensions[e.min(segment_tensions.len() - 1)];
+            if v.is_finite() { v.max(0.0) } else { 0.0 }
+        }
+    };
+
+    let mut pts = Vec::with_capacity(expected);
+
+    // Start waypoint (always anchor in valid models; handle roller count defensively)
+    let start_count = if waypoints[0].kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 };
+    for _ in 0..start_count {
+        pts.push(pt4(geom.centers[0], seg_t(0)));
+    }
+
+    for e in 0..m {
+        let ia = active_idx[e];
+        let ib = active_idx[e + 1];
+        let t_e = seg_t(e);
+
+        // Emit linearly interpolated points along the active straight chord for any lifted-off rollers
+        let gap_verts: usize = ((ia + 1)..ib)
+            .map(|j| if waypoints[j].kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 })
+            .sum();
+        if gap_verts > 0 {
+            let pa = geom.p_out[ia];
+            let pb = geom.p_in[ib];
+            let denom = (gap_verts + 1) as f64;
+            for g in 1..=gap_verts {
+                let s = (g as f64) / denom;
+                let p = add3(scale3(pa, 1.0 - s), scale3(pb, s));
+                pts.push(pt4(p, t_e));
+            }
+        }
+
+        if e + 1 == m {
+            // End waypoint (always anchor in valid models; handle roller count defensively)
+            let end_count = if waypoints[ib].kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 };
+            for _ in 0..end_count {
+                pts.push(pt4(geom.centers[ib], t_e));
+            }
+        } else {
+            let t_in = t_e;
+            let t_out = seg_t(e + 1);
+            if waypoints[ib].kind == WaypointKind::Roller {
+                let c = geom.centers[ib];
+                let ax = geom.axes[ib];
+                let r = waypoints[ib].radius;
+                let sigma = geom.senses[ib];
+                let theta = geom.theta_wp[ib];
+                let n_in = unit3(sub3(geom.p_in[ib], c));
+                let e2 = scale3(cross3(ax, n_in), sigma);
+                let n_steps = ROLLER_ARC_SAMPLES + 1;
+                for k in 0..=n_steps {
+                    let u = (k as f64) / (n_steps as f64);
+                    let p = if k == 0 {
+                        geom.p_in[ib]
+                    } else if k == n_steps {
+                        geom.p_out[ib]
+                    } else {
+                        let phi = u * theta;
+                        let (sp, cp) = phi.sin_cos();
+                        let nr = add3(scale3(n_in, cp), scale3(e2, sp));
+                        add3(c, scale3(nr, r))
+                    };
+                    let t_loc = if t_in > 0.0 && t_out > 0.0 {
+                        t_in * (t_out / t_in).powf(u)
+                    } else {
+                        (1.0 - u) * t_in + u * t_out
+                    };
+                    pts.push(pt4(p, t_loc));
+                }
+            } else {
+                pts.push(pt4(geom.centers[ib], 0.5 * (t_in + t_out)));
+            }
+        }
+    }
+
+    debug_assert_eq!(pts.len(), expected);
+    pts
+}
+
+/// Computes the exact routed 3D cable polyline `[[x, y, z, tension_N], ...]` for live visualization.
+pub fn eval_tendon_polyline(
+    waypoints: &[WaypointDef],
+    bodies: impl Fn(i32) -> BodyKin,
+    prev_roller_senses: &[f64],
+    segment_tensions: &[f64],
+) -> Vec<[f32; 4]> {
+    let n = waypoints.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut geom = RoutedGeometry::default();
+    solve_tendon_routing_into(waypoints, |_, id| bodies(id), prev_roller_senses, None, &mut geom);
+    let active_idx: Vec<usize> = (0..n).filter(|&i| i == 0 || i == n - 1 || geom.active[i]).collect();
+    eval_tendon_polyline_from_geom(waypoints, &geom, &active_idx, segment_tensions)
+}
+
+/// Zero-allocation tendon evaluation writing intermediate routing geometry, segment tensions,
+/// and action–reaction forces into `scratch`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_tendon_with_scratch(
+    waypoints: &[WaypointDef],
+    params: TendonParams,
+    bodies_by_wp: impl Fn(usize, i32) -> BodyKin,
+    winch_payout: f64,
+    winch_payout_rate: f64,
+    prev_roller_senses: &[f64],
+    prev_roller_thetas: Option<&[f64]>,
+    scratch: &mut TendonScratch,
+) -> TendonStepOut {
+    let n = waypoints.len();
+    debug_assert!(n >= 2);
+
+    solve_tendon_routing_into(
+        waypoints,
+        bodies_by_wp,
+        prev_roller_senses,
+        prev_roller_thetas,
+        &mut scratch.geom,
+    );
+    let geom = &scratch.geom;
+
+    scratch.active_idx.clear();
+    for i in 0..n {
+        if i == 0 || i == n - 1 || geom.active[i] {
+            scratch.active_idx.push(i);
+        }
+    }
+    let active_idx = &scratch.active_idx;
+    let na = active_idx.len();
+    let m = na - 1;
+
+    // 3. Straight segments: lengths, unit tangents, and exact kinematic rates
+    let geom_vel = |idx: usize, pt: [f64; 3]| -> [f64; 3] {
+        let bk = geom.kins[idx];
+        if waypoints[idx].kind == WaypointKind::Roller {
+            let ax = geom.axes[idx];
+            let w_tilt = sub3(bk.angvel, scale3(ax, dot3(bk.angvel, ax)));
+            let v_center = add3(bk.vel, cross3(bk.angvel, sub3(geom.centers[idx], bk.pos)));
+            add3(v_center, cross3(w_tilt, sub3(pt, geom.centers[idx])))
+        } else {
+            add3(bk.vel, cross3(bk.angvel, sub3(pt, bk.pos)))
+        }
+    };
+
+    scratch.seg_len.clear();
+    scratch.seg_dir.clear();
+    scratch.seg_rate.clear();
+    for e in 0..m {
+        let ia = active_idx[e];
+        let ib = active_idx[e + 1];
+        let diff = sub3(geom.p_in[ib], geom.p_out[ia]);
+        let le = norm3(diff);
+        let dir = if le > 1e-15 { scale3(diff, 1.0 / le) } else { [0.0, 0.0, 0.0] };
+        let va = geom_vel(ia, geom.p_out[ia]);
+        let vb = geom_vel(ib, geom.p_in[ib]);
+        let rate = dot3(dir, sub3(vb, va));
+        scratch.seg_len.push(le);
+        scratch.seg_dir.push(dir);
+        scratch.seg_rate.push(rate);
+    }
+
+    // Wrap angles and arc lengths for active interior waypoints
+    scratch.arc_len.clear();
+    scratch.arc_len.resize(na, 0.0);
+    scratch.in_arc_rate.clear();
+    scratch.in_arc_rate.resize(na, 0.0);
+    scratch.out_arc_rate.clear();
+    scratch.out_arc_rate.resize(na, 0.0);
+    scratch.slide_before.clear();
+    scratch.slide_before.resize(na, 0.0);
+    scratch.slide_after.clear();
+    scratch.slide_after.resize(na, 0.0);
+    scratch.wrap_active.clear();
+    scratch.wrap_active.resize(na, 0.0);
+
+    let mut total_wrap = 0.0_f64;
+    for k in 1..(na - 1) {
+        let idx = active_idx[k];
+        let th = match waypoints[idx].kind {
+            WaypointKind::Roller => {
+                scratch.arc_len[k] = waypoints[idx].radius * geom.theta_wp[idx];
+                geom.theta_wp[idx]
+            }
+            WaypointKind::Pinhole => {
+                let d_in = scratch.seg_dir[k - 1];
+                let d_out = scratch.seg_dir[k];
+                if norm3(d_in) > 0.5 && norm3(d_out) > 0.5 {
+                    dot3(d_in, d_out).clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                }
+            }
+            WaypointKind::Anchor => 0.0,
+        };
+        scratch.wrap_active[k] = th;
+        total_wrap += th;
+    }
+
+    // Total path length L, exact dL/dt, and per-roller arc & tangent-slide rates
+    let total_len: f64 = scratch.seg_len.iter().sum::<f64>() + scratch.arc_len.iter().sum::<f64>();
+    let mut length_rate: f64 = scratch.seg_rate.iter().sum();
+    for k in 1..(na - 1) {
+        let idx = active_idx[k];
+        if waypoints[idx].kind != WaypointKind::Roller {
+            continue;
+        }
+        let r = waypoints[idx].radius;
+        if r <= 1e-12 {
+            continue;
+        }
+        let c = geom.centers[idx];
+        let ax = geom.axes[idx];
+        let sigma = geom.senses[idx];
+        let bk = geom.kins[idx];
+        let w_tilt = sub3(bk.angvel, scale3(ax, dot3(bk.angvel, ax)));
+        let v_center = add3(bk.vel, cross3(bk.angvel, sub3(c, bk.pos)));
+
+        // Entry tangent angular velocity phi_in_dot and segment-length slide rate
+        let ia = active_idx[k - 1];
+        let a = geom.p_out[ia];
+        let ra = sub3(a, c);
+        let ua = sub3(ra, scale3(ax, dot3(ra, ax)));
+        let l_par_a = (dot3(ua, ua) - r * r).max(0.0).sqrt();
+        let mut phi_in_dot = 0.0;
+        if l_par_a > 1e-12 {
+            let n_in = scale3(sub3(geom.p_in[idx], c), 1.0 / r);
+            let t_in = scale3(cross3(ax, n_in), sigma);
+            let va = geom_vel(ia, a);
+            let va_rel = sub3(va, add3(v_center, cross3(w_tilt, ra)));
+            phi_in_dot = dot3(n_in, va_rel) / l_par_a;
+            scratch.slide_before[k] = dot3(scratch.seg_dir[k - 1], t_in) * r * phi_in_dot;
+        }
+
+        // Exit tangent angular velocity phi_out_dot and segment-length slide rate
+        let ib = active_idx[k + 1];
+        let b = geom.p_in[ib];
+        let rb = sub3(b, c);
+        let ub = sub3(rb, scale3(ax, dot3(rb, ax)));
+        let l_par_b = (dot3(ub, ub) - r * r).max(0.0).sqrt();
+        let mut phi_out_dot = 0.0;
+        if l_par_b > 1e-12 {
+            let n_out = scale3(sub3(geom.p_out[idx], c), 1.0 / r);
+            let t_out = scale3(cross3(ax, n_out), sigma);
+            let vb = geom_vel(ib, b);
+            let vb_rel = sub3(vb, add3(v_center, cross3(w_tilt, rb)));
+            phi_out_dot = -dot3(n_out, vb_rel) / l_par_b;
+            scratch.slide_after[k] = -dot3(scratch.seg_dir[k], t_out) * r * phi_out_dot;
+        }
+
+        scratch.in_arc_rate[k] = r * phi_in_dot;
+        scratch.out_arc_rate[k] = r * phi_out_dot;
+        // Sum == (d_in.t_in - 1)*R*phi_in_dot + (1 - d_out.t_out)*R*phi_out_dot
+        length_rate += scratch.slide_before[k]
+            + (scratch.out_arc_rate[k] - scratch.in_arc_rate[k])
+            + scratch.slide_after[k];
+    }
+
+    // 4. Constitutive unilateral tension T_base
+    let l_rest_eff = params.rest_length - winch_payout;
+    let stretch = total_len - l_rest_eff;
+    let stretch_rate = length_rate + winch_payout_rate;
+    let t_base = (params.stiffness * stretch + params.damping * stretch_rate).max(0.0);
+
+    // 5. Euler–Eytelwein capstan multipliers along active interior waypoints
+    let v_eps = params.v_eps.max(1e-9);
+    scratch.g.clear();
+    scratch.g.resize(m, 1.0);
+    scratch.arc_g_avg.clear();
+    scratch.arc_g_avg.resize(na, 1.0);
+    let mut cum_exp = 0.0_f64;
+    let mut s_before = 0.0_f64;
+    let mut s_rate_before = 0.0_f64;
+
+    for k in 1..(na - 1) {
+        s_before += scratch.seg_len[k - 1] + 0.5 * scratch.arc_len[k];
+        // Material path coordinate up to a body-fixed point Q on roller k:
+        // dS_Q/dt = d(seg_len[k-1])/dt - d(arc(P_in -> Q))/dt = seg_rate + slide_before - R*phi_in_dot
+        s_rate_before += scratch.seg_rate[k - 1] + scratch.slide_before[k] - scratch.in_arc_rate[k];
+        let idx = active_idx[k];
+        let xi = if total_len > 1e-12 { (s_before / total_len).clamp(0.0, 1.0) } else { 0.5 };
+        // Cable material speed relative to body-fixed roller surface frame in start -> end direction
+        let v_cable = (xi - 1.0) * winch_payout_rate + xi * length_rate - s_rate_before;
+        // Roller tangential surface speed in start -> end direction
+        let v_surf = if waypoints[idx].kind == WaypointKind::Roller {
+            geom.senses[idx] * waypoints[idx].radius * dot3(geom.kins[idx].angvel, geom.axes[idx])
+        } else {
+            0.0
+        };
+        let v_slip = v_cable - v_surf;
+        let slip_sgn = (v_slip / v_eps).tanh();
+        let alpha_raw = slip_sgn * waypoints[idx].mu * scratch.wrap_active[k];
+        let next_exp = (cum_exp + alpha_raw).clamp(-MAX_CAPSTAN_EXP, MAX_CAPSTAN_EXP);
+        let alpha = next_exp - cum_exp;
+        let g_prev = scratch.g[k - 1];
+        scratch.arc_g_avg[k] = g_prev * expm1_over_x(alpha);
+        cum_exp = next_exp;
+        scratch.g[k] = cum_exp.exp();
+        s_before += 0.5 * scratch.arc_len[k];
+        s_rate_before += scratch.out_arc_rate[k] + scratch.slide_after[k];
+    }
+
+    // Length-weighted average multiplier g_bar so series Hooke compliance and reversal symmetry hold
+    let mut weighted_g = 0.0_f64;
+    for e in 0..m {
+        weighted_g += scratch.seg_len[e] * scratch.g[e];
+    }
+    for k in 1..(na - 1) {
+        weighted_g += scratch.arc_len[k] * scratch.arc_g_avg[k];
+    }
+    let g_bar = if total_len > 1e-12 && weighted_g > 1e-30 {
+        weighted_g / total_len
+    } else {
+        1.0
+    };
+
+    let t0 = if t_base > 0.0 { t_base / g_bar } else { 0.0 };
+    scratch.segment_tensions.clear();
+    for &ge in &scratch.g {
+        scratch.segment_tensions.push(t0 * ge);
+    }
+    let tension_start = scratch.segment_tensions.first().copied().unwrap_or(0.0);
+    let tension_end = scratch.segment_tensions.last().copied().unwrap_or(0.0);
+    let capstan_ratio = if t_base > 0.0 { scratch.g[m - 1] } else { 1.0 };
+    let winch_torque = params.winch_radius * tension_start;
+
+    // 6. Exact action–reaction point forces for every straight segment
+    scratch.forces.clear();
+    scratch.force_wp.clear();
+    if t_base > 0.0 {
+        for e in 0..m {
+            let te = scratch.segment_tensions[e];
+            if te <= 0.0 {
+                continue;
+            }
+            let ia = active_idx[e];
+            let ib = active_idx[e + 1];
+            let f_vec = scale3(scratch.seg_dir[e], te);
+            scratch.forces.push(BodyPointForce {
+                body: waypoints[ia].body,
+                point: geom.p_out[ia],
+                force: f_vec,
+            });
+            scratch.force_wp.push(ia);
+            scratch.forces.push(BodyPointForce {
+                body: waypoints[ib].body,
+                point: geom.p_in[ib],
+                force: scale3(f_vec, -1.0),
+            });
+            scratch.force_wp.push(ib);
+        }
+    }
+
+    TendonStepOut {
+        length: total_len,
+        length_rate,
+        tension_start,
+        tension_end,
+        capstan_ratio,
+        wrap_angle: total_wrap,
+        winch_torque,
     }
 }
 
@@ -806,282 +1397,28 @@ pub fn eval_tendon(
     winch_payout_rate: f64,
     prev_roller_senses: &[f64],
 ) -> TendonEval {
-    let n = waypoints.len();
-    debug_assert!(n >= 2);
-
-    // 1. Gather world kinematics for each waypoint
-    let mut kins = Vec::with_capacity(n);
-    let mut centers = Vec::with_capacity(n);
-    let mut axes = Vec::with_capacity(n);
-    for w in waypoints {
-        let bk = bodies(w.body);
-        let c = bk.world_point(w.local_pos);
-        let a = if w.kind == WaypointKind::Roller {
-            unit3(bk.world_dir(w.local_axis))
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        kins.push(bk);
-        centers.push(c);
-        axes.push(a);
-    }
-
-    // 2. Converge roller entry/exit tangent points via fixed-point iteration
-    let mut p_in = centers.clone();
-    let mut p_out = centers.clone();
-    let mut theta_wp = vec![0.0_f64; n];
-    let mut active = vec![true; n];
-    let mut senses: Vec<f64> = (0..n)
-        .map(|i| prev_roller_senses.get(i).copied().unwrap_or(0.0))
-        .collect();
-
-    let has_roller = waypoints.iter().any(|w| w.kind == WaypointKind::Roller);
-    if has_roller {
-        for _iter in 0..12 {
-            let mut max_delta = 0.0_f64;
-            for i in 1..(n - 1) {
-                if waypoints[i].kind != WaypointKind::Roller {
-                    continue;
-                }
-                // Nearest active predecessor and successor
-                let prev_idx = (0..i).rev().find(|&j| active[j]).unwrap_or(0);
-                let next_idx = ((i + 1)..n).find(|&j| active[j]).unwrap_or(n - 1);
-                let (new_in, new_out, th, sgn, act) = solve_roller_tangents(
-                    centers[i],
-                    axes[i],
-                    waypoints[i].radius,
-                    p_out[prev_idx],
-                    p_in[next_idx],
-                    waypoints[i].side,
-                    waypoints[i].turns,
-                    waypoints[i].capstan,
-                    senses[i],
-                );
-                max_delta = max_delta
-                    .max(norm3(sub3(new_in, p_in[i])))
-                    .max(norm3(sub3(new_out, p_out[i])));
-                p_in[i] = new_in;
-                p_out[i] = new_out;
-                theta_wp[i] = th;
-                senses[i] = sgn;
-                active[i] = act;
-            }
-            if max_delta < 1e-13 {
-                break;
-            }
-        }
-    }
-
-    // Active waypoint indices (always includes start 0 and end n-1)
-    let active_idx: Vec<usize> = (0..n).filter(|&i| i == 0 || i == n - 1 || active[i]).collect();
-    let na = active_idx.len();
-    let m = na - 1; // number of straight segments
-
-    // 3. Straight segments: lengths, unit tangents, and exact kinematic rates
-    let geom_vel = |idx: usize, pt: [f64; 3]| -> [f64; 3] {
-        let bk = kins[idx];
-        if waypoints[idx].kind == WaypointKind::Roller {
-            // Roller center moves with the full host-body angular velocity; the cylinder surface
-            // geometry around that center only tilts with the angular velocity component
-            // perpendicular to the symmetry axis (pure axial spin leaves the surface invariant).
-            let ax = axes[idx];
-            let w_tilt = sub3(bk.angvel, scale3(ax, dot3(bk.angvel, ax)));
-            let v_center = add3(bk.vel, cross3(bk.angvel, sub3(centers[idx], bk.pos)));
-            add3(v_center, cross3(w_tilt, sub3(pt, centers[idx])))
-        } else {
-            add3(bk.vel, cross3(bk.angvel, sub3(pt, bk.pos)))
-        }
-    };
-
-    let mut seg_len = Vec::with_capacity(m);
-    let mut seg_dir = Vec::with_capacity(m);
-    let mut seg_rate = Vec::with_capacity(m);
-    for e in 0..m {
-        let ia = active_idx[e];
-        let ib = active_idx[e + 1];
-        let diff = sub3(p_in[ib], p_out[ia]);
-        let le = norm3(diff);
-        let dir = if le > 1e-15 { scale3(diff, 1.0 / le) } else { [0.0, 0.0, 0.0] };
-        let va = geom_vel(ia, p_out[ia]);
-        let vb = geom_vel(ib, p_in[ib]);
-        let rate = dot3(dir, sub3(vb, va));
-        seg_len.push(le);
-        seg_dir.push(dir);
-        seg_rate.push(rate);
-    }
-
-    // Wrap angles for active interior waypoints (pinholes get deflection angle; rollers already have arc wrap)
-    let mut arc_len = vec![0.0_f64; na];
-    let mut wrap_active = vec![0.0_f64; na];
-    let mut total_wrap = 0.0_f64;
-    for k in 1..(na - 1) {
-        let idx = active_idx[k];
-        let th = match waypoints[idx].kind {
-            WaypointKind::Roller => {
-                arc_len[k] = waypoints[idx].radius * theta_wp[idx];
-                theta_wp[idx]
-            }
-            WaypointKind::Pinhole => {
-                let d_in = seg_dir[k - 1];
-                let d_out = seg_dir[k];
-                if norm3(d_in) > 0.5 && norm3(d_out) > 0.5 {
-                    dot3(d_in, d_out).clamp(-1.0, 1.0).acos()
-                } else {
-                    0.0
-                }
-            }
-            WaypointKind::Anchor => 0.0,
-        };
-        wrap_active[k] = th;
-        total_wrap += th;
-    }
-
-    // Total path length L and exact analytical length rate dL/dt (including out-of-plane 3D
-    // tangent-point slide along roller grooves when adjacent segments enter/exit at nonzero angle).
-    let total_len: f64 = seg_len.iter().sum::<f64>() + arc_len.iter().sum::<f64>();
-    let mut length_rate: f64 = seg_rate.iter().sum();
-    for k in 1..(na - 1) {
-        let idx = active_idx[k];
-        if waypoints[idx].kind != WaypointKind::Roller {
-            continue;
-        }
-        let r = waypoints[idx].radius;
-        if r <= 1e-12 {
-            continue;
-        }
-        let c = centers[idx];
-        let ax = axes[idx];
-        let sigma = senses[idx];
-        let bk = kins[idx];
-        let w_tilt = sub3(bk.angvel, scale3(ax, dot3(bk.angvel, ax)));
-        let v_center = add3(bk.vel, cross3(bk.angvel, sub3(c, bk.pos)));
-
-        // Entry tangent slide contribution: (d_in . t_in - 1) * R * phi_in_dot
-        let ia = active_idx[k - 1];
-        let a = p_out[ia];
-        let ra = sub3(a, c);
-        let ua = sub3(ra, scale3(ax, dot3(ra, ax)));
-        let l_par_a = (dot3(ua, ua) - r * r).max(0.0).sqrt();
-        if l_par_a > 1e-12 {
-            let n_in = scale3(sub3(p_in[idx], c), 1.0 / r);
-            let t_in = scale3(cross3(ax, n_in), sigma);
-            let va = geom_vel(ia, a);
-            let va_rel = sub3(va, add3(v_center, cross3(w_tilt, ra)));
-            let phi_in_dot = dot3(n_in, va_rel) / l_par_a;
-            length_rate += (dot3(seg_dir[k - 1], t_in) - 1.0) * r * phi_in_dot;
-        }
-
-        // Exit tangent slide contribution: (1 - d_out . t_out) * R * phi_out_dot
-        let ib = active_idx[k + 1];
-        let b = p_in[ib];
-        let rb = sub3(b, c);
-        let ub = sub3(rb, scale3(ax, dot3(rb, ax)));
-        let l_par_b = (dot3(ub, ub) - r * r).max(0.0).sqrt();
-        if l_par_b > 1e-12 {
-            let n_out = scale3(sub3(p_out[idx], c), 1.0 / r);
-            let t_out = scale3(cross3(ax, n_out), sigma);
-            let vb = geom_vel(ib, b);
-            let vb_rel = sub3(vb, add3(v_center, cross3(w_tilt, rb)));
-            let phi_out_dot = -dot3(n_out, vb_rel) / l_par_b;
-            length_rate += (1.0 - dot3(seg_dir[k], t_out)) * r * phi_out_dot;
-        }
-    }
-
-    // 4. Constitutive unilateral tension T_base
-    let l_rest_eff = params.rest_length - winch_payout;
-    let stretch = total_len - l_rest_eff;
-    let stretch_rate = length_rate + winch_payout_rate;
-    let t_base = (params.stiffness * stretch + params.damping * stretch_rate).max(0.0);
-
-    // 5. Euler–Eytelwein capstan multipliers along active interior waypoints
-    let v_eps = params.v_eps.max(1e-9);
-    let mut g = vec![1.0_f64; m];
-    let mut arc_g_avg = vec![1.0_f64; na];
-    let mut cum_exp = 0.0_f64;
-    let mut s_before = 0.0_f64;
-    let mut s_rate_before = 0.0_f64;
-
-    for k in 1..(na - 1) {
-        s_before += seg_len[k - 1] + 0.5 * arc_len[k];
-        s_rate_before += seg_rate[k - 1];
-        let idx = active_idx[k];
-        let xi = if total_len > 1e-12 { (s_before / total_len).clamp(0.0, 1.0) } else { 0.5 };
-        // Cable material speed relative to geometric waypoint in start -> end direction
-        let v_cable = (xi - 1.0) * winch_payout_rate + xi * length_rate - s_rate_before;
-        // Roller tangential surface speed in start -> end direction
-        let v_surf = if waypoints[idx].kind == WaypointKind::Roller {
-            senses[idx] * waypoints[idx].radius * dot3(kins[idx].angvel, axes[idx])
-        } else {
-            0.0
-        };
-        let v_slip = v_cable - v_surf;
-        let slip_sgn = (v_slip / v_eps).tanh();
-        let alpha_raw = slip_sgn * waypoints[idx].mu * wrap_active[k];
-        let next_exp = (cum_exp + alpha_raw).clamp(-MAX_CAPSTAN_EXP, MAX_CAPSTAN_EXP);
-        let alpha = next_exp - cum_exp;
-        let g_prev = g[k - 1];
-        arc_g_avg[k] = g_prev * expm1_over_x(alpha);
-        cum_exp = next_exp;
-        g[k] = cum_exp.exp();
-        s_before += 0.5 * arc_len[k];
-    }
-
-    // Length-weighted average multiplier g_bar so series Hooke compliance and reversal symmetry hold
-    let mut weighted_g = 0.0_f64;
-    for e in 0..m {
-        weighted_g += seg_len[e] * g[e];
-    }
-    for k in 1..(na - 1) {
-        weighted_g += arc_len[k] * arc_g_avg[k];
-    }
-    let g_bar = if total_len > 1e-12 && weighted_g > 1e-30 {
-        weighted_g / total_len
-    } else {
-        1.0
-    };
-
-    let t0 = if t_base > 0.0 { t_base / g_bar } else { 0.0 };
-    let segment_tensions: Vec<f64> = g.iter().map(|&ge| t0 * ge).collect();
-    let tension_start = segment_tensions.first().copied().unwrap_or(0.0);
-    let tension_end = segment_tensions.last().copied().unwrap_or(0.0);
-    let capstan_ratio = if t_base > 0.0 { g[m - 1] } else { 1.0 };
-    let winch_torque = params.winch_radius * tension_start;
-
-    // 6. Exact action–reaction point forces for every straight segment
-    let mut forces = Vec::with_capacity(2 * m);
-    if t_base > 0.0 {
-        for e in 0..m {
-            let te = segment_tensions[e];
-            if te <= 0.0 {
-                continue;
-            }
-            let ia = active_idx[e];
-            let ib = active_idx[e + 1];
-            let f_vec = scale3(seg_dir[e], te);
-            forces.push(BodyPointForce {
-                body: waypoints[ia].body,
-                point: p_out[ia],
-                force: f_vec,
-            });
-            forces.push(BodyPointForce {
-                body: waypoints[ib].body,
-                point: p_in[ib],
-                force: scale3(f_vec, -1.0),
-            });
-        }
-    }
-
+    let mut scratch = TendonScratch::default();
+    let res = eval_tendon_with_scratch(
+        waypoints,
+        params,
+        |_, id| bodies(id),
+        winch_payout,
+        winch_payout_rate,
+        prev_roller_senses,
+        None,
+        &mut scratch,
+    );
     TendonEval {
-        length: total_len,
-        length_rate,
-        tension_start,
-        tension_end,
-        capstan_ratio,
-        wrap_angle: total_wrap,
-        winch_torque,
-        forces,
-        segment_tensions,
-        roller_senses: senses,
+        length: res.length,
+        length_rate: res.length_rate,
+        tension_start: res.tension_start,
+        tension_end: res.tension_end,
+        capstan_ratio: res.capstan_ratio,
+        wrap_angle: res.wrap_angle,
+        winch_torque: res.winch_torque,
+        forces: scratch.forces,
+        segment_tensions: scratch.segment_tensions,
+        roller_senses: scratch.geom.senses,
     }
 }
 
@@ -1395,5 +1732,181 @@ mod tests {
         assert_eq!(ev.tension_end, 0.0);
         assert_eq!(ev.capstan_ratio, 1.0);
         assert!(ev.forces.is_empty());
+    }
+
+    #[test]
+    fn polyline_exact_roller_arc_tension_and_constant_count_on_liftoff() {
+        // 180-degree wrap around Z-axis roller at origin, radius R = 0.1 m
+        let r = 0.1;
+        let wps = vec![
+            anchor(0, [-1.0, r, 0.0]),
+            roller(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.3, -1),
+            anchor(2, [-1.0, -r, 0.0]),
+        ];
+        let params = TendonParams { stiffness: 1000.0, damping: 0.0, rest_length: 2.0, v_eps: 1e-4, winch_radius: 0.0 };
+        let bodies = |id: i32| match id {
+            0 => BodyKin { vel: [0.1, 0.0, 0.0], ..Default::default() },
+            2 => BodyKin { vel: [-0.1, 0.0, 0.0], ..Default::default() },
+            _ => BodyKin::default(),
+        };
+        let ev = eval_tendon(&wps, params, bodies, 0.0, 0.0, &[0.0; 3]);
+        let poly = eval_tendon_polyline(&wps, bodies, &ev.roller_senses, &ev.segment_tensions);
+        assert_eq!(poly.len(), tendon_polyline_len(&wps));
+        assert_eq!(poly.len(), ROLLER_ARC_SAMPLES + 4);
+
+        // Start anchor, entry tangent, exit tangent, end anchor
+        assert!((poly[0][0] as f64 - (-1.0)).abs() < 1e-5);
+        assert!((poly[0][1] as f64 - r).abs() < 1e-5);
+        assert!((poly[1][0] as f64).abs() < 1e-5);
+        assert!((poly[1][1] as f64 - r).abs() < 1e-5);
+        assert!((poly[ROLLER_ARC_SAMPLES + 2][0] as f64).abs() < 1e-5);
+        assert!((poly[ROLLER_ARC_SAMPLES + 2][1] as f64 - (-r)).abs() < 1e-5);
+        assert!((poly[ROLLER_ARC_SAMPLES + 3][0] as f64 - (-1.0)).abs() < 1e-5);
+
+        // Every sampled point on the arc lies on the roller cylinder radius R on the +X side
+        for pt in &poly[1..=(ROLLER_ARC_SAMPLES + 2)] {
+            let rad = ((pt[0] as f64).hypot(pt[1] as f64) - r).abs();
+            assert!(rad < 1e-5, "arc point off cylinder: {:?}", pt);
+            assert!(pt[0] >= -1e-5, "arc point on wrong side: {:?}", pt);
+        }
+        // Tension increases monotonically from tension_start to tension_end along the capstan wrap
+        assert!((poly[0][3] as f64 - ev.tension_start).abs() < 1e-3);
+        assert!((poly.last().unwrap()[3] as f64 - ev.tension_end).abs() < 1e-3);
+        for pair in poly.windows(2) {
+            assert!(pair[1][3] + 1e-4 >= pair[0][3]);
+        }
+
+        // Unilateral roller lift-off keeps the exact same vertex count and collapses smoothly onto the chord
+        let wps_uni = vec![
+            anchor(0, [-1.0, 0.0, 0.0]),
+            roller(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.1, 0.2, 0),
+            anchor(2, [1.0, 0.0, 0.0]),
+        ];
+        let lift_bodies = |id: i32| match id {
+            0 | 2 => BodyKin { pos: [0.0, 0.5, 0.0], ..Default::default() },
+            _ => BodyKin::default(),
+        };
+        let poly_lifted = eval_tendon_polyline(&wps_uni, lift_bodies, &[0.0, -1.0, 0.0], &[250.0]);
+        assert_eq!(poly_lifted.len(), tendon_polyline_len(&wps_uni));
+        for pt in &poly_lifted {
+            assert!((pt[1] as f64 - 0.5).abs() < 1e-5, "lifted point not on chord: {:?}", pt);
+            assert!((pt[3] as f64 - 250.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn unilateral_finite_segment_liftoff_sense_reset_and_capstan_unwrap() {
+        // 1. Finite segment [ua, ub] clears roller while its infinite line extension would intersect it:
+        //    ua = (-0.5, 0.25), ub = (-0.2, 0.12), R = 0.1 -> d_seg = ||ub|| = 0.233 > 0.1 -> must lift off!
+        let (_, _, wrap, sgn, act) = solve_roller_tangents(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.1,
+            [-0.5, 0.25, 0.0],
+            [-0.2, 0.12, 0.0],
+            0,
+            0.0,
+            false,
+            -1.0,
+        );
+        assert!(!act, "finite segment clearing cylinder must lift off (wrap={wrap})");
+        assert_eq!(sgn, 0.0, "side == 0 && !act must keep sense = 0.0");
+
+        // 2. Capstan continuous unwrapping across 0 / 2*pi boundary without 2*pi jump:
+        let mut th_prev = 0.05 + TAU; // turns = 1.0, just past 2*pi (theta_raw ~ +0.05)
+        let (_, _, th_step1, _, _) = solve_roller_tangents_with_prev(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.1,
+            [-1.0, 0.1, 0.0],
+            [1.0, 0.05, 0.0],
+            -1,
+            1.0,
+            true,
+            -1.0,
+            Some(th_prev),
+        );
+        // Now cross across 0 rad on theta_raw (to ~ -0.05 rad) -> must step smoothly downward below TAU, NOT jump!
+        th_prev = th_step1;
+        let (_, _, th_step2, _, _) = solve_roller_tangents_with_prev(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.1,
+            [-1.0, 0.1, 0.0],
+            [1.0, 0.15, 0.0],
+            -1,
+            1.0,
+            true,
+            -1.0,
+            Some(th_prev),
+        );
+        assert!(
+            (th_step2 - th_step1).abs() < 0.25,
+            "capstan unwrap jumped: th1={th_step1}, th2={th_step2}"
+        );
+    }
+
+    #[test]
+    fn slip_velocity_accounts_for_roller_arc_rate_and_slide() {
+        // Anchor 0 at (-1, R), fixed CW Roller 1 at (0, 0) with R=0.1, Anchor 2 at (R, -1).
+        // Pure entry unpeel (v0 = [0, +0.5, 0]) or pure exit unpeel (v2 = [+0.5, 0, 0]) keeps
+        // dL/dt = 0 and slides zero rope across the fixed peg -> capstan_ratio == 1.0.
+        // Without slide_before - R*phi_in_dot canceling at entry/exit, v_cable would falsely drift!
+        let r = 0.1;
+        let wps = vec![
+            anchor(0, [-1.0, r, 0.0]),
+            roller(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.5, -1),
+            anchor(2, [0.0, -r, 0.0]), // base pos, overridden by Body 2 below
+        ];
+        let params = TendonParams {
+            stiffness: 1000.0,
+            damping: 0.0,
+            rest_length: 1.5,
+            v_eps: 1e-4,
+            winch_radius: 0.0,
+        };
+        let bodies_entry_unpeel = |id: i32| match id {
+            0 => BodyKin { vel: [0.0, 0.5, 0.0], ..Default::default() },
+            2 => BodyKin { pos: [r, -1.0 + r, 0.0], ..Default::default() },
+            _ => BodyKin::default(),
+        };
+        let ev_entry = eval_tendon(&wps, params, bodies_entry_unpeel, 0.0, 0.0, &[-1.0; 3]);
+        assert!(
+            (ev_entry.length_rate).abs() < 1e-12 && (ev_entry.capstan_ratio - 1.0).abs() < 1e-12,
+            "pure entry unpeel must not generate spurious slip (dL/dt={}, ratio={})",
+            ev_entry.length_rate,
+            ev_entry.capstan_ratio
+        );
+
+        let bodies_exit_unpeel = |id: i32| match id {
+            2 => BodyKin {
+                pos: [r, -1.0 + r, 0.0],
+                vel: [0.5, 0.0, 0.0],
+                ..Default::default()
+            },
+            _ => BodyKin::default(),
+        };
+        let ev_exit = eval_tendon(&wps, params, bodies_exit_unpeel, 0.0, 0.0, &[-1.0; 3]);
+        assert!(
+            (ev_exit.length_rate).abs() < 1e-12 && (ev_exit.capstan_ratio - 1.0).abs() < 1e-12,
+            "pure exit unpeel must not generate spurious slip (dL/dt={}, ratio={})",
+            ev_exit.length_rate,
+            ev_exit.capstan_ratio
+        );
+
+        let bodies_pull_unpeel = |id: i32| match id {
+            2 => BodyKin {
+                pos: [r, -1.0 + r, 0.0],
+                vel: [0.5, -0.01, 0.0], // unwrap + stretch +0.01 along -y
+                ..Default::default()
+            },
+            _ => BodyKin::default(),
+        };
+        let ev_unpeel = eval_tendon(&wps, params, bodies_pull_unpeel, 0.0, 0.0, &[-1.0; 3]);
+        assert!(
+            ev_unpeel.capstan_ratio > 1.0,
+            "v_slip must stay positive when cable pulls out while unwrapping (ratio={})",
+            ev_unpeel.capstan_ratio
+        );
     }
 }

@@ -44,7 +44,7 @@
 use super::{
     BodyKin, add3, cross3, dot3, qconj, qmul, qrot, quat_from_z, scale3, sub3, unit3, wrap_pi,
 };
-use crate::assemble::{Ctx, P, Visual};
+use crate::assemble::{Anchor, Ctx, P, Visual};
 use crate::chrono::FrameRef;
 use crate::model::Project;
 use std::collections::HashMap;
@@ -98,6 +98,16 @@ impl JointDef {
             local_quat_a,
             local_pos_b,
             local_quat_b,
+        }
+    }
+
+    /// Returns a 3D visual [`Anchor`] fixed at this joint's origin on its primary body
+    /// (falling back to the reference body or world ground if `body_a < 0`).
+    pub fn visual_anchor(&self) -> Anchor {
+        if self.body_a >= 0 {
+            Anchor { body: self.body_a, local: self.local_pos_a }
+        } else {
+            Anchor { body: self.body_b, local: self.local_pos_b }
         }
     }
 
@@ -168,8 +178,19 @@ pub struct BodyWrench {
     pub torque: [f64; 3],
 }
 
-/// Evaluation result of one `mimic_joint` at a given instant.
-#[derive(Clone, Debug)]
+impl Default for BodyWrench {
+    fn default() -> Self {
+        Self {
+            body: -1,
+            point: [0.0; 3],
+            force: [0.0; 3],
+            torque: [0.0; 3],
+        }
+    }
+}
+
+/// Evaluation result of one `mimic_joint` at a given instant (stack-allocated, zero heap allocations).
+#[derive(Clone, Copy, Debug)]
 pub struct MimicEval {
     pub master_coord: f64,
     pub slave_coord: f64,
@@ -177,13 +198,23 @@ pub struct MimicEval {
     pub error_rate: f64,
     pub effort: f64,
     pub master_reaction: f64,
-    pub wrenches: Vec<BodyWrench>,
+    pub wrenches: ([BodyWrench; 4], usize),
     pub next_state: MimicState,
 }
 
+impl MimicEval {
+    /// Active wrench slice `&wrenches.0[..wrenches.1]`.
+    #[inline]
+    pub fn active_wrenches(&self) -> &[BodyWrench] {
+        &self.wrenches.0[..self.wrenches.1]
+    }
+}
+
 /// Appends the equal-and-opposite world wrenches for generalized effort `effort` acting on `joint`.
+#[inline]
 fn push_joint_wrenches(
-    out: &mut Vec<BodyWrench>,
+    out: &mut [BodyWrench; 4],
+    count: &mut usize,
     joint: &JointDef,
     axis: [f64; 3],
     pt: [f64; 3],
@@ -195,13 +226,15 @@ fn push_joint_wrenches(
     match joint.kind {
         JointKind::Prismatic => {
             let f = scale3(axis, effort);
-            out.push(BodyWrench { body: joint.body_a, point: pt, force: f, torque: [0.0; 3] });
-            out.push(BodyWrench { body: joint.body_b, point: pt, force: scale3(f, -1.0), torque: [0.0; 3] });
+            out[*count] = BodyWrench { body: joint.body_a, point: pt, force: f, torque: [0.0; 3] };
+            out[*count + 1] = BodyWrench { body: joint.body_b, point: pt, force: scale3(f, -1.0), torque: [0.0; 3] };
+            *count += 2;
         }
         JointKind::Revolute => {
             let tq = scale3(axis, effort);
-            out.push(BodyWrench { body: joint.body_a, point: pt, force: [0.0; 3], torque: tq });
-            out.push(BodyWrench { body: joint.body_b, point: pt, force: [0.0; 3], torque: scale3(tq, -1.0) });
+            out[*count] = BodyWrench { body: joint.body_a, point: pt, force: [0.0; 3], torque: tq };
+            out[*count + 1] = BodyWrench { body: joint.body_b, point: pt, force: [0.0; 3], torque: scale3(tq, -1.0) };
+            *count += 2;
         }
     }
 }
@@ -227,10 +260,11 @@ pub fn eval_mimic(
     };
     let master_reaction = if params.bilateral { -params.ratio * effort } else { 0.0 };
 
-    let mut wrenches = Vec::with_capacity(4);
-    push_joint_wrenches(&mut wrenches, slave, ax2, pt2, effort);
+    let mut wrenches = [BodyWrench::default(); 4];
+    let mut n_wrenches = 0usize;
+    push_joint_wrenches(&mut wrenches, &mut n_wrenches, slave, ax2, pt2, effort);
     if params.bilateral {
-        push_joint_wrenches(&mut wrenches, master, ax1, pt1, master_reaction);
+        push_joint_wrenches(&mut wrenches, &mut n_wrenches, master, ax1, pt1, master_reaction);
     }
 
     MimicEval {
@@ -240,7 +274,7 @@ pub fn eval_mimic(
         error_rate,
         effort,
         master_reaction,
-        wrenches,
+        wrenches: (wrenches, n_wrenches),
         next_state: MimicState {
             master_unwrap: Some(u1),
             slave_unwrap: Some(u2),
@@ -417,7 +451,7 @@ mod tests {
         let mut f_sum = [0.0; 3];
         let mut m_sum = [0.0; 3];
         let mut power = 0.0;
-        for w in &ev.wrenches {
+        for w in ev.active_wrenches() {
             f_sum = add3(f_sum, w.force);
             m_sum = add3(m_sum, add3(w.torque, cross3(w.point, w.force)));
             let bk = bodies(w.body);
@@ -494,6 +528,6 @@ mod tests {
         });
         assert!((ev.effort - 10.0).abs() < 1e-12);
         assert_eq!(ev.master_reaction, 0.0);
-        assert!(ev.wrenches.iter().all(|w| w.body != 1));
+        assert!(ev.active_wrenches().iter().all(|w| w.body != 1));
     }
 }

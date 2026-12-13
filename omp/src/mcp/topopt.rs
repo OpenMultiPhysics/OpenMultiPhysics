@@ -1,9 +1,9 @@
 //! MCP tools for code-first Implicit Geometry, DFM/DfAM checking, Multi-Physics Topology
-//! Optimization, and smooth CAD/AM export:
-//! - `define_implicit_geometry`: construct or inspect 2D/3D single- or multi-region implicit SDFs
-//! - `check_implicit_dfm`: sub-millisecond continuous DFM / DfAM checks on implicit geometries
-//! - `run_topopt_workflow`: bounded headless multi-physics topology optimization workflows
-//! - `export_implicit_cad`: watertight STL/3MF, DXF/SVG, and VTU export from implicit SDFs
+//! Optimization, parametric CAD bridging, and smooth CAD/AM export:
+//! - `define_implicit_geometry`: construct or inspect 2D/3D single- or multi-region implicit SDFs or project CAD assemblies
+//! - `check_implicit_dfm`: sub-millisecond continuous DFM / DfAM checks on implicit geometries or project CAD assemblies
+//! - `run_topopt_workflow`: bounded headless multi-physics topology optimization workflows with optional one-shot CAD/AM export
+//! - `export_implicit_cad`: watertight STL, OPC-ZIP 3MF, OBJ, GLB, SolidCraft B-Rep STEP, DXF/SVG, and VTU export
 
 use super::tools::{Access, Effect, ToolDef, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::fe::geom::{V2, V3};
@@ -13,9 +13,10 @@ use crate::geom::dfm::{
     evaluate_dfm_multi_3d,
 };
 use crate::geom::export_implicit::{
-    ThreeMfUnit, export_3mf_model_xml, export_dxf_2d, export_dxf_multi_2d, export_stl_ascii_3d,
+    Contour2D, SurfaceMesh3D, ThreeMfUnit, export_3mf_model_xml, export_3mf_zip_bytes,
+    export_dxf_2d, export_dxf_multi_2d, export_glb_3d, export_obj_3d, export_stl_ascii_3d,
     export_stl_binary_3d, export_svg_2d, export_vtu_scalar_field_2d, export_vtu_scalar_field_3d,
-    extract_contours_2d, extract_surface_3d,
+    extract_contours_2d, extract_surface_3d, extrude_contours_2d_to_mesh, fair_surface_taubin,
 };
 use crate::geom::implicit::{
     BSplineDomain2D, DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, IpmRotorParams,
@@ -24,20 +25,22 @@ use crate::geom::implicit::{
 };
 use crate::pde::solid::mat::PlaneKind;
 use crate::topopt::{
-    AcousticTopOptProblem, BetaSchedule, BuildDirection, CachedStatorMotorHarness, ConeFilter,
-    FluidChtProblem, GearboxHousingTopOpt, GradedTpmsPanelTopOpt, HeavisideProjection,
+    AcousticTopOptProblem, BetaSchedule, BuildDirection, CadDomainSdf3D, CachedStatorMotorHarness,
+    ConeFilter, FluidChtProblem, GearboxHousingTopOpt, GradedTpmsPanelTopOpt, HeavisideProjection,
     LangelaarAmFilter, LoadCase, MmaConfig, MmaSolver, MotorHarnessOptions, MotorParamMode,
     MotorTopOptSpec, PortSpring, RfTopOptProblem, SolidFemWorkspace, SolidSolverCache,
     SolidSolverOptions, StiffnessInterpolation, StressAggregation, TopOptMode, TopOptPhysics,
-    TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult, eval_acoustic_objective,
-    eval_compliance_density, eval_compliant_mechanism_unstructured, eval_fluid_cht,
-    eval_ks_stress_unstructured, eval_rf_objective, run_lights_out_rebuild_benchmark,
-    run_topopt_study, solve_acoustic_topopt, solve_fluid_cht_topopt, solve_rf_topopt,
+    TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult, TopologySnapshot,
+    cad_assembly_to_multiregion_sdf_3d, eval_acoustic_objective, eval_compliance_density,
+    eval_compliant_mechanism_unstructured, eval_fluid_cht, eval_ks_stress_unstructured,
+    eval_rf_objective, export_contours_2d_to_step, extract_density_contours_2d,
+    gearbox_params_to_solidcraft_host, run_lights_out_rebuild_benchmark, run_topopt_study,
+    snapshot_to_surface_mesh_3d, solve_acoustic_topopt, solve_fluid_cht_topopt, solve_rf_topopt,
 };
 use serde_json::{Value as Json, json};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const MAX_EMBED_GEOM_BYTES: usize = 8_000;
@@ -55,15 +58,16 @@ pub(super) fn defs() -> Vec<ToolDef> {
         t(
             "define_implicit_geometry",
             ReadOnly,
-            "Construct or inspect a 2D/3D differentiable implicit SDF (Implicit2D, Implicit3D, MultiRegionImplicit2D, or MultiRegionImplicit3D) from raw JSON or a named preset ('ipm_rotor_mmv' | 'ipm_rotor_bspline' | 'ribbed_gearbox_3d' | 'tpms_gyroid_panel' with optional parameter overrides). Evaluates bounding box [m], solid area [m^2] or volume [m^3], per-region breakdown, and returns canonical serialized implicit JSON.",
+            "Construct or inspect a 2D/3D differentiable implicit SDF (Implicit2D, Implicit3D, MultiRegionImplicit2D, or MultiRegionImplicit3D) from raw JSON, a named preset ('ipm_rotor_mmv' | 'ipm_rotor_bspline' | 'ribbed_gearbox_3d' | 'tpms_gyroid_panel' with optional parameter overrides), or an active project CAD AssemblyAsset/GeometryAsset ('assembly_id'). Evaluates bounding box [m], solid area [m^2] or volume [m^3], per-region breakdown, and returns canonical serialized implicit JSON.",
             obj(
                 json!({
                     "geometry": json!({"type": "object", "description": "raw Implicit2D / Implicit3D / MultiRegionImplicit2D / MultiRegionImplicit3D JSON spec (SI meters [m], radians [rad], phi < 0 inside solid)"}),
                     "preset": st("named preset alternative to geometry: ipm_rotor_mmv | ipm_rotor_bspline | ribbed_gearbox_3d | tpms_gyroid_panel"),
+                    "assembly_id": st("optional AssemblyAsset or GeometryAsset name/id in the active project (empty string selects first assembly/geometry); converts CAD bodies to a 3D multi-region SDF"),
                     "params": json!({"type": "object", "description": "optional parameter overrides for the chosen preset (SI meters [m], radians [rad])"}),
                     "dim": st("optional dimension hint when passing custom geometry JSON: 2d | 3d"),
                     "bbox": json!({"type": "array", "description": "optional explicit evaluation bounding box [[xmin, ymin], [xmax, ymax]] (2D) or [[xmin, ymin, zmin], [xmax, ymax, zmax]] (3D) [m]"}),
-                    "resolution": int("grid cells per axis for area/volume quadrature (default 64 in 2D, 24 in 3D)"),
+                    "resolution": int("grid cells per axis for area/volume quadrature and CAD SDF sampling (default 64 in 2D, 24 in 3D)"),
                     "blend_k": nu("smooth C2 boolean blend radius k [m] when combining multi-region stacks (default 0.0)"),
                     "include_geometry": bo("embed canonical serialized implicit JSON in the response (default true; omitted automatically if payload exceeds MCP budget)")
                 }),
@@ -73,11 +77,12 @@ pub(super) fn defs() -> Vec<ToolDef> {
         t(
             "check_implicit_dfm",
             ReadOnly,
-            "Run sub-millisecond Design-for-Manufacturing (DFM) and Design-for-Additive-Manufacturing (DfAM) checks directly on a 2D/3D implicit geometry or preset. Evaluates continuous signed violations (<= 0 feasible margin, > 0 violation) for minimum/maximum wall thickness, minimum fillet curvature radius, pairwise region clearance, 3D AM overhang angle, casting/milling draft angle, disconnected floating islands, and enclosed trapped voids.",
+            "Run sub-millisecond Design-for-Manufacturing (DFM) and Design-for-Additive-Manufacturing (DfAM) checks directly on a 2D/3D implicit geometry, preset, or active project CAD assembly ('assembly_id'). Evaluates continuous signed violations (<= 0 feasible margin, > 0 violation) for minimum/maximum wall thickness, minimum fillet curvature radius, pairwise region clearance, 3D AM overhang angle, casting/milling draft angle, disconnected floating islands, and enclosed trapped voids.",
             obj(
                 json!({
                     "geometry": json!({"type": "object", "description": "raw Implicit2D / Implicit3D / MultiRegionImplicit2D / MultiRegionImplicit3D JSON spec (SI meters [m])"}),
                     "preset": st("named preset alternative to geometry: ipm_rotor_mmv | ipm_rotor_bspline | ribbed_gearbox_3d | tpms_gyroid_panel"),
+                    "assembly_id": st("optional AssemblyAsset or GeometryAsset name/id in the active project (empty string selects first assembly/geometry); converts parametric CAD bodies to a 3D multi-region SDF for continuous DFM/DfAM checks"),
                     "params": json!({"type": "object", "description": "optional parameter overrides for the chosen preset"}),
                     "dim": st("optional dimension hint: 2d | 3d"),
                     "bbox": json!({"type": "array", "description": "optional explicit evaluation bounding box [m]"}),
@@ -102,7 +107,7 @@ pub(super) fn defs() -> Vec<ToolDef> {
         t(
             "run_topopt_workflow",
             Runs,
-            "Run a bounded headless multi-physics topology optimization workflow: electric motor WLTC/Prius IPM rotor (cascaded DFM -> overspeed stress -> sliding-band torque/demag -> WLTC efficiency), 3D ribbed cast gearbox housing, 3D graded TPMS sandwich panel, Darcy-Brinkman fluid pipe bend or CHT cold plate, RF waveguide bandpass filter or mode converter, acoustic duct muffler, 2D stress-constrained AM structural bracket, compliant gripper mechanism, or 3D lights-out rebuild reliability benchmark. Returns compact JSON with baseline vs best objectives, Pareto front summary, binding constraints, stage cascade counts, rebuild reliability, and V&V disclaimer.",
+            "Run a bounded headless multi-physics topology optimization workflow: electric motor WLTC/Prius IPM rotor (cascaded DFM -> overspeed stress -> sliding-band torque/demag -> WLTC efficiency), 3D ribbed cast gearbox housing, 3D graded TPMS sandwich panel, Darcy-Brinkman fluid pipe bend or CHT cold plate, RF waveguide bandpass filter or mode converter, acoustic duct muffler, 2D stress-constrained AM structural bracket, compliant gripper mechanism, or 3D lights-out rebuild reliability benchmark. Optionally exports the winning candidate geometry directly to STEP, STL, OPC-ZIP 3MF, GLB, OBJ, DXF, or SVG when 'export_path' is provided. Returns compact JSON with baseline vs best objectives, Pareto front summary, binding constraints, stage cascade counts, rebuild reliability, optional export metadata, and V&V disclaimer.",
             obj(
                 json!({
                     "workflow": json!({
@@ -132,7 +137,13 @@ pub(super) fn defs() -> Vec<ToolDef> {
                     "search_method": st("orchestrator search strategy: auto | cascade_bo_ehvi | surrogate_nsga2 | cascade_cma_es | hybrid_bo_then_adjoint (default auto)"),
                     "run_uq": bo("run Tier-3 manufacturing tolerance UQ around the winning design for orchestrator workflows (default false)"),
                     "seed": int("deterministic PRNG / QMC seed (default 42)"),
-                    "mode": st("optional workflow sub-mode: mmv | bspline (for motor workflows) or gyroid | schwarz_p | diamond | lidinoid (for tpms_panel_3d)")
+                    "mode": st("optional workflow sub-mode: mmv | bspline (for motor workflows) or gyroid | schwarz_p | diamond | lidinoid (for tpms_panel_3d)"),
+                    "export_path": st("optional destination file path on disk to export the winning candidate geometry directly (parent directories are created if needed)"),
+                    "export_format": json!({
+                        "type": "string",
+                        "enum": ["step", "stl_binary", "3mf", "glb", "obj", "dxf", "svg"],
+                        "description": "optional output geometry format for 'export_path' (inferred from file extension when omitted)"
+                    })
                 }),
                 &["workflow"],
             ),
@@ -140,24 +151,27 @@ pub(super) fn defs() -> Vec<ToolDef> {
         t(
             "export_implicit_cad",
             Files,
-            "Extract smooth iso-contours (2D Marching Squares) or watertight manifold surfaces (3D Kuhn 6-tet Marching Tetrahedra) or VTU scalar grids from a 2D/3D implicit geometry or preset and write DXF, SVG, binary/ASCII STL, 3MF XML, or VTU to disk. Returns contour/triangle count, area/volume, watertightness check, and output path.",
+            "Extract smooth iso-contours (2D Marching Squares), watertight manifold surfaces (3D Kuhn 6-tet Marching Tetrahedra with optional Taubin surface fairing, or 2D-to-3D extruded prisms), SolidCraft B-Rep STEP solids, or VTU scalar grids from a 2D/3D implicit geometry, preset, or project CAD assembly ('assembly_id') and write DXF, SVG, binary/ASCII STL, valid OPC-ZIP 3MF, raw 3MF XML, OBJ, GLB, AP214/AP242 STEP, or VTU to disk. Returns contour/triangle count, area/volume, watertightness check, and output path.",
             obj(
                 json!({
                     "geometry": json!({"type": "object", "description": "raw Implicit2D / Implicit3D / MultiRegionImplicit2D / MultiRegionImplicit3D JSON spec (SI meters [m])"}),
                     "preset": st("named preset alternative to geometry: ipm_rotor_mmv | ipm_rotor_bspline | ribbed_gearbox_3d | tpms_gyroid_panel"),
+                    "assembly_id": st("optional AssemblyAsset or GeometryAsset name/id in the active project (empty string selects first assembly/geometry)"),
                     "params": json!({"type": "object", "description": "optional parameter overrides for the chosen preset"}),
                     "dim": st("optional dimension hint: 2d | 3d"),
                     "bbox": json!({"type": "array", "description": "optional explicit extraction bounding box [m]"}),
                     "blend_k": nu("smooth C2 boolean blend radius k [m] for multi-region stacks (default 0.0)"),
                     "format": json!({
                         "type": "string",
-                        "enum": ["dxf", "svg", "stl_binary", "stl_ascii", "3mf", "vtu"],
-                        "description": "output CAD / AM / field format (2D: dxf, svg, vtu; 3D: stl_binary, stl_ascii, 3mf, vtu)"
+                        "enum": ["dxf", "svg", "stl_binary", "stl_ascii", "3mf", "3mf_xml", "obj", "glb", "step", "vtu"],
+                        "description": "output CAD / AM / field format (2D profiles automatically extrude along +Z by extrude_thickness_mm when exporting to stl_binary, stl_ascii, 3mf, 3mf_xml, obj, glb, or step; '3mf' writes a valid OPC-ZIP .3mf archive)"
                     }),
                     "output_path": st("destination file path on disk (parent directories are created if needed)"),
-                    "resolution": int("grid cells per axis for extraction (default 96 in 2D, 28 in 3D)"),
+                    "resolution": int("grid cells per axis for extraction (default 96 in 2D [8..=384], default 48 in 3D [6..=160])"),
                     "project_iters": int("Newton iso-surface projection iterations (0..=6, default 2)"),
-                    "unit": st("coordinate unit for DXF or 3MF output: mm | m (default mm for 3mf, m for dxf)"),
+                    "extrude_thickness_mm": nu("extrusion thickness along +Z [mm] when exporting a 2D implicit profile to 3D mesh or B-Rep STEP (default 10.0 mm)"),
+                    "taubin_iters": int("crease-preserving Taubin surface fairing iterations for extracted 3D surfaces (0..=8, default 2)"),
+                    "unit": st("coordinate unit for DXF or 3MF output: mm | m (default mm for 3mf/3mf_xml, m for dxf)"),
                     "layer_name": st("layer, solid, object, or VTU scalar field name (default 'implicit_part')")
                 }),
                 &["format", "output_path"],
@@ -168,25 +182,34 @@ pub(super) fn defs() -> Vec<ToolDef> {
 
 /// Dispatches implicit geometry & topology optimization tools from [`super::tools::call_tool`].
 pub(super) fn call(
-    _acc: &dyn Access,
+    acc: &dyn Access,
     name: &str,
     a: &Json,
     cancel: &Arc<AtomicBool>,
 ) -> Option<Result<String, String>> {
-    call_standalone(name, a, cancel.as_ref())
+    call_with_access(Some(acc), name, a, cancel.as_ref())
 }
 
-/// Standalone dispatch usable from both `call_tool` and direct integration tests.
+/// Standalone dispatch usable from both `call_tool` and direct integration tests (no active project).
 pub fn call_standalone(
     name: &str,
     a: &Json,
     cancel: &AtomicBool,
 ) -> Option<Result<String, String>> {
+    call_with_access(None, name, a, cancel)
+}
+
+fn call_with_access(
+    acc: Option<&dyn Access>,
+    name: &str,
+    a: &Json,
+    cancel: &AtomicBool,
+) -> Option<Result<String, String>> {
     Some(match name {
-        "define_implicit_geometry" => tool_define_implicit_geometry(a),
-        "check_implicit_dfm" => tool_check_implicit_dfm(a),
+        "define_implicit_geometry" => tool_define_implicit_geometry(acc, a),
+        "check_implicit_dfm" => tool_check_implicit_dfm(acc, a),
         "run_topopt_workflow" => tool_run_topopt_workflow(a, cancel),
-        "export_implicit_cad" => tool_export_implicit_cad(a),
+        "export_implicit_cad" => tool_export_implicit_cad(acc, a),
         _ => return None,
     })
 }
@@ -215,6 +238,8 @@ enum ResolvedImplicit {
         multi: MultiRegionImplicit3D,
         bbox: [V3; 2],
         preset: Option<String>,
+        gearbox_params: Option<GearboxHousingParams>,
+        assembly_id: Option<String>,
     },
 }
 
@@ -862,6 +887,8 @@ fn build_preset(preset: &str, params: Option<&Json>) -> Result<ResolvedImplicit,
                 multi,
                 bbox,
                 preset: Some(key),
+                gearbox_params: Some(parsed),
+                assembly_id: None,
             })
         }
         "tpms_gyroid_panel" => {
@@ -912,7 +939,7 @@ fn build_preset(preset: &str, params: Option<&Json>) -> Result<ResolvedImplicit,
     }
 }
 
-fn resolve_implicit(a: &Json) -> Result<ResolvedImplicit, String> {
+fn resolve_implicit(acc: Option<&dyn Access>, a: &Json) -> Result<ResolvedImplicit, String> {
     let dim_hint = s_arg(a, "dim").map(|d| d.trim().to_ascii_lowercase());
     if let Some(ref d) = dim_hint
         && d != "2d"
@@ -921,7 +948,44 @@ fn resolve_implicit(a: &Json) -> Result<ResolvedImplicit, String> {
         return Err(format!("'dim' must be '2d' or '3d' (got '{d}')"));
     }
 
-    let mut resolved = if let Some(preset) = s_arg(a, "preset") {
+    let mut resolved = if let Some(asm_id) = s_arg(a, "assembly_id") {
+        let acc = acc.ok_or_else(|| {
+            "'assembly_id' requires an active project session (invoke through MCP/pyomp Session with an open model containing an AssemblyAsset or GeometryAsset)".to_string()
+        })?;
+        let sdf_res = u_arg(a, "resolution")?.unwrap_or(32).clamp(12, 64);
+        let slot: Arc<Mutex<Option<CadDomainSdf3D>>> = Arc::new(Mutex::new(None));
+        let slot_cl = Arc::clone(&slot);
+        let query = asm_id.to_string();
+        let grid_res = [sdf_res, sdf_res, sdf_res];
+        acc.edit(
+            "cad_assembly_to_multiregion_sdf_3d",
+            Box::new(move |c| {
+                let dom = cad_assembly_to_multiregion_sdf_3d(c.project, &query, grid_res)?;
+                *slot_cl.lock().unwrap_or_else(|e| e.into_inner()) = Some(dom);
+                Ok(Json::Null)
+            }),
+        )?;
+        let dom = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| "failed to extract CAD assembly SDF from project".to_string())?;
+        let label = if asm_id.trim().is_empty() {
+            dom.part_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "active_assembly".to_string())
+        } else {
+            asm_id.trim().to_string()
+        };
+        ResolvedImplicit::Multi3D {
+            multi: dom.sdf,
+            bbox: dom.bbox,
+            preset: None,
+            gearbox_params: None,
+            assembly_id: Some(label),
+        }
+    } else if let Some(preset) = s_arg(a, "preset") {
         build_preset(preset, arg(a, "params"))?
     } else if let Some(geom_val) = arg(a, "geometry") {
         let is_multi = geom_val.get("regions").is_some();
@@ -946,6 +1010,8 @@ fn resolve_implicit(a: &Json) -> Result<ResolvedImplicit, String> {
                     multi,
                     bbox: pad_bbox_3d(raw, 0.06, 0.004),
                     preset: None,
+                    gearbox_params: None,
+                    assembly_id: None,
                 }
             }
             (Some("2d"), false) => {
@@ -987,6 +1053,8 @@ fn resolve_implicit(a: &Json) -> Result<ResolvedImplicit, String> {
                         multi,
                         bbox: pad_bbox_3d(raw, 0.06, 0.004),
                         preset: None,
+                        gearbox_params: None,
+                        assembly_id: None,
                     }
                 } else {
                     let e2 = serde_json::from_value::<MultiRegionImplicit2D>(geom_val.clone())
@@ -1037,7 +1105,7 @@ fn resolve_implicit(a: &Json) -> Result<ResolvedImplicit, String> {
         }
     } else {
         return Err(
-            "provide either 'geometry' (Implicit2D/3D or MultiRegionImplicit2D/3D JSON) or 'preset' ('ipm_rotor_mmv' | 'ipm_rotor_bspline' | 'ribbed_gearbox_3d' | 'tpms_gyroid_panel')"
+            "provide 'geometry' (Implicit2D/3D or MultiRegionImplicit2D/3D JSON), 'preset' ('ipm_rotor_mmv' | 'ipm_rotor_bspline' | 'ribbed_gearbox_3d' | 'tpms_gyroid_panel'), or 'assembly_id' (active project CAD assembly or geometry asset)"
                 .into(),
         );
     };
@@ -1149,9 +1217,9 @@ fn role_label(role: &DomainRole) -> String {
 // Tool 1: define_implicit_geometry
 // =================================================================================================
 
-fn tool_define_implicit_geometry(a: &Json) -> Result<String, String> {
+fn tool_define_implicit_geometry(acc: Option<&dyn Access>, a: &Json) -> Result<String, String> {
     let t0 = Instant::now();
-    let resolved = resolve_implicit(a)?;
+    let resolved = resolve_implicit(acc, a)?;
     let blend_k = f_arg(a, "blend_k")?.unwrap_or(0.0).max(0.0);
     let include_geom = b_arg(a, "include_geometry")?.unwrap_or(true);
 
@@ -1268,6 +1336,8 @@ fn tool_define_implicit_geometry(a: &Json) -> Result<String, String> {
             multi,
             bbox,
             preset,
+            assembly_id,
+            ..
         } => {
             let res = u_arg(a, "resolution")?.unwrap_or(24).clamp(8, 64);
             let eff = multi
@@ -1310,6 +1380,9 @@ fn tool_define_implicit_geometry(a: &Json) -> Result<String, String> {
                 "regions": regions,
                 "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3)
             });
+            if let Some(aid) = assembly_id {
+                obj["assembly_id"] = Json::String(aid);
+            }
             if let Some(g) = geom_field {
                 obj["geometry"] = g;
             }
@@ -1439,15 +1512,15 @@ fn dfm_report_to_json(
     Ok(val)
 }
 
-fn tool_check_implicit_dfm(a: &Json) -> Result<String, String> {
+fn tool_check_implicit_dfm(acc: Option<&dyn Access>, a: &Json) -> Result<String, String> {
     let t0 = Instant::now();
-    let resolved = resolve_implicit(a)?;
+    let resolved = resolve_implicit(acc, a)?;
     let blend_k = f_arg(a, "blend_k")?.unwrap_or(0.0).max(0.0);
 
-    let (report, dim, bbox_json) = match resolved {
+    let (report, dim, bbox_json, assembly_id) = match resolved {
         ResolvedImplicit::Single2D { sdf, bbox, .. } => {
             let spec = build_dfm_spec(a, false)?;
-            (evaluate_dfm_2d(&sdf, bbox, &spec), "2d", json!(bbox))
+            (evaluate_dfm_2d(&sdf, bbox, &spec), "2d", json!(bbox), None)
         }
         ResolvedImplicit::Multi2D { multi, bbox, .. } => {
             let spec = build_dfm_spec(a, false)?;
@@ -1455,23 +1528,33 @@ fn tool_check_implicit_dfm(a: &Json) -> Result<String, String> {
                 evaluate_dfm_multi_2d(&multi, bbox, &spec, blend_k),
                 "2d",
                 json!(bbox),
+                None,
             )
         }
         ResolvedImplicit::Single3D { sdf, bbox, .. } => {
             let spec = build_dfm_spec(a, true)?;
-            (evaluate_dfm_3d(&sdf, bbox, &spec), "3d", json!(bbox))
+            (evaluate_dfm_3d(&sdf, bbox, &spec), "3d", json!(bbox), None)
         }
-        ResolvedImplicit::Multi3D { multi, bbox, .. } => {
+        ResolvedImplicit::Multi3D {
+            multi,
+            bbox,
+            assembly_id,
+            ..
+        } => {
             let spec = build_dfm_spec(a, true)?;
             (
                 evaluate_dfm_multi_3d(&multi, bbox, &spec, blend_k),
                 "3d",
                 json!(bbox),
+                assembly_id,
             )
         }
     };
 
-    let out = dfm_report_to_json(&report, dim, bbox_json, t0.elapsed().as_secs_f64() * 1e3)?;
+    let mut out = dfm_report_to_json(&report, dim, bbox_json, t0.elapsed().as_secs_f64() * 1e3)?;
+    if let Some(aid) = assembly_id {
+        out["assembly_id"] = Json::String(aid);
+    }
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
@@ -1648,10 +1731,67 @@ fn fast_motor_harness_opts() -> MotorHarnessOptions {
     }
 }
 
+fn select_best_candidate(res: &TopOptStudyResult) -> Option<&crate::topopt::TopOptCandidate> {
+    res.best_feasible_index
+        .and_then(|idx| res.candidates.get(idx))
+        .or_else(|| {
+            res.candidates
+                .iter()
+                .min_by(|a, b| a.max_violation.total_cmp(&b.max_violation))
+        })
+}
+
+fn parse_workflow_export(a: &Json) -> Result<Option<(PathBuf, String)>, String> {
+    let path_opt = s_arg(a, "export_path").map(str::trim);
+    let fmt_opt = s_arg(a, "export_format").map(|s| s.trim().to_ascii_lowercase());
+    let Some(raw_path) = path_opt else {
+        if fmt_opt.is_some() {
+            return Err("'export_path' is required when 'export_format' is provided".into());
+        }
+        return Ok(None);
+    };
+    if raw_path.is_empty() {
+        return Err("'export_path' must not be empty".into());
+    }
+    let path = PathBuf::from(raw_path);
+    let fmt = match fmt_opt {
+        Some(f) if !f.is_empty() => f,
+        _ => match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("step") | Some("stp") => "step".to_string(),
+            Some("stl") => "stl_binary".to_string(),
+            Some("3mf") => "3mf".to_string(),
+            Some("glb") => "glb".to_string(),
+            Some("obj") => "obj".to_string(),
+            Some("dxf") => "dxf".to_string(),
+            Some("svg") => "svg".to_string(),
+            _ => {
+                return Err(
+                    "could not infer 'export_format' from 'export_path' extension; pass 'export_format' (step | stl_binary | 3mf | glb | obj | dxf | svg)"
+                        .into(),
+                );
+            }
+        },
+    };
+    match fmt.as_str() {
+        "step" | "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "glb" | "obj" | "dxf" | "svg" => {
+            Ok(Some((path, fmt)))
+        }
+        other => Err(format!(
+            "unsupported export_format '{other}' (expected step | stl_binary | 3mf | glb | obj | dxf | svg)"
+        )),
+    }
+}
+
 fn run_motor_workflow(
     workflow: &str,
     mut spec: MotorTopOptSpec,
     a: &Json,
+    export_req: Option<(&Path, &str)>,
     cancel: &AtomicBool,
 ) -> Result<Json, String> {
     if let Some(sa) = f_arg(a, "sigma_allow_mpa")? {
@@ -1686,6 +1826,7 @@ fn run_motor_workflow(
         }
     }
     spec.wltc_rop_k = 12;
+    let stack_length_m = spec.stack_length_m;
 
     let harness = CachedStatorMotorHarness::new(spec, fast_motor_harness_opts())?;
     let max_evals = u_arg(a, "max_evals")?.unwrap_or(10).clamp(2, 120);
@@ -1705,14 +1846,33 @@ fn run_motor_workflow(
         run_tolerance_uq: run_uq,
         uq_samples: 12,
         uq_rel_sigma: 0.02,
-        store_snapshots: false,
+        store_snapshots: export_req.is_some(),
     };
     let stages = harness.stages();
     let res = run_topopt_study(&harness, &cfg, cancel, None)?;
-    Ok(summarize_study_result(workflow, &stages, &res))
+    let mut out = summarize_study_result(workflow, &stages, &res);
+    if let Some((path, fmt)) = export_req {
+        let best = select_best_candidate(&res)
+            .ok_or_else(|| "motor workflow produced no candidate to export".to_string())?;
+        let mut snap = best.snapshot.clone().unwrap_or_default();
+        harness.render_full_motor_snapshot_and_3d(&best.theta, &mut snap);
+        out["exported"] = export_snapshot_geometry(
+            &snap,
+            path,
+            fmt,
+            workflow,
+            stack_length_m,
+            Some("rotor_iron"),
+        )?;
+    }
+    Ok(out)
 }
 
-fn run_gearbox_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
+fn run_gearbox_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
     let mut prob = GearboxHousingTopOpt::default();
     prob.mesh_size_m = 0.024;
     prob.mesh_min_size_m = 0.018;
@@ -1743,14 +1903,38 @@ fn run_gearbox_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
         run_tolerance_uq: run_uq,
         uq_samples: 10,
         uq_rel_sigma: 0.02,
-        store_snapshots: false,
+        store_snapshots: export_req.is_some(),
     };
     let stages = prob.stages();
     let res = run_topopt_study(&prob, &cfg, cancel, None)?;
-    Ok(summarize_study_result("gearbox_housing_3d", &stages, &res))
+    let mut out = summarize_study_result("gearbox_housing_3d", &stages, &res);
+    if let Some((path, fmt)) = export_req {
+        let best = select_best_candidate(&res)
+            .ok_or_else(|| "gearbox_housing_3d produced no candidate to export".to_string())?;
+        out["exported"] = if fmt == "step" {
+            let params = prob.params_from_theta(&best.theta)?;
+            export_gearbox_step(&params, path, "gearbox_housing_3d")?
+        } else if matches!(fmt, "dxf" | "svg") {
+            let snap = best.snapshot.as_ref().ok_or_else(|| {
+                "gearbox_housing_3d winning candidate has no 2D cross-section snapshot".to_string()
+            })?;
+            export_snapshot_geometry(snap, path, fmt, "gearbox_housing_3d", 0.01, None)?
+        } else {
+            let mut snap = best.snapshot.clone().unwrap_or_default();
+            if let Some((preview, _summary)) = prob.eval_winner_high_res_preview(&best.theta) {
+                snap.mesh_3d = Some(preview);
+            }
+            export_snapshot_geometry(&snap, path, fmt, "gearbox_housing_3d", 0.01, None)?
+        };
+    }
+    Ok(out)
 }
 
-fn run_tpms_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
+fn run_tpms_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
     let mut prob = GradedTpmsPanelTopOpt::default();
     prob.mesh_size_m = 0.0055;
     prob.mesh_min_size_m = 0.0045;
@@ -1783,14 +1967,42 @@ fn run_tpms_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
         run_tolerance_uq: run_uq,
         uq_samples: 10,
         uq_rel_sigma: 0.02,
-        store_snapshots: false,
+        store_snapshots: export_req.is_some(),
     };
     let stages = prob.stages();
     let res = run_topopt_study(&prob, &cfg, cancel, None)?;
-    Ok(summarize_study_result("tpms_panel_3d", &stages, &res))
+    let mut out = summarize_study_result("tpms_panel_3d", &stages, &res);
+    if let Some((path, fmt)) = export_req {
+        let best = select_best_candidate(&res)
+            .ok_or_else(|| "tpms_panel_3d produced no candidate to export".to_string())?;
+        if fmt == "step" {
+            return Err(
+                "3D graded TPMS cellular lattice cannot be represented as an extruded 2D STEP solid; export as 'stl_binary', '3mf', 'glb', or 'obj' (or 'dxf'/'svg' for the mid-plane slice)"
+                    .into(),
+            );
+        }
+        out["exported"] = if matches!(fmt, "dxf" | "svg") {
+            let snap = best.snapshot.as_ref().ok_or_else(|| {
+                "tpms_panel_3d winning candidate has no 2D mid-plane snapshot".to_string()
+            })?;
+            export_snapshot_geometry(snap, path, fmt, "tpms_panel_3d", 0.01, None)?
+        } else {
+            let mut snap = best.snapshot.clone().unwrap_or_default();
+            if let Some((preview, _summary)) = prob.eval_winner_high_res_preview(&best.theta) {
+                snap.mesh_3d = Some(preview);
+            }
+            export_snapshot_geometry(&snap, path, fmt, "tpms_panel_3d", 0.01, None)?
+        };
+    }
+    Ok(out)
 }
 
-fn run_fluid_workflow(workflow: &str, is_cht: bool, a: &Json) -> Result<Json, String> {
+fn run_fluid_workflow(
+    workflow: &str,
+    is_cht: bool,
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+) -> Result<Json, String> {
     let t0 = Instant::now();
     let vf = f_arg(a, "vol_frac")?.unwrap_or(if is_cht { 0.40 } else { 0.35 });
     if !(0.05..=0.95).contains(&vf) {
@@ -1814,7 +2026,7 @@ fn run_fluid_workflow(workflow: &str, is_cht: bool, a: &Json) -> Result<Json, St
     let res = solve_fluid_cht_topopt(&prob)?;
     let vf_viol = res.final_vol_frac - vf;
 
-    Ok(json!({
+    let mut out = json!({
         "workflow": workflow,
         "status": if vf_viol <= 1e-3 { "meets_criterion" } else { "outside_criterion" },
         "grid": [prob.nx, prob.ny],
@@ -1861,10 +2073,31 @@ fn run_fluid_workflow(workflow: &str, is_cht: bool, a: &Json) -> Result<Json, St
             "rate": 1.0
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let bbox = ([0.0, 0.0], [prob.lx_m, prob.ly_m]);
+        let contours =
+            extract_density_contours_2d(bbox, prob.nx, prob.ny, &res.rho_phys, 0.5, "fluid_channel");
+        let thickness = if is_cht { 0.005 } else { 0.02 };
+        let snap = TopologySnapshot {
+            bbox_2d: bbox,
+            grid_nx: prob.nx,
+            grid_ny: prob.ny,
+            contours,
+            extrusion_thickness_m: Some(thickness),
+            ..Default::default()
+        };
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, workflow, thickness, None)?;
+    }
+    Ok(out)
 }
 
-fn run_rf_workflow(workflow: &str, is_mode_conv: bool, a: &Json) -> Result<Json, String> {
+fn run_rf_workflow(
+    workflow: &str,
+    is_mode_conv: bool,
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+) -> Result<Json, String> {
     let t0 = Instant::now();
     let max_iter = u_arg(a, "max_iter")?
         .or(u_arg(a, "max_evals")?)
@@ -1925,7 +2158,7 @@ fn run_rf_workflow(workflow: &str, is_mode_conv: bool, a: &Json) -> Result<Json,
         .unwrap_or_default();
 
     let improved = res.objective <= base_ev.objective;
-    Ok(json!({
+    let mut out = json!({
         "workflow": workflow,
         "status": if improved { "meets_criterion" } else { "outside_criterion" },
         "iterations": res.iterations,
@@ -1955,10 +2188,60 @@ fn run_rf_workflow(workflow: &str, is_mode_conv: bool, a: &Json) -> Result<Json,
             "rate": 1.0
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let nx_p = prob.nx_phys;
+        let ny_p = prob.ny_phys;
+        let dy = prob.width / ny_p as f64;
+        let mut eps_col = vec![prob.eps_void; nx_p * ny_p];
+        for ix in 0..nx_p {
+            let xc = (ix as f64 + 0.5) * dx;
+            for iy in 0..ny_p {
+                let yc = (iy as f64 + 0.5) * dy;
+                for reg in &prob.fixed_regions {
+                    if xc >= reg.x_min && xc <= reg.x_max && yc >= reg.y_min && yc <= reg.y_max {
+                        eps_col[ix * ny_p + iy] = reg.eps_r;
+                    }
+                }
+            }
+        }
+        for (&(ix_tot, iy_tot), &rho) in res.design_elem_indices.iter().zip(&res.physical_rho) {
+            if ix_tot >= prob.pml_x_cells && iy_tot >= prob.pml_y_cells {
+                let ix = ix_tot - prob.pml_x_cells;
+                let iy = iy_tot - prob.pml_y_cells;
+                if ix < nx_p && iy < ny_p {
+                    eps_col[ix * ny_p + iy] =
+                        prob.eps_void + rho * (prob.eps_solid - prob.eps_void);
+                }
+            }
+        }
+        let bbox = ([0.0, 0.0], [prob.length, prob.width]);
+        let iso_eps = 0.5 * (prob.eps_void + prob.eps_solid);
+        let contours = extract_density_contours_2d(
+            bbox,
+            nx_p,
+            ny_p,
+            &eps_col,
+            iso_eps,
+            "dielectric_structure",
+        );
+        let snap = TopologySnapshot {
+            bbox_2d: bbox,
+            grid_nx: nx_p,
+            grid_ny: ny_p,
+            contours,
+            extrusion_thickness_m: Some(0.01016),
+            ..Default::default()
+        };
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, workflow, 0.01016, None)?;
+    }
+    Ok(out)
 }
 
-fn run_acoustic_workflow(a: &Json) -> Result<Json, String> {
+fn run_acoustic_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+) -> Result<Json, String> {
     let t0 = Instant::now();
     let vf = f_arg(a, "vol_frac")?.unwrap_or(0.40);
     if !(0.05..=0.95).contains(&vf) {
@@ -1992,7 +2275,7 @@ fn run_acoustic_workflow(a: &Json) -> Result<Json, String> {
     };
 
     let vf_viol = res.volume_fraction - vf;
-    Ok(json!({
+    let mut out = json!({
         "workflow": "acoustic_muffler",
         "status": if vf_viol <= 1e-3 && res.objective <= base_ev.objective { "meets_criterion" } else { "outside_criterion" },
         "iterations": res.iterations,
@@ -2029,7 +2312,34 @@ fn run_acoustic_workflow(a: &Json) -> Result<Json, String> {
             "rate": 1.0
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let nx = prob.nx_phys;
+        let ny = prob.ny_phys;
+        let mut rho_col = vec![0.0_f64; nx * ny];
+        for (&(ix_tot, iy_tot), &rho) in res.design_elem_indices.iter().zip(&res.physical_rho) {
+            if ix_tot >= prob.pml_cells {
+                let ix = ix_tot - prob.pml_cells;
+                if ix < nx && iy_tot < ny {
+                    rho_col[ix * ny + iy_tot] = rho;
+                }
+            }
+        }
+        let bbox = ([0.0, 0.0], [prob.length, prob.height]);
+        let contours =
+            extract_density_contours_2d(bbox, nx, ny, &rho_col, 0.5, "acoustic_obstacle");
+        let snap = TopologySnapshot {
+            bbox_2d: bbox,
+            grid_nx: nx,
+            grid_ny: ny,
+            contours,
+            extrusion_thickness_m: Some(0.05),
+            ..Default::default()
+        };
+        out["exported"] =
+            export_snapshot_geometry(&snap, path, fmt, "acoustic_muffler", 0.05, None)?;
+    }
+    Ok(out)
 }
 
 /// Builds a structured `(nx, ny)` rectangle of `2 * nx * ny` `Tri3` elements in `[0, lx] x [0, ly]`.
@@ -2082,7 +2392,11 @@ fn contract_tris_to_cells(tris: &[f64]) -> Vec<f64> {
     (0..nc).map(|c| tris[2 * c] + tris[2 * c + 1]).collect()
 }
 
-fn run_structural_stress_am_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
+fn run_structural_stress_am_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
     let t0 = Instant::now();
     let vf_lim = f_arg(a, "vol_frac")?.unwrap_or(0.45);
     if !(0.10..=0.90).contains(&vf_lim) {
@@ -2177,6 +2491,7 @@ fn run_structural_stress_am_workflow(a: &Json, cancel: &AtomicBool) -> Result<Js
     let mut best_max_vm_mpa = base_stress.max_stress_pa * 1e-6;
     let mut best_ks_vm_mpa = base_stress.aggregated_stress_pa * 1e-6;
     let mut best_vf = xi0.iter().sum::<f64>() / n_cells as f64;
+    let mut best_xi = xi0.clone();
     let mut iters_done = 0usize;
 
     for it in 0..max_iter {
@@ -2232,6 +2547,7 @@ fn run_structural_stress_am_workflow(a: &Json, cancel: &AtomicBool) -> Result<Js
         best_max_vm_mpa = stress_res.max_stress_pa * 1e-6;
         best_ks_vm_mpa = stress_res.aggregated_stress_pa * 1e-6;
         best_vf = vf;
+        best_xi = xi;
 
         let pullback = |df_dxi: &[f64]| -> Vec<f64> {
             let df_dbar = am_filter.backward(&x_bar, df_dxi);
@@ -2273,7 +2589,7 @@ fn run_structural_stress_am_workflow(a: &Json, cancel: &AtomicBool) -> Result<Js
     let stress_viol_mpa = best_ks_vm_mpa - sigma_allow_mpa;
     let meets = vf_viol <= 5e-3 && stress_viol_mpa <= 1.0;
 
-    Ok(json!({
+    let mut out = json!({
         "workflow": "structural_stress_am",
         "status": if meets { "meets_criterion" } else { "outside_criterion" },
         "grid": [nx, ny],
@@ -2324,10 +2640,29 @@ fn run_structural_stress_am_workflow(a: &Json, cancel: &AtomicBool) -> Result<Js
             "rate": 1.0
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let bbox = ([0.0, 0.0], [lx, ly]);
+        let contours = extract_density_contours_2d(bbox, nx, ny, &best_xi, 0.5, "bracket_solid");
+        let snap = TopologySnapshot {
+            bbox_2d: bbox,
+            grid_nx: nx,
+            grid_ny: ny,
+            contours,
+            extrusion_thickness_m: Some(0.01),
+            ..Default::default()
+        };
+        out["exported"] =
+            export_snapshot_geometry(&snap, path, fmt, "structural_stress_am", 0.01, None)?;
+    }
+    Ok(out)
 }
 
-fn run_compliant_gripper_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json, String> {
+fn run_compliant_gripper_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
     let t0 = Instant::now();
     let vf_lim = f_arg(a, "vol_frac")?.unwrap_or(0.30);
     if !(0.10..=0.80).contains(&vf_lim) {
@@ -2435,6 +2770,7 @@ fn run_compliant_gripper_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json,
     let mut best_u_out = -base_obj;
     let mut best_cin = base_cin;
     let mut best_vf = vf_lim;
+    let mut best_xf = x0_f;
     let mut iters_done = 0usize;
 
     for it in 0..max_iter {
@@ -2448,6 +2784,7 @@ fn run_compliant_gripper_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json,
         best_u_out = -obj;
         best_cin = cin;
         best_vf = vf;
+        best_xf = x_f;
 
         let df_dx = cone.backward(&df_dxf.iter().map(|&g| g / scale).collect::<Vec<_>>());
         let dvf_dx = cone.backward(&vec![1.0 / n_cells as f64; n_cells]);
@@ -2457,7 +2794,7 @@ fn run_compliant_gripper_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json,
     let vf_viol = best_vf - vf_lim;
     let improved = best_u_out > -base_obj;
 
-    Ok(json!({
+    let mut out = json!({
         "workflow": "compliant_gripper",
         "status": if vf_viol <= 5e-3 && improved { "meets_criterion" } else { "outside_criterion" },
         "grid": [nx, ny],
@@ -2495,10 +2832,29 @@ fn run_compliant_gripper_workflow(a: &Json, cancel: &AtomicBool) -> Result<Json,
             "rate": 1.0
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let bbox = ([0.0, 0.0], [lx, ly]);
+        let contours =
+            extract_density_contours_2d(bbox, nx, ny, &best_xf, 0.5, "compliant_gripper");
+        let snap = TopologySnapshot {
+            bbox_2d: bbox,
+            grid_nx: nx,
+            grid_ny: ny,
+            contours,
+            extrusion_thickness_m: Some(0.005),
+            ..Default::default()
+        };
+        out["exported"] =
+            export_snapshot_geometry(&snap, path, fmt, "compliant_gripper", 0.005, None)?;
+    }
+    Ok(out)
 }
 
-fn run_rebuild_bench_workflow(a: &Json) -> Result<Json, String> {
+fn run_rebuild_bench_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+) -> Result<Json, String> {
     let n = u_arg(a, "max_evals")?
         .or(u_arg(a, "max_iter")?)
         .unwrap_or(10)
@@ -2507,7 +2863,7 @@ fn run_rebuild_bench_workflow(a: &Json) -> Result<Json, String> {
     let all_ok = rep.exact_builds == rep.n_samples
         && rep.watertight_surfaces == rep.n_samples
         && rep.zero_inverted_tet_meshes == rep.n_samples;
-    Ok(json!({
+    let mut out = json!({
         "workflow": "lights_out_rebuild_bench",
         "status": if all_ok { "meets_criterion" } else { "outside_criterion" },
         "elapsed_ms": round2(rep.total_elapsed_ms),
@@ -2552,7 +2908,51 @@ fn run_rebuild_bench_workflow(a: &Json) -> Result<Json, String> {
             "rate": rep.exact_builds as f64 / rep.n_samples.max(1) as f64
         },
         "disclaimer": crate::attest::DISCLAIMER
-    }))
+    });
+    if let Some((path, fmt)) = export_req {
+        let params = GearboxHousingParams::default();
+        out["exported"] = if fmt == "step" {
+            export_gearbox_step(&params, path, "lights_out_gearbox")?
+        } else if matches!(fmt, "dxf" | "svg") {
+            return Err(
+                "lights_out_rebuild_bench is a 3D gearbox housing benchmark; export as 'step', 'stl_binary', '3mf', 'glb', or 'obj'"
+                    .into(),
+            );
+        } else {
+            let multi = ribbed_gearbox_housing_3d(&params);
+            let eff = multi
+                .to_effective_implicit(0.0)
+                .ok_or("ribbed_gearbox_housing_3d produced an empty implicit stack")?;
+            let raw_bb = multi
+                .bbox()
+                .unwrap_or([[-0.18, -0.15, -0.12], [0.18, 0.15, 0.12]]);
+            let bbox = pad_bbox_3d(raw_bb, 0.06, 0.008);
+            let mut mesh = extract_surface_3d(&eff, bbox, 48, 40, 36, 0.0, 2);
+            fair_surface_taubin(&mut mesh, 2, 0.28, -0.29, 0.70);
+            let bytes = encode_surface_mesh_3d(
+                &mesh,
+                fmt,
+                "lights_out_gearbox",
+                None,
+                [182, 192, 204, 255],
+                None,
+            )?;
+            write_bytes_creating_parents(path, &bytes)?;
+            let vol_m3 = mesh.volume();
+            json!({
+                "format": fmt,
+                "output_path": path.display().to_string(),
+                "bytes_written": bytes.len(),
+                "vertex_count": mesh.verts.len(),
+                "triangle_count": mesh.tris.len(),
+                "volume_m3": vol_m3,
+                "volume_cm3": vol_m3 * 1e6,
+                "surface_area_m2": mesh.surface_area(),
+                "watertight_manifold": mesh.is_watertight_manifold()
+            })
+        };
+    }
+    Ok(out)
 }
 
 fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, String> {
@@ -2560,23 +2960,36 @@ fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, Str
         .ok_or("'workflow' is required")?
         .trim()
         .to_ascii_lowercase();
+    let export_parsed = parse_workflow_export(a)?;
+    let export_req = export_parsed
+        .as_ref()
+        .map(|(p, f)| (p.as_path(), f.as_str()));
+
     let res = match wf.as_str() {
-        "ipm_motor_wltc" => {
-            run_motor_workflow("ipm_motor_wltc", MotorTopOptSpec::ev_150kw_hairpin_ipm(), a, cancel)?
-        }
-        "ipm_motor_prius" => {
-            run_motor_workflow("ipm_motor_prius", MotorTopOptSpec::prius_2010_ipm(), a, cancel)?
-        }
-        "gearbox_housing_3d" => run_gearbox_workflow(a, cancel)?,
-        "tpms_panel_3d" => run_tpms_workflow(a, cancel)?,
-        "fluid_pipe_bend" => run_fluid_workflow("fluid_pipe_bend", false, a)?,
-        "fluid_cold_plate_cht" => run_fluid_workflow("fluid_cold_plate_cht", true, a)?,
-        "rf_bandpass_filter" => run_rf_workflow("rf_bandpass_filter", false, a)?,
-        "rf_mode_converter" => run_rf_workflow("rf_mode_converter", true, a)?,
-        "acoustic_muffler" => run_acoustic_workflow(a)?,
-        "structural_stress_am" => run_structural_stress_am_workflow(a, cancel)?,
-        "compliant_gripper" => run_compliant_gripper_workflow(a, cancel)?,
-        "lights_out_rebuild_bench" => run_rebuild_bench_workflow(a)?,
+        "ipm_motor_wltc" => run_motor_workflow(
+            "ipm_motor_wltc",
+            MotorTopOptSpec::ev_150kw_hairpin_ipm(),
+            a,
+            export_req,
+            cancel,
+        )?,
+        "ipm_motor_prius" => run_motor_workflow(
+            "ipm_motor_prius",
+            MotorTopOptSpec::prius_2010_ipm(),
+            a,
+            export_req,
+            cancel,
+        )?,
+        "gearbox_housing_3d" => run_gearbox_workflow(a, export_req, cancel)?,
+        "tpms_panel_3d" => run_tpms_workflow(a, export_req, cancel)?,
+        "fluid_pipe_bend" => run_fluid_workflow("fluid_pipe_bend", false, a, export_req)?,
+        "fluid_cold_plate_cht" => run_fluid_workflow("fluid_cold_plate_cht", true, a, export_req)?,
+        "rf_bandpass_filter" => run_rf_workflow("rf_bandpass_filter", false, a, export_req)?,
+        "rf_mode_converter" => run_rf_workflow("rf_mode_converter", true, a, export_req)?,
+        "acoustic_muffler" => run_acoustic_workflow(a, export_req)?,
+        "structural_stress_am" => run_structural_stress_am_workflow(a, export_req, cancel)?,
+        "compliant_gripper" => run_compliant_gripper_workflow(a, export_req, cancel)?,
+        "lights_out_rebuild_bench" => run_rebuild_bench_workflow(a, export_req)?,
         other => {
             return Err(format!(
                 "unknown workflow '{other}'; valid workflows: ipm_motor_wltc, ipm_motor_prius, gearbox_housing_3d, tpms_panel_3d, fluid_pipe_bend, fluid_cold_plate_cht, rf_bandpass_filter, rf_mode_converter, acoustic_muffler, structural_stress_am, compliant_gripper, lights_out_rebuild_bench"
@@ -2587,10 +3000,10 @@ fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, Str
 }
 
 // =================================================================================================
-// Tool 4: export_implicit_cad
+// Tool 4: export_implicit_cad & Shared CAD / AM Export Helpers
 // =================================================================================================
 
-fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn ensure_parent_dirs(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2601,15 +3014,212 @@ fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), String>
             )
         })?;
     }
+    Ok(())
+}
+
+fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dirs(path)?;
     std::fs::write(path, bytes)
         .map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
-fn tool_export_implicit_cad(a: &Json) -> Result<String, String> {
+fn encode_surface_mesh_3d(
+    mesh: &SurfaceMesh3D,
+    fmt: &str,
+    name: &str,
+    unit_str: Option<&str>,
+    color: [u8; 4],
+    vertex_scalars: Option<&[f32]>,
+) -> Result<Vec<u8>, String> {
+    let unit = match unit_str {
+        Some("m") | Some("meter") => ThreeMfUnit::Meter,
+        _ => ThreeMfUnit::Millimeter,
+    };
+    match fmt {
+        "stl_binary" => Ok(export_stl_binary_3d(mesh, name)),
+        "stl_ascii" => Ok(export_stl_ascii_3d(mesh, name).into_bytes()),
+        "3mf" => Ok(export_3mf_zip_bytes(mesh, unit, name)),
+        "3mf_xml" => Ok(export_3mf_model_xml(mesh, name, unit).into_bytes()),
+        "obj" => Ok(export_obj_3d(mesh, name).into_bytes()),
+        "glb" => Ok(export_glb_3d(mesh, color, vertex_scalars, name)),
+        other => Err(format!(
+            "unsupported 3D surface mesh format '{other}' (expected stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb)"
+        )),
+    }
+}
+
+fn export_gearbox_step(
+    params: &GearboxHousingParams,
+    out_path: &Path,
+    name: &str,
+) -> Result<Json, String> {
+    ensure_parent_dirs(out_path)?;
+    let mut host = gearbox_params_to_solidcraft_host(params, name)?;
+    let path_str = out_path.to_string_lossy().to_string();
+    host.export_step(&path_str)?;
+    let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let bodies = host.bodies_si();
+    let volume_m3: f64 = bodies.iter().map(|b| b.volume_m3.abs()).sum();
+    Ok(json!({
+        "format": "step",
+        "representation": "solidcraft_brep",
+        "output_path": path_str,
+        "bytes_written": bytes_written,
+        "body_count": bodies.len(),
+        "volume_m3": volume_m3,
+        "volume_cm3": volume_m3 * 1e6
+    }))
+}
+
+fn export_snapshot_geometry(
+    snap: &TopologySnapshot,
+    out_path: &Path,
+    fmt: &str,
+    part_name: &str,
+    fallback_thickness_m: f64,
+    prefer_region: Option<&str>,
+) -> Result<Json, String> {
+    match fmt {
+        "dxf" | "svg" => {
+            if snap.contours.is_empty() {
+                return Err(format!(
+                    "winning candidate for '{part_name}' contains no 2D contours for '{fmt}' export"
+                ));
+            }
+            let all_contours: Vec<Contour2D> = snap
+                .contours
+                .iter()
+                .map(|c| Contour2D {
+                    points: c.pts.clone(),
+                    closed: c.closed,
+                })
+                .collect();
+            let closed_count = all_contours.iter().filter(|c| c.closed).count();
+            let text = if fmt == "dxf" {
+                let mut grouped: Vec<(String, Vec<Contour2D>)> = Vec::new();
+                for c in &snap.contours {
+                    let layer = if c.region.trim().is_empty() {
+                        part_name.to_string()
+                    } else {
+                        c.region.clone()
+                    };
+                    let c2 = Contour2D {
+                        points: c.pts.clone(),
+                        closed: c.closed,
+                    };
+                    if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| n == &layer) {
+                        list.push(c2);
+                    } else {
+                        grouped.push((layer, vec![c2]));
+                    }
+                }
+                if grouped.len() > 1 {
+                    let refs: Vec<(&str, &[Contour2D])> = grouped
+                        .iter()
+                        .map(|(n, cs)| (n.as_str(), cs.as_slice()))
+                        .collect();
+                    export_dxf_multi_2d(&refs, 1.0, 6)
+                } else {
+                    export_dxf_2d(&all_contours, part_name)
+                }
+            } else {
+                export_svg_2d(&all_contours, 800.0, 1.5)
+            };
+            write_bytes_creating_parents(out_path, text.as_bytes())?;
+            Ok(json!({
+                "format": fmt,
+                "output_path": out_path.display().to_string(),
+                "bytes_written": text.len(),
+                "contour_count": all_contours.len(),
+                "closed_contours": closed_count
+            }))
+        }
+        "step" => {
+            let mut closed_contours: Vec<Contour2D> = Vec::new();
+            if let Some(pref) = prefer_region {
+                closed_contours = snap
+                    .contours
+                    .iter()
+                    .filter(|c| c.closed && c.pts.len() >= 3 && c.region == pref)
+                    .map(|c| Contour2D {
+                        points: c.pts.clone(),
+                        closed: true,
+                    })
+                    .collect();
+            }
+            if closed_contours.is_empty() {
+                closed_contours = snap
+                    .contours
+                    .iter()
+                    .filter(|c| c.closed && c.pts.len() >= 3)
+                    .map(|c| Contour2D {
+                        points: c.pts.clone(),
+                        closed: true,
+                    })
+                    .collect();
+            }
+            if closed_contours.is_empty() {
+                return Err(format!(
+                    "winning candidate for '{part_name}' has no closed 2D contours for SolidCraft B-Rep STEP export; export as 'stl_binary', '3mf', 'glb', or 'obj'"
+                ));
+            }
+            let thickness_m = snap
+                .extrusion_thickness_m
+                .unwrap_or(fallback_thickness_m)
+                .max(1e-4);
+            ensure_parent_dirs(out_path)?;
+            export_contours_2d_to_step(&closed_contours, thickness_m, part_name, out_path)?;
+            let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+            Ok(json!({
+                "format": "step",
+                "representation": "solidcraft_brep",
+                "output_path": out_path.display().to_string(),
+                "bytes_written": bytes_written,
+                "extrude_thickness_mm": thickness_m * 1e3,
+                "contour_count": closed_contours.len()
+            }))
+        }
+        "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "obj" | "glb" => {
+            let mesh = snapshot_to_surface_mesh_3d(snap).ok_or_else(|| {
+                format!(
+                    "winning candidate for '{part_name}' produced neither a 3D surface mesh nor closed 2D contours to extrude"
+                )
+            })?;
+            let (color, scalars) = match snap.mesh_3d.as_ref() {
+                Some(p) if p.verts.len() == mesh.verts.len() => (
+                    p.color,
+                    (!p.vertex_scalars.is_empty() && p.vertex_scalars.len() == mesh.verts.len())
+                        .then_some(p.vertex_scalars.as_slice()),
+                ),
+                _ => ([182, 192, 204, 255], None),
+            };
+            let bytes =
+                encode_surface_mesh_3d(&mesh, fmt, part_name, None, color, scalars)?;
+            write_bytes_creating_parents(out_path, &bytes)?;
+            let vol_m3 = mesh.volume();
+            Ok(json!({
+                "format": fmt,
+                "output_path": out_path.display().to_string(),
+                "bytes_written": bytes.len(),
+                "vertex_count": mesh.verts.len(),
+                "triangle_count": mesh.tris.len(),
+                "volume_m3": vol_m3,
+                "volume_cm3": vol_m3 * 1e6,
+                "surface_area_m2": mesh.surface_area(),
+                "watertight_manifold": mesh.is_watertight_manifold()
+            }))
+        }
+        other => Err(format!(
+            "unsupported workflow export format '{other}' (expected step | stl_binary | 3mf | glb | obj | dxf | svg)"
+        )),
+    }
+}
+
+fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String, String> {
     let t0 = Instant::now();
-    let resolved = resolve_implicit(a)?;
+    let resolved = resolve_implicit(acc, a)?;
     let fmt = s_arg(a, "format")
-        .ok_or("'format' is required (dxf | svg | stl_binary | stl_ascii | 3mf | vtu)")?
+        .ok_or("'format' is required (dxf | svg | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)")?
         .trim()
         .to_ascii_lowercase();
     let out_path_str = s_arg(a, "output_path")
@@ -2621,6 +3231,11 @@ fn tool_export_implicit_cad(a: &Json) -> Result<String, String> {
     let out_path = Path::new(out_path_str);
     let blend_k = f_arg(a, "blend_k")?.unwrap_or(0.0).max(0.0);
     let proj_iters = u_arg(a, "project_iters")?.unwrap_or(2).min(6);
+    let extrude_thickness_mm = f_arg(a, "extrude_thickness_mm")?.unwrap_or(10.0);
+    if !extrude_thickness_mm.is_finite() || extrude_thickness_mm <= 0.0 {
+        return Err("'extrude_thickness_mm' must be a positive finite number [mm]".into());
+    }
+    let taubin_iters_opt = u_arg(a, "taubin_iters")?.map(|n| n.min(8));
     let layer_name = s_arg(a, "layer_name").unwrap_or("implicit_part");
     let unit_str = s_arg(a, "unit").map(|u| u.trim().to_ascii_lowercase());
 
@@ -2635,6 +3250,8 @@ fn tool_export_implicit_cad(a: &Json) -> Result<String, String> {
                 out_path,
                 res,
                 proj_iters,
+                extrude_thickness_mm,
+                taubin_iters_opt.unwrap_or(0),
                 layer_name,
                 unit_str.as_deref(),
                 t0,
@@ -2653,37 +3270,51 @@ fn tool_export_implicit_cad(a: &Json) -> Result<String, String> {
                 out_path,
                 res,
                 proj_iters,
+                extrude_thickness_mm,
+                taubin_iters_opt.unwrap_or(0),
                 layer_name,
                 unit_str.as_deref(),
                 t0,
             )
         }
         ResolvedImplicit::Single3D { sdf, bbox, .. } => {
-            let res = u_arg(a, "resolution")?.unwrap_or(28).clamp(6, 96);
+            let res = u_arg(a, "resolution")?.unwrap_or(48).clamp(6, 160);
             export_3d_impl(
                 &sdf,
                 bbox,
+                None,
+                None,
                 &fmt,
                 out_path,
                 res,
                 proj_iters,
+                taubin_iters_opt.unwrap_or(2),
                 layer_name,
                 unit_str.as_deref(),
                 t0,
             )
         }
-        ResolvedImplicit::Multi3D { multi, bbox, .. } => {
-            let res = u_arg(a, "resolution")?.unwrap_or(28).clamp(6, 96);
+        ResolvedImplicit::Multi3D {
+            multi,
+            bbox,
+            gearbox_params,
+            assembly_id,
+            ..
+        } => {
+            let res = u_arg(a, "resolution")?.unwrap_or(48).clamp(6, 160);
             let eff = multi
                 .to_effective_implicit(blend_k)
                 .ok_or("MultiRegionImplicit3D contains no solid regions")?;
             export_3d_impl(
                 &eff,
                 bbox,
+                gearbox_params.as_ref(),
+                assembly_id.as_deref(),
                 &fmt,
                 out_path,
                 res,
                 proj_iters,
+                taubin_iters_opt.unwrap_or(2),
                 layer_name,
                 unit_str.as_deref(),
                 t0,
@@ -2701,6 +3332,8 @@ fn export_2d_impl(
     out_path: &Path,
     res: usize,
     proj_iters: usize,
+    extrude_thickness_mm: f64,
+    taubin_iters: usize,
     layer_name: &str,
     unit_str: Option<&str>,
     t0: Instant,
@@ -2779,54 +3412,68 @@ fn export_2d_impl(
             });
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
-        "stl_binary" | "stl_ascii" | "3mf" => Err(format!(
-            "format '{fmt}' requires a 3D implicit geometry (got 2D); wrap the 2D profile in Implicit3D::ExtrudeZ or export as 'dxf' / 'svg' / 'vtu'"
-        )),
-        other => Err(format!(
-            "unsupported format '{other}' (expected dxf | svg | stl_binary | stl_ascii | 3mf | vtu)"
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn export_3d_impl(
-    eff: &Implicit3D,
-    bbox: [V3; 2],
-    fmt: &str,
-    out_path: &Path,
-    res: usize,
-    proj_iters: usize,
-    layer_name: &str,
-    unit_str: Option<&str>,
-    t0: Instant,
-) -> Result<String, String> {
-    match fmt {
-        "stl_binary" | "stl_ascii" | "3mf" => {
-            let mesh = extract_surface_3d(eff, bbox, res, res, res, 0.0, proj_iters);
+        "step" => {
+            let contours = extract_contours_2d(eff, bbox, res, res, 0.0, proj_iters);
+            let closed_count = contours.iter().filter(|c| c.closed).count();
+            let signed_area: f64 = contours.iter().map(|c| c.signed_area()).sum();
+            let thickness_m = extrude_thickness_mm * 1e-3;
+            ensure_parent_dirs(out_path)?;
+            export_contours_2d_to_step(&contours, thickness_m, layer_name, out_path)?;
+            let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+            let est_vol_m3 = signed_area.abs() * thickness_m;
+            let out = json!({
+                "format": "step",
+                "dim": "2d_extruded",
+                "representation": "solidcraft_brep",
+                "output_path": out_path.display().to_string(),
+                "bytes_written": bytes_written,
+                "bbox_m": bbox,
+                "resolution": [res, res],
+                "extrude_thickness_mm": extrude_thickness_mm,
+                "contour_count": contours.len(),
+                "closed_contours": closed_count,
+                "signed_area_m2": signed_area,
+                "volume_m3": est_vol_m3,
+                "volume_cm3": est_vol_m3 * 1e6,
+                "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3)
+            });
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+        }
+        "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "obj" | "glb" => {
+            let contours = extract_contours_2d(eff, bbox, res, res, 0.0, proj_iters);
+            let thickness_m = extrude_thickness_mm * 1e-3;
+            let mut mesh = extrude_contours_2d_to_mesh(&contours, 0.0, thickness_m);
+            if mesh.tris.is_empty() {
+                return Err(
+                    "2D profile produced no closed contours to extrude into a 3D mesh; verify 'bbox' encompasses the solid"
+                        .into(),
+                );
+            }
+            if taubin_iters > 0 {
+                fair_surface_taubin(&mut mesh, taubin_iters, 0.28, -0.29, 0.70);
+            }
             let watertight = mesh.is_watertight_manifold();
             let volume_m3 = mesh.volume();
             let surface_area_m2 = mesh.surface_area();
-
-            let bytes: Vec<u8> = match fmt {
-                "stl_binary" => export_stl_binary_3d(&mesh, layer_name),
-                "stl_ascii" => export_stl_ascii_3d(&mesh, layer_name).into_bytes(),
-                "3mf" => {
-                    let unit = match unit_str {
-                        Some("m") | Some("meter") => ThreeMfUnit::Meter,
-                        _ => ThreeMfUnit::Millimeter,
-                    };
-                    export_3mf_model_xml(&mesh, layer_name, unit).into_bytes()
-                }
-                _ => unreachable!(),
-            };
+            let bytes = encode_surface_mesh_3d(
+                &mesh,
+                fmt,
+                layer_name,
+                unit_str,
+                [182, 192, 204, 255],
+                None,
+            )?;
             write_bytes_creating_parents(out_path, &bytes)?;
             let out = json!({
                 "format": fmt,
-                "dim": "3d",
+                "dim": "2d_extruded",
                 "output_path": out_path.display().to_string(),
                 "bytes_written": bytes.len(),
                 "bbox_m": bbox,
-                "resolution": [res, res, res],
+                "resolution": [res, res],
+                "extrude_thickness_mm": extrude_thickness_mm,
+                "taubin_iters": taubin_iters,
+                "contour_count": contours.len(),
                 "vertex_count": mesh.verts.len(),
                 "triangle_count": mesh.tris.len(),
                 "volume_m3": volume_m3,
@@ -2837,12 +3484,87 @@ fn export_3d_impl(
             });
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
+        other => Err(format!(
+            "unsupported format '{other}' (expected dxf | svg | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_3d_impl(
+    eff: &Implicit3D,
+    bbox: [V3; 2],
+    gearbox_params: Option<&GearboxHousingParams>,
+    assembly_id: Option<&str>,
+    fmt: &str,
+    out_path: &Path,
+    res: usize,
+    proj_iters: usize,
+    taubin_iters: usize,
+    layer_name: &str,
+    unit_str: Option<&str>,
+    t0: Instant,
+) -> Result<String, String> {
+    match fmt {
+        "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "obj" | "glb" => {
+            let mut mesh = extract_surface_3d(eff, bbox, res, res, res, 0.0, proj_iters);
+            if taubin_iters > 0 {
+                fair_surface_taubin(&mut mesh, taubin_iters, 0.28, -0.29, 0.70);
+            }
+            let watertight = mesh.is_watertight_manifold();
+            let volume_m3 = mesh.volume();
+            let surface_area_m2 = mesh.surface_area();
+
+            let bytes = encode_surface_mesh_3d(
+                &mesh,
+                fmt,
+                layer_name,
+                unit_str,
+                [182, 192, 204, 255],
+                None,
+            )?;
+            write_bytes_creating_parents(out_path, &bytes)?;
+            let mut out = json!({
+                "format": fmt,
+                "dim": "3d",
+                "output_path": out_path.display().to_string(),
+                "bytes_written": bytes.len(),
+                "bbox_m": bbox,
+                "resolution": [res, res, res],
+                "taubin_iters": taubin_iters,
+                "vertex_count": mesh.verts.len(),
+                "triangle_count": mesh.tris.len(),
+                "volume_m3": volume_m3,
+                "volume_cm3": volume_m3 * 1e6,
+                "surface_area_m2": surface_area_m2,
+                "watertight_manifold": watertight,
+                "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3)
+            });
+            if let Some(aid) = assembly_id {
+                out["assembly_id"] = Json::String(aid.to_string());
+            }
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+        }
+        "step" => {
+            if let Some(params) = gearbox_params {
+                let mut out = export_gearbox_step(params, out_path, layer_name)?;
+                out["dim"] = Json::String("3d".into());
+                out["preset"] = Json::String("ribbed_gearbox_3d".into());
+                out["elapsed_ms"] = json!(round2(t0.elapsed().as_secs_f64() * 1e3));
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            } else {
+                Err(
+                    "AP214/AP242 B-Rep STEP export from 'export_implicit_cad' is supported for 2D extruded profiles (using 'extrude_thickness_mm') and the parametric 'ribbed_gearbox_3d' preset; for arbitrary 3D implicit SDFs export as 'stl_binary', '3mf', 'obj', 'glb', or 'vtu' (or use 'cad_export' for B-Rep project assemblies)"
+                        .into(),
+                )
+            }
+        }
         "vtu" => {
             let vtu_res = res.min(48);
             let text = export_vtu_scalar_field_3d(eff, bbox, vtu_res, vtu_res, vtu_res, layer_name);
             write_bytes_creating_parents(out_path, text.as_bytes())?;
             let (vol_m3, _, _, _) = integrate_sdf_3d(eff, bbox, vtu_res.min(24));
-            let out = json!({
+            let mut out = json!({
                 "format": "vtu",
                 "dim": "3d",
                 "output_path": out_path.display().to_string(),
@@ -2854,13 +3576,16 @@ fn export_3d_impl(
                 "estimated_volume_cm3": vol_m3 * 1e6,
                 "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3)
             });
+            if let Some(aid) = assembly_id {
+                out["assembly_id"] = Json::String(aid.to_string());
+            }
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
         "dxf" | "svg" => Err(format!(
-            "format '{fmt}' is a 2D contour format (got 3D geometry); use 'stl_binary', 'stl_ascii', '3mf', or 'vtu'"
+            "format '{fmt}' is a 2D contour format (got 3D geometry); use 'stl_binary', 'stl_ascii', '3mf', '3mf_xml', 'obj', 'glb', 'step', or 'vtu'"
         )),
         other => Err(format!(
-            "unsupported format '{other}' (expected dxf | svg | stl_binary | stl_ascii | 3mf | vtu)"
+            "unsupported format '{other}' (expected dxf | svg | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)"
         )),
     }
 }
@@ -2989,6 +3714,260 @@ mod tests {
         assert!(sv["triangle_count"].as_u64().unwrap() > 100);
         assert!(stl_path.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_implicit_cad_supports_3mf_zip_obj_glb_step_and_2d_extrusion() {
+        let cancel = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join("omp_mcp_topopt_export_formats_test");
+        let sphere = json!({"kind": "Sphere", "center": [0.0, 0.0, 0.0], "radius": 0.02});
+        let ann = json!({"kind": "Annulus", "center": [0.0, 0.0], "inner_radius": 0.01, "outer_radius": 0.025});
+
+        // 1. Valid OPC-ZIP .3mf archive
+        let p_3mf = dir.join("sphere.3mf");
+        let r_3mf = call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": sphere,
+                "format": "3mf",
+                "output_path": p_3mf.to_string_lossy(),
+                "resolution": 14,
+                "taubin_iters": 2
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let v_3mf: Json = serde_json::from_str(&r_3mf).unwrap();
+        assert_eq!(v_3mf["watertight_manifold"], true);
+        assert_eq!(v_3mf["taubin_iters"], 2);
+        let b_3mf = std::fs::read(&p_3mf).unwrap();
+        assert_eq!(&b_3mf[..4], b"PK\x03\x04", "3mf must be a valid OPC-ZIP archive");
+
+        // 2. Raw 3mf_xml still works
+        let p_3mf_xml = dir.join("sphere_model.xml");
+        call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": sphere,
+                "format": "3mf_xml",
+                "output_path": p_3mf_xml.to_string_lossy(),
+                "resolution": 12
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let txt_xml = std::fs::read_to_string(&p_3mf_xml).unwrap();
+        assert!(txt_xml.contains("<model"));
+
+        // 3. Wavefront OBJ & binary glTF 2.0 (GLB)
+        let p_obj = dir.join("sphere.obj");
+        call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": sphere,
+                "format": "obj",
+                "output_path": p_obj.to_string_lossy(),
+                "resolution": 12
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let txt_obj = std::fs::read_to_string(&p_obj).unwrap();
+        assert!(txt_obj.contains("v ") && txt_obj.contains("vn "));
+
+        let p_glb = dir.join("sphere.glb");
+        call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": sphere,
+                "format": "glb",
+                "output_path": p_glb.to_string_lossy(),
+                "resolution": 12
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let b_glb = std::fs::read(&p_glb).unwrap();
+        assert_eq!(&b_glb[..4], b"glTF", "glb must start with glTF binary header");
+
+        // 4. 2D -> 3D automatic extrusion to binary STL and SolidCraft B-Rep STEP
+        let p_ext_stl = dir.join("ring_extruded.stl");
+        let r_ext = call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": ann,
+                "format": "stl_binary",
+                "output_path": p_ext_stl.to_string_lossy(),
+                "extrude_thickness_mm": 12.0,
+                "resolution": 32
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let v_ext: Json = serde_json::from_str(&r_ext).unwrap();
+        assert_eq!(v_ext["dim"], "2d_extruded");
+        assert_eq!(v_ext["watertight_manifold"], true);
+        assert!(p_ext_stl.exists());
+
+        let p_ext_step = dir.join("ring_extruded.step");
+        let r_step = call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "geometry": ann,
+                "format": "step",
+                "output_path": p_ext_step.to_string_lossy(),
+                "extrude_thickness_mm": 15.0,
+                "resolution": 32
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let v_step: Json = serde_json::from_str(&r_step).unwrap();
+        assert_eq!(v_step["representation"], "solidcraft_brep");
+        let step_txt = std::fs::read_to_string(&p_ext_step).unwrap();
+        assert!(step_txt.contains("ISO-10303-21"));
+
+        // 5. Parametric 3D ribbed_gearbox_3d preset -> SolidCraft B-Rep STEP
+        let p_gb_step = dir.join("gearbox.step");
+        let r_gb = call_standalone(
+            "export_implicit_cad",
+            &json!({
+                "preset": "ribbed_gearbox_3d",
+                "format": "step",
+                "output_path": p_gb_step.to_string_lossy()
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let v_gb: Json = serde_json::from_str(&r_gb).unwrap();
+        assert_eq!(v_gb["format"], "step");
+        assert!(v_gb["volume_m3"].as_f64().unwrap() > 1e-5);
+        assert!(std::fs::read_to_string(&p_gb_step).unwrap().contains("ISO-10303-21"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assembly_id_bridges_project_cad_to_define_dfm_and_export() {
+        use super::super::tools::Local;
+        use omp_cad::{
+            AssemblyAsset, CadFeatureKind, CadPart, DimValue, FeatureOp, PartInstance,
+            PhysicsRole, Transform3D,
+        };
+
+        let acc = Local::new();
+        acc.edit(
+            "seed_test_assembly",
+            Box::new(|c| {
+                let mut asm = AssemblyAsset::new("BracketCad");
+                let mut part = CadPart::new("plate", "plate");
+                part.add_feature(
+                    "block",
+                    CadFeatureKind::PrimitiveBox {
+                        center: [0.0, 0.0, 0.0],
+                        size: [
+                            DimValue::Value(0.06),
+                            DimValue::Value(0.04),
+                            DimValue::Value(0.02),
+                        ],
+                        op: FeatureOp::NewBody,
+                    },
+                );
+                asm.parts.push(part);
+                asm.instances.push(PartInstance {
+                    id: "plate".into(),
+                    name: "plate".into(),
+                    part_id: "plate".into(),
+                    transform: Transform3D::identity(),
+                    fixed: true,
+                    material_override: None,
+                    physics_role: PhysicsRole::FeSolid,
+                });
+                c.project.assemblies.push(asm);
+                Ok(Json::Null)
+            }),
+        )
+        .unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let def_out = call(
+            &acc,
+            "define_implicit_geometry",
+            &json!({"assembly_id": "BracketCad", "resolution": 16}),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let def_v: Json = serde_json::from_str(&def_out).unwrap();
+        assert_eq!(def_v["assembly_id"], "BracketCad");
+        assert!(def_v["solid_volume_m3"].as_f64().unwrap() > 3.0e-5);
+
+        let dfm_out = call(
+            &acc,
+            "check_implicit_dfm",
+            &json!({
+                "assembly_id": "BracketCad",
+                "min_wall_mm": 5.0,
+                "resolution": 16
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let dfm_v: Json = serde_json::from_str(&dfm_out).unwrap();
+        assert_eq!(dfm_v["assembly_id"], "BracketCad");
+        assert_eq!(dfm_v["passed"], true);
+
+        let dir = std::env::temp_dir().join("omp_mcp_topopt_asm_export_test");
+        let p_glb = dir.join("bracket.glb");
+        let exp_out = call(
+            &acc,
+            "export_implicit_cad",
+            &json!({
+                "assembly_id": "BracketCad",
+                "format": "glb",
+                "output_path": p_glb.to_string_lossy(),
+                "resolution": 14
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let exp_v: Json = serde_json::from_str(&exp_out).unwrap();
+        assert_eq!(exp_v["assembly_id"], "BracketCad");
+        assert_eq!(&std::fs::read(&p_glb).unwrap()[..4], b"glTF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_topopt_workflow_exports_winning_geometry_one_shot() {
+        let cancel = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join("omp_mcp_topopt_wf_export_test");
+        let p_glb = dir.join("bracket_opt.glb");
+        let out = call_standalone(
+            "run_topopt_workflow",
+            &json!({
+                "workflow": "structural_stress_am",
+                "max_iter": 4,
+                "export_path": p_glb.to_string_lossy(),
+                "export_format": "glb"
+            }),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let v: Json = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["exported"]["format"], "glb");
+        assert!(v["exported"]["triangle_count"].as_u64().unwrap() > 10);
+        assert_eq!(&std::fs::read(&p_glb).unwrap()[..4], b"glTF");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

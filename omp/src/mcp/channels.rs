@@ -64,7 +64,55 @@ fn skipped(kind: &str) -> Option<&'static str> {
         return Some("Frequency / Static study (2D rectangular waveguide Helmholtz FEM), channels (one sample): '|S11| mid-band' [dB], '|S21| mid-band' [dB], 'passivity mid-band' [-]; curves over frequency [Hz]: '|S11| (dB)' [dB], '|S21| (dB)' [dB], '|S11|^2 + |S21|^2' [-], 'arg(S21)' [deg]; metrics: 'cutoff frequency' [Hz], 'mid-band |S11|' [dB], 'mid-band |S21|' [dB], 'mid-band passivity |S11|^2+|S21|^2' [-], 'max passivity |S11|^2+|S21|^2' [-], 'analytic |S21| error (mid-band)' [-]; 2D field 'electric field E_z' [V/m] (TE) or 'magnetic field H_z' [A/m] (TM). Self-contained");
     }
     if kind == "topopt_simp_2d" {
-        return Some("Static study (2D plane-stress SIMP topology optimization), channels (one sample): 'final compliance' [J], 'volume fraction' [-]; curves over iteration [-]: 'compliance' [J], 'max density change' [-]; metrics: 'initial compliance' [J], 'final compliance' [J], 'compliance reduction ratio' [-], 'volume fraction' [-], 'iterations' [-], 'final max change' [-]; 2D field '2D density field' [-]. Self-contained");
+        return Some("Static study (2D plane-stress SIMP topology optimization), channels (one sample): 'final compliance' [J], 'volume fraction' [-]; curves over iteration [-]: 'compliance' [J], 'max density change' [-]; metrics: 'initial compliance' [J], 'final compliance' [J], 'compliance reduction ratio' [-], 'volume fraction' [-], 'iterations' [-], 'final max change' [-]; 2D field '2D density field' [-]");
+    }
+    if kind == "topopt_ipm_motor" {
+        return Some("Static study (cascaded 4-stage IPM rotor topology optimization): channels and metrics for magnet mass [kg], magnet reduction [%], WLTC efficiency [%], overspeed peak von Mises stress [Pa], hot demagnetization margin [-], Pareto front curves, and 2D rotor field");
+    }
+    if kind == "topopt_implicit_housing" {
+        return Some("Static study (3D implicit ribbed housing or graded TPMS panel topology optimization): channels and metrics for mass [kg], static compliance [J], peak von Mises stress [Pa], watertightness and rebuild telemetry, convergence curves, and 2D mid-plane field");
+    }
+    if kind == "topopt_fluid_cht" {
+        return Some("Static study (2D Darcy-Brinkman fluid & conjugate heat transfer topology optimization): channels and metrics for pressure drop [Pa], peak heated temperature [K], dissipation reduction ratio [-], convergence curves, and 2D density/temperature/velocity fields");
+    }
+    if kind == "topopt_solid_adv" {
+        return Some("Static study (unstructured 2D continuum MMA structural/thermal/modal/AM-overhang topology optimization): channels and metrics for initial/final objective, volume/stress/eigenvalue constraints, convergence curves, and 2D physical density and physics fields");
+    }
+    if kind == "topopt_wave" {
+        return Some("Frequency / Static study (2D complex-Helmholtz UPML RF & acoustic inverse design): channels and metrics for initial/final |S21|^2, |S11|^2, acoustic transmission loss / attenuation [dB], convergence curves, and 2D permittivity/density field");
+    }
+    if kind == "weld_process" {
+        return Some("Transient / Static study (element-birth welding thermo-mechanical solver), channels [unit]: 'T_max' [K], 'T_weld' [K], 'max_distortion' [m], 'max_vm_stress' [Pa], 'active_power' [W], plus scalar metrics 'T_max_peak' [K], 'melt_length' [m], 'path_length' [m], 'unmelted_gap' [m], 't_85' [s], 'fusion_depth' [m], 'fusion_width' [m], 'max_plastic_strain' [-], 'energy_balance_rel_err' [-], and 3D FE temperature/distortion/stress fields");
+    }
+    if kind == "am_lpbf" {
+        return Some("Static study (LPBF layer-by-layer inherent-strain distortion & recoater clearance), channels and metrics: 'max_displacement' [m], 'max_vm_stress' [Pa], 'recoater_max_upward' [m], 'recoater_min_clearance' [m], 'recoater_collision_risk' [-], optional pre-distortion 'compensated_max_error' / 'compensated_rms_error' [m], curves over layer/iteration, and 3D displacement/stress fields");
+    }
+    if kind == "am_quench" {
+        return Some("Transient study (induction heating & martensitic quench hardening), channels [unit]: 'T_surface' [K], 'T_core' [K], 'skin_depth' [m], 'martensite_surface' [-]; scalar metrics 'delta_cold' [m], 'delta_hot' [m], 'case_depth_fM50' [m], 'case_depth_hrc50' [m], 'surface_martensite' [-], 'surface_hardness_hrc' [HRC], 'surface_hardness_hv' [HV], 'peak_surface_temp' [K], 'energy_balance_rel_err' [-]");
+    }
+    if kind == "heat_source_moving" {
+        return Some("Transient / Static study (Goldak / Gaussian moving weld/laser heat source), channels [unit]: 'active_power' [W], 'torch_x' / 'torch_y' / 'torch_z' [m]; scalar metrics 'active_path_length' [m], 'rosenthal_t85' [s], 'eagar_tsai_melt_depth' [m], 'eagar_tsai_melt_width' [m]");
+    }
+    if kind == "ctl_onnx" {
+        return Some("Control signal block (ONNX / inline JSON MLP policy): channels 'out1' ... 'out8' [-] (action outputs matching configured outputs), evaluated inside the control signal graph during Transient runs");
+    }
+    if kind == "ctl_vision_measure" {
+        return Some("Calibrated camera weld & quality vision measurement block, channels [unit]: 'measured_length_mm' [mm], 'measured_width_mm' [mm], 'blob_count' [-], 'gap_count' [-], 'area_mm2' [mm²], 'pass' [-]");
+    }
+    if kind == "ctl_lidar_localize" {
+        return Some("2D LiDAR scan-matching & EKF/odometry AMR localization block, channels [unit]: 'x_true' / 'y_true' [m], 'x_est' / 'y_est' [m], 'x_odom' / 'y_odom' [m], 'pos_err_m' [m], 'odom_err_m' [m], 'heading_err_deg' [deg], 'scan_match_rms_m' [m]; metrics 'rms_pos_err_m' [m], 'max_pos_err_m' [m]");
+    }
+    if kind == "sph_liquid" {
+        return Some("Initial SPH liquid fill region; produces no result channels of its own (active particles, liquid mass [kg], kinetic energy [J], and fluid fields appear on the wired sph_domain)");
+    }
+    if kind == "sph_body" {
+        return Some("SPH FSI & wall heat-transfer coupling object, channels [unit]: 'fluid force x/y/z' [N], 'fluid torque x/y/z' [N·m], 'heat transfer to fluid' [W], 'wetted particles' [-]; metric 'final fluid force |F|' [N]");
+    }
+    if kind == "sph_inlet" {
+        return Some("Continuous SPH liquid inflow emitter; produces no result channels of its own (emitted mass and active particle count appear on the wired sph_domain)");
+    }
+    if kind == "sph_probe" {
+        return Some("SPH Eulerian flow probe, channels [unit]: 'velocity x/y/z' [m/s], 'speed' [m/s], 'pressure' [Pa], 'fill fraction φ' [-], and when thermal is enabled on the domain, 'temperature' [K]");
     }
     if kind == "echem_p2d_cell" {
         return Some("Transient study (pseudo-2D Doyle-Fuller-Newman Li-ion cell), channels (time series): 'voltage' [V], 'SOC' [-], 'heat generation' [W/m^2], 'overpotential' [V], 'cell temperature' [K], 'current density' [A/m^2]; curves: 'voltage', 'SOC', 'heat generation', 'overpotential' vs time [s] and 'voltage vs SOC' [V]; metrics: 'initial voltage' [V], 'final voltage' [V], 'final SOC' [-], 'mean heat generation' [W/m^2], 'peak overpotential' [V], 'final temperature' [K], 'applied current density' [A/m^2], 'solid lithium balance error' [-]. Self-contained");

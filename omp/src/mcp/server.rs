@@ -84,11 +84,15 @@ const COMPACT_TOOLS: &[&str] = &[
     "get_results",
     "list_geometries",
     "get_geometry",
+    "inspect_geometry_topology",
     "create_geometry",
     "add_geometry_feature",
     "define_geometry_interface",
     "mesh_geometry",
     "bind_component_geometry",
+    "cad_brep_batch",
+    "cad_convert_to_model",
+    "render_view",
     "arrange_layout",
     "list_examples",
     "load_example",
@@ -216,7 +220,10 @@ fn initialize(params: &Json, backend: &dyn Backend, compact: bool) -> Json {
     let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
     let mut instructions = super::prompt::SERVER_INSTRUCTIONS.to_string();
     if compact {
-        instructions += "\n\nCompact tool mode is active: the 26 core modeling, geometry, study, and results tools are exposed directly. Use omp_help to list all OpenMultiPhysics tools or inspect any tool's full schema (including all set_study / add_geometry_feature options), and use omp_call(tool, arguments) to invoke any additional tool.";
+        instructions += &format!(
+            "\n\nCompact tool mode is active: the {} core modeling, geometry, CAD, rendering, study, and results tools are exposed directly. Use omp_help to list all OpenMultiPhysics tools or inspect any tool's full schema (including all set_study / add_geometry_feature / cad_brep_batch options), and use omp_call(tool, arguments) to invoke any additional tool.",
+            COMPACT_TOOLS.len()
+        );
     }
     let d = backend.describe();
     if !d.is_empty() {

@@ -14,14 +14,18 @@
 pub mod acp;
 pub mod attach;
 pub mod bridge;
+mod cad_tools;
 pub mod channels;
 pub mod config;
 mod daq;
 mod e8;
+mod geom_tools;
 pub mod llm;
+mod mat_tools;
 mod opt;
 pub(crate) mod params;
 pub mod pcb;
+mod post_tools;
 pub mod prompt;
 mod render;
 pub mod server;

@@ -2360,6 +2360,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: BTreeMap::new(),
+            cad_link: None,
         };
         c1.params.insert("t0".into(), Value::Num(300.0));
         p.components.push(c1);
@@ -2397,6 +2398,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: BTreeMap::new(),
+            cad_link: None,
         });
         p.study.kind = StudyKind::Static;
         p.cases.add_param("power", 50.0);

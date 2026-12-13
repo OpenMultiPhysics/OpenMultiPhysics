@@ -5,7 +5,7 @@ MultiRegionImplicit2D, MultiRegionImplicit3D}`` (SI meters ``[m]``, radians ``[r
 inside solid) and dispatches directly through the OpenMultiPhysics MCP tool layer via
 ``Session.call(...)`` or ``Model.call(...)``.
 
-Example:
+Example (Implicit SDF):
     import pyomp as po
     from pyomp import topopt as to
 
@@ -16,7 +16,22 @@ Example:
     m = po.Model()
     info = to.define_implicit(m, geometry=part)
     dfm = to.check_dfm(m, geometry=part, min_wall_mm=2.0, max_overhang_deg=45.0)
-    to.export_cad(m, geometry=part, format="stl_binary", output_path="part.stl")
+    to.export_cad(m, geometry=part, format="3mf", output_path="part.3mf", taubin_iters=2)
+
+Example (Pairing ``pyomp.cad.CadBuilder`` with ``pyomp.topopt``):
+    from pyomp import Model, CadBuilder, Select
+    from pyomp import topopt as to
+
+    with CadBuilder() as cad:
+        cad.box(80.0, 40.0, 12.0, center=[0, 0, 0], body_name="Bracket")
+        cad.hole([0.0, 0.0, 6.0], diameter=10.0)
+        cad.fillet(Select.edges_along_axis("z"), radius=3.0)
+
+    m = Model("bracket")
+    cad.apply_to(m, assembly_name="BracketAsm")
+    dfm = to.check_dfm(m, assembly_id="BracketAsm", min_wall_mm=3.0, max_overhang_deg=45.0)
+    to.export_cad(m, preset="ribbed_gearbox_3d", format="step", output_path="gearbox.step")
+    to.export_cad(m, preset="ipm_rotor_mmv", format="step", output_path="rotor.step", extrude_thickness_mm=50.0)
 """
 from __future__ import annotations
 
@@ -666,6 +681,7 @@ def define_implicit(
     *,
     geometry: Optional[Mapping[str, Any]] = None,
     preset: Optional[str] = None,
+    assembly_id: Optional[str] = None,
     params: Optional[Mapping[str, Any]] = None,
     dim: Optional[str] = None,
     bbox: Optional[Sequence[Sequence[Number]]] = None,
@@ -673,13 +689,14 @@ def define_implicit(
     blend_k: Optional[Number] = None,
     include_geometry: bool = True,
 ) -> Dict[str, Any]:
-    """Construct or inspect an implicit 2D/3D SDF or preset via ``define_implicit_geometry``."""
+    """Construct or inspect an implicit 2D/3D SDF, preset, or project CAD assembly via ``define_implicit_geometry``."""
     return _invoke(
         session,
         "define_implicit_geometry",
         {
             "geometry": dict(geometry) if geometry is not None else None,
             "preset": preset,
+            "assembly_id": str(assembly_id) if assembly_id is not None else None,
             "params": dict(params) if params is not None else None,
             "dim": dim,
             "bbox": [[float(x) for x in c] for c in bbox] if bbox is not None else None,
@@ -695,6 +712,7 @@ def check_dfm(
     *,
     geometry: Optional[Mapping[str, Any]] = None,
     preset: Optional[str] = None,
+    assembly_id: Optional[str] = None,
     params: Optional[Mapping[str, Any]] = None,
     dim: Optional[str] = None,
     bbox: Optional[Sequence[Sequence[Number]]] = None,
@@ -714,10 +732,11 @@ def check_dfm(
     check_trapped_voids: Optional[bool] = None,
     resolution: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Evaluate continuous sub-millisecond DFM / DfAM checks via ``check_implicit_dfm``."""
+    """Evaluate continuous sub-millisecond DFM / DfAM checks on an SDF, preset, or CAD assembly via ``check_implicit_dfm``."""
     args: Dict[str, Any] = {
         "geometry": dict(geometry) if geometry is not None else None,
         "preset": preset,
+        "assembly_id": str(assembly_id) if assembly_id is not None else None,
         "params": dict(params) if params is not None else None,
         "dim": dim,
         "bbox": [[float(x) for x in c] for c in bbox] if bbox is not None else None,
@@ -767,8 +786,14 @@ def run_topopt(
     run_uq: bool = False,
     seed: Optional[int] = None,
     mode: Optional[str] = None,
+    export_path: Optional[str] = None,
+    export_format: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run a bounded headless multi-physics topology optimization workflow via ``run_topopt_workflow``."""
+    """Run a bounded headless multi-physics topology optimization workflow via ``run_topopt_workflow``.
+
+    Pass ``export_path`` (and optional ``export_format`` in ``step | stl_binary | 3mf | glb | obj | dxf | svg``)
+    to export the winning candidate's geometry directly in one shot.
+    """
     return _invoke(
         session,
         "run_topopt_workflow",
@@ -784,6 +809,8 @@ def run_topopt(
             "run_uq": bool(run_uq),
             "seed": int(seed) if seed is not None else None,
             "mode": mode,
+            "export_path": str(export_path) if export_path is not None else None,
+            "export_format": str(export_format) if export_format is not None else None,
         },
     )
 
@@ -795,22 +822,32 @@ def export_cad(
     output_path: str,
     geometry: Optional[Mapping[str, Any]] = None,
     preset: Optional[str] = None,
+    assembly_id: Optional[str] = None,
     params: Optional[Mapping[str, Any]] = None,
     dim: Optional[str] = None,
     bbox: Optional[Sequence[Sequence[Number]]] = None,
     blend_k: Optional[Number] = None,
     resolution: Optional[int] = None,
     project_iters: Optional[int] = None,
+    extrude_thickness_mm: Optional[Number] = None,
+    taubin_iters: Optional[int] = None,
     unit: Optional[str] = None,
     layer_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Export an implicit 2D/3D geometry or preset to DXF, SVG, STL, 3MF, or VTU via ``export_implicit_cad``."""
+    """Export an implicit 2D/3D geometry, preset, or project CAD assembly via ``export_implicit_cad``.
+
+    Supported formats: ``dxf``, ``svg``, ``stl_binary``, ``stl_ascii``, ``3mf`` (valid OPC-ZIP archive),
+    ``3mf_xml`` (raw 3MF model XML), ``obj``, ``glb``, ``step`` (SolidCraft AP214/AP242 B-Rep for 2D
+    extruded profiles and ``ribbed_gearbox_3d``), and ``vtu``. 2D profiles automatically extrude along
+    ``+Z`` by ``extrude_thickness_mm`` (default ``10.0`` mm) when exported to 3D mesh or STEP formats.
+    """
     return _invoke(
         session,
         "export_implicit_cad",
         {
             "geometry": dict(geometry) if geometry is not None else None,
             "preset": preset,
+            "assembly_id": str(assembly_id) if assembly_id is not None else None,
             "params": dict(params) if params is not None else None,
             "dim": dim,
             "bbox": [[float(x) for x in c] for c in bbox] if bbox is not None else None,
@@ -819,6 +856,10 @@ def export_cad(
             "output_path": str(output_path),
             "resolution": int(resolution) if resolution is not None else None,
             "project_iters": int(project_iters) if project_iters is not None else None,
+            "extrude_thickness_mm": (
+                float(extrude_thickness_mm) if extrude_thickness_mm is not None else None
+            ),
+            "taubin_iters": int(taubin_iters) if taubin_iters is not None else None,
             "unit": unit,
             "layer_name": layer_name,
         },

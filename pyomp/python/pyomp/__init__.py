@@ -45,7 +45,9 @@ for _name in ("libomp_fmu.so", "libomp_fmu.dylib", "omp_fmu.dll"):
         break
 
 from . import _native  # noqa: E402
+from . import cad  # noqa: E402
 from . import topopt  # noqa: E402
+from .cad import CadBuilder, Select  # noqa: E402
 from ._api import (  # noqa: E402,A004
     BoxSpace,
     CpuTensor,
@@ -62,6 +64,9 @@ from ._api import (  # noqa: E402,A004
 
 __version__ = _native.__version__
 __all__ = [
+    "CadBuilder",
+    "Select",
+    "cad",
     "Model",
     "Results",
     "Stepper",

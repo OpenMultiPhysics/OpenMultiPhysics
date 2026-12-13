@@ -191,6 +191,15 @@ struct Session {
     cancel: Arc<AtomicBool>,
 }
 
+impl Session {
+    fn call_tool_json(&self, py: Python<'_>, tool: &str, args: &Json) -> PyResult<String> {
+        self.cancel.store(false, Ordering::Relaxed);
+        let local = &self.local;
+        let cancel = &self.cancel;
+        py.allow_threads(|| tools::call_tool(local, tool, args, cancel)).map_err(rt_err)
+    }
+}
+
 #[pymethods]
 impl Session {
     #[new]
@@ -206,10 +215,7 @@ impl Session {
         } else {
             serde_json::from_str(args_json).map_err(|e| PyValueError::new_err(format!("arguments are not valid JSON: {e}")))?
         };
-        self.cancel.store(false, Ordering::Relaxed);
-        let local = &self.local;
-        let cancel = &self.cancel;
-        py.allow_threads(|| tools::call_tool(local, tool, &args, cancel)).map_err(rt_err)
+        self.call_tool_json(py, tool, &args)
     }
 
     /// Stops a running `run_study` (safe to call from another Python thread).
@@ -353,6 +359,46 @@ impl Session {
             })
             .map_err(rt_err)?;
         Ok(v.as_str().unwrap_or("").to_string())
+    }
+
+    /// Executes a parametric B-rep CAD batch (`vars`, `steps`, `assertions`, `rollback_on_error`)
+    /// on assembly `assembly_name` (created if missing) and returns the JSON report (GIL released).
+    fn cad_brep_batch(&self, py: Python<'_>, assembly_name: &str, batch_json: &str) -> PyResult<String> {
+        let mut args: Json = serde_json::from_str(batch_json)
+            .map_err(|e| PyValueError::new_err(format!("batch_json is not valid JSON: {e}")))?;
+        let Some(obj) = args.as_object_mut() else {
+            return Err(PyValueError::new_err("batch_json must be a JSON object"));
+        };
+        obj.insert("assembly".to_string(), json!(assembly_name));
+        self.call_tool_json(py, "cad_brep_batch", &args)
+    }
+
+    /// Returns exact SI mass properties and bounding-box measurements (JSON) for `assembly_name` (GIL released).
+    fn cad_brep_measure(&self, py: Python<'_>, assembly_name: &str) -> PyResult<String> {
+        let args = json!({ "assembly": assembly_name });
+        self.call_tool_json(py, "cad_brep_measure", &args)
+    }
+
+    /// Returns B-rep face, edge, and vertex topology metadata (JSON) for `assembly_name` (GIL released).
+    fn cad_brep_topology(&self, py: Python<'_>, assembly_name: &str) -> PyResult<String> {
+        let args = json!({ "assembly": assembly_name });
+        self.call_tool_json(py, "cad_brep_topology", &args)
+    }
+
+    /// Returns available B-rep CAD commands and parameter documentation (JSON), optionally filtered (GIL released).
+    #[pyo3(signature = (filter=None))]
+    fn cad_brep_help(&self, py: Python<'_>, filter: Option<&str>) -> PyResult<String> {
+        let args = match filter {
+            Some(f) => json!({ "filter": f }),
+            None => json!({}),
+        };
+        self.call_tool_json(py, "cad_brep_help", &args)
+    }
+
+    /// Converts assembly `assembly_name` into live OMP model bodies, joints, and connections (JSON report, GIL released).
+    fn cad_convert_to_model(&self, py: Python<'_>, assembly_name: &str) -> PyResult<String> {
+        let args = json!({ "assembly": assembly_name });
+        self.call_tool_json(py, "cad_convert_to_model", &args)
     }
 }
 

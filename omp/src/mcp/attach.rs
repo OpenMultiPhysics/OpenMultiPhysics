@@ -146,6 +146,14 @@ pub enum FileKind {
     /// an OpenMultiPhysics model (.json with components and connections, or .ompr): opened with
     /// the `open_model` tool from its saved copy, not sent as text
     Model,
+    /// a CAD or robot description file (.step, .stp, .iges, .igs, .brep, .brp, .urdf, .mjcf,
+    /// .usda, .usdc, .usdz): saved to disk with a lightweight header summary so the agent imports
+    /// it via `cad_import_assembly`, `import_geometry`, or `import_robot`
+    Cad,
+    /// a surface or volume mesh / FE deck (.stl, .obj, .3mf, .msh, .inp, .bdf, .vtu): saved to
+    /// disk with a lightweight header summary so the agent imports it via `import_geometry` or
+    /// `cad_import_assembly`
+    Mesh,
     /// anything else: only its name, type and size can be told
     Binary,
 }
@@ -175,13 +183,180 @@ fn mime_of(ext: &str) -> &'static str {
         "csv" => "text/csv",
         "md" => "text/markdown",
         "html" | "htm" => "text/html",
-        "xml" => "application/xml",
+        "xml" | "urdf" | "mjcf" => "application/xml",
         "yaml" | "yml" => "application/yaml",
         "toml" => "application/toml",
         "zip" => "application/zip",
         "gz" => "application/gzip",
+        "step" | "stp" => "model/step",
+        "iges" | "igs" => "model/iges",
+        "stl" => "model/stl",
+        "obj" => "model/obj",
+        "3mf" => "model/3mf",
+        "usda" | "usdc" | "usdz" => "model/vnd.usd",
         "txt" | "log" | "rs" | "py" | "cpp" | "cc" | "c" | "h" | "hpp" | "js" | "ts" | "m" | "tex" | "ini" | "cfg" | "sh" | "cmake" => "text/plain",
         _ => "application/octet-stream",
+    }
+}
+
+fn is_cad_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "urdf" | "mjcf" | "usda" | "usdc" | "usdz"
+    )
+}
+
+fn is_mesh_ext(ext: &str) -> bool {
+    matches!(ext, "stl" | "obj" | "3mf" | "msh" | "inp" | "bdf" | "vtu")
+}
+
+/// Lightweight header / unit / entity-count inspection for CAD and mesh attachments.
+fn inspect_cad_or_mesh_header(ext: &str, data: &[u8]) -> String {
+    let head_len = data.len().min(16_384);
+    let head = String::from_utf8_lossy(&data[..head_len]);
+    match ext {
+        "step" | "stp" => {
+            let mut parts: Vec<String> = Vec::new();
+            let upper = head.to_ascii_uppercase();
+            if upper.contains("AP242") {
+                parts.push("AP242".into());
+            } else if upper.contains("AP214") {
+                parts.push("AP214".into());
+            } else if upper.contains("AP203") {
+                parts.push("AP203".into());
+            }
+            if upper.contains("MILLI") && upper.contains("METRE") {
+                parts.push("units=mm".into());
+            } else if upper.contains("INCH") {
+                parts.push("units=in".into());
+            } else if upper.contains("METRE") {
+                parts.push("units=m".into());
+            }
+            let full_str = std::str::from_utf8(data).ok();
+            if let Some(txt) = full_str {
+                let solids = txt.matches("MANIFOLD_SOLID_BREP").count();
+                if solids > 0 {
+                    parts.push(format!("{solids} solid(s)"));
+                }
+            }
+            if parts.is_empty() { "STEP B-rep".into() } else { format!("STEP ({})", parts.join(", ")) }
+        }
+        "iges" | "igs" => {
+            let mut unit_note = "";
+            for line in head.lines().take(60) {
+                if line.len() >= 73 && line.as_bytes().get(72) == Some(&b'G') {
+                    if line.contains(",2,") || line.contains("MM") {
+                        unit_note = ", units=mm";
+                        break;
+                    } else if line.contains(",6,") || line.contains("2HM") {
+                        unit_note = ", units=m";
+                        break;
+                    } else if line.contains(",1,") || line.contains("2HIN") {
+                        unit_note = ", units=in";
+                        break;
+                    }
+                }
+            }
+            format!("IGES CAD{unit_note}")
+        }
+        "brep" | "brp" => "OpenCASCADE BREP".into(),
+        "urdf" => {
+            let full = String::from_utf8_lossy(data);
+            let links = full.matches("<link").count();
+            let joints = full.matches("<joint").count();
+            format!("URDF robot ({links} link(s), {joints} joint(s))")
+        }
+        "mjcf" => {
+            let full = String::from_utf8_lossy(data);
+            let bodies = full.matches("<body").count();
+            let joints = full.matches("<joint").count();
+            format!("MJCF robot ({bodies} body(s), {joints} joint(s))")
+        }
+        "usda" | "usdc" | "usdz" => {
+            if data.starts_with(b"PXR-USDC") {
+                "OpenUSD binary crate (.usdc)".into()
+            } else if ext == "usdz" {
+                "OpenUSD archive (.usdz)".into()
+            } else {
+                let mut parts = vec!["OpenUSD ASCII (.usda)".to_string()];
+                for line in head.lines().take(40) {
+                    let l = line.trim();
+                    if l.starts_with("metersPerUnit") || l.starts_with("upAxis") {
+                        parts.push(l.to_string());
+                    }
+                }
+                parts.join(", ")
+            }
+        }
+        "stl" => {
+            if data.len() >= 84 {
+                let n_tris = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+                if 84usize.saturating_add(n_tris.saturating_mul(50)) == data.len() {
+                    return format!("binary STL ({n_tris} triangle(s))");
+                }
+            }
+            if head.trim_start().starts_with("solid") && head.contains("facet normal") {
+                let n_tris = std::str::from_utf8(data).map(|s| s.matches("endfacet").count()).unwrap_or(0);
+                format!("ASCII STL ({n_tris} triangle(s))")
+            } else {
+                "STL surface mesh".into()
+            }
+        }
+        "obj" => {
+            if let Ok(txt) = std::str::from_utf8(data) {
+                let mut nv = 0usize;
+                let mut nf = 0usize;
+                let mut ng = 0usize;
+                for l in txt.lines() {
+                    if l.starts_with("v ") {
+                        nv += 1;
+                    } else if l.starts_with("f ") {
+                        nf += 1;
+                    } else if l.starts_with("g ") || l.starts_with("o ") {
+                        ng += 1;
+                    }
+                }
+                format!("Wavefront OBJ ({nv} vertex(es), {nf} face(s), {ng} group(s))")
+            } else {
+                "Wavefront OBJ".into()
+            }
+        }
+        "3mf" => {
+            if data.starts_with(b"PK\x03\x04") {
+                "3MF ZIP archive".into()
+            } else {
+                "3MF mesh".into()
+            }
+        }
+        "msh" => {
+            let ver = head
+                .lines()
+                .skip_while(|l| l.trim() != "$MeshFormat")
+                .nth(1)
+                .and_then(|l| l.split_whitespace().next())
+                .unwrap_or("");
+            if ver.is_empty() { "Gmsh volume mesh".into() } else { format!("Gmsh v{ver} mesh") }
+        }
+        "inp" => {
+            let up = head.to_ascii_uppercase();
+            let has_bc = up.contains("*BOUNDARY") || up.contains("*CLOAD") || up.contains("*DLOAD");
+            if has_bc {
+                "Abaqus/CalculiX FE deck (mesh + BCs/loads)".into()
+            } else {
+                "Abaqus/CalculiX FE mesh deck".into()
+            }
+        }
+        "bdf" => {
+            let up = head.to_ascii_uppercase();
+            let has_bc = up.contains("SPC") || up.contains("FORCE") || up.contains("PLOAD");
+            if has_bc {
+                "Nastran bulk data deck (mesh + SPC/FORCE)".into()
+            } else {
+                "Nastran bulk data mesh".into()
+            }
+        }
+        "vtu" => "VTK UnstructuredGrid (.vtu)".into(),
+        _ => format!("{ext} file"),
     }
 }
 
@@ -213,6 +388,10 @@ impl File {
             FileKind::Model
         } else if data.starts_with(b"%PDF") {
             FileKind::Pdf
+        } else if is_cad_ext(&ext) {
+            FileKind::Cad
+        } else if is_mesh_ext(&ext) {
+            FileKind::Mesh
         } else if is_text(&data) {
             if ext == "json" && looks_like_model(&data) { FileKind::Model } else { FileKind::Text }
         } else {
@@ -220,7 +399,7 @@ impl File {
         };
         let mime = (if kind == FileKind::Pdf { "application/pdf" } else { mime_of(&ext) }).to_string();
         let f = File { name: name.to_string(), mime, data: Arc::new(data), kind, saved: Arc::new(std::sync::Mutex::new(None)) };
-        if kind == FileKind::Model {
+        if matches!(kind, FileKind::Model | FileKind::Cad | FileKind::Mesh) {
             f.save(dir)?;
         }
         Ok(f)
@@ -252,14 +431,40 @@ impl File {
     /// control characters or angle brackets, and `</file>` in the text is neutralized, so the
     /// content cannot close the wrapper.
     pub fn as_text(&self) -> String {
+        self.as_text_in(&attach_dir())
+    }
+
+    /// Like [`File::as_text`], saving model / CAD / mesh files under `dir`.
+    pub fn as_text_in(&self, dir: &Path) -> String {
         let size = fmt_size(self.data.len() as u64);
         let name = clean_name(&self.name);
+        let ext = ext_of(&self.name);
         match self.kind {
             FileKind::Text => format!("<file name=\"{name}\">\n{}\n</file>", self.text().unwrap_or_default().replace("</file", "<\\/file")),
             FileKind::Model => format!(
                 "[The user attached the OpenMultiPhysics model file \"{name}\" ({size}), saved at {}. It is not open in the app; if the user wants it opened or analysed, call open_model with that path (this replaces the open model).]",
-                self.save(&attach_dir()).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(the copy could not be saved: {e})"))
+                self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(the copy could not be saved: {e})"))
             ),
+            FileKind::Cad => {
+                let info = inspect_cad_or_mesh_header(&ext, &self.data);
+                let saved = self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(could not be saved: {e})"));
+                let hint = match ext.as_str() {
+                    "urdf" | "mjcf" | "usda" => "Call import_robot(path=...) for a turnkey robot model or cad_import_assembly(path=...) to load into project.assemblies.",
+                    "step" | "stp" => "Call cad_import_assembly(path=...) to import into project.assemblies (preserving B-rep topology) or import_geometry(path=...) to create a GeometryAsset.",
+                    _ => "Call import_geometry(path=...) to import into a GeometryAsset (or cad_import_assembly(path=...) where supported).",
+                };
+                format!("[The user attached the CAD file \"{name}\" ({info}, {size}), saved at {saved}. {hint}]")
+            }
+            FileKind::Mesh => {
+                let info = inspect_cad_or_mesh_header(&ext, &self.data);
+                let saved = self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(could not be saved: {e})"));
+                let hint = match ext.as_str() {
+                    "inp" | "bdf" => "Call import_geometry(path=...) to import the FE mesh (pass apply_deck=true and part=... to also apply supports, loads, and material from the deck).",
+                    "msh" | "vtu" => "Call import_geometry(path=...) to import this volume mesh into a GeometryAsset.",
+                    _ => "Call cad_import_assembly(path=...) to import into project.assemblies or import_geometry(path=...) to import into a GeometryAsset.",
+                };
+                format!("[The user attached the mesh file \"{name}\" ({info}, {size}), saved at {saved}. {hint}]")
+            }
             FileKind::Pdf => format!("[The user attached the PDF \"{name}\" ({size}); this model cannot read PDF files, so its contents were not sent. Ask the user to paste the relevant text.]"),
             FileKind::Binary => format!("[The user attached the file \"{name}\" ({}, {size}); its contents could not be sent because the file type cannot be read as text.]", self.mime),
         }
@@ -479,5 +684,37 @@ mod tests {
     fn bad_input_is_an_error() {
         assert!(Image::from_rgba(2, 2, vec![0; 3]).is_err());
         assert!(Image::from_file_bytes(b"not an image").is_err());
+    }
+
+    #[test]
+    fn cad_and_mesh_files_are_classified_and_inspected() {
+        let dir = std::env::temp_dir().join(format!("omp_attach_cad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let step = b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n#1=SI_UNIT(.MILLI.,.METRE.);\n#2=MANIFOLD_SOLID_BREP('B',#3);\nENDSEC;\nEND-ISO-10303-21;\n";
+        let f_step = File::new_in("bracket.step", step.to_vec(), &dir).unwrap();
+        assert_eq!(f_step.kind, FileKind::Cad);
+        let note = f_step.as_text_in(&dir);
+        assert!(note.contains("AP242") && note.contains("units=mm") && note.contains("cad_import_assembly"), "{note}");
+
+        let urdf = b"<robot name=\"arm\"><link name=\"base\"/><link name=\"l1\"/><joint name=\"j1\" type=\"revolute\"/></robot>";
+        let f_urdf = File::new_in("arm.urdf", urdf.to_vec(), &dir).unwrap();
+        assert_eq!(f_urdf.kind, FileKind::Cad);
+        let unote = f_urdf.as_text_in(&dir);
+        assert!(unote.contains("2 link(s)") && unote.contains("1 joint(s)") && unote.contains("import_robot"), "{unote}");
+
+        let mut bin_stl = vec![0u8; 84 + 50 * 2];
+        bin_stl[80..84].copy_from_slice(&2u32.to_le_bytes());
+        let f_stl = File::new_in("part.stl", bin_stl, &dir).unwrap();
+        assert_eq!(f_stl.kind, FileKind::Mesh);
+        let snote = f_stl.as_text_in(&dir);
+        assert!(snote.contains("binary STL (2 triangle(s))") && snote.contains("import_geometry"), "{snote}");
+
+        let bdf = b"BEGIN BULK\nGRID,1,,0.,0.,0.\nSPC,1,1,123456\nENDDATA\n";
+        let f_bdf = File::new_in("plate.bdf", bdf.to_vec(), &dir).unwrap();
+        assert_eq!(f_bdf.kind, FileKind::Mesh);
+        assert!(f_bdf.as_text_in(&dir).contains("apply_deck=true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

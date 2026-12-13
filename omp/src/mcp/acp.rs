@@ -447,7 +447,13 @@ fn prompt_blocks_in(attachments: &[Attachment], image_ok: bool, embedded_ok: boo
     for a in attachments {
         match a {
             Attachment::Image(i) if image_ok => blocks.push(json!({"type": "image", "data": i.base64(), "mimeType": i.mime})),
-            Attachment::File(f) if f.kind == FileKind::Model => text += &format!("\n\n{}", f.as_text()),
+            Attachment::File(f) if f.kind == FileKind::Model => text += &format!("\n\n{}", f.as_text_in(dir)),
+            Attachment::File(f) if matches!(f.kind, FileKind::Cad | FileKind::Mesh) => {
+                let path = f.save(dir)?;
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                blocks.push(json!({"type": "resource_link", "uri": file_uri(&path), "name": name, "mimeType": f.mime}));
+                text += &format!("\n\n{}", f.as_text_in(dir));
+            }
             Attachment::File(f) if embedded_ok => {
                 let path = f.save(dir)?;
                 let mut res = json!({"uri": file_uri(&path), "mimeType": f.mime});
@@ -1106,6 +1112,12 @@ mod tests {
         let b = prompt_blocks_in(std::slice::from_ref(&bin), false, false, "hi".into(), &dir).unwrap();
         assert_eq!(b[0]["type"], "resource_link");
         assert!(b[1]["text"].as_str().unwrap().contains("cannot receive inline"));
+        // CAD and mesh files are linked + described with import hints instead of dumped inline
+        let step = Attachment::File(File::new_in("part.step", b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec(), &dir).unwrap());
+        let b = prompt_blocks_in(std::slice::from_ref(&step), false, true, "import this".into(), &dir).unwrap();
+        assert_eq!(b[0]["type"], "resource_link");
+        assert_eq!(b[0]["mimeType"], "model/step");
+        assert!(b[1]["text"].as_str().unwrap().contains("cad_import_assembly"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

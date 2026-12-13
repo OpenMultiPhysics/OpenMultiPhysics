@@ -39,49 +39,70 @@ Designed as an **AI-native modeling environment**, OpenMultiPhysics embeds a bui
 
 ## Flagship Multiphysics Gallery
 
-Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --run --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software:
+Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software. All wall-clock solve times were measured on an **Apple M4 Max MacBook Pro** (`--release` profile):
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="omp/assets/demos/cfd_drone.gif" alt="5-Domain Electric Quadcopter Take-Off" width="100%"><br>
       <strong>5-Domain Electric Quadcopter Take-Off</strong> (<code>cfd_drone</code>)<br>
-      <sub>GPU LBM 3D rotor airflow volume + PMSM drives + ESCs + battery thermal + aeroacoustics</sub>
+      <sub>GPU LBM 3D rotor airflow volume + spinning rotors + PMSM drives + ESCs + battery thermal + aeroacoustics</sub><br>
+      <sub><strong>Sim duration:</strong> 0.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 108.8 s</sub>
     </td>
     <td width="50%" align="center">
       <img src="omp/assets/demos/aeroelastic_wing_flutter.gif" alt="3D Aeroelastic Wing Flutter FSI" width="100%"><br>
-      <strong>3D Aeroelastic Flexible Wing Flutter</strong> (<code>aeroelastic_wing_flutter_vg</code>)<br>
-      <sub>Two-way GPU LBM airflow volume + Reissner shell FEA fluid–structure interaction</sub>
+      <strong>3D Aeroelastic Flexible Wing Flutter</strong> (<code>aeroelastic_wing_flutter_vg</code>, 16 m/s)<br>
+      <sub>Two-way GPU LBM airflow volume + Reissner shell FEA fluid–structure interaction</sub><br>
+      <sub><strong>Sim duration:</strong> 1.10 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 56.2 s</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="omp/assets/demos/ev_battery_crush.gif" alt="EV Battery Pole-Impact Crush to Thermal Runaway" width="100%"><br>
-      <strong>EV Battery Pole-Impact Crush &amp; Runaway</strong> (<code>ev_battery_pole_impact_crush</code>)<br>
-      <sub>3D elastoplastic indentation &rarr; internal short &rarr; 4-stage Arrhenius thermal runaway &amp; venting</sub>
+      <strong>EV Battery Pole-Impact Crush &amp; Runaway</strong> (<code>ev_battery_pole_impact_crush</code>, super-critical 1500 kg)<br>
+      <sub>3D elastoplastic indentation &rarr; internal short &rarr; 4-stage Arrhenius thermal runaway &amp; venting (slow-motion playback)</sub><br>
+      <sub><strong>Sim duration:</strong> 0.85 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 10.1 s</sub>
     </td>
     <td width="50%" align="center">
       <img src="omp/assets/demos/mpm_excavation.gif" alt="GPU MLS-MPM Granular Soil Excavation" width="100%"><br>
-      <strong>GPU MLS-MPM Granular Soil Excavation</strong> (<code>mpm_bucket_mesh_excavation</code>)<br>
-      <sub>Cross-vendor GPU Drucker–Prager continuum sand two-way coupled to curved blade mesh</sub>
+      <strong>GPU MLS-MPM Granular Soil Excavation</strong> (<code>mpm_bucket_mesh_excavation</code>, 20k particles)<br>
+      <sub>Cross-vendor GPU Drucker–Prager continuum sand two-way coupled to curved blade mesh</sub><br>
+      <sub><strong>Sim duration:</strong> 1.71 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 5.23 s</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="omp/assets/demos/vbd_cloth_drape.gif" alt="GPU Vertex Block Descent Cloth Drape" width="100%"><br>
-      <strong>GPU Vertex Block Descent (VBD) Contact</strong> (<code>vbd_cloth_drape_contact</code>)<br>
-      <sub>Atomic-free graph-colored nonlinear cloth draping &amp; unilateral friction (1.26 s on Metal)</sub>
+      <img src="omp/assets/demos/klippel_woofer.gif" alt="Nonlinear Klippel Woofer Vibro-Acoustics" width="100%"><br>
+      <strong>Nonlinear Klippel Woofer &amp; Vibro-Acoustics</strong> (<code>klippel_nonlinear_woofer_binaural</code>)<br>
+      <sub>Voice-coil electro-mechanics + thermal compression + WBM acoustic radiation (0.05&times; playback, 135 frames)</sub><br>
+      <sub><strong>Sim duration:</strong> 0.20 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.24 s</sub>
     </td>
     <td width="50%" align="center">
-      <img src="omp/assets/demos/humanoid_leg_codesign.gif" alt="Humanoid 3-DOF Actuator Co-Design" width="100%"><br>
-      <strong>Humanoid 3-DOF Actuator Co-Design</strong> (<code>humanoid_leg_actuator_codesign</code>)<br>
-      <sub>FOC PMSM electric drives, rolling bearings, IMU feedback &amp; electro-thermal co-design</sub>
+      <img src="omp/assets/demos/robot_arm6_pick_place.gif" alt="Six-Axis Robot Pick and Place" width="100%"><br>
+      <strong>Six-Axis Robot Pick and Place</strong> (<code>robot_arm6_pick_place</code>)<br>
+      <sub>6-DOF articulated manipulator with FOC PMSM joint drives, PID loops &amp; physical SMC parallel-jaw grasp</sub><br>
+      <sub><strong>Sim duration:</strong> 7.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 4.88 s</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/chiplet_2p5d.gif" alt="2.5D Chiplet Interposer Thermal and CTE Warpage" width="100%"><br>
+      <strong>2.5D Chiplet Interposer Thermal &amp; Warpage</strong> (<code>pcb_chiplet_2p5d_tsv_thermal_warpage</code>)<br>
+      <sub>DELPHI chiplet stack + TSV thermal spreading + micro-bump fatigue + 3D thermo-elastic CTE warpage</sub><br>
+      <sub><strong>Sim duration:</strong> 2400 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.83 s</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="omp/assets/demos/virtual_welding_cell.gif" alt="Virtual Robotic Welding and Manufacturing Cell" width="100%"><br>
+      <strong>Virtual Robotic Welding &amp; Manufacturing Cell</strong> (<code>mfg_virtual_welding_cell_flagship</code>)<br>
+      <sub>IEC 61131-3 PLC + 6-axis welding robot + VBD tarp + Goldak thermal FEA + thermal vision + AMR LiDAR &amp; conveyor</sub><br>
+      <sub><strong>Sim duration:</strong> 2.00 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 18.5 s</sub>
     </td>
   </tr>
 </table>
 
-> Reproduce any animation locally in one command, e.g.:
-> `omp-cli render cfd_drone --run --frames 0:200:4 --preset pt --spp 384 --volume speed --env studio,ground=catcher --video gif --out cfd_drone.png`
+> Reproduce animations locally, e.g.:
+> `omp-cli render cfd_drone --run --preset pt --spp 256 --volume speed --no-cfd-box --camera-path follow:Airframe:0.44,-0.55,0.28 --env studio,ground=catcher --video gif --out cfd_drone.png`
+> `omp-cli render mfg_virtual_welding_cell_flagship --run --preset enhanced --spp 64 --video gif --out virtual_welding_cell.png`
 
 ---
 

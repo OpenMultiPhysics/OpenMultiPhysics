@@ -35,7 +35,7 @@ use crate::pde::sparse::C64;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Mat, Side};
+use faer::{Mat, MatMut, Side};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -1667,6 +1667,24 @@ impl ConeFilter {
 /// Factors the symmetric positive-definite Helmholtz matrix once with `faer` sparse Cholesky
 /// (`Llt`) and reuses the factorization for both forward filtering and exact transpose adjoint
 /// pullbacks $\mathbf{T}_{e2n}^T (r^2 \mathbf{K}_{\text{lap}} + \mathbf{M})^{-1} \mathbf{T}_{n2e}^T$.
+/// Reusable symbolic Cholesky factorization for [`UnstructuredHelmholtzFilter`] across filter
+/// radii on a fixed mesh topology (verified against the assembled CSC pattern before reuse).
+#[derive(Clone)]
+pub struct HelmholtzSymbolicCache {
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    sym: SymbolicLlt<usize>,
+}
+
+impl fmt::Debug for HelmholtzSymbolicCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelmholtzSymbolicCache")
+            .field("n", &self.col_ptr.len().saturating_sub(1))
+            .field("nnz", &self.row_idx.len())
+            .finish()
+    }
+}
+
 pub struct UnstructuredHelmholtzFilter {
     n_elems: usize,
     n_active_nodes: usize,
@@ -1676,6 +1694,7 @@ pub struct UnstructuredHelmholtzFilter {
     elem_active_nodes: Vec<[usize; 8]>,
     t_e2n: Vec<f64>,
     t_n2e: Vec<f64>,
+    sym_cache: HelmholtzSymbolicCache,
     llt: Llt<usize, f64>,
 }
 
@@ -1696,6 +1715,17 @@ impl UnstructuredHelmholtzFilter {
     /// filter radius `r_min` [m]. Quadratic elements (`Tri6`, `Quad8`, `Tet10`, `Hex20`) use their
     /// corner nodes (`Tri3`, `Quad4`, `Tet4`, `Hex8`).
     pub fn new(mesh: &Mesh, r_min: f64) -> Result<Self, String> {
+        Self::with_cached_symbolic(mesh, r_min, None)
+    }
+
+    /// Assembles and Cholesky-factors the Helmholtz PDE filter, optionally reusing a precomputed
+    /// [`HelmholtzSymbolicCache`] from another filter on the exact same mesh topology (falls back
+    /// cleanly to fresh symbolic analysis if the CSC sparsity pattern differs).
+    pub fn with_cached_symbolic(
+        mesh: &Mesh,
+        r_min: f64,
+        cached_sym: Option<&HelmholtzSymbolicCache>,
+    ) -> Result<Self, String> {
         if mesh.elems.is_empty() {
             return Err("UnstructuredHelmholtzFilter requires non-empty mesh".into());
         }
@@ -1778,9 +1808,22 @@ impl UnstructuredHelmholtzFilter {
 
         let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_active, n_active, &trips)
             .map_err(|e| format!("Helmholtz sparse matrix assembly failed: {e:?}"))?;
-        let sym = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
-            .map_err(|e| format!("Helmholtz symbolic Cholesky failed: {e:?}"))?;
-        let llt = Llt::try_new_with_symbolic(sym, mat.as_ref(), Side::Lower)
+        let sym_ref = mat.symbolic();
+        let sym_cache = match cached_sym {
+            Some(c) if c.col_ptr.as_slice() == sym_ref.col_ptr() && c.row_idx.as_slice() == sym_ref.row_idx() => {
+                c.clone()
+            }
+            _ => {
+                let sym = SymbolicLlt::try_new(sym_ref, Side::Lower)
+                    .map_err(|e| format!("Helmholtz symbolic Cholesky failed: {e:?}"))?;
+                HelmholtzSymbolicCache {
+                    col_ptr: sym_ref.col_ptr().to_vec(),
+                    row_idx: sym_ref.row_idx().to_vec(),
+                    sym,
+                }
+            }
+        };
+        let llt = Llt::try_new_with_symbolic(sym_cache.sym.clone(), mat.as_ref(), Side::Lower)
             .map_err(|e| format!("Helmholtz numeric Cholesky failed: {e:?}"))?;
 
         Ok(Self {
@@ -1792,8 +1835,14 @@ impl UnstructuredHelmholtzFilter {
             elem_active_nodes,
             t_e2n,
             t_n2e,
+            sym_cache,
             llt,
         })
+    }
+
+    /// Cached symbolic Cholesky ordering for reuse across radii on the same mesh.
+    pub fn symbolic_cache(&self) -> &HelmholtzSymbolicCache {
+        &self.sym_cache
     }
 
     pub fn n_elems(&self) -> usize {
@@ -1838,15 +1887,15 @@ impl UnstructuredHelmholtzFilter {
                 rhs[ns[a]] += scatter_w[base + a] * xe;
             }
         }
-        let bm = Mat::<f64>::from_fn(self.n_active_nodes, 1, |i, _| rhs[i]);
-        let sol = self.llt.solve(&bm);
+        self.llt
+            .solve_in_place(MatMut::from_column_major_slice_mut(&mut rhs, self.n_active_nodes, 1));
         let mut out = vec![0.0; self.n_elems];
         for e in 0..self.n_elems {
             let ns = &self.elem_active_nodes[e];
             let base = e * 8;
             let mut s = 0.0;
             for a in 0..self.n_corners {
-                s += gather_w[base + a] * sol[(ns[a], 0)];
+                s += gather_w[base + a] * rhs[ns[a]];
             }
             out[e] = s;
         }

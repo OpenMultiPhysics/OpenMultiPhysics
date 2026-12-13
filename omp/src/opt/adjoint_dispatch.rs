@@ -77,6 +77,8 @@ pub(crate) enum TierADomain {
     GasAcoustic,
     WbmAcoustic,
     FvmShape,
+    /// Central finite-difference shape sensitivity for geometry/CAD-assembly design variables.
+    ShapeFd,
 }
 
 impl TierADomain {
@@ -89,6 +91,7 @@ impl TierADomain {
             TierADomain::GasAcoustic => "Gas Acoustic",
             TierADomain::WbmAcoustic => "WBM",
             TierADomain::FvmShape => "FVM shape",
+            TierADomain::ShapeFd => "Shape FD",
         }
     }
 }
@@ -617,46 +620,6 @@ fn design_unit_to_case_scales(vars: &[crate::opt::schema::DesignVar], case_unit_
         .collect()
 }
 
-fn convert_to_case_unit_val(project: &Project, param: &str, src_unit: &str, val: f64) -> f64 {
-    let from = src_unit.trim();
-    if from.is_empty() {
-        return val;
-    }
-    let Ok(uf) = units::parse_unit(from) else {
-        return val;
-    };
-    let dst = project
-        .cases
-        .params
-        .iter()
-        .find(|p| p.name == param)
-        .map(|p| p.unit.trim())
-        .filter(|u| !u.is_empty());
-    if let Some(to) = dst
-        && let Ok(ut) = units::parse_unit(to)
-        && uf.dim == ut.dim
-        && ut.factor != 0.0
-    {
-        return (val * uf.factor + uf.offset - ut.offset) / ut.factor;
-    }
-    if dst.is_none() {
-        return val * uf.factor + uf.offset;
-    }
-    val
-}
-
-fn build_overrides(project: &Project, codec: &DomainCodec, phys: &[f64]) -> Vec<(String, f64)> {
-    codec
-        .vars()
-        .iter()
-        .enumerate()
-        .map(|(j, v)| {
-            let raw = phys.get(j).copied().unwrap_or(0.0);
-            (v.param.clone(), convert_to_case_unit_val(project, &v.param, &v.unit, raw))
-        })
-        .collect()
-}
-
 // ----------------------------------------------------------------------------- eligibility check & preparation
 
 /// Inspects `project` and `setup` to determine whether exact Tier-A discrete adjoints apply.
@@ -704,18 +667,52 @@ pub(crate) fn try_prepare_adjoint(
         case_unit_scales.push(case_unit_scale(project, &v.param, &v.unit));
     }
 
-    // Disallow design variables bound to dropdown choices or geometry assets.
+    // Disallow design variables bound to dropdown choices.
     for site in base_proj.choice_param_sites() {
         if var_names.contains(&site.param_name) {
             return Err(format!("design variable '{}' controls a discrete dropdown Choice '{}'", site.param_name, site.key));
         }
     }
-    for g in &eval_proj.geometries {
-        for pname in crate::geom::eval::referenced_params_with_assets(g, Some(&eval_proj.geometries)) {
-            if var_names.contains(&pname) {
-                return Err(format!("design variable '{pname}' modifies geometry asset '{}'", g.name));
-            }
+
+    // If any design variable modifies a GeometryAsset or AssemblyAsset parameter, dispatch
+    // the ShapeFd (central finite-difference shape sensitivity) fallback instead of failing.
+    let modifies_geom = eval_proj.geometries.iter().any(|g| {
+        crate::geom::eval::referenced_params_with_assets(g, Some(&eval_proj.geometries))
+            .into_iter()
+            .any(|pname| var_names.contains(&pname))
+    });
+    let modifies_asm = eval_proj.assemblies.iter().any(|asm| {
+        asm.exposed_params
+            .iter()
+            .any(|ep| var_names.contains(&ep.name) || var_names.contains(&ep.param_name))
+            || asm.parts.iter().any(|pt| {
+                pt.parameters.iter().any(|(pname, pdef)| {
+                    pdef.exposed_to_omp
+                        && (var_names.contains(pname)
+                            || var_names.contains(&format!("{}_{}", pt.id, pname)))
+                })
+            })
+    });
+    if modifies_geom || modifies_asm {
+        for obj in &setup.objectives {
+            crate::opt::kpi::check_measurement_expr(&obj.expr)?;
         }
+        for con in &setup.constraints {
+            crate::opt::kpi::check_measurement_expr(&con.expr)?;
+        }
+        return Ok(AdjointEvaluator {
+            domain: TierADomain::ShapeFd,
+            eval_proj,
+            orig_proj: project.clone(),
+            codec: codec.clone(),
+            objectives: setup.objectives.clone(),
+            constraints: setup.constraints.clone(),
+            case_unit_scales,
+            var_index,
+            wbm_face_map: HashMap::new(),
+            wbm_fixed_freq_indices: None,
+            wbm_comp_id: 0,
+        });
     }
 
     let domain = detect_domain(&eval_proj)?;
@@ -1048,6 +1045,7 @@ fn verify_param_sites(
                 ("ac_obstacle" | "ac_wall", "z_rel" | "z_im") => cp.choice("bc") == "Impedance",
                 _ => false,
             },
+            TierADomain::ShapeFd => true,
         };
 
         if !supported {
@@ -1229,7 +1227,7 @@ impl AdjointEvaluator {
     pub(crate) fn evaluate(&self, u: &[f64], need_grad: bool) -> Result<AdjointEvalOut, AdjointEvalError> {
         let t0 = Instant::now();
         let phys = self.codec.decode(u);
-        let overrides = build_overrides(&self.orig_proj, &self.codec, &phys);
+        let overrides = super::engine::design_overrides(&self.orig_proj, &self.codec, &phys);
         let scales = design_unit_to_case_scales(self.codec.vars(), &self.case_unit_scales, &phys);
 
         let mut ov_proj = self.eval_proj.clone();
@@ -1243,6 +1241,7 @@ impl AdjointEvaluator {
             TierADomain::GasAcoustic => self.eval_gas_acoustic(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::WbmAcoustic => self.eval_wbm_acoustic(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::FvmShape => self.eval_fvm_shape(&ov_proj, phys, overrides, scales, need_grad, t0),
+            TierADomain::ShapeFd => self.eval_shape_fd(&ov_proj, u, phys, overrides, scales, need_grad, t0),
         }
     }
 
@@ -1350,6 +1349,145 @@ impl AdjointEvaluator {
 
     fn to_unit_grad(&self, grad_case: &[f64], scales: &[f64]) -> Vec<f64> {
         grad_case.iter().zip(scales).map(|(&g, &s)| g * s).collect()
+    }
+
+    // ------------------------------------------------------------------------- Domain 6: Shape FD fallback
+
+    /// Central finite-difference shape sensitivity in unit coordinates `u` for models whose
+    /// design variables modify parametric [`crate::geom::GeometryAsset`] or
+    /// [`omp_cad::AssemblyAsset`] dimensions.
+    ///
+    /// Uses central differences $\frac{J(\mathbf{u}+h\mathbf{e}_j) - J(\mathbf{u}-h\mathbf{e}_j)}{2h}$
+    /// in the interior of $[0, 1]^d$, automatically falling back to one-sided differences near
+    /// box boundaries or when one perturbed candidate hits an invalid B-rep rebuild.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shape_fd(
+        &self,
+        ov_proj: &Project,
+        u: &[f64],
+        phys: Vec<f64>,
+        overrides: Vec<(String, f64)>,
+        scales: Vec<f64>,
+        need_grad: bool,
+        t0: Instant,
+    ) -> Result<AdjointEvalOut, AdjointEvalError> {
+        let run_one = |proj: &Project| -> Result<CaseResult, String> {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let res = crate::run::run_case_with_mode(
+                proj,
+                0,
+                crate::run::EvalMode::KpiOnly,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+                None,
+            );
+            if let Some(err) = res.error {
+                return Err(err);
+            }
+            Ok(res)
+        };
+
+        let mut res0 = run_one(ov_proj).map_err(AdjointEvalError::Failed)?;
+        res0.wall_time = t0.elapsed().as_secs_f64();
+        let (cand, f0, _, _) = self.finalize_eval(phys, &overrides, &scales, &res0, false)?;
+        if !need_grad {
+            return Ok(AdjointEvalOut {
+                candidate: cand,
+                f_scalar: f0,
+                grad_f_u: vec![],
+                jac_cons_u: vec![],
+            });
+        }
+
+        let d = self.codec.dim();
+        let k_con = self.constraints.len();
+        let mut grad_f_u = vec![0.0_f64; d];
+        let mut jac_cons_u = vec![vec![0.0_f64; d]; k_con];
+        let h_nom = 1e-3_f64;
+
+        let eval_at_u = |u_pert: &[f64]| -> Result<(f64, Vec<f64>), String> {
+            let p_pert = self.codec.decode(u_pert);
+            let ov_pert = super::engine::design_overrides(&self.orig_proj, &self.codec, &p_pert);
+            let sc_pert = design_unit_to_case_scales(self.codec.vars(), &self.case_unit_scales, &p_pert);
+            let mut proj_pert = self.eval_proj.clone();
+            proj_pert.cases = proj_pert.cases.with_overrides(0, &ov_pert);
+            let r = run_one(&proj_pert)?;
+            let (c, fs, _, _) = self
+                .finalize_eval(p_pert, &ov_pert, &sc_pert, &r, false)
+                .map_err(|e| match e {
+                    AdjointEvalError::Failed(m) | AdjointEvalError::Unsupported(m) => m,
+                })?;
+            Ok((fs, c.constraints))
+        };
+
+        for j in 0..d {
+            let u_j = u[j];
+            let hi_step = (1.0 - u_j).min(h_nom);
+            let lo_step = u_j.min(h_nom);
+
+            let plus_res = if hi_step > 1e-12 {
+                let mut up = u.to_vec();
+                up[j] = (u_j + hi_step).clamp(0.0, 1.0);
+                let du = up[j] - u_j;
+                if du.abs() > 1e-12 {
+                    eval_at_u(&up).ok().map(|v| (du, v))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let minus_res = if lo_step > 1e-12 {
+                let mut um = u.to_vec();
+                um[j] = (u_j - lo_step).clamp(0.0, 1.0);
+                let du = u_j - um[j];
+                if du.abs() > 1e-12 {
+                    eval_at_u(&um).ok().map(|v| (du, v))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            match (plus_res, minus_res) {
+                (Some((dp, (fp, gp))), Some((dm, (fm, gm)))) => {
+                    let span = dp + dm;
+                    grad_f_u[j] = (fp - fm) / span;
+                    for m in 0..k_con {
+                        jac_cons_u[m][j] = (gp[m] - gm[m]) / span;
+                    }
+                }
+                (Some((dp, (fp, gp))), None) => {
+                    grad_f_u[j] = (fp - f0) / dp;
+                    for m in 0..k_con {
+                        jac_cons_u[m][j] = (gp[m] - cand.constraints[m]) / dp;
+                    }
+                }
+                (None, Some((dm, (fm, gm)))) => {
+                    grad_f_u[j] = (f0 - fm) / dm;
+                    for m in 0..k_con {
+                        jac_cons_u[m][j] = (cand.constraints[m] - gm[m]) / dm;
+                    }
+                }
+                (None, None) => {
+                    return Err(AdjointEvalError::Failed(format!(
+                        "ShapeFd: both forward and backward shape perturbations failed for variable index {j}"
+                    )));
+                }
+            }
+        }
+
+        let mut cand_out = cand;
+        cand_out.wall_time = t0.elapsed().as_secs_f64();
+        Ok(AdjointEvalOut {
+            candidate: cand_out,
+            f_scalar: f0,
+            grad_f_u,
+            jac_cons_u,
+        })
     }
 
     // ------------------------------------------------------------------------- Domain 5: FVM shape
@@ -3992,6 +4130,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: Default::default(),
+            cad_link: None,
         }
     }
 

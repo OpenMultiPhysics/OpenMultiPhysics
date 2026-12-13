@@ -286,6 +286,15 @@ fn merge_stage_snapshot(mut base: TopologySnapshot, next: TopologySnapshot) -> T
     if next.mesh_3d.is_some() {
         base.mesh_3d = next.mesh_3d;
     }
+    if !next.annotations_2d.is_empty() {
+        base.annotations_2d = next.annotations_2d;
+    }
+    if next.extrusion_thickness_m.is_some() {
+        base.extrusion_thickness_m = next.extrusion_thickness_m;
+    }
+    if next.cad_assembly_id.is_some() {
+        base.cad_assembly_id = next.cad_assembly_id;
+    }
     for (k, v) in next.summary_metrics {
         base.summary_metrics.insert(k, v);
     }

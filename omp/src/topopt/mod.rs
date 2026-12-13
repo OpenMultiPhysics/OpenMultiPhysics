@@ -28,14 +28,25 @@
 //!   stress, compliant mechanisms, RAMP modal frequencies, static $k=0$ cyclic symmetry + centrifugal
 //!   overspeed stress with no-tension radial magnet load transfer, thermo-elasticity, Cholesky/AMG-PCG).
 
+pub mod cad_geom;
 pub mod comps;
+pub mod driver;
 pub mod eval_assembly;
 pub mod eval_fluid_cht;
 pub mod eval_motor;
 pub mod eval_solid;
 pub mod eval_wave;
+pub mod map_extract;
 pub mod mma;
 pub mod orchestrator;
+
+pub use cad_geom::{
+    CadDomainMask2D, CadDomainSdf3D, build_surface_mesh_preview, cad_assembly_to_domain_2d,
+    cad_assembly_to_multiregion_sdf_3d, contours_2d_to_solidcraft_host,
+    export_contours_2d_to_step, gearbox_params_to_solidcraft_host, promote_snapshot_to_assembly,
+    snapshot_to_surface_mesh_3d,
+};
+pub use driver::{DensityMmaConfig, DensityMmaEval, DensityMmaOutcome, LuCache};
 
 pub use eval_assembly::{
     GearboxHousingTopOpt, GradedTpmsPanelTopOpt, RebuildBenchmarkReport, TpmsPanelLoadMode,
@@ -52,7 +63,7 @@ pub use eval_motor::{
     MagAdjointResult, MotorHarnessOptions, MotorHighFidelityReport, MotorParamMode,
     MotorTopOptSpec, ReluctivityInterpolation, RotorDfmSpec, WltcRopEval, WltcRopPoint,
     compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint, eval_wltc_rop_from_drive,
-    eval_wltc_rop_from_map, maxwell_stress_band_normals,
+    eval_wltc_rop_from_map, maxwell_stress_band_normals, verify_candidate_high_fidelity_from_spec,
 };
 pub use eval_solid::{
     ComplianceAndStressResult, ComplianceResult, ConductivityInterpolation, CyclicStaticReduction,
@@ -163,7 +174,41 @@ pub struct ContourPoly {
     pub pts: Vec<[f64; 2]>,
 }
 
-/// Compact 3D triangle surface mesh stored in a [`TopologySnapshot`] for interactive 3D orbit viewing & STL export.
+/// Compact 2D engineering context annotation overlaid on a [`TopologySnapshot`] in the viewer
+/// (fixed supports, applied loads, pin/bolt holes, keep-in/keep-out ports, symmetry axes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TopOptAnnotation2D {
+    FixedEdge {
+        a: [f64; 2],
+        b: [f64; 2],
+        label: String,
+    },
+    ForceArrow {
+        origin: [f64; 2],
+        dir: [f64; 2],
+        label: String,
+    },
+    PinHole {
+        center: [f64; 2],
+        radius: f64,
+        keep_in_radius: Option<f64>,
+        label: String,
+    },
+    SymmetryAxis {
+        a: [f64; 2],
+        b: [f64; 2],
+        label: String,
+    },
+    PortZone {
+        min: [f64; 2],
+        max: [f64; 2],
+        label: String,
+        color: [u8; 4],
+    },
+}
+
+/// Compact 3D triangle surface mesh stored in a [`TopologySnapshot`] for interactive 3D orbit
+/// viewing, physics scalar overlays, and CAD/AM export (STL, 3MF, OBJ, GLB, STEP).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceMeshPreview {
     /// Vertex positions in SI meters `[x, y, z]`.
@@ -173,6 +218,18 @@ pub struct SurfaceMeshPreview {
     /// Display RGBA color `[r, g, b, a]`.
     pub color: [u8; 4],
     pub label: String,
+    /// Optional per-vertex outward unit normals (same length as `verts`) for smooth shading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertex_normals: Vec<[f32; 3]>,
+    /// Optional per-vertex scalar field (e.g. von Mises stress [MPa], T [K], |u| [mm]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertex_scalars: Vec<f32>,
+    /// Human-readable label for `vertex_scalars`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scalar_label: String,
+    /// Physical unit string for `vertex_scalars`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scalar_unit: String,
 }
 
 /// Compact lightweight visual & diagnostic snapshot of an evaluated topology candidate.
@@ -192,17 +249,89 @@ pub struct TopologySnapshot {
     pub contours: Vec<ContourPoly>,
     /// Optional 3D summary metrics (`volume_m3`, `surface_area_m2`, `watertight`).
     pub summary_metrics: BTreeMap<String, f64>,
-    /// Optional 3D watertight surface mesh preview for 3D topology optimization studies.
+    /// Optional 3D watertight surface mesh preview for 2D-extruded and 3D topology studies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_3d: Option<SurfaceMeshPreview>,
+    /// Optional engineering annotations (loads, fixtures, bolt bosses, ports, symmetry lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations_2d: Vec<TopOptAnnotation2D>,
+    /// Optional out-of-plane extrusion thickness [m] for 2D-to-3D CAD / STEP / STL / 3MF export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extrusion_thickness_m: Option<f64>,
+    /// Optional linked parametric CAD assembly ID in `Project::assemblies`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_assembly_id: Option<String>,
 }
 
-/// Extracts smooth 2D iso-contours (`rho >= iso` solid) from a cell-centered 2D scalar grid
-/// stored in column-major (`ix * ny + iy`) order using Marching Squares on
-/// [`crate::geom::implicit::Implicit2D::DensityGrid2D`] with light non-shrinking Taubin smoothing.
+/// Removes tiny disconnected solid speckles (`< min_cells`) from a column-major 2D density grid
+/// (`ix * ny + iy`) using 4-connected BFS on `rho >= iso`. Keeps the main connected load-bearing
+/// components intact while eliminating noisy single-cell islands before contour extraction.
+pub fn prune_small_islands_2d(
+    nx: usize,
+    ny: usize,
+    rho_col_major: &[f64],
+    iso: f64,
+    min_cells: usize,
+) -> Vec<f64> {
+    let mut out = rho_col_major[..nx.saturating_mul(ny).min(rho_col_major.len())].to_vec();
+    if nx < 2 || ny < 2 || out.len() < nx * ny || min_cells <= 1 {
+        return out;
+    }
+    let n = nx * ny;
+    let mut visited = vec![false; n];
+    let mut comp = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
+
+    for ix in 0..nx {
+        for iy in 0..ny {
+            let idx = ix * ny + iy;
+            if visited[idx] || out[idx] < iso {
+                continue;
+            }
+            visited[idx] = true;
+            comp.clear();
+            queue.push_back((ix, iy));
+            while let Some((cx, cy)) = queue.pop_front() {
+                comp.push(cx * ny + cy);
+                let nbrs = [
+                    (cx.wrapping_sub(1), cy, cx > 0),
+                    (cx + 1, cy, cx + 1 < nx),
+                    (cx, cy.wrapping_sub(1), cy > 0),
+                    (cx, cy + 1, cy + 1 < ny),
+                ];
+                for (nx_i, ny_i, ok) in nbrs {
+                    if !ok {
+                        continue;
+                    }
+                    let nidx = nx_i * ny + ny_i;
+                    if !visited[nidx] && out[nidx] >= iso {
+                        visited[nidx] = true;
+                        queue.push_back((nx_i, ny_i));
+                    }
+                }
+            }
+            components.push(comp.clone());
+        }
+    }
+    // Never prune away the single largest component even on very small grids.
+    let largest = components.iter().map(Vec::len).max().unwrap_or(0);
+    for c in components {
+        if c.len() < min_cells && c.len() < largest {
+            for idx in c {
+                out[idx] = (iso * 0.25).min(0.05);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts smooth, boundary-pinned 2D iso-contours (`rho >= iso` solid) from a cell-centered 2D
+/// scalar grid stored in column-major (`ix * ny + iy`) order using Marching Squares on
+/// [`crate::geom::implicit::Implicit2D::DensityGrid2D`].
 ///
-/// The grid spans `bbox = ([xmin, ymin], [xmax, ymax])` [m] with cell sizes
-/// `dx = (xmax - xmin) / nx` and `dy = (ymax - ymin) / ny`.
+/// Applies small-island speckle pruning, boundary-pinned Taubin smoothing (preserving crisp flat
+/// support/load faces), and light redundant-collinear cleanup.
 pub fn extract_density_contours_2d(
     bbox: ([f64; 2], [f64; 2]),
     nx: usize,
@@ -219,39 +348,72 @@ pub fn extract_density_contours_2d(
     if !(dx.is_finite() && dy.is_finite() && dx > 1e-15 && dy > 1e-15) {
         return Vec::new();
     }
+    let min_island = ((nx * ny) / 250).clamp(2, 6);
+    let cleaned = prune_small_islands_2d(nx, ny, rho_col_major, iso, min_island);
+    // Pad by a 1-cell exterior void halo so outer solid boundaries close cleanly along the domain
+    // perimeter instead of leaving open polylines at the bounding box edges.
+    let pnx = nx + 2;
+    let pny = ny + 2;
+    let mut padded = vec![0.0_f64; pnx * pny];
+    for ix in 0..nx {
+        for iy in 0..ny {
+            padded[(ix + 1) * pny + (iy + 1)] = cleaned[ix * ny + iy];
+        }
+    }
+    let pad_bbox = [
+        [bbox.0[0] - dx, bbox.0[1] - dy],
+        [bbox.1[0] + dx, bbox.1[1] + dy],
+    ];
     let iso_sdf = crate::geom::implicit::Implicit2D::DensityGrid2D {
-        origin: [bbox.0[0] + 0.5 * dx, bbox.0[1] + 0.5 * dy],
+        origin: [pad_bbox[0][0] + 0.5 * dx, pad_bbox[0][1] + 0.5 * dy],
         dx,
         dy,
-        nx,
-        ny,
-        rho: rho_col_major[..nx * ny].to_vec(),
+        nx: pnx,
+        ny: pny,
+        rho: padded,
         iso,
     };
-    let ms_nx = (nx * 2).clamp(8, 128);
-    let ms_ny = (ny * 2).clamp(8, 128);
+    let ms_nx = (pnx * 2).clamp(12, 160);
+    let ms_ny = (pny * 2).clamp(12, 160);
     let raw = crate::geom::export_implicit::extract_contours_2d(
         &iso_sdf,
-        [bbox.0, bbox.1],
+        pad_bbox,
         ms_nx,
         ms_ny,
         0.0,
         0,
     );
+    let pin_tol = 0.65 * dx.max(dy);
+    let min_area = 0.35 * dx * dy;
     raw.into_iter()
-        .map(|mut c| {
+        .filter_map(|mut c| {
+            // Clamp padded boundary vertices back onto the exact domain box before smoothing.
+            for pt in &mut c.points {
+                pt[0] = pt[0].clamp(bbox.0[0], bbox.1[0]);
+                pt[1] = pt[1].clamp(bbox.0[1], bbox.1[1]);
+            }
             if c.points.len() >= 4 {
-                crate::geom::export_implicit::smooth_contour_taubin(&mut c, 2, 0.30, -0.31);
+                crate::geom::export_implicit::smooth_contour_taubin_pinned(
+                    &mut c,
+                    4,
+                    0.35,
+                    -0.36,
+                    [bbox.0, bbox.1],
+                    pin_tol,
+                );
                 for pt in &mut c.points {
                     pt[0] = pt[0].clamp(bbox.0[0], bbox.1[0]);
                     pt[1] = pt[1].clamp(bbox.0[1], bbox.1[1]);
                 }
             }
-            ContourPoly {
+            if c.closed && c.signed_area().abs() < min_area {
+                return None;
+            }
+            Some(ContourPoly {
                 region: region.to_string(),
                 closed: c.closed,
                 pts: c.points,
-            }
+            })
         })
         .collect()
 }

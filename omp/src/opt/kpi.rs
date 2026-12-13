@@ -105,6 +105,12 @@ const FUNCS: &[(&str, usize, usize)] = &[
     ("spectrum_min", 1, 1),
     ("spectrum_at", 2, 2),
     ("user_kpi", 2, 18),
+    // Built-in CAD, workcell, and DFM KPIs
+    ("cad_min_clearance", 0, 1),
+    ("cad_interference_volume", 0, 1),
+    ("cad_total_mass", 0, 1),
+    ("workcell_joint_margin", 0, 3),
+    ("dfm_min_wall_thickness", 0, 1),
 ];
 
 // ----------------------------------------------------------------------------------------- parser
@@ -443,6 +449,28 @@ fn check_node(n: &MeasNode) -> Result<(), String> {
                     }
                     Ok(())
                 }
+                "cad_min_clearance"
+                | "cad_interference_volume"
+                | "cad_total_mass"
+                | "dfm_min_wall_thickness" => {
+                    if let Some(a0) = args.first() {
+                        check_str(a0, "assembly or part")?;
+                    }
+                    Ok(())
+                }
+                "workcell_joint_margin" => {
+                    if args.len() == 2 {
+                        return Err("workcell_joint_margin() takes 0, 1, or 3 arguments, not 2".into());
+                    }
+                    if let Some(a0) = args.first() {
+                        check_str(a0, "joint or channel")?;
+                    }
+                    if args.len() == 3 {
+                        check_node(&args[1])?;
+                        check_node(&args[2])?;
+                    }
+                    Ok(())
+                }
                 _ => {
                     for a in args {
                         check_node(a)?;
@@ -730,6 +758,11 @@ fn const_eval(n: &MeasNode) -> Option<f64> {
                     | "spectrum_min"
                     | "spectrum_at"
                     | "user_kpi"
+                    | "cad_min_clearance"
+                    | "cad_interference_volume"
+                    | "cad_total_mass"
+                    | "workcell_joint_margin"
+                    | "dfm_min_wall_thickness"
             ) {
                 return None;
             }
@@ -2175,6 +2208,90 @@ impl Ev<'_> {
                 }
                 Ok(self.weighted_from_unit(v, &unit, weighted))
             }
+            "cad_min_clearance" => {
+                let target = if args.len() == 1 {
+                    Some(Self::str_arg(args, 0, "cad_min_clearance")?)
+                } else {
+                    None
+                };
+                let v = cad_min_clearance(self.res, target)?;
+                let comp = target.unwrap_or("CAD").to_string();
+                Ok(self.leaf_from_unit(
+                    v,
+                    "m",
+                    KpiLeaf::Metric { comp, name: "min_clearance".into() },
+                ))
+            }
+            "cad_interference_volume" => {
+                let target = if args.len() == 1 {
+                    Some(Self::str_arg(args, 0, "cad_interference_volume")?)
+                } else {
+                    None
+                };
+                let v = cad_interference_volume(self.res, target)?;
+                let comp = target.unwrap_or("CAD").to_string();
+                Ok(self.leaf_from_unit(
+                    v,
+                    "m^3",
+                    KpiLeaf::Metric { comp, name: "interference_volume".into() },
+                ))
+            }
+            "cad_total_mass" => {
+                let target = if args.len() == 1 {
+                    Some(Self::str_arg(args, 0, "cad_total_mass")?)
+                } else {
+                    None
+                };
+                let v = cad_total_mass(self.res, target)?;
+                let comp = target.unwrap_or("CAD").to_string();
+                Ok(self.leaf_from_unit(
+                    v,
+                    "kg",
+                    KpiLeaf::Metric { comp, name: "total_mass".into() },
+                ))
+            }
+            "dfm_min_wall_thickness" => {
+                let target = if args.len() == 1 {
+                    Some(Self::str_arg(args, 0, "dfm_min_wall_thickness")?)
+                } else {
+                    None
+                };
+                let v = dfm_min_wall_thickness(self.res, target)?;
+                let comp = target.unwrap_or("CAD").to_string();
+                Ok(self.leaf_from_unit(
+                    v,
+                    "m",
+                    KpiLeaf::Metric { comp, name: "dfm_min_wall_thickness".into() },
+                ))
+            }
+            "workcell_joint_margin" => {
+                if args.len() == 3 {
+                    let ch = Self::str_arg(args, 0, "workcell_joint_margin")?;
+                    let lo_q = self.ev(&args[1])?;
+                    let hi_q = self.ev(&args[2])?;
+                    self.check_no_deriv(lo_q, "workcell_joint_margin() lower limit")?;
+                    self.check_no_deriv(hi_q, "workcell_joint_margin() upper limit")?;
+                    let (_, meta, _) = resolve_channel(self.res, ch)?;
+                    let unit = meta.unit.clone();
+                    let v = workcell_joint_margin(self.res, Some(ch), Some((lo_q.v, hi_q.v)))?;
+                    Ok(from_unit(v, &unit, self.strict))
+                } else {
+                    let target = if args.len() == 1 {
+                        Some(Self::str_arg(args, 0, "workcell_joint_margin")?)
+                    } else {
+                        None
+                    };
+                    let v = workcell_joint_margin(self.res, target, None)?;
+                    let unit = lookup_metric_unit(self.res, target, "workcell_joint_margin")
+                        .unwrap_or_else(|| "rad".into());
+                    let comp = target.unwrap_or("Workcell").to_string();
+                    Ok(self.leaf_from_unit(
+                        v,
+                        &unit,
+                        KpiLeaf::Metric { comp, name: "workcell_joint_margin".into() },
+                    ))
+                }
+            }
             _ => {
                 let mut qs = Vec::with_capacity(args.len());
                 for a in args {
@@ -2540,4 +2657,380 @@ pub fn eval_constraint_margin(
         CmpOp::Eq => (val - con.limit).abs() - con.tol,
     };
     Ok(g)
+}
+
+// ----------------------------------------------------------------------------- Built-in CAD / Workcell / DFM KPIs
+
+fn lookup_cad_metric(
+    res: &CaseResult,
+    scope: Option<&str>,
+    default_comp: &str,
+    metric_name: &str,
+) -> Option<(f64, String)> {
+    let scope_trimmed = scope.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(sc) = scope_trimmed {
+        if let Some(m) = res
+            .metrics
+            .iter()
+            .find(|m| m.0.trim().eq_ignore_ascii_case(sc) && m.1.trim().eq_ignore_ascii_case(metric_name))
+            && m.2.is_finite()
+        {
+            return Some((m.2, m.3.clone()));
+        }
+        return None;
+    }
+    res.metrics
+        .iter()
+        .find(|m| {
+            m.0.trim().eq_ignore_ascii_case(default_comp)
+                && m.1.trim().eq_ignore_ascii_case(metric_name)
+                && m.2.is_finite()
+        })
+        .or_else(|| {
+            res.metrics
+                .iter()
+                .find(|m| m.1.trim().eq_ignore_ascii_case(metric_name) && m.2.is_finite())
+        })
+        .map(|m| (m.2, m.3.clone()))
+}
+
+fn lookup_metric_unit(res: &CaseResult, scope: Option<&str>, metric_name: &str) -> Option<String> {
+    lookup_cad_metric(res, scope, "Workcell", metric_name).map(|(_, u)| u)
+}
+
+/// Minimum surface-to-surface clearance across assembly instances (`m`; `0.0` when clashing).
+pub fn cad_min_clearance(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
+    lookup_cad_metric(res, assembly, "CAD", "min_clearance")
+        .map(|(v, _)| v)
+        .ok_or_else(|| match assembly {
+            Some(a) => format!("cad_min_clearance: no clearance metric recorded for '{a}'"),
+            None => "cad_min_clearance: no CAD clearance metric recorded in CaseResult".into(),
+        })
+}
+
+/// Total estimated volumetric interference across assembly instances (`m^3`; `0.0` when clash-free).
+pub fn cad_interference_volume(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
+    lookup_cad_metric(res, assembly, "CAD", "interference_volume")
+        .map(|(v, _)| v)
+        .ok_or_else(|| match assembly {
+            Some(a) => format!("cad_interference_volume: no interference metric recorded for '{a}'"),
+            None => "cad_interference_volume: no CAD interference metric recorded in CaseResult".into(),
+        })
+}
+
+/// Total CAD assembly mass across all active instances (`kg`).
+pub fn cad_total_mass(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
+    lookup_cad_metric(res, assembly, "CAD", "total_mass")
+        .map(|(v, _)| v)
+        .ok_or_else(|| match assembly {
+            Some(a) => format!("cad_total_mass: no total mass metric recorded for '{a}'"),
+            None => "cad_total_mass: no CAD total mass metric recorded in CaseResult".into(),
+        })
+}
+
+/// Minimum signed safety margin to joint travel limits:
+/// $$m = \min_k \min\bigl(q(t_k) - q_{\min},\; q_{\max} - q(t_k)\bigr)$$
+/// Positive when strictly inside `[lim_min, lim_max]`, negative when exceeding limits.
+pub fn workcell_joint_margin(
+    res: &CaseResult,
+    channel: Option<&str>,
+    limits: Option<(f64, f64)>,
+) -> Result<f64, String> {
+    if let (Some(ch), Some((lo, hi))) = (channel, limits) {
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(format!(
+                "workcell_joint_margin: invalid joint limits [{lo}, {hi}] (require lo < hi)"
+            ));
+        }
+        let (_, _, vals) = resolve_channel(res, ch)?;
+        let fv = finite_values(vals, ch)?;
+        let margin = fv
+            .iter()
+            .fold(f64::INFINITY, |m, &q| m.min(q - lo).min(hi - q));
+        return Ok(margin);
+    }
+    lookup_cad_metric(res, channel, "Workcell", "workcell_joint_margin")
+        .map(|(v, _)| v)
+        .ok_or_else(|| match channel {
+            Some(c) => format!("workcell_joint_margin: no joint margin metric recorded for '{c}'"),
+            None => "workcell_joint_margin: no workcell joint margin metric recorded in CaseResult".into(),
+        })
+}
+
+/// Minimum wall thickness (`m`) measured via opposing-normal inward ray casting on evaluated
+/// CAD solids / geometry assets.
+pub fn dfm_min_wall_thickness(res: &CaseResult, part: Option<&str>) -> Result<f64, String> {
+    lookup_cad_metric(res, part, "CAD", "dfm_min_wall_thickness")
+        .map(|(v, _)| v)
+        .ok_or_else(|| match part {
+            Some(p) => format!("dfm_min_wall_thickness: no wall-thickness metric recorded for '{p}'"),
+            None => "dfm_min_wall_thickness: no DFM wall-thickness metric recorded in CaseResult".into(),
+        })
+}
+
+/// Computes minimum opposing-normal wall thickness (`m`) of a closed triangle mesh using
+/// Möller–Trumbore inward ray-triangle intersection ($\mathbf{r}(s) = \mathbf{c}_i - s\hat{\mathbf{n}}_i$
+/// against triangles $j \ne i$ with $\hat{\mathbf{n}}_j \cdot \hat{\mathbf{n}}_i < -0.5$).
+pub fn estimate_mesh_min_wall_thickness(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Option<f64> {
+    if verts.is_empty() || tris.len() < 4 {
+        return None;
+    }
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let len3 = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+
+    let mut tri_geom: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3])> =
+        Vec::with_capacity(tris.len());
+    for &[i0, i1, i2] in tris {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            verts.get(i0 as usize),
+            verts.get(i1 as usize),
+            verts.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let cr = cross3(sub3(p1, p0), sub3(p2, p0));
+        let cl = len3(cr);
+        if cl <= 1e-18 {
+            continue;
+        }
+        let n = [cr[0] / cl, cr[1] / cl, cr[2] / cl];
+        let c = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        tri_geom.push((p0, p1, p2, c, n));
+    }
+    if tri_geom.len() < 4 {
+        return None;
+    }
+
+    let stride = (tri_geom.len() / 192).max(1);
+    let mut min_t = f64::INFINITY;
+    for (idx_i, &(_, _, _, ci, ni)) in tri_geom.iter().enumerate().step_by(stride) {
+        let dir = [-ni[0], -ni[1], -ni[2]];
+        let mut best_ray = f64::INFINITY;
+        for (idx_j, &(p0, p1, p2, _, nj)) in tri_geom.iter().enumerate() {
+            if idx_i == idx_j || dot3(ni, nj) >= -0.5 {
+                continue;
+            }
+            // Möller–Trumbore ray-triangle intersection.
+            let e1 = sub3(p1, p0);
+            let e2 = sub3(p2, p0);
+            let h = cross3(dir, e2);
+            let a = dot3(e1, h);
+            if a.abs() < 1e-15 {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = sub3(ci, p0);
+            let u = f * dot3(s, h);
+            if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+                continue;
+            }
+            let q = cross3(s, e1);
+            let v = f * dot3(dir, q);
+            if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                continue;
+            }
+            let t = f * dot3(e2, q);
+            if t > 1e-7 && t < best_ray {
+                best_ray = t;
+            }
+        }
+        if best_ray.is_finite() && best_ray < min_t {
+            min_t = best_ray;
+        }
+    }
+    (min_t.is_finite() && min_t > 0.0).then_some(min_t)
+}
+
+/// Computes CAD clearance, interference volume, total mass, DFM minimum wall thickness,
+/// and workcell joint travel margins for `project` / `res`, returning entries ready to
+/// append into [`CaseResult::metrics`].
+pub fn compute_project_cad_kpi_metrics(
+    project: &crate::model::Project,
+    case: usize,
+    res: &CaseResult,
+) -> Vec<(String, String, f64, String)> {
+    let mut out: Vec<(String, String, f64, String)> = Vec::new();
+    let mut global_min_clearance = f64::INFINITY;
+    let mut global_inter_vol = 0.0_f64;
+    let mut global_mass = 0.0_f64;
+    let mut has_asm_mass = false;
+    let mut global_min_wall = f64::INFINITY;
+
+    if !project.assemblies.is_empty() {
+        let mut cache = omp_cad::PartEvalCache::new();
+        for asm in &project.assemblies {
+            if let Ok(ev) = crate::geom::cad_bridge::evaluate_assembly_for_case(
+                asm,
+                &project.cases,
+                case,
+                &project.materials,
+                &mut cache,
+            ) {
+                has_asm_mass = true;
+                global_mass += ev.total_mass;
+                out.push((asm.name.clone(), "total_mass".into(), ev.total_mass, "kg".into()));
+
+                let pairs = omp_cad::measure_interference(asm, &ev.solids);
+                let asm_clear = pairs
+                    .iter()
+                    .map(|p| if p.intersects { 0.0 } else { p.min_clearance })
+                    .fold(f64::INFINITY, f64::min);
+                let asm_ivol: f64 = pairs.iter().map(|p| p.overlap_volume_est).sum();
+                if asm_clear.is_finite() {
+                    global_min_clearance = global_min_clearance.min(asm_clear);
+                    out.push((asm.name.clone(), "min_clearance".into(), asm_clear, "m".into()));
+                }
+                global_inter_vol += asm_ivol;
+                out.push((
+                    asm.name.clone(),
+                    "interference_volume".into(),
+                    asm_ivol,
+                    "m^3".into(),
+                ));
+
+                let mut asm_wall = f64::INFINITY;
+                for (pid, solid) in &ev.solids {
+                    if let Some(wt) = estimate_mesh_min_wall_thickness(&solid.verts, &solid.tris) {
+                        asm_wall = asm_wall.min(wt);
+                        global_min_wall = global_min_wall.min(wt);
+                        out.push((pid.clone(), "dfm_min_wall_thickness".into(), wt, "m".into()));
+                    }
+                }
+                if asm_wall.is_finite() {
+                    out.push((
+                        asm.name.clone(),
+                        "dfm_min_wall_thickness".into(),
+                        asm_wall,
+                        "m".into(),
+                    ));
+                }
+            }
+        }
+    } else if !project.geometries.is_empty() {
+        let env = crate::geom::eval::case_env(&project.cases, case);
+        for g in &project.geometries {
+            if g.dim == crate::geom::GeomDim::D3
+                && let Ok(pm) = crate::geom::eval::eval_preview(g, &env, Some(&project.geometries))
+                && let Some(wt) = estimate_mesh_min_wall_thickness(&pm.verts, &pm.tris)
+            {
+                global_min_wall = global_min_wall.min(wt);
+                out.push((
+                    g.name.clone(),
+                    "dfm_min_wall_thickness".into(),
+                    wt,
+                    "m".into(),
+                ));
+            }
+        }
+    }
+
+    if !has_asm_mass {
+        let mut body_mass = 0.0;
+        let mut any_body = false;
+        for c in &project.components {
+            if c.kind == "body"
+                && let Some(crate::model::Value::Num(m)) = c.params.get("mass")
+                && m.is_finite()
+                && *m > 0.0
+            {
+                body_mass += *m;
+                any_body = true;
+            }
+        }
+        if any_body {
+            global_mass = body_mass;
+            has_asm_mass = true;
+        }
+    }
+
+    if global_min_clearance.is_finite() {
+        out.push(("CAD".into(), "min_clearance".into(), global_min_clearance, "m".into()));
+    }
+    if !project.assemblies.is_empty() {
+        out.push((
+            "CAD".into(),
+            "interference_volume".into(),
+            global_inter_vol,
+            "m^3".into(),
+        ));
+    }
+    if has_asm_mass {
+        out.push(("CAD".into(), "total_mass".into(), global_mass, "kg".into()));
+    }
+    if global_min_wall.is_finite() {
+        out.push((
+            "CAD".into(),
+            "dfm_min_wall_thickness".into(),
+            global_min_wall,
+            "m".into(),
+        ));
+    }
+
+    // Workcell joint travel margins for any joint with active travel limits.
+    let mut min_joint_margin = f64::INFINITY;
+    let mut min_joint_unit = String::from("rad");
+    for c in &project.components {
+        if !matches!(c.kind.as_str(), "revolute" | "prismatic") {
+            continue;
+        }
+        let q = crate::assemble::P { comp: c, project, case };
+        if !q.boolean("limits") {
+            continue;
+        }
+        let (Ok(lo), Ok(hi)) = (q.num("lim_min"), q.num("lim_max")) else {
+            continue;
+        };
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            continue;
+        }
+        let ch_idx = res.channels.iter().position(|ch| {
+            ch.comp == c.name
+                && matches!(
+                    ch.name.to_ascii_lowercase().as_str(),
+                    "angle" | "position" | "displacement" | "stroke"
+                )
+        });
+        if let Some(idx) = ch_idx
+            && let Some(vals) = res.data.get(idx)
+            && !vals.is_empty()
+            && vals.iter().all(|v| v.is_finite())
+        {
+            let margin = vals
+                .iter()
+                .fold(f64::INFINITY, |m, &x| m.min(x - lo).min(hi - x));
+            let unit = res.channels[idx].unit.clone();
+            out.push((
+                c.name.clone(),
+                "workcell_joint_margin".into(),
+                margin,
+                unit.clone(),
+            ));
+            if margin < min_joint_margin {
+                min_joint_margin = margin;
+                min_joint_unit = unit;
+            }
+        }
+    }
+    if min_joint_margin.is_finite() {
+        out.push((
+            "Workcell".into(),
+            "workcell_joint_margin".into(),
+            min_joint_margin,
+            min_joint_unit,
+        ));
+    }
+
+    out
 }

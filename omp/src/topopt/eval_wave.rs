@@ -51,7 +51,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
 use faer::sparse::{
     SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet,
@@ -65,9 +64,12 @@ use crate::geom::implicit::{Implicit2D, cubic_bspline_weights, sd_capsule_dual, 
 use crate::opt::ad::Dual64;
 use crate::pde::rf::{C0, EPS0, Polarization, WR90_WIDTH_M};
 use crate::pde::sparse::C64;
+use crate::topopt::driver::{
+    DensityMmaConfig, DensityMmaEval, LuCache, factor_lu_with_symbolic, lu_solve_col,
+    lu_solve_multi_cols, run_density_mma,
+};
 use crate::topopt::mma::{
-    BetaSchedule, ConeFilter, DensityFilter, HeavisideProjection, MaterialLaw, MmaConfig,
-    MmaSolver, UnstructuredHelmholtzFilter,
+    BetaSchedule, ConeFilter, DensityFilter, MaterialLaw, UnstructuredHelmholtzFilter,
 };
 use crate::topopt::{
     ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, TopOptPhysics, TopologySnapshot,
@@ -81,13 +83,14 @@ use crate::topopt::{
 /// sweeps and topology optimization iterations on a fixed sparsity pattern.
 #[derive(Clone, Default)]
 pub struct SparseComplexCache {
-    cached: Option<(usize, u64, usize, SymbolicLu<usize>)>,
+    inner: LuCache<C64>,
 }
 
 impl fmt::Debug for SparseComplexCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dims = self.cached.as_ref().map(|(n, ep, nnz, _)| (*n, *ep, *nnz));
-        f.debug_struct("SparseComplexCache").field("cached", &dims).finish()
+        f.debug_struct("SparseComplexCache")
+            .field("cached", &self.inner.dims())
+            .finish()
     }
 }
 
@@ -97,7 +100,7 @@ impl SparseComplexCache {
     }
 
     pub fn invalidate(&mut self) {
-        self.cached = None;
+        self.inner.invalidate();
     }
 
     /// Assembles `SparseColMat<usize, C64>` and computes numeric LU using the cached symbolic
@@ -110,30 +113,7 @@ impl SparseComplexCache {
     ) -> Result<Lu<usize, C64>, String> {
         let t: Vec<Triplet<usize, usize, C64>> =
             triplets.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
-        let a = SparseColMat::<usize, C64>::try_new_from_triplets(n, n, &t)
-            .map_err(|e| format!("complex sparse matrix assembly failed: {e:?}"))?;
-        let nnz = a.compute_nnz();
-        let reuse = matches!(
-            &self.cached,
-            Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
-        );
-        if !reuse {
-            let sym = SymbolicLu::try_new(a.symbolic())
-                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
-            self.cached = Some((n, epoch, nnz, sym));
-        }
-        let sym = self.cached.as_ref().expect("cached symbolic LU").3.clone();
-        match Lu::try_new_with_symbolic(sym, a.as_ref()) {
-            Ok(lu) => Ok(lu),
-            Err(_) => {
-                let sym2 = SymbolicLu::try_new(a.symbolic())
-                    .map_err(|e| format!("complex symbolic LU retry failed: {e:?}"))?;
-                let lu2 = Lu::try_new_with_symbolic(sym2.clone(), a.as_ref())
-                    .map_err(|e| format!("complex numeric LU failed: {e:?}"))?;
-                self.cached = Some((n, epoch, nnz, sym2));
-                Ok(lu2)
-            }
-        }
+        self.inner.factor_triplets(n, epoch, &t)
     }
 
     /// Factors `A` once and solves the forward system `A u = b` and zero or more unconjugated
@@ -159,28 +139,19 @@ impl SparseComplexCache {
         }
 
         let lu = self.factor(n, epoch, triplets)?;
-        let b_mat = Mat::<C64>::from_fn(n, 1, |i, _| rhs_fwd[i]);
-        let u_mat = Solve::solve(&lu, &b_mat);
-        let u: Vec<C64> = (0..n).map(|i| u_mat[(i, 0)]).collect();
-        if u.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
-            return Err("non-finite complex forward solution (singular wave matrix?)".into());
-        }
+        let u = lu_solve_col(
+            &lu,
+            rhs_fwd,
+            false,
+            "non-finite complex forward solution (singular wave matrix?)",
+        )?;
 
         if adj_rhs.is_empty() {
             return Ok((u, Vec::new()));
         }
 
-        let ncols = adj_rhs.len();
-        let r_mat = Mat::<C64>::from_fn(n, ncols, |i, c| adj_rhs[c][i]);
-        let lam_mat = Solve::solve_transpose(&lu, &r_mat);
-        let mut lambdas = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            let col: Vec<C64> = (0..n).map(|i| lam_mat[(i, c)]).collect();
-            if col.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
-                return Err("non-finite complex adjoint solution".into());
-            }
-            lambdas.push(col);
-        }
+        let lambdas =
+            lu_solve_multi_cols(&lu, adj_rhs, true, "non-finite complex adjoint solution")?;
         Ok((u, lambdas))
     }
 
@@ -190,19 +161,7 @@ impl SparseComplexCache {
         epoch: u64,
         sym_csc: SymbolicSparseColMatRef<'_, usize>,
     ) -> Result<Arc<SymbolicLu<usize>>, String> {
-        let nnz = sym_csc.row_idx().len();
-        let reuse = matches!(
-            &self.cached,
-            Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
-        );
-        if !reuse {
-            let sym = SymbolicLu::try_new(sym_csc)
-                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
-            self.cached = Some((n, epoch, nnz, sym));
-        }
-        Ok(Arc::new(
-            self.cached.as_ref().expect("cached symbolic LU").3.clone(),
-        ))
+        Ok(Arc::new(self.inner.get_or_build_symbolic(n, epoch, sym_csc)?))
     }
 
     fn factor_csc(
@@ -213,28 +172,7 @@ impl SparseComplexCache {
         vals: &[C64],
     ) -> Result<Lu<usize, C64>, String> {
         let a = SparseColMatRef::new(sym_csc, vals);
-        let nnz = vals.len();
-        let reuse = matches!(
-            &self.cached,
-            Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
-        );
-        if !reuse {
-            let sym = SymbolicLu::try_new(sym_csc)
-                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
-            self.cached = Some((n, epoch, nnz, sym));
-        }
-        let sym = self.cached.as_ref().expect("cached symbolic LU").3.clone();
-        match Lu::try_new_with_symbolic(sym, a) {
-            Ok(lu) => Ok(lu),
-            Err(_) => {
-                let sym2 = SymbolicLu::try_new(sym_csc)
-                    .map_err(|e| format!("complex symbolic LU retry failed: {e:?}"))?;
-                let lu2 = Lu::try_new_with_symbolic(sym2.clone(), a)
-                    .map_err(|e| format!("complex numeric LU failed: {e:?}"))?;
-                self.cached = Some((n, epoch, nnz, sym2));
-                Ok(lu2)
-            }
-        }
+        self.inner.factor_ref(n, epoch, a)
     }
 }
 
@@ -303,85 +241,6 @@ fn build_q4_csc_pattern(
     }
 
     Ok((sym_csc, design_csc_map))
-}
-
-fn factor_csc_with_sym(
-    sym_csc: SymbolicSparseColMatRef<'_, usize>,
-    vals: &[C64],
-    sym_lu: &SymbolicLu<usize>,
-) -> Result<Lu<usize, C64>, String> {
-    let mat = SparseColMatRef::new(sym_csc, vals);
-    match Lu::try_new_with_symbolic(sym_lu.clone(), mat) {
-        Ok(lu) => Ok(lu),
-        Err(_) => {
-            let sym2 = SymbolicLu::try_new(sym_csc)
-                .map_err(|e| format!("complex symbolic LU retry failed: {e:?}"))?;
-            Lu::try_new_with_symbolic(sym2, mat)
-                .map_err(|e| format!("complex numeric LU failed: {e:?}"))
-        }
-    }
-}
-
-fn solve_lu_col(
-    lu: &Lu<usize, C64>,
-    rhs: &[C64],
-    transpose: bool,
-    err_msg: &str,
-) -> Result<Vec<C64>, String> {
-    let n = rhs.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let mat = Mat::<C64>::from_fn(n, 1, |i, _| rhs[i]);
-    let sol = if transpose {
-        Solve::solve_transpose(lu, &mat)
-    } else {
-        Solve::solve(lu, &mat)
-    };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = sol[(i, 0)];
-        if !v.re.is_finite() || !v.im.is_finite() {
-            return Err(err_msg.into());
-        }
-        out.push(v);
-    }
-    Ok(out)
-}
-
-fn solve_lu_multi_cols(
-    lu: &Lu<usize, C64>,
-    cols: &[&[C64]],
-    transpose: bool,
-    err_msg: &str,
-) -> Result<Vec<Vec<C64>>, String> {
-    if cols.is_empty() {
-        return Ok(Vec::new());
-    }
-    let n = cols[0].len();
-    if n == 0 {
-        return Ok(vec![Vec::new(); cols.len()]);
-    }
-    let ncols = cols.len();
-    let mat = Mat::<C64>::from_fn(n, ncols, |i, c| cols[c][i]);
-    let sol = if transpose {
-        Solve::solve_transpose(lu, &mat)
-    } else {
-        Solve::solve(lu, &mat)
-    };
-    let mut out = Vec::with_capacity(ncols);
-    for c in 0..ncols {
-        let mut col = Vec::with_capacity(n);
-        for i in 0..n {
-            let v = sol[(i, c)];
-            if !v.re.is_finite() || !v.im.is_finite() {
-                return Err(err_msg.into());
-            }
-            col.push(v);
-        }
-        out.push(col);
-    }
-    Ok(out)
 }
 
 /// Solves $\mathbf{A}\mathbf{u} = \mathbf{b}$ and $\mathbf{A}^T\boldsymbol{\lambda} = (\partial J / \partial \mathbf{u})^T$
@@ -970,9 +829,9 @@ fn aggregate_losses(losses: &[f64], agg: MultiFreqAggregation) -> Result<(f64, V
     }
 }
 
-/// Evaluates `mma_step` or `step_gcmma` cleanly for 0, 1, or 2 volume constraints, tracking the
-/// best feasible iterate within each continuation stage and recording post-step objectives so
-/// `history.last()` corresponds directly to the returned design.
+/// Evaluates `mma_step` or `step_gcmma` cleanly for 0, 1, or 2 volume constraints via
+/// [`run_density_mma`], tracking the best feasible iterate within each continuation stage and
+/// recording post-step objectives so `history.last()` corresponds directly to the returned design.
 #[allow(clippy::too_many_arguments)]
 fn run_mma_wave_loop<F, R, C>(
     opt: &WaveOptimizerConfig,
@@ -991,35 +850,31 @@ where
     if opt.max_iter == 0 {
         return Err("WaveOptimizerConfig::max_iter must be >= 1".into());
     }
-    let mut x = if let Some(init) = &opt.initial_density {
+    let x0 = if let Some(init) = &opt.initial_density {
         if init.len() != n_design {
             return Err(format!(
                 "initial_density length {} != design element count {n_design}",
                 init.len()
             ));
         }
-        init.iter().map(|v| v.clamp(0.0, 1.0)).collect()
+        init.clone()
     } else if default_init.len() == n_design {
         default_init.to_vec()
     } else {
         vec![opt.init_rho.clamp(0.0, 1.0); n_design]
     };
 
-    let mut has_upper = false;
-    let mut has_lower = false;
     let mut m_con = 0usize;
     if let Some(vmax) = opt.max_vol_frac {
         if !(0.0..=1.0).contains(&vmax) {
             return Err(format!("max_vol_frac must be in [0, 1], got {vmax}"));
         }
-        has_upper = true;
         m_con += 1;
     }
     if let Some(vmin) = opt.min_vol_frac {
         if !(0.0..=1.0).contains(&vmin) {
             return Err(format!("min_vol_frac must be in [0, 1], got {vmin}"));
         }
-        has_lower = true;
         m_con += 1;
     }
     if let (Some(vmin), Some(vmax)) = (opt.min_vol_frac, opt.max_vol_frac)
@@ -1028,163 +883,69 @@ where
         return Err(format!("min_vol_frac ({vmin}) > max_vol_frac ({vmax})"));
     }
 
-    let mut cfg = MmaConfig::new(n_design, m_con);
-    cfg.move_limit = opt.move_limit;
-    cfg.conservative = opt.conservative_gcmma;
-    let mut mma = MmaSolver::new(cfg)?;
+    let cfg = DensityMmaConfig {
+        max_iter: opt.max_iter,
+        n_constraints: m_con,
+        move_limit: opt.move_limit,
+        tol_change: opt.tol_change,
+        feas_tol: 1e-4,
+        min_iter: 5,
+        conservative_gcmma: opt.conservative_gcmma,
+        beta_schedule: Some(opt.beta_schedule),
+        eta: opt.eta,
+        reset_on_beta_jump: true,
+        post_step_eval: true,
+        backtrack_max_halvings: 4,
+        progress_label: None,
+    };
 
-    let mut history = Vec::with_capacity(opt.max_iter);
-    let mut converged = false;
     let inv_n = 1.0 / n_design as f64;
+    let upper_grad = vec![inv_n; n_design];
+    let lower_grad = vec![-inv_n; n_design];
 
-    let build_constraints = |rb: &[f64], drb: &[f64], need_grad: bool| -> (Vec<f64>, Vec<Vec<f64>>) {
-        let vf = rb.iter().sum::<f64>() * inv_n;
-        let mut g = Vec::with_capacity(m_con);
-        let mut dg = Vec::with_capacity(m_con);
-        let grad_vf = if need_grad {
-            let scaled: Vec<f64> = drb.iter().map(|&d| d * inv_n).collect();
-            filter.backward(&scaled)
-        } else {
-            Vec::new()
-        };
-        if has_upper {
-            g.push(vf - opt.max_vol_frac.unwrap());
-            if need_grad {
-                dg.push(grad_vf.clone());
-            }
-        }
-        if has_lower {
-            g.push(opt.min_vol_frac.unwrap() - vf);
-            if need_grad {
-                dg.push(grad_vf.iter().map(|&v| -v).collect());
-            }
-        }
-        (g, dg)
-    };
-
-    let mut last_x_tilde = filter.forward(&x);
-    let mut last_rho_bar = x.clone();
-    let mut best_feas: Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
-    let mut best_infeas: Option<(f64, f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
-
-    for iter in 0..opt.max_iter {
-        let beta_jump = opt.beta_schedule.is_update_iter(iter);
-        let ext_reset = stage_reset(iter);
-        if beta_jump || ext_reset {
-            mma.reset_asymptotes();
-            best_feas = None;
-            best_infeas = None;
-        }
-        let beta = opt.beta_schedule.beta_at(iter);
-        let proj = HeavisideProjection::new(beta, opt.eta)?;
-        let x_tilde = filter.forward(&x);
-        let (rho_bar, drho_dtilde) = proj.forward_with_grad(&x_tilde);
-        let (obj, grad_rb) = eval_fn(iter, &rho_bar, true)?;
-
-        let grad_tilde: Vec<f64> = grad_rb.iter().zip(&drho_dtilde).map(|(g, d)| g * d).collect();
-        let grad_x = filter.backward(&grad_tilde);
-        let (g_vals, g_grads) = build_constraints(&rho_bar, &drho_dtilde, true);
-
-        let (x_new, obj_new, xt_new, rb_new, g_new) = if opt.conservative_gcmma {
-            let mut last_eval: Option<(Vec<f64>, f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
-            let xc_out = mma.step_gcmma(&x, obj, &grad_x, &g_vals, &g_grads, |xc| {
-                let xt = filter.forward(xc);
-                let rb = proj.forward(&xt);
-                let (o_c, _) = eval_fn(iter, &rb, false)?;
-                let (gc, _) = build_constraints(&rb, &[], false);
-                last_eval = Some((xc.to_vec(), o_c, xt, rb, gc.clone()));
-                Ok((o_c, gc))
-            })?;
-            match last_eval {
-                Some((xc, o_c, xt, rb, gc)) if xc == xc_out => (xc_out, o_c, xt, rb, gc),
-                _ => {
-                    let xt = filter.forward(&xc_out);
-                    let rb = proj.forward(&xt);
-                    let (o_c, _) = eval_fn(iter, &rb, false)?;
-                    let (gc, _) = build_constraints(&rb, &[], false);
-                    (xc_out, o_c, xt, rb, gc)
+    let out = run_density_mma(
+        &cfg,
+        filter,
+        &x0,
+        None,
+        None,
+        stage_reset,
+        can_converge,
+        |iter, rb, need_grad| {
+            let (obj, grad_rb) = eval_fn(iter, rb, need_grad)?;
+            let vf = rb.iter().sum::<f64>() * inv_n;
+            let mut constraints = Vec::with_capacity(m_con);
+            let mut constraint_grads_rho_bar = Vec::with_capacity(m_con);
+            if let Some(vmax) = opt.max_vol_frac {
+                constraints.push(vf - vmax);
+                if need_grad {
+                    constraint_grads_rho_bar.push(upper_grad.clone());
                 }
             }
-        } else {
-            let mut xc_out = mma.step(&x, obj, &grad_x, &g_vals, &g_grads)?;
-            let mut xt = filter.forward(&xc_out);
-            let mut rb = proj.forward(&xt);
-            let (mut o_c, _) = eval_fn(iter, &rb, false)?;
-            let (mut gc, _) = build_constraints(&rb, &[], false);
-            let feas_cur = g_vals.iter().all(|&v| v <= 1e-4);
-            let feas_cand = gc.iter().all(|&v| v <= 1e-4);
-            if feas_cur && feas_cand && o_c > obj + 1e-6 && !beta_jump && !ext_reset {
-                let mut step = 0.5_f64;
-                for _ in 0..4 {
-                    let x_try: Vec<f64> = x
-                        .iter()
-                        .zip(&xc_out)
-                        .map(|(&a, &b)| (a + step * (b - a)).clamp(0.0, 1.0))
-                        .collect();
-                    let xt_try = filter.forward(&x_try);
-                    let rb_try = proj.forward(&xt_try);
-                    let (o_try, _) = eval_fn(iter, &rb_try, false)?;
-                    let (g_try, _) = build_constraints(&rb_try, &[], false);
-                    if g_try.iter().all(|&v| v <= 1e-4) && o_try < o_c {
-                        xc_out = x_try;
-                        xt = xt_try;
-                        rb = rb_try;
-                        o_c = o_try;
-                        gc = g_try;
-                        if o_c <= obj + 1e-6 {
-                            break;
-                        }
-                    }
-                    step *= 0.5;
+            if let Some(vmin) = opt.min_vol_frac {
+                constraints.push(vmin - vf);
+                if need_grad {
+                    constraint_grads_rho_bar.push(lower_grad.clone());
                 }
             }
-            (xc_out, o_c, xt, rb, gc)
-        };
+            Ok(DensityMmaEval {
+                mma_obj: obj,
+                record_obj: obj,
+                grad_rho_bar: grad_rb,
+                constraints,
+                constraint_grads_rho_bar,
+            })
+        },
+    )?;
 
-        history.push(obj_new);
-
-        let max_viol = g_new.iter().copied().fold(0.0_f64, f64::max);
-        if max_viol <= 1e-4 {
-            if best_feas.as_ref().is_none_or(|b| obj_new < b.0) {
-                best_feas = Some((obj_new, x_new.clone(), xt_new.clone(), rb_new.clone()));
-            }
-        } else if best_infeas.as_ref().is_none_or(|b| {
-            max_viol < b.0 - 1e-6 || ((max_viol - b.0).abs() <= 1e-6 && obj_new < b.1)
-        }) {
-            best_infeas = Some((max_viol, obj_new, x_new.clone(), xt_new.clone(), rb_new.clone()));
-        }
-
-        let dx_max = x_new
-            .iter()
-            .zip(&x)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        let feas = max_viol <= 1e-4;
-        x = x_new;
-        last_x_tilde = xt_new;
-        last_rho_bar = rb_new;
-
-        if iter >= 5
-            && can_converge(iter)
-            && !beta_jump
-            && !ext_reset
-            && dx_max <= opt.tol_change
-            && feas
-        {
-            converged = true;
-            break;
-        }
-    }
-
-    let (best_x, best_xt, best_rb) = if let Some((_, bx, bxt, brb)) = best_feas {
-        (bx, bxt, brb)
-    } else if let Some((_, _, bx, bxt, brb)) = best_infeas {
-        (bx, bxt, brb)
-    } else {
-        (x, last_x_tilde, last_rho_bar)
-    };
-    let iters_done = history.len();
-    Ok((best_x, best_xt, best_rb, history, converged, iters_done))
+    Ok((
+        out.x,
+        out.x_tilde,
+        out.rho_bar,
+        out.history,
+        out.converged,
+        out.iterations,
+    ))
 }
 
 // ============================================================================
@@ -2065,8 +1826,75 @@ impl RfGridPlan {
     }
 }
 
+/// Extracts physical-domain cell-averaged wave magnitude `|u|` and real part `Re(u)` in
+/// row-major (`py * nx_phys + px`) order from a nodal complex Helmholtz solution vector.
+fn extract_phys_wave_fields(
+    field: &[C64],
+    nx_phys: usize,
+    ny_phys: usize,
+    pml_x: usize,
+    pml_y_lo: usize,
+    nx_total: usize,
+    ny_total: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let n_phys = nx_phys * ny_phys;
+    let mut mag_grid = vec![0.0_f64; n_phys];
+    let mut re_grid = vec![0.0_f64; n_phys];
+    let nny = ny_total + 1;
+    if field.is_empty() || field.len() != (nx_total + 1) * nny {
+        return (mag_grid, re_grid);
+    }
+    for px in 0..nx_phys {
+        let ix = px + pml_x;
+        for py in 0..ny_phys {
+            let iy = py + pml_y_lo;
+            if ix < nx_total && iy < ny_total {
+                let n = quad_nodes(ix, iy, nny);
+                let idx = py * nx_phys + px;
+                mag_grid[idx] = 0.25
+                    * (field[n[0]].norm()
+                        + field[n[1]].norm()
+                        + field[n[2]].norm()
+                        + field[n[3]].norm());
+                re_grid[idx] =
+                    0.25 * (field[n[0]].re + field[n[1]].re + field[n[2]].re + field[n[3]].re);
+            }
+        }
+    }
+    (mag_grid, re_grid)
+}
+
+/// Downsamples captured optimization morph frames to at most `max_frames` evenly spaced
+/// snapshots, always preserving the initial iterate and ending with `final_frame`.
+fn downsample_wave_morphs(
+    raw: Vec<(usize, f64, Vec<f64>)>,
+    final_frame: (usize, f64, Vec<f64>),
+    max_frames: usize,
+) -> Vec<(usize, f64, Vec<f64>)> {
+    let mut out = Vec::new();
+    let target_pre = max_frames.saturating_sub(1);
+    if !raw.is_empty() && target_pre > 0 {
+        let n_raw = raw.len();
+        if n_raw <= target_pre {
+            out.extend(raw);
+        } else {
+            for k in 0..target_pre {
+                let idx = (k * (n_raw - 1)) / target_pre.max(1);
+                if out.last().is_none_or(|(it, _, _)| *it != raw[idx].0) {
+                    out.push(raw[idx].clone());
+                }
+            }
+        }
+    }
+    if out.last().is_some_and(|(it, _, _)| *it == final_frame.0) {
+        out.pop();
+    }
+    out.push(final_frame);
+    out
+}
+
 /// Single-frequency S-parameter metrics returned by RF evaluators.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RfFreqSample {
     pub freq_hz: f64,
     pub s11: C64,
@@ -2076,6 +1904,10 @@ pub struct RfFreqSample {
     pub s11_db: f64,
     pub s21_db: f64,
     pub loss: f64,
+    /// Physical-domain cell-averaged field magnitude `|E_z|` (row-major `nx_phys * ny_phys`).
+    pub mag_field: Vec<f64>,
+    /// Physical-domain cell-averaged real wave field `Re(E_z)` (row-major `nx_phys * ny_phys`).
+    pub re_field: Vec<f64>,
 }
 
 /// Single-frequency RF evaluation with separate exact gradients for $|S_{11}|^2$ and $|S_{21}|^2$.
@@ -2106,7 +1938,7 @@ pub fn eval_rf_single_frequency(
     let vals = plan.assemble_design_csc(prob, &fp, rho_bar)?;
     let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
     let lu = cache.factor_csc(plan.ndof, epoch, plan.sym_csc.as_ref(), &vals)?;
-    let u = solve_lu_col(
+    let u = lu_solve_col(
         &lu,
         &fp.rhs,
         false,
@@ -2129,7 +1961,7 @@ pub fn eval_rf_single_frequency(
                 r21[i] = fp.v21[i];
             }
         }
-        let lams = solve_lu_multi_cols(
+        let lams = lu_solve_multi_cols(
             &lu,
             &[&r11, &r21],
             true,
@@ -2138,6 +1970,16 @@ pub fn eval_rf_single_frequency(
         plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[0], s11.conj(), &mut g11);
         plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[1], s21.conj(), &mut g21);
     }
+
+    let (mag_field, re_field) = extract_phys_wave_fields(
+        &u,
+        prob.nx_phys,
+        prob.ny_phys,
+        prob.pml_x_cells,
+        prob.pml_y_cells,
+        plan.nx_total,
+        plan.ny_total,
+    );
 
     Ok(RfSingleFreqEval {
         sample: RfFreqSample {
@@ -2149,6 +1991,8 @@ pub fn eval_rf_single_frequency(
             s11_db: 10.0 * s11_sq.max(1e-300).log10(),
             s21_db: 10.0 * s21_sq.max(1e-300).log10(),
             loss: 1.0 - s21_sq,
+            mag_field,
+            re_field,
         },
         d_s11_sq_d_rho: g11,
         d_s21_sq_d_rho: g21,
@@ -2249,7 +2093,7 @@ fn solve_rf_single_adjoint(
             adj_rhs[i] = c11 * fp.v11[i] + c21 * fp.v21[i];
         }
     }
-    let lam = solve_lu_col(lu, &adj_rhs, true, "non-finite complex adjoint solution")?;
+    let lam = lu_solve_col(lu, &adj_rhs, true, "non-finite complex adjoint solution")?;
     plan.accumulate_grad(prob, fp, rho_bar, u, &lam, C64::new(1.0, 0.0), &mut gf);
     Ok(gf)
 }
@@ -2309,8 +2153,8 @@ fn eval_rf_with_plan(
     let keep_cache = primal_cache.is_some();
     let eval_one = |k: usize, fp: &RfFreqPlan, spec: &RfFreqSpec| -> Result<(RfFreqSample, Vec<f64>, Option<Vec<C64>>, Option<RfCachedFreq>), String> {
         let vals = plan.assemble_design_csc(prob, fp, rho_bar)?;
-        let lu = factor_csc_with_sym(plan.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
-        let u = solve_lu_col(
+        let lu = factor_lu_with_symbolic(plan.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
+        let u = lu_solve_col(
             &lu,
             &fp.rhs,
             false,
@@ -2321,6 +2165,15 @@ fn eval_rf_with_plan(
         let s11_sq = s11.norm_sqr();
         let s21_sq = s21.norm_sqr();
         let (loss, c11, c21) = rf_loss_and_adj_weights(s11, s21, spec.target);
+        let (mag_field, re_field) = extract_phys_wave_fields(
+            &u,
+            prob.nx_phys,
+            prob.ny_phys,
+            prob.pml_x_cells,
+            prob.pml_y_cells,
+            plan.nx_total,
+            plan.ny_total,
+        );
         let sample = RfFreqSample {
             freq_hz: spec.freq_hz,
             s11,
@@ -2330,6 +2183,8 @@ fn eval_rf_with_plan(
             s11_db: 10.0 * s11_sq.max(1e-300).log10(),
             s21_db: 10.0 * s21_sq.max(1e-300).log10(),
             loss,
+            mag_field,
+            re_field,
         };
         let gf = if need_grads {
             solve_rf_single_adjoint(prob, plan, fp, &lu, &u, rho_bar, c11, c21)?
@@ -2459,6 +2314,8 @@ pub struct RfTopOptResult {
     pub dy: f64,
     pub converged: bool,
     pub iterations: usize,
+    /// Up to 10 evenly spaced morph snapshots `(iter, objective, physical_rho)` across optimization.
+    pub morph_snapshots: Vec<(usize, f64, Vec<f64>)>,
 }
 
 #[inline]
@@ -2507,6 +2364,7 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
     };
     let mut primal_cache: Option<RfPrimalCache> = None;
     let mut initial_samples: Option<Vec<RfFreqSample>> = None;
+    let mut raw_morphs: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(prob.opt.max_iter + 1);
     let mut iter_prob = prob.clone();
     let max_iter = prob.opt.max_iter;
     let base_loss = prob.loss_imag;
@@ -2533,6 +2391,9 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
             )?;
             if iter == 0 && initial_samples.is_none() {
                 initial_samples = Some(ev.samples.clone());
+            }
+            if need_grad && raw_morphs.last().is_none_or(|(it, _, _)| *it != iter) {
+                raw_morphs.push((iter, ev.objective, rb.to_vec()));
             }
             Ok((ev.objective, ev.grad_rho_bar))
         },
@@ -2561,6 +2422,11 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         })
         .collect();
     let volume_fraction = rho_bar.iter().sum::<f64>() / n_design as f64;
+    let morph_snapshots = downsample_wave_morphs(
+        raw_morphs,
+        (iterations.max(1), final_eval.objective, rho_bar.clone()),
+        10,
+    );
     Ok(RfTopOptResult {
         design_rho: x,
         filtered_rho: x_tilde,
@@ -2579,6 +2445,7 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         dy: plan.dy,
         converged,
         iterations,
+        morph_snapshots,
     })
 }
 
@@ -3389,6 +3256,15 @@ impl AcousticGridPlan {
                         }
                     }
                 }
+                let (mag_field, re_field) = extract_phys_wave_fields(
+                    p,
+                    prob.nx_phys,
+                    prob.ny_phys,
+                    self.pml_x,
+                    0,
+                    self.nx_total,
+                    self.ny_total,
+                );
                 Ok((
                     AcousticFreqSample {
                         freq_hz: fp.freq_hz,
@@ -3398,6 +3274,8 @@ impl AcousticGridPlan {
                         zone_p2_mean: None,
                         zone_spl_db: None,
                         loss,
+                        mag_field,
+                        re_field,
                     },
                     adj,
                 ))
@@ -3436,6 +3314,15 @@ impl AcousticGridPlan {
                         *v *= factor;
                     }
                 }
+                let (mag_field, re_field) = extract_phys_wave_fields(
+                    p,
+                    prob.nx_phys,
+                    prob.ny_phys,
+                    self.pml_x,
+                    0,
+                    self.nx_total,
+                    self.ny_total,
+                );
                 Ok((
                     AcousticFreqSample {
                         freq_hz: fp.freq_hz,
@@ -3445,6 +3332,8 @@ impl AcousticGridPlan {
                         zone_p2_mean: Some(p2_mean),
                         zone_spl_db: Some(spl_db),
                         loss: factor * p_m_p,
+                        mag_field,
+                        re_field,
                     },
                     adj,
                 ))
@@ -3462,7 +3351,7 @@ impl AcousticGridPlan {
         rho_bar: &[f64],
         adj_rhs: &[C64],
     ) -> Result<Vec<f64>, String> {
-        let lam = solve_lu_col(
+        let lam = lu_solve_col(
             lu,
             adj_rhs,
             true,
@@ -3573,8 +3462,8 @@ impl AcousticGridPlan {
             String,
         > {
             let vals = self.assemble_design_csc(prob, fp, rho_bar)?;
-            let lu = factor_csc_with_sym(self.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
-            let p = solve_lu_col(
+            let lu = factor_lu_with_symbolic(self.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
+            let p = lu_solve_col(
                 &lu,
                 &fp.rhs,
                 false,
@@ -3672,7 +3561,7 @@ impl AcousticGridPlan {
 }
 
 /// Single-frequency acoustic output metrics.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct AcousticFreqSample {
     pub freq_hz: f64,
     pub reflection: Option<C64>,
@@ -3681,6 +3570,10 @@ pub struct AcousticFreqSample {
     pub zone_p2_mean: Option<f64>,
     pub zone_spl_db: Option<f64>,
     pub loss: f64,
+    /// Physical-domain cell-averaged pressure magnitude `|p|` (row-major `nx_phys * ny_phys`).
+    pub mag_field: Vec<f64>,
+    /// Physical-domain cell-averaged real pressure wave `Re(p)` (row-major `nx_phys * ny_phys`).
+    pub re_field: Vec<f64>,
 }
 
 /// Multi-frequency evaluation result for [`AcousticTopOptProblem`].
@@ -3725,6 +3618,8 @@ pub struct AcousticTopOptResult {
     pub dy: f64,
     pub converged: bool,
     pub iterations: usize,
+    /// Up to 10 evenly spaced morph snapshots `(iter, objective, physical_rho)` across optimization.
+    pub morph_snapshots: Vec<(usize, f64, Vec<f64>)>,
 }
 
 /// Runs density-filtered, Heaviside-projected MMA/GCMMA optimization on [`AcousticTopOptProblem`].
@@ -3748,6 +3643,7 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
     let n_design = plan.design_elems.len();
     let mut primal_cache: Option<AcousticPrimalCache> = None;
     let mut initial_samples: Option<Vec<AcousticFreqSample>> = None;
+    let mut raw_morphs: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(prob.opt.max_iter + 1);
     let (x, x_tilde, rho_bar, mut history, converged, iterations) = run_mma_wave_loop(
         &prob.opt,
         &filter,
@@ -3765,6 +3661,9 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
             )?;
             if iter == 0 && initial_samples.is_none() {
                 initial_samples = Some(ev.samples.clone());
+            }
+            if need_grad && raw_morphs.last().is_none_or(|(it, _, _)| *it != iter) {
+                raw_morphs.push((iter, ev.objective, rb.to_vec()));
             }
             Ok((ev.objective, ev.grad_rho_bar))
         },
@@ -3790,6 +3689,11 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         })
         .collect();
     let volume_fraction = rho_bar.iter().sum::<f64>() / n_design as f64;
+    let morph_snapshots = downsample_wave_morphs(
+        raw_morphs,
+        (iterations.max(1), final_eval.objective, rho_bar.clone()),
+        10,
+    );
     Ok(AcousticTopOptResult {
         design_rho: x,
         filtered_rho: x_tilde,
@@ -3808,6 +3712,7 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         dy: plan.dy,
         converged,
         iterations,
+        morph_snapshots,
     })
 }
 
@@ -4150,21 +4055,23 @@ fn build_wave_snapshot(
             rho_col_major[px * ny_phys + py] = rho_bar[id];
         }
     }
-    let mut mag_grid = vec![0.0_f64; nx_phys * ny_phys];
-    let nny = ny_total + 1;
-    if !field.is_empty() && field.len() == (nx_total + 1) * nny {
-        for px in 0..nx_phys {
-            let ix = px + pml_x;
-            for py in 0..ny_phys {
-                let iy = py + pml_y_lo;
-                let n = quad_nodes(ix, iy, nny);
-                let avg = 0.25 * (field[n[0]].norm() + field[n[1]].norm() + field[n[2]].norm() + field[n[3]].norm());
-                mag_grid[py * nx_phys + px] = avg;
-            }
-        }
-    }
+    let (mag_grid, re_grid) = extract_phys_wave_fields(
+        field,
+        nx_phys,
+        ny_phys,
+        pml_x,
+        pml_y_lo,
+        nx_total,
+        ny_total,
+    );
     let mut overlay_fields = BTreeMap::new();
     overlay_fields.insert(overlay_name.to_string(), mag_grid);
+    let re_key = if overlay_name.contains("pressure") {
+        "re_p"
+    } else {
+        "re_ez"
+    };
+    overlay_fields.insert(re_key.to_string(), re_grid);
 
     let iso_sdf = Implicit2D::DensityGrid2D {
         origin: [0.5 * dx, 0.5 * dy],
@@ -4201,7 +4108,7 @@ fn build_wave_snapshot(
         overlay_fields,
         contours,
         summary_metrics,
-        mesh_3d: None,
+        ..Default::default()
     }
 }
 

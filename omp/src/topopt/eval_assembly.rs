@@ -63,7 +63,7 @@ use crate::fe::{ElemShape, Mesh, MeshParams, tet_volume};
 use crate::geom::dfm::{DfmSpec, evaluate_dfm_3d_on_grid};
 use crate::geom::export_implicit::{
     SdfGrid3D, SurfaceMesh3D, extract_contours_2d, extract_surface_3d,
-    extract_surface_3d_from_grid,
+    extract_surface_3d_from_grid, fair_surface_taubin,
 };
 use crate::geom::implicit::{
     GearboxHousingParams, Implicit2D, Implicit3D, MultiRegionImplicit3D, TpmsKind,
@@ -71,14 +71,15 @@ use crate::geom::implicit::{
 };
 use crate::opt::samplers::SobolSeq;
 use crate::pde::solid::mat::PlaneKind;
+use crate::topopt::driver::count_inverted_tets;
 use crate::topopt::eval_solid::{
     MassInterpolation, SolidFemWorkspace, SolidLinearSolver, SolidSolverCache, SolidSolverOptions,
     StiffnessInterpolation, StressAggregation, eval_compliance_and_ks_stress_unstructured,
     eval_modal_unstructured,
 };
 use crate::topopt::{
-    ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, SurfaceMeshPreview, TopOptPhysics,
-    TopologySnapshot,
+    ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, SurfaceMeshPreview,
+    TopOptAnnotation2D, TopOptPhysics, TopologySnapshot, build_surface_mesh_preview,
 };
 
 // =================================================================================================
@@ -95,29 +96,6 @@ fn pad_bbox_3d(bbox: [[f64; 3]; 2], pad: f64) -> [[f64; 3]; 2] {
         [bbox[0][0] - p, bbox[0][1] - p, bbox[0][2] - p],
         [bbox[1][0] + p, bbox[1][1] + p, bbox[1][2] + p],
     ]
-}
-
-/// Counts tetrahedral elements with non-positive signed volume (`tet_volume <= 0`).
-fn count_inverted_tets(mesh: &Mesh) -> usize {
-    if !matches!(mesh.shape, ElemShape::Tet4 | ElemShape::Tet10) {
-        return 0;
-    }
-    let mut inverted = 0usize;
-    for el in &mesh.elems {
-        if el.len() < 4 {
-            inverted += 1;
-            continue;
-        }
-        let a = mesh.nodes[el[0] as usize];
-        let b = mesh.nodes[el[1] as usize];
-        let c = mesh.nodes[el[2] as usize];
-        let d = mesh.nodes[el[3] as usize];
-        let vol = tet_volume(a, b, c, d);
-        if !vol.is_finite() || vol <= 0.0 {
-            inverted += 1;
-        }
-    }
-    inverted
 }
 
 /// Retains only the largest 3-node face-connected component of strictly positive-volume `Tet4`
@@ -383,34 +361,172 @@ fn extract_cross_section_snapshot(
         contours,
         summary_metrics,
         mesh_3d: None,
+        annotations_2d: Vec::new(),
+        extrusion_thickness_m: None,
+        cad_assembly_id: None,
     }
 }
 
-/// Builds a compact [`SurfaceMeshPreview`] from an already-extracted [`SurfaceMesh3D`] for
-/// interactive 3D orbit viewing and STL export.
+/// Maps element-wise `Tet4` von Mises stress `vm_elem_mpa` [MPa] onto 3D surface vertices
+/// `surf_verts` [m] using volume-weighted nodal averaging on `mesh` followed by spatial-hash
+/// inverse-distance weighting (IDW) over the nearest `Tet4` mesh nodes.
+///
+/// Produces a smooth, non-negative `Vec<f32>` in `[MPa]` matching `surf_verts.len()`.
+fn map_tet_stress_to_surface_verts(
+    mesh: &Mesh,
+    vm_elem_mpa: &[f64],
+    surf_verts: &[[f64; 3]],
+) -> Vec<f32> {
+    let n_verts = surf_verts.len();
+    let n_nodes = mesh.nodes.len();
+    if n_verts == 0 || n_nodes == 0 || mesh.elems.is_empty() || vm_elem_mpa.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Volume-weighted nodal averaging of element von Mises stresses [MPa].
+    let mut node_sum = vec![0.0_f64; n_nodes];
+    let mut node_vol = vec![0.0_f64; n_nodes];
+    let n_el = mesh.elems.len().min(vm_elem_mpa.len());
+    for ei in 0..n_el {
+        let el = &mesh.elems[ei];
+        if el.len() < 4 {
+            continue;
+        }
+        let vm = vm_elem_mpa[ei];
+        if !vm.is_finite() {
+            continue;
+        }
+        let vol = tet_volume(
+            mesh.nodes[el[0] as usize],
+            mesh.nodes[el[1] as usize],
+            mesh.nodes[el[2] as usize],
+            mesh.nodes[el[3] as usize],
+        )
+        .abs()
+        .max(1e-18);
+        for &nd in el.iter().take(4) {
+            let idx = nd as usize;
+            if idx < n_nodes {
+                node_sum[idx] += vol * vm;
+                node_vol[idx] += vol;
+            }
+        }
+    }
+
+    let mut valid_nodes: Vec<(usize, [f64; 3], f64)> = Vec::with_capacity(n_nodes);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for ni in 0..n_nodes {
+        if node_vol[ni] > 0.0 {
+            let p = mesh.nodes[ni];
+            let s = (node_sum[ni] / node_vol[ni]).max(0.0);
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+            valid_nodes.push((ni, p, s));
+        }
+    }
+    if valid_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Uniform 3D spatial hash grid for O(1) nearest-node IDW lookup.
+    let span = (hi[0] - lo[0])
+        .max(hi[1] - lo[1])
+        .max(hi[2] - lo[2])
+        .max(1e-4);
+    let cell_h = (span / 20.0).max(1e-4);
+    let inv_h = 1.0 / cell_h;
+    let cell_key = |p: [f64; 3]| -> (i32, i32, i32) {
+        (
+            ((p[0] - lo[0]) * inv_h).floor() as i32,
+            ((p[1] - lo[1]) * inv_h).floor() as i32,
+            ((p[2] - lo[2]) * inv_h).floor() as i32,
+        )
+    };
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(valid_nodes.len());
+    for (vi, &(_, p, _)) in valid_nodes.iter().enumerate() {
+        grid.entry(cell_key(p)).or_default().push(vi);
+    }
+
+    // 3. Evaluate smooth inverse-distance-weighted von Mises stress at every surface vertex.
+    let mut out = Vec::with_capacity(n_verts);
+    let mut cands: Vec<(f64, f64)> = Vec::with_capacity(32);
+    for &vp in surf_verts {
+        let (cx, cy, cz) = cell_key(vp);
+        cands.clear();
+        for radius in [1i32, 2i32] {
+            for ix in (cx - radius)..=(cx + radius) {
+                for iy in (cy - radius)..=(cy + radius) {
+                    for iz in (cz - radius)..=(cz + radius) {
+                        if let Some(bucket) = grid.get(&(ix, iy, iz)) {
+                            for &vi in bucket {
+                                let (_, np, ns) = valid_nodes[vi];
+                                let dx = vp[0] - np[0];
+                                let dy = vp[1] - np[1];
+                                let dz = vp[2] - np[2];
+                                cands.push((dx * dx + dy * dy + dz * dz, ns));
+                            }
+                        }
+                    }
+                }
+            }
+            if !cands.is_empty() {
+                break;
+            }
+        }
+        if cands.is_empty() {
+            // Rare fallback for vertices far outside Tet4 bounding box: exact nearest valid node.
+            let mut best_d2 = f64::INFINITY;
+            let mut best_s = 0.0_f64;
+            for &(_, np, ns) in &valid_nodes {
+                let dx = vp[0] - np[0];
+                let dy = vp[1] - np[1];
+                let dz = vp[2] - np[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_s = ns;
+                }
+            }
+            out.push(best_s as f32);
+            continue;
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let k_use = cands.len().min(4);
+        if cands[0].0 < 1e-22 {
+            out.push(cands[0].1 as f32);
+        } else {
+            let mut w_sum = 0.0_f64;
+            let mut ws_sum = 0.0_f64;
+            for &(d2, s) in cands.iter().take(k_use) {
+                let w = 1.0 / (d2 + 1e-18);
+                w_sum += w;
+                ws_sum += w * s;
+            }
+            out.push((ws_sum / w_sum.max(1e-30)).max(0.0) as f32);
+        }
+    }
+    out
+}
+
+/// Builds a compact [`SurfaceMeshPreview`] with smooth vertex normals (and optional physics scalar
+/// overlay) from an already-extracted [`SurfaceMesh3D`] for interactive 3D orbit viewing and export.
 ///
 /// Returns `(preview, surface_area_m2, is_watertight_manifold)`.
 fn surface_preview_from_mesh(
-    surf: SurfaceMesh3D,
+    surf: &SurfaceMesh3D,
     color: [u8; 4],
     label: &str,
+    vertex_scalars: Option<(Vec<f32>, &str, &str)>,
 ) -> (Option<SurfaceMeshPreview>, f64, bool) {
     if surf.tris.is_empty() {
         return (None, 0.0, false);
     }
     let area = surf.surface_area();
     let watertight = surf.is_watertight_manifold();
-    let verts = surf
-        .verts
-        .into_iter()
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
-    let preview = SurfaceMeshPreview {
-        verts,
-        tris: surf.tris,
-        color,
-        label: label.to_string(),
-    };
+    let preview = build_surface_mesh_preview(surf, color, label, vertex_scalars);
     (Some(preview), area, watertight)
 }
 
@@ -426,6 +542,8 @@ struct GearboxStageState {
     mass_kg: f64,
     ws: Option<SolidFemWorkspace>,
     fixed_dofs: Option<Vec<(usize, f64)>>,
+    stage0_surf: Option<SurfaceMesh3D>,
+    stage0_snapshot: Option<TopologySnapshot>,
 }
 
 /// Flagship 3D parametric implicit ribbed cast gearbox housing topology optimization problem
@@ -842,9 +960,10 @@ impl GearboxHousingTopOpt {
         // YZ mid-plane (x = 0) 2D slice so the inspector can toggle [3D Geometry | 2D Slice].
         let surf = extract_surface_3d_from_grid(&grid, Some(&eff_sdf), 0.0, 1);
         let (mesh_3d, surf_area_m2, watertight) = surface_preview_from_mesh(
-            surf,
+            &surf,
             [182, 192, 204, 255],
             "Gearbox Housing 3D",
+            None,
         );
         let mut snap_summary = BTreeMap::new();
         snap_summary.insert("volume_m3".to_string(), vol_m3);
@@ -862,6 +981,26 @@ impl GearboxHousingTopOpt {
             "solid_yz_midplane",
             snap_summary,
         );
+        // Attach 2D YZ engineering annotations (input/output bearing bores + fixed base flange).
+        let hz = 0.5 * params.outer_size[2];
+        let hy = 0.5 * params.outer_size[1];
+        snapshot.annotations_2d.push(TopOptAnnotation2D::FixedEdge {
+            a: [-(hy + params.flange_width), -hz],
+            b: [hy + params.flange_width, -hz],
+            label: "Base Mounting Flange".to_string(),
+        });
+        for (idx, &yc) in params.bearing_offsets_y.iter().enumerate() {
+            snapshot.annotations_2d.push(TopOptAnnotation2D::PinHole {
+                center: [yc, 0.0],
+                radius: params.bearing_bore_radius,
+                keep_in_radius: Some(params.bearing_boss_radius),
+                label: if idx == 0 {
+                    "Input Pinion Bore".to_string()
+                } else {
+                    "Output Bull-Gear Bore".to_string()
+                },
+            });
+        }
         snapshot.mesh_3d = mesh_3d;
 
         let mut objectives = BTreeMap::new();
@@ -874,6 +1013,8 @@ impl GearboxHousingTopOpt {
             mass_kg,
             ws: None,
             fixed_dofs: None,
+            stage0_surf: Some(surf),
+            stage0_snapshot: Some(snapshot.clone()),
         });
 
         Ok(StageOutcome {
@@ -885,6 +1026,131 @@ impl GearboxHousingTopOpt {
             snapshot: Some(snapshot),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
+    }
+
+    /// Extracts a crisp, Taubin-faired high-resolution (`68 x 52 x 44`, `project_iters = 3`) 3D
+    /// surface mesh preview for the winning gearbox housing candidate `theta`, optionally colored
+    /// by element-wise `Tet4` von Mises stress `vm_elem_mpa` [MPa].
+    pub fn extract_winner_surface_high_res(
+        &self,
+        theta: &[f64],
+        vm_elem_mpa: Option<(&Mesh, &[f64])>,
+    ) -> Option<SurfaceMeshPreview> {
+        let (_params, _multi, eff_sdf, bbox) = self.build_implicit(theta).ok()?;
+        let mut surf = extract_surface_3d(&eff_sdf, bbox, 68, 52, 44, 0.0, 3);
+        if surf.tris.is_empty() {
+            return None;
+        }
+        fair_surface_taubin(&mut surf, 2, 0.28, -0.29, 0.70);
+        let scalars = vm_elem_mpa.and_then(|(mesh, vm)| {
+            let s = map_tet_stress_to_surface_verts(mesh, vm, &surf.verts);
+            (!s.is_empty()).then_some((s, "Von Mises Stress", "MPa"))
+        });
+        let (preview, _, _) =
+            surface_preview_from_mesh(&surf, [182, 192, 204, 255], "Gearbox Housing 3D", scalars);
+        preview
+    }
+
+    /// Evaluates the winning gearbox housing candidate `theta` at high surface resolution
+    /// (`68 x 52 x 44`, `project_iters = 3`, crease-preserving Taubin fairing) and maps Stage-1
+    /// 3D `Tet4` von Mises stress [MPa] onto the surface vertices for final visualization.
+    pub fn eval_winner_high_res_preview(
+        &self,
+        theta: &[f64],
+    ) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
+        let (params, _multi, eff_sdf, bbox) = self.build_implicit(theta).ok()?;
+        let mut surf = extract_surface_3d(&eff_sdf, bbox, 68, 52, 44, 0.0, 3);
+        if surf.tris.is_empty() {
+            return None;
+        }
+        fair_surface_taubin(&mut surf, 2, 0.28, -0.29, 0.70);
+
+        let vol_m3 = surf.volume().abs();
+        let area_m2 = surf.surface_area();
+        let watertight = surf.is_watertight_manifold();
+        let mut summary = BTreeMap::new();
+        summary.insert("volume_m3".to_string(), vol_m3);
+        summary.insert("surface_area_m2".to_string(), area_m2);
+        summary.insert("watertight".to_string(), if watertight { 1.0 } else { 0.0 });
+        summary.insert("mass_kg".to_string(), vol_m3 * self.rho_kg_m3);
+        summary.insert("exact_build".to_string(), 1.0);
+
+        // Attempt Stage-1 Tet4 elasticity solve to attach smooth von Mises stress coloring [MPa].
+        let cancel = AtomicBool::new(false);
+        let wall_ref = params.wall_thickness.min(params.flange_thickness).max(0.004);
+        let eff_size = self.mesh_size_m.clamp(0.009, 0.016);
+        let eff_min_size = self
+            .mesh_min_size_m
+            .min(1.10 * wall_ref)
+            .clamp(0.0060, 0.72 * eff_size);
+        let eff_refine = if eff_size > 1.25 * wall_ref {
+            self.mesh_refine_passes.max(1)
+        } else {
+            self.mesh_refine_passes
+        };
+
+        let mut stress_scalars: Option<(Vec<f32>, &str, &str)> = None;
+        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(
+            &eff_sdf,
+            bbox,
+            eff_size,
+            eff_min_size,
+            eff_refine,
+            &cancel,
+        ) && let Ok((fixed_dofs, f_vec, bore_nodes)) =
+            self.build_bcs_and_loads(&mesh, &params, eff_size)
+            && let Ok(ws) = SolidFemWorkspace::new_elastic_only(&mesh, self.nu, PlaneKind::Strain, 1.0)
+        {
+            let rho_ones = vec![1.0; ws.n_elems];
+            let mut cache = SolidSolverCache::default();
+            if let Ok(res) = eval_compliance_and_ks_stress_unstructured(
+                &ws,
+                &rho_ones,
+                StiffnessInterpolation::Simp {
+                    p: 1.0,
+                    e0: self.e_pa,
+                    e_min: self.e_pa * 1e-9,
+                },
+                0.0,
+                StressAggregation::Ks {
+                    rho_ks: 12.0,
+                    sigma_ref: self.sigma_allow_pa,
+                },
+                &fixed_dofs,
+                None,
+                &f_vec,
+                false,
+                &self.solver_opts,
+                &mut cache,
+            ) && res.compliance.is_finite()
+                && res.compliance > 0.0
+            {
+                let elem_vm_mpa: Vec<f64> =
+                    res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+                let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
+                if !verts_vm.is_empty() {
+                    stress_scalars = Some((verts_vm, "Von Mises Stress", "MPa"));
+                }
+                let mut max_bore_defl_m = 0.0_f64;
+                for &ni in &bore_nodes {
+                    let ur = res.displacements[3 * ni + 1].hypot(res.displacements[3 * ni + 2]);
+                    if ur > max_bore_defl_m {
+                        max_bore_defl_m = ur;
+                    }
+                }
+                summary.insert("compliance_j".to_string(), res.compliance);
+                summary.insert("max_von_mises_mpa".to_string(), res.max_stress_pa * 1e-6);
+                summary.insert("bore_deflection_mm".to_string(), max_bore_defl_m * 1e3);
+            }
+        }
+
+        let (preview_opt, _, _) = surface_preview_from_mesh(
+            &surf,
+            [182, 192, 204, 255],
+            "Gearbox Housing 3D",
+            stress_scalars,
+        );
+        preview_opt.map(|p| (p, summary))
     }
 
     fn run_stage1(
@@ -1015,6 +1281,33 @@ impl GearboxHousingTopOpt {
         metrics.insert("pruned_disconnected_elems".to_string(), pruned_elems as f64);
         metrics.insert("mesh_mass_kg".to_string(), st.mass_kg);
 
+        let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+        let stage1_snapshot = st.stage0_snapshot.clone().map(|mut snap| {
+            if let Some(surf) = st.stage0_surf.as_ref() {
+                let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
+                let scalars = (!verts_vm.is_empty())
+                    .then_some((verts_vm, "Von Mises Stress", "MPa"));
+                let (preview, _, _) = surface_preview_from_mesh(
+                    surf,
+                    [182, 192, 204, 255],
+                    "Gearbox Housing 3D",
+                    scalars,
+                );
+                if preview.is_some() {
+                    snap.mesh_3d = preview;
+                }
+            }
+            snap.summary_metrics
+                .insert("mass_kg".to_string(), st.mass_kg);
+            snap.summary_metrics
+                .insert("compliance_j".to_string(), res.compliance);
+            snap.summary_metrics
+                .insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+            snap.summary_metrics
+                .insert("bore_deflection_mm".to_string(), max_bore_defl_mm);
+            snap
+        });
+
         st.ws = Some(ws);
         st.fixed_dofs = Some(fixed_dofs);
 
@@ -1024,7 +1317,7 @@ impl GearboxHousingTopOpt {
             constraints,
             constraint_grads: Vec::new(),
             metrics,
-            snapshot: None,
+            snapshot: stage1_snapshot,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
@@ -1411,6 +1704,8 @@ struct TpmsStageState {
     eff_sdf: Implicit3D,
     bbox: [[f64; 3]; 2],
     mass_kg: f64,
+    stage0_surf: Option<SurfaceMesh3D>,
+    stage0_snapshot: Option<TopologySnapshot>,
 }
 
 /// Mode D spatially graded 3D Triply Periodic Minimal Surface (TPMS) sandwich panel evaluator
@@ -1533,7 +1828,18 @@ impl GradedTpmsPanelTopOpt {
         t_min
     }
 
-    /// Builds the 3D [`Implicit3D`] graded TPMS sandwich panel and padded bounding box for `theta`.
+    /// Builds the 3D [`Implicit3D`] graded TPMS aerospace sandwich panel and padded bounding box
+    /// for `theta`.
+    ///
+    /// Geometry comprises:
+    /// - Spatially graded bicontinuous TPMS lattice core (`Gyroid` / `SchwarzP` / `Diamond` /
+    ///   `Lidinoid`),
+    /// - Top and bottom structural face sheets (`skin_t`),
+    /// - Solid perimeter edge frame (`+/-X` end closure rails + upper/lower `+/-Y` edge lip rails
+    ///   framing open `+/-Y` powder-evacuation lattice windows so LPBF powder drains freely with
+    ///   zero trapped voids),
+    /// - Four inset corner cylindrical mounting bosses (`r_boss = 5.5 mm`, `r_hole = 2.5 mm`)
+    ///   smoothly blended via $C^2$ cubic `smin_cubic` with crisp vertical through-bolt holes.
     pub fn build_implicit(&self, theta: &[f64]) -> Result<(Implicit3D, [[f64; 3]; 2]), String> {
         if theta.len() != 6 {
             return Err(format!(
@@ -1558,12 +1864,13 @@ impl GradedTpmsPanelTopOpt {
             thickness: theta[0].max(1e-5),
             grade_coeffs: Some(grade),
         };
-        let core_box = Implicit3D::Box {
+        let env_box = Implicit3D::Box {
             center: [0.0, 0.0, 0.0],
             half_extents: [hx, hy, hz],
         };
-        let core = tpms.intersect(core_box);
+        let core = tpms.intersect(env_box.clone());
 
+        // Top & bottom structural face sheets.
         let top_skin = Implicit3D::Box {
             center: [0.0, 0.0, hz - 0.5 * skin_t],
             half_extents: [hx, hy, 0.5 * skin_t],
@@ -1572,17 +1879,74 @@ impl GradedTpmsPanelTopOpt {
             center: [0.0, 0.0, -hz + 0.5 * skin_t],
             half_extents: [hx, hy, 0.5 * skin_t],
         };
-        let skins = top_skin.union(bot_skin);
-        let panel = if self.skin_blend_k > 0.0 {
-            core.smooth_union(skins, self.skin_blend_k)
-        } else {
-            core.union(skins)
+
+        // Open-windowed perimeter edge frame: upper/lower +/-X and +/-Y perimeter lip rails plus
+        // 4 corner vertical mounting columns so BOTH +/-X and +/-Y mid-height bands remain open
+        // for LPBF powder evacuation across Gyroid, Schwarz-P, Diamond, and Lidinoid lattices.
+        let frame_w = 0.0024_f64.min(0.16 * hy).min(0.10 * hx).max(0.0010);
+        let lip_h = (skin_t + 0.0012).min(0.28 * hz);
+        let mut frame_items = vec![top_skin, bot_skin];
+        // Upper & lower +/-X end lip rails (windowed mid-height so Schwarz-P X-channels drain)
+        for &sx in &[-1.0_f64, 1.0_f64] {
+            for &sz in &[-1.0_f64, 1.0_f64] {
+                frame_items.push(Implicit3D::Box {
+                    center: [sx * (hx - 0.5 * frame_w), 0.0, sz * (hz - 0.5 * lip_h)],
+                    half_extents: [0.5 * frame_w, hy, 0.5 * lip_h],
+                });
+            }
+        }
+        // Upper & lower +/-Y perimeter lip rails
+        for &sy in &[-1.0_f64, 1.0_f64] {
+            for &sz in &[-1.0_f64, 1.0_f64] {
+                frame_items.push(Implicit3D::Box {
+                    center: [0.0, sy * (hy - 0.5 * frame_w), sz * (hz - 0.5 * lip_h)],
+                    half_extents: [hx, 0.5 * frame_w, 0.5 * lip_h],
+                });
+            }
+        }
+
+        // Four corner cylindrical mounting bosses (`r_boss = 5.5 mm`, `r_hole = 2.5 mm` for
+        // standard panel dimensions, scaled safely for smaller custom envelopes).
+        let r_boss = 0.0055_f64.min(0.30 * hy).min(0.20 * hx).max(0.0020);
+        let r_hole = 0.0025_f64.min(0.46 * r_boss).max(0.0008);
+        let bx = (hx - r_boss - 0.0020).max(0.45 * hx);
+        let by = (hy - r_boss - 0.0018).max(0.40 * hy);
+        let mut boss_items = Vec::with_capacity(4);
+        let mut hole_items = Vec::with_capacity(4);
+        for &sx in &[-1.0_f64, 1.0_f64] {
+            for &sy in &[-1.0_f64, 1.0_f64] {
+                let cx = sx * bx;
+                let cy = sy * by;
+                boss_items.push(Implicit3D::Cylinder {
+                    a: [cx, cy, -hz],
+                    b: [cx, cy, hz],
+                    radius: r_boss,
+                });
+                hole_items.push(Implicit3D::Cylinder {
+                    a: [cx, cy, -hz - 0.004],
+                    b: [cx, cy, hz + 0.004],
+                    radius: r_hole,
+                });
+            }
+        }
+        frame_items.extend(boss_items);
+
+        let skins_and_frame = Implicit3D::SmoothUnionAll {
+            items: frame_items,
+            k: 0.0,
         };
-        // Keep final geometry strictly clipped within outer envelope box
-        let clipped = panel.intersect(Implicit3D::Box {
-            center: [0.0, 0.0, 0.0],
-            half_extents: [hx, hy, hz],
-        });
+        let panel = if self.skin_blend_k > 0.0 {
+            core.smooth_union(skins_and_frame, self.skin_blend_k)
+        } else {
+            core.union(skins_and_frame)
+        };
+        let holes = Implicit3D::SmoothUnionAll {
+            items: hole_items,
+            k: 0.0,
+        };
+        // Keep final geometry strictly clipped within outer envelope box, then pierce sharp
+        // vertical through-bolt holes cleanly through both face skins and corner bosses.
+        let clipped = panel.intersect(env_box).subtract(holes);
 
         let pad = 0.004;
         let bbox = pad_bbox_3d([[-hx, -hy, -hz], [hx, hy, hz]], pad);
@@ -1935,9 +2299,10 @@ impl GradedTpmsPanelTopOpt {
         // mid-plane (y = 0) 2D slice so the inspector can toggle [3D Geometry | 2D Slice].
         let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
         let (mesh_3d, surf_area_m2, watertight) = surface_preview_from_mesh(
-            surf,
+            &surf,
             [168, 178, 196, 255],
             &tpms_label,
+            None,
         );
         let mut snap_summary = BTreeMap::new();
         snap_summary.insert("volume_m3".to_string(), vol_m3);
@@ -1955,6 +2320,40 @@ impl GradedTpmsPanelTopOpt {
             "solid_xz_midplane",
             snap_summary,
         );
+        let hx = 0.5 * self.panel_size[0];
+        match self.load_mode {
+            TpmsPanelLoadMode::CantileverBend => {
+                snapshot.annotations_2d.push(TopOptAnnotation2D::FixedEdge {
+                    a: [-hx, -hz],
+                    b: [-hx, hz],
+                    label: "Clamped Root".to_string(),
+                });
+                snapshot.annotations_2d.push(TopOptAnnotation2D::ForceArrow {
+                    origin: [hx, hz],
+                    dir: [0.0, -1.0],
+                    label: format!("F = {:.0} N", self.load_n),
+                });
+            }
+            TpmsPanelLoadMode::Compression => {
+                snapshot.annotations_2d.push(TopOptAnnotation2D::FixedEdge {
+                    a: [-hx, -hz],
+                    b: [hx, -hz],
+                    label: "Fixed Base".to_string(),
+                });
+                snapshot.annotations_2d.push(TopOptAnnotation2D::ForceArrow {
+                    origin: [0.0, hz],
+                    dir: [0.0, -1.0],
+                    label: format!("F = {:.0} N", self.load_n),
+                });
+            }
+            TpmsPanelLoadMode::ThreePointBend => {
+                snapshot.annotations_2d.push(TopOptAnnotation2D::ForceArrow {
+                    origin: [0.0, hz],
+                    dir: [0.0, -1.0],
+                    label: format!("F = {:.0} N", self.load_n),
+                });
+            }
+        }
         snapshot.mesh_3d = mesh_3d;
 
         let mut objectives = BTreeMap::new();
@@ -1964,6 +2363,8 @@ impl GradedTpmsPanelTopOpt {
             eff_sdf,
             bbox,
             mass_kg,
+            stage0_surf: Some(surf),
+            stage0_snapshot: Some(snapshot.clone()),
         });
 
         Ok(StageOutcome {
@@ -1975,6 +2376,127 @@ impl GradedTpmsPanelTopOpt {
             snapshot: Some(snapshot),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
+    }
+
+    /// Extracts a crisp, Taubin-faired high-resolution (`76 x 42 x 26`, `project_iters = 3`) 3D
+    /// surface mesh preview for the winning graded TPMS panel candidate `theta`, optionally
+    /// colored by element-wise `Tet4` von Mises stress `vm_elem_mpa` [MPa].
+    pub fn extract_winner_surface_high_res(
+        &self,
+        theta: &[f64],
+        vm_elem_mpa: Option<(&Mesh, &[f64])>,
+    ) -> Option<SurfaceMeshPreview> {
+        let (eff_sdf, bbox) = self.build_implicit(theta).ok()?;
+        let mut surf = extract_surface_3d(&eff_sdf, bbox, 76, 42, 26, 0.0, 3);
+        if surf.tris.is_empty() {
+            return None;
+        }
+        fair_surface_taubin(&mut surf, 2, 0.28, -0.29, 0.70);
+        let scalars = vm_elem_mpa.and_then(|(mesh, vm)| {
+            let s = map_tet_stress_to_surface_verts(mesh, vm, &surf.verts);
+            (!s.is_empty()).then_some((s, "Von Mises Stress", "MPa"))
+        });
+        let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
+        let (preview, _, _) =
+            surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, scalars);
+        preview
+    }
+
+    /// Evaluates the winning graded TPMS panel candidate `theta` at high surface resolution
+    /// (`76 x 42 x 26`, `project_iters = 3`, crease-preserving Taubin fairing) and maps Stage-1
+    /// 3D `Tet4` von Mises stress [MPa] onto the surface vertices for final visualization.
+    pub fn eval_winner_high_res_preview(
+        &self,
+        theta: &[f64],
+    ) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
+        let (eff_sdf, bbox) = self.build_implicit(theta).ok()?;
+        let mut surf = extract_surface_3d(&eff_sdf, bbox, 76, 42, 26, 0.0, 3);
+        if surf.tris.is_empty() {
+            return None;
+        }
+        fair_surface_taubin(&mut surf, 2, 0.28, -0.29, 0.70);
+
+        let vol_m3 = surf.volume().abs();
+        let area_m2 = surf.surface_area();
+        let watertight = surf.is_watertight_manifold();
+        let full_vol = self.panel_size[0] * self.panel_size[1] * self.panel_size[2];
+        let rel_density = (vol_m3 / full_vol.max(1e-12)).clamp(0.0, 1.0);
+        let mut summary = BTreeMap::new();
+        summary.insert("volume_m3".to_string(), vol_m3);
+        summary.insert("surface_area_m2".to_string(), area_m2);
+        summary.insert("watertight".to_string(), if watertight { 1.0 } else { 0.0 });
+        summary.insert("relative_density".to_string(), rel_density);
+        summary.insert("mass_kg".to_string(), vol_m3 * self.rho_kg_m3);
+
+        let cancel = AtomicBool::new(false);
+        let min_feat = theta
+            .get(5)
+            .copied()
+            .unwrap_or(0.0028)
+            .abs()
+            .min(theta.first().copied().unwrap_or(0.0032).abs())
+            .max(0.0018);
+        let eff_size = self.mesh_size_m.clamp(0.0028, 0.0042);
+        let eff_min_size = self
+            .mesh_min_size_m
+            .min(0.95 * min_feat)
+            .clamp(0.0020, 0.72 * eff_size);
+        let eff_refine = if eff_size > 1.15 * min_feat {
+            self.mesh_refine_passes.max(1)
+        } else {
+            self.mesh_refine_passes
+        };
+
+        let mut stress_scalars: Option<(Vec<f32>, &str, &str)> = None;
+        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(
+            &eff_sdf,
+            bbox,
+            eff_size,
+            eff_min_size,
+            eff_refine,
+            &cancel,
+        ) && let Ok((fixed_dofs, f_vec)) = self.build_bcs_and_loads(&mesh, eff_size)
+            && let Ok(ws) = SolidFemWorkspace::new_elastic_only(&mesh, self.nu, PlaneKind::Strain, 1.0)
+        {
+            let rho_ones = vec![1.0; ws.n_elems];
+            let mut cache = SolidSolverCache::default();
+            if let Ok(res) = eval_compliance_and_ks_stress_unstructured(
+                &ws,
+                &rho_ones,
+                StiffnessInterpolation::Simp {
+                    p: 1.0,
+                    e0: self.e_pa,
+                    e_min: self.e_pa * 1e-9,
+                },
+                0.0,
+                StressAggregation::Ks {
+                    rho_ks: 12.0,
+                    sigma_ref: self.sigma_allow_pa,
+                },
+                &fixed_dofs,
+                None,
+                &f_vec,
+                false,
+                &self.solver_opts,
+                &mut cache,
+            ) && res.compliance.is_finite()
+                && res.compliance > 0.0
+            {
+                let elem_vm_mpa: Vec<f64> =
+                    res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+                let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
+                if !verts_vm.is_empty() {
+                    stress_scalars = Some((verts_vm, "Von Mises Stress", "MPa"));
+                }
+                summary.insert("compliance_j".to_string(), res.compliance);
+                summary.insert("max_von_mises_mpa".to_string(), res.max_stress_pa * 1e-6);
+            }
+        }
+
+        let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
+        let (preview_opt, _, _) =
+            surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, stress_scalars);
+        preview_opt.map(|p| (p, summary))
     }
 
     fn run_stage1(
@@ -2090,13 +2612,39 @@ impl GradedTpmsPanelTopOpt {
         metrics.insert("pruned_disconnected_elems".to_string(), pruned_elems as f64);
         metrics.insert("mesh_mass_kg".to_string(), st.mass_kg);
 
+        let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+        let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
+        let stage1_snapshot = st.stage0_snapshot.clone().map(|mut snap| {
+            if let Some(surf) = st.stage0_surf.as_ref() {
+                let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
+                let scalars = (!verts_vm.is_empty())
+                    .then_some((verts_vm, "Von Mises Stress", "MPa"));
+                let (preview, _, _) = surface_preview_from_mesh(
+                    surf,
+                    [168, 178, 196, 255],
+                    &tpms_label,
+                    scalars,
+                );
+                if preview.is_some() {
+                    snap.mesh_3d = preview;
+                }
+            }
+            snap.summary_metrics
+                .insert("mass_kg".to_string(), st.mass_kg);
+            snap.summary_metrics
+                .insert("compliance_j".to_string(), res.compliance);
+            snap.summary_metrics
+                .insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+            snap
+        });
+
         Ok(StageOutcome {
             objectives,
             objective_grads: BTreeMap::new(),
             constraints,
             constraint_grads: Vec::new(),
             metrics,
-            snapshot: None,
+            snapshot: stage1_snapshot,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }

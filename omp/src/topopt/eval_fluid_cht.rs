@@ -38,12 +38,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use faer::Mat;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::Triplet;
+use faer::sparse::linalg::solvers::Lu;
 
 use crate::geom::implicit::{cubic_bspline_weights, eval_bspline_tensor_2d, smin_cubic};
+use crate::topopt::driver::{LuCache, lu_solve_col, lu_solve_multi_cols};
 use crate::topopt::mma::{
     BetaSchedule, ConeFilter, HeavisideProjection, MaterialLaw, MmaConfig, MmaSolver,
 };
@@ -242,18 +241,18 @@ impl Default for FluidChtTopOptConfig {
 /// Newton and topology optimization iterations on a fixed MAC grid.
 #[derive(Clone, Default)]
 pub struct FluidChtSolverCache {
-    sym_stokes: Option<(usize, usize, SymbolicLu<usize>)>,
-    sym_ns: Option<(usize, usize, SymbolicLu<usize>)>,
-    sym_temp: Option<(usize, usize, SymbolicLu<usize>)>,
+    sym_stokes: LuCache<f64>,
+    sym_ns: LuCache<f64>,
+    sym_temp: LuCache<f64>,
     warm_w: Option<Vec<f64>>,
 }
 
 impl fmt::Debug for FluidChtSolverCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FluidChtSolverCache")
-            .field("sym_stokes", &self.sym_stokes.as_ref().map(|(n, nnz, _)| (*n, *nnz)))
-            .field("sym_ns", &self.sym_ns.as_ref().map(|(n, nnz, _)| (*n, *nnz)))
-            .field("sym_temp", &self.sym_temp.as_ref().map(|(n, nnz, _)| (*n, *nnz)))
+            .field("sym_stokes", &self.sym_stokes.dims())
+            .field("sym_ns", &self.sym_ns.dims())
+            .field("sym_temp", &self.sym_temp.dims())
             .field("has_warm_w", &self.warm_w.is_some())
             .finish()
     }
@@ -262,9 +261,9 @@ impl fmt::Debug for FluidChtSolverCache {
 impl FluidChtSolverCache {
     /// Clears cached symbolic patterns and warm-start state.
     pub fn clear(&mut self) {
-        self.sym_stokes = None;
-        self.sym_ns = None;
-        self.sym_temp = None;
+        self.sym_stokes.invalidate();
+        self.sym_ns.invalidate();
+        self.sym_temp.invalidate();
         self.warm_w = None;
     }
 }
@@ -329,6 +328,12 @@ pub struct FluidChtProblem {
     pub vol_frac_min: Option<f64>,
     /// Optional fixed non-design densities per cell (`Some(val)` pins `rho_bar[c] = val`).
     pub fixed_density: Vec<Option<f64>>,
+    /// Optional passive solid keep-out mask (empty when unused, else length `nx * ny`).
+    /// Cells with `passive_solid[c] == true` are pinned to solid metal (`rho_bar = 0`,
+    /// `alpha = alpha_max`, `k = k_solid`), e.g. mounting bolt bosses or manifold islands.
+    pub passive_solid: Vec<bool>,
+    /// Optional rectangular base heat-source die zones `([x_min, y_min, x_max, y_max], q_base_w_m2)`.
+    pub heat_zones: Vec<([f64; 4], f64)>,
     /// Target volumetric flow rates `(group_id, Q_target)` [m³/s] for multi-outlet uniformity.
     pub outlet_targets_m3_s: Vec<(usize, f64)>,
     /// Objective functional for optimization.
@@ -375,6 +380,8 @@ impl FluidChtProblem {
             vol_frac_max: 0.4,
             vol_frac_min: None,
             fixed_density: vec![None; nc],
+            passive_solid: Vec::new(),
+            heat_zones: Vec::new(),
             outlet_targets_m3_s: Vec::new(),
             objective: FluidChtObjective::PowerDissipation,
             solver_opts: FluidChtSolverOptions::default(),
@@ -530,6 +537,7 @@ impl FluidChtProblem {
             }
         }
 
+        p.heat_zones = vec![([0.025, 0.015, 0.075, 0.045], 4.0e4)];
         p.heated_mask.fill(false);
         for i in 0..nx {
             let xc = (i as f64 + 0.5) * dx;
@@ -564,6 +572,121 @@ impl FluidChtProblem {
                 factor: 2.0,
                 step_iters: 12,
                 start_iter: 10,
+            },
+            q_brinkman_stages: vec![(0, 0.05), (10, 0.075), (18, 0.1)],
+            mma_move_limit: 0.14,
+            use_gcmma: true,
+            ..FluidChtTopOptConfig::default()
+        };
+        p
+    }
+
+    /// 2D liquid-cooled 3-phase SiC/IGBT traction-inverter cold plate (`140 mm × 80 mm × 6 mm`,
+    /// water / Al6061) with 3 discrete power-semiconductor die footprints (`55 / 65 / 55 kW/m²`),
+    /// 4 corner M6 mounting bolt keep-out bosses pinned via `passive_solid`, and open West/East
+    /// inlet/outlet plenum ports.
+    pub fn cold_plate_multi_die_cht_2d(nx: usize, ny: usize, vol_frac: f64) -> Self {
+        let mut p = Self::new(nx, ny, 0.14, 0.08);
+        p.depth_m = 0.006;
+        p.rho_fluid_kg_m3 = 1000.0;
+        p.mu_pa_s = 1.0e-3;
+        p.cp_j_kgk = 4180.0;
+        p.include_convection = true;
+        p.t_inlet_ref_k = 300.0;
+        p.alpha_min = 0.0;
+        p.alpha_max = 1.0e6;
+        p.q_brinkman = 0.05;
+        p.k_solid_w_mk = 160.0;
+        p.k_fluid_w_mk = 0.6;
+        p.k_law = ThermalConductivityLaw::Linear;
+        p.vol_frac_max = vol_frac.clamp(0.05, 0.95);
+
+        let dx = p.dx();
+        let dy = p.dy();
+        let port_y0 = 0.028;
+        let port_y1 = 0.052;
+        for j in 0..ny {
+            let yc = (j as f64 + 0.5) * dy;
+            if yc >= port_y0 && yc <= port_y1 {
+                let s = (yc - port_y0) / (port_y1 - port_y0);
+                p.west_bc[j] = FlowBoundaryBc::Inlet {
+                    u_n: 0.025 * 4.0 * s * (1.0 - s),
+                    u_t: 0.0,
+                };
+                p.west_tbc[j] = ThermalBoundaryBc::FixedTemp {
+                    temp_k: p.t_inlet_ref_k,
+                };
+                p.east_bc[j] = FlowBoundaryBc::Outlet {
+                    p_out_pa: 0.0,
+                    group: 0,
+                };
+                // Keep 1-cell inlet and outlet manifold faces open as fluid.
+                let c_in = p.cell_idx(0, j);
+                let c_out = p.cell_idx(nx - 1, j);
+                p.fixed_density[c_in] = Some(1.0);
+                p.fixed_density[c_out] = Some(1.0);
+            }
+        }
+
+        // Three discrete full-width SiC/IGBT inverter die zones (Phases U, V, W) spanning beyond
+        // the centered 24 mm manifold ports so thermal-biased optimization branches coolant laterally
+        // while pressure-biased optimization favors a direct low-dP core channel.
+        p.heat_zones = vec![
+            ([0.026, 0.010, 0.052, 0.070], 5.5e4),
+            ([0.058, 0.010, 0.082, 0.070], 6.5e4),
+            ([0.088, 0.010, 0.114, 0.070], 5.5e4),
+        ];
+        // Four corner M6 mounting bolt keep-out bosses pinned to solid aluminum.
+        let bolt_centers = [
+            [0.012, 0.012],
+            [0.128, 0.012],
+            [0.012, 0.068],
+            [0.128, 0.068],
+        ];
+        let r_boss = 0.0085_f64;
+
+        p.passive_solid = vec![false; p.n_cells()];
+        p.heated_mask.fill(false);
+        for i in 0..nx {
+            let xc = (i as f64 + 0.5) * dx;
+            for j in 0..ny {
+                let yc = (j as f64 + 0.5) * dy;
+                let c = p.cell_idx(i, j);
+                for &([x0, y0, x1, y1], q_flux) in &p.heat_zones {
+                    if xc >= x0 && xc <= x1 && yc >= y0 && yc <= y1 {
+                        p.q_base_w_m2[c] = q_flux;
+                        p.heated_mask[c] = true;
+                    }
+                }
+                for &[bx, by] in &bolt_centers {
+                    if (xc - bx).hypot(yc - by) <= r_boss {
+                        p.passive_solid[c] = true;
+                        p.fixed_density[c] = Some(0.0);
+                    }
+                }
+            }
+        }
+
+        p.objective = FluidChtObjective::WeightedPareto {
+            w_dp: 0.3,
+            w_tks: 0.7,
+            dp_ref_pa: 0.0,
+            dt_ref_k: 0.0,
+            t_ref_k: p.t_inlet_ref_k,
+            w_phi: 0.0,
+            phi_ref_w: 1.0,
+            w_unif: 0.0,
+            unif_ref: 1.0,
+        };
+        p.topopt_cfg = FluidChtTopOptConfig {
+            max_iter: 45,
+            use_heaviside: true,
+            beta_schedule: BetaSchedule {
+                beta_init: 1.0,
+                beta_max: 16.0,
+                factor: 2.0,
+                step_iters: 9,
+                start_iter: 8,
             },
             q_brinkman_stages: vec![(0, 0.05), (10, 0.075), (18, 0.1)],
             mma_move_limit: 0.14,
@@ -613,6 +736,12 @@ impl FluidChtProblem {
             || self.fixed_density.len() != nc
         {
             return Err(format!("per-cell vectors must have length nc = {nc}"));
+        }
+        if !self.passive_solid.is_empty() && self.passive_solid.len() != nc {
+            return Err(format!(
+                "passive_solid length {} must be 0 or nc = {nc}",
+                self.passive_solid.len()
+            ));
         }
         if self.west_bc.len() != self.ny
             || self.east_bc.len() != self.ny
@@ -664,7 +793,8 @@ impl FluidChtProblem {
     fn design_indices(&self) -> Vec<usize> {
         let mut idx = Vec::new();
         for (c, fd) in self.fixed_density.iter().enumerate() {
-            if fd.is_none() {
+            let is_passive_solid = self.passive_solid.get(c).copied().unwrap_or(false);
+            if fd.is_none() && !is_passive_solid {
                 idx.push(c);
             }
         }
@@ -755,6 +885,8 @@ pub struct FluidChtResult {
     pub iterations: usize,
     /// True if design change dropped below `tol_change` and volume constraints are satisfied.
     pub converged: bool,
+    /// Up to 10 evenly spaced morph snapshots `(iter, objective, rho_phys)` across optimization.
+    pub morph_snapshots: Vec<(usize, f64, Vec<f64>)>,
 }
 
 // =================================================================================================
@@ -836,89 +968,7 @@ fn l2_norm(v: &[f64]) -> f64 {
     v.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
-fn factor_sparse_lu(
-    n: usize,
-    triplets: &[Triplet<usize, usize, f64>],
-    sym_slot: &mut Option<(usize, usize, SymbolicLu<usize>)>,
-) -> Result<Lu<usize, f64>, String> {
-    let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, triplets)
-        .map_err(|e| format!("MAC sparse matrix assembly failed: {e:?}"))?;
-    let nnz = mat.compute_nnz();
-    let need_new = !matches!(sym_slot, Some((cn, cnnz, _)) if *cn == n && *cnnz == nnz);
-    if need_new {
-        let s = SymbolicLu::try_new(mat.symbolic())
-            .map_err(|e| format!("MAC symbolic LU failed: {e:?}"))?;
-        *sym_slot = Some((n, nnz, s));
-    }
-    let sym = sym_slot.as_ref().unwrap().2.clone();
-    match Lu::try_new_with_symbolic(sym, mat.as_ref()) {
-        Ok(f) => Ok(f),
-        Err(_) => {
-            let s2 = SymbolicLu::try_new(mat.symbolic())
-                .map_err(|e| format!("MAC symbolic LU retry failed: {e:?}"))?;
-            let f2 = Lu::try_new_with_symbolic(s2.clone(), mat.as_ref())
-                .map_err(|e| format!("MAC numeric sparse LU failed (singular matrix?): {e:?}"))?;
-            *sym_slot = Some((n, nnz, s2));
-            Ok(f2)
-        }
-    }
-}
-
-fn lu_solve(lu: &Lu<usize, f64>, rhs: &[f64], transpose: bool) -> Result<Vec<f64>, String> {
-    let n = rhs.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let bm = Mat::<f64>::from_fn(n, 1, |i, _| rhs[i]);
-    let sol = if transpose {
-        Solve::solve_transpose(lu, &bm)
-    } else {
-        Solve::solve(lu, &bm)
-    };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let val = sol[(i, 0)];
-        if !val.is_finite() {
-            return Err("non-finite solution from sparse LU solve".into());
-        }
-        out.push(val);
-    }
-    Ok(out)
-}
-
-fn lu_solve_multi(
-    lu: &Lu<usize, f64>,
-    cols: &[&[f64]],
-    transpose: bool,
-) -> Result<Vec<Vec<f64>>, String> {
-    if cols.is_empty() {
-        return Ok(Vec::new());
-    }
-    let n = cols[0].len();
-    if n == 0 {
-        return Ok(vec![Vec::new(); cols.len()]);
-    }
-    let ncols = cols.len();
-    let bm = Mat::<f64>::from_fn(n, ncols, |i, c| cols[c][i]);
-    let sol = if transpose {
-        Solve::solve_transpose(lu, &bm)
-    } else {
-        Solve::solve(lu, &bm)
-    };
-    let mut out = Vec::with_capacity(ncols);
-    for c in 0..ncols {
-        let mut col = Vec::with_capacity(n);
-        for i in 0..n {
-            let val = sol[(i, c)];
-            if !val.is_finite() {
-                return Err("non-finite solution from sparse LU solve".into());
-            }
-            col.push(val);
-        }
-        out.push(col);
-    }
-    Ok(out)
-}
+const LU_ERR_MSG: &str = "non-finite solution from sparse LU solve";
 
 fn eval_alpha_and_faces(
     prob: &FluidChtProblem,
@@ -1680,7 +1730,7 @@ fn run_newton_at(
     max_ls: usize,
     r_base: f64,
     need_final_lu: bool,
-    sym_ns: &mut Option<(usize, usize, SymbolicLu<usize>)>,
+    sym_ns: &mut LuCache<f64>,
     total_iters: &mut usize,
 ) -> Result<(Vec<f64>, Option<Lu<usize, f64>>, f64, bool, usize), String> {
     let mut wk = w_init.to_vec();
@@ -1690,7 +1740,7 @@ fn run_newton_at(
     if r_ref == 0.0 {
         let lu_opt = if need_final_lu {
             let (_, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-            Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+            Some(sym_ns.factor_triplets(lay.nw, 0, &jk)?)
         } else {
             None
         };
@@ -1708,15 +1758,15 @@ fn run_newton_at(
             let lu_opt = if need_final_lu {
                 let (_, jk) =
                     eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-                Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+                Some(sym_ns.factor_triplets(lay.nw, 0, &jk)?)
             } else {
                 None
             };
             return Ok((wk, lu_opt, nr, true, iters_used));
         }
         let (rk_j, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-        let lu_k = factor_sparse_lu(lay.nw, &jk, sym_ns)?;
-        let dw = lu_solve(&lu_k, &rk_j, false)?;
+        let lu_k = sym_ns.factor_triplets(lay.nw, 0, &jk)?;
+        let dw = lu_solve_col(&lu_k, &rk_j, false, LU_ERR_MSG)?;
         *total_iters += 1;
         iters_used += 1;
 
@@ -1746,7 +1796,7 @@ fn run_newton_at(
             let lu_opt = if need_final_lu && ok_stall {
                 let (_, jk) =
                     eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-                Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+                Some(sym_ns.factor_triplets(lay.nw, 0, &jk)?)
             } else {
                 None
             };
@@ -1760,7 +1810,7 @@ fn run_newton_at(
     };
     let lu_opt = if need_final_lu && ok_fin {
         let (_, jk) = eval_flow_residual_and_jac(prob, lay, &wk, au, av, conv_scale, true);
-        Some(factor_sparse_lu(lay.nw, &jk, sym_ns)?)
+        Some(sym_ns.factor_triplets(lay.nw, 0, &jk)?)
     } else {
         None
     };
@@ -1780,8 +1830,8 @@ fn solve_primal_flow(
     if !prob.include_convection || prob.rho_fluid_kg_m3 <= 0.0 {
         let mut w = zeros;
         let (r0, j0) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, true);
-        let lu0 = factor_sparse_lu(lay.nw, &j0, &mut cache.sym_stokes)?;
-        let dw0 = lu_solve(&lu0, &r0, false)?;
+        let lu0 = cache.sym_stokes.factor_triplets(lay.nw, 0, &j0)?;
+        let dw0 = lu_solve_col(&lu0, &r0, false, LU_ERR_MSG)?;
         for k in 0..lay.nw {
             w[k] -= dw0[k];
         }
@@ -1822,8 +1872,8 @@ fn solve_primal_flow(
 
     let mut w = zeros;
     let (r0, j0) = eval_flow_residual_and_jac(prob, lay, &w, au, av, 0.0, true);
-    let lu0 = factor_sparse_lu(lay.nw, &j0, &mut cache.sym_stokes)?;
-    let dw0 = lu_solve(&lu0, &r0, false)?;
+    let lu0 = cache.sym_stokes.factor_triplets(lay.nw, 0, &j0)?;
+    let dw0 = lu_solve_col(&lu0, &r0, false, LU_ERR_MSG)?;
     for k in 0..lay.nw {
         w[k] -= dw0[k];
     }
@@ -2101,8 +2151,8 @@ fn solve_primal_energy(
         trips.push(Triplet::new(c, c, diag[c]));
     }
 
-    let lu_t = factor_sparse_lu(nc, &trips, &mut cache.sym_temp)?;
-    let theta_t = lu_solve(&lu_t, &rhs, false)?;
+    let lu_t = cache.sym_temp.factor_triplets(nc, 0, &trips)?;
+    let theta_t = lu_solve_col(&lu_t, &rhs, false, LU_ERR_MSG)?;
     let t_cell: Vec<f64> = theta_t.iter().map(|&d| d + t_shift).collect();
 
     // First-law energy conservation audit
@@ -2290,7 +2340,7 @@ fn eval_fluid_cht_inner(
         } else {
             &mut cache.sym_ns
         };
-        cp.lu_flow = Some(factor_sparse_lu(lay.nw, &j_fin, sym_slot)?);
+        cp.lu_flow = Some(sym_slot.factor_triplets(lay.nw, 0, &j_fin)?);
     }
 
     let w = &cp.w;
@@ -2808,7 +2858,7 @@ fn eval_fluid_cht_inner(
                 }
             }
             let lam_t_cols = if let Some(ref lu_t) = energy.lu_t {
-                lu_solve_multi(lu_t, &t_rhs_cols, true)?
+                lu_solve_multi_cols(lu_t, &t_rhs_cols, true, LU_ERR_MSG)?
             } else {
                 Vec::new()
             };
@@ -2902,7 +2952,7 @@ fn eval_fluid_cht_inner(
             }
 
             let w_rhs_refs: Vec<&[f64]> = rhs_w_cols.iter().map(|v| v.as_slice()).collect();
-            let lam_w_cols = lu_solve_multi(lu_flow_ref, &w_rhs_refs, true)?;
+            let lam_w_cols = lu_solve_multi_cols(lu_flow_ref, &w_rhs_refs, true, LU_ERR_MSG)?;
 
             let mut grads_out = Vec::with_capacity(n_specs);
             for (si, &(_dj_dw, _dj_dt, dj_drho_direct)) in specs.iter().enumerate() {
@@ -3371,6 +3421,11 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
     prob.validate()?;
     let mut work_prob = prob.clone();
     let nc = work_prob.n_cells();
+    for (c, &is_solid) in work_prob.passive_solid.iter().enumerate() {
+        if is_solid {
+            work_prob.fixed_density[c] = Some(0.0);
+        }
+    }
     let dx = work_prob.dx();
     let dy = work_prob.dy();
     let cell_area = dx * dy;
@@ -3481,6 +3536,8 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
 
     let mut objective_history = Vec::with_capacity(work_prob.topopt_cfg.max_iter);
     let mut vol_frac_history = Vec::with_capacity(work_prob.topopt_cfg.max_iter);
+    let mut raw_morphs: Vec<(usize, f64, Vec<f64>)> =
+        Vec::with_capacity(work_prob.topopt_cfg.max_iter + 1);
     let mut converged = false;
     let mut last_iter_ev: Option<(Vec<f64>, f64, FluidChtEval)> = None;
 
@@ -3538,6 +3595,7 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
         let vf: f64 = design_idx.iter().map(|&c| rho_bar[c]).sum::<f64>() / n_des;
         objective_history.push(ev.objective_value);
         vol_frac_history.push(vf);
+        raw_morphs.push((it, ev.objective_value, rho_bar.clone()));
 
         let f0 = ev.objective_value / obj_scale;
         let df0_raw: Vec<f64> = ev.d_objective_drho.iter().map(|&g| g / obj_scale).collect();
@@ -3646,6 +3704,31 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
     let final_vol_frac: f64 = design_idx.iter().map(|&c| rho_phys[c]).sum::<f64>() / n_des;
 
     let iterations = objective_history.len();
+    let mut morph_snapshots = Vec::new();
+    const MAX_MORPH_FRAMES: usize = 10;
+    if !raw_morphs.is_empty() {
+        let n_raw = raw_morphs.len();
+        let target_pre = MAX_MORPH_FRAMES.saturating_sub(1);
+        if n_raw <= target_pre {
+            morph_snapshots.extend(raw_morphs);
+        } else {
+            for k in 0..target_pre {
+                let idx = (k * (n_raw - 1)) / target_pre.max(1);
+                if morph_snapshots.last().is_none_or(|(it, _, _)| *it != raw_morphs[idx].0) {
+                    morph_snapshots.push(raw_morphs[idx].clone());
+                }
+            }
+        }
+    }
+    let final_iter_id = iterations.max(1);
+    if morph_snapshots
+        .last()
+        .is_some_and(|(it, _, _)| *it == final_iter_id)
+    {
+        morph_snapshots.pop();
+    }
+    morph_snapshots.push((final_iter_id, eval.objective_value, rho_phys.clone()));
+
     Ok(FluidChtResult {
         rho_design: x,
         rho_phys,
@@ -3655,6 +3738,7 @@ pub fn solve_fluid_cht_topopt(prob: &FluidChtProblem) -> Result<FluidChtResult, 
         final_vol_frac,
         iterations,
         converged,
+        morph_snapshots,
     })
 }
 
@@ -4002,9 +4086,14 @@ impl ImplicitChannelChtPhysics {
             }
         }
 
-        // Enforce any explicit non-design fixed cells
+        // Enforce any explicit non-design fixed cells and passive solid keep-out bosses
         for (c, fd) in self.problem.fixed_density.iter().enumerate() {
-            if let Some(val) = fd {
+            let forced = if self.problem.passive_solid.get(c).copied().unwrap_or(false) {
+                Some(0.0)
+            } else {
+                *fd
+            };
+            if let Some(val) = forced {
                 rho_bar[c] = val.clamp(0.0, 1.0);
                 if let Some(ref mut drho) = drho_dtheta {
                     let row_off = c * expected_dim;
@@ -4324,7 +4413,7 @@ impl TopOptPhysics for ImplicitChannelChtPhysics {
                     overlay_fields: BTreeMap::new(),
                     contours: Vec::new(),
                     summary_metrics: BTreeMap::from([("fluid_volume_fraction".into(), vf)]),
-                    mesh_3d: None,
+                    ..Default::default()
                 });
 
                 *state = Box::new(CachedStage0Channel {
@@ -4437,7 +4526,7 @@ impl TopOptPhysics for ImplicitChannelChtPhysics {
                         ("pressure_drop_pa".into(), ev.pressure_drop_pa),
                         ("peak_temp_k".into(), ev.ks_peak_temp_k),
                     ]),
-                    mesh_3d: None,
+                    ..Default::default()
                 });
 
                 Ok(StageOutcome {

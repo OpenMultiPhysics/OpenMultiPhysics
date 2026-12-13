@@ -209,7 +209,94 @@ pub(crate) fn eval_case_kpis(
     }
 }
 
-fn convert_to_case_unit(project: &Project, param: &str, src_unit: &str, val: f64) -> f64 {
+/// Builds a clean infeasible [`Candidate`] when parametric CAD regeneration fails (invalid B-rep)
+/// or an interference guard rejects a candidate, allowing optimization to continue without aborting.
+fn infeasible_cad_candidate(
+    id: usize,
+    phys: Vec<f64>,
+    n_obj: usize,
+    n_con: usize,
+    max_violation: f64,
+    wall_time: f64,
+    reason: String,
+) -> Candidate {
+    Candidate {
+        id,
+        params: phys,
+        objectives: vec![f64::NAN; n_obj],
+        constraints: vec![max_violation; n_con],
+        feasible: false,
+        max_violation,
+        status: EvalStatus::Failed(reason),
+        verified: false,
+        wall_time,
+        pred_std: Vec::new(),
+    }
+}
+
+fn cad_interference_guard_enabled(setup: &OptSetup) -> bool {
+    let has_explicit_inter_con = setup.constraints.iter().any(|c| {
+        c.expr.contains("cad_interference_volume") || c.expr.contains("cad_min_clearance")
+    });
+    if has_explicit_inter_con {
+        return false;
+    }
+    std::env::var("OMP_CAD_INTERFERENCE_GUARD").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Runs fast cached CAD assembly regeneration (`sync_assemblies_for_case`) for a candidate's
+/// overrides before physics solve; returns `Some(infeasible_candidate)` if B-rep regeneration
+/// fails or the interference guard rejects the candidate.
+fn cad_preflight_candidate(
+    project: &Project,
+    setup: &OptSetup,
+    id: usize,
+    phys: &[f64],
+    overrides: &[(String, f64)],
+) -> Option<Candidate> {
+    if project.assemblies.is_empty() {
+        return None;
+    }
+    let t_pf = Instant::now();
+    let mut trial = project.clone();
+    trial.cases = trial.cases.with_overrides(0, overrides);
+    match crate::geom::cad_bridge::sync_assemblies_for_case(&mut trial, 0) {
+        Ok(rep) => {
+            if rep.interference_count > 0 && cad_interference_guard_enabled(setup) {
+                Some(infeasible_cad_candidate(
+                    id,
+                    phys.to_vec(),
+                    setup.objectives.len(),
+                    setup.constraints.len(),
+                    rep.interference_count as f64,
+                    t_pf.elapsed().as_secs_f64(),
+                    format!(
+                        "CAD interference guard rejected candidate ({} clashing pair(s))",
+                        rep.interference_count
+                    ),
+                ))
+            } else {
+                None
+            }
+        }
+        Err(msg) => Some(infeasible_cad_candidate(
+            id,
+            phys.to_vec(),
+            setup.objectives.len(),
+            setup.constraints.len(),
+            f64::INFINITY,
+            t_pf.elapsed().as_secs_f64(),
+            format!("CAD regeneration failed: {msg}"),
+        )),
+    }
+}
+
+pub(crate) fn convert_to_case_unit(project: &Project, param: &str, src_unit: &str, val: f64) -> f64 {
     let from = src_unit.trim();
     if from.is_empty() {
         return val;
@@ -237,7 +324,7 @@ fn convert_to_case_unit(project: &Project, param: &str, src_unit: &str, val: f64
     val
 }
 
-fn design_overrides(project: &Project, codec: &DomainCodec, phys: &[f64]) -> Vec<(String, f64)> {
+pub(crate) fn design_overrides(project: &Project, codec: &DomainCodec, phys: &[f64]) -> Vec<(String, f64)> {
     codec
         .vars()
         .iter()
@@ -908,29 +995,52 @@ fn eval_batch_units(
         }
         agg
     } else {
-        let reqs: Vec<EvalRequest> = unique_ids
-            .iter()
-            .zip(unique_ov.iter())
-            .map(|(&id, ov)| EvalRequest {
-                id,
-                overrides: ov.clone(),
-                mode: EvalMode::KpiOnly,
-            })
-            .collect();
-        let phys_ref = &unique_phys;
-        run_eval_batch_map(ctx.project, &reqs, ctx.cancel, None, |k, req, out| {
-            if is_stopped_res(&out.result) {
-                return None;
+        // Pre-check parametric CAD regeneration & interference guard per unique candidate so
+        // invalid B-rep or clashing designs return clean infeasible candidates without aborting
+        // optimization or wasting solver runtime.
+        let mut out_cands: Vec<Option<Candidate>> = vec![None; unique_keys.len()];
+        let mut active_indices: Vec<usize> = Vec::with_capacity(unique_keys.len());
+        let mut reqs: Vec<EvalRequest> = Vec::with_capacity(unique_keys.len());
+        for u_idx in 0..unique_keys.len() {
+            if let Some(infeas) = cad_preflight_candidate(
+                ctx.project,
+                ctx.setup,
+                unique_ids[u_idx],
+                &unique_phys[u_idx],
+                &unique_ov[u_idx],
+            ) {
+                out_cands[u_idx] = Some(infeas);
+            } else {
+                active_indices.push(u_idx);
+                reqs.push(EvalRequest {
+                    id: unique_ids[u_idx],
+                    overrides: unique_ov[u_idx].clone(),
+                    mode: EvalMode::KpiOnly,
+                });
             }
-            Some(eval_case_kpis(
-                out.id,
-                phys_ref[k].clone(),
-                &req.overrides,
-                &out.result,
-                objectives,
-                constraints,
-            ))
-        })
+        }
+        if !reqs.is_empty() {
+            let phys_ref = &unique_phys;
+            let active_ref = &active_indices;
+            let solved = run_eval_batch_map(ctx.project, &reqs, ctx.cancel, None, |k, req, out| {
+                if is_stopped_res(&out.result) {
+                    return None;
+                }
+                let u_idx = active_ref[k];
+                Some(eval_case_kpis(
+                    out.id,
+                    phys_ref[u_idx].clone(),
+                    &req.overrides,
+                    &out.result,
+                    objectives,
+                    constraints,
+                ))
+            });
+            for (k, cand_opt) in solved.into_iter().enumerate() {
+                out_cands[active_indices[k]] = cand_opt;
+            }
+        }
+        out_cands
     };
 
     for (u_idx, maybe_cand) in unique_cands.iter().enumerate() {
@@ -4528,4 +4638,102 @@ fn target_std_slice(y: &[f64]) -> f64 {
     }
     let s = (y.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / n as f64).sqrt();
     if s <= 1e-15 { m.abs().max(1e-12) } else { s }
+}
+
+#[cfg(test)]
+mod unit_conversion_tests {
+    use super::*;
+    use crate::model::CaseParam;
+    use crate::opt::schema::DesignVar;
+
+    fn sample_project() -> Project {
+        let mut p = Project::default();
+        p.cases.params.push(CaseParam {
+            name: "length_m".into(),
+            unit: "m".into(),
+            description: String::new(),
+            values: vec![0.1],
+        });
+        p.cases.params.push(CaseParam {
+            name: "length_cm".into(),
+            unit: "cm".into(),
+            description: String::new(),
+            values: vec![10.0],
+        });
+        p.cases.params.push(CaseParam {
+            name: "temp_k".into(),
+            unit: "K".into(),
+            description: String::new(),
+            values: vec![300.0],
+        });
+        p.cases.params.push(CaseParam {
+            name: "temp_c".into(),
+            unit: "degC".into(),
+            description: String::new(),
+            values: vec![25.0],
+        });
+        p.cases.params.push(CaseParam {
+            name: "press_unspecified".into(),
+            unit: String::new(),
+            description: String::new(),
+            values: vec![1e5],
+        });
+        p
+    }
+
+    #[test]
+    fn convert_to_case_unit_handles_si_non_si_affine_and_fallback() {
+        let p = sample_project();
+        // SI passthrough & empty source unit
+        assert!((convert_to_case_unit(&p, "length_m", "m", 0.25) - 0.25).abs() < 1e-12);
+        assert!((convert_to_case_unit(&p, "length_m", "", 0.25) - 0.25).abs() < 1e-12);
+        // Non-SI -> SI
+        assert!((convert_to_case_unit(&p, "length_m", "mm", 250.0) - 0.25).abs() < 1e-12);
+        // Non-SI -> non-SI
+        assert!((convert_to_case_unit(&p, "length_cm", "mm", 250.0) - 25.0).abs() < 1e-12);
+        // Affine temperature conversions (degC <-> K)
+        assert!((convert_to_case_unit(&p, "temp_k", "degC", 25.0) - 298.15).abs() < 1e-12);
+        assert!((convert_to_case_unit(&p, "temp_c", "K", 300.15) - 27.0).abs() < 1e-12);
+        // Case param with empty unit falls back to SI base value
+        assert!((convert_to_case_unit(&p, "press_unspecified", "bar", 2.5) - 2.5e5).abs() < 1e-9);
+        // Unknown case param falls back to SI base value
+        assert!((convert_to_case_unit(&p, "speed_raw", "rpm", 60.0) - std::f64::consts::TAU).abs() < 1e-12);
+        // Incompatible dimensions leave value unchanged
+        assert!((convert_to_case_unit(&p, "length_m", "bar", 3.0) - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn design_overrides_converts_mixed_si_and_non_si_variables() {
+        let p = sample_project();
+        let codec = DomainCodec::new(vec![
+            DesignVar {
+                param: "length_m".into(),
+                kind: VarKind::Continuous { lo: 10.0, hi: 500.0, log_scale: false },
+                unit: "mm".into(),
+                initial: None,
+            },
+            DesignVar {
+                param: "temp_k".into(),
+                kind: VarKind::Continuous { lo: 0.0, hi: 100.0, log_scale: false },
+                unit: "degC".into(),
+                initial: None,
+            },
+            DesignVar {
+                param: "press_unspecified".into(),
+                kind: VarKind::Continuous { lo: 1.0, hi: 10.0, log_scale: false },
+                unit: "bar".into(),
+                initial: None,
+            },
+        ])
+        .expect("valid codec");
+
+        let ov = design_overrides(&p, &codec, &[120.0, 20.0, 2.0]);
+        assert_eq!(ov.len(), 3);
+        assert_eq!(ov[0].0, "length_m");
+        assert!((ov[0].1 - 0.12).abs() < 1e-12);
+        assert_eq!(ov[1].0, "temp_k");
+        assert!((ov[1].1 - 293.15).abs() < 1e-12);
+        assert_eq!(ov[2].0, "press_unspecified");
+        assert!((ov[2].1 - 2.0e5).abs() < 1e-9);
+    }
 }

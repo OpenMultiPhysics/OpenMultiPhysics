@@ -59,8 +59,8 @@ pub(super) fn def() -> CompDef {
         description: "Effective stiffness C (6 × 6) and conductivity k (3 × 3) of a two-phase composite from a periodic voxel RVE \
                       (fibres in a square array, spheres in a cubic array, layers), or of a short-fibre composite from Mori–Tanaka and \
                       orientation averaging. Engineering constants with rule-of-mixtures, Halpin–Tsai, Hashin–Shtrikman and Backus references. \
-                      Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'part' to a composite FE part and 'thermal' to thermal BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }

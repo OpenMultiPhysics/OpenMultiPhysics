@@ -93,6 +93,51 @@ pub struct CompensationStep {
     pub rms_error_m: f64,
 }
 
+/// Layer-by-layer recoater-blade interference diagnostic during LPBF build.
+///
+/// Tracks upward out-of-plane curl (`+y` in 2D, `+z` in 3D) of active nodes after
+/// each solidified layer step relative to the nominal powder-layer thickness `t_layer`.
+/// Recoater collision risk is flagged when upward protrusion approaches or exceeds
+/// `layer_thickness_m`.
+#[derive(Clone, Debug, Default)]
+pub struct RecoaterClearanceReport {
+    pub layer_thickness_m: f64,
+    pub max_upward_protrusion_m: f64,
+    pub min_clearance_m: f64,
+    pub interference_ratio: f64,
+    pub collision_risk: bool,
+    pub critical_layer: usize,
+    pub layer_max_upward_m: Vec<f64>,
+}
+
+impl RecoaterClearanceReport {
+    fn from_layer_peaks(layer_thickness_m: f64, layer_max_upward_m: Vec<f64>) -> Self {
+        let mut max_up = 0.0_f64;
+        let mut crit_layer = 0usize;
+        for (l, &u) in layer_max_upward_m.iter().enumerate() {
+            if u > max_up {
+                max_up = u;
+                crit_layer = l;
+            }
+        }
+        let min_clearance_m = layer_thickness_m - max_up;
+        let interference_ratio = if layer_thickness_m > 0.0 {
+            max_up / layer_thickness_m
+        } else {
+            0.0
+        };
+        Self {
+            layer_thickness_m,
+            max_upward_protrusion_m: max_up,
+            min_clearance_m,
+            interference_ratio,
+            collision_risk: layer_thickness_m > 0.0 && max_up >= layer_thickness_m,
+            critical_layer: crit_layer,
+            layer_max_upward_m,
+        }
+    }
+}
+
 /// Output of a 2D inherent-strain LPBF build + support-release simulation.
 #[derive(Clone, Debug)]
 pub struct Lpbf2dResult {
@@ -248,6 +293,19 @@ impl Lpbf2dSolver {
 
     /// Executes layer-by-layer element-birth solve, then sacrificial support release.
     pub fn solve(&self) -> Result<Lpbf2dResult, String> {
+        Ok(self.solve_internal(None)?.0)
+    }
+
+    /// Solves the 2D LPBF layer-birth build and computes per-layer recoater clearance (`+y` upward).
+    pub fn solve_with_recoater_check(
+        &self,
+        layer_thickness_m: f64,
+    ) -> Result<(Lpbf2dResult, RecoaterClearanceReport), String> {
+        let (res, peaks) = self.solve_internal(Some(layer_thickness_m))?;
+        Ok((res, RecoaterClearanceReport::from_layer_peaks(layer_thickness_m, peaks)))
+    }
+
+    fn solve_internal(&self, track_recoater: Option<f64>) -> Result<(Lpbf2dResult, Vec<f64>), String> {
         let ne = self.mesh.elems.len();
         if self.elem_layer.len() != ne || self.elem_strain.len() != ne {
             return Err("elem_layer and elem_strain lengths must match element count".into());
@@ -264,6 +322,7 @@ impl Lpbf2dSolver {
         let mut u_build = vec![0.0; ndof];
         let mut u_birth_layer: Vec<Vec<f64>> = vec![vec![0.0; ndof]; max_layer + 1];
         let mut active_elems = Vec::new();
+        let mut layer_max_upward = Vec::with_capacity(max_layer + 1);
         for layer in 0..=max_layer {
             u_birth_layer[layer] = u_build.clone();
             let mut new_elems = Vec::new();
@@ -274,11 +333,29 @@ impl Lpbf2dSolver {
                 }
             }
             if new_elems.is_empty() {
+                if track_recoater.is_some() {
+                    layer_max_upward.push(0.0);
+                }
                 continue;
             }
             let (du, _) = self.solve_active(&active_elems, &new_elems, &build_fixed, &d)?;
             for k in 0..ndof {
                 u_build[k] += du[k];
+            }
+            if track_recoater.is_some() {
+                let mut node_active = vec![false; self.mesh.nodes.len()];
+                for &e in &active_elems {
+                    for &nid in &self.mesh.elems[e] {
+                        node_active[nid] = true;
+                    }
+                }
+                let mut max_up = 0.0_f64;
+                for (n, &act) in node_active.iter().enumerate() {
+                    if act {
+                        max_up = max_up.max(u_build[2 * n + 1]);
+                    }
+                }
+                layer_max_upward.push(max_up);
             }
         }
 
@@ -390,13 +467,16 @@ impl Lpbf2dSolver {
             .map(|u| u[0].hypot(u[1]))
             .fold(0.0_f64, f64::max);
 
-        Ok(Lpbf2dResult {
-            u_build,
-            u_released,
-            stress_elem,
-            von_mises_elem,
-            max_displacement_m,
-        })
+        Ok((
+            Lpbf2dResult {
+                u_build,
+                u_released,
+                stress_elem,
+                von_mises_elem,
+                max_displacement_m,
+            },
+            layer_max_upward,
+        ))
     }
 
     /// Iterative geometric pre-distortion compensation: $\mathbf{x}_{\text{comp}} = \mathbf{x}_{\text{nom}} - \alpha \mathbf{u}_{\text{distort}}$.
@@ -659,6 +739,19 @@ impl Lpbf3dSolver {
     }
 
     pub fn solve(&self) -> Result<Lpbf3dResult, String> {
+        Ok(self.solve_internal(None)?.0)
+    }
+
+    /// Solves the 3D LPBF layer-birth build and computes per-layer recoater clearance (`+z` upward).
+    pub fn solve_with_recoater_check(
+        &self,
+        layer_thickness_m: f64,
+    ) -> Result<(Lpbf3dResult, RecoaterClearanceReport), String> {
+        let (res, peaks) = self.solve_internal(Some(layer_thickness_m))?;
+        Ok((res, RecoaterClearanceReport::from_layer_peaks(layer_thickness_m, peaks)))
+    }
+
+    fn solve_internal(&self, track_recoater: Option<f64>) -> Result<(Lpbf3dResult, Vec<f64>), String> {
         let ne = self.mesh.elems.len();
         if self.elem_layer.len() != ne || self.elem_strain.len() != ne {
             return Err("3D element layer and strain vector lengths must match element count".into());
@@ -680,6 +773,7 @@ impl Lpbf3dSolver {
         let mut u_build = vec![0.0; ndof];
         let mut u_birth_layer: Vec<Vec<f64>> = vec![vec![0.0; ndof]; max_layer + 1];
         let mut active_elems = Vec::new();
+        let mut layer_max_upward = Vec::with_capacity(max_layer + 1);
         for layer in 0..=max_layer {
             u_birth_layer[layer] = u_build.clone();
             let mut new_elems = Vec::new();
@@ -690,6 +784,9 @@ impl Lpbf3dSolver {
                 }
             }
             if new_elems.is_empty() {
+                if track_recoater.is_some() {
+                    layer_max_upward.push(0.0);
+                }
                 continue;
             }
             let mut dof_active = vec![false; ndof];
@@ -727,6 +824,16 @@ impl Lpbf3dSolver {
                 for k in 0..ndof {
                     u_build[k] += du[k];
                 }
+            }
+            if track_recoater.is_some() {
+                let mut max_up = 0.0_f64;
+                for n in 0..self.mesh.nodes.len() {
+                    let uz_dof = 3 * n + 2;
+                    if dof_active[uz_dof] {
+                        max_up = max_up.max(u_build[uz_dof]);
+                    }
+                }
+                layer_max_upward.push(max_up);
             }
         }
 
@@ -821,12 +928,15 @@ impl Lpbf3dSolver {
             .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
             .fold(0.0_f64, f64::max);
 
-        Ok(Lpbf3dResult {
-            u_build,
-            u_released,
-            von_mises_elem,
-            max_displacement_m,
-        })
+        Ok((
+            Lpbf3dResult {
+                u_build,
+                u_released,
+                von_mises_elem,
+                max_displacement_m,
+            },
+            layer_max_upward,
+        ))
     }
 
     /// Iterative 3D pre-distortion compensation: $\mathbf{x}_{\text{comp}} = \mathbf{x}_{\text{nom}} - \alpha (\mathbf{x}_{\text{comp}} + \mathbf{u} - \mathbf{x}_{\text{nom}})$.

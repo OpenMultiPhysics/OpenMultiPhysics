@@ -434,6 +434,8 @@ pub struct CtlRt {
     fsm_monitors: Vec<FsmMonitor>,
     /// Number of FSM transitions observed since the last call to [`CtlRt::take_fired_transitions`].
     fired_transitions: u64,
+    /// Pure-Rust IEC 61131-3 PLC instances (`ctl_plc`).
+    pub plcs: Option<crate::plc::PlcSystemRt>,
 }
 
 fn drive_target(b: &mut Built, tgt: Tgt, fid: i32, comp: &str, key: &str, u: f64) -> bool {
@@ -474,6 +476,9 @@ impl CtlRt {
             mon.reset_state();
         }
         self.fired_transitions = 0;
+        if let Some(plcs) = &mut self.plcs {
+            plcs.reset_state();
+        }
     }
 
     /// Returns true when every block in the control runtime supports fast in-place reset.
@@ -504,6 +509,11 @@ impl CtlRt {
         }
         for mon in &self.fsm_monitors {
             if let Some(tb) = mon.next_time_guard(t0, t_max) {
+                consider(tb);
+            }
+        }
+        if let Some(plcs) = &self.plcs {
+            if let Some(tb) = plcs.next_breakpoint(t0, t_max) {
                 consider(tb);
             }
         }
@@ -591,7 +601,7 @@ pub(crate) fn drives(project: &Project, comp: &str, key: &str) -> bool {
     project.components.iter().filter(|c| matches!(c.kind.as_str(), "ctl_pid" | "ctl_actuator")).any(|c| match c.params.get("target") {
         Some(crate::model::Value::Text(s)) => split(s).is_some_and(|(a, b)| a == comp && b == key),
         _ => false,
-    })
+    }) || crate::plc::drives(project, comp, key)
 }
 
 /// Text of a choice attribute of `comp` (its default when not set).
@@ -718,7 +728,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         });
     }
     let signal_graph = crate::control_blocks::build_signal_graph(project, case)?;
-    if pids.is_empty() && signal_graph.is_none() {
+    let plcs = crate::plc::PlcSystemRt::build(cx, project, case)?;
+    if pids.is_empty() && signal_graph.is_none() && plcs.is_none() {
         return Ok(None);
     }
     let mut signal_fns = Vec::new();
@@ -890,6 +901,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         breakpoints,
         fsm_monitors,
         fired_transitions: 0,
+        plcs,
     }))
 }
 
@@ -995,120 +1007,135 @@ pub fn sample(b: &mut Built, t: f64) -> Result<(), String> {
 impl CtlRt {
     /// Samples the controllers due at `t` and imposes their outputs on the driven inputs.
     pub fn step(&mut self, b: &mut Built, t: f64) -> Result<(), String> {
-        let mut cache = EvalCache::default();
-        if let Some(c) = &b.circuit {
-            cache.circuit = c.circuit.out.clone();
-        }
-        if let Some(th) = &b.thermal {
-            cache.thermal = th.out.clone();
-        }
-        if let Some(g) = &b.gas {
-            cache.gas = g.net.out.clone();
-        }
-        if let Some(c) = &b.cfd {
-            cache.cfd = c.out.clone();
-        }
-        if let Some(r) = &b.refrig {
-            cache.refrig = r.out.clone();
-        }
-        if let Some(h) = &b.hyd {
-            cache.hyd = h.out.clone();
-        }
-        if let Some(m) = &b.mag {
-            cache.mag = m.out.clone();
-        }
         for c in self.pids.iter_mut() {
             if c.meas.trim().is_empty() {
                 continue;
             }
-            let ch = match c.ch {
-                Some(i) => i,
-                None => {
-                    let i = find_channel(b, &c.meas).map_err(|e| format!("{}: {e}", c.comp))?;
-                    c.ch = Some(i);
-                    i
-                }
-            };
-            // Scale sampling-boundary tolerance with time and sampling period (consistent with Circuit::time_tol),
-            // capped at 1e-6 * ts so floating-point drift at large t never misses a sample or skips a period.
-            let tol = if c.ts > 0.0 {
-                (1e-9 * t.abs().max(c.ts)).min(1e-6 * c.ts)
-            } else {
-                1e-9 * t.abs().max(1e-3)
-            };
-            if t + tol >= c.next {
-                let y = eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe);
-                let r = c.sp.eval(t);
-                if !(y.is_finite() && r.is_finite()) {
-                    // a diverged plant or an undefined channel: hold the last output and the controller state
-                    // rather than driving the target with NaN
-                    if !c.warned {
-                        c.warned = true;
-                        b.log.push(format!("{}: the measured value or the setpoint is not finite at t = {t:.4} s: the output is held (check '{}')", c.comp, c.meas));
-                    }
-                    continue;
-                }
-                let e = c.sign * (r - y);
-                let h = t - c.t_prev;
-                let first = c.y_prev.is_none();
-                let dy = match c.y_prev {
-                    Some(yp) if h > 0.0 => (y - yp) / h,
-                    _ => 0.0,
+            if c.ch.is_none() {
+                let i = find_channel(b, &c.meas).map_err(|e| format!("{}: {e}", c.comp))?;
+                c.ch = Some(i);
+            }
+        }
+        if !self.pids.is_empty() {
+            let mut pending_drives: Vec<(usize, f64)> = Vec::new();
+            {
+                let Built { sim, channels, log, circuit, thermal, gas, cfd, sph, refrig, hyd, mag, .. } = b;
+                let mut cache = EvalCache {
+                    circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
+                    thermal: thermal.as_ref().map_or(&[], |th| th.out.as_slice()),
+                    gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
+                    cfd: cfd.as_ref().map_or(&[], |c| c.out.as_slice()),
+                    sph: sph.as_ref().map_or(&[], |s| s.out.as_slice()),
+                    refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
+                    hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
+                    mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
+                    ..EvalCache::default()
                 };
-                c.dyf = if c.kd_tau > 0.0 && !first && h > 0.0 {
-                    let a = (-h / c.kd_tau).exp();
-                    a * c.dyf + (1.0 - a) * dy
-                } else {
-                    dy
-                };
-                // integral over the interval just ended (error held from the last sample). With the switch-off the
-                // lower limit is the switch-off level of the demand: below it the machine is, or is about to be,
-                // off whatever the integral does, so it cannot wind down there (also without 'Anti-windup'); inside
-                // the hysteresis band it integrates in both directions, which keeps the mean error of a cycle zero
-                if !first && h > 0.0 {
-                    let di = c.ki * c.e * h;
-                    let sat_hi = c.u >= c.hi && di > 0.0;
-                    let sat_lo = di < 0.0 && if c.cut { c.v < c.lo - c.m_off } else { c.u <= c.lo };
-                    if !((c.aw || c.cut) && (sat_hi || sat_lo)) {
-                        c.integ += di;
+                for (pid_idx, c) in self.pids.iter_mut().enumerate() {
+                    if c.meas.trim().is_empty() {
+                        continue;
                     }
-                }
-                // unclamped demand
-                let v = c.bias + c.kp * e + c.integ - c.sign * c.kd * c.dyf;
-                c.v = v;
-                if c.cut {
-                    if first {
-                        // initial state: running unless the demand is already below the switch-off level
-                        c.on = v >= c.lo - c.m_off;
-                        c.t_sw = t;
-                    } else if c.on {
-                        if v < c.lo - c.m_off && t - c.t_sw + 1e-9 >= c.t_min_on {
-                            c.on = false;
-                            c.t_sw = t;
+                    let Some(ch) = c.ch else {
+                        continue;
+                    };
+                    // Scale sampling-boundary tolerance with time and sampling period (consistent with Circuit::time_tol),
+                    // capped at 1e-6 * ts so floating-point drift at large t never misses a sample or skips a period.
+                    let tol = if c.ts > 0.0 {
+                        (1e-9 * t.abs().max(c.ts)).min(1e-6 * c.ts)
+                    } else {
+                        1e-9 * t.abs().max(1e-3)
+                    };
+                    if t + tol >= c.next {
+                        let y = eval_probe(sim, &mut cache, &channels[ch].probe);
+                        let r = c.sp.eval(t);
+                        if !(y.is_finite() && r.is_finite()) {
+                            // a diverged plant or an undefined channel: hold the last output and the controller state
+                            // rather than driving the target with NaN
+                            if !c.warned {
+                                c.warned = true;
+                                log.push(format!("{}: the measured value or the setpoint is not finite at t = {t:.4} s: the output is held (check '{}')", c.comp, c.meas));
+                            }
+                            continue;
                         }
-                    } else if v >= c.lo + c.m_on && t - c.t_sw + 1e-9 >= c.t_min_off {
-                        c.on = true;
-                        c.t_sw = t;
+                        let e = c.sign * (r - y);
+                        let h = t - c.t_prev;
+                        let first = c.y_prev.is_none();
+                        let dy = match c.y_prev {
+                            Some(yp) if h > 0.0 => (y - yp) / h,
+                            _ => 0.0,
+                        };
+                        c.dyf = if c.kd_tau > 0.0 && !first && h > 0.0 {
+                            let a = (-h / c.kd_tau).exp();
+                            a * c.dyf + (1.0 - a) * dy
+                        } else {
+                            dy
+                        };
+                        // integral over the interval just ended (error held from the last sample). With the switch-off the
+                        // lower limit is the switch-off level of the demand: below it the machine is, or is about to be,
+                        // off whatever the integral does, so it cannot wind down there (also without 'Anti-windup'); inside
+                        // the hysteresis band it integrates in both directions, which keeps the mean error of a cycle zero
+                        if !first && h > 0.0 {
+                            let di = c.ki * c.e * h;
+                            let sat_hi = c.u >= c.hi && di > 0.0;
+                            let sat_lo = di < 0.0 && if c.cut { c.v < c.lo - c.m_off } else { c.u <= c.lo };
+                            if !((c.aw || c.cut) && (sat_hi || sat_lo)) {
+                                c.integ += di;
+                            }
+                        }
+                        // unclamped demand
+                        let v = c.bias + c.kp * e + c.integ - c.sign * c.kd * c.dyf;
+                        c.v = v;
+                        if c.cut {
+                            if first {
+                                // initial state: running unless the demand is already below the switch-off level
+                                c.on = v >= c.lo - c.m_off;
+                                c.t_sw = t;
+                            } else if c.on {
+                                if v < c.lo - c.m_off && t - c.t_sw + 1e-9 >= c.t_min_on {
+                                    c.on = false;
+                                    c.t_sw = t;
+                                }
+                            } else if v >= c.lo + c.m_on && t - c.t_sw + 1e-9 >= c.t_min_off {
+                                c.on = true;
+                                c.t_sw = t;
+                            }
+                        }
+                        let u = if c.cut && !c.on { c.off_val } else { v.clamp(c.lo, c.hi) };
+                        c.u = u;
+                        c.e = e;
+                        c.y = y;
+                        c.r = r;
+                        c.y_prev = Some(y);
+                        c.t_prev = t;
+                        // next sampling instant on the grid of the sampling time (a step grid coarser than ts samples at every step)
+                        c.next = if c.ts > 0.0 {
+                            let mut nx = c.next + c.ts;
+                            while nx <= t + tol {
+                                nx += c.ts;
+                            }
+                            nx
+                        } else {
+                            t
+                        };
+                        // drive Chrono functions immediately; defer other domain writes until `cache` releases its borrows
+                        match c.tgt {
+                            Tgt::None => {}
+                            Tgt::Chrono => {
+                                if c.fid >= 0 {
+                                    sim.function_set_const(c.fid, u);
+                                }
+                            }
+                            _ => pending_drives.push((pid_idx, u)),
+                        }
+                    }
+                    let vals = [c.r, c.y, c.e, c.u, c.integ, if c.cut && !c.on { 0.0 } else { 1.0 }];
+                    for (k, f) in c.fns.iter().enumerate() {
+                        sim.function_set_const(*f, vals[k]);
                     }
                 }
-                let u = if c.cut && !c.on { c.off_val } else { v.clamp(c.lo, c.hi) };
-                c.u = u;
-                c.e = e;
-                c.y = y;
-                c.r = r;
-                c.y_prev = Some(y);
-                c.t_prev = t;
-                // next sampling instant on the grid of the sampling time (a step grid coarser than ts samples at every step)
-                c.next = if c.ts > 0.0 {
-                    let mut nx = c.next + c.ts;
-                    while nx <= t + tol {
-                        nx += c.ts;
-                    }
-                    nx
-                } else {
-                    t
-                };
-                // drive the input
+            }
+            for (pid_idx, u) in pending_drives {
+                let c = &self.pids[pid_idx];
                 let ok = drive_target(b, c.tgt, c.fid, &c.target_comp, &c.target_key, u);
                 if !ok {
                     let hint = match (c.tgt, c.target_key.as_str()) {
@@ -1118,10 +1145,6 @@ impl CtlRt {
                     };
                     return Err(format!("{}: the driven input '{}' is not part of the model run{hint}", c.comp, c.target));
                 }
-            }
-            let vals = [c.r, c.y, c.e, c.u, c.integ, if c.cut && !c.on { 0.0 } else { 1.0 }];
-            for (k, f) in c.fns.iter().enumerate() {
-                b.sim.function_set_const(*f, vals[k]);
             }
         }
         if let Some(sg) = self.signal_graph.as_mut() {
@@ -1138,8 +1161,22 @@ impl CtlRt {
             if self.signal_sensor_vals.len() != self.signal_sensor_ch.len() {
                 self.signal_sensor_vals.resize(self.signal_sensor_ch.len(), None);
             }
-            for (slot, &ch_opt) in self.signal_sensor_vals.iter_mut().zip(self.signal_sensor_ch.iter()) {
-                *slot = ch_opt.map(|ch| eval_probe(&mut b.sim, &mut cache, &b.channels[ch].probe));
+            {
+                let Built { sim, channels, circuit, thermal, gas, cfd, sph, refrig, hyd, mag, .. } = b;
+                let mut cache = EvalCache {
+                    circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
+                    thermal: thermal.as_ref().map_or(&[], |th| th.out.as_slice()),
+                    gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
+                    cfd: cfd.as_ref().map_or(&[], |c| c.out.as_slice()),
+                    sph: sph.as_ref().map_or(&[], |s| s.out.as_slice()),
+                    refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
+                    hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
+                    mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
+                    ..EvalCache::default()
+                };
+                for (slot, &ch_opt) in self.signal_sensor_vals.iter_mut().zip(self.signal_sensor_ch.iter()) {
+                    *slot = ch_opt.map(|ch| eval_probe(sim, &mut cache, &channels[ch].probe));
+                }
             }
             let dt = self.signal_t_prev.map(|tp| (t - tp).max(0.0)).unwrap_or(0.0);
             self.signal_t_prev = Some(t);
@@ -1194,6 +1231,9 @@ impl CtlRt {
             for (f, &val) in self.signal_fns.iter().zip(self.signal_frame_buf.iter()) {
                 b.sim.function_set_const(*f, val);
             }
+        }
+        if let Some(plcs) = self.plcs.as_mut() {
+            plcs.step(b, t)?;
         }
         Ok(())
     }
@@ -1341,6 +1381,7 @@ mod tests {
             breakpoints: vec![1.0],
             fsm_monitors: vec![fsm],
             fired_transitions: 7,
+            plcs: None,
         };
         assert!(rt.can_reset_in_place());
         rt.reset_state();

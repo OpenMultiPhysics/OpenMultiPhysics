@@ -87,8 +87,8 @@ pub(super) fn def() -> CompDef {
         description: "Mortar segment-to-segment contact of two plane bodies on non-matching meshes: frictionless, Coulomb friction or tied, \
                       solved by the primal-dual active set method. Cylinder on block (checked against Hertz) or a block sliding on a base, \
                       with frictional heating μ p v split between the bodies and thermal contact conductance (constant or \
-                      Cooper–Mikic–Yovanovich). Runs on its own (no connections).",
-        interfaces: vec![],
+                      Cooper–Mikic–Yovanovich). Wire 'part' to FE solid/shell parts and 'thermal' to thermal sink BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }
@@ -285,7 +285,13 @@ fn sliding(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(), Stri
             let (sl, sg, hc) = (pos(p, "slope")?, pos(p, "roughness")?, pos(p, "hardness")?);
             a.extend(mortar.conductance(&|pp, _| cmy_conductance(ks, sl, sg, hc, 0.0, pp), Some(&st.lambda_n)));
         }
-        let t_sink = p.num("t_sink")?;
+        let mut t_sink = p.num("t_sink")?;
+        if !crate::validate::analysis_map::is_param_driven(p.comp, "t_sink")
+            && !crate::validate::analysis_map::has_explicit_param(p.comp, "t_sink")
+            && let Some(tv) = super::map_temp(p)
+        {
+            t_sink = tv;
+        }
         let bot_n = mesh.nodes_where(at(0.0));
         let top_n = mesh.nodes_where(at(h1 + h2));
         let mut fix: Vec<(usize, f64)> = bot_n.iter().map(|&i| (i, t_sink)).collect();

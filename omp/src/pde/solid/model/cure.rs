@@ -64,8 +64,8 @@ pub(super) fn def() -> CompDef {
         chrono: "native RK4 integration of the cure kinetics",
         description: "Degree of cure of a thermoset resin over a cure cycle (isothermal, ramp and hold, or adiabatic) from the Kamal–Sourour \
                       autocatalytic model with diffusion control, with the glass transition (DiBenedetto), the CHILE resin modulus and the \
-                      chemical shrinkage strain. Transient study. Runs on its own (no connections).",
-        interfaces: vec![],
+                      chemical shrinkage strain. Transient study. Wire 'part' to the composite FE part and 'thermal' to autoclave/oven temperature BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }
@@ -90,9 +90,22 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         alpha_ct: p.num("alpha_ct")?,
     };
     let alpha0 = p.num("alpha0")?.clamp(0.0, 1.0);
-    let t0 = pos(p, "t0")?;
+    let mut t0 = pos(p, "t0")?;
     let mode = p.choice("mode");
-    let (ramp, t_hold) = (p.num("ramp")?.abs(), p.num("t_hold")?);
+    let (ramp, mut t_hold) = (p.num("ramp")?.abs(), p.num("t_hold")?);
+    if let Some(tv) = super::map_temp(p) {
+        if mode == MODES[0] {
+            if !crate::validate::analysis_map::is_param_driven(p.comp, "t0")
+                && !crate::validate::analysis_map::has_explicit_param(p.comp, "t0")
+            {
+                t0 = tv;
+            }
+        } else if !crate::validate::analysis_map::is_param_driven(p.comp, "t_hold")
+            && !crate::validate::analysis_map::has_explicit_param(p.comp, "t_hold")
+        {
+            t_hold = tv;
+        }
+    }
     let temp = move |t: f64| -> f64 {
         if mode == RAMP[0] {
             let up = if t_hold >= t0 { (t0 + ramp * t).min(t_hold) } else { (t0 - ramp * t).max(t_hold) };

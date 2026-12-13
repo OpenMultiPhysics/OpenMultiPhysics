@@ -59,9 +59,9 @@ pub const SC_LEN: usize = 16;
 
 /// Kernel entry points; every one becomes a compute pipeline.
 pub const ENTRIES: &[&str] = &[
-    "spmv_x_v", "spmv_p_v", "spmv_ph_v", "spmv_sh_t", // y = A x for the four operand pairs
-    "cg_init", "cg_init_fin", "cg_pq", "cg_alpha", "cg_update", "cg_beta", "cg_p", //
-    "bi_init", "bi_init_fin", "bi_p", "bi_rv", "bi_alpha", "bi_s", "bi_tt", "bi_omega", "bi_update", "bi_fin",
+    "spmv_x_v", "spmv_p_v_pq", "spmv_ph_v_rv", "spmv_sh_t_tt", // standalone SpMV + fused SpMV/dot kernels
+    "cg_init", "cg_init_fin", "cg_alpha", "cg_update", "cg_beta", "cg_p", //
+    "bi_init", "bi_init_fin", "bi_p", "bi_alpha", "bi_s", "bi_omega", "bi_update", "bi_fin",
 ];
 
 /// WGSL source for `f32` or `f64` arithmetic.
@@ -150,26 +150,26 @@ fn total(lid: u32, base: u32) -> @T@ {
 
 // ---- SpMV: one invocation per row (CSR-scalar) ----
 
-fn spmv(src: u32, dst: u32, i: u32) {
-    if (i >= P.n) { return; }
+fn spmv_row(src: u32, i: u32) -> @T@ {
     var s = @Z@;
     let e = row_ptr[i + 1u];
     for (var k = row_ptr[i]; k < e; k = k + 1u) {
         s = s + vals[k] * V[at(src, col_idx[k])];
     }
-    V[at(dst, i)] = s;
+    return s;
 }
 
-@compute @workgroup_size(256) fn spmv_x_v(@builtin(global_invocation_id) g: vec3<u32>) { spmv(S_X, S_V, g.x); }
-@compute @workgroup_size(256) fn spmv_p_v(@builtin(global_invocation_id) g: vec3<u32>) { spmv(S_P, S_V, g.x); }
-@compute @workgroup_size(256) fn spmv_ph_v(@builtin(global_invocation_id) g: vec3<u32>) { spmv(S_PH, S_V, g.x); }
-@compute @workgroup_size(256) fn spmv_sh_t(@builtin(global_invocation_id) g: vec3<u32>) { spmv(S_SH, S_T, g.x); }
+@compute @workgroup_size(256)
+fn spmv_x_v(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= P.n) { return; }
+    V[at(S_V, g.x)] = spmv_row(S_X, g.x);
+}
 
 // ======================================================================================================
-// Preconditioned CG.  Slots: X, B, R, DI, P, V (= A p), Z.   V holds A x after the init SpMV.
+// Preconditioned CG.  Slots: X, B, R, DI, P, V (= A p), Z.
 // ======================================================================================================
 
-// r = b - A x, z = D^-1 r, p = z; partials of r.z and r.r
+// v = A x, r = b - v, z = D^-1 r, p = z; partials of r.z and r.r
 @compute @workgroup_size(256)
 fn cg_init(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
            @builtin(workgroup_id) w: vec3<u32>) {
@@ -177,7 +177,9 @@ fn cg_init(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocatio
     var rr = @Z@;
     if (g.x < P.n) {
         let i = g.x;
-        let r = V[at(S_B, i)] - V[at(S_V, i)];
+        let ax = spmv_row(S_X, i);
+        V[at(S_V, i)] = ax;
+        let r = V[at(S_B, i)] - ax;
         let z = V[at(S_DI, i)] * r;
         V[at(S_R, i)] = r;
         V[at(S_Z, i)] = z;
@@ -202,13 +204,18 @@ fn cg_init_fin(@builtin(local_invocation_index) lid: u32) {
     }
 }
 
-// partials of p.(A p)
+// Fused v = A p and partials of p.(A p)
 @compute @workgroup_size(256)
-fn cg_pq(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
-         @builtin(workgroup_id) w: vec3<u32>) {
-    var a = @Z@;
-    if (g.x < P.n) { a = V[at(S_P, g.x)] * V[at(S_V, g.x)]; }
-    reduce1(lid, w.x, a);
+fn spmv_p_v_pq(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
+               @builtin(workgroup_id) w: vec3<u32>) {
+    var pq = @Z@;
+    if (g.x < P.n) {
+        let i = g.x;
+        let v = spmv_row(S_P, i);
+        V[at(S_V, i)] = v;
+        pq = V[at(S_P, i)] * v;
+    }
+    reduce1(lid, w.x, pq);
 }
 
 // alpha = rz / (p.Ap); non-positive curvature is a breakdown
@@ -291,7 +298,8 @@ fn bi_init(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocatio
     var rr = @Z@;
     if (g.x < P.n) {
         let i = g.x;
-        let r = V[at(S_B, i)] - V[at(S_V, i)];
+        let ax = spmv_row(S_X, i);
+        let r = V[at(S_B, i)] - ax;
         V[at(S_R, i)] = r;
         V[at(S_Z, i)] = r;
         V[at(S_P, i)] = @Z@;
@@ -326,13 +334,18 @@ fn bi_p(@builtin(global_invocation_id) g: vec3<u32>) {
     }
 }
 
-// partials of r_hat.v
+// Fused v = A p_hat and partials of r_hat.v
 @compute @workgroup_size(256)
-fn bi_rv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
-         @builtin(workgroup_id) w: vec3<u32>) {
-    var a = @Z@;
-    if (g.x < P.n) { a = V[at(S_Z, g.x)] * V[at(S_V, g.x)]; }
-    reduce1(lid, w.x, a);
+fn spmv_ph_v_rv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
+                @builtin(workgroup_id) w: vec3<u32>) {
+    var rv = @Z@;
+    if (g.x < P.n) {
+        let i = g.x;
+        let v = spmv_row(S_PH, i);
+        V[at(S_V, i)] = v;
+        rv = V[at(S_Z, i)] * v;
+    }
+    reduce1(lid, w.x, rv);
 }
 
 // alpha = rho / (r_hat.v)
@@ -369,15 +382,17 @@ fn bi_s(@builtin(global_invocation_id) g: vec3<u32>) {
     }
 }
 
-// partials of t.s and t.t
+// Fused t = A s_hat and partials of t.s and t.t
 @compute @workgroup_size(256)
-fn bi_tt(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
-         @builtin(workgroup_id) w: vec3<u32>) {
+fn spmv_sh_t_tt(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) lid: u32,
+                @builtin(workgroup_id) w: vec3<u32>) {
     var ts = @Z@;
     var tt = @Z@;
     if (g.x < P.n) {
-        let t = V[at(S_T, g.x)];
-        ts = t * V[at(S_S, g.x)];
+        let i = g.x;
+        let t = spmv_row(S_SH, i);
+        V[at(S_T, i)] = t;
+        ts = t * V[at(S_S, i)];
         tt = t * t;
     }
     reduce2(lid, w.x, ts, tt);

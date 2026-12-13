@@ -21,10 +21,10 @@ use super::mesh::{graded, structured_2d, Mesh, V3};
 use super::multiphase::{drift_flux_holdup, BoilingSettings, BubbleSize, Drag, HeatedRegion, HeatedWall, Phase, TfBc, TwoFluid, TwoFluidSettings};
 use super::wall_boiling::{BoilingFluid, RpiParams};
 use crate::assemble::P;
-use crate::library::{boolean, choice, int, num, vec3, Cat, CompDef, Dim, ParamDef};
+use crate::library::{boolean, choice, int, interface, num, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
 use crate::model::{Component, Project, StudyKind};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const KIND: &str = "fvm_twofluid_2d";
@@ -44,9 +44,10 @@ pub fn is_twofluid(kind: &str) -> bool {
     kind == KIND
 }
 
-/// Whether the model holds only two-fluid components (they run without a Chrono system).
+/// Whether the model is driven exclusively by `fvm_twofluid_2d` components (standalone or wired
+/// to `cfd_domain` / `cfd_*` flow items and thermal boundaries on the model map).
 pub fn only(p: &Project) -> bool {
-    p.components.iter().any(|c| is_twofluid(&c.kind)) && p.components.iter().all(|c| is_twofluid(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_twofluid)
 }
 
 /// Library definition.
@@ -128,9 +129,12 @@ pub fn defs() -> Vec<CompDef> {
         description: "Eulerian two-fluid model of a liquid and a dispersed phase on a finite-volume mesh: phase volume fractions, one momentum \
                       equation per phase coupled by Schiller-Naumann drag, shared pressure (partial elimination of the drag, Rhie-Chow phase \
                       fluxes). Bubble column, or an area-averaged heated tube with subcooled flow boiling: liquid energy equation, RPI wall \
-                      boiling and Ranz-Marshall condensation with exact mixture energy conservation. Transient study. Runs on its own (no \
-                      connections).",
-        interfaces: vec![],
+                      boiling and Ranz-Marshall condensation with exact mixture energy conservation. Transient study. Wire 'fluid' to a CFD \
+                      Fluid Domain (`cfd_domain`) and 'thermal' to thermal boundary conditions on the model map (also runs standalone).",
+        interfaces: vec![
+            interface("fluid", Domain::Fluid, false, Side::Left),
+            interface("thermal", Domain::Heat, false, Side::Bottom),
+        ],
         params,
     }]
 }
@@ -182,8 +186,32 @@ fn setup(p: &P) -> Result<Setup, String> {
     let name = p.comp.name.clone();
     let tube = p.choice("shape") == SHAPES[1];
     let e = 1e-9;
+    let connected_cfd = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["fluid"],
+        &["cfd_domain"],
+    )
+    .into_iter()
+    .next();
     let (mesh, d_h): (Mesh, f64) = if tube {
-        let (d, l) = (pos(p, "tube_d")?, pos(p, "tube_l")?);
+        let (mut d, mut l) = (pos(p, "tube_d")?, pos(p, "tube_l")?);
+        if let Some(dom) = connected_cfd
+            && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
+        {
+            if !analysis_map::is_param_driven(p.comp, "tube_d")
+                && !analysis_map::has_explicit_param(p.comp, "tube_d")
+                && bx > 1e-5
+            {
+                d = bx;
+            }
+            if !analysis_map::is_param_driven(p.comp, "tube_l")
+                && !analysis_map::has_explicit_param(p.comp, "tube_l")
+                && by > 1e-4
+            {
+                l = by;
+            }
+        }
         let n = p.int("n_axial")?.max(4) as usize;
         if n > MAX_CELLS {
             return Err(fail(&name, format!("{n} cells (limit {MAX_CELLS})")));
@@ -193,7 +221,23 @@ fn setup(p: &P) -> Result<Setup, String> {
             .map_err(|er| fail(&name, er))?;
         (m, d)
     } else {
-        let (w, h) = (pos(p, "width")?, pos(p, "height")?);
+        let (mut w, mut h) = (pos(p, "width")?, pos(p, "height")?);
+        if let Some(dom) = connected_cfd
+            && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
+        {
+            if !analysis_map::is_param_driven(p.comp, "width")
+                && !analysis_map::has_explicit_param(p.comp, "width")
+                && bx > 1e-5
+            {
+                w = bx;
+            }
+            if !analysis_map::is_param_driven(p.comp, "height")
+                && !analysis_map::has_explicit_param(p.comp, "height")
+                && by > 1e-4
+            {
+                h = by;
+            }
+        }
         let (nx, ny) = (p.int("nx")?.max(1) as usize, p.int("ny")?.max(2) as usize);
         if nx * ny > MAX_CELLS {
             return Err(fail(&name, format!("{} cells (limit {MAX_CELLS})", nx * ny)));
@@ -291,7 +335,31 @@ fn setup(p: &P) -> Result<Setup, String> {
     }
     let mut boil = None;
     if boiling {
-        let (t_sat, t_in, q_w) = (pos(p, "t_sat")?, pos(p, "t_in")?, p.num("q_wall")?);
+        let (t_sat, mut t_in, mut q_w) = (pos(p, "t_sat")?, pos(p, "t_in")?, p.num("q_wall")?);
+        let th_bcs = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["thermal"],
+            &["th_temperature", "th_heat_source", "temperature_bc", "heat_flux_bc"],
+        );
+        if !analysis_map::is_param_driven(p.comp, "t_in")
+            && !analysis_map::has_explicit_param(p.comp, "t_in")
+            && let Some(tv) = th_bcs
+                .iter()
+                .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        {
+            t_in = tv;
+        }
+        if !analysis_map::is_param_driven(p.comp, "q_wall")
+            && !analysis_map::has_explicit_param(p.comp, "q_wall")
+            && let Some(qv) = th_bcs.iter().find_map(|c| match c.kind.as_str() {
+                "heat_flux_bc" => analysis_map::eval_fn0(p.project, p.case, c, "q"),
+                "th_heat_source" => analysis_map::eval_fn0(p.project, p.case, c, "P"),
+                _ => None,
+            })
+        {
+            q_w = qv;
+        }
         let fluid = BoilingFluid { t_sat, rho_l: cont.rho, rho_v: disp.rho, h_lv: pos(p, "h_lv")?, cp_l: pos(p, "cp_l")?, k_l: pos(p, "k_l")?, g: (g[0] * g[0] + g[1] * g[1]).sqrt() };
         let mut h_c = p.num("h_c")?;
         let g_liq = if tube { pos(p, "g_mass")? } else { cont.rho * p.num("j_c")?.abs() };
@@ -542,7 +610,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
     if !only(project) {
         for &c in &comps {
-            err(out, c, "Two-phase flow 2D runs on its own: put it in a model without other components".into());
+            err(out, c, "Two-phase flow 2D must either run standalone or have all other model components wired to it on the model map".into());
         }
         return;
     }

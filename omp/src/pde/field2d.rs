@@ -48,10 +48,10 @@ use super::mesh::SimplexMesh;
 use super::space::{Space, SpaceKind};
 use super::weakform::{At, Bc, Coef, ScalarPde};
 use crate::assemble::P;
-use crate::library::{choice, file, num, text, vec3, Cat, CompDef, Dim, ParamDef};
+use crate::library::{choice, file, interface, num, text, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
 use crate::model::{Component, Project, StudyKind};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,9 +124,10 @@ pub fn has_pde(p: &Project) -> bool {
     p.components.iter().any(|c| is_pde(&c.kind))
 }
 
-/// Whether the model holds only PDE components (they run without a Chrono system).
+/// Whether the model is driven exclusively by `pde_field_2d` components (standalone or wired to
+/// parts, thermal/electrical/acoustic domains and boundary conditions on the model map).
 pub fn pde_only(p: &Project) -> bool {
-    has_pde(p) && p.components.iter().all(|c| is_pde(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_pde)
 }
 
 const PHYS_COEF: &[&str] = &["Generic", "Heat conduction", "Electrostatics"];
@@ -224,8 +225,13 @@ pub fn defs() -> Vec<CompDef> {
         description: "Scalar field on a 2D domain from the coefficient-form PDE d_a ∂u/∂t − ∇·(c∇u) + β·∇u + a u = f: steady heat conduction and electrostatic potentials (Static), \
                       Helmholtz room / cavity modes and diffusion decay rates (Modal), transient diffusion (Transient, BDF2), acoustic frequency response (Frequency). \
                       Rectangle, annulus or a bound 2D geometry; P1 / P2 triangles (continuous, or SIPG discontinuous Galerkin in Static studies); Dirichlet, Neumann and Robin boundary groups. \
-                      A custom stationary PDE can be typed as its weak form (physics 'Weak form (expression)'). Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'part', 'thermal', 'elec', or 'acoustic' to the physical domain and boundary conditions on the model map (also runs standalone).",
+        interfaces: vec![
+            interface("part", Domain::Mech, false, Side::Left),
+            interface("thermal", Domain::Heat, false, Side::Bottom),
+            interface("elec", Domain::Electric, false, Side::Top),
+            interface("acoustic", Domain::Acoustic, false, Side::Right),
+        ],
         params,
     }]
 }
@@ -386,7 +392,30 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
     let name = &p.comp.name;
     match shape {
         "Rectangle" => {
-            let (lx, ly) = (p.num("lx")?, p.num("ly")?);
+            let (mut lx, mut ly) = (p.num("lx")?, p.num("ly")?);
+            if let Some(part) = analysis_map::connected_by_kinds(
+                p.project,
+                p.comp.id,
+                &["part"],
+                &["fe_solid", "fe_shell", "body"],
+            )
+            .into_iter()
+            .next()
+                && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, part)
+            {
+                if !analysis_map::is_param_driven(p.comp, "lx")
+                    && !analysis_map::has_explicit_param(p.comp, "lx")
+                    && bx > 1e-6
+                {
+                    lx = bx;
+                }
+                if !analysis_map::is_param_driven(p.comp, "ly")
+                    && !analysis_map::has_explicit_param(p.comp, "ly")
+                    && by > 1e-6
+                {
+                    ly = by;
+                }
+            }
             if !(lx > 0.0 && ly > 0.0) {
                 return Err(format!("{name}: the rectangle sides must be positive"));
             }
@@ -415,7 +444,17 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
             Ok(m)
         }
         _ => {
-            let gr = p.comp.geom.as_ref().ok_or_else(|| format!("{name}: shape 'Geometry' needs a bound 2D geometry asset"))?;
+            let connected_geom = analysis_map::connected_by_kinds(
+                p.project,
+                p.comp.id,
+                &["part"],
+                &["fe_solid", "fe_shell", "body"],
+            )
+            .into_iter()
+            .find_map(|c| c.geom.as_ref());
+            let gr = p.comp.geom.as_ref().or(connected_geom).ok_or_else(|| {
+                format!("{name}: shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)")
+            })?;
             let asset = p.project.geometry(gr.asset_id).ok_or_else(|| format!("{name}: the bound geometry asset {} does not exist", gr.asset_id))?;
             if asset.dim != crate::geom::GeomDim::D2 {
                 return Err(format!("{name}: the geometry '{}' is not 2D", asset.name));
@@ -498,9 +537,33 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         Some(x) => x,
         None => compile(p, "f", &vals, 1.0)?,
     };
-    let c0 = p.num("c0").unwrap_or(343.0);
+    let mut c0 = p.num("c0").unwrap_or(343.0);
+    if phys == 3
+        && !analysis_map::is_param_driven(p.comp, "c0")
+        && !analysis_map::has_explicit_param(p.comp, "c0")
+        && let Some(ac) = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["acoustic"],
+            &["ac_domain"],
+        )
+        .into_iter()
+        .next()
+        && let Some(c_ac) = analysis_map::eval_explicit_num(p.project, p.case, ac, "c")
+        && c_ac > 0.0
+    {
+        c0 = c_ac;
+    }
     let freq = p.num("freq").unwrap_or(0.0);
     let mut operator_t = false;
+    let connected_part = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["part"],
+        &["fe_solid", "fe_shell", "body"],
+    )
+    .into_iter()
+    .next();
     let mut pde = match phys {
         3 => {
             if !(c0 > 0.0) {
@@ -513,9 +576,35 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         // weak form: the coefficient-form PDE is not used (placeholder for the shared output code)
         4 => ScalarPde::poisson(Coef::constant(1.0), Coef::zero()),
         _ => {
-            let (c, ct) = compile(p, "c", &vals, if phys == 2 { EPS0 } else { 1.0 })?;
+            let (mut c, ct) = compile(p, "c", &vals, if phys == 2 { EPS0 } else { 1.0 })?;
             let (a, at) = compile(p, "a", &vals, 1.0)?;
-            let (da, dt_) = if phys == 2 { (Coef::constant(EPS0), false) } else { compile(p, "da", &vals, 1.0)? };
+            let (mut da, dt_) = if phys == 2 { (Coef::constant(EPS0), false) } else { compile(p, "da", &vals, 1.0)? };
+            if let Some(part) = connected_part {
+                if phys == 1 {
+                    if !analysis_map::has_explicit_param(p.comp, "c")
+                        && let Some(k_th) = analysis_map::eval_part_material(p.project, p.case, part, "k")
+                        && k_th > 0.0
+                    {
+                        c = Coef::Const(k_th);
+                    }
+                    if !analysis_map::has_explicit_param(p.comp, "da")
+                        && let (Some(rho), Some(cp)) = (
+                            analysis_map::eval_part_material(p.project, p.case, part, "rho"),
+                            analysis_map::eval_part_material(p.project, p.case, part, "cp"),
+                        )
+                        && rho > 0.0
+                        && cp > 0.0
+                    {
+                        da = Coef::Const(rho * cp);
+                    }
+                } else if phys == 2
+                    && !analysis_map::has_explicit_param(p.comp, "c")
+                    && let Some(er) = analysis_map::eval_part_material(p.project, p.case, part, "eps_r")
+                    && er > 0.0
+                {
+                    c = Coef::Const(er * EPS0);
+                }
+            }
             operator_t |= ct || at || dt_;
             let beta = if phys == 0 {
                 let (bx, bxt) = compile(p, "beta_x", &vals, 1.0)?;
@@ -1173,7 +1262,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let err = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
     if !pde_only(project) {
         for &c in &comps {
-            err(out, c, "PDE Field 2D runs on its own: put it in a model without other components (it does not couple to other physics yet)".into());
+            err(out, c, "PDE Field 2D must either run standalone or have all other model components wired to it on the model map".into());
         }
         return;
     }
@@ -1181,8 +1270,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     for c in comps {
         let p = P { comp: c, project, case: 0 };
         let shape = p.choice("shape");
-        if shape == "Geometry" && c.geom.is_none() {
-            err(out, c, "shape 'Geometry' needs a bound 2D geometry asset (or choose Rectangle / Annulus)".into());
+        let has_connected_geom = analysis_map::connected_by_kinds(
+            project,
+            c.id,
+            &["part"],
+            &["fe_solid", "fe_shell", "body"],
+        )
+        .iter()
+        .any(|pc| pc.geom.is_some());
+        if shape == "Geometry" && c.geom.is_none() && !has_connected_geom {
+            err(out, c, "shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)".into());
         }
         let num_ok = |k: &str| p.num(k).map(|v| v > 0.0).unwrap_or(false);
         if !num_ok("h") {

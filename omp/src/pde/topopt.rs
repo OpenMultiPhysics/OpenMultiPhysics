@@ -14,6 +14,9 @@
 //!   * Linear radial cone density filter with exact chain-rule sensitivities (Bourdin 2001)
 //!   * Helmholtz PDE density filter $-r^2\nabla^2 \tilde{x} + \tilde{x} = x$ solved via `faer`
 //!     sparse Cholesky (Lazarov & Sigmund 2011)
+//! * **Smoothed Heaviside projection & $\beta$-continuation** (Wang, Lazarov & Sigmund 2011):
+//!   $$\bar{x}_e = \frac{\tanh(\beta\eta) + \tanh(\beta(\tilde{x}_e - \eta))}{\tanh(\beta\eta) + \tanh(\beta(1 - \eta))}$$
+//!   with exact chain-rule sensitivities through both compliance and volume constraints.
 //! * **Optimizers**: Optimality Criteria (OC) bisection and Svanberg (1987) Method of Moving
 //!   Asymptotes (MMA) move-limited convex separable dual solver.
 //! * **Solvers**: `faer` sparse Cholesky (`Llt` with symbolic pattern reuse) and Jacobi-PCG.
@@ -24,6 +27,8 @@
 //!   Optim. 21:120–127, 2001.
 //! * E. Andreassen, A. Clausen, M. Schevenels, B. S. Lazarov, O. Sigmund, "Efficient topology
 //!   optimization in MATLAB using 88 lines of code", Struct. Multidisc. Optim. 43:1–16, 2011.
+//! * F. Wang, B. S. Lazarov, O. Sigmund, "On projection methods, convergence and robust
+//!   formulations in topology optimization", Struct. Multidisc. Optim. 43:767–784, 2011.
 //! * B. S. Lazarov, O. Sigmund, "Filters in topology optimization based on Helmholtz-type
 //!   differential equations", Int. J. Numer. Meth. Eng. 86:765–781, 2011.
 //! * K. Svanberg, "The method of moving asymptotes—a new method for structural optimization",
@@ -109,6 +114,11 @@ pub struct TopOptProblem {
     pub loads: Vec<f64>,
     /// Optional passive solid (`Some(true)`) / void (`Some(false)`) element masks.
     pub passive: Option<Vec<Option<bool>>>,
+    /// Optional maximum sharpness $\beta_{\max}$ for smoothed $\tanh$ Heaviside projection
+    /// continuation ($\beta: 1 \to 2 \to 4 \to 8 \to \beta_{\max}$). `None` disables projection.
+    pub heaviside_beta_max: Option<f64>,
+    /// Smoothed Heaviside threshold $\eta \in (0, 1)$ (default `0.5`).
+    pub heaviside_eta: f64,
 }
 
 /// Output of a SIMP optimization run.
@@ -116,16 +126,18 @@ pub struct TopOptProblem {
 pub struct TopOptResult {
     /// Design densities $x \in [0, 1]$ per element.
     pub x: Vec<f64>,
-    /// Physical (filtered) densities $\tilde{x} \in [0, 1]$ per element.
+    /// Physical (filtered/projected) densities $\bar{x} \in [0, 1]$ per element.
     pub x_phys: Vec<f64>,
     /// Final compliance $c = \mathbf{F}^T \mathbf{U}$ [J].
     pub compliance: f64,
     /// Initial compliance at uniform density $V_f$ [J].
     pub initial_compliance: f64,
-    /// Final physical volume fraction.
+    /// Final physical volume fraction over non-void domain elements.
     pub volume_fraction: f64,
     /// Iteration log: `(iter, compliance, max_dx)`.
     pub history: Vec<(usize, f64, f64)>,
+    /// Morph frames `(iter, compliance, x_phys)` captured across optimization milestones.
+    pub snapshots: Vec<(usize, f64, Vec<f64>)>,
     /// Final global nodal displacement vector [m].
     pub displacements: Vec<f64>,
     pub iterations: usize,
@@ -203,6 +215,8 @@ impl TopOptProblem {
             fixed_dofs,
             loads,
             passive: None,
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
         }
     }
 
@@ -242,6 +256,341 @@ impl TopOptProblem {
             fixed_dofs,
             loads,
             passive: None,
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
+        }
+    }
+
+    /// Pin-loaded 2D aerospace clevis / mounting bracket with two bolted left-flange mounting
+    /// bosses (`PassiveSolid` ring + `PassiveVoid` bolt bore) and one right-tip loaded pin boss
+    /// (`PassiveSolid` ring + `PassiveVoid` pin bore + distributed downward pin bearing load).
+    pub fn clevis_bracket_2d(nx: usize, ny: usize, vol_frac: f64, r_min: f64) -> Self {
+        let nx = nx.max(12);
+        let ny = ny.max(8);
+        let ne = nx * ny;
+        let n_nodes = (nx + 1) * (ny + 1);
+        let ndof = 2 * n_nodes;
+
+        let b1 = (0.14 * nx as f64, 0.25 * ny as f64);
+        let b2 = (0.14 * nx as f64, 0.75 * ny as f64);
+        let r_bolt = (0.085 * ny as f64).clamp(1.0, 0.14 * ny as f64);
+        let r_bolt_ring = (0.19 * ny as f64).max(r_bolt + 1.2);
+
+        let pin = (0.85 * nx as f64, 0.50 * ny as f64);
+        let r_pin = (0.135 * ny as f64).clamp(1.2, 0.20 * ny as f64);
+        let r_pin_ring = (0.26 * ny as f64).max(r_pin + 1.5);
+
+        let mut passive = vec![None; ne];
+        for ix in 0..nx {
+            let cx = ix as f64 + 0.5;
+            for iy in 0..ny {
+                let cy = iy as f64 + 0.5;
+                let e = ix * ny + iy;
+                let d1 = (cx - b1.0).hypot(cy - b1.1);
+                let d2 = (cx - b2.0).hypot(cy - b2.1);
+                let dp = (cx - pin.0).hypot(cy - pin.1);
+                if d1 < r_bolt || d2 < r_bolt || dp < r_pin {
+                    passive[e] = Some(false);
+                } else if d1 < r_bolt_ring || d2 < r_bolt_ring || dp < r_pin_ring {
+                    passive[e] = Some(true);
+                } else if cx > pin.0 && dp > r_pin_ring + 0.5 {
+                    passive[e] = Some(false);
+                }
+            }
+        }
+
+        let mut fixed_dofs = Vec::new();
+        for ix in 0..=nx {
+            let x = ix as f64;
+            for iy in 0..=ny {
+                let y = iy as f64;
+                let d1 = (x - b1.0).hypot(y - b1.1);
+                let d2 = (x - b2.0).hypot(y - b2.1);
+                if d1 <= r_bolt + 0.8 || d2 <= r_bolt + 0.8 {
+                    let n = ix * (ny + 1) + iy;
+                    fixed_dofs.push(2 * n);
+                    fixed_dofs.push(2 * n + 1);
+                }
+            }
+        }
+        if fixed_dofs.is_empty() {
+            for iy in 0..=ny {
+                fixed_dofs.push(2 * iy);
+                fixed_dofs.push(2 * iy + 1);
+            }
+        }
+
+        let mut loads = vec![0.0; ndof];
+        let mut pin_nodes: Vec<(usize, f64)> = Vec::new();
+        for ix in 0..=nx {
+            let x = ix as f64;
+            for iy in 0..=ny {
+                let y = iy as f64;
+                let dp = (x - pin.0).hypot(y - pin.1);
+                if dp >= r_pin - 0.5 && dp <= r_pin + 1.2 && y <= pin.1 + 0.1 {
+                    let n = ix * (ny + 1) + iy;
+                    let w = ((pin.1 - y) / dp.max(1.0)).max(0.1);
+                    pin_nodes.push((n, w));
+                }
+            }
+        }
+        if pin_nodes.is_empty() {
+            let ix_p = (pin.0.round() as usize).min(nx);
+            let iy_p = (pin.1 - r_pin).floor().max(0.0) as usize;
+            pin_nodes.push((ix_p * (ny + 1) + iy_p.min(ny), 1.0));
+        }
+        let w_sum: f64 = pin_nodes.iter().map(|&(_, w)| w).sum::<f64>().max(1e-12);
+        for (n, w) in pin_nodes {
+            loads[2 * n + 1] = -w / w_sum;
+        }
+
+        Self {
+            nx,
+            ny,
+            nz: 1,
+            dim: 2,
+            h: [1.0, 1.0, 1.0],
+            e0: 1.0,
+            e_min: 1e-9,
+            nu: 0.3,
+            plane: PlaneMode::PlaneStress,
+            vol_frac,
+            penal: 3.0,
+            r_min,
+            filter: TopOptFilter::ConeDensity,
+            updater: TopOptUpdater::Oc,
+            solver: TopOptSolver::Auto,
+            move_limit: 0.2,
+            max_iter: 80,
+            tol_change: 1e-3,
+            fixed_dofs,
+            loads,
+            passive: Some(passive),
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
+        }
+    }
+
+    /// Classic 2D L-shaped bracket benchmark (`PassiveVoid` upper-right quadrant `[0.4*nx..nx] x
+    /// [0.4*ny..ny]`, fixed top edge `iy = ny`, distributed downward tip load near mid-height of the
+    /// horizontal right leg, with passive solid rims at the top mount and load tip).
+    pub fn l_bracket_2d(nx: usize, ny: usize, vol_frac: f64, r_min: f64) -> Self {
+        let nx = nx.max(10);
+        let ny = ny.max(10);
+        let ne = nx * ny;
+        let n_nodes = (nx + 1) * (ny + 1);
+        let ndof = 2 * n_nodes;
+
+        let cut_x = ((0.4 * nx as f64).round() as usize).clamp(2, nx - 2);
+        let cut_y = ((0.4 * ny as f64).round() as usize).clamp(2, ny - 2);
+        let iy_mid = cut_y / 2;
+        let iy_lo = iy_mid.saturating_sub(1);
+        let iy_hi = (iy_mid + 1).min(cut_y - 1);
+
+        let mut passive = vec![None; ne];
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let e = ix * ny + iy;
+                if ix >= cut_x && iy >= cut_y {
+                    passive[e] = Some(false);
+                } else if iy + 1 == ny && ix < cut_x {
+                    passive[e] = Some(true);
+                } else if ix + 2 >= nx && iy >= iy_lo && iy <= iy_hi {
+                    passive[e] = Some(true);
+                }
+            }
+        }
+
+        let mut fixed_dofs = Vec::with_capacity(2 * (cut_x + 1));
+        for ix in 0..=cut_x {
+            let n = ix * (ny + 1) + ny;
+            fixed_dofs.push(2 * n);
+            fixed_dofs.push(2 * n + 1);
+        }
+
+        let mut loads = vec![0.0; ndof];
+        let load_ys: Vec<usize> = (iy_lo..=iy_hi.max(iy_lo)).collect();
+        let f_node = -1.0 / load_ys.len().max(1) as f64;
+        for iy in load_ys {
+            let n = nx * (ny + 1) + iy;
+            loads[2 * n + 1] = f_node;
+        }
+
+        Self {
+            nx,
+            ny,
+            nz: 1,
+            dim: 2,
+            h: [1.0, 1.0, 1.0],
+            e0: 1.0,
+            e_min: 1e-9,
+            nu: 0.3,
+            plane: PlaneMode::PlaneStress,
+            vol_frac,
+            penal: 3.0,
+            r_min,
+            filter: TopOptFilter::ConeDensity,
+            updater: TopOptUpdater::Oc,
+            solver: TopOptSolver::Auto,
+            move_limit: 0.2,
+            max_iter: 80,
+            tol_change: 1e-3,
+            fixed_dofs,
+            loads,
+            passive: Some(passive),
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
+        }
+    }
+
+    /// Builds a 2D continuum SIMP problem directly from a rasterized CAD domain mask
+    /// ([`crate::topopt::CadDomainMask2D`]), preserving keep-in/keep-out passive regions,
+    /// fixed mount cells, and distributed downward loads.
+    pub fn from_cad_mask_2d(
+        mask: &crate::topopt::CadDomainMask2D,
+        vol_frac: f64,
+        r_min: f64,
+    ) -> Self {
+        let nx = mask.nx.max(4);
+        let ny = mask.ny.max(2);
+        let ne = nx * ny;
+        let n_nodes = (nx + 1) * (ny + 1);
+        let ndof = 2 * n_nodes;
+
+        let hx = ((mask.bbox.1[0] - mask.bbox.0[0]).abs() / nx as f64).max(1e-6);
+        let hy = ((mask.bbox.1[1] - mask.bbox.0[1]).abs() / ny as f64).max(1e-6);
+        let hz = hx.min(hy);
+
+        let mut passive = vec![None; ne];
+        for (dst, src) in passive.iter_mut().zip(mask.passive.iter()) {
+            *dst = *src;
+        }
+
+        let mut fixed_dofs = Vec::new();
+        for &(ix, iy) in &mask.fixed_cells {
+            if ix < nx && iy < ny {
+                let ns = [
+                    ix * (ny + 1) + iy,
+                    (ix + 1) * (ny + 1) + iy,
+                    (ix + 1) * (ny + 1) + iy + 1,
+                    ix * (ny + 1) + iy + 1,
+                ];
+                for n in ns {
+                    fixed_dofs.push(2 * n);
+                    fixed_dofs.push(2 * n + 1);
+                }
+            }
+        }
+        if fixed_dofs.is_empty() {
+            // Fallback: clamp leftmost non-void column cells (or ix = 0)
+            let mut found = false;
+            'outer: for ix in 0..nx {
+                for iy in 0..ny {
+                    if passive[ix * ny + iy] != Some(false) {
+                        for iy2 in 0..ny {
+                            if passive[ix * ny + iy2] != Some(false) {
+                                let n0 = ix * (ny + 1) + iy2;
+                                let n1 = ix * (ny + 1) + iy2 + 1;
+                                fixed_dofs.extend([2 * n0, 2 * n0 + 1, 2 * n1, 2 * n1 + 1]);
+                            }
+                        }
+                        found = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if !found {
+                for iy in 0..=ny {
+                    fixed_dofs.push(2 * iy);
+                    fixed_dofs.push(2 * iy + 1);
+                }
+            }
+        }
+        fixed_dofs.sort_unstable();
+        fixed_dofs.dedup();
+
+        let mut fixed_node = vec![false; n_nodes];
+        for &d in &fixed_dofs {
+            if d / 2 < n_nodes {
+                fixed_node[d / 2] = true;
+            }
+        }
+
+        let mut load_nodes = Vec::new();
+        for &(ix, iy) in &mask.load_cells {
+            if ix < nx && iy < ny {
+                let ns = [
+                    ix * (ny + 1) + iy,
+                    (ix + 1) * (ny + 1) + iy,
+                    (ix + 1) * (ny + 1) + iy + 1,
+                    ix * (ny + 1) + iy + 1,
+                ];
+                for n in ns {
+                    if !fixed_node[n] {
+                        load_nodes.push(n);
+                    }
+                }
+            }
+        }
+        load_nodes.sort_unstable();
+        load_nodes.dedup();
+        if load_nodes.is_empty() {
+            // Fallback: load rightmost non-void cell at mid-height
+            'right: for ix in (0..nx).rev() {
+                let mut ys = Vec::new();
+                for iy in 0..ny {
+                    if passive[ix * ny + iy] != Some(false) {
+                        ys.push(iy);
+                    }
+                }
+                if !ys.is_empty() {
+                    let ym = ys[ys.len() / 2];
+                    for n in [(ix + 1) * (ny + 1) + ym, (ix + 1) * (ny + 1) + ym + 1] {
+                        if !fixed_node[n] {
+                            load_nodes.push(n);
+                        }
+                    }
+                    if !load_nodes.is_empty() {
+                        break 'right;
+                    }
+                }
+            }
+            if load_nodes.is_empty() {
+                let n = nx * (ny + 1) + (ny / 2);
+                load_nodes.push(n);
+            }
+        }
+
+        let mut loads = vec![0.0; ndof];
+        let f_node = -1.0 / load_nodes.len().max(1) as f64;
+        for n in load_nodes {
+            loads[2 * n + 1] = f_node;
+        }
+
+        Self {
+            nx,
+            ny,
+            nz: 1,
+            dim: 2,
+            h: [hx, hy, hz],
+            e0: 1.0,
+            e_min: 1e-9,
+            nu: 0.3,
+            plane: PlaneMode::PlaneStress,
+            vol_frac,
+            penal: 3.0,
+            r_min,
+            filter: TopOptFilter::ConeDensity,
+            updater: TopOptUpdater::Oc,
+            solver: TopOptSolver::Auto,
+            move_limit: 0.2,
+            max_iter: 80,
+            tol_change: 1e-3,
+            fixed_dofs,
+            loads,
+            passive: Some(passive),
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
         }
     }
 
@@ -288,6 +637,8 @@ impl TopOptProblem {
             fixed_dofs,
             loads,
             passive: None,
+            heaviside_beta_max: None,
+            heaviside_eta: 0.5,
         }
     }
 }
@@ -859,6 +1210,131 @@ pub fn evaluate_compliance(
     Ok((compliance, u, dc))
 }
 
+/// Smoothed $\tanh$ Heaviside projection (Wang, Lazarov & Sigmund 2011):
+/// $$\bar{x}_e = \frac{\tanh(\beta\eta) + \tanh(\beta(\tilde{x}_e - \eta))}{\tanh(\beta\eta) + \tanh(\beta(1 - \eta))}.$$
+#[inline]
+fn heaviside_eval(x_tilde: f64, beta: f64, eta: f64) -> (f64, f64) {
+    if !(beta > 1e-8 && beta.is_finite()) {
+        return (x_tilde, 1.0);
+    }
+    let eta = eta.clamp(1e-4, 1.0 - 1e-4);
+    let t0 = (beta * eta).tanh();
+    let den = (t0 + (beta * (1.0 - eta)).tanh()).max(1e-30);
+    let u = beta * (x_tilde - eta);
+    let x_bar = ((t0 + u.tanh()) / den).clamp(0.0, 1.0);
+    let sech2 = if u.abs() > 300.0 {
+        0.0
+    } else {
+        let c = u.cosh();
+        1.0 / (c * c)
+    };
+    let deriv = (beta * sech2) / den;
+    (x_bar, deriv)
+}
+
+fn apply_heaviside_slice(x_tilde: &[f64], beta: f64, eta: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut x_bar = Vec::with_capacity(x_tilde.len());
+    let mut d_bar = Vec::with_capacity(x_tilde.len());
+    for &xt in x_tilde {
+        let (xb, db) = heaviside_eval(xt, beta, eta);
+        x_bar.push(xb);
+        d_bar.push(db);
+    }
+    (x_bar, d_bar)
+}
+
+fn heaviside_beta_at(iter: usize, max_iter: usize, beta_max: f64) -> f64 {
+    if !(beta_max > 0.0 && beta_max.is_finite()) {
+        return 0.0;
+    }
+    if beta_max <= 1.0 {
+        return beta_max;
+    }
+    let start = 10.min((max_iter / 4).max(3));
+    if iter < start {
+        return 1.0;
+    }
+    let n_doublings = (beta_max.log2().ceil() as usize).max(1);
+    let avail = max_iter.saturating_sub(start + 6).max(n_doublings);
+    let step = (avail / n_doublings).clamp(5, 14);
+    let k = ((iter - start) / step + 1).min(20) as i32;
+    (1.0 * 2.0_f64.powi(k)).min(beta_max)
+}
+
+/// Measure of non-discreteness (grayness indicator, Sigmund 2007):
+/// $M_{nd} = \frac{1}{|A|} \sum_{e \in A} 4 x_e (1 - x_e) \in [0, 1]$ (`0` = purely binary 0/1).
+pub fn measure_non_discreteness(x_phys: &[f64], passive: Option<&[Option<bool>]>) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for (i, &xp) in x_phys.iter().enumerate() {
+        let active = passive.and_then(|m| m.get(i)).is_none_or(|v| v.is_none());
+        if active {
+            let v = xp.clamp(0.0, 1.0);
+            sum += 4.0 * v * (1.0 - v);
+            count += 1;
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+fn thin_snapshots(
+    raw: Vec<(usize, f64, Vec<f64>)>,
+    max_frames: usize,
+) -> Vec<(usize, f64, Vec<f64>)> {
+    if raw.len() <= max_frames || max_frames < 2 {
+        return raw;
+    }
+    let n = raw.len();
+    let mut pick = Vec::with_capacity(max_frames);
+    for k in 0..max_frames {
+        let idx = (k * (n - 1) + (max_frames - 1) / 2) / (max_frames - 1);
+        if pick.last().copied() != Some(idx) {
+            pick.push(idx);
+        }
+    }
+    if pick.last().copied() != Some(n - 1) {
+        pick.push(n - 1);
+    }
+    let mut raw_opt: Vec<Option<(usize, f64, Vec<f64>)>> = raw.into_iter().map(Some).collect();
+    pick.into_iter().filter_map(|idx| raw_opt[idx].take()).collect()
+}
+
+/// Computes per-element elastic strain energy $W_e = \frac{1}{2} E_e \mathbf{u}_e^T \hat{\mathbf{K}}_0 \mathbf{u}_e$ [J]
+/// for a solved displacement field `u`.
+pub fn elem_strain_energies(p: &TopOptProblem, x_phys: &[f64], u: &[f64]) -> Vec<f64> {
+    let ne = p.n_elems();
+    if x_phys.len() != ne || u.len() != p.ndof() {
+        return vec![0.0; ne];
+    }
+    let ke0 = if p.dim == 2 {
+        unit_q4_stiffness(p.h[0], p.h[1], p.h[2], p.nu, p.plane)
+    } else {
+        unit_h8_stiffness(p.h[0], p.h[1], p.h[2], p.nu)
+    };
+    let edofs = elem_dofs_table(p);
+    let n_edof = if p.dim == 2 { 8 } else { 24 };
+    let mut out = vec![0.0; ne];
+    let mut ue = vec![0.0; n_edof];
+    for e in 0..ne {
+        let xp = x_phys[e].clamp(0.0, 1.0);
+        let modulus = p.e_min + xp.powf(p.penal) * (p.e0 - p.e_min);
+        let dofs = &edofs[e];
+        for r in 0..n_edof {
+            ue[r] = u[dofs[r]];
+        }
+        let mut ce = 0.0;
+        for r in 0..n_edof {
+            let mut row_s = 0.0;
+            for c in 0..n_edof {
+                row_s += ke0[r * n_edof + c] * ue[c];
+            }
+            ce += ue[r] * row_s;
+        }
+        out[e] = 0.5 * modulus * ce;
+    }
+    out
+}
+
 /// Evaluates compliance and filtered design sensitivity $\frac{\partial c}{\partial x_e}$ at design
 /// variables `x` (convenience entry point for finite-difference sensitivity verification).
 pub fn eval_compliance_and_sensitivity(p: &TopOptProblem, x: &[f64]) -> Result<(f64, Vec<f64>), String> {
@@ -880,10 +1356,24 @@ pub fn eval_compliance_and_sensitivity(p: &TopOptProblem, x: &[f64]) -> Result<(
     }
     let red = Reduction::new(&fixed_mask);
     let filter = FilterOp::build(p)?;
-    let x_phys = filter.forward_density(p.filter, x);
+    let x_tilde = filter.forward_density(p.filter, x);
+    let (mut x_phys, d_bar) = match p.heaviside_beta_max.filter(|&b| b > 0.0 && b.is_finite()) {
+        Some(beta) => apply_heaviside_slice(&x_tilde, beta, p.heaviside_eta),
+        None => (x_tilde, vec![1.0; ne]),
+    };
+    apply_passive(p, &mut x_phys);
+
     let mut sym_cache = None;
-    let (c, _u, dc_phys) = evaluate_compliance(p, &x_phys, &red, &edofs, &ke0, &mut sym_cache)?;
-    let dc_x = filter.backward_sensitivity(p.filter, x, &dc_phys);
+    let (c, _u, mut dc_phys) = evaluate_compliance(p, &x_phys, &red, &edofs, &ke0, &mut sym_cache)?;
+    if let Some(mask) = &p.passive {
+        for (dc, m) in dc_phys.iter_mut().zip(mask) {
+            if m.is_some() {
+                *dc = 0.0;
+            }
+        }
+    }
+    let dc_tilde: Vec<f64> = dc_phys.iter().zip(&d_bar).map(|(a, b)| a * b).collect();
+    let dc_x = filter.backward_sensitivity(p.filter, x, &dc_tilde);
     Ok((c, dc_x))
 }
 
@@ -923,20 +1413,46 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
     }
     let filter = FilterOp::build(p)?;
 
-    let mut x = vec![p.vol_frac.clamp(1e-3, 1.0); ne];
+    let mut is_solid = vec![false; ne];
+    let mut is_void = vec![false; ne];
+    let mut is_active = vec![true; ne];
+    let mut n_solid = 0usize;
+    let mut n_void = 0usize;
     if let Some(mask) = &p.passive {
-        for (xi, m) in x.iter_mut().zip(mask) {
-            if let Some(solid) = m {
-                *xi = if *solid { 1.0 } else { 0.0 };
+        for (i, m) in mask.iter().enumerate().take(ne) {
+            match m {
+                Some(true) => {
+                    is_solid[i] = true;
+                    is_active[i] = false;
+                    n_solid += 1;
+                }
+                Some(false) => {
+                    is_void[i] = true;
+                    is_active[i] = false;
+                    n_void += 1;
+                }
+                None => {}
             }
         }
     }
-    let mut x_phys = filter.forward_density(p.filter, &x);
-    apply_passive(p, &mut x_phys);
+    let n_domain = (ne - n_void).max(1);
+    let n_active = ne - n_void - n_solid;
+    let target_vol = (p.vol_frac * n_domain as f64)
+        .max(n_solid as f64 + 1e-3 * n_active as f64)
+        .min(n_domain as f64);
+    let target_vf = target_vol / n_domain as f64;
+    let x0_active = ((target_vol - n_solid as f64) / (n_active.max(1) as f64)).clamp(1e-3, 1.0);
 
-    let dv_phys = vec![1.0_f64; ne];
-    let dv_x = filter.backward_sensitivity(p.filter, &x, &dv_phys);
-    let dv_x_safe: Vec<f64> = dv_x.iter().map(|&v| v.max(1e-12)).collect();
+    let mut x = vec![x0_active; ne];
+    for i in 0..ne {
+        if is_solid[i] {
+            x[i] = 1.0;
+        } else if is_void[i] {
+            x[i] = 0.0;
+        }
+    }
+
+    let beta_max_opt = p.heaviside_beta_max.filter(|&b| b > 0.0 && b.is_finite());
 
     // MMA moving asymptote state (Svanberg 1987)
     let mut x_prev1 = x.clone();
@@ -949,45 +1465,127 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
 
     let mut sym_cache: Option<SymbolicLlt<usize>> = None;
     let mut history = Vec::with_capacity(p.max_iter);
+    let snap_stride = (p.max_iter / 18).max(1);
+    let mut raw_snaps: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(20);
     let mut initial_compliance = 0.0;
     let mut last_compliance = 0.0;
     let mut last_u = Vec::new();
     let mut max_change = 1.0;
+    let mut prev_beta = 0.0_f64;
+    let mut x_phys = vec![0.0_f64; ne];
 
     for iter in 0..p.max_iter {
-        let (c, u, dc_phys) = evaluate_compliance(p, &x_phys, &red, &edofs, &ke0, &mut sym_cache)?;
+        let beta = beta_max_opt
+            .map(|bmax| heaviside_beta_at(iter, p.max_iter, bmax))
+            .unwrap_or(0.0);
+        let beta_changed = iter > 0 && (beta - prev_beta).abs() > 1e-9;
+        prev_beta = beta;
+
+        let x_tilde = filter.forward_density(p.filter, &x);
+        let (mut cur_phys, d_bar) = if beta > 0.0 {
+            apply_heaviside_slice(&x_tilde, beta, p.heaviside_eta)
+        } else {
+            (x_tilde, vec![1.0; ne])
+        };
+        apply_passive(p, &mut cur_phys);
+        x_phys = cur_phys;
+
+        let (c, u, mut dc_phys) = evaluate_compliance(p, &x_phys, &red, &edofs, &ke0, &mut sym_cache)?;
         if iter == 0 {
             initial_compliance = c;
+            raw_snaps.push((0, c, x_phys.clone()));
+        } else if iter % snap_stride == 0 {
+            raw_snaps.push((iter, c, x_phys.clone()));
         }
         last_compliance = c;
         last_u = u;
 
-        let dc_x = filter.backward_sensitivity(p.filter, &x, &dc_phys);
+        let mut dv_phys = vec![0.0_f64; ne];
+        for i in 0..ne {
+            if is_active[i] {
+                dv_phys[i] = 1.0;
+            } else {
+                dc_phys[i] = 0.0;
+            }
+        }
+        let dc_tilde: Vec<f64> = dc_phys.iter().zip(&d_bar).map(|(a, b)| a * b).collect();
+        let dv_tilde: Vec<f64> = dv_phys.iter().zip(&d_bar).map(|(a, b)| a * b).collect();
+        let dc_x = filter.backward_sensitivity(p.filter, &x, &dc_tilde);
+        let dv_x = if p.filter == TopOptFilter::ConeSensitivity {
+            dv_tilde
+        } else {
+            filter.backward_sensitivity(p.filter, &x, &dv_tilde)
+        };
+
+        // Scale move limit and OC damping exponent smoothly as beta sharpens to prevent 2-cycles.
+        let (move_eff, oc_exp) = if beta > 1.0 {
+            (
+                (p.move_limit / (1.0 + 0.12 * (beta - 1.0))).max(0.04),
+                (0.5 / (1.0 + 0.08 * (beta - 1.0))).max(0.25),
+            )
+        } else {
+            (p.move_limit, 0.5)
+        };
 
         let x_new = match p.updater {
             TopOptUpdater::Oc => {
+                let eval_oc = |lmid: f64| -> (Vec<f64>, f64) {
+                    let mut cand = vec![0.0; ne];
+                    for i in 0..ne {
+                        if is_solid[i] {
+                            cand[i] = 1.0;
+                        } else if is_void[i] {
+                            cand[i] = 0.0;
+                        } else if dv_x[i] <= 1e-18 {
+                            // Saturated Heaviside plateau: hold current design density to preserve interior struts.
+                            cand[i] = x[i];
+                        } else {
+                            let ratio = (-dc_x[i] / (lmid * dv_x[i])).max(1e-30);
+                            let b_val = if (oc_exp - 0.5).abs() < 1e-12 {
+                                ratio.sqrt()
+                            } else {
+                                ratio.powf(oc_exp)
+                            };
+                            cand[i] = (x[i] * b_val)
+                                .min(x[i] + move_eff)
+                                .min(1.0)
+                                .max(x[i] - move_eff)
+                                .max(0.0);
+                        }
+                    }
+                    let cand_tilde = filter.forward_density(p.filter, &cand);
+                    let mut cand_phys = if beta > 0.0 {
+                        cand_tilde
+                            .into_iter()
+                            .map(|xt| heaviside_eval(xt, beta, p.heaviside_eta).0)
+                            .collect()
+                    } else {
+                        cand_tilde
+                    };
+                    apply_passive(p, &mut cand_phys);
+                    let dom_sum: f64 = cand_phys
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !is_void[i])
+                        .map(|(_, &v)| v)
+                        .sum();
+                    (cand, dom_sum / n_domain as f64)
+                };
+
                 let mut l1 = 0.0_f64;
                 let mut l2 = 1.0e9_f64;
-                let mut cand = vec![0.0; ne];
-                let mut cand_phys = vec![0.0; ne];
+                while eval_oc(l2).1 > target_vf && l2 < 1.0e24 {
+                    l2 *= 10.0;
+                }
+                let mut cand = x.clone();
                 for _ in 0..60 {
                     let lmid = 0.5 * (l1 + l2);
                     if (l2 - l1) / (l1 + l2 + 1e-30) < 1e-6 {
                         break;
                     }
-                    for i in 0..ne {
-                        let b_val = (-dc_x[i] / (lmid * dv_x_safe[i])).max(1e-30).sqrt();
-                        let val = (x[i] * b_val)
-                            .min(x[i] + p.move_limit)
-                            .min(1.0)
-                            .max(x[i] - p.move_limit)
-                            .max(0.0);
-                        cand[i] = val;
-                    }
-                    cand_phys = filter.forward_density(p.filter, &cand);
-                    apply_passive(p, &mut cand_phys);
-                    let vf: f64 = cand_phys.iter().sum::<f64>() / ne as f64;
-                    if vf > p.vol_frac {
+                    let (c_try, vf) = eval_oc(lmid);
+                    cand = c_try;
+                    if vf > target_vf {
                         l1 = lmid;
                     } else {
                         l2 = lmid;
@@ -996,9 +1594,9 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
                 cand
             }
             TopOptUpdater::Mma => {
-                // Update moving asymptotes (Svanberg 1987, Eqs. 3.1-3.4)
+                // Update moving asymptotes (Svanberg 1987, Eqs. 3.1-3.4); reset when beta steps.
                 for j in 0..ne {
-                    if iter < 2 {
+                    if iter < 2 || beta_changed {
                         low_asym[j] = x[j] - s_init;
                         upp_asym[j] = x[j] + s_init;
                     } else {
@@ -1017,6 +1615,15 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
                     }
                 }
                 // Reciprocal convex approximation coefficients for compliance f0 and linear volume constraint g1 <= 0
+                // Normalize compliance gradient by its peak active magnitude so MMA regularization
+                // and dual bisection are strictly scale-invariant with respect to E0 and F.
+                let dc_scale = dc_x
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| is_active[j])
+                    .map(|(_, &v)| v.abs())
+                    .fold(0.0_f64, f64::max)
+                    .max(1e-30);
                 let mut alpha_b = vec![0.0_f64; ne];
                 let mut beta_b = vec![1.0_f64; ne];
                 let mut p0 = vec![0.0_f64; ne];
@@ -1026,9 +1633,9 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
                 for j in 0..ne {
                     let u_d = upp_asym[j] - x[j];
                     let l_d = x[j] - low_asym[j];
-                    alpha_b[j] = (x[j] - p.move_limit).max(0.0).max(low_asym[j] + 0.1 * l_d);
-                    beta_b[j] = (x[j] + p.move_limit).min(1.0).min(upp_asym[j] - 0.1 * u_d);
-                    let df = dc_x[j];
+                    alpha_b[j] = (x[j] - move_eff).max(0.0).max(low_asym[j] + 0.1 * l_d);
+                    beta_b[j] = (x[j] + move_eff).min(1.0).min(upp_asym[j] - 0.1 * u_d);
+                    let df = dc_x[j] / dc_scale;
                     let eps_reg = 1e-5 * df.abs().max(1.0 / ne as f64);
                     if df >= 0.0 {
                         p0[j] = (u_d * u_d) * (1.001 * df + eps_reg);
@@ -1037,17 +1644,33 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
                         p0[j] = (u_d * u_d) * (0.001 * (-df) + eps_reg);
                         q0[j] = (l_d * l_d) * (1.001 * (-df) + eps_reg);
                     }
-                    // Volume constraint grad dv_x > 0
-                    p1[j] = (u_d * u_d) * dv_x_safe[j];
+                    p1[j] = if is_active[j] { (u_d * u_d) * dv_x[j].max(0.0) } else { 0.0 };
                     q1[j] = 0.0;
                 }
-                let g_const: f64 = x_phys.iter().sum::<f64>() - p.vol_frac * ne as f64
-                    - (0..ne).map(|j| p1[j] / (upp_asym[j] - x[j])).sum::<f64>();
+                let dom_sum: f64 = x_phys
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| !is_void[j])
+                    .map(|(_, &v)| v)
+                    .sum();
+                let g_const: f64 = dom_sum - target_vol
+                    - (0..ne)
+                        .filter(|&j| is_active[j])
+                        .map(|j| p1[j] / (upp_asym[j] - x[j]).max(1e-12))
+                        .sum::<f64>();
 
                 let eval_dual = |lam: f64| -> (f64, Vec<f64>) {
                     let mut x_cand = vec![0.0; ne];
                     let mut g_val = g_const;
                     for j in 0..ne {
+                        if is_solid[j] {
+                            x_cand[j] = 1.0;
+                            continue;
+                        }
+                        if is_void[j] {
+                            x_cand[j] = 0.0;
+                            continue;
+                        }
                         let pj = (p0[j] + lam * p1[j]).max(0.0);
                         let qj = (q0[j] + lam * q1[j]).max(0.0);
                         let sp = pj.sqrt();
@@ -1088,16 +1711,47 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
         max_change = x_new.iter().zip(&x).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         x_prev2 = std::mem::replace(&mut x_prev1, x);
         x = x_new;
-        x_phys = filter.forward_density(p.filter, &x);
-        apply_passive(p, &mut x_phys);
 
         history.push((iter + 1, c, max_change));
-        if iter >= 5 && max_change <= p.tol_change {
+        let reached_beta_max = beta_max_opt.is_none_or(|bmax| beta >= bmax - 1e-9);
+        if iter >= 5 && !beta_changed && reached_beta_max && max_change <= p.tol_change {
             break;
         }
     }
 
-    let volume_fraction = x_phys.iter().sum::<f64>() / ne as f64;
+    // Project and evaluate the final design so compliance, displacements, volume_fraction, and final
+    // snapshot are strictly consistent with the returned `x_phys`.
+    let beta_final = beta_max_opt
+        .map(|bmax| heaviside_beta_at(history.len().saturating_sub(1), p.max_iter, bmax))
+        .unwrap_or(0.0);
+    let x_tilde_final = filter.forward_density(p.filter, &x);
+    let (mut final_phys, _) = if beta_final > 0.0 {
+        apply_heaviside_slice(&x_tilde_final, beta_final, p.heaviside_eta)
+    } else {
+        (x_tilde_final, Vec::new())
+    };
+    apply_passive(p, &mut final_phys);
+    x_phys = final_phys;
+    if let Ok((c_fin, u_fin, _)) = evaluate_compliance(p, &x_phys, &red, &edofs, &ke0, &mut sym_cache) {
+        last_compliance = c_fin;
+        last_u = u_fin;
+    }
+
+    let final_iter = history.len();
+    if raw_snaps.last().is_some_and(|s| s.0 == final_iter) {
+        raw_snaps.pop();
+    }
+    raw_snaps.push((final_iter, last_compliance, x_phys.clone()));
+    let snapshots = thin_snapshots(raw_snaps, 11);
+
+    let dom_sum: f64 = x_phys
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !is_void[i])
+        .map(|(_, &v)| v)
+        .sum();
+    let volume_fraction = dom_sum / n_domain as f64;
+
     Ok(TopOptResult {
         x,
         x_phys,
@@ -1106,7 +1760,128 @@ pub fn solve_topopt(p: &TopOptProblem) -> Result<TopOptResult, String> {
         volume_fraction,
         iterations: history.len(),
         history,
+        snapshots,
         displacements: last_u,
         max_change,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heaviside_projection_reduces_grayness_hits_volume_and_cuts_compliance() {
+        // 1. Half-MBB beam (36x12) with Heaviside beta_max = 16.0 (OC + ConeDensity)
+        let mut prob_mbb = TopOptProblem::mbb_beam_2d(36, 12, 0.50, 1.6);
+        prob_mbb.max_iter = 45;
+        prob_mbb.heaviside_beta_max = Some(16.0);
+        let res_mbb = solve_topopt(&prob_mbb).expect("MBB Heaviside OC solve");
+        let mnd_mbb = measure_non_discreteness(&res_mbb.x_phys, prob_mbb.passive.as_deref());
+        assert!(
+            mnd_mbb < 0.15,
+            "expected M_nd < 0.15 with Heaviside on MBB, got {mnd_mbb:.4}"
+        );
+        assert!(
+            (res_mbb.volume_fraction - 0.50).abs() < 0.01,
+            "MBB volume fraction drifted: {:.4}",
+            res_mbb.volume_fraction
+        );
+        assert!(
+            res_mbb.compliance < 0.30 * res_mbb.initial_compliance,
+            "MBB compliance did not drop sufficiently: {} -> {}",
+            res_mbb.initial_compliance,
+            res_mbb.compliance
+        );
+        assert!(
+            res_mbb.snapshots.len() >= 5,
+            "expected >= 5 morph snapshots, got {}",
+            res_mbb.snapshots.len()
+        );
+        assert_eq!(res_mbb.snapshots.first().unwrap().0, 0);
+        assert_eq!(res_mbb.snapshots.last().unwrap().0, res_mbb.iterations);
+
+        // 2. Pin-loaded clevis bracket (48x24) with Heaviside beta_max = 16.0 (MMA + ConeDensity)
+        let mut prob_clevis = TopOptProblem::clevis_bracket_2d(48, 24, 0.45, 1.6);
+        prob_clevis.max_iter = 45;
+        prob_clevis.updater = TopOptUpdater::Mma;
+        prob_clevis.heaviside_beta_max = Some(16.0);
+        let res_clevis = solve_topopt(&prob_clevis).expect("Clevis Heaviside MMA solve");
+        let mnd_clevis =
+            measure_non_discreteness(&res_clevis.x_phys, prob_clevis.passive.as_deref());
+        assert!(
+            mnd_clevis < 0.15,
+            "expected M_nd < 0.15 with Heaviside on clevis, got {mnd_clevis:.4}"
+        );
+        assert!(
+            (res_clevis.volume_fraction - 0.45).abs() < 0.01,
+            "Clevis volume fraction drifted: {:.4}",
+            res_clevis.volume_fraction
+        );
+        assert!(
+            res_clevis.compliance < 0.25 * res_clevis.initial_compliance,
+            "Clevis compliance did not drop sufficiently: {} -> {}",
+            res_clevis.initial_compliance,
+            res_clevis.compliance
+        );
+
+        // 3. L-bracket (30x30) with Heaviside beta_max = 16.0 (OC + HelmholtzDensity)
+        let mut prob_l = TopOptProblem::l_bracket_2d(30, 30, 0.40, 1.5);
+        prob_l.max_iter = 45;
+        prob_l.filter = TopOptFilter::HelmholtzDensity;
+        prob_l.heaviside_beta_max = Some(16.0);
+        let res_l = solve_topopt(&prob_l).expect("L-bracket Heaviside solve");
+        let mnd_l = measure_non_discreteness(&res_l.x_phys, prob_l.passive.as_deref());
+        assert!(mnd_l < 0.15, "expected M_nd < 0.15 on L-bracket, got {mnd_l:.4}");
+        assert!(
+            (res_l.volume_fraction - 0.40).abs() < 0.01,
+            "L-bracket volume fraction drifted: {:.4}",
+            res_l.volume_fraction
+        );
+        assert!(res_l.compliance < 0.25 * res_l.initial_compliance);
+    }
+
+    #[test]
+    fn heaviside_passive_adjoint_matches_centered_fd() {
+        let mut prob = TopOptProblem::l_bracket_2d(10, 10, 0.45, 1.5);
+        // Use moderate void stiffness (1e-4 vs 1e-9) so centered FD at eps = 1e-6 does not suffer
+        // ill-conditioned Cholesky cancellation in the passive void cutout.
+        prob.e_min = 1e-4;
+        prob.heaviside_beta_max = Some(4.0);
+        prob.heaviside_eta = 0.45;
+        let ne = prob.n_elems();
+        let mut x = vec![0.45; ne];
+        if let Some(mask) = &prob.passive {
+            for (i, m) in mask.iter().enumerate() {
+                match m {
+                    Some(true) => x[i] = 1.0,
+                    Some(false) => x[i] = 0.0,
+                    None => x[i] = 0.35 + 0.35 * ((i * 7 % 11) as f64) / 11.0,
+                }
+            }
+        }
+        let (_, dc) = eval_compliance_and_sensitivity(&prob, &x).expect("adjoint");
+        // Optimal centered-FD step O((eps_mach * cond)^(1/3)) ~ 1e-4 avoids Cholesky cancellation
+        // on low-strain-energy tip elements while keeping O(eps^2) truncation < 1e-8.
+        let eps = 1e-4;
+        let active_idx: Vec<usize> = prob
+            .passive
+            .as_ref()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.is_none().then_some(i))
+            .collect();
+        for &idx in &[active_idx[0], active_idx[active_idx.len() / 2], *active_idx.last().unwrap()] {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[idx] += eps;
+            xm[idx] -= eps;
+            let (cp, _) = eval_compliance_and_sensitivity(&prob, &xp).unwrap();
+            let (cm, _) = eval_compliance_and_sensitivity(&prob, &xm).unwrap();
+            let fd = (cp - cm) / (2.0 * eps);
+            let rel = (dc[idx] - fd).abs() / fd.abs().max(1e-12);
+            assert!(rel < 1e-5, "Heaviside+passive FD mismatch at {idx}: adj={}, fd={fd}, rel={rel}", dc[idx]);
+        }
+    }
 }

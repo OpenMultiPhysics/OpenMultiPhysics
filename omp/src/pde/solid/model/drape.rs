@@ -52,8 +52,8 @@ pub(super) fn def() -> CompDef {
         chrono: "native kinematic draping (fishnet), classical lamination theory",
         description: "Kinematic fishnet draping of a woven ply over a hemisphere or a half cylinder: shear angle and fibre directions per \
                       surface element, ply thickness change, and the ABD matrix of the draped layup per element. Checked against the \
-                      Chebyshev-net solution on the sphere and zero shear on the developable cylinder. Runs on its own (no connections).",
-        interfaces: vec![],
+                      Chebyshev-net solution on the sphere and zero shear on the developable cylinder. Wire 'part' to the mold/laminate FE part and 'thermal' to thermal BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }

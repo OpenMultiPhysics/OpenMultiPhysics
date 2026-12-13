@@ -8,9 +8,9 @@
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Mat, Side};
+use faer::{Mat, MatMut, Side};
 
-use super::accel::{self, NativeSparseFactor, SparseKind};
+use super::accel::{self, NativeSparseFactor, SparseKind, triplets_to_csc};
 
 /// Sparse matrix in compressed rows with duplicates summed.
 #[derive(Clone, Debug, Default)]
@@ -88,55 +88,270 @@ impl Csr {
 
 /// Factorization of a sparse matrix: native CPU matrix-engine (Apple Accelerate AMX/SME or Intel
 /// oneMKL Pardiso) above threshold, or pure-Rust `faer` Cholesky (LLᵀ) / LU with partial pivoting.
-pub enum DirectSolver {
+///
+/// Retains the CSC sparsity pattern and symbolic factorization so [`Self::refactor_values`] and
+/// [`Self::refactor_csc_values`] can update numeric values in place without repeating symbolic
+/// ordering or CSC allocation.
+pub struct DirectSolver {
+    inner: DirectSolverInner,
+}
+
+enum DirectSolverInner {
     Empty,
-    Llt(Llt<usize, f64>),
-    Lu(Lu<usize, f64>),
-    Native(NativeSparseFactor),
+    Llt {
+        factor: Llt<usize, f64>,
+        sym: SymbolicLlt<usize>,
+        csc: SparseColMat<usize, f64>,
+    },
+    Lu {
+        factor: Lu<usize, f64>,
+        sym: SymbolicLu<usize>,
+        csc: SparseColMat<usize, f64>,
+    },
+    Native {
+        factor: NativeSparseFactor,
+        col_ptr: Vec<i64>,
+        row_idx: Vec<i32>,
+        val_buf: Vec<f64>,
+        lower_only: bool,
+    },
+}
+
+#[inline]
+fn find_row_in_sorted_i32(rows: &[i32], target: i32) -> Option<usize> {
+    if rows.len() <= 16 {
+        for (pos, &r) in rows.iter().enumerate() {
+            if r == target {
+                return Some(pos);
+            }
+            if r > target {
+                return None;
+            }
+        }
+        None
+    } else {
+        rows.binary_search(&target).ok()
+    }
+}
+
+#[inline]
+fn find_row_in_sorted_usize(rows: &[usize], target: usize) -> Option<usize> {
+    if rows.len() <= 16 {
+        for (pos, &r) in rows.iter().enumerate() {
+            if r == target {
+                return Some(pos);
+            }
+            if r > target {
+                return None;
+            }
+        }
+        None
+    } else {
+        rows.binary_search(&target).ok()
+    }
+}
+
+/// Scatters `(row, col, val)` triplets into an existing `faer` CSC value buffer.
+/// Returns `false` if any triplet lies outside the cached sparsity pattern.
+fn scatter_triplets_into_faer(csc: &mut SparseColMat<usize, f64>, n: usize, t: &[(u32, u32, f64)]) -> bool {
+    let (symbolic, vals) = csc.parts_mut();
+    vals.fill(0.0);
+    for &(i, j, v) in t {
+        let (iu, ju) = (i as usize, j as usize);
+        if iu >= n || ju >= n {
+            return false;
+        }
+        let range = symbolic.col_range(ju);
+        let rows = &symbolic.row_idx()[range.clone()];
+        let Some(pos) = find_row_in_sorted_usize(rows, iu) else {
+            return false;
+        };
+        vals[range.start + pos] += v;
+    }
+    true
 }
 
 impl DirectSolver {
     /// Factorizes the n × n matrix given by `t` (duplicates summed). `spd`: try Cholesky first.
     pub fn factor(n: usize, t: &[(u32, u32, f64)], spd: bool) -> Result<DirectSolver, String> {
         if n == 0 {
-            return Ok(DirectSolver::Empty);
+            return Ok(DirectSolver { inner: DirectSolverInner::Empty });
         }
         if accel::should_use_native_sparse(n) {
-            if spd && let Ok(nf) = NativeSparseFactor::factor_from_triplets(n, t, SparseKind::Cholesky) {
-                return Ok(DirectSolver::Native(nf));
+            if spd
+                && let Ok((col_ptr, row_idx, val_buf)) = triplets_to_csc(n, t, true)
+                && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
+                    n,
+                    &col_ptr,
+                    &row_idx,
+                    &val_buf,
+                    SparseKind::Cholesky,
+                )
+            {
+                return Ok(DirectSolver {
+                    inner: DirectSolverInner::Native { factor, col_ptr, row_idx, val_buf, lower_only: true },
+                });
             }
-            if let Ok(nf) = NativeSparseFactor::factor_from_triplets(n, t, SparseKind::Lu) {
-                return Ok(DirectSolver::Native(nf));
+            if let Ok((col_ptr, row_idx, val_buf)) = triplets_to_csc(n, t, false)
+                && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
+                    n,
+                    &col_ptr,
+                    &row_idx,
+                    &val_buf,
+                    SparseKind::Lu,
+                )
+            {
+                return Ok(DirectSolver {
+                    inner: DirectSolverInner::Native { factor, col_ptr, row_idx, val_buf, lower_only: false },
+                });
             }
         }
-        let trips: Vec<Triplet<usize, usize, f64>> = t.iter().map(|&(i, j, v)| Triplet::new(i as usize, j as usize, v)).collect();
-        let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trips).map_err(|e| format!("sparse matrix assembly failed: {e:?}"))?;
+        let trips: Vec<Triplet<usize, usize, f64>> =
+            t.iter().map(|&(i, j, v)| Triplet::new(i as usize, j as usize, v)).collect();
+        let csc = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trips)
+            .map_err(|e| format!("sparse matrix assembly failed: {e:?}"))?;
         if spd
-            && let Ok(sym) = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
-            && let Ok(llt) = Llt::try_new_with_symbolic(sym, mat.as_ref(), Side::Lower)
+            && let Ok(sym) = SymbolicLlt::try_new(csc.symbolic(), Side::Lower)
+            && let Ok(factor) = Llt::try_new_with_symbolic(sym.clone(), csc.as_ref(), Side::Lower)
         {
-            return Ok(DirectSolver::Llt(llt));
+            return Ok(DirectSolver { inner: DirectSolverInner::Llt { factor, sym, csc } });
         }
-        let sym = SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("symbolic LU failed: {e:?}"))?;
-        let lu = Lu::try_new_with_symbolic(sym, mat.as_ref()).map_err(|e| format!("sparse LU failed (singular matrix?): {e:?}"))?;
-        Ok(DirectSolver::Lu(lu))
+        let sym = SymbolicLu::try_new(csc.symbolic()).map_err(|e| format!("symbolic LU failed: {e:?}"))?;
+        let factor = Lu::try_new_with_symbolic(sym.clone(), csc.as_ref())
+            .map_err(|e| format!("sparse LU failed (singular matrix?): {e:?}"))?;
+        Ok(DirectSolver { inner: DirectSolverInner::Lu { factor, sym, csc } })
+    }
+
+    /// Updates numeric values from triplets `t` and refactorizes in place, reusing the cached
+    /// CSC pattern and symbolic factorization (`omp_pde_sparse_refactor` on native Accelerate/MKL,
+    /// or `Llt`/`Lu::try_new_with_symbolic` on `faer`). Falls back cleanly to a full [`Self::factor`]
+    /// if the sparsity pattern changed or numeric refactorization fails.
+    pub fn refactor_values(&mut self, n: usize, t: &[(u32, u32, f64)], spd: bool) -> Result<(), String> {
+        if n == 0 {
+            self.inner = DirectSolverInner::Empty;
+            return Ok(());
+        }
+        let ok = match &mut self.inner {
+            DirectSolverInner::Empty => false,
+            DirectSolverInner::Native { factor, col_ptr, row_idx, val_buf, lower_only } => {
+                if factor.n() == n && (!*lower_only || spd) {
+                    val_buf.fill(0.0);
+                    let mut all_hit = true;
+                    for &(i, j, v) in t {
+                        let (iu, ju) = (i as usize, j as usize);
+                        if iu >= n || ju >= n {
+                            all_hit = false;
+                            break;
+                        }
+                        if *lower_only && iu < ju {
+                            continue;
+                        }
+                        let start = col_ptr[ju] as usize;
+                        let end = col_ptr[ju + 1] as usize;
+                        if let Some(pos) = find_row_in_sorted_i32(&row_idx[start..end], iu as i32) {
+                            val_buf[start + pos] += v;
+                        } else {
+                            all_hit = false;
+                            break;
+                        }
+                    }
+                    all_hit && factor.refactor(val_buf).is_ok()
+                } else {
+                    false
+                }
+            }
+            DirectSolverInner::Llt { factor, sym, csc } => {
+                if spd && csc.nrows() == n && scatter_triplets_into_faer(csc, n, t) {
+                    if let Ok(new_fac) = Llt::try_new_with_symbolic(sym.clone(), csc.as_ref(), Side::Lower) {
+                        *factor = new_fac;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            DirectSolverInner::Lu { factor, sym, csc } => {
+                if csc.nrows() == n && scatter_triplets_into_faer(csc, n, t) {
+                    if let Ok(new_fac) = Lu::try_new_with_symbolic(sym.clone(), csc.as_ref()) {
+                        *factor = new_fac;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if !ok {
+            *self = Self::factor(n, t, spd)?;
+        }
+        Ok(())
+    }
+
+    /// Updates the stored CSC value array in place and refactorizes without changing the sparsity
+    /// pattern. Returns `Err` if the solver is empty, `vals.len()` does not match the cached CSC
+    /// nnz, or numeric refactorization fails.
+    pub fn refactor_csc_values(&mut self, vals: &[f64]) -> Result<(), String> {
+        match &mut self.inner {
+            DirectSolverInner::Empty => Err("DirectSolver::refactor_csc_values: solver is empty".into()),
+            DirectSolverInner::Native { factor, val_buf, .. } => {
+                if vals.len() != val_buf.len() {
+                    return Err(format!(
+                        "DirectSolver::refactor_csc_values: vals length {} != nnz {}",
+                        vals.len(),
+                        val_buf.len()
+                    ));
+                }
+                val_buf.copy_from_slice(vals);
+                factor.refactor(val_buf)
+            }
+            DirectSolverInner::Llt { factor, sym, csc } => {
+                if vals.len() != csc.val().len() {
+                    return Err(format!(
+                        "DirectSolver::refactor_csc_values: vals length {} != nnz {}",
+                        vals.len(),
+                        csc.val().len()
+                    ));
+                }
+                csc.val_mut().copy_from_slice(vals);
+                *factor = Llt::try_new_with_symbolic(sym.clone(), csc.as_ref(), Side::Lower)
+                    .map_err(|e| format!("sparse LLT refactor failed: {e:?}"))?;
+                Ok(())
+            }
+            DirectSolverInner::Lu { factor, sym, csc } => {
+                if vals.len() != csc.val().len() {
+                    return Err(format!(
+                        "DirectSolver::refactor_csc_values: vals length {} != nnz {}",
+                        vals.len(),
+                        csc.val().len()
+                    ));
+                }
+                csc.val_mut().copy_from_slice(vals);
+                *factor = Lu::try_new_with_symbolic(sym.clone(), csc.as_ref())
+                    .map_err(|e| format!("sparse LU refactor failed: {e:?}"))?;
+                Ok(())
+            }
+        }
     }
 
     pub fn is_cholesky(&self) -> bool {
-        match self {
-            DirectSolver::Llt(_) => true,
-            DirectSolver::Native(nf) => nf.is_cholesky(),
+        match &self.inner {
+            DirectSolverInner::Llt { .. } => true,
+            DirectSolverInner::Native { factor, .. } => factor.is_cholesky(),
             _ => false,
         }
     }
 
     /// Short label identifying the active sparse direct backend and factorization kind.
     pub fn backend_label(&self) -> &'static str {
-        match self {
-            DirectSolver::Empty => "empty",
-            DirectSolver::Llt(_) => "faer llt",
-            DirectSolver::Lu(_) => "faer lu",
-            DirectSolver::Native(nf) => nf.label(),
+        match &self.inner {
+            DirectSolverInner::Empty => "empty",
+            DirectSolverInner::Llt { .. } => "faer llt",
+            DirectSolverInner::Lu { .. } => "faer lu",
+            DirectSolverInner::Native { factor, .. } => factor.label(),
         }
     }
 
@@ -146,21 +361,29 @@ impl DirectSolver {
         if n == 0 {
             return vec![];
         }
-        if let DirectSolver::Native(nf) = self {
-            return nf.solve(b).unwrap_or_else(|_| vec![f64::NAN; n]);
+        match &self.inner {
+            DirectSolverInner::Empty => b.to_vec(),
+            DirectSolverInner::Native { factor, .. } => factor.solve(b).unwrap_or_else(|_| vec![f64::NAN; n]),
+            DirectSolverInner::Llt { factor, .. } => {
+                let mut x = b.to_vec();
+                factor.solve_in_place(MatMut::from_column_major_slice_mut(&mut x, n, 1));
+                x
+            }
+            DirectSolverInner::Lu { factor, .. } => {
+                let mut x = b.to_vec();
+                factor.solve_in_place(MatMut::from_column_major_slice_mut(&mut x, n, 1));
+                x
+            }
         }
-        let bm = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
-        let x = self.solve_mat(&bm);
-        (0..n).map(|i| x[(i, 0)]).collect()
     }
 
     /// Solves for the columns of `b`.
     pub fn solve_mat(&self, b: &Mat<f64>) -> Mat<f64> {
-        match self {
-            DirectSolver::Empty => b.clone(),
-            DirectSolver::Llt(f) => Solve::solve(f, b),
-            DirectSolver::Lu(f) => Solve::solve(f, b),
-            DirectSolver::Native(nf) => nf
+        match &self.inner {
+            DirectSolverInner::Empty => b.clone(),
+            DirectSolverInner::Llt { factor, .. } => Solve::solve(factor, b),
+            DirectSolverInner::Lu { factor, .. } => Solve::solve(factor, b),
+            DirectSolverInner::Native { factor, .. } => factor
                 .solve_mat(b)
                 .unwrap_or_else(|_| Mat::<f64>::from_fn(b.nrows(), b.ncols(), |_, _| f64::NAN)),
         }
@@ -245,5 +468,41 @@ mod tests {
         assert!(!s.is_cholesky());
         let x = s.solve(&[3.0, 3.0]);
         assert!((x[0] - 1.0).abs() < 1e-14 && (x[1] - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn refactor_values_reuses_pattern_and_falls_back_on_fill() {
+        let n = 64usize;
+        let make_tridiag = |d: f64, off: f64| -> Vec<(u32, u32, f64)> {
+            let mut t = Vec::with_capacity(3 * n);
+            for i in 0..n {
+                t.push((i as u32, i as u32, d));
+                if i + 1 < n {
+                    t.push((i as u32, (i + 1) as u32, off));
+                    t.push(((i + 1) as u32, i as u32, off));
+                }
+            }
+            t
+        };
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.21).cos() + 1.0).collect();
+        let t0 = make_tridiag(4.0, -1.0);
+        let mut solver = DirectSolver::factor(n, &t0, true).unwrap();
+        for &(d, off) in &[(5.5, -1.2), (8.0, -0.75), (3.2, -0.4)] {
+            let tk = make_tridiag(d, off);
+            solver.refactor_values(n, &tk, true).unwrap();
+            let b = Csr::from_triplets(n, &tk).mul(&x_true);
+            let x = solver.solve(&b);
+            let err = x.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+            assert!(err < 1e-12, "refactor_values error {err:e}");
+        }
+        // Adding a new off-pattern entry must cleanly fall back to full factor
+        let mut t_fill = make_tridiag(4.5, -0.8);
+        t_fill.push((0, (n - 1) as u32, -0.25));
+        t_fill.push(((n - 1) as u32, 0, -0.25));
+        solver.refactor_values(n, &t_fill, true).unwrap();
+        let b_fill = Csr::from_triplets(n, &t_fill).mul(&x_true);
+        let x_fill = solver.solve(&b_fill);
+        let err_fill = x_fill.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+        assert!(err_fill < 1e-12, "pattern-change fallback error {err_fill:e}");
     }
 }

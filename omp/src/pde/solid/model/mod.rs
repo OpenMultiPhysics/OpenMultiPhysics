@@ -29,10 +29,10 @@ use super::mat::{D2, PlaneKind};
 use super::mesh2d::{ElemKind, Mesh2d};
 use super::solid2d::Solid2d;
 use crate::assemble::P;
-use crate::library::{CompDef, Physics};
+use crate::library::{CompDef, Domain, InterfaceDef, Physics, Side, interface};
 use crate::model::{Component, Project, StudyKind};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,9 +57,30 @@ pub fn has_solid(p: &Project) -> bool {
     p.components.iter().any(|c| is_solid(&c.kind))
 }
 
-/// Whether the model holds only solid-toolkit components (they run without a Chrono system).
+/// Whether the model is driven exclusively by solid-toolkit components (standalone or wired to
+/// `fe_solid` / `fe_shell` parts, mechanical BCs/loads, and thermal boundaries on the model map).
 pub fn solid_only(p: &Project) -> bool {
-    has_solid(p) && p.components.iter().all(|c| is_solid(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_solid)
+}
+
+/// Optional model-map interfaces shared by all 7 `solid_*` analysis components.
+pub(crate) fn part_interfaces() -> Vec<InterfaceDef> {
+    vec![
+        interface("part", Domain::Mech, false, Side::Left),
+        interface("thermal", Domain::Heat, false, Side::Bottom),
+    ]
+}
+
+/// Evaluates a connected thermal boundary temperature [K] wired to `part` or `thermal`, if any.
+pub(crate) fn map_temp(p: &P) -> Option<f64> {
+    analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["part", "thermal"],
+        &["temperature_bc", "th_temperature", "convection_bc", "th_convection"],
+    )
+    .iter()
+    .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
 }
 
 /// Library definitions.
@@ -140,7 +161,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     }
     if !solid_only(project) {
         for c in &comps {
-            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "solid-toolkit components run on their own: put them in a model without other kinds of components".into() });
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "solid-toolkit analysis components must either run standalone or have all other model components wired to them on the model map".into() });
         }
         return;
     }
@@ -371,10 +392,37 @@ pub(crate) fn von_mises(s: &[f64; 3], kind: PlaneKind, nu: f64) -> f64 {
     (0.5 * ((s[0] - s[1]).powi(2) + (s[1] - sz).powi(2) + (sz - s[0]).powi(2)) + 3.0 * s[2] * s[2]).max(0.0).sqrt()
 }
 
-/// Isotropic plane material from attributes `e_key`, `nu_key`.
+/// Isotropic plane material from attributes `e_key`, `nu_key`, falling back to a connected
+/// `fe_solid` / `fe_shell` part's explicit material properties when not explicitly set on the
+/// analysis component (always respecting `Value::Param`).
 pub(crate) fn iso(p: &P, e_key: &str, nu_key: &str) -> Result<(D2, f64, f64), String> {
-    let e = pos(p, e_key)?;
-    let nu = p.num(nu_key)?;
+    let mut e = pos(p, e_key)?;
+    let mut nu = p.num(nu_key)?;
+    if let Some(part) = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["part"],
+        &["fe_solid", "fe_shell"],
+    )
+    .into_iter()
+    .next()
+    {
+        if !analysis_map::is_param_driven(p.comp, e_key)
+            && !analysis_map::has_explicit_param(p.comp, e_key)
+            && let Some(ep) = analysis_map::eval_part_material(p.project, p.case, part, "E")
+            && ep > 0.0
+        {
+            e = ep;
+        }
+        if !analysis_map::is_param_driven(p.comp, nu_key)
+            && !analysis_map::has_explicit_param(p.comp, nu_key)
+            && let Some(np) = analysis_map::eval_part_material(p.project, p.case, part, "nu")
+            && np > -1.0
+            && np < 0.5
+        {
+            nu = np;
+        }
+    }
     if !(nu > -1.0 && nu < 0.5) {
         return Err(format!("{}: '{nu_key}' must lie in (−1, 0.5)", p.comp.name));
     }

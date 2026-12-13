@@ -36,6 +36,7 @@
 //! [`model`]: the `solid_*` model components built on these (definitions, run hooks, model checks).
 
 pub mod contact;
+pub mod contact3d;
 pub mod cure;
 pub mod cyclic;
 pub mod czm;
@@ -50,6 +51,7 @@ pub mod rve;
 pub mod solid2d;
 pub mod submodel;
 
+pub use contact3d::{BondedContact3D, ContactFace3d};
 pub use mat::{D2, PlaneKind};
 pub use mesh2d::{Edge, ElemKind, Mesh2d};
 pub use solid2d::{Conduction2d, Solid2d};

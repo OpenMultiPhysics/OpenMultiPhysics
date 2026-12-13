@@ -1,5 +1,6 @@
 //! Turnkey unified robot importer for MJCF (`.xml`), URDF (`.urdf`), and OpenUSD `UsdPhysics`
-//! (`.usda`) models into validated OpenMultiPhysics [`Project`]s.
+//! (`.usda`, `.usdc`, `.usdz`, and zipped USD asset packs) into validated OpenMultiPhysics
+//! [`Project`]s.
 //!
 //! # Pipeline
 //! 1. **Format detection** ([`detect_robot_format`]): infers MJCF, URDF, or `UsdPhysics` from the
@@ -36,12 +37,16 @@
 //!
 //! All quantities use SI units (`m`, `kg`, `s`, `rad`, `N`, `N·m`, `kg·m²`).
 
+use crate::fmu_export::zipio;
 use crate::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use crate::geom::convert::box3d;
-use crate::model::{FnSpec, Project, Value};
+use crate::model::{FnSpec, Note, Project, Value};
 use crate::robotics::MAX_DOF;
 use crate::tendon::{WaypointKind, WaypointSpec};
-use crate::usd_import::import_usd_physics_str;
+use crate::usd_import::{
+    UsdStage, UsdValue, import_usd_from_zip_entries, import_usd_physics_file,
+    import_usd_physics_str, is_zip_bytes,
+};
 use omp_cad::mjcf::{
     MjcfBody, MjcfGeomType, MjcfModel, MjcfTendon, MjcfTendonWaypoint, import_mjcf_str,
     is_mjcf_xml, mjcf_to_assembly,
@@ -62,7 +67,7 @@ pub enum RobotFormat {
     Mjcf,
     /// Unified Robot Description Format (`.urdf`).
     Urdf,
-    /// OpenUSD `UsdPhysics` ASCII layer (`.usda`).
+    /// OpenUSD `UsdPhysics` layer or archive (`.usda`, `.usdc`, `.usdz`).
     UsdPhysics,
 }
 
@@ -77,15 +82,17 @@ impl RobotFormat {
         }
     }
 
-    /// Parses a format string (`"auto"`, `"mjcf"`, `"urdf"`, `"usda"` / `"usd"` / `"usd_physics"`).
+    /// Parses a format string (`"auto"`, `"mjcf"`, `"urdf"`, `"usda"` / `"usdc"` / `"usdz"` / `"usd"` / `"usd_physics"`).
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(RobotFormat::Auto),
             "mjcf" | "xml" | "mujoco" => Ok(RobotFormat::Mjcf),
             "urdf" => Ok(RobotFormat::Urdf),
-            "usda" | "usd" | "usd_physics" | "usdphysics" => Ok(RobotFormat::UsdPhysics),
+            "usda" | "usdc" | "usdz" | "usd" | "usd_physics" | "usdphysics" => {
+                Ok(RobotFormat::UsdPhysics)
+            }
             other => Err(format!(
-                "unknown robot format '{other}' (expected auto, mjcf, urdf, or usda)"
+                "unknown robot format '{other}' (expected auto, mjcf, urdf, usda, usdc, or usdz)"
             )),
         }
     }
@@ -170,6 +177,32 @@ pub struct RobotImportReport {
     pub notes: Vec<String>,
 }
 
+/// Detects the robot description format from an optional file path extension and raw file bytes
+/// (supports binary `.usdc` Crate and `.usdz` ZIP archives in addition to UTF-8 text formats).
+pub fn detect_robot_format_bytes(path: Option<&Path>, bytes: &[u8]) -> Result<RobotFormat, String> {
+    if crate::usd_crate::is_usdc_bytes(bytes) {
+        return Ok(RobotFormat::UsdPhysics);
+    }
+    if let Some(ext) = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if matches!(ext.as_str(), "usda" | "usdc" | "usdz") {
+            return Ok(RobotFormat::UsdPhysics);
+        }
+        if ext == "usd" && (crate::usd_crate::is_usdc_bytes(bytes) || is_zip_bytes(bytes)) {
+            return Ok(RobotFormat::UsdPhysics);
+        }
+    }
+    if is_zip_bytes(bytes) {
+        return Ok(RobotFormat::UsdPhysics);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "binary robot file is neither OpenUSD Crate (.usdc) nor USDZ archive (.usdz)".to_string())?;
+    detect_robot_format(path, text)
+}
+
 /// Detects the robot description format from an optional file path extension and document text.
 pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFormat, String> {
     let trimmed = content.trim_start();
@@ -179,7 +212,7 @@ pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFo
         .map(|s| s.to_ascii_lowercase())
     {
         match ext.as_str() {
-            "usda" => return Ok(RobotFormat::UsdPhysics),
+            "usda" | "usdc" | "usdz" => return Ok(RobotFormat::UsdPhysics),
             "usd" if trimmed.starts_with("#usda") => return Ok(RobotFormat::UsdPhysics),
             "urdf" => return Ok(RobotFormat::Urdf),
             "mjcf" => return Ok(RobotFormat::Mjcf),
@@ -208,20 +241,20 @@ pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFo
         return Ok(RobotFormat::Urdf);
     }
     Err(
-        "could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usda)"
+        "could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usda/.usdc/.usdz)"
             .to_string(),
     )
 }
 
-/// Reads a robot file (`.xml` MJCF, `.urdf` URDF, or `.usda` UsdPhysics) from disk and builds a
-/// turnkey validated OMP [`Project`].
+/// Reads a robot file (`.xml` MJCF, `.urdf` URDF, or `.usda`/`.usdc`/`.usdz` OpenUSD) from disk
+/// and builds a turnkey validated OMP [`Project`].
 pub fn import_robot_from_path(
     path: &Path,
     opts: &RobotImportOptions,
 ) -> Result<(Project, RobotImportReport), String> {
-    let text = std::fs::read_to_string(path)
+    let bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
-    let format = detect_robot_format(Some(path), &text)?;
+    let format = detect_robot_format_bytes(Some(path), &bytes)?;
     let mut eff_opts = opts.clone();
     if eff_opts.model_name.is_none() {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -231,7 +264,22 @@ pub fn import_robot_from_path(
             }
         }
     }
+    if format == RobotFormat::UsdPhysics {
+        let proj = import_usd_physics_file(path)?;
+        return finalize_imported_robot(proj, format, 0, Vec::new(), &eff_opts);
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("robot file {} is not valid UTF-8", path.display()))?;
     import_robot_from_str(&text, format, &eff_opts)
+}
+
+/// Convenience alias for [`import_robot_from_path`] supporting `.xml`, `.urdf`, `.usda`, `.usdc`,
+/// and `.usdz` robot models.
+pub fn import_robot_file(
+    path: &Path,
+    opts: &RobotImportOptions,
+) -> Result<(Project, RobotImportReport), String> {
+    import_robot_from_path(path, opts)
 }
 
 /// Imports a robot description from an in-memory string using the given [`RobotFormat`]
@@ -249,7 +297,7 @@ pub fn import_robot_from_str(
     let mut notes = Vec::new();
     let mut tendons_created = 0usize;
 
-    let mut proj = match resolved {
+    let proj = match resolved {
         RobotFormat::Mjcf => {
             let mjcf = import_mjcf_str(content)?;
             let asm = mjcf_to_assembly(&mjcf);
@@ -271,6 +319,16 @@ pub fn import_robot_from_str(
         RobotFormat::Auto => unreachable!(),
     };
 
+    finalize_imported_robot(proj, resolved, tendons_created, notes, opts)
+}
+
+fn finalize_imported_robot(
+    mut proj: Project,
+    resolved: RobotFormat,
+    tendons_created: usize,
+    mut notes: Vec<String>,
+    opts: &RobotImportOptions,
+) -> Result<(Project, RobotImportReport), String> {
     if let Some(name) = opts.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         proj.name = name.to_string();
     } else if proj.name.trim().is_empty() || proj.name == "untitled" || proj.name == "World" {
@@ -320,6 +378,181 @@ pub fn import_robot_from_str(
     };
 
     Ok((proj, report))
+}
+
+// =========================================================================
+// External OpenUSD Asset Pack Importer (.zip / .usdz)
+// =========================================================================
+
+fn format_usd_metadata_value(v: &UsdValue) -> Option<String> {
+    match v {
+        UsdValue::Str(s) | UsdValue::Asset(s) | UsdValue::Path(s) if !s.trim().is_empty() => {
+            Some(s.trim().to_string())
+        }
+        UsdValue::Num(n) if n.is_finite() => Some(format!("{n}")),
+        UsdValue::Bool(b) => Some(b.to_string()),
+        UsdValue::Dict(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .filter_map(|(k, val)| format_usd_metadata_value(val).map(|s| format!("{k}: {s}")))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        }
+        UsdValue::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(format_usd_metadata_value).collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        _ => None,
+    }
+}
+
+fn collect_pack_metadata_notes(
+    stage: &UsdStage,
+    entries: &[zipio::ZipEntry],
+    root_entry: &str,
+    archive_label: Option<&str>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(lbl) = archive_label {
+        lines.push(format!("Source USD pack: {lbl} (root: {root_entry})"));
+    } else {
+        lines.push(format!("Source USD root: {root_entry}"));
+    }
+    if let Some(doc) = stage.doc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("Stage doc: {doc}"));
+    }
+    for key in ["customLayerData", "assetInfo"] {
+        if let Some(v) = stage.metadata.get(key)
+            && let Some(txt) = format_usd_metadata_value(v)
+        {
+            lines.push(format!("{key}: {txt}"));
+        }
+    }
+    // Root prim metadata (`doc`, `assetInfo`, `customData`)
+    let root_prim = stage
+        .default_prim
+        .as_deref()
+        .and_then(|dp| stage.prims.iter().find(|p| p.name == dp))
+        .or_else(|| stage.prims.first());
+    if let Some(rp) = root_prim {
+        for key in ["doc", "assetInfo", "customData"] {
+            if let Some(v) = rp.metadata.get(key)
+                && let Some(txt) = format_usd_metadata_value(v)
+            {
+                lines.push(format!("Root prim '{}' {key}: {txt}", rp.name));
+            }
+        }
+    }
+    // Companion license / attribution / README / metadata files inside the zip archive
+    for e in entries {
+        let norm = e.name.replace('\\', "/");
+        if norm.ends_with('/') || norm.starts_with("__MACOSX/") {
+            continue;
+        }
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        if fname.starts_with("._") {
+            continue;
+        }
+        let lc = fname.to_ascii_lowercase();
+        let is_meta_file = lc.starts_with("license")
+            || lc.starts_with("attribution")
+            || lc.starts_with("notice")
+            || lc.starts_with("readme")
+            || lc == "metadata.json"
+            || lc == "manifest.json";
+        if is_meta_file
+            && let Ok(text) = std::str::from_utf8(&e.data)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let snippet: String = trimmed.chars().take(600).collect();
+                lines.push(format!("[{norm}] {snippet}"));
+            }
+        }
+    }
+    lines
+}
+
+fn select_pack_root_usd(entries: &[zipio::ZipEntry], archive_stem: Option<&str>) -> Option<String> {
+    let stem_lc = archive_stem.map(|s| s.to_ascii_lowercase());
+    let mut candidates: Vec<(usize, usize, usize, String)> = Vec::new();
+    for e in entries {
+        let norm = e.name.replace('\\', "/");
+        let norm = norm.trim_start_matches("./").to_string();
+        if norm.is_empty() || norm.ends_with('/') || norm.starts_with("__MACOSX/") {
+            continue;
+        }
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        if fname.starts_with("._") {
+            continue;
+        }
+        let lc = fname.to_ascii_lowercase();
+        let ext_rank = if lc.ends_with(".usda") {
+            0usize
+        } else if lc.ends_with(".usdc") {
+            1usize
+        } else if lc.ends_with(".usd") {
+            2usize
+        } else if lc.ends_with(".usdz") {
+            3usize
+        } else {
+            continue;
+        };
+        let depth = norm.matches('/').count();
+        let fstem = Path::new(&lc).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let name_rank = if stem_lc.as_deref() == Some(fstem) {
+            0usize
+        } else if matches!(fstem, "scene" | "main" | "root" | "physics" | "robot" | "asset" | "model")
+            || fstem.contains("physics")
+            || fstem.contains("scene")
+        {
+            1usize
+        } else {
+            2usize
+        };
+        candidates.push((depth, name_rank, ext_rank, norm));
+    }
+    candidates.sort();
+    candidates.into_iter().next().map(|(_, _, _, name)| name)
+}
+
+/// Inspects an in-memory OpenUSD asset pack ZIP (or `.usdz`), locates the root `.usda`/`.usdc`/`.usdz`,
+/// imports meshes, PBR materials, joints, and mass properties, and preserves root-prim metadata
+/// and attribution/license citations in `project.description` and `project.notes`.
+pub fn import_usd_pack_bytes(bytes: &[u8], archive_name: Option<&str>) -> Result<Project, String> {
+    let entries = zipio::read_zip(bytes)?;
+    let stem = archive_name.and_then(|n| Path::new(n).file_stem().and_then(|s| s.to_str()));
+    let root_entry = select_pack_root_usd(&entries, stem)
+        .ok_or_else(|| "USD pack archive contains no .usda, .usdc, .usd, or .usdz scene file".to_string())?;
+    let (mut proj, stage) = import_usd_from_zip_entries(&entries, &root_entry)?;
+    if proj.name == "untitled" || proj.name == "World" {
+        if let Some(s) = stem.filter(|s| !s.trim().is_empty()) {
+            proj.name = s.to_string();
+        }
+    }
+    let meta_lines = collect_pack_metadata_notes(&stage, &entries, &root_entry, archive_name);
+    if !meta_lines.is_empty() {
+        let block = meta_lines.join("\n");
+        if proj.description.trim().is_empty() {
+            proj.description = block.clone();
+        } else if !proj.description.contains(&root_entry) {
+            proj.description = format!("{}\n\n{block}", proj.description.trim());
+        }
+        let note_y = max_canvas_y(&proj) + 120.0;
+        proj.notes.push(Note { pos: [80.0, note_y], text: block });
+    }
+    Ok(proj)
+}
+
+/// Inspects an external OpenUSD asset pack `.zip` (or `.usdz`) archive on disk (e.g. CC-BY-4.0
+/// OpenUSD or physics asset packages), finds the root `.usda`/`.usdc`/`.usdz`, imports meshes,
+/// PBR materials, joints, and masses, and preserves root-prim metadata and citations in the
+/// resulting [`Project`].
+pub fn import_usd_pack_archive(zip_path: &Path) -> Result<Project, String> {
+    let bytes = std::fs::read(zip_path)
+        .map_err(|e| format!("cannot read USD pack archive {}: {e}", zip_path.display()))?;
+    let label = zip_path.file_name().and_then(|s| s.to_str());
+    import_usd_pack_bytes(&bytes, label)
 }
 
 // =========================================================================
@@ -1790,5 +2023,42 @@ def Xform "World"
             }
             other => panic!("expected tilted Box floor, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn usd_pack_archive_and_usdz_robot_file_import_preserve_metadata_and_physics() {
+        let mut zw = zipio::ZipWriter::new();
+        zw.add("pack/physics.usda", SAMPLE_USDA_ARM.as_bytes(), 0o644).unwrap();
+        zw.add(
+            "pack/ATTRIBUTION.txt",
+            b"CC-BY-4.0 Robot Pack Author: Open Hardware Lab",
+            0o644,
+        )
+        .unwrap();
+        let zip_bytes = zw.finish().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("omp_usd_pack_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let zip_path = dir.join("fab_arm_pack.zip");
+        std::fs::write(&zip_path, &zip_bytes).expect("write zip pack");
+
+        let proj = import_usd_pack_archive(&zip_path).expect("import usd pack archive");
+        assert!(proj.components.iter().filter(|c| c.kind == "body").count() == 3);
+        assert!(proj.description.contains("CC-BY-4.0 Robot Pack Author"));
+        assert!(
+            proj.notes.iter().any(|n| n.text.contains("CC-BY-4.0 Robot Pack Author")),
+            "expected attribution preserved in project.notes"
+        );
+
+        // Also verify .usdz transparent loading via `import_robot_file`
+        let usdz_path = dir.join("fab_arm.usdz");
+        let (usdz_bytes, _) = crate::export::export_usdz_bytes(&proj, None).expect("build usdz");
+        std::fs::write(&usdz_path, &usdz_bytes).expect("write usdz");
+        let (rproj, rep) = import_robot_file(&usdz_path, &RobotImportOptions::default()).expect("import usdz robot");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(rep.format, "usd_physics");
+        assert_eq!(rep.bodies, 3);
+        assert!(rproj.components.iter().any(|c| c.name == "Link1"));
     }
 }

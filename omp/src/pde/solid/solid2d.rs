@@ -3,10 +3,15 @@
 //! DOF numbering: node i → (2i, 2i + 1) = (u_x, u_y) for [`Solid2d`], node i → i for [`Conduction2d`].
 //! Units: lengths m, thickness m, forces N, stresses Pa.
 
+use rayon::prelude::*;
+
 use super::elem2d::{self, Gp};
 use super::mat::D2;
 use super::mesh2d::{Edge, ElemKind, Mesh2d};
 use crate::pde::direct::{Csr, DirectSolver, Reduction};
+
+/// Minimum element count to parallelize 2D FEA triplet assembly across Rayon threads.
+const PAR_ELEM_MIN: usize = 256;
 
 /// Triplet list (row, column, value) with duplicates to be summed.
 pub type Trips = Vec<(u32, u32, f64)>;
@@ -43,33 +48,120 @@ impl Solid2d {
         2 * self.mesh.nodes.len()
     }
 
-    fn dofs(&self, e: usize) -> Vec<usize> {
-        self.mesh.elems[e].iter().flat_map(|&n| [2 * n, 2 * n + 1]).collect()
+    #[inline]
+    fn elem_dofs(&self, e: usize) -> ([usize; 16], usize) {
+        let mut buf = [0usize; 16];
+        let nodes = &self.mesh.elems[e];
+        debug_assert!(nodes.len() <= 8);
+        for (k, &n) in nodes.iter().enumerate() {
+            buf[2 * k] = 2 * n;
+            buf[2 * k + 1] = 2 * n + 1;
+        }
+        (buf, 2 * nodes.len())
+    }
+
+    #[inline]
+    fn elem_u_stack(&self, e: usize, u: &[f64]) -> ([f64; 16], usize) {
+        let (dofs, nd) = self.elem_dofs(e);
+        let mut buf = [0.0f64; 16];
+        for k in 0..nd {
+            buf[k] = u[dofs[k]];
+        }
+        (buf, nd)
     }
 
     /// Element displacement vector.
     pub fn elem_u(&self, e: usize, u: &[f64]) -> Vec<f64> {
-        self.dofs(e).iter().map(|&k| u[k]).collect()
+        let (buf, nd) = self.elem_u_stack(e, u);
+        buf[..nd].to_vec()
+    }
+
+    fn stiffness_serial(&self) -> Trips {
+        let ne = self.mesh.elems.len();
+        let nd_est = 2 * self.mesh.kind.n_nodes();
+        let mut t = Vec::with_capacity(ne * nd_est * nd_est);
+        for e in 0..ne {
+            let c = self.mesh.elem_coords(e);
+            let ke = elem2d::stiffness(self.mesh.kind, &c, &self.d[self.mesh.mat[e]], self.thickness, self.order);
+            let (dofs, nd) = self.elem_dofs(e);
+            push_elem(&mut t, &dofs[..nd], &ke);
+        }
+        t
     }
 
     /// Global stiffness (triplets).
     pub fn stiffness(&self) -> Trips {
-        let mut t = Vec::new();
-        for e in 0..self.mesh.elems.len() {
+        let ne = self.mesh.elems.len();
+        if ne < PAR_ELEM_MIN {
+            return self.stiffness_serial();
+        }
+        let nd_est = 2 * self.mesh.kind.n_nodes();
+        let chunk_sz = (ne / (rayon::current_num_threads() * 4).max(1)).max(32);
+        let n_chunks = ne.div_ceil(chunk_sz);
+        let chunks: Vec<Trips> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let e0 = ci * chunk_sz;
+                let e1 = (e0 + chunk_sz).min(ne);
+                let mut local = Vec::with_capacity((e1 - e0) * nd_est * nd_est);
+                for e in e0..e1 {
+                    let c = self.mesh.elem_coords(e);
+                    let ke = elem2d::stiffness(self.mesh.kind, &c, &self.d[self.mesh.mat[e]], self.thickness, self.order);
+                    let (dofs, nd) = self.elem_dofs(e);
+                    push_elem(&mut local, &dofs[..nd], &ke);
+                }
+                local
+            })
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut t = Vec::with_capacity(total);
+        for c in chunks {
+            t.extend_from_slice(&c);
+        }
+        t
+    }
+
+    fn mass_serial(&self) -> Trips {
+        let ne = self.mesh.elems.len();
+        let nd_est = 2 * self.mesh.kind.n_nodes();
+        let mut t = Vec::with_capacity(ne * nd_est * nd_est);
+        for e in 0..ne {
             let c = self.mesh.elem_coords(e);
-            let ke = elem2d::stiffness(self.mesh.kind, &c, &self.d[self.mesh.mat[e]], self.thickness, self.order);
-            push_elem(&mut t, &self.dofs(e), &ke);
+            let me = elem2d::mass(self.mesh.kind, &c, self.rho[self.mesh.mat[e]], self.thickness, self.order);
+            let (dofs, nd) = self.elem_dofs(e);
+            push_elem(&mut t, &dofs[..nd], &me);
         }
         t
     }
 
     /// Global consistent mass (triplets).
     pub fn mass(&self) -> Trips {
-        let mut t = Vec::new();
-        for e in 0..self.mesh.elems.len() {
-            let c = self.mesh.elem_coords(e);
-            let me = elem2d::mass(self.mesh.kind, &c, self.rho[self.mesh.mat[e]], self.thickness, self.order);
-            push_elem(&mut t, &self.dofs(e), &me);
+        let ne = self.mesh.elems.len();
+        if ne < PAR_ELEM_MIN {
+            return self.mass_serial();
+        }
+        let nd_est = 2 * self.mesh.kind.n_nodes();
+        let chunk_sz = (ne / (rayon::current_num_threads() * 4).max(1)).max(32);
+        let n_chunks = ne.div_ceil(chunk_sz);
+        let chunks: Vec<Trips> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let e0 = ci * chunk_sz;
+                let e1 = (e0 + chunk_sz).min(ne);
+                let mut local = Vec::with_capacity((e1 - e0) * nd_est * nd_est);
+                for e in e0..e1 {
+                    let c = self.mesh.elem_coords(e);
+                    let me = elem2d::mass(self.mesh.kind, &c, self.rho[self.mesh.mat[e]], self.thickness, self.order);
+                    let (dofs, nd) = self.elem_dofs(e);
+                    push_elem(&mut local, &dofs[..nd], &me);
+                }
+                local
+            })
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut t = Vec::with_capacity(total);
+        for c in chunks {
+            t.extend_from_slice(&c);
         }
         t
     }
@@ -113,11 +205,11 @@ impl Solid2d {
         (0..self.mesh.elems.len())
             .map(|e| {
                 let c = self.mesh.elem_coords(e);
-                let ue = self.elem_u(e, u);
+                let (ue, nd) = self.elem_u_stack(e, u);
                 let d = &self.d[self.mesh.mat[e]];
                 elem2d::gauss_points(self.mesh.kind, &c, self.order)
                     .iter()
-                    .map(|g| (g.x, elem2d::stress(d, &elem2d::strain(g, nn, &ue))))
+                    .map(|g| (g.x, elem2d::stress(d, &elem2d::strain(g, nn, &ue[..nd]))))
                     .collect()
             })
             .collect()
@@ -131,12 +223,12 @@ impl Solid2d {
         let mut cnt = vec![0usize; self.mesh.nodes.len()];
         for e in 0..self.mesh.elems.len() {
             let c = self.mesh.elem_coords(e);
-            let ue = self.elem_u(e, u);
+            let (ue, nd) = self.elem_u_stack(e, u);
             let d = &self.d[self.mesh.mat[e]];
             for a in 0..nn {
                 let xi = elem2d::node_natural(a);
                 if let Some(g) = elem2d::eval(self.mesh.kind, &c, xi[0], xi[1]) {
-                    let s = elem2d::stress(d, &elem2d::strain(&g, nn, &ue));
+                    let s = elem2d::stress(d, &elem2d::strain(&g, nn, &ue[..nd]));
                     let n = self.mesh.elems[e][a];
                     for r in 0..3 {
                         acc[n][r] += s[r];
@@ -184,12 +276,44 @@ impl Conduction2d {
         Conduction2d { mesh, k: k_iso.iter().map(|&k| [[k, 0.0], [0.0, k]]).collect(), thickness, order }
     }
 
-    pub fn matrix(&self) -> Trips {
-        let mut t = Vec::new();
-        for e in 0..self.mesh.elems.len() {
+    fn matrix_serial(&self) -> Trips {
+        let ne = self.mesh.elems.len();
+        let nn = self.mesh.kind.n_nodes();
+        let mut t = Vec::with_capacity(ne * nn * nn);
+        for e in 0..ne {
             let c = self.mesh.elem_coords(e);
             let ke = elem2d::conduction(self.mesh.kind, &c, &self.k[self.mesh.mat[e]], self.thickness, self.order);
             push_elem(&mut t, &self.mesh.elems[e], &ke);
+        }
+        t
+    }
+
+    pub fn matrix(&self) -> Trips {
+        let ne = self.mesh.elems.len();
+        if ne < PAR_ELEM_MIN {
+            return self.matrix_serial();
+        }
+        let nn = self.mesh.kind.n_nodes();
+        let chunk_sz = (ne / (rayon::current_num_threads() * 4).max(1)).max(32);
+        let n_chunks = ne.div_ceil(chunk_sz);
+        let chunks: Vec<Trips> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let e0 = ci * chunk_sz;
+                let e1 = (e0 + chunk_sz).min(ne);
+                let mut local = Vec::with_capacity((e1 - e0) * nn * nn);
+                for e in e0..e1 {
+                    let c = self.mesh.elem_coords(e);
+                    let ke = elem2d::conduction(self.mesh.kind, &c, &self.k[self.mesh.mat[e]], self.thickness, self.order);
+                    push_elem(&mut local, &self.mesh.elems[e], &ke);
+                }
+                local
+            })
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut t = Vec::with_capacity(total);
+        for c in chunks {
+            t.extend_from_slice(&c);
         }
         t
     }
@@ -248,4 +372,43 @@ pub fn fix_nodes(nodes: &[usize], which: Option<usize>, value: f64) -> Vec<(usiz
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pde::solid::mat::{iso_plane, PlaneKind};
+    use crate::pde::solid::mesh2d::{graded, uniform};
+
+    #[test]
+    fn parallel_assembly_matches_serial_bit_for_bit() {
+        for &kind in &[ElemKind::Q4, ElemKind::Q8] {
+            let xs = graded(0.0, 2.0, 20, 1.05);
+            let ys = uniform(0.0, 1.0, 16);
+            let mut mesh = Mesh2d::tensor(&xs, &ys, kind);
+            assert!(mesh.elems.len() >= PAR_ELEM_MIN);
+            for (e, m) in mesh.mat.iter_mut().enumerate() {
+                *m = e % 2;
+            }
+            let d = vec![
+                iso_plane(210e9, 0.3, PlaneKind::Stress),
+                iso_plane(70e9, 0.33, PlaneKind::Strain),
+            ];
+            let mut solid = Solid2d::new(mesh.clone(), d, 0.02);
+            solid.rho = vec![7850.0, 2700.0];
+
+            let k_par = solid.stiffness();
+            let k_ser = solid.stiffness_serial();
+            assert_eq!(k_par, k_ser, "stiffness mismatch for {kind:?}");
+
+            let m_par = solid.mass();
+            let m_ser = solid.mass_serial();
+            assert_eq!(m_par, m_ser, "mass mismatch for {kind:?}");
+
+            let cond = Conduction2d::new(mesh, &[45.0, 205.0], 0.02);
+            let c_par = cond.matrix();
+            let c_ser = cond.matrix_serial();
+            assert_eq!(c_par, c_ser, "conduction mismatch for {kind:?}");
+        }
+    }
 }

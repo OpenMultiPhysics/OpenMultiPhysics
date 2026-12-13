@@ -24,10 +24,10 @@ use super::radiation_do::{Quadrature, Spectral};
 use super::solver::{Algorithm, Boussinesq, FlowSolver, Init, PatchBc, Residuals, Settings, Thermal, Turbulence, WallTreatment};
 use super::turb::{GekoCoeffs, Hybrid, Sgs, Transition, TurbOptions};
 use crate::assemble::P;
-use crate::library::{boolean, choice, int, num, vec3, Cat, CompDef, Dim, ParamDef};
+use crate::library::{boolean, choice, int, interface, num, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
 use crate::model::{Component, Project, StudyKind};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -95,9 +95,10 @@ pub fn has_fvm(p: &Project) -> bool {
     p.components.iter().any(|c| is_fvm(&c.kind))
 }
 
-/// Whether the model holds only finite-volume flow components (they run without a Chrono system).
+/// Whether the model is driven exclusively by `fvm_flow_2d` components (standalone or wired to
+/// `cfd_domain` / `cfd_*` flow items and thermal boundaries on the model map).
 pub fn fvm_only(p: &Project) -> bool {
-    has_fvm(p) && p.components.iter().all(|c| is_fvm(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_fvm)
 }
 
 /// Library definition.
@@ -253,8 +254,11 @@ pub fn defs() -> Vec<CompDef> {
                       (Transient study, PISO), laminar or turbulent (k-ω SST, GEKO, SSG/LRR-ω Reynolds stresses; optional γ transition and DDES-shielded hybrid RANS-LES) \
                       with automatic wall treatment, optional energy equation with Boussinesq buoyancy and discrete-ordinates radiation. \
                       Built-in channel, lid-driven cavity, backward-facing step and flat plate, or a bound 2D geometry with a boundary condition per side. \
-                      Velocity inlet, pressure outlet, no-slip / moving wall, symmetry, periodic channel. Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'fluid' to a CFD Fluid Domain (`cfd_domain` with inlets/bodies) and 'thermal' to thermal boundary conditions on the model map (also runs standalone).",
+        interfaces: vec![
+            interface("fluid", Domain::Fluid, false, Side::Left),
+            interface("thermal", Domain::Heat, false, Side::Bottom),
+        ],
         params,
     }]
 }
@@ -325,7 +329,17 @@ fn pos(p: &P, key: &str) -> Result<f64, String> {
 /// Mesh of a bound 2D geometry asset (triangles) with the patches left / right / bottom / top / other.
 fn geometry_mesh(p: &P, h: f64, depth: f64) -> Result<Mesh, String> {
     let name = &p.comp.name;
-    let gr = p.comp.geom.as_ref().ok_or_else(|| fail(name, "shape 'Geometry' needs a bound 2D geometry asset"))?;
+    let connected_geom = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["fluid"],
+        &["cfd_domain"],
+    )
+    .into_iter()
+    .find_map(|c| c.geom.as_ref());
+    let gr = p.comp.geom.as_ref().or(connected_geom).ok_or_else(|| {
+        fail(name, "shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected cfd_domain)")
+    })?;
     let asset = p.project.geometry(gr.asset_id).ok_or_else(|| fail(name, format!("the bound geometry asset {} does not exist", gr.asset_id)))?;
     if asset.dim != crate::geom::GeomDim::D2 {
         return Err(fail(name, format!("the geometry '{}' is not 2D", asset.name)));
@@ -428,9 +442,41 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     let turb_ix = TURB.iter().position(|x| *x == p.choice("turbulence")).unwrap_or(0);
     let turbulent = turb_ix > 0;
     let energy = p.boolean("energy");
+    let connected_cfd = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["fluid"],
+        &["cfd_domain"],
+    )
+    .into_iter()
+    .next();
+    let connected_inlet = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["fluid"],
+        &["cfd_inlet"],
+    )
+    .into_iter()
+    .next();
     let (mesh, h_ref) = match shape.as_str() {
         "Channel" | "Lid-driven cavity" => {
-            let (l, h) = (pos(p, "length")?, pos(p, "height")?);
+            let (mut l, mut h) = (pos(p, "length")?, pos(p, "height")?);
+            if let Some(dom) = connected_cfd
+                && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
+            {
+                if !analysis_map::is_param_driven(p.comp, "length")
+                    && !analysis_map::has_explicit_param(p.comp, "length")
+                    && bx > 1e-6
+                {
+                    l = bx;
+                }
+                if !analysis_map::is_param_driven(p.comp, "height")
+                    && !analysis_map::has_explicit_param(p.comp, "height")
+                    && by > 1e-6
+                {
+                    h = by;
+                }
+            }
             let (nx, ny) = (p.int("nx")?.max(1) as usize, p.int("ny")?.max(1) as usize);
             if nx * ny > MAX_CELLS {
                 return Err(fail(&name, format!("{} cells (limit {MAX_CELLS})", nx * ny)));
@@ -450,7 +496,23 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             (m, hs)
         }
         "Flat plate" => {
-            let (l, h, l_up, y1) = (pos(p, "length")?, pos(p, "height")?, pos(p, "l_up")?, pos(p, "y1")?);
+            let (mut l, mut h, l_up, y1) = (pos(p, "length")?, pos(p, "height")?, pos(p, "l_up")?, pos(p, "y1")?);
+            if let Some(dom) = connected_cfd
+                && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
+            {
+                if !analysis_map::is_param_driven(p.comp, "length")
+                    && !analysis_map::has_explicit_param(p.comp, "length")
+                    && bx > 1e-6
+                {
+                    l = bx;
+                }
+                if !analysis_map::is_param_driven(p.comp, "height")
+                    && !analysis_map::has_explicit_param(p.comp, "height")
+                    && by > 1e-6
+                {
+                    h = by;
+                }
+            }
             let (nx, ny) = (p.int("nx")?.max(4) as usize, p.int("ny")?.max(4) as usize);
             let nx_up = (nx / 12).max(6);
             if (nx + nx_up) * ny > MAX_CELLS {
@@ -463,9 +525,57 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         _ => (geometry_mesh(p, pos(p, "mesh_h")?, depth)?, 0.0),
     };
     let mesh = super::shape_adjoint::morph_mesh(p, mesh).map_err(|e| fail(&name, e))?;
-    let rho = pos(p, "rho")?;
-    let mu = pos(p, "mu")?;
-    let u_in = p.num("u_in")?;
+    let mut rho = pos(p, "rho")?;
+    let mut mu = pos(p, "mu")?;
+    let mut u_in = p.num("u_in")?;
+    if let Some(dom) = connected_cfd {
+        let f_preset = analysis_map::eval_comp_choice(p.project, p.case, dom, "fluid");
+        if let Some([r_p, nu_p, _, _, _]) = crate::cfd::defs::fluid_props(&f_preset) {
+            if !analysis_map::is_param_driven(p.comp, "rho")
+                && !analysis_map::has_explicit_param(p.comp, "rho")
+            {
+                rho = r_p;
+            }
+            if !analysis_map::is_param_driven(p.comp, "mu")
+                && !analysis_map::has_explicit_param(p.comp, "mu")
+            {
+                mu = r_p * nu_p;
+            }
+        } else {
+            if !analysis_map::is_param_driven(p.comp, "rho")
+                && !analysis_map::has_explicit_param(p.comp, "rho")
+                && let Some(r_c) = analysis_map::eval_explicit_num(p.project, p.case, dom, "rho")
+                && r_c > 0.0
+            {
+                rho = r_c;
+            }
+            if !analysis_map::is_param_driven(p.comp, "mu")
+                && !analysis_map::has_explicit_param(p.comp, "mu")
+                && let Some(nu_c) = analysis_map::eval_explicit_num(p.project, p.case, dom, "nu")
+                && nu_c > 0.0
+            {
+                mu = rho * nu_c;
+            }
+        }
+        if !analysis_map::is_param_driven(p.comp, "u_in")
+            && !analysis_map::has_explicit_param(p.comp, "u_in")
+            && analysis_map::has_explicit_param(dom, "u_inf")
+        {
+            let uv = crate::topopt::map_extract::eval_vec3(p.project, p.case, dom, "u_inf");
+            let umag = uv[0].hypot(uv[1]);
+            if umag > 0.0 {
+                u_in = umag;
+            }
+        }
+    }
+    if let Some(inl) = connected_inlet
+        && !analysis_map::is_param_driven(p.comp, "u_in")
+        && !analysis_map::has_explicit_param(p.comp, "u_in")
+        && let Some(spd) = analysis_map::eval_explicit_num(p.project, p.case, inl, "speed")
+        && spd > 0.0
+    {
+        u_in = spd;
+    }
     let prof = match PROFILES.iter().position(|x| *x == p.choice("profile")).unwrap_or(0) {
         1 => Profile::Parabolic,
         2 => Profile::PowerLaw { delta: pos(p, "delta_in")? },
@@ -476,9 +586,39 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     let thermal = if !energy {
         Thermal::Adiabatic
     } else {
+        let th_bcs = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["thermal"],
+            &["th_temperature", "th_heat_source", "temperature_bc", "heat_flux_bc"],
+        );
         match WALL_THERMAL.iter().position(|x| *x == p.choice("wall_thermal")).unwrap_or(0) {
-            1 => Thermal::Temperature(p.num("t_wall")?),
-            2 => Thermal::HeatFlux(p.num("q_wall")?),
+            1 => {
+                let mut tw = p.num("t_wall")?;
+                if !analysis_map::is_param_driven(p.comp, "t_wall")
+                    && !analysis_map::has_explicit_param(p.comp, "t_wall")
+                    && let Some(tv) = th_bcs
+                        .iter()
+                        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+                {
+                    tw = tv;
+                }
+                Thermal::Temperature(tw)
+            }
+            2 => {
+                let mut qw = p.num("q_wall")?;
+                if !analysis_map::is_param_driven(p.comp, "q_wall")
+                    && !analysis_map::has_explicit_param(p.comp, "q_wall")
+                    && let Some(qv) = th_bcs.iter().find_map(|c| match c.kind.as_str() {
+                        "heat_flux_bc" => analysis_map::eval_fn0(p.project, p.case, c, "q"),
+                        "th_heat_source" => analysis_map::eval_fn0(p.project, p.case, c, "P"),
+                        _ => None,
+                    })
+                {
+                    qw = qv;
+                }
+                Thermal::HeatFlux(qw)
+            }
             _ => Thermal::Adiabatic,
         }
     };
@@ -1304,7 +1444,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
     if !fvm_only(project) {
         for &c in &comps {
-            err(out, c, "Flow 2D (finite volume) runs on its own: put it in a model without other components (it does not couple to other physics yet)".into());
+            err(out, c, "Flow 2D (finite volume) must either run standalone or have all other model components wired to it on the model map".into());
         }
         return;
     }
@@ -1363,8 +1503,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "Geometry" => {
-                if c.geom.is_none() {
-                    err(out, c, "geometry 'Geometry' needs a bound 2D geometry asset (or choose a built-in geometry)".into());
+                let has_connected_geom = analysis_map::connected_by_kinds(
+                    project,
+                    c.id,
+                    &["fluid"],
+                    &["cfd_domain"],
+                )
+                .iter()
+                .any(|dc| dc.geom.is_some());
+                if c.geom.is_none() && !has_connected_geom {
+                    err(out, c, "geometry 'Geometry' needs a bound 2D geometry asset (on this component or a connected cfd_domain)".into());
                 }
                 if !positive("mesh_h") {
                     err(out, c, "the mesh size must be positive".into());

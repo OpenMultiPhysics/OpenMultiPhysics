@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -38,8 +39,35 @@ fn stall_window(n: usize) -> usize {
 // Device context
 // =====================================================================================================================
 
+/// Maximum number of `GpuCsr` instances retained in the context-level pattern cache for `try_solve`.
+const GPU_CSR_CACHE_CAP: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatternKey {
+    n: usize,
+    nnz: usize,
+    prec: Precision,
+    hash: u64,
+}
+
+impl PatternKey {
+    fn of(a: &CsrMatrix<f64>, prec: Precision) -> Self {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        a.row_ptr().hash(&mut h);
+        a.col_idx().hash(&mut h);
+        Self { n: a.nrows(), nnz: a.nnz(), prec, hash: h.finish() }
+    }
+}
+
+struct CachedEntry {
+    key: PatternKey,
+    row_ptr: Vec<usize>,
+    col_idx: Vec<usize>,
+    gpu: GpuCsr,
+}
+
 struct Ctx {
-    _instance: wgpu::Instance,
+    rd: Arc<crate::render::device::RenderDevice>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: GpuInfo,
@@ -48,8 +76,8 @@ struct Ctx {
     layout: wgpu::PipelineLayout,
     /// Pipelines per precision (`[f32, f64]`), compiled on first use.
     pipes: [OnceLock<Result<Vec<wgpu::ComputePipeline>, String>>; 2],
-    /// Errors reported outside an error scope (wgpu would otherwise panic).
-    errors: Arc<Mutex<Vec<String>>>,
+    /// Bounded LRU cache of uploaded sparsity patterns + work buffers for repeated `try_solve` calls.
+    cache: Mutex<Vec<CachedEntry>>,
 }
 
 static CTX: OnceLock<Result<Arc<Ctx>, GpuError>> = OnceLock::new();
@@ -62,39 +90,20 @@ fn init() -> Result<Ctx, GpuError> {
     if disabled_by_env() {
         return Err(GpuError::Disabled);
     }
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
-    let ainfo = adapter.get_info();
     // A software rasterizer (lavapipe, WARP) is slower than the CPU solvers; allow it only on request (CI runs of the
     // GPU code path).
     let allow_cpu = std::env::var("OMP_PDE_GPU_ALLOW_CPU_ADAPTER").is_ok_and(|v| v.trim() == "1");
-    if ainfo.device_type == wgpu::DeviceType::Cpu && !allow_cpu {
-        return Err(GpuError::NoAdapter(format!(
-            "only the software adapter '{}' is available (set OMP_PDE_GPU_ALLOW_CPU_ADAPTER=1 to use it)",
-            ainfo.name
-        )));
-    }
-    let has_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
-    let limits = adapter.limits();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("omp-pde-gpu"),
-        required_features: if has_f64 { wgpu::Features::SHADER_F64 } else { wgpu::Features::empty() },
-        required_limits: limits.clone(),
-        ..Default::default()
-    }))
-    .map_err(|e| GpuError::Device(format!("request_device: {e}")))?;
-
-    let errors: Arc<Mutex<Vec<String>>> = Arc::default();
-    let sink = errors.clone();
-    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-        if let Ok(mut v) = sink.lock() {
-            v.push(e.to_string());
-        }
-    }));
+    let rd = crate::render::device::shared_device_with_software(allow_cpu).map_err(|e| match e {
+        crate::render::device::RenderDeviceError::NoComputeRenderer
+        | crate::render::device::RenderDeviceError::NoAdapter(_)
+        | crate::render::device::RenderDeviceError::Unsuitable(_) => GpuError::NoAdapter(e.to_string()),
+        crate::render::device::RenderDeviceError::Device(msg) => GpuError::Device(msg),
+    })?;
+    let ainfo = rd.adapter_info();
+    let has_f64 = rd.has_f64();
+    let limits = rd.limits();
+    let device = rd.device.clone();
+    let queue = rd.queue.clone();
 
     let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
         binding,
@@ -128,7 +137,17 @@ fn init() -> Result<Ctx, GpuError> {
         has_f64,
         max_binding_bytes: limits.max_storage_buffer_binding_size.min(limits.max_buffer_size),
     };
-    Ok(Ctx { _instance: instance, device, queue, info, limits, bgl, layout, pipes: [OnceLock::new(), OnceLock::new()], errors })
+    Ok(Ctx {
+        rd,
+        device,
+        queue,
+        info,
+        limits,
+        bgl,
+        layout,
+        pipes: [OnceLock::new(), OnceLock::new()],
+        cache: Mutex::new(Vec::new()),
+    })
 }
 
 impl Ctx {
@@ -178,13 +197,14 @@ impl Ctx {
     }
 
     fn take_errors(&self) -> Result<(), GpuError> {
-        let mut v = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(why) = self.rd.lost() {
+            return Err(GpuError::Device(format!("device lost: {why}")));
+        }
+        let v = self.rd.take_errors();
         if v.is_empty() {
             Ok(())
         } else {
-            let msg = v.join("; ");
-            v.clear();
-            Err(GpuError::Device(msg))
+            Err(GpuError::Device(v.join("; ")))
         }
     }
 
@@ -214,6 +234,24 @@ impl Ctx {
         }
         buf.unmap();
         Ok(buf)
+    }
+
+    fn take_cached(&self, key: &PatternKey, row_ptr: &[usize], col_idx: &[usize]) -> Option<CachedEntry> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard
+            .iter()
+            .rposition(|e| e.key == *key && e.row_ptr == row_ptr && e.col_idx == col_idx)?;
+        Some(guard.remove(pos))
+    }
+
+    fn put_cached(&self, entry: CachedEntry) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Avoid retaining multiple very large matrices simultaneously in VRAM.
+        let cap = if entry.key.nnz * es(entry.key.prec) > 64 * 1024 * 1024 { 1 } else { GPU_CSR_CACHE_CAP };
+        while guard.len() >= cap {
+            guard.remove(0);
+        }
+        guard.push(entry);
     }
 
     /// Maps `bytes` of a `MAP_READ` staging buffer and copies them out (blocks until the GPU is done).
@@ -256,29 +294,32 @@ pub fn available() -> bool {
 // Byte packing
 // =====================================================================================================================
 
-/// Plain-old-data element of a GPU buffer.
-trait Pod: Copy {}
-impl Pod for u32 {}
-impl Pod for f32 {}
-impl Pod for f64 {}
+/// Typed host buffer cast directly to `&[u8]` via `bytemuck::cast_slice` without a second allocation.
+enum PackedBuf {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
 
-fn as_bytes<T: Pod>(v: &[T]) -> &[u8] {
-    // SAFETY: `T` is `u32`, `f32` or `f64`: no padding, no invalid bit patterns, and `u8` has alignment 1.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
+impl PackedBuf {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            PackedBuf::F32(v) => bytemuck::cast_slice(v),
+            PackedBuf::F64(v) => bytemuck::cast_slice(v),
+        }
+    }
 }
 
 fn es(prec: Precision) -> usize {
     if prec == Precision::F64 { 8 } else { 4 }
 }
 
-/// `f64` values (times `scale`) in the kernel precision, as bytes.
-fn pack(prec: Precision, vals: impl Iterator<Item = f64>, scale: f64) -> Vec<u8> {
+/// `f64` values (times `scale`) in the kernel precision, with a single allocation.
+fn pack(prec: Precision, vals: impl Iterator<Item = f64>, scale: f64) -> PackedBuf {
     if prec == Precision::F64 {
-        let v: Vec<f64> = vals.map(|x| x * scale).collect();
-        as_bytes(&v).to_vec()
+        PackedBuf::F64(vals.map(|x| x * scale).collect())
     } else {
-        let v: Vec<f32> = vals.map(|x| (x * scale) as f32).collect();
-        as_bytes(&v).to_vec()
+        PackedBuf::F32(vals.map(|x| (x * scale) as f32).collect())
     }
 }
 
@@ -314,24 +355,21 @@ enum Grid {
 
 type Step = (&'static str, Grid);
 
-const CG_INIT: &[Step] = &[("spmv_x_v", Grid::Wide), ("cg_init", Grid::Wide), ("cg_init_fin", Grid::One)];
+const CG_INIT: &[Step] = &[("cg_init", Grid::Wide), ("cg_init_fin", Grid::One)];
 const CG_ITER: &[Step] = &[
-    ("spmv_p_v", Grid::Wide),
-    ("cg_pq", Grid::Wide),
+    ("spmv_p_v_pq", Grid::Wide),
     ("cg_alpha", Grid::One),
     ("cg_update", Grid::Wide),
     ("cg_beta", Grid::One),
     ("cg_p", Grid::Wide),
 ];
-const BI_INIT: &[Step] = &[("spmv_x_v", Grid::Wide), ("bi_init", Grid::Wide), ("bi_init_fin", Grid::One)];
+const BI_INIT: &[Step] = &[("bi_init", Grid::Wide), ("bi_init_fin", Grid::One)];
 const BI_ITER: &[Step] = &[
     ("bi_p", Grid::Wide),
-    ("spmv_ph_v", Grid::Wide),
-    ("bi_rv", Grid::Wide),
+    ("spmv_ph_v_rv", Grid::Wide),
     ("bi_alpha", Grid::One),
     ("bi_s", Grid::Wide),
-    ("spmv_sh_t", Grid::Wide),
-    ("bi_tt", Grid::Wide),
+    ("spmv_sh_t_tt", Grid::Wide),
     ("bi_omega", Grid::One),
     ("bi_update", Grid::Wide),
     ("bi_fin", Grid::One),
@@ -405,14 +443,15 @@ impl GpuCsr {
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let rp: Vec<u32> = a.row_ptr().iter().map(|&v| v as u32).collect();
         let ci: Vec<u32> = a.col_idx().iter().map(|&v| v as u32).collect();
-        let row_ptr = ctx.buffer_with("omp-pde-gpu row_ptr", storage, as_bytes(&rp))?;
-        let col_idx = ctx.buffer_with("omp-pde-gpu col_idx", storage, as_bytes(&ci))?;
-        let vals = ctx.buffer_with("omp-pde-gpu vals", storage, &pack(prec, a.values().iter().copied(), 1.0 / scale))?;
+        let row_ptr = ctx.buffer_with("omp-pde-gpu row_ptr", storage, bytemuck::cast_slice(&rp))?;
+        let col_idx = ctx.buffer_with("omp-pde-gpu col_idx", storage, bytemuck::cast_slice(&ci))?;
+        let vals_packed = pack(prec, a.values().iter().copied(), 1.0 / scale);
+        let vals = ctx.buffer_with("omp-pde-gpu vals", storage, vals_packed.as_bytes())?;
         let pr = [n as u32, n as u32, nparts as u32, 0];
         let params = ctx.buffer_with(
             "omp-pde-gpu params",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            as_bytes(&pr),
+            bytemuck::cast_slice(&pr),
         )?;
         ctx.take_errors()?;
         Ok(Self { ctx, prec, n, nnz, nparts, scale, row_ptr, col_idx, vals, params, work: Mutex::new(None) })
@@ -446,8 +485,8 @@ impl GpuCsr {
             let m = a.values().iter().fold(0.0f64, |m, v| m.max(v.abs()));
             self.scale = if m > 0.0 && m.is_finite() { m } else { 1.0 };
         }
-        let bytes = pack(self.prec, a.values().iter().copied(), 1.0 / self.scale);
-        self.ctx.queue.write_buffer(&self.vals, 0, &bytes);
+        let packed = pack(self.prec, a.values().iter().copied(), 1.0 / self.scale);
+        self.ctx.queue.write_buffer(&self.vals, 0, packed.as_bytes());
         self.ctx.take_errors()
     }
 
@@ -553,7 +592,8 @@ impl GpuCsr {
         let pipes = self.ctx.pipelines(self.prec)?;
         let guard = self.work(NSLOTS_SPMV)?;
         let w = guard.as_ref().expect("work buffers");
-        self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_X), &pack(self.prec, x.iter().copied(), 1.0));
+        let x_packed = pack(self.prec, x.iter().copied(), 1.0);
+        self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_X), x_packed.as_bytes());
         let mut enc = self.encoder();
         self.encode(pipes, w, &mut enc, &[("spmv_x_v", Grid::Wide)], &[], 0);
         let bytes = (self.n * es(self.prec)) as u64;
@@ -638,7 +678,8 @@ impl GpuCsr {
             // Jacobi: D^-1 of the stored (scaled) matrix, so d / scale -> scale / d.
             let diag = a.diagonal();
             let di = diag.iter().map(|&d| if jacobi && d != 0.0 && d.is_finite() { self.scale / d } else { 1.0 });
-            self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_DI), &pack(prec, di, 1.0));
+            let di_packed = pack(prec, di, 1.0);
+            self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_DI), di_packed.as_bytes());
 
             let max_outer = if prec == Precision::F32 { F32_MAX_OUTER } else { F64_MAX_OUTER };
             let mut outer = 0usize;
@@ -648,11 +689,13 @@ impl GpuCsr {
                 let want = 0.5 * target / rn;
                 let inner_rtol = if prec == Precision::F32 { want.max(F32_INNER_RTOL) } else { want };
                 let remaining = opts.max_iter - iters;
-                self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_B), &pack(prec, r.iter().copied(), 1.0 / rn));
-                let mut sc0 = vec![0.0f64; SC_LEN];
+                let b_packed = pack(prec, r.iter().copied(), 1.0 / rn);
+                self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_B), b_packed.as_bytes());
+                let mut sc0 = [0.0f64; SC_LEN];
                 sc0[SC_T2] = inner_rtol * inner_rtol;
                 sc0[SC_MAXIT] = remaining as f64;
-                self.ctx.queue.write_buffer(&w.sc, 0, &pack(prec, sc0.into_iter(), 1.0));
+                let sc_packed = pack(prec, sc0.into_iter(), 1.0);
+                self.ctx.queue.write_buffer(&w.sc, 0, sc_packed.as_bytes());
 
                 let (mut batch, mut first) = (4usize, true);
                 let (mut best, mut since) = (f64::INFINITY, 0usize);
@@ -775,7 +818,8 @@ impl LinearOperator<f64> for GpuCsr {
 /// adapter, the system does not fit the device, or the GPU iteration broke down or stagnated (then `x` holds the
 /// best iterate found, a valid initial guess for the CPU). Returns the statistics, converged or not, otherwise.
 ///
-/// Builds a [`GpuCsr`] for the call; hold a [`GpuCsr`] yourself when solving repeatedly with the same pattern.
+/// Reuses a context-cached [`GpuCsr`] (and its GPU work buffers) via [`GpuCsr::update_values`] whenever the sparsity
+/// pattern matches a recent call; hold a [`GpuCsr`] yourself when you want explicit lifetime control.
 pub fn try_solve<T: Scalar>(
     a: &CsrMatrix<T>,
     b: &[T],
@@ -789,17 +833,51 @@ pub fn try_solve<T: Scalar>(
         return None;
     }
     let a64 = (a as &dyn Any).downcast_ref::<CsrMatrix<f64>>()?;
-    let m = match GpuCsr::new(a64, Precision::Auto) {
-        Ok(m) => m,
+    let ctx = match context() {
+        Ok(c) => c,
         Err(e) => {
             note_fallback(device, &e);
             return None;
         }
     };
+    let requested = std::env::var("OMP_PDE_GPU_PRECISION")
+        .ok()
+        .and_then(|s| Precision::parse(&s))
+        .unwrap_or(Precision::Auto);
+    let prec = match resolve_precision(requested, ctx.info.has_f64) {
+        Ok(p) => p,
+        Err(e) => {
+            note_fallback(device, &e);
+            return None;
+        }
+    };
+    let key = PatternKey::of(a64, prec);
+    let entry = if let Some(mut cached) = ctx.take_cached(&key, a64.row_ptr(), a64.col_idx()) {
+        if let Err(e) = cached.gpu.update_values(a64) {
+            note_fallback(device, &e);
+            return None;
+        }
+        cached
+    } else {
+        let gpu = match GpuCsr::new(a64, prec) {
+            Ok(m) => m,
+            Err(e) => {
+                note_fallback(device, &e);
+                return None;
+            }
+        };
+        CachedEntry {
+            key,
+            row_ptr: a64.row_ptr().to_vec(),
+            col_idx: a64.col_idx().to_vec(),
+            gpu,
+        }
+    };
     let b64: Vec<f64> = b.iter().map(|v| v.re()).collect();
     let mut x64: Vec<f64> = x.iter().map(|v| v.re()).collect();
-    match m.krylov(alg, a64, &b64, &mut x64, jacobi, opts) {
+    match entry.gpu.krylov(alg, a64, &b64, &mut x64, jacobi, opts) {
         Ok(stats) => {
+            ctx.put_cached(entry);
             if x64.iter().all(|v| v.is_finite()) {
                 for (xi, v) in x.iter_mut().zip(&x64) {
                     *xi = T::from_f64(*v);

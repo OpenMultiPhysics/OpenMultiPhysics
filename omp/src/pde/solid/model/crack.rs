@@ -49,8 +49,8 @@ pub(super) fn def() -> CompDef {
         chrono: "native plane FE with quarter-point crack-tip elements",
         description: "Stress intensity factors K_I, K_II and the J integral of a centre or edge crack in a plate under tension, from the \
                       domain J integral and the interaction integral on a quarter-point spider mesh. Checks against the Tada handbook. \
-                      Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'part' to the cracked FE part (with supports/loads) and 'thermal' to thermal BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }

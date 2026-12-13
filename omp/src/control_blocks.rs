@@ -399,7 +399,7 @@ pub fn block_defs() -> Vec<CompDef> {
             ],
             vec![
                 file("model_path", "Policy model file", "Model", "ONNX policy (.onnx, via dynamic ONNX Runtime) or pure-Rust JSON MLP weights (.json). Relative paths search the working folder and OMP_ONNX_DIR. Leave empty to use inline 'weights_json'.", &["onnx", "json"]),
-                text("weights_json", "Inline MLP weights (JSON)", "Model", "").help("Inline pure-Rust MLP JSON: {\"layers\":[{\"weights\":[[...]],\"bias\":[...],\"activation\":\"tanh\"|\"relu\"|\"sigmoid\"|\"silu\"|\"elu\"|\"gelu\"|\"linear\"}],\"obs_mean\":[...],\"obs_std\":[...],\"act_scale\":[...],\"act_bias\":[...]}. Used when 'model_path' is empty (works without libonnxruntime)."),
+                text("weights_json", "Inline MLP weights (JSON)", "Model", "").help("Inline pure-Rust MLP JSON: {\"layers\":[{\"weights\":[ [...] ],\"bias\":[...],\"activation\":\"tanh\"|\"relu\"|\"sigmoid\"|\"silu\"|\"elu\"|\"gelu\"|\"linear\"}],\"obs_mean\":[...],\"obs_std\":[...],\"act_scale\":[...],\"act_bias\":[...]}. Used when 'model_path' is empty (works without libonnxruntime)."),
                 int("n_in", "Observation inputs", "Model", 2).help("1..8: wired inputs in1..inN passed to the policy."),
                 int("n_out", "Action outputs", "Model", 1).help("1..8: policy outputs emitted on out1..outM."),
                 num("rate", "Policy update rate", "Timing", "Hz", 0.0).help("Policy inference rate [Hz]. 0 evaluates at every simulation step; > 0 evaluates every 1/rate seconds and holds outputs (ZOH) in between."),
@@ -4793,6 +4793,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: Default::default(),
+            cad_link: None,
         }
     }
 

@@ -24,6 +24,11 @@ unsafe extern "C" {
         kind: i32,
         out_actual_kind: *mut i32,
     ) -> *mut c_void;
+    fn omp_pde_sparse_refactor(
+        handle: *mut c_void,
+        vals: *const c_double,
+        nnz: c_int,
+    ) -> c_int;
     fn omp_pde_sparse_solve(
         handle: *mut c_void,
         n: i32,
@@ -231,6 +236,8 @@ pub enum ActualFactorKind {
 pub struct NativeSparseFactor {
     handle: *mut c_void,
     n: usize,
+    nnz: usize,
+    kind: SparseKind,
     backend: CpuMatrixBackend,
     actual_kind: ActualFactorKind,
 }
@@ -254,6 +261,16 @@ impl NativeSparseFactor {
     /// Dimension `n` of the `n x n` factorized matrix.
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// Number of stored CSC nonzeros in the factorized sparsity pattern.
+    pub fn nnz(&self) -> usize {
+        self.nnz
+    }
+
+    /// Requested factorization kind passed when constructing this handle.
+    pub fn requested_kind(&self) -> SparseKind {
+        self.kind
     }
 
     /// Native backend that owns this factorization (`Accelerate` or `Mkl`).
@@ -334,6 +351,23 @@ impl NativeSparseFactor {
                 prev_row = r;
             }
         }
+        Self::factor_from_csc_validated(n, col_ptr, row_idx, vals, kind)
+    }
+
+    /// Internal entry point for CSC arrays already validated (or constructed sorted & deduplicated
+    /// by `triplets_to_csc` / `csr_to_csc_with_map`). Avoids repeating O(nnz) CSC validation.
+    pub(crate) fn factor_from_csc_validated(
+        n: usize,
+        col_ptr: &[i64],
+        row_idx: &[i32],
+        vals: &[f64],
+        kind: SparseKind,
+    ) -> Result<Self, String> {
+        debug_assert!(n > 0 && n <= i32::MAX as usize);
+        debug_assert_eq!(col_ptr.len(), n + 1);
+        debug_assert_eq!(col_ptr[0], 0);
+        debug_assert_eq!(col_ptr[n] as usize, row_idx.len());
+        debug_assert_eq!(row_idx.len(), vals.len());
         let backend = compiled_backend();
         if backend == CpuMatrixBackend::Faer {
             return Err("no native sparse matrix backend compiled in".into());
@@ -363,129 +397,60 @@ impl NativeSparseFactor {
             3 => ActualFactorKind::Qr,
             _ => ActualFactorKind::Lu,
         };
-        Ok(Self { handle, n, backend, actual_kind })
+        Ok(Self {
+            handle,
+            n,
+            nnz: vals.len(),
+            kind,
+            backend,
+            actual_kind,
+        })
+    }
+
+    /// Updates numeric CSC values in place and refactorizes, reusing the cached symbolic
+    /// factorization (bypasses CSC validation and symbolic analysis / `g_lu_symbolic`).
+    ///
+    /// `vals` must have length `self.nnz()` matching the CSC sparsity pattern passed to the
+    /// original factorization call.
+    pub fn refactor(&mut self, vals: &[f64]) -> Result<(), String> {
+        if vals.len() != self.nnz {
+            return Err(format!(
+                "native sparse refactor: vals length {} != expected nnz {}",
+                vals.len(),
+                self.nnz
+            ));
+        }
+        if vals.len() > c_int::MAX as usize {
+            return Err(format!(
+                "native sparse refactor: nnz {} exceeds c_int::MAX",
+                vals.len()
+            ));
+        }
+        let rc = unsafe { omp_pde_sparse_refactor(self.handle, vals.as_ptr(), vals.len() as c_int) };
+        if rc != 0 {
+            return Err(format!(
+                "native {} sparse {:?} refactorization failed (code {rc})",
+                self.backend.as_str(),
+                self.actual_kind
+            ));
+        }
+        Ok(())
     }
 
     /// Factorizes an `n x n` matrix from `(row, col, val)` triplets (duplicates summed, rows sorted
     /// per column, lower triangle filtered automatically for `Cholesky` / `Ldlt`).
     pub fn factor_from_triplets(n: usize, triplets: &[(u32, u32, f64)], kind: SparseKind) -> Result<Self, String> {
-        if n == 0 || n > i32::MAX as usize {
-            return Err(format!("native sparse factor: invalid dimension {n}"));
-        }
         let lower_only = matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt);
-
-        let mut col_counts = vec![0usize; n + 1];
-        for &(i, j, _) in triplets {
-            let (iu, ju) = (i as usize, j as usize);
-            if iu >= n || ju >= n {
-                return Err(format!("triplet ({iu}, {ju}) out of range for {n}x{n} matrix"));
-            }
-            if lower_only && iu < ju {
-                continue;
-            }
-            col_counts[ju + 1] += 1;
-        }
-        for j in 0..n {
-            col_counts[j + 1] += col_counts[j];
-        }
-        let total = col_counts[n];
-        if total == 0 {
-            return Err("native sparse factor: matrix has no stored entries".into());
-        }
-        let mut next = col_counts.clone();
-        let mut raw_rows = vec![0i32; total];
-        let mut raw_vals = vec![0.0f64; total];
-        for &(i, j, v) in triplets {
-            let (iu, ju) = (i as usize, j as usize);
-            if lower_only && iu < ju {
-                continue;
-            }
-            let p = next[ju];
-            raw_rows[p] = iu as i32;
-            raw_vals[p] = v;
-            next[ju] += 1;
-        }
-
-        let mut col_ptr = Vec::with_capacity(n + 1);
-        col_ptr.push(0i64);
-        let mut row_idx = Vec::with_capacity(total);
-        let mut vals = Vec::with_capacity(total);
-        let mut col_buf: Vec<(i32, f64)> = Vec::new();
-        for j in 0..n {
-            col_buf.clear();
-            col_buf.extend((col_counts[j]..col_counts[j + 1]).map(|p| (raw_rows[p], raw_vals[p])));
-            col_buf.sort_unstable_by_key(|e| e.0);
-            let mut k = 0;
-            while k < col_buf.len() {
-                let r = col_buf[k].0;
-                let mut sum = col_buf[k].1;
-                k += 1;
-                while k < col_buf.len() && col_buf[k].0 == r {
-                    sum += col_buf[k].1;
-                    k += 1;
-                }
-                row_idx.push(r);
-                vals.push(sum);
-            }
-            col_ptr.push(row_idx.len() as i64);
-        }
-
-        Self::factor_from_csc(n, &col_ptr, &row_idx, &vals, kind)
+        let (col_ptr, row_idx, vals) = triplets_to_csc(n, triplets, lower_only)?;
+        Self::factor_from_csc_validated(n, &col_ptr, &row_idx, &vals, kind)
     }
 
     /// Factorizes a square [`CsrMatrix<f64>`] via an O(nnz) CSR-to-CSC transpose (columns come out
     /// sorted with no duplicates).
     pub fn factor_from_csr(csr: &CsrMatrix<f64>, kind: SparseKind) -> Result<Self, String> {
-        if csr.nrows() != csr.ncols() {
-            return Err(format!(
-                "native sparse factor: matrix must be square ({}x{})",
-                csr.nrows(),
-                csr.ncols()
-            ));
-        }
-        let n = csr.nrows();
-        if n == 0 || n > i32::MAX as usize {
-            return Err(format!("native sparse factor: invalid dimension {n}"));
-        }
         let lower_only = matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt);
-        let rp = csr.row_ptr();
-        let ci = csr.col_idx();
-        let cv = csr.values();
-
-        let mut col_counts = vec![0usize; n + 1];
-        for i in 0..n {
-            for &j in &ci[rp[i]..rp[i + 1]] {
-                if lower_only && i < j {
-                    continue;
-                }
-                col_counts[j + 1] += 1;
-            }
-        }
-        for j in 0..n {
-            col_counts[j + 1] += col_counts[j];
-        }
-        let nnz = col_counts[n];
-        if nnz == 0 {
-            return Err("native sparse factor: matrix has no stored entries".into());
-        }
-        let mut next = col_counts.clone();
-        let mut row_idx = vec![0i32; nnz];
-        let mut vals = vec![0.0f64; nnz];
-        // Iterating rows `i` in ascending order guarantees strictly ascending row indices per column.
-        for i in 0..n {
-            for k in rp[i]..rp[i + 1] {
-                let j = ci[k];
-                if lower_only && i < j {
-                    continue;
-                }
-                let dst = next[j];
-                row_idx[dst] = i as i32;
-                vals[dst] = cv[k];
-                next[j] += 1;
-            }
-        }
-        let col_ptr: Vec<i64> = col_counts.into_iter().map(|c| c as i64).collect();
-        Self::factor_from_csc(n, &col_ptr, &row_idx, &vals, kind)
+        let (col_ptr, row_idx, vals, _) = csr_to_csc_with_map(csr, lower_only)?;
+        Self::factor_from_csc_validated(csr.nrows(), &col_ptr, &row_idx, &vals, kind)
     }
 
     /// Solves `A x = b` writing the solution into `x`.
@@ -555,6 +520,134 @@ impl NativeSparseFactor {
         }
         Ok(Mat::<f64>::from_fn(n, nrhs, |i, j| sol_col[j * n + i]))
     }
+}
+
+/// Converts `(row, col, val)` triplets into a validated 0-based CSC matrix (duplicates summed,
+/// rows strictly increasing per column; lower triangle filtered when `lower_only` is `true`).
+pub(crate) fn triplets_to_csc(
+    n: usize,
+    triplets: &[(u32, u32, f64)],
+    lower_only: bool,
+) -> Result<(Vec<i64>, Vec<i32>, Vec<f64>), String> {
+    if n == 0 || n > i32::MAX as usize {
+        return Err(format!("native sparse factor: invalid dimension {n}"));
+    }
+    let mut col_counts = vec![0usize; n + 1];
+    for &(i, j, _) in triplets {
+        let (iu, ju) = (i as usize, j as usize);
+        if iu >= n || ju >= n {
+            return Err(format!("triplet ({iu}, {ju}) out of range for {n}x{n} matrix"));
+        }
+        if lower_only && iu < ju {
+            continue;
+        }
+        col_counts[ju + 1] += 1;
+    }
+    for j in 0..n {
+        col_counts[j + 1] += col_counts[j];
+    }
+    let total = col_counts[n];
+    if total == 0 {
+        return Err("native sparse factor: matrix has no stored entries".into());
+    }
+    let mut next = col_counts.clone();
+    let mut raw_rows = vec![0i32; total];
+    let mut raw_vals = vec![0.0f64; total];
+    for &(i, j, v) in triplets {
+        let (iu, ju) = (i as usize, j as usize);
+        if lower_only && iu < ju {
+            continue;
+        }
+        let p = next[ju];
+        raw_rows[p] = iu as i32;
+        raw_vals[p] = v;
+        next[ju] += 1;
+    }
+
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    col_ptr.push(0i64);
+    let mut row_idx = Vec::with_capacity(total);
+    let mut vals = Vec::with_capacity(total);
+    let mut col_buf: Vec<(i32, f64)> = Vec::new();
+    for j in 0..n {
+        col_buf.clear();
+        col_buf.extend((col_counts[j]..col_counts[j + 1]).map(|p| (raw_rows[p], raw_vals[p])));
+        col_buf.sort_unstable_by_key(|e| e.0);
+        let mut k = 0;
+        while k < col_buf.len() {
+            let r = col_buf[k].0;
+            let mut sum = col_buf[k].1;
+            k += 1;
+            while k < col_buf.len() && col_buf[k].0 == r {
+                sum += col_buf[k].1;
+                k += 1;
+            }
+            row_idx.push(r);
+            vals.push(sum);
+        }
+        col_ptr.push(row_idx.len() as i64);
+    }
+    Ok((col_ptr, row_idx, vals))
+}
+
+/// Converts a square [`CsrMatrix<f64>`] into a validated 0-based CSC matrix plus the O(nnz)
+/// `csr_to_csc` value-scatter map (`usize::MAX` for skipped upper-triangle entries when
+/// `lower_only` is `true`).
+pub(crate) fn csr_to_csc_with_map(
+    csr: &CsrMatrix<f64>,
+    lower_only: bool,
+) -> Result<(Vec<i64>, Vec<i32>, Vec<f64>, Vec<usize>), String> {
+    if csr.nrows() != csr.ncols() {
+        return Err(format!(
+            "native sparse factor: matrix must be square ({}x{})",
+            csr.nrows(),
+            csr.ncols()
+        ));
+    }
+    let n = csr.nrows();
+    if n == 0 || n > i32::MAX as usize {
+        return Err(format!("native sparse factor: invalid dimension {n}"));
+    }
+    let rp = csr.row_ptr();
+    let ci = csr.col_idx();
+    let cv = csr.values();
+
+    let mut col_counts = vec![0usize; n + 1];
+    for i in 0..n {
+        for &j in &ci[rp[i]..rp[i + 1]] {
+            if lower_only && i < j {
+                continue;
+            }
+            col_counts[j + 1] += 1;
+        }
+    }
+    for j in 0..n {
+        col_counts[j + 1] += col_counts[j];
+    }
+    let nnz = col_counts[n];
+    if nnz == 0 {
+        return Err("native sparse factor: matrix has no stored entries".into());
+    }
+    let mut next = col_counts.clone();
+    let mut row_idx = vec![0i32; nnz];
+    let mut vals = vec![0.0f64; nnz];
+    let mut csr_to_csc = vec![usize::MAX; cv.len()];
+    // Iterating rows `i` in ascending order guarantees strictly ascending row indices per column.
+    for i in 0..n {
+        for k in rp[i]..rp[i + 1] {
+            let j = ci[k];
+            if lower_only && i < j {
+                continue;
+            }
+            let dst = next[j];
+            row_idx[dst] = i as i32;
+            vals[dst] = cv[k];
+            csr_to_csc[k] = dst;
+            next[j] += 1;
+        }
+    }
+    let col_ptr: Vec<i64> = col_counts.into_iter().map(|c| c as i64).collect();
+    Ok((col_ptr, row_idx, vals, csr_to_csc))
 }
 
 /// Dense matrix product `C = A * B`, dispatched to Apple Accelerate AMX/SME or Intel oneMKL
@@ -933,5 +1026,72 @@ mod tests {
             NativeSparseFactor::factor_from_csc(2, &[0, 1, 3], &[0, 0, 1], &[2.0, 0.5, 2.0], SparseKind::Ldlt)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn native_sparse_refactor_updates_solution_accurately() {
+        if compiled_backend() == CpuMatrixBackend::Faer {
+            return;
+        }
+        // 10x10 2D Poisson base sparsity pattern (100 unknowns >= SPARSE_AUTO_THRESHOLD)
+        let base: CsrMatrix<f64> = gallery::poisson_2d(10, 10);
+        let n = base.nrows();
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17 + 0.3).sin() + 0.8).collect();
+
+        // Test refactor across 3 modified numeric matrices sharing the same CSC pattern for
+        // Cholesky (SPD), LDLT (symmetric indefinite), and LU/QR (unsymmetric).
+        for &(kind, shifts, asym_scale) in &[
+            (SparseKind::Cholesky, [0.5_f64, 2.25, 7.5], 1.0_f64),
+            (SparseKind::Ldlt, [-3.65_f64, -1.85, 1.4], 1.0_f64),
+            (SparseKind::Lu, [1.0_f64, 3.5, 8.0], 0.35_f64),
+        ] {
+            let lower_only = matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt);
+            let build_csr = |shift: f64, scale: f64| -> CsrMatrix<f64> {
+                let mut trips = Vec::with_capacity(base.nnz());
+                for i in 0..n {
+                    let (cols, vals) = base.row(i);
+                    for (&j, &v) in cols.iter().zip(vals) {
+                        let nv = if i == j {
+                            scale * v + shift
+                        } else if i < j {
+                            scale * v * asym_scale
+                        } else {
+                            scale * v
+                        };
+                        trips.push((i, j, nv));
+                    }
+                }
+                CsrMatrix::from_triplets(n, n, &trips).unwrap()
+            };
+
+            let a0 = build_csr(shifts[0], 1.0);
+            let (col_ptr, row_idx, vals0, csr_to_csc) = csr_to_csc_with_map(&a0, lower_only).unwrap();
+            let mut factor =
+                NativeSparseFactor::factor_from_csc(n, &col_ptr, &row_idx, &vals0, kind).unwrap();
+            let b0 = a0.mul_vec(&x_true);
+            let x0 = factor.solve(&b0).unwrap();
+            let err0 = x0.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+            assert!(err0 < 1e-12, "{kind:?} initial factor error {err0:e}");
+
+            // Refactor across 3 distinct numeric matrices sharing the exact same CSC pattern
+            let mut vals_buf = vec![0.0; factor.nnz()];
+            for (step, (&sh, &sc)) in shifts.iter().zip(&[1.7_f64, 0.65, 3.1]).enumerate() {
+                let ak = build_csr(sh, sc);
+                for (k, &v) in ak.values().iter().enumerate() {
+                    let dst = csr_to_csc[k];
+                    if dst != usize::MAX {
+                        vals_buf[dst] = v;
+                    }
+                }
+                factor.refactor(&vals_buf).unwrap();
+                let bk = ak.mul_vec(&x_true);
+                let xk = factor.solve(&bk).unwrap();
+                let err = xk.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+                assert!(err < 1e-12, "{kind:?} refactor step {step} error {err:e}");
+            }
+
+            // Length mismatch must return Err cleanly
+            assert!(factor.refactor(&vals_buf[..vals_buf.len() - 1]).is_err());
+        }
     }
 }

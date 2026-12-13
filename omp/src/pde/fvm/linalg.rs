@@ -15,6 +15,90 @@
 //! The [`LinearSolver`] trait is the swap point for other solvers (direct `faer` LU in
 //! `fvm::direct`, or the shared `pde::krylov` Krylov + AMG solvers).
 
+use std::cell::RefCell;
+
+use rayon::prelude::*;
+
+/// Minimum cell count for Rayon-parallel LDU SpMV gather and cell-face indexing.
+const PAR_CELL_MIN: usize = 2048;
+
+/// Pre-built cell-to-incident-face gather index for race-free, bit-for-bit exact parallel LDU SpMV.
+///
+/// For each cell `i`, entries in `ptr[i]..ptr[i + 1]` appear in strictly increasing face-index order,
+/// matching the exact floating-point accumulation order of the serial face-scatter loop.
+pub struct CellFaceIndex {
+    n: usize,
+    l: Vec<usize>,
+    u: Vec<usize>,
+    ptr: Vec<usize>,
+    /// `(face_idx << 1) | is_lower` (`0` = owner / `upper[f]`, `1` = neighbour / `lower[f]`).
+    face_enc: Vec<u32>,
+    nbr: Vec<u32>,
+}
+
+impl CellFaceIndex {
+    pub fn build(n: usize, l: &[usize], u: &[usize]) -> Option<Self> {
+        let nf = l.len();
+        if nf != u.len() || nf >= (1usize << 31) || n >= (u32::MAX as usize) {
+            return None;
+        }
+        let mut deg = vec![0usize; n];
+        for f in 0..nf {
+            deg[l[f]] += 1;
+            deg[u[f]] += 1;
+        }
+        let mut ptr = vec![0usize; n + 1];
+        for i in 0..n {
+            ptr[i + 1] = ptr[i] + deg[i];
+        }
+        let nnz = ptr[n];
+        let mut face_enc = vec![0u32; nnz];
+        let mut nbr = vec![0u32; nnz];
+        let mut cur = ptr[..n].to_vec();
+        for f in 0..nf {
+            let p = l[f];
+            let q = u[f];
+            let pos_p = cur[p];
+            cur[p] = pos_p + 1;
+            face_enc[pos_p] = (f as u32) << 1;
+            nbr[pos_p] = q as u32;
+
+            let pos_q = cur[q];
+            cur[q] = pos_q + 1;
+            face_enc[pos_q] = ((f as u32) << 1) | 1;
+            nbr[pos_q] = p as u32;
+        }
+        Some(Self { n, l: l.to_vec(), u: u.to_vec(), ptr, face_enc, nbr })
+    }
+
+    #[inline]
+    pub fn matches(&self, n: usize, l: &[usize], u: &[usize]) -> bool {
+        self.n == n && self.l == l && self.u == u
+    }
+}
+
+thread_local! {
+    static CELL_FACE_CACHE: RefCell<Option<CellFaceIndex>> = const { RefCell::new(None) };
+    static KRYLOV_SCRATCH: RefCell<KrylovScratch> = RefCell::new(KrylovScratch::default());
+}
+
+fn with_cell_face_index<R>(n: usize, l: &[usize], u: &[usize], f: impl FnOnce(Option<&CellFaceIndex>) -> R) -> R {
+    if n < PAR_CELL_MIN || l.len() >= (1usize << 31) {
+        return f(None);
+    }
+    CELL_FACE_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let hit = guard.as_ref().is_some_and(|idx| idx.matches(n, l, u));
+            if !hit {
+                *guard = CellFaceIndex::build(n, l, u);
+            }
+            f(guard.as_ref())
+        } else {
+            f(None)
+        }
+    })
+}
+
 /// Square matrix on the face addressing of a mesh.
 #[derive(Clone, Debug)]
 pub struct LduMatrix {
@@ -31,12 +115,13 @@ impl LduMatrix {
         self.diag.len()
     }
     pub fn clear(&mut self) {
-        self.diag.iter_mut().for_each(|v| *v = 0.0);
-        self.upper.iter_mut().for_each(|v| *v = 0.0);
-        self.lower.iter_mut().for_each(|v| *v = 0.0);
+        self.diag.fill(0.0);
+        self.upper.fill(0.0);
+        self.lower.fill(0.0);
     }
-    /// y = A x
-    pub fn amul(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
+    /// Serial `y = A x` (exact face-order scatter).
+    #[inline]
+    fn amul_serial(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
         for i in 0..self.diag.len() {
             y[i] = self.diag[i] * x[i];
         }
@@ -45,21 +130,134 @@ impl LduMatrix {
             y[u[f]] += self.lower[f] * x[l[f]];
         }
     }
-    /// Σ_N A_PN x_N (off-diagonal product) per row
-    pub fn offdiag_mul(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
-        y.iter_mut().for_each(|v| *v = 0.0);
+    /// Parallel gather `y = A x` using a pre-built [`CellFaceIndex`], bit-for-bit identical to [`Self::amul_serial`].
+    pub fn amul_indexed(&self, idx: &CellFaceIndex, x: &[f64], y: &mut [f64]) {
+        let n = self.diag.len();
+        let diag = &self.diag;
+        let upper = &self.upper;
+        let lower = &self.lower;
+        let ptr = &idx.ptr;
+        let face_enc = &idx.face_enc;
+        let nbr = &idx.nbr;
+        let chunk = (n / (rayon::current_num_threads() * 4).max(1)).max(256);
+        y[..n].par_chunks_mut(chunk).enumerate().for_each(|(ci, yc)| {
+            let base = ci * chunk;
+            for (k, yi) in yc.iter_mut().enumerate() {
+                let i = base + k;
+                let mut acc = diag[i] * x[i];
+                for p in ptr[i]..ptr[i + 1] {
+                    let enc = face_enc[p];
+                    let f = (enc >> 1) as usize;
+                    let nb = nbr[p] as usize;
+                    let coeff = if (enc & 1) == 0 { upper[f] } else { lower[f] };
+                    acc += coeff * x[nb];
+                }
+                *yi = acc;
+            }
+        });
+    }
+    /// y = A x
+    pub fn amul(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
+        let n = self.diag.len();
+        if n < PAR_CELL_MIN {
+            self.amul_serial(l, u, x, y);
+            return;
+        }
+        with_cell_face_index(n, l, u, |idx| {
+            if let Some(idx) = idx {
+                self.amul_indexed(idx, x, y);
+            } else {
+                self.amul_serial(l, u, x, y);
+            }
+        });
+    }
+    /// Serial `Σ_N A_PN x_N` (off-diagonal product) per row.
+    #[inline]
+    fn offdiag_mul_serial(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
+        y.fill(0.0);
         for f in 0..self.upper.len() {
             y[l[f]] += self.upper[f] * x[u[f]];
             y[u[f]] += self.lower[f] * x[l[f]];
         }
     }
+    /// Parallel gather `Σ_N A_PN x_N` using a pre-built [`CellFaceIndex`].
+    pub fn offdiag_mul_indexed(&self, idx: &CellFaceIndex, x: &[f64], y: &mut [f64]) {
+        let n = self.diag.len();
+        let upper = &self.upper;
+        let lower = &self.lower;
+        let ptr = &idx.ptr;
+        let face_enc = &idx.face_enc;
+        let nbr = &idx.nbr;
+        let chunk = (n / (rayon::current_num_threads() * 4).max(1)).max(256);
+        y[..n].par_chunks_mut(chunk).enumerate().for_each(|(ci, yc)| {
+            let base = ci * chunk;
+            for (k, yi) in yc.iter_mut().enumerate() {
+                let i = base + k;
+                let mut acc = 0.0;
+                for p in ptr[i]..ptr[i + 1] {
+                    let enc = face_enc[p];
+                    let f = (enc >> 1) as usize;
+                    let nb = nbr[p] as usize;
+                    let coeff = if (enc & 1) == 0 { upper[f] } else { lower[f] };
+                    acc += coeff * x[nb];
+                }
+                *yi = acc;
+            }
+        });
+    }
+    /// Σ_N A_PN x_N (off-diagonal product) per row
+    pub fn offdiag_mul(&self, l: &[usize], u: &[usize], x: &[f64], y: &mut [f64]) {
+        let n = self.diag.len();
+        if n < PAR_CELL_MIN {
+            self.offdiag_mul_serial(l, u, x, y);
+            return;
+        }
+        with_cell_face_index(n, l, u, |idx| {
+            if let Some(idx) = idx {
+                self.offdiag_mul_indexed(idx, x, y);
+            } else {
+                self.offdiag_mul_serial(l, u, x, y);
+            }
+        });
+    }
+    /// `Σ_N A_PN` per row into a reusable buffer `s`.
+    pub fn offdiag_sum_into(&self, l: &[usize], u: &[usize], s: &mut Vec<f64>, idx: Option<&CellFaceIndex>) {
+        let n = self.diag.len();
+        s.resize(n, 0.0);
+        if let Some(idx) = idx {
+            let upper = &self.upper;
+            let lower = &self.lower;
+            let ptr = &idx.ptr;
+            let face_enc = &idx.face_enc;
+            let chunk = (n / (rayon::current_num_threads() * 4).max(1)).max(256);
+            s[..n].par_chunks_mut(chunk).enumerate().for_each(|(ci, sc)| {
+                let base = ci * chunk;
+                for (k, si) in sc.iter_mut().enumerate() {
+                    let i = base + k;
+                    let mut acc = 0.0;
+                    for p in ptr[i]..ptr[i + 1] {
+                        let enc = face_enc[p];
+                        let f = (enc >> 1) as usize;
+                        acc += if (enc & 1) == 0 { upper[f] } else { lower[f] };
+                    }
+                    *si = acc;
+                }
+            });
+        } else {
+            s.fill(0.0);
+            for f in 0..self.upper.len() {
+                s[l[f]] += self.upper[f];
+                s[u[f]] += self.lower[f];
+            }
+        }
+    }
     /// Σ_N A_PN per row
     pub fn offdiag_sum(&self, l: &[usize], u: &[usize]) -> Vec<f64> {
-        let mut s = vec![0.0; self.diag.len()];
-        for f in 0..self.upper.len() {
-            s[l[f]] += self.upper[f];
-            s[u[f]] += self.lower[f];
-        }
+        let mut s = Vec::new();
+        let n = self.diag.len();
+        with_cell_face_index(n, l, u, |idx| {
+            self.offdiag_sum_into(l, u, &mut s, idx);
+        });
         s
     }
     pub fn is_symmetric(&self) -> bool {
@@ -115,18 +313,23 @@ fn dotp(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Normalisation factor of the residual (Jasak 1996) for the current x: the sum of the L1 norms of A x − A x̄
-/// and b − A x̄ with x̄ the mean of x.
-pub fn norm_factor(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64], ax: &[f64]) -> f64 {
+/// Normalisation factor of the residual (Jasak 1996) using a reusable `rowsum` buffer.
+fn norm_factor_into(
+    a: &LduMatrix,
+    l: &[usize],
+    u: &[usize],
+    b: &[f64],
+    x: &[f64],
+    ax: &[f64],
+    rowsum: &mut Vec<f64>,
+    idx: Option<&CellFaceIndex>,
+) -> f64 {
     let n = x.len().max(1);
     let xm = x.iter().sum::<f64>() / n as f64;
-    let rowsum = {
-        let mut s = a.offdiag_sum(l, u);
-        for i in 0..s.len() {
-            s[i] += a.diag[i];
-        }
-        s
-    };
+    a.offdiag_sum_into(l, u, rowsum, idx);
+    for i in 0..rowsum.len() {
+        rowsum[i] += a.diag[i];
+    }
     let mut nf = 0.0;
     for i in 0..x.len() {
         let pa = rowsum[i] * xm;
@@ -135,25 +338,85 @@ pub fn norm_factor(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64]
     nf + 1e-20
 }
 
+/// Normalisation factor of the residual (Jasak 1996) for the current x: the sum of the L1 norms of A x − A x̄
+/// and b − A x̄ with x̄ the mean of x.
+pub fn norm_factor(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64], ax: &[f64]) -> f64 {
+    let mut rowsum = Vec::new();
+    with_cell_face_index(a.diag.len(), l, u, |idx| {
+        norm_factor_into(a, l, u, b, x, ax, &mut rowsum, idx)
+    })
+}
+
 /// Normalised residual of A x = b.
 pub fn residual(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64]) -> f64 {
-    let mut ax = vec![0.0; x.len()];
-    a.amul(l, u, x, &mut ax);
-    let nf = norm_factor(a, l, u, b, x, &ax);
-    let r: f64 = ax.iter().zip(b).map(|(y, bb)| (bb - y).abs()).sum();
-    r / nf
+    let n = x.len();
+    let compute = |sc: &mut KrylovScratch| {
+        sc.ax.resize(n, 0.0);
+        with_cell_face_index(a.diag.len(), l, u, |idx| {
+            if let Some(idx) = idx {
+                a.amul_indexed(idx, x, &mut sc.ax);
+            } else {
+                a.amul_serial(l, u, x, &mut sc.ax);
+            }
+            let nf = norm_factor_into(a, l, u, b, x, &sc.ax, &mut sc.rowsum, idx);
+            let r: f64 = sc.ax.iter().zip(b).map(|(y, bb)| (bb - y).abs()).sum();
+            r / nf
+        })
+    };
+    KRYLOV_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            compute(&mut guard)
+        } else {
+            let mut local = KrylovScratch::default();
+            compute(&mut local)
+        }
+    })
 }
 
 /// Parts (Σ|b − A x|, normalisation) of the normalised residual, with the normalisation floored
 /// by 1e-12 Σ|a_PP x_P| so that an exactly uniform field does not divide round-off by zero.
 /// Summing both parts over the components of a vector equation gives one residual for it.
 pub fn residual_parts(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64]) -> (f64, f64) {
-    let mut ax = vec![0.0; x.len()];
-    a.amul(l, u, x, &mut ax);
-    let nf = norm_factor(a, l, u, b, x, &ax);
-    let floor: f64 = 1e-12 * a.diag.iter().zip(x).map(|(d, v)| (d * v).abs()).sum::<f64>();
-    let r: f64 = ax.iter().zip(b).map(|(y, bb)| (bb - y).abs()).sum();
-    (r, nf.max(floor))
+    let n = x.len();
+    let compute = |sc: &mut KrylovScratch| {
+        sc.ax.resize(n, 0.0);
+        with_cell_face_index(a.diag.len(), l, u, |idx| {
+            if let Some(idx) = idx {
+                a.amul_indexed(idx, x, &mut sc.ax);
+            } else {
+                a.amul_serial(l, u, x, &mut sc.ax);
+            }
+            let nf = norm_factor_into(a, l, u, b, x, &sc.ax, &mut sc.rowsum, idx);
+            let floor: f64 = 1e-12 * a.diag.iter().zip(x).map(|(d, v)| (d * v).abs()).sum::<f64>();
+            let r: f64 = sc.ax.iter().zip(b).map(|(y, bb)| (bb - y).abs()).sum();
+            (r, nf.max(floor))
+        })
+    };
+    KRYLOV_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            compute(&mut guard)
+        } else {
+            let mut local = KrylovScratch::default();
+            compute(&mut local)
+        }
+    })
+}
+
+/// Reusable workspace vectors for [`Pcg`] and [`PBiCgStab`], eliminating per-solve heap allocations.
+#[derive(Clone, Debug, Default)]
+pub struct KrylovScratch {
+    pub ax: Vec<f64>,
+    pub rowsum: Vec<f64>,
+    pub r: Vec<f64>,
+    pub rd: Vec<f64>,
+    pub z: Vec<f64>,
+    pub p: Vec<f64>,
+    pub q: Vec<f64>,
+    pub r0: Vec<f64>,
+    pub v: Vec<f64>,
+    pub y: Vec<f64>,
+    pub s: Vec<f64>,
+    pub t: Vec<f64>,
 }
 
 /// Diagonal incomplete LU (DILU; equals DIC for symmetric matrices).
@@ -162,8 +425,9 @@ pub struct Dilu {
 }
 
 impl Dilu {
-    pub fn new(a: &LduMatrix, l: &[usize], u: &[usize]) -> Self {
-        let mut rd = a.diag.clone();
+    pub fn compute_into(rd: &mut Vec<f64>, a: &LduMatrix, l: &[usize], u: &[usize]) {
+        rd.resize(a.diag.len(), 0.0);
+        rd.copy_from_slice(&a.diag);
         for f in 0..a.upper.len() {
             let dl = rd[l[f]];
             if dl.abs() > 1e-300 {
@@ -173,19 +437,26 @@ impl Dilu {
         for v in rd.iter_mut() {
             *v = if v.abs() > 1e-300 { 1.0 / *v } else { 0.0 };
         }
-        Dilu { rd }
     }
-    pub fn apply(&self, a: &LduMatrix, l: &[usize], u: &[usize], r: &[f64], w: &mut [f64]) {
+    pub fn apply_rd(rd: &[f64], a: &LduMatrix, l: &[usize], u: &[usize], r: &[f64], w: &mut [f64]) {
         for i in 0..r.len() {
-            w[i] = self.rd[i] * r[i];
+            w[i] = rd[i] * r[i];
         }
         let nf = a.upper.len();
         for f in 0..nf {
-            w[u[f]] -= self.rd[u[f]] * a.lower[f] * w[l[f]];
+            w[u[f]] -= rd[u[f]] * a.lower[f] * w[l[f]];
         }
         for f in (0..nf).rev() {
-            w[l[f]] -= self.rd[l[f]] * a.upper[f] * w[u[f]];
+            w[l[f]] -= rd[l[f]] * a.upper[f] * w[u[f]];
         }
+    }
+    pub fn new(a: &LduMatrix, l: &[usize], u: &[usize]) -> Self {
+        let mut rd = Vec::new();
+        Self::compute_into(&mut rd, a, l, u);
+        Dilu { rd }
+    }
+    pub fn apply(&self, a: &LduMatrix, l: &[usize], u: &[usize], r: &[f64], w: &mut [f64]) {
+        Self::apply_rd(&self.rd, a, l, u, r, w);
     }
 }
 
@@ -193,52 +464,87 @@ impl Dilu {
 #[derive(Default)]
 pub struct Pcg;
 
+impl Pcg {
+    /// Solves `A x = b` reusing the workspace vectors in `sc`.
+    pub fn solve_with_scratch(
+        sc: &mut KrylovScratch,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
+        let n = x.len();
+        sc.ax.resize(n, 0.0);
+        sc.r.resize(n, 0.0);
+        with_cell_face_index(a.diag.len(), l, u, |idx| {
+            let amul = |vec_in: &[f64], vec_out: &mut [f64]| {
+                if let Some(idx) = idx {
+                    a.amul_indexed(idx, vec_in, vec_out);
+                } else {
+                    a.amul_serial(l, u, vec_in, vec_out);
+                }
+            };
+            amul(x, &mut sc.ax);
+            let nf = norm_factor_into(a, l, u, b, x, &sc.ax, &mut sc.rowsum, idx);
+            for i in 0..n {
+                sc.r[i] = b[i] - sc.ax[i];
+            }
+            let r0 = sum_abs(&sc.r) / nf;
+            let mut st = SolveStats { initial_residual: r0, final_residual: r0, iterations: 0, converged: false };
+            let target = ctrl.tol.max(ctrl.rel_tol * r0);
+            if r0 <= ctrl.tol {
+                st.converged = true;
+                return st;
+            }
+            Dilu::compute_into(&mut sc.rd, a, l, u);
+            sc.z.resize(n, 0.0);
+            sc.p.resize(n, 0.0);
+            sc.q.resize(n, 0.0);
+            Dilu::apply_rd(&sc.rd, a, l, u, &sc.r, &mut sc.z);
+            sc.p.copy_from_slice(&sc.z);
+            let mut rz = dotp(&sc.r, &sc.z);
+            for it in 1..=ctrl.max_iter {
+                amul(&sc.p, &mut sc.q);
+                let pq = dotp(&sc.p, &sc.q);
+                if pq.abs() < 1e-300 {
+                    break;
+                }
+                let alpha = rz / pq;
+                for i in 0..n {
+                    x[i] += alpha * sc.p[i];
+                    sc.r[i] -= alpha * sc.q[i];
+                }
+                st.iterations = it;
+                st.final_residual = sum_abs(&sc.r) / nf;
+                if st.final_residual <= target {
+                    st.converged = true;
+                    break;
+                }
+                Dilu::apply_rd(&sc.rd, a, l, u, &sc.r, &mut sc.z);
+                let rz_new = dotp(&sc.r, &sc.z);
+                let beta = rz_new / rz;
+                rz = rz_new;
+                for i in 0..n {
+                    sc.p[i] = sc.z[i] + beta * sc.p[i];
+                }
+            }
+            st
+        })
+    }
+}
+
 impl LinearSolver for Pcg {
     fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
-        let n = x.len();
-        let mut ax = vec![0.0; n];
-        a.amul(l, u, x, &mut ax);
-        let nf = norm_factor(a, l, u, b, x, &ax);
-        let mut r: Vec<f64> = b.iter().zip(&ax).map(|(bb, y)| bb - y).collect();
-        let r0 = sum_abs(&r) / nf;
-        let mut st = SolveStats { initial_residual: r0, final_residual: r0, iterations: 0, converged: false };
-        let target = ctrl.tol.max(ctrl.rel_tol * r0);
-        if r0 <= ctrl.tol {
-            st.converged = true;
-            return st;
-        }
-        let pre = Dilu::new(a, l, u);
-        let mut z = vec![0.0; n];
-        pre.apply(a, l, u, &r, &mut z);
-        let mut p = z.clone();
-        let mut rz = dotp(&r, &z);
-        let mut q = vec![0.0; n];
-        for it in 1..=ctrl.max_iter {
-            a.amul(l, u, &p, &mut q);
-            let pq = dotp(&p, &q);
-            if pq.abs() < 1e-300 {
-                break;
+        KRYLOV_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                Self::solve_with_scratch(&mut guard, a, l, u, b, x, ctrl)
+            } else {
+                let mut local = KrylovScratch::default();
+                Self::solve_with_scratch(&mut local, a, l, u, b, x, ctrl)
             }
-            let alpha = rz / pq;
-            for i in 0..n {
-                x[i] += alpha * p[i];
-                r[i] -= alpha * q[i];
-            }
-            st.iterations = it;
-            st.final_residual = sum_abs(&r) / nf;
-            if st.final_residual <= target {
-                st.converged = true;
-                break;
-            }
-            pre.apply(a, l, u, &r, &mut z);
-            let rz_new = dotp(&r, &z);
-            let beta = rz_new / rz;
-            rz = rz_new;
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-            }
-        }
-        st
+        })
     }
 }
 
@@ -246,76 +552,113 @@ impl LinearSolver for Pcg {
 #[derive(Default)]
 pub struct PBiCgStab;
 
+impl PBiCgStab {
+    /// Solves `A x = b` reusing the workspace vectors in `sc`.
+    pub fn solve_with_scratch(
+        sc: &mut KrylovScratch,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
+        let n = x.len();
+        sc.ax.resize(n, 0.0);
+        sc.r.resize(n, 0.0);
+        with_cell_face_index(a.diag.len(), l, u, |idx| {
+            let amul = |vec_in: &[f64], vec_out: &mut [f64]| {
+                if let Some(idx) = idx {
+                    a.amul_indexed(idx, vec_in, vec_out);
+                } else {
+                    a.amul_serial(l, u, vec_in, vec_out);
+                }
+            };
+            amul(x, &mut sc.ax);
+            let nf = norm_factor_into(a, l, u, b, x, &sc.ax, &mut sc.rowsum, idx);
+            for i in 0..n {
+                sc.r[i] = b[i] - sc.ax[i];
+            }
+            let r0n = sum_abs(&sc.r) / nf;
+            let mut st = SolveStats { initial_residual: r0n, final_residual: r0n, iterations: 0, converged: false };
+            let target = ctrl.tol.max(ctrl.rel_tol * r0n);
+            if r0n <= ctrl.tol {
+                st.converged = true;
+                return st;
+            }
+            Dilu::compute_into(&mut sc.rd, a, l, u);
+            sc.r0.resize(n, 0.0);
+            sc.r0.copy_from_slice(&sc.r);
+            let (mut rho, mut alpha, mut omega) = (1.0f64, 1.0f64, 1.0f64);
+            sc.v.resize(n, 0.0);
+            sc.v.fill(0.0);
+            sc.p.resize(n, 0.0);
+            sc.p.fill(0.0);
+            sc.y.resize(n, 0.0);
+            sc.s.resize(n, 0.0);
+            sc.z.resize(n, 0.0);
+            sc.t.resize(n, 0.0);
+            for it in 1..=ctrl.max_iter {
+                let rho_new = dotp(&sc.r0, &sc.r);
+                if rho_new.abs() < 1e-300 {
+                    break;
+                }
+                let beta = (rho_new / rho) * (alpha / omega);
+                rho = rho_new;
+                for i in 0..n {
+                    sc.p[i] = sc.r[i] + beta * (sc.p[i] - omega * sc.v[i]);
+                }
+                Dilu::apply_rd(&sc.rd, a, l, u, &sc.p, &mut sc.y);
+                amul(&sc.y, &mut sc.v);
+                let r0v = dotp(&sc.r0, &sc.v);
+                if r0v.abs() < 1e-300 {
+                    break;
+                }
+                alpha = rho / r0v;
+                for i in 0..n {
+                    sc.s[i] = sc.r[i] - alpha * sc.v[i];
+                }
+                st.iterations = it;
+                let sres = sum_abs(&sc.s) / nf;
+                if sres <= target {
+                    for i in 0..n {
+                        x[i] += alpha * sc.y[i];
+                    }
+                    st.final_residual = sres;
+                    st.converged = true;
+                    break;
+                }
+                Dilu::apply_rd(&sc.rd, a, l, u, &sc.s, &mut sc.z);
+                amul(&sc.z, &mut sc.t);
+                let tt = dotp(&sc.t, &sc.t);
+                omega = if tt > 1e-300 { dotp(&sc.t, &sc.s) / tt } else { 0.0 };
+                for i in 0..n {
+                    x[i] += alpha * sc.y[i] + omega * sc.z[i];
+                    sc.r[i] = sc.s[i] - omega * sc.t[i];
+                }
+                st.final_residual = sum_abs(&sc.r) / nf;
+                if st.final_residual <= target {
+                    st.converged = true;
+                    break;
+                }
+                if omega.abs() < 1e-300 {
+                    break;
+                }
+            }
+            st
+        })
+    }
+}
+
 impl LinearSolver for PBiCgStab {
     fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
-        let n = x.len();
-        let mut ax = vec![0.0; n];
-        a.amul(l, u, x, &mut ax);
-        let nf = norm_factor(a, l, u, b, x, &ax);
-        let mut r: Vec<f64> = b.iter().zip(&ax).map(|(bb, y)| bb - y).collect();
-        let r0n = sum_abs(&r) / nf;
-        let mut st = SolveStats { initial_residual: r0n, final_residual: r0n, iterations: 0, converged: false };
-        let target = ctrl.tol.max(ctrl.rel_tol * r0n);
-        if r0n <= ctrl.tol {
-            st.converged = true;
-            return st;
-        }
-        let pre = Dilu::new(a, l, u);
-        let r0 = r.clone();
-        let (mut rho, mut alpha, mut omega) = (1.0f64, 1.0f64, 1.0f64);
-        let mut v = vec![0.0; n];
-        let mut p = vec![0.0; n];
-        let mut y = vec![0.0; n];
-        let mut s = vec![0.0; n];
-        let mut z = vec![0.0; n];
-        let mut t = vec![0.0; n];
-        for it in 1..=ctrl.max_iter {
-            let rho_new = dotp(&r0, &r);
-            if rho_new.abs() < 1e-300 {
-                break;
+        KRYLOV_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                Self::solve_with_scratch(&mut guard, a, l, u, b, x, ctrl)
+            } else {
+                let mut local = KrylovScratch::default();
+                Self::solve_with_scratch(&mut local, a, l, u, b, x, ctrl)
             }
-            let beta = (rho_new / rho) * (alpha / omega);
-            rho = rho_new;
-            for i in 0..n {
-                p[i] = r[i] + beta * (p[i] - omega * v[i]);
-            }
-            pre.apply(a, l, u, &p, &mut y);
-            a.amul(l, u, &y, &mut v);
-            let r0v = dotp(&r0, &v);
-            if r0v.abs() < 1e-300 {
-                break;
-            }
-            alpha = rho / r0v;
-            for i in 0..n {
-                s[i] = r[i] - alpha * v[i];
-            }
-            st.iterations = it;
-            let sres = sum_abs(&s) / nf;
-            if sres <= target {
-                for i in 0..n {
-                    x[i] += alpha * y[i];
-                }
-                st.final_residual = sres;
-                st.converged = true;
-                break;
-            }
-            pre.apply(a, l, u, &s, &mut z);
-            a.amul(l, u, &z, &mut t);
-            let tt = dotp(&t, &t);
-            omega = if tt > 1e-300 { dotp(&t, &s) / tt } else { 0.0 };
-            for i in 0..n {
-                x[i] += alpha * y[i] + omega * z[i];
-                r[i] = s[i] - omega * t[i];
-            }
-            st.final_residual = sum_abs(&r) / nf;
-            if st.final_residual <= target {
-                st.converged = true;
-                break;
-            }
-            if omega.abs() < 1e-300 {
-                break;
-            }
-        }
-        st
+        })
     }
 }

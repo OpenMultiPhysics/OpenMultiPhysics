@@ -11,19 +11,102 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use faer::Mat;
+use faer::MatMut;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use rayon::prelude::*;
 
-use super::accel::{self, CpuMatrixBackend, NativeSparseFactor, SparseKind};
+use super::accel::{self, CpuMatrixBackend, NativeSparseFactor, SparseKind, csr_to_csc_with_map};
 
 /// Real sparse direct factorization backing [`CsrMatrix<f64>::direct_solve`] and AMG coarsest levels:
 /// native CPU matrix-engine (Apple Accelerate AMX/SME or Intel oneMKL Pardiso) or pure-Rust `faer`.
+///
+/// Retains the CSR-to-CSC value scatter map and symbolic factorization so [`Self::refactor_values`]
+/// can update numeric values in place without redoing symbolic ordering.
 pub enum RealDirectLu {
-    Faer(Lu<usize, f64>),
-    Native(NativeSparseFactor),
+    Faer {
+        factor: Lu<usize, f64>,
+        sym: SymbolicLu<usize>,
+        csc: SparseColMat<usize, f64>,
+        row_ptr: Vec<usize>,
+        col_idx: Vec<usize>,
+        csr_to_csc: Vec<usize>,
+    },
+    Native {
+        factor: NativeSparseFactor,
+        row_ptr: Vec<usize>,
+        col_idx: Vec<usize>,
+        csr_to_csc: Vec<usize>,
+        csc_vals: Vec<f64>,
+    },
+}
+
+impl RealDirectLu {
+    /// Updates numeric values from a square [`CsrMatrix<f64>`] and refactorizes in place, reusing
+    /// the cached symbolic factorization (`omp_pde_sparse_refactor` on native Accelerate/MKL or
+    /// `Lu::try_new_with_symbolic` on `faer`). Falls back to a full factorization if the sparsity
+    /// pattern changed or numeric refactorization fails.
+    pub fn refactor_values(&mut self, a: &CsrMatrix<f64>) -> Result<(), String> {
+        let same_pattern = match self {
+            RealDirectLu::Faer { row_ptr, col_idx, .. } => {
+                a.nrows() == a.ncols()
+                    && a.row_ptr() == row_ptr.as_slice()
+                    && a.col_idx() == col_idx.as_slice()
+            }
+            RealDirectLu::Native { row_ptr, col_idx, .. } => {
+                a.nrows() == a.ncols()
+                    && a.row_ptr() == row_ptr.as_slice()
+                    && a.col_idx() == col_idx.as_slice()
+            }
+        };
+        if same_pattern {
+            match self {
+                RealDirectLu::Native { factor, csr_to_csc, csc_vals, .. } => {
+                    for (k, &v) in a.values().iter().enumerate() {
+                        csc_vals[csr_to_csc[k]] = v;
+                    }
+                    if factor.refactor(csc_vals).is_ok() {
+                        return Ok(());
+                    }
+                }
+                RealDirectLu::Faer { factor, sym, csc, csr_to_csc, .. } => {
+                    let dst = csc.val_mut();
+                    for (k, &v) in a.values().iter().enumerate() {
+                        dst[csr_to_csc[k]] = v;
+                    }
+                    if let Ok(new_fac) = Lu::try_new_with_symbolic(sym.clone(), csc.as_ref()) {
+                        *factor = new_fac;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        *self = f64::direct_lu(a)?;
+        Ok(())
+    }
+}
+
+/// Builds a `faer` CSC matrix from a valid sorted [`CsrMatrix<f64>`] together with the CSR->CSC
+/// value scatter index map (so subsequent numeric updates run in O(nnz) with zero allocations).
+fn csr_to_faer_with_map(a: &CsrMatrix<f64>) -> (SparseColMat<usize, f64>, Vec<usize>) {
+    let csc = a.to_faer();
+    let symbolic = csc.symbolic();
+    let rp = a.row_ptr();
+    let ci = a.col_idx();
+    let mut csr_to_csc = vec![0usize; ci.len()];
+    for i in 0..a.nrows() {
+        for k in rp[i]..rp[i + 1] {
+            let j = ci[k];
+            let range = symbolic.col_range(j);
+            let rows = &symbolic.row_idx()[range.clone()];
+            let pos = rows
+                .binary_search(&i)
+                .expect("CSR entry present in faer CSC conversion");
+            csr_to_csc[k] = range.start + pos;
+        }
+    }
+    (csc, csr_to_csc)
 }
 
 /// Complex double precision scalar, identical to `faer::c64` (`num_complex::Complex<f64>`).
@@ -147,19 +230,40 @@ impl Scalar for f64 {
         backend: Option<CpuMatrixBackend>,
     ) -> Result<Self::DirectLu, String> {
         if accel::should_use_native_sparse_for(a.nrows(), backend)
-            && let Ok(nf) = NativeSparseFactor::factor_from_csr(a, SparseKind::Lu)
+            && let Ok((col_ptr, row_idx, csc_vals, csr_to_csc)) = csr_to_csc_with_map(a, false)
+            && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
+                a.nrows(),
+                &col_ptr,
+                &row_idx,
+                &csc_vals,
+                SparseKind::Lu,
+            )
         {
-            return Ok(RealDirectLu::Native(nf));
+            return Ok(RealDirectLu::Native {
+                factor,
+                row_ptr: a.row_ptr().to_vec(),
+                col_idx: a.col_idx().to_vec(),
+                csr_to_csc,
+                csc_vals,
+            });
         }
-        let m = a.to_faer();
-        let sym = SymbolicLu::try_new(m.symbolic()).map_err(|e| format!("symbolic sparse LU failed: {e:?}"))?;
-        let lu = Lu::try_new_with_symbolic(sym, m.as_ref()).map_err(|e| format!("numeric sparse LU failed: {e:?}"))?;
-        Ok(RealDirectLu::Faer(lu))
+        let (csc, csr_to_csc) = csr_to_faer_with_map(a);
+        let sym = SymbolicLu::try_new(csc.symbolic()).map_err(|e| format!("symbolic sparse LU failed: {e:?}"))?;
+        let factor = Lu::try_new_with_symbolic(sym.clone(), csc.as_ref())
+            .map_err(|e| format!("numeric sparse LU failed: {e:?}"))?;
+        Ok(RealDirectLu::Faer {
+            factor,
+            sym,
+            csc,
+            row_ptr: a.row_ptr().to_vec(),
+            col_idx: a.col_idx().to_vec(),
+            csr_to_csc,
+        })
     }
     fn direct_lu_label(lu: &Self::DirectLu) -> &'static str {
         match lu {
-            RealDirectLu::Faer(_) => "direct(faer lu)",
-            RealDirectLu::Native(nf) => match nf.backend() {
+            RealDirectLu::Faer { .. } => "direct(faer lu)",
+            RealDirectLu::Native { factor, .. } => match factor.backend() {
                 CpuMatrixBackend::Accelerate => "direct(accelerate)",
                 CpuMatrixBackend::Mkl => "direct(mkl)",
                 CpuMatrixBackend::Faer => "direct(faer lu)",
@@ -167,18 +271,17 @@ impl Scalar for f64 {
         }
     }
     fn direct_lu_solve(lu: &Self::DirectLu, b: &mut [f64]) {
+        let n = b.len();
+        if n == 0 {
+            return;
+        }
         match lu {
-            RealDirectLu::Faer(f) => {
-                let n = b.len();
-                let rhs = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
-                let x = Solve::solve(f, &rhs);
-                for (i, bi) in b.iter_mut().enumerate() {
-                    *bi = x[(i, 0)];
-                }
+            RealDirectLu::Faer { factor, .. } => {
+                factor.solve_in_place(MatMut::from_column_major_slice_mut(b, n, 1));
             }
-            RealDirectLu::Native(nf) => {
+            RealDirectLu::Native { factor, .. } => {
                 let rhs = b.to_vec();
-                if nf.solve_into(&rhs, b).is_err() {
+                if factor.solve_into(&rhs, b).is_err() {
                     b.fill(f64::NAN);
                 }
             }
@@ -237,11 +340,10 @@ impl Scalar for C64 {
     }
     fn direct_lu_solve(lu: &Self::DirectLu, b: &mut [C64]) {
         let n = b.len();
-        let rhs = Mat::<C64>::from_fn(n, 1, |i, _| b[i]);
-        let x = Solve::solve(lu, &rhs);
-        for (i, bi) in b.iter_mut().enumerate() {
-            *bi = x[(i, 0)];
+        if n == 0 {
+            return;
         }
+        lu.solve_in_place(MatMut::from_column_major_slice_mut(b, n, 1));
     }
 }
 

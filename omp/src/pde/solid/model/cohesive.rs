@@ -74,8 +74,8 @@ pub(super) fn def() -> CompDef {
         description: "Delamination of a double cantilever beam (mode I) or an end-notched flexure specimen (mode II) with bilinear mixed-mode \
                       cohesive elements between orthotropic arms. Displacement control with optional viscous regularization, or dissipation-based \
                       arc-length control that follows snap-back. Load-displacement curve against LEFM beam theory and the energy balance. \
-                      Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'part' to the laminate FE part (with supports/loads) and 'thermal' to thermal BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }

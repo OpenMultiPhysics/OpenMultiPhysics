@@ -66,8 +66,8 @@ pub(super) fn def() -> CompDef {
         description: "Plane stress / strain elasticity with Q4 / Q8 elements. Plate with a central hole in tension (Static) with an optional \
                       submodel of the hole region driven by the global displacements; or one sector of a ring with cyclic symmetry (Modal), \
                       solving each harmonic index (nodal diameter) on the sector. Checks against Heywood's K_t and thin-ring theory. \
-                      Runs on its own (no connections).",
-        interfaces: vec![],
+                      Wire 'part' to an FE part (with supports/loads) and 'thermal' to thermal BCs on the model map (also runs standalone).",
+        interfaces: super::part_interfaces(),
         params,
     }
 }

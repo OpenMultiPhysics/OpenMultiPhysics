@@ -29,12 +29,17 @@
 //!   per time step, with the time-step correction of Choi (1999, Numer. Heat Transfer B 36) that makes the Rhie–Chow flux
 //!   independent of the time step.
 
+use rayon::prelude::*;
+
 use super::linalg::{residual_parts, LduMatrix, LinearSolver, PBiCgStab, Pcg, SolveStats, SolverControl};
 use super::mesh::{add, dot, norm, scale, sub, Mesh, V3};
 use super::ops::{self, Bc, ConvScheme, GradScheme, TimeScheme, Transport};
 use super::sst;
 use super::radiation_do::{DoResult, DoSolver, Quadrature, RadBc, Spectral};
 use super::turb::{self, Hybrid, Transition, TurbOptions};
+
+/// Minimum cell/face count to parallelize cell/face update loops in `solver.rs`.
+const PAR_CELL_MIN: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turbulence {
@@ -367,6 +372,58 @@ fn rad_bcs(mesh: &Mesh, bc: &[PatchBc], t: &[f64], emissivity: &[f64]) -> Vec<Ra
         .collect()
 }
 
+/// Reusable scratch buffers for the pressure correction step.
+struct PressureScratch {
+    a_p: LduMatrix,
+    rhs_p: Vec<f64>,
+    rau: Vec<f64>,
+    ra: Vec<f64>,
+    hbya: [Vec<f64>; 3],
+    tmp: Vec<f64>,
+    ra_f: Vec<f64>,
+    phi_h: Vec<f64>,
+    nonorth: Vec<f64>,
+    p_prev: Vec<f64>,
+    div: Vec<f64>,
+}
+
+/// Reusable matrix and RHS scratch buffers retained across SIMPLE / PISO / PIMPLE outer iterations.
+struct SolverScratch {
+    a_mom: LduMatrix,
+    b_mom: Vec<Vec<f64>>,
+    rhs_tmp: Vec<f64>,
+    gamma: Vec<f64>,
+    a_s: LduMatrix,
+    b_s: Vec<Vec<f64>>,
+    p: PressureScratch,
+}
+
+impl SolverScratch {
+    fn new(nc: usize, ni: usize, n_faces: usize, dim: usize) -> Self {
+        Self {
+            a_mom: LduMatrix::zeros(nc, ni),
+            b_mom: vec![vec![0.0; nc]; dim],
+            rhs_tmp: vec![0.0; nc],
+            gamma: vec![0.0; n_faces],
+            a_s: LduMatrix::zeros(nc, ni),
+            b_s: vec![vec![0.0; nc]],
+            p: PressureScratch {
+                a_p: LduMatrix::zeros(nc, ni),
+                rhs_p: vec![0.0; nc],
+                rau: vec![0.0; nc],
+                ra: vec![0.0; nc],
+                hbya: [vec![0.0; nc], vec![0.0; nc], vec![0.0; nc]],
+                tmp: vec![0.0; nc],
+                ra_f: vec![0.0; n_faces],
+                phi_h: vec![0.0; n_faces],
+                nonorth: vec![0.0; n_faces],
+                p_prev: vec![0.0; nc],
+                div: vec![0.0; nc],
+            },
+        }
+    }
+}
+
 /// The flow solver: mesh, settings, boundary conditions and fields.
 pub struct FlowSolver {
     pub mesh: Mesh,
@@ -387,6 +444,7 @@ pub struct FlowSolver {
     pub last_p_stats: SolveStats,
     /// discrete-ordinates radiation coupled to the energy equation (None: no radiation)
     pub radiation: Option<Radiation>,
+    scratch: SolverScratch,
 }
 
 fn is_wall(bc: &PatchBc) -> bool {
@@ -459,6 +517,7 @@ impl FlowSolver {
             gbc: vec![Bc::Gradient(0.0); nb],
             rbc: [0, 1, 2, 3, 4, 5].map(|_| vec![Bc::Gradient(0.0); nb]),
         };
+        let scratch = SolverScratch::new(nc, ni, mesh.n_faces(), mesh.dim);
         let mut s = FlowSolver {
             mesh,
             set,
@@ -474,6 +533,7 @@ impl FlowSolver {
             a_solver: Box::new(PBiCgStab),
             last_p_stats: SolveStats::default(),
             radiation: None,
+            scratch,
         };
         // initial fluxes: interpolated initial velocity, boundary fluxes from the BCs
         update_bcs(&s.mesh, &s.set, &s.bc, &s.f, &mut s.aux);
@@ -502,37 +562,51 @@ impl FlowSolver {
     /// One SIMPLE / SIMPLEC iteration of the steady equations; `final_pass` solves the pressure
     /// equation to `p_final_ctrl`.
     pub fn steady_iteration(&mut self, final_pass: bool) -> Residuals {
-        let FlowSolver { mesh, set, bc, f, aux, p_solver, a_solver, .. } = &mut *self;
+        let FlowSolver { mesh, set, bc, f, aux, p_solver, a_solver, scratch, .. } = &mut *self;
         let mut res = Residuals::default();
         update_bcs(mesh, set, bc, f, aux);
         let gu = velocity_gradients(mesh, set, f, aux);
         if set.turbulent() {
             wall_functions(mesh, set, bc, f, aux);
         }
-        let (mut a, mut b) = momentum_system(mesh, set, f, aux, &gu, None);
+        momentum_system(mesh, set, f, aux, &gu, None, scratch);
         {
             let fields: Vec<&[f64]> = (0..mesh.dim).map(|c| f.u[c].as_slice()).collect();
-            ops::relax(mesh, set.alpha_u, &fields, &mut a, &mut b);
+            ops::relax(mesh, set.alpha_u, &fields, &mut scratch.a_mom, &mut scratch.b_mom);
         }
-        res.u = momentum_predictor(mesh, set, f, aux, &a, &b, a_solver.as_mut());
+        res.u = momentum_predictor(mesh, set, f, aux, &scratch.a_mom, &scratch.b_mom, &mut scratch.rhs_tmp, a_solver.as_mut());
         let simplec = set.algorithm == Algorithm::Simplec;
         let alpha_p = if simplec { 1.0 } else { set.alpha_p };
         let ctrl = if final_pass { set.p_final_ctrl } else { set.p_ctrl };
-        let (pr, cont, st) = pressure_correction(mesh, set, bc, f, aux, &a, &b, None, simplec, alpha_p, &ctrl, p_solver.as_mut());
+        let (pr, cont, st) = pressure_correction(
+            mesh,
+            set,
+            bc,
+            f,
+            aux,
+            &scratch.a_mom,
+            &scratch.b_mom,
+            &mut scratch.p,
+            None,
+            simplec,
+            alpha_p,
+            &ctrl,
+            p_solver.as_mut(),
+        );
         res.p = pr;
         res.continuity = cont;
         self.last_p_stats = st;
         let rad_ok = self.update_radiation();
-        let FlowSolver { mesh, set, bc, f, aux, a_solver, .. } = &mut *self;
+        let FlowSolver { mesh, set, bc, f, aux, a_solver, scratch, .. } = &mut *self;
         update_bcs(mesh, set, bc, f, aux);
         if set.turbulent() {
             let gu = velocity_gradients(mesh, set, f, aux);
-            let (rk, rw) = solve_turbulence(mesh, set, bc, f, aux, &gu, None, a_solver.as_mut());
+            let (rk, rw) = solve_turbulence(mesh, set, bc, f, aux, &gu, None, a_solver.as_mut(), scratch);
             res.k = rk;
             res.omega = rw;
         }
         if set.energy {
-            res.t = if rad_ok { solve_energy(mesh, set, f, aux, None, a_solver.as_mut()) } else { f64::NAN };
+            res.t = if rad_ok { solve_energy(mesh, set, f, aux, None, a_solver.as_mut(), scratch) } else { f64::NAN };
         }
         self.iter += 1;
         self.last = res;
@@ -577,9 +651,9 @@ impl FlowSolver {
         let mut it = 0;
         while it < max_iter {
             let rad_ok = self.update_radiation();
-            let FlowSolver { mesh, set, bc, f, aux, a_solver, .. } = &mut *self;
+            let FlowSolver { mesh, set, bc, f, aux, a_solver, scratch, .. } = &mut *self;
             update_bcs(mesh, set, bc, f, aux);
-            let r = if rad_ok { solve_energy(mesh, set, f, aux, None, a_solver.as_mut()) } else { f64::NAN };
+            let r = if rad_ok { solve_energy(mesh, set, f, aux, None, a_solver.as_mut(), scratch) } else { f64::NAN };
             it += 1;
             self.last.t = r;
             if !r.is_finite() {
@@ -672,19 +746,19 @@ impl FlowSolver {
         let mut pst = SolveStats::default();
         for outer in 0..n_outer {
             let last_outer = outer + 1 == n_outer;
-            let FlowSolver { mesh, set, bc, f, aux, p_solver, a_solver, old, old2, .. } = &mut *self;
+            let FlowSolver { mesh, set, bc, f, aux, p_solver, a_solver, old, old2, scratch, .. } = &mut *self;
             let ddt = Some(Ddt { dt, scheme: set.time_scheme, old: old.as_ref().unwrap(), old2: old2.as_ref() });
             update_bcs(mesh, set, bc, f, aux);
             let gu = velocity_gradients(mesh, set, f, aux);
             if set.turbulent() {
                 wall_functions(mesh, set, bc, f, aux);
             }
-            let (mut a, mut b) = momentum_system(mesh, set, f, aux, &gu, ddt.as_ref());
+            momentum_system(mesh, set, f, aux, &gu, ddt.as_ref(), scratch);
             if !last_outer {
                 let fields: Vec<&[f64]> = (0..mesh.dim).map(|c| f.u[c].as_slice()).collect();
-                ops::relax(mesh, set.alpha_u, &fields, &mut a, &mut b);
+                ops::relax(mesh, set.alpha_u, &fields, &mut scratch.a_mom, &mut scratch.b_mom);
             }
-            let ru = momentum_predictor(mesh, set, f, aux, &a, &b, a_solver.as_mut());
+            let ru = momentum_predictor(mesh, set, f, aux, &scratch.a_mom, &scratch.b_mom, &mut scratch.rhs_tmp, a_solver.as_mut());
             if outer == 0 {
                 res.u = ru;
             }
@@ -694,7 +768,21 @@ impl FlowSolver {
             let n_max = set.max_corr.max(n_min);
             for corr in 0..n_max {
                 let ctrl = if last_outer && corr + 1 >= n_min { set.p_final_ctrl } else { set.p_ctrl };
-                let (pr, cont, st) = pressure_correction(mesh, set, bc, f, aux, &a, &b, ddt.as_ref(), false, 1.0, &ctrl, p_solver.as_mut());
+                let (pr, cont, st) = pressure_correction(
+                    mesh,
+                    set,
+                    bc,
+                    f,
+                    aux,
+                    &scratch.a_mom,
+                    &scratch.b_mom,
+                    &mut scratch.p,
+                    ddt.as_ref(),
+                    false,
+                    1.0,
+                    &ctrl,
+                    p_solver.as_mut(),
+                );
                 if outer == 0 && corr == 0 {
                     res.p = pr;
                 }
@@ -704,19 +792,19 @@ impl FlowSolver {
                     break;
                 }
             }
-            let FlowSolver { mesh, set, bc, f, aux, a_solver, old, old2, .. } = &mut *self;
+            let FlowSolver { mesh, set, bc, f, aux, a_solver, old, old2, scratch, .. } = &mut *self;
             let ddt = Some(Ddt { dt, scheme: set.time_scheme, old: old.as_ref().unwrap(), old2: old2.as_ref() });
             update_bcs(mesh, set, bc, f, aux);
             if set.turbulent() {
                 let gu = velocity_gradients(mesh, set, f, aux);
-                let (rk, rw) = solve_turbulence(mesh, set, bc, f, aux, &gu, ddt.as_ref(), a_solver.as_mut());
+                let (rk, rw) = solve_turbulence(mesh, set, bc, f, aux, &gu, ddt.as_ref(), a_solver.as_mut(), scratch);
                 if outer == 0 {
                     res.k = rk;
                     res.omega = rw;
                 }
             }
             if set.energy {
-                let rt = solve_energy(mesh, set, f, aux, ddt.as_ref(), a_solver.as_mut());
+                let rt = solve_energy(mesh, set, f, aux, ddt.as_ref(), a_solver.as_mut(), scratch);
                 if outer == 0 {
                     res.t = rt;
                 }
@@ -1037,53 +1125,93 @@ fn velocity_gradients(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux) -> [Ve
     [g(0), g(1), g(2)]
 }
 
-/// Effective momentum diffusivity ν + ν_t on every face [m²/s].
-fn momentum_gamma(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux) -> Vec<f64> {
+/// Effective momentum diffusivity ν + ν_t on every face [m²/s] into a reusable buffer.
+fn momentum_gamma_into(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, g: &mut [f64]) {
     let nu = set.nu();
     let ni = mesh.n_internal;
-    let mut g = vec![nu; mesh.n_faces()];
     if set.turbulent() {
-        for fi in 0..ni {
-            let w = mesh.weight[fi];
-            g[fi] = nu + w * f.nut[mesh.owner[fi]] + (1.0 - w) * f.nut[mesh.neighbour[fi]];
+        if ni >= PAR_CELL_MIN {
+            let chunk = (ni / (rayon::current_num_threads() * 4).max(1)).max(256);
+            g[..ni].par_chunks_mut(chunk).enumerate().for_each(|(ci, gc)| {
+                let base = ci * chunk;
+                for (k, gv) in gc.iter_mut().enumerate() {
+                    let fi = base + k;
+                    let w = mesh.weight[fi];
+                    *gv = nu + w * f.nut[mesh.owner[fi]] + (1.0 - w) * f.nut[mesh.neighbour[fi]];
+                }
+            });
+        } else {
+            for fi in 0..ni {
+                let w = mesh.weight[fi];
+                g[fi] = nu + w * f.nut[mesh.owner[fi]] + (1.0 - w) * f.nut[mesh.neighbour[fi]];
+            }
         }
         for i in 0..mesh.n_boundary() {
             let fi = ni + i;
             g[fi] = if aux.wall_faces_of[mesh.owner[fi]].contains(&fi) { nu + f.nut_wall[i] } else { nu + f.nut[mesh.owner[fi]] };
         }
+    } else {
+        g.fill(nu);
     }
-    g
 }
 
-fn momentum_system(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>) -> (LduMatrix, Vec<Vec<f64>>) {
+fn momentum_system(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, scratch: &mut SolverScratch) {
     let dim = mesh.dim;
     let nc = mesh.n_cells();
     let ni = mesh.n_internal;
-    let gamma = momentum_gamma(mesh, set, f, aux);
-    let mut a = LduMatrix::zeros(nc, ni);
-    let mut b = vec![vec![0.0; nc]; dim];
+    momentum_gamma_into(mesh, set, f, aux, &mut scratch.gamma);
+    scratch.a_mom.clear();
+    for bc in &mut scratch.b_mom {
+        bc.fill(0.0);
+    }
+    let a = &mut scratch.a_mom;
+    let b = &mut scratch.b_mom;
+    let gamma = &scratch.gamma;
     {
         let fields: Vec<&[f64]> = (0..dim).map(|c| f.u[c].as_slice()).collect();
         let grads: Vec<&[V3]> = (0..dim).map(|c| gu[c].as_slice()).collect();
         let bcs: Vec<&[Bc]> = (0..dim).map(|c| aux.ubc[c].as_slice()).collect();
-        let t = Transport { flux: Some(&f.phi), gamma: Some(&gamma), scheme: set.scheme, bounded: ddt.is_none(), nonorth: true };
-        ops::assemble_transport(mesh, &t, &fields, &grads, &bcs, &mut a, &mut b);
+        let t = Transport { flux: Some(&f.phi), gamma: Some(gamma), scheme: set.scheme, bounded: ddt.is_none(), nonorth: true };
+        ops::assemble_transport(mesh, &t, &fields, &grads, &bcs, a, b);
         if let Some(d) = ddt {
             let old: Vec<&[f64]> = (0..dim).map(|c| d.old.u[c].as_slice()).collect();
             let o2: Option<Vec<&[f64]>> = d.old2.map(|o| (0..dim).map(|c| o.u[c].as_slice()).collect());
-            ops::add_ddt(mesh, d.dt, d.scheme, &old, o2.as_deref(), &mut a, &mut b);
+            ops::add_ddt(mesh, d.dt, d.scheme, &old, o2.as_deref(), a, b);
         }
     }
     // body force and buoyancy
-    for i in 0..nc {
-        let v = mesh.cell_volume[i];
-        for c in 0..dim {
-            b[c][i] += set.body_force[c] * v;
-        }
-        if let (true, Some(bq)) = (set.energy, set.boussinesq) {
-            let fb = -bq.beta * (f.t[i] - bq.t_ref);
+    let bq = if set.energy { set.boussinesq } else { None };
+    let has_bf = set.body_force[0] != 0.0 || set.body_force[1] != 0.0 || set.body_force[2] != 0.0 || bq.is_some();
+    if has_bf {
+        if nc >= PAR_CELL_MIN {
+            let chunk = (nc / (rayon::current_num_threads() * 4).max(1)).max(256);
             for c in 0..dim {
-                b[c][i] += fb * bq.g[c] * v;
+                let bf_c = set.body_force[c];
+                b[c].par_chunks_mut(chunk).enumerate().for_each(|(ci, bc)| {
+                    let base = ci * chunk;
+                    for (k, bi) in bc.iter_mut().enumerate() {
+                        let i = base + k;
+                        let v = mesh.cell_volume[i];
+                        *bi += bf_c * v;
+                        if let Some(bq) = bq {
+                            let fb = -bq.beta * (f.t[i] - bq.t_ref);
+                            *bi += fb * bq.g[c] * v;
+                        }
+                    }
+                });
+            }
+        } else {
+            for i in 0..nc {
+                let v = mesh.cell_volume[i];
+                for c in 0..dim {
+                    b[c][i] += set.body_force[c] * v;
+                }
+                if let Some(bq) = bq {
+                    let fb = -bq.beta * (f.t[i] - bq.t_ref);
+                    for c in 0..dim {
+                        b[c][i] += fb * bq.g[c] * v;
+                    }
+                }
             }
         }
     }
@@ -1111,39 +1239,55 @@ fn momentum_system(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec
     }
     // Reynolds-stress model: −∇·R replaces the eddy-viscosity stress (kept implicitly for stability)
     if set.turbulence == Turbulence::ReynoldsStress {
-        turb::rsm_momentum(mesh, f, aux, &aux.sym_face, gu, &mut b);
+        turb::rsm_momentum(mesh, f, aux, &aux.sym_face, gu, b);
     }
     // GEKO corner secondary flow (QCR2000, Spalart 2000): explicit ∇·τ^NL stress divergence
     if set.turbulence == Turbulence::Geko && set.turb.geko.c_corner > 0.0 {
-        turb::geko_qcr_momentum(mesh, f, aux, &aux.sym_face, gu, set.turb.geko.c_corner, &mut b);
+        turb::geko_qcr_momentum(mesh, f, aux, &aux.sym_face, gu, set.turb.geko.c_corner, b);
     }
-    (a, b)
 }
 
 /// Dispatches to the turbulence model: the baseline SST keeps its own solver (unchanged results), the
 /// other models and the SST options (transition, DDES shielding) go to [`turb`].
 #[allow(clippy::too_many_arguments)]
-fn solve_turbulence(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, solver: &mut dyn LinearSolver) -> (f64, f64) {
+fn solve_turbulence(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, solver: &mut dyn LinearSolver, scratch: &mut SolverScratch) -> (f64, f64) {
     match set.turbulence {
         Turbulence::Laminar => (0.0, 0.0),
-        Turbulence::KOmegaSst if set.turb.transition == Transition::None && (set.turb.hybrid == Hybrid::Rans || ddt.is_none()) => solve_sst(mesh, set, bc, f, aux, gu, ddt, solver),
+        Turbulence::KOmegaSst if set.turb.transition == Transition::None && (set.turb.hybrid == Hybrid::Rans || ddt.is_none()) => solve_sst(mesh, set, bc, f, aux, gu, ddt, solver, scratch),
         Turbulence::ReynoldsStress => turb::solve_rsm(mesh, set, f, aux, gu, ddt, solver),
         _ => turb::solve_two_eq(mesh, set, f, aux, gu, ddt, solver),
     }
 }
 
-fn momentum_predictor(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, a: &LduMatrix, b: &[Vec<f64>], solver: &mut dyn LinearSolver) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn momentum_predictor(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, a: &LduMatrix, b: &[Vec<f64>], rhs: &mut [f64], solver: &mut dyn LinearSolver) -> f64 {
     let (_, gp) = ops::grad_and_bvals(mesh, &f.p, &aux.pbc, set.grad_p);
+    let nc = mesh.n_cells();
     let ni = mesh.n_internal;
     let l = &mesh.owner[..ni];
     let u = &mesh.neighbour[..];
     let (mut num, mut den) = (0.0, 1e-300);
     for c in 0..mesh.dim {
-        let rhs: Vec<f64> = (0..mesh.n_cells()).map(|i| b[c][i] - gp[i][c] * mesh.cell_volume[i]).collect();
-        let (r, n) = residual_parts(a, l, u, &rhs, &f.u[c]);
+        if nc >= PAR_CELL_MIN {
+            let bc = &b[c];
+            let vol = &mesh.cell_volume;
+            let chunk = (nc / (rayon::current_num_threads() * 4).max(1)).max(256);
+            rhs.par_chunks_mut(chunk).enumerate().for_each(|(ci, rc)| {
+                let base = ci * chunk;
+                for (k, r) in rc.iter_mut().enumerate() {
+                    let i = base + k;
+                    *r = bc[i] - gp[i][c] * vol[i];
+                }
+            });
+        } else {
+            for i in 0..nc {
+                rhs[i] = b[c][i] - gp[i][c] * mesh.cell_volume[i];
+            }
+        }
+        let (r, n) = residual_parts(a, l, u, rhs, &f.u[c]);
         num += r;
         den += n;
-        solver.solve(a, l, u, &rhs, &mut f.u[c], &set.u_ctrl);
+        solver.solve(a, l, u, rhs, &mut f.u[c], &set.u_ctrl);
     }
     num / den
 }
@@ -1158,6 +1302,7 @@ fn pressure_correction(
     aux: &Aux,
     a: &LduMatrix,
     b: &[Vec<f64>],
+    ps: &mut PressureScratch,
     ddt: Option<&Ddt>,
     simplec: bool,
     alpha_p: f64,
@@ -1170,54 +1315,138 @@ fn pressure_correction(
     let nb = mesh.n_boundary();
     let l = &mesh.owner[..ni];
     let uaddr = &mesh.neighbour[..];
-    let rau: Vec<f64> = (0..nc).map(|i| mesh.cell_volume[i] / a.diag[i]).collect();
-    let mut ra = rau.clone();
+    let chunk = (nc / (rayon::current_num_threads() * 4).max(1)).max(256);
+
+    if nc >= PAR_CELL_MIN {
+        let vol = &mesh.cell_volume;
+        let diag = &a.diag;
+        ps.rau.par_chunks_mut(chunk).enumerate().for_each(|(ci, rc)| {
+            let base = ci * chunk;
+            for (k, v) in rc.iter_mut().enumerate() {
+                let i = base + k;
+                *v = vol[i] / diag[i];
+            }
+        });
+    } else {
+        for i in 0..nc {
+            ps.rau[i] = mesh.cell_volume[i] / a.diag[i];
+        }
+    }
+    ps.ra.copy_from_slice(&ps.rau);
     let (_, gp0) = ops::grad_and_bvals(mesh, &f.p, &aux.pbc, set.grad_p);
     if simplec {
         let offs = a.offdiag_sum(l, uaddr);
-        for i in 0..nc {
-            let den = a.diag[i] + offs[i];
-            if den > 0.05 * a.diag[i] {
-                ra[i] = mesh.cell_volume[i] / den;
+        if nc >= PAR_CELL_MIN {
+            let vol = &mesh.cell_volume;
+            let diag = &a.diag;
+            ps.ra.par_chunks_mut(chunk).enumerate().for_each(|(ci, rc)| {
+                let base = ci * chunk;
+                for (k, v) in rc.iter_mut().enumerate() {
+                    let i = base + k;
+                    let den = diag[i] + offs[i];
+                    if den > 0.05 * diag[i] {
+                        *v = vol[i] / den;
+                    }
+                }
+            });
+        } else {
+            for i in 0..nc {
+                let den = a.diag[i] + offs[i];
+                if den > 0.05 * a.diag[i] {
+                    ps.ra[i] = mesh.cell_volume[i] / den;
+                }
             }
         }
     }
     // HbyA
-    let mut hbya = [vec![0.0; nc], vec![0.0; nc], vec![0.0; nc]];
-    let mut tmp = vec![0.0; nc];
+    for c in 0..3 {
+        if c >= dim {
+            ps.hbya[c].fill(0.0);
+        }
+    }
     for c in 0..dim {
-        a.offdiag_mul(l, uaddr, &f.u[c], &mut tmp);
-        for i in 0..nc {
-            hbya[c][i] = (b[c][i] - tmp[i]) / a.diag[i];
-            if simplec {
-                hbya[c][i] += (ra[i] - rau[i]) * gp0[i][c];
+        a.offdiag_mul(l, uaddr, &f.u[c], &mut ps.tmp);
+        if nc >= PAR_CELL_MIN {
+            let bc = &b[c];
+            let tmp = &ps.tmp;
+            let diag = &a.diag;
+            let ra = &ps.ra;
+            let rau = &ps.rau;
+            ps.hbya[c].par_chunks_mut(chunk).enumerate().for_each(|(ci, hc)| {
+                let base = ci * chunk;
+                for (k, h) in hc.iter_mut().enumerate() {
+                    let i = base + k;
+                    let mut val = (bc[i] - tmp[i]) / diag[i];
+                    if simplec {
+                        val += (ra[i] - rau[i]) * gp0[i][c];
+                    }
+                    *h = val;
+                }
+            });
+        } else {
+            for i in 0..nc {
+                ps.hbya[c][i] = (b[c][i] - ps.tmp[i]) / a.diag[i];
+                if simplec {
+                    ps.hbya[c][i] += (ps.ra[i] - ps.rau[i]) * gp0[i][c];
+                }
             }
         }
     }
     // face reciprocal coefficients
-    let mut ra_f = vec![0.0; mesh.n_faces()];
-    for fi in 0..ni {
-        let w = mesh.weight[fi];
-        ra_f[fi] = w * ra[mesh.owner[fi]] + (1.0 - w) * ra[mesh.neighbour[fi]];
+    let fchunk = (ni / (rayon::current_num_threads() * 4).max(1)).max(256);
+    if ni >= PAR_CELL_MIN {
+        let ra = &ps.ra;
+        ps.ra_f[..ni].par_chunks_mut(fchunk).enumerate().for_each(|(ci, rc)| {
+            let base = ci * fchunk;
+            for (k, rv) in rc.iter_mut().enumerate() {
+                let fi = base + k;
+                let w = mesh.weight[fi];
+                *rv = w * ra[mesh.owner[fi]] + (1.0 - w) * ra[mesh.neighbour[fi]];
+            }
+        });
+    } else {
+        for fi in 0..ni {
+            let w = mesh.weight[fi];
+            ps.ra_f[fi] = w * ps.ra[mesh.owner[fi]] + (1.0 - w) * ps.ra[mesh.neighbour[fi]];
+        }
     }
     for i in 0..nb {
-        ra_f[ni + i] = ra[mesh.owner[ni + i]];
+        ps.ra_f[ni + i] = ps.ra[mesh.owner[ni + i]];
     }
     // phiHbyA (skewness-corrected interpolation of HbyA on skewed meshes)
-    let mut phi_h = vec![0.0; mesh.n_faces()];
     // HbyA takes the velocity values on fixed-velocity patches so that the boundary flux is the prescribed one (Jasak 1996)
-    let hgrad: Vec<Vec<V3>> = if mesh.skewed { (0..dim).map(|c| ops::grad_and_bvals(mesh, &hbya[c], &aux.ubc[c], set.grad).1).collect() } else { Vec::new() };
-    for fi in 0..ni {
-        let p = mesh.owner[fi];
-        let n = mesh.neighbour[fi];
-        let w = mesh.weight[fi];
-        let mut hf = [0, 1, 2].map(|c| w * hbya[c][p] + (1.0 - w) * hbya[c][n]);
-        if mesh.skewed {
-            for c in 0..dim {
-                hf[c] += dot(add(scale(hgrad[c][p], w), scale(hgrad[c][n], 1.0 - w)), mesh.skew[fi]);
+    let hgrad: Vec<Vec<V3>> = if mesh.skewed { (0..dim).map(|c| ops::grad_and_bvals(mesh, &ps.hbya[c], &aux.ubc[c], set.grad).1).collect() } else { Vec::new() };
+    if ni >= PAR_CELL_MIN {
+        let hbya = &ps.hbya;
+        ps.phi_h[..ni].par_chunks_mut(fchunk).enumerate().for_each(|(ci, pc)| {
+            let base = ci * fchunk;
+            for (k, ph) in pc.iter_mut().enumerate() {
+                let fi = base + k;
+                let p = mesh.owner[fi];
+                let n = mesh.neighbour[fi];
+                let w = mesh.weight[fi];
+                let mut hf = [0, 1, 2].map(|c| w * hbya[c][p] + (1.0 - w) * hbya[c][n]);
+                if mesh.skewed {
+                    for c in 0..dim {
+                        hf[c] += dot(add(scale(hgrad[c][p], w), scale(hgrad[c][n], 1.0 - w)), mesh.skew[fi]);
+                    }
+                }
+                *ph = dot(hf, mesh.sf[fi]);
             }
+        });
+    } else {
+        for fi in 0..ni {
+            let p = mesh.owner[fi];
+            let n = mesh.neighbour[fi];
+            let w = mesh.weight[fi];
+            let mut hf = [0, 1, 2].map(|c| w * ps.hbya[c][p] + (1.0 - w) * ps.hbya[c][n]);
+            if mesh.skewed {
+                for c in 0..dim {
+                    hf[c] += dot(add(scale(hgrad[c][p], w), scale(hgrad[c][n], 1.0 - w)), mesh.skew[fi]);
+                }
+            }
+            ps.phi_h[fi] = dot(hf, mesh.sf[fi]);
         }
-        phi_h[fi] = dot(hf, mesh.sf[fi]);
     }
     if let Some(d) = ddt {
         // time-step correction of Choi (1999): (rA)_f /Δt · (F^old − u^old_f · S)
@@ -1233,107 +1462,164 @@ fn pressure_correction(
                 (TimeScheme::Bdf2, Some(o2)) => 2.0 * corr(d.old, fi) - 0.5 * corr(o2, fi),
                 _ => corr(d.old, fi),
             };
-            phi_h[fi] += ra_f[fi] / d.dt * c;
+            ps.phi_h[fi] += ps.ra_f[fi] / d.dt * c;
         }
     }
-    set_boundary_fluxes(mesh, bc, aux, &mut phi_h);
+    set_boundary_fluxes(mesh, bc, aux, &mut ps.phi_h);
     for (pi, patch) in mesh.patches.iter().enumerate() {
         if let PatchBc::Outlet { .. } = bc[pi] {
             for fi in patch.faces() {
                 let p = mesh.owner[fi];
-                phi_h[fi] = dot([hbya[0][p], hbya[1][p], hbya[2][p]], mesh.sf[fi]);
+                ps.phi_h[fi] = dot([ps.hbya[0][p], ps.hbya[1][p], ps.hbya[2][p]], mesh.sf[fi]);
             }
         }
     }
     // pressure equation with non-orthogonal correctors
-    let p_prev = f.p.clone();
+    ps.p_prev.copy_from_slice(&f.p);
     let mut first_res = 0.0;
     let mut stats = SolveStats::default();
     let n_loops = set.n_nonorth + 1;
+    // Matrix coefficients of the pressure Laplacian are invariant across non-orthogonal corrector loops.
+    ps.a_p.clear();
+    for fi in 0..ni {
+        let p = mesh.owner[fi];
+        let n = mesh.neighbour[fi];
+        let g = ps.ra_f[fi] * mesh.dcoef[fi];
+        ps.a_p.diag[p] += g;
+        ps.a_p.diag[n] += g;
+        ps.a_p.upper[fi] -= g;
+        ps.a_p.lower[fi] -= g;
+    }
+    for i in 0..nb {
+        let fi = ni + i;
+        let p = mesh.owner[fi];
+        if let Bc::Value(_) = aux.pbc[i] {
+            ps.a_p.diag[p] += ps.ra_f[fi] * mesh.dcoef[fi];
+        }
+    }
+    let ref_diag = if !aux.has_outlet {
+        let d = ps.a_p.diag[0];
+        ps.a_p.diag[0] += d;
+        d
+    } else {
+        0.0
+    };
     for lp in 0..n_loops {
         let (_, gp) = ops::grad_and_bvals(mesh, &f.p, &aux.pbc, set.grad);
-        let mut m = LduMatrix::zeros(nc, ni);
-        let mut rhs = vec![0.0; nc];
-        let mut nonorth = vec![0.0; mesh.n_faces()];
+        ps.rhs_p.fill(0.0);
+        ps.nonorth.fill(0.0);
         for fi in 0..ni {
             let p = mesh.owner[fi];
             let n = mesh.neighbour[fi];
-            let g = ra_f[fi] * mesh.dcoef[fi];
-            m.diag[p] += g;
-            m.diag[n] += g;
-            m.upper[fi] -= g;
-            m.lower[fi] -= g;
             let w = mesh.weight[fi];
             let gf = add(scale(gp[p], w), scale(gp[n], 1.0 - w));
-            let q = ra_f[fi] * dot(gf, mesh.tvec[fi]);
-            nonorth[fi] = q;
-            rhs[p] += q - phi_h[fi];
-            rhs[n] += -q + phi_h[fi];
+            let q = ps.ra_f[fi] * dot(gf, mesh.tvec[fi]);
+            ps.nonorth[fi] = q;
+            ps.rhs_p[p] += q - ps.phi_h[fi];
+            ps.rhs_p[n] += -q + ps.phi_h[fi];
         }
         for i in 0..nb {
             let fi = ni + i;
             let p = mesh.owner[fi];
-            rhs[p] -= phi_h[fi];
+            ps.rhs_p[p] -= ps.phi_h[fi];
             if let Bc::Value(pb) = aux.pbc[i] {
-                let g = ra_f[fi] * mesh.dcoef[fi];
-                m.diag[p] += g;
-                let q = ra_f[fi] * dot(gp[p], mesh.tvec[fi]);
-                nonorth[fi] = q;
-                rhs[p] += g * pb + q;
+                let g = ps.ra_f[fi] * mesh.dcoef[fi];
+                let q = ps.ra_f[fi] * dot(gp[p], mesh.tvec[fi]);
+                ps.nonorth[fi] = q;
+                ps.rhs_p[p] += g * pb + q;
             }
         }
         if !aux.has_outlet {
             // reference pressure in cell 0 (p̂ = initial value there)
-            let d = m.diag[0];
-            rhs[0] += d * p_prev[0];
-            m.diag[0] += d;
+            ps.rhs_p[0] += ref_diag * ps.p_prev[0];
         }
         if lp == 0 {
             // continuity residual: mass imbalance of the predicted fluxes over the total flux
-            let (r, _) = residual_parts(&m, l, uaddr, &rhs, &f.p);
-            let tot: f64 = phi_h.iter().map(|v| v.abs()).sum::<f64>() + 1e-300;
+            let (r, _) = residual_parts(&ps.a_p, l, uaddr, &ps.rhs_p, &f.p);
+            let tot: f64 = ps.phi_h.iter().map(|v| v.abs()).sum::<f64>() + 1e-300;
             first_res = r / tot;
         }
-        let st = solver.solve(&m, l, uaddr, &rhs, &mut f.p, ctrl);
+        let st = solver.solve(&ps.a_p, l, uaddr, &ps.rhs_p, &mut f.p, ctrl);
         stats = st;
         if lp + 1 == n_loops {
             // conservative fluxes from the same discrete operator
-            for fi in 0..ni {
-                let p = mesh.owner[fi];
-                let n = mesh.neighbour[fi];
-                f.phi[fi] = phi_h[fi] - (ra_f[fi] * mesh.dcoef[fi] * (f.p[n] - f.p[p]) + nonorth[fi]);
+            if ni >= PAR_CELL_MIN {
+                let phi_h = &ps.phi_h;
+                let ra_f = &ps.ra_f;
+                let nonorth = &ps.nonorth;
+                let pf = &f.p;
+                f.phi[..ni].par_chunks_mut(fchunk).enumerate().for_each(|(ci, phic)| {
+                    let base = ci * fchunk;
+                    for (k, out) in phic.iter_mut().enumerate() {
+                        let fi = base + k;
+                        let p = mesh.owner[fi];
+                        let n = mesh.neighbour[fi];
+                        *out = phi_h[fi] - (ra_f[fi] * mesh.dcoef[fi] * (pf[n] - pf[p]) + nonorth[fi]);
+                    }
+                });
+            } else {
+                for fi in 0..ni {
+                    let p = mesh.owner[fi];
+                    let n = mesh.neighbour[fi];
+                    f.phi[fi] = ps.phi_h[fi] - (ps.ra_f[fi] * mesh.dcoef[fi] * (f.p[n] - f.p[p]) + ps.nonorth[fi]);
+                }
             }
             for i in 0..nb {
                 let fi = ni + i;
                 let p = mesh.owner[fi];
                 f.phi[fi] = match aux.pbc[i] {
-                    Bc::Value(pb) => phi_h[fi] - (ra_f[fi] * mesh.dcoef[fi] * (pb - f.p[p]) + nonorth[fi]),
-                    Bc::Gradient(_) => phi_h[fi],
+                    Bc::Value(pb) => ps.phi_h[fi] - (ps.ra_f[fi] * mesh.dcoef[fi] * (pb - f.p[p]) + ps.nonorth[fi]),
+                    Bc::Gradient(_) => ps.phi_h[fi],
                 };
             }
         }
     }
     // continuity error
-    let mut div = vec![0.0; nc];
+    ps.div.fill(0.0);
     let mut thr = 0.0;
     for fi in 0..mesh.n_faces() {
-        div[mesh.owner[fi]] += f.phi[fi];
+        ps.div[mesh.owner[fi]] += f.phi[fi];
         if fi < ni {
-            div[mesh.neighbour[fi]] -= f.phi[fi];
+            ps.div[mesh.neighbour[fi]] -= f.phi[fi];
         }
         thr += f.phi[fi].abs();
     }
-    let cont = div.iter().map(|d| d.abs()).sum::<f64>() / thr.max(1e-300);
+    let cont = ps.div.iter().map(|d| d.abs()).sum::<f64>() / thr.max(1e-300);
     // explicit pressure relaxation and momentum corrector
     if alpha_p < 1.0 {
-        for i in 0..nc {
-            f.p[i] = p_prev[i] + alpha_p * (f.p[i] - p_prev[i]);
+        if nc >= PAR_CELL_MIN {
+            let p_prev = &ps.p_prev;
+            f.p.par_chunks_mut(chunk).enumerate().for_each(|(ci, pc)| {
+                let base = ci * chunk;
+                for (k, pv) in pc.iter_mut().enumerate() {
+                    let i = base + k;
+                    *pv = p_prev[i] + alpha_p * (*pv - p_prev[i]);
+                }
+            });
+        } else {
+            for i in 0..nc {
+                f.p[i] = ps.p_prev[i] + alpha_p * (f.p[i] - ps.p_prev[i]);
+            }
         }
     }
     let (_, gp) = ops::grad_and_bvals(mesh, &f.p, &aux.pbc, set.grad_p);
-    for c in 0..dim {
-        for i in 0..nc {
-            f.u[c][i] = hbya[c][i] - ra[i] * gp[i][c];
+    if nc >= PAR_CELL_MIN {
+        let ra = &ps.ra;
+        let hbya = &ps.hbya;
+        for c in 0..dim {
+            f.u[c].par_chunks_mut(chunk).enumerate().for_each(|(ci, uc)| {
+                let base = ci * chunk;
+                for (k, uv) in uc.iter_mut().enumerate() {
+                    let i = base + k;
+                    *uv = hbya[c][i] - ra[i] * gp[i][c];
+                }
+            });
+        }
+    } else {
+        for c in 0..dim {
+            for i in 0..nc {
+                f.u[c][i] = ps.hbya[c][i] - ps.ra[i] * gp[i][c];
+            }
         }
     }
     (first_res, cont, stats)
@@ -1359,7 +1645,7 @@ fn wall_functions(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, a
 
 /// k-ω SST: solves ω then k, updates ν_t. Returns the initial residuals (k, ω).
 #[allow(clippy::too_many_arguments)]
-fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, solver: &mut dyn LinearSolver) -> (f64, f64) {
+fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, solver: &mut dyn LinearSolver, scratch: &mut SolverScratch) -> (f64, f64) {
     let nc = mesh.n_cells();
     let ni = mesh.n_internal;
     let nu = set.nu();
@@ -1429,8 +1715,8 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
     let _ = bc;
     let steady = ddt.is_none();
     // ---- ω equation
-    let mut gam = vec![nu; mesh.n_faces()];
-    let sig_face = |sig: &dyn Fn(usize) -> f64, gam: &mut Vec<f64>| {
+    let gam = &mut scratch.gamma;
+    let sig_face = |sig: &dyn Fn(usize) -> f64, gam: &mut [f64]| {
         for fi in 0..ni {
             let p = mesh.owner[fi];
             let n = mesh.neighbour[fi];
@@ -1442,15 +1728,17 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
             gam[ni + i] = nu + sig(p) * f.nut[p];
         }
     };
-    sig_face(&|c: usize| sst::blend(f1[c], sst::ALPHA_W1, sst::ALPHA_W2), &mut gam);
-    let mut a = LduMatrix::zeros(nc, ni);
-    let mut b = vec![vec![0.0; nc]];
+    sig_face(&|c: usize| sst::blend(f1[c], sst::ALPHA_W1, sst::ALPHA_W2), gam);
+    let a = &mut scratch.a_s;
+    let b = &mut scratch.b_s;
+    a.clear();
+    b[0].fill(0.0);
     {
-        let t = Transport { flux: Some(&f.phi), gamma: Some(&gam), scheme: set.turb_scheme, bounded: steady, nonorth: true };
-        ops::assemble_transport(mesh, &t, &[&f.omega], &[&gw], &[&aux.wbc], &mut a, &mut b);
+        let t = Transport { flux: Some(&f.phi), gamma: Some(gam), scheme: set.turb_scheme, bounded: steady, nonorth: true };
+        ops::assemble_transport(mesh, &t, &[&f.omega], &[&gw], &[&aux.wbc], a, b);
         if let Some(d) = ddt {
             let o2: Option<Vec<&[f64]>> = d.old2.map(|o| vec![o.omega.as_slice()]);
-            ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.omega], o2.as_deref(), &mut a, &mut b);
+            ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.omega], o2.as_deref(), a, b);
         }
     }
     for i in 0..nc {
@@ -1471,11 +1759,11 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
         }
     }
     if steady {
-        ops::relax(mesh, set.alpha_turb, &[&f.omega], &mut a, &mut b);
+        ops::relax(mesh, set.alpha_turb, &[&f.omega], a, b);
     }
-    ops::fix_cells(mesh, &w_fix, &mut a, &mut b[0]);
-    let (rn, rd) = residual_parts(&a, l, uaddr, &b[0], &f.omega);
-    solver.solve(&a, l, uaddr, &b[0], &mut f.omega, &set.s_ctrl);
+    ops::fix_cells(mesh, &w_fix, a, &mut b[0]);
+    let (rn, rd) = residual_parts(a, l, uaddr, &b[0], &f.omega);
+    solver.solve(a, l, uaddr, &b[0], &mut f.omega, &set.s_ctrl);
     let res_w = rn / rd;
     for v in f.omega.iter_mut() {
         if !(v.is_finite()) || *v < 1e-10 {
@@ -1483,15 +1771,15 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
         }
     }
     // ---- k equation
-    sig_face(&|c: usize| sst::blend(f1[c], sst::ALPHA_K1, sst::ALPHA_K2), &mut gam);
-    let mut a = LduMatrix::zeros(nc, ni);
-    let mut b = vec![vec![0.0; nc]];
+    sig_face(&|c: usize| sst::blend(f1[c], sst::ALPHA_K1, sst::ALPHA_K2), gam);
+    a.clear();
+    b[0].fill(0.0);
     {
-        let t = Transport { flux: Some(&f.phi), gamma: Some(&gam), scheme: set.turb_scheme, bounded: steady, nonorth: true };
-        ops::assemble_transport(mesh, &t, &[&f.k], &[&gk], &[&aux.kbc], &mut a, &mut b);
+        let t = Transport { flux: Some(&f.phi), gamma: Some(gam), scheme: set.turb_scheme, bounded: steady, nonorth: true };
+        ops::assemble_transport(mesh, &t, &[&f.k], &[&gk], &[&aux.kbc], a, b);
         if let Some(d) = ddt {
             let o2: Option<Vec<&[f64]>> = d.old2.map(|o| vec![o.k.as_slice()]);
-            ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.k], o2.as_deref(), &mut a, &mut b);
+            ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.k], o2.as_deref(), a, b);
         }
     }
     for i in 0..nc {
@@ -1501,10 +1789,10 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
         a.diag[i] += sst::BETA_STAR * f.omega[i] * v;
     }
     if steady {
-        ops::relax(mesh, set.alpha_turb, &[&f.k], &mut a, &mut b);
+        ops::relax(mesh, set.alpha_turb, &[&f.k], a, b);
     }
-    let (rn, rd) = residual_parts(&a, l, uaddr, &b[0], &f.k);
-    solver.solve(&a, l, uaddr, &b[0], &mut f.k, &set.s_ctrl);
+    let (rn, rd) = residual_parts(a, l, uaddr, &b[0], &f.k);
+    solver.solve(a, l, uaddr, &b[0], &mut f.k, &set.s_ctrl);
     let res_k = rn / rd;
     for v in f.k.iter_mut() {
         if !(v.is_finite()) || *v < 1e-14 {
@@ -1522,13 +1810,14 @@ fn solve_sst(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &mut Fields, aux: &
 }
 
 /// Energy equation (temperature). Returns the initial residual.
-fn solve_energy(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, ddt: Option<&Ddt>, solver: &mut dyn LinearSolver) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn solve_energy(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, ddt: Option<&Ddt>, solver: &mut dyn LinearSolver, scratch: &mut SolverScratch) -> f64 {
     let nc = mesh.n_cells();
     let ni = mesh.n_internal;
     let nu = set.nu();
     let a_mol = nu / set.pr();
     let turb = set.turbulent();
-    let mut gam = vec![a_mol; mesh.n_faces()];
+    let gam = &mut scratch.gamma;
     if turb {
         for fi in 0..ni {
             let w = mesh.weight[fi];
@@ -1539,12 +1828,16 @@ fn solve_energy(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, ddt: Opt
             let p = mesh.owner[fi];
             gam[fi] = if aux.wall_faces_of[p].contains(&fi) { a_mol + f.nut_wall[i] / set.prt } else { a_mol + f.nut[p] / set.prt };
         }
+    } else {
+        gam.fill(a_mol);
     }
     let (_, gt) = ops::grad_and_bvals(mesh, &f.t, &aux.tbc, set.grad);
-    let mut a = LduMatrix::zeros(nc, ni);
-    let mut b = vec![vec![0.0; nc]];
-    let t = Transport { flux: Some(&f.phi), gamma: Some(&gam), scheme: set.scheme, bounded: ddt.is_none(), nonorth: true };
-    ops::assemble_transport(mesh, &t, &[&f.t], &[&gt], &[&aux.tbc], &mut a, &mut b);
+    let a = &mut scratch.a_s;
+    let b = &mut scratch.b_s;
+    a.clear();
+    b[0].fill(0.0);
+    let t = Transport { flux: Some(&f.phi), gamma: Some(gam), scheme: set.scheme, bounded: ddt.is_none(), nonorth: true };
+    ops::assemble_transport(mesh, &t, &[&f.t], &[&gt], &[&aux.tbc], a, b);
     // volumetric heat source S/(ρ c_p): S = s + dsdt (T − T*), implicit part sp = min(dsdt, 0)
     if let Some(hs) = &set.heat_source
         && hs.s.len() == nc
@@ -1560,11 +1853,11 @@ fn solve_energy(mesh: &Mesh, set: &Settings, f: &mut Fields, aux: &Aux, ddt: Opt
     }
     if let Some(d) = ddt {
         let o2: Option<Vec<&[f64]>> = d.old2.map(|o| vec![o.t.as_slice()]);
-        ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.t], o2.as_deref(), &mut a, &mut b);
+        ops::add_ddt(mesh, d.dt, d.scheme, &[&d.old.t], o2.as_deref(), a, b);
     } else {
-        ops::relax(mesh, set.alpha_t, &[&f.t], &mut a, &mut b);
+        ops::relax(mesh, set.alpha_t, &[&f.t], a, b);
     }
-    let (rn, rd) = residual_parts(&a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &f.t);
-    solver.solve(&a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut f.t, &set.s_ctrl);
+    let (rn, rd) = residual_parts(a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &f.t);
+    solver.solve(a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut f.t, &set.s_ctrl);
     rn / rd
 }

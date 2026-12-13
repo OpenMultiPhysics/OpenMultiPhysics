@@ -19,6 +19,7 @@
 pub mod featherstone;
 pub mod ik;
 pub mod import_robot;
+pub mod localize;
 pub mod osc;
 pub mod trajopt;
 

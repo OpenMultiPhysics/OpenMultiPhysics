@@ -16,21 +16,26 @@
 //!   `lat = lat0 + y/R`, `lon = lon0 + x/(R cos(lat))` (radians converted to degrees), `alt = alt0 + z`.
 //!   The local offsets `east`, `north`, `up` [m] are recovered from the reading. Noise: Gaussian position error of
 //!   standard deviation `noise` [m] per axis.
-//! * **Camera / lidar / radar** (ray tracing backend needed, `omp_sensor_available() == 2`): summary channels of the
-//!   last frame (colour: mean RGB and luminance range; depth: mean, min, max depth and valid fraction; lidar: returns and
-//!   range / intensity statistics; radar: detections, range statistics, mean relative speed and mean amplitude). When
-//!   `store_raw` is enabled on a camera or lidar (off by default to keep results compact), each captured RGBA8/depth
-//!   frame or XYZI point cloud is also retained in [`SensorRawCapture`] for `CaseResult::sensor_raw`, `pyomp` and export.
-//!   Cameras, lidars and radars see the rigid bodies (their box, sphere, cylinder, ellipsoid, hull or mesh shape); FE
-//!   parts, particle clouds and point masses are not part of the rendered scene.
+//! * **Camera / lidar / radar** (ray tracing backend needed, `omp_sensor_available() == 2`, except
+//!   `sens_camera` with `render_fe_thermal = true` which also provides a portable pure-Rust software
+//!   renderer): summary channels of the last frame (colour: mean RGB and luminance range; depth:
+//!   mean, min, max depth and valid fraction; lidar: returns and range / intensity statistics; radar:
+//!   detections, range statistics, mean relative speed and mean amplitude). When `store_raw` is
+//!   enabled on a camera or lidar (off by default to keep results compact), each captured RGBA8/depth
+//!   frame or XYZI point cloud is also retained in [`SensorRawCapture`] for `CaseResult::sensor_raw`,
+//!   `pyomp` and export. By default Chrono::Sensor renders rigid bodies; enabling `render_fe_thermal`
+//!   on `sens_camera` composites active FE/thermal meshes (colored over `[t_min_k, t_max_k]` via
+//!   [`crate::colormap`]) directly into the camera RGBA and depth buffers.
 //! * **Contact force sensor** (`sensor_contact`, works without `Chrono::Sensor`): per-body or per-body-pair contact
 //!   wrench (`fn`, `ft`, `fx`, `fy`, `fz` [N], `tx`, `ty`, `tz` [N·m] about the body CoM, and `n_contacts` [-]) read
 //!   directly from Chrono's `ChContactContainer`.
 
 pub mod contact;
 pub mod link;
+pub mod vision;
 
 pub use contact::CONTACT;
+pub use vision::CTL_VISION_MEASURE;
 
 use crate::library::{Cat, CompDef, Dim, Domain, ParamDef, Side, boolean, choice, int, interface, num, vec3};
 use crate::model::{Project, StudyKind};
@@ -246,8 +251,8 @@ pub fn defs() -> Vec<CompDef> {
             CAMERA,
             "Camera",
             "◉",
-            "Chrono::Sensor ChCameraSensor / ChDepthCamera (ray tracing)",
-            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. Enable 'Store raw frames' (store_raw) to also retain the full RGBA8 or float depth buffers in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The camera sees the rigid bodies (their shapes); FE parts, particle clouds and point masses are not rendered.",
+            "Chrono::Sensor ChCameraSensor / ChDepthCamera + pure-Rust FE/thermal software overlay",
+            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. Enable 'Store raw frames' (store_raw) to also retain the full RGBA8 or float depth buffers in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Enable 'Render FE / thermal overlay' (render_fe_thermal) to composite active finite-element meshes and nodal temperatures (mapped over [t_min_k, t_max_k]) onto the camera frames via a pure-Rust depth-buffered software rasterizer, which also acts as a portable software renderer when no Chrono::Sensor ray-tracing backend is available.",
             {
                 let mut p = vec![
                     num("rate", "Frame rate", "Sampling", "Hz", 10.0),
@@ -257,6 +262,9 @@ pub fn defs() -> Vec<CompDef> {
                     num("fov", "Horizontal field of view", "Camera", "deg", 60.0),
                     vec3("light", "Light position", "Scene", "m", [0.0, 0.0, 20.0]).help("Position of a white point light that lights the scene."),
                     boolean("store_raw", "Store raw frames", "Output", false).help("Retain every captured RGBA8 or float depth image buffer in CaseResult::sensor_raw (off by default so results stay small and fast)."),
+                    boolean("render_fe_thermal", "Render FE / thermal overlay", "FE / Thermal", false).help("Composite active finite-element surface meshes and nodal temperatures (or weld-bead geometry) onto camera frames using a pure-Rust depth-buffered software rasterizer; also enables portable software rendering without a ray-tracing backend."),
+                    num("t_min_k", "Thermal colormap min", "FE / Thermal", "K", 300.0).when("render_fe_thermal", &["true"]).help("Lower temperature bound [K] mapped to the cool end of the thermal colormap."),
+                    num("t_max_k", "Thermal colormap max", "FE / Thermal", "K", 1800.0).when("render_fe_thermal", &["true"]).help("Upper temperature bound [K] mapped to the hot end of the thermal colormap."),
                 ];
                 p.extend(mount_params(true));
                 p
@@ -303,6 +311,7 @@ pub fn defs() -> Vec<CompDef> {
             },
         ),
         contact::def(),
+        vision::def(),
     ]
 }
 
@@ -313,7 +322,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
         let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
         let num = |k: &str| pp.num(k).ok();
-        let needs_chrono_sensor = c.kind != CONTACT;
+        let software_fe_cam = c.kind == CAMERA && pp.boolean("render_fe_thermal");
+        let needs_chrono_sensor = c.kind != CONTACT && !software_fe_cam;
         let render = matches!(c.kind.as_str(), CAMERA | LIDAR | RADAR);
         if needs_chrono_sensor {
             let avail = crate::chrono::sensor_available();
@@ -359,6 +369,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if num("fov").is_some_and(|v| !(v > 0.0 && v < 180.0)) {
                     err(out, "the field of view must be between 0 and 180 deg".into());
                 }
+                if software_fe_cam {
+                    if let (Some(lo), Some(hi)) = (num("t_min_k"), num("t_max_k"))
+                        && !(hi > lo && lo.is_finite() && hi.is_finite())
+                    {
+                        err(out, "thermal colormap max temperature (t_max_k) must exceed min temperature (t_min_k)".into());
+                    }
+                }
             }
             LIDAR => {
                 if pp.int("h_samples").is_ok_and(|v| v < 1) || pp.int("v_channels").is_ok_and(|v| v < 1) {
@@ -392,9 +409,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             _ => {}
         }
-        // Chrono::Sensor renders the visual shapes of rigid bodies; FE meshes and particle clouds are not part of its scene
-        if render && p.components.iter().any(|o| o.kind.starts_with("fe_") || o.kind == "particle_cloud") {
-            warn(out, "FE parts and particle clouds are not visible to cameras, lidars and radars (Chrono::Sensor renders the rigid bodies only)".into());
+        // Chrono::Sensor renders the visual shapes of rigid bodies; FE meshes are visible on cameras with render_fe_thermal
+        if render && !software_fe_cam && p.components.iter().any(|o| o.kind.starts_with("fe_") || o.kind == "particle_cloud") {
+            warn(out, "FE parts and particle clouds are not visible to cameras, lidars and radars unless 'render_fe_thermal' is enabled on a camera (Chrono::Sensor renders rigid bodies only)".into());
         }
     }
 }

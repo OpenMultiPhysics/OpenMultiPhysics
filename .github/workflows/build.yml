@@ -27,9 +27,15 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Platforms to run: all, or comma-separated subset (linux-x86_64,windows-x86_64,macos-arm64)"
+        description: "Platform(s) to build"
+        type: choice
+        options:
+          - all
+          - linux-x86_64
+          - windows-x86_64
+          - macos-arm64
         required: false
-        default: "all"
+        default: all
       skip_prebuilt_cache:
         description: "Ignore cached dist/ package & wheel artifacts and force a full rebuild"
         type: boolean
@@ -65,20 +71,12 @@ env:
 jobs:
   package:
     name: ${{ matrix.name }}
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.platforms == 'all' ||
-      inputs.platforms == '' ||
-      contains(inputs.platforms, matrix.name)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-x86_64,  os: warp-ubuntu-latest-x64-16x }
-          - { name: windows-x86_64, os: warp-windows-2025-x64-16x }
-          - { name: macos-arm64,   os: warp-macos-26-arm64-12x }
+        include: ${{ fromJson((github.event_name == 'workflow_dispatch' && inputs.platforms == 'linux-x86_64') && '[{"name":"linux-x86_64","os":"warp-ubuntu-latest-x64-16x"}]' || (github.event_name == 'workflow_dispatch' && inputs.platforms == 'windows-x86_64') && '[{"name":"windows-x86_64","os":"warp-windows-2025-x64-16x"}]' || (github.event_name == 'workflow_dispatch' && inputs.platforms == 'macos-arm64') && '[{"name":"macos-arm64","os":"warp-macos-26-arm64-12x"}]' || '[{"name":"linux-x86_64","os":"warp-ubuntu-latest-x64-16x"},{"name":"windows-x86_64","os":"warp-windows-2025-x64-16x"},{"name":"macos-arm64","os":"warp-macos-26-arm64-12x"}]') }}
     defaults:
       run:
         shell: bash
@@ -115,7 +113,7 @@ jobs:
           echo "build input hash (${TAG_KEY}): ${HASH}"
 
       - name: Restore prebuilt package and wheel cache
-        if: ${{ inputs.skip_prebuilt_cache != true }}
+        if: inputs.skip_prebuilt_cache != true
         id: prebuilt-cache
         uses: WarpBuilds/cache/restore@v2
         with:
